@@ -268,10 +268,10 @@ function CommunityHostView(
   };
   const [liveOpen, setLiveOpen] = createSignal(false);
   const livePorts = () => ({
-    openPreview: () =>
+    openPreview: (options?: { facingMode?: "user" | "environment" }) =>
       navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: "user",
+          facingMode: options?.facingMode ?? "user",
           width: { ideal: 1280 },
           height: { ideal: 720 },
           frameRate: { ideal: 30, max: 30 },

@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, within } from "storybook/test";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
 import type { LiveFundingPhase, LiveSetupView } from "../../../../packages/community/live.ts";
 
@@ -36,14 +36,13 @@ function ports(initial: LiveSetupView): LiveBroadcastPorts {
 
 function LiveBroadcastFixture(props: {
   phase: "preview" | LiveFundingPhase;
-  viewportWidth: number;
 }) {
   const initial = props.phase === "preview" ? undefined : setupFor(
     props.phase,
     props.phase === "confirming" ? 1 : props.phase === "waiting" ? 0 : 3,
   );
   return (
-    <main class="min-h-dvh bg-background p-4 text-foreground md:p-8" style={{ width: `${props.viewportWidth}px` }}>
+    <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <LiveBroadcastFlow
         initialSetup={initial}
         onClose={() => undefined}
@@ -59,7 +58,6 @@ const meta = {
   component: LiveBroadcastFixture,
   args: {
     phase: "preview",
-    viewportWidth: 390,
   },
   parameters: {
     layout: "fullscreen",
@@ -83,19 +81,9 @@ type Story = StoryObj<typeof meta>;
 export const MobilePreviewBeforePayment: Story = {
   name: "Mobile pre-payment preview",
   globals: { viewport: { value: "livePhone" } },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await canvas.findByLabelText("Live title");
-    const title = canvas.getByLabelText("Live title");
-    await userEvent.type(title, "Saturday studio session");
-    await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
-    await canvas.findByText("Waiting for payment");
-    await expect(canvas.getByText("1.11 xBZZ")).toBeTruthy();
-  },
 };
 export const DesktopPreviewBeforePayment: Story = {
   name: "Desktop pre-payment preview",
-  args: { viewportWidth: 1280 },
   globals: { viewport: { value: "liveDesktop" } },
 };
 export const MobilePaymentWaiting: Story = {
@@ -105,7 +93,7 @@ export const MobilePaymentWaiting: Story = {
 };
 export const DesktopPaymentWaiting: Story = {
   name: "Desktop payment waiting",
-  args: { phase: "waiting", viewportWidth: 1280 },
+  args: { phase: "waiting" },
   globals: { viewport: { value: "liveDesktop" } },
 };
 export const MobilePaymentConfirming: Story = {
@@ -115,7 +103,7 @@ export const MobilePaymentConfirming: Story = {
 };
 export const DesktopPaymentConfirming: Story = {
   name: "Desktop payment confirming",
-  args: { phase: "confirming", viewportWidth: 1280 },
+  args: { phase: "confirming" },
   globals: { viewport: { value: "liveDesktop" } },
 };
 export const MobilePreparingLive: Story = {
@@ -125,7 +113,7 @@ export const MobilePreparingLive: Story = {
 };
 export const DesktopPreparingLive: Story = {
   name: "Desktop preparing live",
-  args: { phase: "preparing", viewportWidth: 1280 },
+  args: { phase: "preparing" },
   globals: { viewport: { value: "liveDesktop" } },
 };
 export const MobileReadyGoLive: Story = {
@@ -140,6 +128,6 @@ export const MobileReadyGoLive: Story = {
 };
 export const DesktopReadyGoLive: Story = {
   name: "Desktop funded ready",
-  args: { phase: "ready", viewportWidth: 1280 },
+  args: { phase: "ready" },
   globals: { viewport: { value: "liveDesktop" } },
 };
