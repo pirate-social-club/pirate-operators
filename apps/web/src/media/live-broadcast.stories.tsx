@@ -32,6 +32,8 @@ function broadcastFor(setup: LiveSetupView): LiveBroadcastView {
     communityId: setup.communityId,
     accountId: setup.accountId,
     postId: `0x${"ab".repeat(32)}`,
+    slug: "saturday-studio-session-abababab",
+    postPath: "/posts/saturday-studio-session-abababab/",
     title: setup.title,
     state: "live",
     startedAtMs: createdAt,

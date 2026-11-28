@@ -410,7 +410,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
         menuActions={menuActions}
         communityId={props.community.id}
         post={post}
-        titleHref={`/#song-${post.id}`}
+        titleHref={post.live?.postUrl ?? `/#song-${post.id}`}
         nativeNavigation
       />
     );

@@ -1,8 +1,8 @@
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { Button, IconArrowLeft, Type } from "../design-system.ts";
-import type { LiveBroadcastView } from "../../../../packages/community/live.ts";
-import { readPublicLiveBroadcast } from "./live-client.ts";
+import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
+import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
 interface WatchMeasurements {
   readonly firstPictureMs?: number;
@@ -13,11 +13,12 @@ interface WatchMeasurements {
 /** Signed-out public live/replay player for one community post URL. The same
  * metadata endpoint describes the live state and the post-End replay state. */
 export function LiveWatchPage(props: {
-  readonly postId: string;
+  readonly postId?: string;
+  readonly slug?: string;
   readonly onBack?: () => void;
 }) {
   const openedAtMs = Date.now();
-  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
+  const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
   const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
@@ -26,25 +27,38 @@ export function LiveWatchPage(props: {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallback = 0;
   let attachAttempt = 0;
+  let attachedPostId = "";
   let disposed = false;
+  let reading = false;
 
-  void readPublicLiveBroadcast(props.postId).then((current) => {
-    if (disposed) return;
-    setBroadcast(current);
-    setState(
-      current.state === "ended" && Date.now() >= current.replayUntilMs
-        ? "expired"
-        : "ready",
-    );
-  }).catch(() => {
-    if (!disposed) setState("unavailable");
-  });
+  const readBroadcast = async (initial = false) => {
+    if (reading) return;
+    reading = true;
+    try {
+      const current = props.slug
+        ? await readPublicLivePostBySlug(props.slug)
+        : await readPublicLiveBroadcast(props.postId!);
+      if (disposed) return;
+      setBroadcast(current);
+      setState(
+        current.state === "ended" && Date.now() >= current.replayUntilMs
+          ? "expired"
+          : "ready",
+      );
+    } catch {
+      if (initial && !disposed) setState("unavailable");
+    } finally {
+      reading = false;
+    }
+  };
+  void readBroadcast(true);
+  const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
 
   const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number }) => {
     const merged = { ...measurements(), ...next };
     setMeasurements(merged);
     (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements = {
-      postId: props.postId,
+      postId: broadcast()?.postId ?? props.postId ?? props.slug,
       openedAtMs,
       ...merged,
     };
@@ -70,11 +84,11 @@ export function LiveWatchPage(props: {
     hls?.destroy();
     hls = undefined;
   };
-  const attach = (current: LiveBroadcastView) => {
+  const attach = (current: PublicLiveBroadcastView) => {
     if (!video || disposed || state() !== "ready") return;
     clearPlayer();
     attachAttempt += 1;
-    const source = `/api/public/live/${props.postId}/${current.playlistPath}`;
+    const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
       const player = new Hls({
         enableWorker: true,
@@ -94,7 +108,9 @@ export function LiveWatchPage(props: {
         }
         if (data.fatal && !disposed) setState("unavailable");
       });
-      player.on(Hls.Events.FRAG_BUFFERED, () => measureFrame());
+      player.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (!frameCallback) measureFrame();
+      });
       player.loadSource(source);
       player.attachMedia(video);
       return;
@@ -110,15 +126,23 @@ export function LiveWatchPage(props: {
   createEffect(
     () => [broadcast(), state()] as const,
     ([current, currentState]) => {
-      if (current && currentState === "ready") attach(current);
+      if (currentState !== "ready") {
+        clearTimeout(retryTimer);
+        clearPlayer();
+        attachedPostId = "";
+      } else if (current && attachedPostId !== current.postId) {
+        attachedPostId = current.postId;
+        attach(current);
+      }
     },
   );
   onCleanup(() => {
     disposed = true;
     clearTimeout(retryTimer);
+    clearInterval(metadataTimer);
     clearPlayer();
   });
-  const waitingCopy = (current: LiveBroadcastView) =>
+  const waitingCopy = (current: PublicLiveBroadcastView) =>
     current.state === "live"
       ? "Preparing live video"
       : "Preparing recording";
@@ -202,7 +226,6 @@ export function LiveWatchPage(props: {
                 class="rounded-full bg-black/60 text-white hover:bg-black/80"
                 onClick={() => {
                   setMuted(!muted());
-                  if (video) video.muted = !muted();
                   void video?.play().catch(() => undefined);
                 }}
                 type="button"

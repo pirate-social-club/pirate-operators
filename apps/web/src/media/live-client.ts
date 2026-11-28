@@ -4,6 +4,7 @@ import type {
   LiveGoLiveResponse,
   LiveSetupCreateResponse,
   LiveSetupReadResponse,
+  PublicLiveBroadcastView,
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 
@@ -68,9 +69,19 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
 export async function readPublicLiveBroadcast(
   postId: string,
   transport: typeof fetch = fetch,
-): Promise<LiveBroadcastView> {
-  const reply = await parse<LiveBroadcastReadResponse>(
+): Promise<PublicLiveBroadcastView> {
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
     await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store" }),
+  );
+  return reply.broadcast;
+}
+
+export async function readPublicLivePostBySlug(
+  slug: string,
+  transport: typeof fetch = fetch,
+): Promise<PublicLiveBroadcastView> {
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
+    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store" }),
   );
   return reply.broadcast;
 }

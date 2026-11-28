@@ -39,6 +39,8 @@ export interface LiveBroadcastView {
   readonly communityId: string;
   readonly accountId: string;
   readonly postId: string;
+  readonly slug: string;
+  readonly postPath: string;
   readonly title: string;
   readonly state: LiveBroadcastState;
   readonly startedAtMs: number;
@@ -48,6 +50,10 @@ export interface LiveBroadcastView {
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
 }
+export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
+  "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
+  "state" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
+>;
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;
   readonly broadcast: LiveBroadcastView;

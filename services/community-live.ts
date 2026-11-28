@@ -11,6 +11,7 @@ import {
   LIVE_VERSION,
   type LiveBroadcastView,
   type LiveSetupView,
+  type PublicLiveBroadcastView,
 } from "../packages/community/live.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
@@ -33,7 +34,7 @@ type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 interface StoredLiveSetup extends Omit<LiveSetupView, "phase" | "confirmations" | "updatedAtMs"> {
   readonly updatedAtMs: number;
 }
-type StoredLiveBroadcast = LiveBroadcastView;
+type StoredLiveBroadcast = LiveBroadcastView & { authorId?: string };
 
 const REQUIRED_CONFIRMATIONS = 3;
 const REPLAY_HOURS = 72;
@@ -116,16 +117,31 @@ function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast 
     typeof value.communityId !== "string" ||
     typeof value.accountId !== "string" ||
     typeof value.postId !== "string" ||
+    !/^0x[0-9a-f]{64}$/.test(value.postId) ||
     typeof value.title !== "string" ||
     (value.state !== "live" && value.state !== "ended") ||
     typeof value.startedAtMs !== "number" ||
     typeof value.replayUntilMs !== "number"
   )
     return null;
-  return value;
+  const slug = value.slug ?? liveSlug(value.title, value.postId);
+  return { ...value, slug, postPath: livePostPath(slug) };
 }
 function validFileName(value: string | undefined): value is string {
   return !!value && FILE_NAME.test(value) && value !== "." && value !== ".." && !value.includes("%");
+}
+function liveSlug(title: string, postId: string) {
+  const base = title
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 16)
+    .replace(/-+$/g, "") || "live";
+  return `${base}-${postId.slice(2)}`;
+}
+function livePostPath(slug: string) {
+  return `/posts/${slug}/`;
 }
 async function requireLiveOwner(
   authority: LiveAuthority,
@@ -155,8 +171,53 @@ function contentType(path: string) {
   if (path.endsWith(".m4s") || path.endsWith(".mp4")) return "video/mp4";
   return "application/octet-stream";
 }
+function publicBroadcast(row: StoredLiveBroadcast): PublicLiveBroadcastView {
+  const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
+  return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath };
+}
 function publicExpiryReply(broadcast: StoredLiveBroadcast, nowMs: number) {
   return broadcast.state === "ended" && nowMs >= broadcast.replayUntilMs;
+}
+
+export async function findLiveBroadcastBySlug(
+  bucket: R2Bucket,
+  communityId: string,
+  slug: string,
+): Promise<StoredLiveBroadcast | null> {
+  insist(/^[a-z0-9][a-z0-9-]{1,80}$/.test(slug), "invalid_request", 400);
+  const id = /-([0-9a-f]{64})$/.exec(slug)?.[1];
+  const index = id ? `post/0x${id}` : `post-slug/${slug}`;
+  const pointer = await readJson<{ id?: unknown }>(bucket, `live/${communityId}/${index}/broadcast.json`);
+  if (!pointer || typeof pointer.id !== "string") return null;
+  const stored = validBroadcast(await readJson<StoredLiveBroadcast>(bucket, broadcastKey(communityId, pointer.id)));
+  return stored?.slug === slug ? stored : null;
+}
+
+/** List broadcast directories without scanning their media segments. */
+export async function liveFeedPosts(bucket: R2Bucket, communityId: string) {
+  const rows: StoredLiveBroadcast[] = [];
+  let cursor: string | undefined;
+  do {
+    const page: R2Objects = await bucket.list({ prefix: `live/${communityId}/broadcast/`, delimiter: "/", cursor });
+    for (const prefix of page.delimitedPrefixes) {
+      const stored = validBroadcast(await readJson<StoredLiveBroadcast>(bucket, prefix + "broadcast.json"));
+      if (stored?.communityId === communityId) rows.push(stored);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  rows.sort((a, b) => b.startedAtMs - a.startedAtMs);
+  return rows.map((row) => ({
+    schema: "pirate.community-live-post/1" as const,
+    postId: row.postId,
+    slug: row.slug,
+    title: row.title,
+    ...(row.authorId ? { authorId: row.authorId } : {}),
+    state: row.state,
+    postUrl: row.postPath,
+    startedAtMs: row.startedAtMs,
+    ...(row.endedAtMs ? { endedAtMs: row.endedAtMs } : {}),
+    replayUntilMs: row.replayUntilMs,
+  }));
 }
 
 /** Local live setup and broadcast publication. The funding progression remains
@@ -174,16 +235,25 @@ export async function communityLiveApi(
   const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(url.pathname);
   const broadcastFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(url.pathname);
   const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(url.pathname);
+  const publicLiveSlug = /^\/api\/public\/live-post\/([a-z0-9][a-z0-9-]{1,80})$/.exec(url.pathname);
   if (
     url.pathname !== "/api/live/setup" &&
     !setupItem &&
     !broadcastItem &&
     !broadcastFile &&
-    !publicLive
+    !publicLive &&
+    !publicLiveSlug
   )
     return null;
   insist(!url.search, "invalid_request", 400);
   const nowMs = Date.now();
+
+  if (publicLiveSlug) {
+    insist(request.method === "GET", "method_not_allowed", 405);
+    const stored = await findLiveBroadcastBySlug(env.MEDIA, context.communityId, publicLiveSlug[1]!);
+    insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
+    return reply({ broadcast: publicBroadcast(stored) });
+  }
 
   if (publicLive) {
     insist(request.method === "GET" || request.method === "HEAD", "method_not_allowed", 405);
@@ -194,7 +264,7 @@ export async function communityLiveApi(
       ? validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, pointer.id)))
       : null;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return reply({ broadcast: stored });
+    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored) });
     const path = publicLive[2]!;
     insist(validFileName(path), "invalid_request", 400);
     insist(!publicExpiryReply(stored, nowMs), "live_replay_expired", 410);
@@ -276,13 +346,17 @@ export async function communityLiveApi(
     }
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
+    const slug = liveSlug(stored.title, postId);
     const broadcast: StoredLiveBroadcast = {
       schema: LIVE_BROADCAST_VERSION,
       id: broadcastId,
       setupId: id,
+      authorId: session.author_id,
       communityId: context.communityId,
       accountId: session.account_id,
       postId,
+      slug,
+      postPath: livePostPath(slug),
       title: stored.title,
       state: "live",
       startedAtMs: nowMs,

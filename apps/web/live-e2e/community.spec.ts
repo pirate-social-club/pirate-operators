@@ -136,7 +136,7 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
     "segment-1.m4s",
   ]));
   const broadcast = [...liveStore.broadcasts.values()][0]!;
-  const postUrl = `${origin}/#song-${broadcast.postId}`;
+  const postUrl = `${origin}/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`;
 
   const viewerContext = await browser.newContext();
   const viewer = await viewerContext.newPage();
@@ -165,12 +165,17 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   const finalPlaylist = broadcast.files.get("live.m3u8")?.toString("utf8") ?? "";
   expect(finalPlaylist).toContain("#EXT-X-ENDLIST");
 
+  await expect(viewer.locator("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 5_000 });
   await viewer.reload();
   await expect(viewer.locator("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended");
   await expect.poll(async () => viewer.evaluate(() =>
     (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
       .__pirateLiveMeasurements?.firstPictureMs
   ), { timeout: 20_000 }).toBeGreaterThan(0);
+  await viewer.locator("video").evaluate((element: HTMLVideoElement) => {
+    element.currentTime = Math.min(1, Math.max(0, element.duration - 0.5));
+  });
+  await expect.poll(async () => viewer.locator("video").evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(0);
   const replayMeasurement = await viewer.evaluate(() =>
     (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
   );

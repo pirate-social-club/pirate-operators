@@ -128,6 +128,8 @@ function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
     communityId,
     accountId: "fixture-account",
     postId: broadcast.postId,
+    slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
+    postPath: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
     title: broadcast.title,
     state: broadcast.state,
     startedAtMs: broadcast.startedAtMs,
@@ -207,9 +209,24 @@ export async function serveCommunity(
     transactionHash: hash("publication:" + release.jobId),
     lyricsText: release.body.lyrics,
   });
+  const liveFeedPosts = () => [...liveStore.broadcasts.values()]
+    .sort((a, b) => b.startedAtMs - a.startedAtMs)
+    .map((broadcast) => ({
+      schema: "pirate.community-live-post/1" as const,
+      postId: broadcast.postId,
+      slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
+      title: broadcast.title,
+      authorId: ownerAuthorId,
+      state: broadcast.state,
+      postUrl: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
+      startedAtMs: broadcast.startedAtMs,
+      ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
+      replayUntilMs: broadcast.replayUntilMs,
+    }));
   const feed = (): CommunityFeed => ({
     schema: "pirate.community-feed/1",
     communityId,
+    livePosts: liveFeedPosts(),
     posts: [
       ...(exposePublished
         ? releases
@@ -640,6 +657,15 @@ export async function serveCommunity(
       broadcast!.state = "ended";
       broadcast!.endedAtMs = Date.now();
       return json({ broadcast: liveBroadcastView(broadcast!) });
+    }
+    const publicLiveSlug = /^\/api\/public\/live-post\/([a-z0-9][a-z0-9-]{1,80})$/.exec(path);
+    if (publicLiveSlug) {
+      expect(method).toBe("GET");
+      const broadcast = [...liveStore.broadcasts.values()].find((row) =>
+        `fixture-live-${row.postId.slice(2, 10)}` === publicLiveSlug[1]
+      );
+      if (!broadcast) return json({ error: "live_broadcast_not_found" }, 404);
+      return json({ broadcast: liveBroadcastView(broadcast) });
     }
     const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(path);
     if (publicLive) {

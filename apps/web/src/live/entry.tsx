@@ -84,6 +84,12 @@ const mossWallet: KaraokeWallet = {
   },
 };
 export function App(props: { integrations?: ShellIntegrations } = {}) {
+  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
+  if (slug) return <LiveWatchPage slug={slug} onBack={() => location.assign("/#/")} />;
+  return <CommunityPage integrations={props.integrations} />;
+}
+
+function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const walletPage = ["/wallet", "/verify/very", "/operator/rewards"].includes(
     location.pathname,
   );

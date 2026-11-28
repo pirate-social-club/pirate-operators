@@ -120,7 +120,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     return setup()?.phase ?? "preview";
   };
   const paying = () => setup() !== null && !broadcast() && phase() !== "ready";
-  const postHref = (current: LiveBroadcastView) => `/#song-${current.postId}`;
+  const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = () => {
     if (broadcast()?.state === "live") {
       void endLive();
@@ -170,7 +170,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLive = async () => {
     const current = setup();
     const currentStream = stream();
-    if (!current || current.phase !== "ready" || !currentStream || busy()) return;
+    if (!current || current.phase !== "ready" || busy()) return;
+    if (!currentStream) {
+      setError("Camera or microphone access is off.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -209,6 +213,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         incomplete = true;
       });
       const ended = await props.ports.endBroadcast(current.id);
+      stream()?.getTracks().forEach(track => track.stop());
+      setStream(null);
       setBroadcast(ended);
       setCapture(null);
       if (incomplete) setError("The end of the recording may be incomplete.");
