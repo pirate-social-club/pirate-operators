@@ -171,6 +171,8 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       String(options.packaged || chainId === 6343 ? Math.floor(Date.now() / 1000) - 30 : 1800000000),
       "--slots-in-an-epoch",
       "1",
+      "--max-persisted-states",
+      "10000",
       "--silent",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
