@@ -368,18 +368,15 @@ interface SwarmFixtureControls {
   setFailSoc(value: boolean): void;
   holdSoc(value: boolean): void;
   dropHeldSoc(): void;
+  acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [];
-  let failSoc = false, holdSoc = false;
+  let failSoc = false, holdSoc = false, loseAcceptedSoc = false;
   const held: Array<() => void> = [];
   const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
-    if (failSoc) {
-      response.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message: "fixture SOC failure", code: 500 }));
-      return;
-    }
     const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
       signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
     const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
@@ -388,7 +385,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
       const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
       socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
     }
-    response.writeHead(201, { "content-type": "application/json" })
+    return () => response.writeHead(201, { "content-type": "application/json" })
       .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
   };
   const bee = http.createServer((request, response) => {
@@ -411,7 +408,14 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
         }
         if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
           if (holdSoc) await new Promise<void>((resolve) => held.push(resolve));
-          writeSoc(url, body, response);
+          if (failSoc) {
+            response.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message: "fixture SOC failure", code: 500 }));
+            return;
+          }
+          const send = writeSoc(url, body, response), lose = loseAcceptedSoc;
+          loseAcceptedSoc = false;
+          if (lose) response.destroy();
+          else send();
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
@@ -447,6 +451,11 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     holdSoc(value) { holdSoc = value; },
     dropHeldSoc() {
       failSoc = true;
+      holdSoc = false;
+      while (held.length) held.shift()!();
+    },
+    acceptHeldSocAndLoseAck() {
+      loseAcceptedSoc = true;
       holdSoc = false;
       while (held.length) held.shift()!();
     },
@@ -680,6 +689,58 @@ test("a long Swarm replay playlist is carried by reference while the feed payloa
     const text = await playlist!.text();
     assert.equal((text.match(/#EXTINF:/g) ?? []).length, segmentCount);
     assert.match(text, /#EXT-X-ENDLIST/);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a recovered feed write first accepts an already-written matching payload without a second SOC write", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    fixture.holdSoc(true);
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-lost-ack");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "playlist write did not reach SOC");
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    fixture.acceptHeldSocAndLoseAck();
+    harness.replaceTransport();
+    const writesBeforeRecovery = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const recoveredEnd = await harness.end(broadcast);
+    assert.equal(recoveredEnd!.status, 200);
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, writesBeforeRecovery);
+    const body = await recoveredEnd!.json() as { broadcast: { state: string } };
+    assert.equal(body.broadcast.state, "ended");
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a live-only playlist cannot finalize as replay until the closing playlist arrives", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-missing-closing-playlist");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    const firstEnd = await harness.end(broadcast);
+    assert.equal(firstEnd!.status, 503);
+    const firstBody = await firstEnd!.json() as { error?: string };
+    assert.equal(firstBody.error, "live_closing_playlist_unconfirmed");
+    const stored = JSON.parse(await (await harness.community.media.get(
+      `live/${harness.configuration.communityId}/broadcast/${broadcast.id}/broadcast.json`,
+    ))!.text()) as { state: string };
+    assert.equal(stored.state, "live");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    const retryEnd = await harness.end(broadcast);
+    assert.equal(retryEnd!.status, 200);
   } finally {
     await harness.community.dispose();
     await fixture.close();

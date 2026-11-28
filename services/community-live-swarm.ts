@@ -285,22 +285,23 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     try {
       const latest = await writer.downloadPayload();
       return latest.feedIndexNext ?? latest.feedIndex.next();
-    } catch {
-      return FeedIndex.fromBigInt(0n);
+    } catch (error) {
+      if ((error as { status?: number }).status === 404) return FeedIndex.fromBigInt(0n);
+      throw new Error("swarm_feed_index_unconfirmed");
     }
   }
-  async function payloadAtIndex(writer: FeedWriter, index: FeedIndex) {
+  async function payloadState(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
+    if (!indexHex || !expectedSha256) return "absent" as const;
     try {
-      const result = await writer.downloadPayload({ index });
-      return result.payload.toUint8Array();
-    } catch {
-      return null;
+      const result = await writer.downloadPayload({ index: new FeedIndex(indexHex) });
+      return await sha256Hex(result.payload.toUint8Array()) === expectedSha256 ? "match" as const : "conflict" as const;
+    } catch (error) {
+      if ((error as { status?: number }).status === 404) return "absent" as const;
+      return "inconclusive" as const;
     }
   }
   async function payloadMatches(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
-    if (!indexHex || !expectedSha256) return false;
-    const payload = await payloadAtIndex(writer, new FeedIndex(indexHex));
-    return !!payload && await sha256Hex(payload) === expectedSha256;
+    return (await payloadState(writer, indexHex, expectedSha256)) === "match";
   }
   async function waitForPriorMedia(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number) {
     for (;;) {
@@ -386,12 +387,25 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
         const index = current.feedIndex ? new FeedIndex(current.feedIndex) : await nextFeedIndex(writer);
         const indexHex = index.toHex();
         await setPlaylistIntent(broadcast, current.sequence, indexHex, payloadHash);
+        if (current.feedIndex) {
+          const existing = await payloadState(writer, indexHex, payloadHash);
+          if (existing === "match") {
+            if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
+            await finishEvent(broadcast, runtime, current.sequence, {
+              status: "confirmed", reference: playlistReference, feedIndex: indexHex, payloadSha256: payloadHash,
+            });
+            return;
+          }
+          if (existing === "conflict") throw new Error("swarm_feed_payload_conflict");
+          if (existing === "inconclusive") throw new Error("swarm_feed_payload_unconfirmed");
+        }
         let uploadReference: string | undefined;
         try {
           const uploaded = await writer.uploadPayload(config.postageBatchId, payload, { index });
           uploadReference = referenceHex(uploaded.reference);
         } catch (error) {
-          if (!(await payloadMatches(writer, indexHex, payloadHash))) throw error;
+          const uncertain = await payloadState(writer, indexHex, payloadHash);
+          if (uncertain !== "match") throw error;
         }
         if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
         await finishEvent(broadcast, runtime, current.sequence, {
@@ -534,6 +548,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, final));
     if (!object) throw new Error("swarm_versioned_playlist_missing");
     const original = new TextDecoder().decode(await object.arrayBuffer());
+    if (!original.includes("#EXT-X-ENDLIST")) throw new CommunityError("live_closing_playlist_unconfirmed", 503);
     const rows = await events(broadcast), state = await publication(broadcast);
     return new TextEncoder().encode(rewritePlaylist(original, (path) => {
       const candidates = rows.filter((candidate) =>
