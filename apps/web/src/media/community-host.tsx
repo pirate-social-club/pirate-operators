@@ -333,43 +333,47 @@ function CommunityHostView(
           ports={livePorts()}
         />
       </Show>
-      <FormNote>
-        Text, images, collaborator splits and public video posting are
-        unavailable here.
-      </FormNote>
-      <Show
-        when={
-          r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
-        }
-      >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            const id = r.record()?.submissionId;
-            if (id) void r.resume(id).catch(() => {});
-          }}
-        >
-          Check and resume
-        </Button>
-      </Show>
-      <Show
-        when={
-          r.record()?.job &&
-          ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-          !r.record()?.pending &&
-          capability().allowed
-        }
-      >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            void r.closeSaved().catch(() => {});
-          }}
-        >
-          Start another release
-        </Button>
+      <Show when={!liveOpen()}>
+        <>
+          <FormNote>
+            Text, images, collaborator splits and public video posting are
+            unavailable here.
+          </FormNote>
+          <Show
+            when={
+              r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                const id = r.record()?.submissionId;
+                if (id) void r.resume(id).catch(() => {});
+              }}
+            >
+              Check and resume
+            </Button>
+          </Show>
+          <Show
+            when={
+              r.record()?.job &&
+              ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
+              !r.record()?.pending &&
+              capability().allowed
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                void r.closeSaved().catch(() => {});
+              }}
+            >
+              Start another release
+            </Button>
+          </Show>
+        </>
       </Show>
     </>
   );

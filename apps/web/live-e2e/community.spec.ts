@@ -35,6 +35,42 @@ test("Web2 owner can open the composer with membership disabled and no join or n
   await test.info().attach("membership-disabled-requests", {body: JSON.stringify(state.events, null, 2), contentType: "application/json"});
 });
 
+test("phone Live uses the full composer viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 16;
+      canvas.height = 16;
+      canvas.getContext("2d")?.fillRect(0, 0, 16, 16);
+      return canvas.captureStream(1);
+    };
+  });
+  await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    joined: false,
+  });
+  await page.goto(origin + "/#/join");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  const composer = page.getByRole("main", { name: "Create a post", exact: true });
+  await expect(composer).toBeVisible();
+  expect(await composer.boundingBox()).toMatchObject({ x: 16, width: 358 });
+  await page.getByRole("button", { name: "Live", exact: true }).click();
+  const live = page.locator("[data-live-broadcast]");
+  await expect(live).toBeVisible();
+  expect(await live.boundingBox()).toMatchObject({
+    x: 0,
+    y: 0,
+    width: 390,
+    height: 844,
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(844);
+  await page.screenshot({
+    path: test.info().outputPath("live-mobile-full-viewport.png"),
+    fullPage: true,
+  });
+});
+
 test("fresh anonymous browser loads the real client, offers sign-in and preserves the empty feed on reload", async ({
   page,
 }) => {

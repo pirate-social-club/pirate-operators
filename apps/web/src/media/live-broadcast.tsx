@@ -233,7 +233,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Type>
     </div>
   );
-  const payment = (current: LiveSetupView, mobile: boolean) => (
+  const paymentInstructions = (current: LiveSetupView, mobile: boolean) => (
     <section aria-label="Pay for live" class={`grid gap-6 ${mobile ? "px-6" : ""}`}>
       <div class={`${mobile ? "pt-44" : "pt-6"} text-center`}>
         <Type as="h3" class="text-4xl font-semibold tracking-tight" variant="h2">{current.amountDisplay}</Type>
@@ -253,20 +253,35 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </div>
       <div aria-live="polite" class="flex items-center justify-center gap-2 py-3 text-center">
         <span class="size-4 animate-spin rounded-full border-2 border-border border-t-foreground" aria-hidden="true" />
-        <Show when={current.phase === "waiting"}>
-          <Type as="p" variant="caption">Waiting for payment</Type>
-        </Show>
-        <Show when={current.phase === "confirming"}>
-          <Type as="p" variant="caption">
-            Confirming payment · {current.confirmations} of {current.requiredConfirmations}
-          </Type>
-        </Show>
-        <Show when={current.phase === "preparing"}>
-          <Type as="p" variant="caption">Preparing your live · Payment confirmed</Type>
-        </Show>
+        <Type as="p" variant="caption">Waiting for payment</Type>
       </div>
     </section>
   );
+  const paymentProgress = (current: LiveSetupView, mobile: boolean) => (
+    <section
+      aria-label="Payment"
+      class={`flex items-center justify-center ${mobile ? "h-full px-2 pb-14 pt-22" : "min-h-64"}`}
+    >
+      <div aria-live="polite" class="grid justify-items-center gap-5 text-center">
+        <span class="size-12 animate-spin rounded-full border-[3px] border-[#333333] border-t-[#dcdde0]" aria-hidden="true" />
+        <div class="grid justify-items-center gap-3">
+          <Type as="h3" class="text-2xl font-semibold tracking-tight" variant="h3">
+            {current.phase === "confirming" ? "Confirming payment" : "Preparing your live"}
+          </Type>
+          <Type as="p" class="text-center text-base text-muted-foreground" variant="body">
+            {current.phase === "confirming"
+              ? `${current.confirmations} of ${current.requiredConfirmations} confirmations`
+              : "Payment confirmed"}
+          </Type>
+        </div>
+      </div>
+    </section>
+  );
+  const payment = (current: LiveSetupView, mobile: boolean) =>
+    current.phase === "waiting"
+      ? paymentInstructions(current, mobile)
+      : paymentProgress(current, mobile);
+  const paymentTitle = () => phase() === "waiting" ? "Pay for live" : "Payment";
   const continueAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
@@ -292,8 +307,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
 
   const mobileSurface = () => (
     <section
-      aria-label={paying() ? "Pay for live" : phase() === "ready" ? "Ready to go live" : "Live"}
-      class="relative h-dvh w-full overflow-hidden bg-black text-white"
+      aria-label={paying() ? paymentTitle() : phase() === "ready" ? "Ready to go live" : "Live"}
+      class="live-broadcast-surface relative h-dvh w-full overflow-hidden bg-black text-white"
       data-live-broadcast
       data-live-phase={phase()}
     >
@@ -305,7 +320,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
         <div class="justify-self-start self-start">{closeButton(true)}</div>
         <Show when={paying()}>
-          <Type as="h2" class="text-center" variant="h3">Pay for live</Type>
+          <Type as="h2" class="text-center" variant="h3">{paymentTitle()}</Type>
         </Show>
         <div class="flex flex-col items-center gap-2 justify-self-end">
           <Show when={!paying()}>
@@ -340,7 +355,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         }
       >
         {(current) => (
-          <div class="absolute inset-0 z-10 overflow-y-auto pt-[calc(env(safe-area-inset-top)+5rem)]">
+          <div class={`absolute inset-0 z-10 ${current().phase === "waiting" ? "overflow-y-auto pt-[calc(env(safe-area-inset-top)+5rem)]" : ""}`}>
             {payment(current(), true)}
           </div>
         )}
@@ -356,15 +371,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const desktopSurface = () => (
     <section
-      aria-label={phase() === "ready" ? "Ready to go live" : paying() ? "Pay for live" : "Live"}
-      class="mx-auto grid w-full max-w-xl gap-5 rounded-2xl border border-border-soft bg-card p-5 shadow-lg md:p-6"
+      aria-label={phase() === "ready" ? "Ready to go live" : paying() ? paymentTitle() : "Live"}
+      class="live-broadcast-surface mx-auto grid w-full max-w-[544px] gap-5 rounded-2xl border border-border-soft bg-card p-5 shadow-lg md:p-6"
       data-live-broadcast
       data-live-phase={phase()}
     >
       <header class={`items-center gap-3 ${paying() ? "grid grid-cols-[2.5rem_1fr_2.5rem]" : "flex"}`}>
         {closeButton()}
         <Type as="h2" class={paying() ? "text-center" : undefined} variant="h2">
-          {paying() ? "Pay for live" : phase() === "ready" ? "Ready to go live" : "Live"}
+          {paying() ? paymentTitle() : phase() === "ready" ? "Ready to go live" : "Live"}
         </Type>
       </header>
       <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
