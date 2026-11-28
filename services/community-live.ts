@@ -1,23 +1,39 @@
 import {
   accountSession,
   authenticatedWrite,
+  type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { exact, insist, integer, jsonBody, object, publicId, text } from "../packages/community/common.ts";
+import { exact, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
+  LIVE_BROADCAST_VERSION,
   LIVE_VERSION,
+  type LiveBroadcastView,
   type LiveSetupView,
 } from "../packages/community/live.ts";
+import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
+import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
+import { ownerOnly } from "../packages/community/owner-policy.ts";
 
 interface LiveEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
   LIVE_FUNDING_ADDRESS?: string;
 }
+interface LiveAuthorityRuntime {
+  readonly config: CommunityConfig;
+  readonly ports: {
+    readonly ownerAuthorization?: unknown;
+    readonly ownerVerification?: OwnerVerification;
+  };
+}
+type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 
 interface StoredLiveSetup extends Omit<LiveSetupView, "phase" | "confirmations" | "updatedAtMs"> {
   readonly updatedAtMs: number;
 }
+type StoredLiveBroadcast = LiveBroadcastView;
 
 const REQUIRED_CONFIRMATIONS = 3;
 const REPLAY_HOURS = 72;
@@ -26,12 +42,22 @@ const DEFAULT_FUNDING_ADDRESS = "0x0000000000000000000000000000000000000001";
 const CONFIRMING_AFTER_MS = 2_000;
 const PREPARING_AFTER_MS = 5_000;
 const READY_AFTER_MS = 8_000;
+const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function key(communityId: string, id: string) {
   return `live/${communityId}/setup/${id}.json`;
 }
 function requestKey(communityId: string, accountId: string, requestId: string) {
   return `live/${communityId}/setup-request/${accountId}/${requestId}.json`;
+}
+function broadcastKey(communityId: string, id: string) {
+  return `live/${communityId}/broadcast/${id}/broadcast.json`;
+}
+function broadcastPointerKey(communityId: string, setupId: string) {
+  return `live/${communityId}/setup/${setupId}/broadcast.json`;
+}
+function broadcastFileKey(communityId: string, id: string, path: string) {
+  return `live/${communityId}/broadcast/${id}/media/${path}`;
 }
 async function readJson<T>(bucket: R2Bucket, objectKey: string): Promise<T | null> {
   const stored = await bucket.get(objectKey);
@@ -58,7 +84,7 @@ function phaseAt(createdAtMs: number, nowMs: number) {
   }
   return { phase: "waiting" as const, confirmations: 0 };
 }
-function view(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
+function setupView(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
   const progress = phaseAt(stored.createdAtMs, nowMs);
   return {
     ...stored,
@@ -81,23 +107,112 @@ function validSetup(value: StoredLiveSetup | null): StoredLiveSetup | null {
     return null;
   return value;
 }
+function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast | null {
+  if (
+    !value ||
+    value.schema !== LIVE_BROADCAST_VERSION ||
+    typeof value.id !== "string" ||
+    typeof value.setupId !== "string" ||
+    typeof value.communityId !== "string" ||
+    typeof value.accountId !== "string" ||
+    typeof value.postId !== "string" ||
+    typeof value.title !== "string" ||
+    (value.state !== "live" && value.state !== "ended") ||
+    typeof value.startedAtMs !== "number" ||
+    typeof value.replayUntilMs !== "number"
+  )
+    return null;
+  return value;
+}
+function validFileName(value: string | undefined): value is string {
+  return !!value && FILE_NAME.test(value) && value !== "." && value !== ".." && !value.includes("%");
+}
+async function requireLiveOwner(
+  authority: LiveAuthority,
+  session: AccountSession,
+) {
+  const runtime = await authority();
+  insist(
+    ownerOnly(runtime.config.policies.admission),
+    "live_unavailable",
+    403,
+  );
+  insist(
+    runtime.ports.ownerAuthorization !== undefined,
+    "owner_authorization_unavailable",
+    503,
+  );
+  await requireAuthorizedOwner(
+    runtime.ports.ownerAuthorization,
+    runtime.config,
+    session.wallet,
+    undefined,
+    runtime.ports.ownerVerification,
+  );
+}
+function contentType(path: string) {
+  if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+  if (path.endsWith(".m4s") || path.endsWith(".mp4")) return "video/mp4";
+  return "application/octet-stream";
+}
+function publicExpiryReply(broadcast: StoredLiveBroadcast, nowMs: number) {
+  return broadcast.state === "ended" && nowMs >= broadcast.replayUntilMs;
+}
 
-/** Local live funding setup. The fixture progression simulates detection,
- * confirmation and storage preparation; it never checks or moves real funds. */
+/** Local live setup and broadcast publication. The funding progression remains
+ * an explicit fixture and never checks or moves real funds. Publication files
+ * are local service objects in this slice, not a funded Swarm purchase. */
 export async function communityLiveApi(
   request: Request,
   env: LiveEnv,
   context: AuthContext,
   reply: (body: unknown, status?: number) => Response,
+  authority: LiveAuthority,
 ) {
   const url = new URL(request.url);
-  const item = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
-  if (url.pathname !== "/api/live/setup" && !item) return null;
+  const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
+  const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(url.pathname);
+  const broadcastFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(url.pathname);
+  const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(url.pathname);
+  if (
+    url.pathname !== "/api/live/setup" &&
+    !setupItem &&
+    !broadcastItem &&
+    !broadcastFile &&
+    !publicLive
+  )
+    return null;
   insist(!url.search, "invalid_request", 400);
   const nowMs = Date.now();
+
+  if (publicLive) {
+    insist(request.method === "GET" || request.method === "HEAD", "method_not_allowed", 405);
+    const postId = publicLive[1]!;
+    const pointerKey = `live/${context.communityId}/post/${postId}/broadcast.json`;
+    const pointer = await readJson<{ id?: unknown }>(env.MEDIA, pointerKey);
+    const stored = pointer && typeof pointer.id === "string"
+      ? validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, pointer.id)))
+      : null;
+    insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
+    if (!publicLive[2]) return reply({ broadcast: stored });
+    const path = publicLive[2]!;
+    insist(validFileName(path), "invalid_request", 400);
+    insist(!publicExpiryReply(stored, nowMs), "live_replay_expired", 410);
+    const objectKey = broadcastFileKey(context.communityId, stored.id, path);
+    const media = await env.MEDIA.get(objectKey);
+    insist(media, "live_media_not_found", 404);
+    const headers = new Headers({
+      "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
+      "content-type": contentType(path),
+    });
+    if (media.etag) headers.set("etag", media.etag);
+    return new Response(request.method === "HEAD" ? null : media.body, { headers });
+  }
+
   if (url.pathname === "/api/live/setup") {
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
+    await requireLiveOwner(authority, session);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -109,7 +224,7 @@ export async function communityLiveApi(
     if (existingPointer && typeof existingPointer.id === "string") {
       const existing = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, existingPointer.id)));
       insist(existing, "live_setup_not_found", 404);
-      return reply({ setup: view(existing, nowMs) });
+      return reply({ setup: setupView(existing, nowMs) });
     }
     const id = crypto.randomUUID();
     const stored: StoredLiveSetup = {
@@ -130,27 +245,97 @@ export async function communityLiveApi(
     };
     await writeJson(env.MEDIA, key(context.communityId, id), stored);
     await writeJson(env.MEDIA, idemKey, { id });
-    return reply({ setup: view(stored, nowMs) }, 201);
+    return reply({ setup: setupView(stored, nowMs) }, 201);
   }
+
+  if (setupItem) {
+    const id = setupItem[1]!;
+    const read = request.method === "GET";
+    const session = read
+      ? await accountSession(request, env.DB, context)
+      : await authenticatedWrite(request, env.DB, context);
+    const stored = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, id)));
+    insist(
+      stored && stored.accountId === session.account_id && stored.communityId === context.communityId,
+      "live_setup_not_found",
+      404,
+    );
+    if (!setupItem[2]) {
+      insist(read, "method_not_allowed", 405);
+      return reply({ setup: setupView(stored, nowMs) });
+    }
+    insist(request.method === "POST", "method_not_allowed", 405);
+    await requireLiveOwner(authority, session);
+    const current = setupView(stored, nowMs);
+    insist(current.phase === "ready", "live_setup_not_ready", 409);
+    const pointer = await readJson<{ id?: unknown }>(env.MEDIA, broadcastPointerKey(context.communityId, id));
+    if (pointer && typeof pointer.id === "string") {
+      const existing = validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, pointer.id)));
+      insist(existing, "live_broadcast_not_found", 404);
+      return reply({ setup: current, broadcast: existing });
+    }
+    const broadcastId = crypto.randomUUID();
+    const postId = publicId();
+    const broadcast: StoredLiveBroadcast = {
+      schema: LIVE_BROADCAST_VERSION,
+      id: broadcastId,
+      setupId: id,
+      communityId: context.communityId,
+      accountId: session.account_id,
+      postId,
+      title: stored.title,
+      state: "live",
+      startedAtMs: nowMs,
+      replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
+      playlistPath: "master.m3u8",
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    await writeJson(env.MEDIA, broadcastKey(context.communityId, broadcastId), broadcast);
+    await writeJson(env.MEDIA, broadcastPointerKey(context.communityId, id), { id: broadcastId });
+    await writeJson(env.MEDIA, `live/${context.communityId}/post/${postId}/broadcast.json`, { id: broadcastId });
+    return reply({ setup: current, broadcast }, 201);
+  }
+
+  const item = broadcastItem ?? broadcastFile;
   const id = item![1]!;
   const read = request.method === "GET";
   const session = read
     ? await accountSession(request, env.DB, context)
     : await authenticatedWrite(request, env.DB, context);
-  const stored = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, id)));
+  const stored = validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, id)));
   insist(
     stored && stored.accountId === session.account_id && stored.communityId === context.communityId,
-    "live_setup_not_found",
+    "live_broadcast_not_found",
     404,
   );
-  if (!item![2]) {
+  if (broadcastFile) {
+    insist(request.method === "PUT", "method_not_allowed", 405);
+    insist(stored.state === "live", "live_broadcast_ended", 409);
+    const path = broadcastFile[2]!;
+    insist(validFileName(path), "invalid_request", 400);
+    const length = Number(request.headers.get("content-length") ?? "0");
+    insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
+    const body = await request.arrayBuffer();
+    insist(body.byteLength === length, "invalid_live_media", 400);
+    await env.MEDIA.put(broadcastFileKey(context.communityId, id, path), body, {
+      httpMetadata: { contentType: contentType(path) },
+    });
+    return reply({ stored: true }, 201);
+  }
+  if (!broadcastItem![2]) {
     insist(read, "method_not_allowed", 405);
-    return reply({ setup: view(stored, nowMs) });
+    return reply({ broadcast: stored });
   }
   insist(request.method === "POST", "method_not_allowed", 405);
-  const current = view(stored, nowMs);
-  insist(current.phase === "ready", "live_setup_not_ready", 409);
-  // Broadcast publication is intentionally a separate boundary. This checkpoint
-  // proves the explicit action is reached without creating a public effect here.
-  return reply({ setup: current });
+  exact(await jsonBody(request), []);
+  if (stored.state === "ended") return reply({ broadcast: stored });
+  const ended: StoredLiveBroadcast = {
+    ...stored,
+    state: "ended",
+    endedAtMs: nowMs,
+    updatedAtMs: nowMs,
+  };
+  await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
+  return reply({ broadcast: ended });
 }

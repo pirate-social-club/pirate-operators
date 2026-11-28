@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, within } from "storybook/test";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
-import type { LiveFundingPhase, LiveSetupView } from "../../../../packages/community/live.ts";
+import type { LiveBroadcastView, LiveFundingPhase, LiveSetupView } from "../../../../packages/community/live.ts";
 
 const createdAt = Date.UTC(2026, 10, 28, 12, 0, 0);
 function setupFor(phase: LiveFundingPhase, confirmations = 0): LiveSetupView {
@@ -24,12 +24,40 @@ function setupFor(phase: LiveFundingPhase, confirmations = 0): LiveSetupView {
     updatedAtMs: createdAt,
   };
 }
+function broadcastFor(setup: LiveSetupView): LiveBroadcastView {
+  return {
+    schema: "pirate.community-live-broadcast/1",
+    id: "22222222-2222-4222-8222-222222222222",
+    setupId: setup.id,
+    communityId: setup.communityId,
+    accountId: setup.accountId,
+    postId: `0x${"ab".repeat(32)}`,
+    title: setup.title,
+    state: "live",
+    startedAtMs: createdAt,
+    replayUntilMs: createdAt + 72 * 60 * 60 * 1000,
+    playlistPath: "master.m3u8",
+    createdAtMs: createdAt,
+    updatedAtMs: createdAt,
+  };
+}
 function ports(initial: LiveSetupView): LiveBroadcastPorts {
+  const broadcast = broadcastFor(initial);
   return {
     openPreview: async () => null,
     createSetup: async () => setupFor("waiting"),
     readSetup: async () => initial,
-    goLive: async () => ({ ...initial, phase: "ready", confirmations: 3 }),
+    goLive: async () => ({ setup: { ...initial, phase: "ready", confirmations: 3 }, broadcast }),
+    readBroadcast: async () => broadcast,
+    endBroadcast: async () => ({ ...broadcast, state: "ended", endedAtMs: createdAt + 60_000 }),
+    uploadFile: async () => undefined,
+    startCapture: async () => ({
+      error: new Promise<void>(() => undefined),
+      uploadedPaths: () => [],
+      bytesUploaded: () => 0,
+      stop: async () => undefined,
+      cancel: async () => undefined,
+    }),
     copyAddress: async () => true,
   };
 }

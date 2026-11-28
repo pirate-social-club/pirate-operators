@@ -1,4 +1,7 @@
 import type {
+  LiveBroadcastReadResponse,
+  LiveBroadcastView,
+  LiveGoLiveResponse,
   LiveSetupCreateResponse,
   LiveSetupReadResponse,
   LiveSetupView,
@@ -17,7 +20,7 @@ async function parse<T>(response: Response): Promise<T> {
   return body as T;
 }
 
-/** Same-origin authenticated live setup transport. */
+/** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
   const call = async <T>(path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
@@ -37,9 +40,37 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       const reply = await call<LiveSetupReadResponse>(`/api/live/setup/${id}`);
       return reply.setup;
     },
-    async goLive(id: string): Promise<LiveSetupView> {
-      const reply = await call<LiveSetupReadResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
-      return reply.setup;
+    async goLive(id: string): Promise<LiveGoLiveResponse> {
+      return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
+    },
+    async readBroadcast(id: string): Promise<LiveBroadcastView> {
+      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
+      return reply.broadcast;
+    },
+    async uploadFile(id: string, path: string, body: ArrayBuffer): Promise<void> {
+      await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body,
+      });
+    },
+    async endBroadcast(id: string): Promise<LiveBroadcastView> {
+      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}/end`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      return reply.broadcast;
     },
   };
+}
+
+export async function readPublicLiveBroadcast(
+  postId: string,
+  transport: typeof fetch = fetch,
+): Promise<LiveBroadcastView> {
+  const reply = await parse<LiveBroadcastReadResponse>(
+    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store" }),
+  );
+  return reply.broadcast;
 }

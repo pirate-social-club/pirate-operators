@@ -750,7 +750,13 @@ async function communityFetchBusiness(
         ),
       );
     }
-    const live = await communityLiveApi(request, env, context, reply);
+    const live = await communityLiveApi(request, env, context, reply, async () => {
+      const config = await configuration(true);
+      const runtime =
+        ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+      return { config, ports: runtime };
+    });
     if (live) return live;
     const release = await communityReleaseApi(
       request,

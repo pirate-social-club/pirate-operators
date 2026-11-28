@@ -29,3 +29,29 @@ export interface LiveSetupCreateResponse {
 export interface LiveSetupReadResponse {
   readonly setup: LiveSetupView;
 }
+
+export const LIVE_BROADCAST_VERSION = "pirate.community-live-broadcast/1" as const;
+export type LiveBroadcastState = "live" | "ended";
+export interface LiveBroadcastView {
+  readonly schema: typeof LIVE_BROADCAST_VERSION;
+  readonly id: string;
+  readonly setupId: string;
+  readonly communityId: string;
+  readonly accountId: string;
+  readonly postId: string;
+  readonly title: string;
+  readonly state: LiveBroadcastState;
+  readonly startedAtMs: number;
+  readonly endedAtMs?: number;
+  readonly replayUntilMs: number;
+  readonly playlistPath: "master.m3u8";
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+export interface LiveGoLiveResponse {
+  readonly setup: LiveSetupView;
+  readonly broadcast: LiveBroadcastView;
+}
+export interface LiveBroadcastReadResponse {
+  readonly broadcast: LiveBroadcastView;
+}

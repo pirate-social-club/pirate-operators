@@ -12,7 +12,12 @@ import {
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
-import type { LiveSetupView } from "../../../../packages/community/live.ts";
+import type {
+  LiveBroadcastView,
+  LiveGoLiveResponse,
+  LiveSetupView,
+} from "../../../../packages/community/live.ts";
+import type { LiveCaptureSession } from "./live-capture.ts";
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
@@ -21,14 +26,21 @@ export interface LiveBroadcastPorts {
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
   readonly readSetup: (id: string) => Promise<LiveSetupView>;
-  readonly goLive: (id: string) => Promise<LiveSetupView>;
+  readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
+  readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly uploadFile: (id: string, path: string, body: ArrayBuffer) => Promise<void>;
+  readonly startCapture: (input: {
+    stream: MediaStream;
+    upload: (path: string, body: ArrayBuffer) => Promise<void>;
+  }) => Promise<LiveCaptureSession>;
   readonly copyAddress?: (address: string) => Promise<boolean>;
 }
 
 export interface LiveBroadcastFlowProps {
   readonly ports: LiveBroadcastPorts;
   readonly onClose: () => void;
-  readonly onGoLive?: (setup: LiveSetupView) => void;
+  readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
 }
@@ -54,6 +66,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
   const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
+  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
+  const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [flipping, setFlipping] = createSignal(false);
@@ -99,9 +113,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
-  const phase = () => setup()?.phase ?? "preview";
-  const paying = () => setup() !== null && phase() !== "ready";
-  const close = () => props.onClose();
+  const phase = () => {
+    const current = broadcast();
+    if (current?.state === "live") return "broadcasting" as const;
+    if (current?.state === "ended") return "ended" as const;
+    return setup()?.phase ?? "preview";
+  };
+  const paying = () => setup() !== null && !broadcast() && phase() !== "ready";
+  const postHref = (current: LiveBroadcastView) => `/#song-${current.postId}`;
+  const close = () => {
+    if (broadcast()?.state === "live") {
+      void endLive();
+      return;
+    }
+    props.onClose();
+  };
   const continueToFunding = async () => {
     if (busy() || !title().trim()) return;
     setBusy(true);
@@ -143,13 +169,51 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const goLive = async () => {
     const current = setup();
-    if (!current || current.phase !== "ready" || busy()) return;
+    const currentStream = stream();
+    if (!current || current.phase !== "ready" || !currentStream || busy()) return;
     setBusy(true);
+    setError("");
     try {
-      const confirmed = await props.ports.goLive(current.id);
-      props.onGoLive?.(confirmed);
+      const started = await props.ports.goLive(current.id);
+      let session: LiveCaptureSession;
+      try {
+        session = await props.ports.startCapture({
+          stream: currentStream,
+          upload: (path, body) => props.ports.uploadFile(started.broadcast.id, path, body),
+        });
+      } catch (captureError) {
+        await props.ports.endBroadcast(started.broadcast.id).catch(() => undefined);
+        throw captureError;
+      }
+      session.error.catch(() => {
+        if (!disposed) setError("The live upload stopped. End the live and try again.");
+      });
+      setCapture(session);
+      setBroadcast(started.broadcast);
+      setSetup(started.setup);
+      props.onGoLive?.(started.broadcast);
     } catch {
       setError("The live could not be started safely.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const endLive = async () => {
+    const current = broadcast();
+    if (!current || current.state !== "live" || busy()) return;
+    setBusy(true);
+    setError("");
+    let incomplete = false;
+    try {
+      await capture()?.stop().catch(() => {
+        incomplete = true;
+      });
+      const ended = await props.ports.endBroadcast(current.id);
+      setBroadcast(ended);
+      setCapture(null);
+      if (incomplete) setError("The end of the recording may be incomplete.");
+    } catch {
+      setError("The live could not be ended safely.");
     } finally {
       setBusy(false);
     }
@@ -304,6 +368,61 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       Go live
     </Button>
   );
+  const copyPostLink = async (current: LiveBroadcastView) => {
+    const href = new URL(postHref(current), location.origin).href;
+    const copiedValue = props.ports.copyAddress
+      ? await props.ports.copyAddress(href)
+      : await navigator.clipboard.writeText(href).then(() => true, () => false);
+    setCopied(copiedValue);
+    if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
+  };
+  const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
+    <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
+      <div class="flex items-center gap-2">
+        <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
+        <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
+      </div>
+      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+        Signed-out viewers can watch at this post link while you are live.
+      </Type>
+      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm">
+        {postHref(current)}
+      </code>
+      <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
+        {copied() ? "Copied" : "Copy post link"}
+      </Button>
+      <Button
+        class="h-12 w-full rounded-xl"
+        disabled={busy()}
+        loading={busy()}
+        onClick={() => void endLive()}
+        type="button"
+      >
+        End live
+      </Button>
+    </section>
+  );
+  const endedControls = (current: LiveBroadcastView, mobile: boolean) => (
+    <section aria-label="Live ended" class="grid gap-3" data-live-ended>
+      <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">Live ended</Type>
+      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+        The same post link now opens the replay while it remains available.
+      </Type>
+      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm underline" href={postHref(current)}>
+        {postHref(current)}
+      </a>
+      <Button class="h-12 w-full rounded-xl" onClick={props.onClose} type="button">
+        Done
+      </Button>
+    </section>
+  );
+  const broadcastControls = (mobile: boolean) => {
+    const current = broadcast();
+    if (!current) return null;
+    return current.state === "live"
+      ? broadcastingControls(current, mobile)
+      : endedControls(current, mobile);
+  };
 
   const mobileSurface = () => (
     <section
@@ -340,16 +459,18 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         when={setup() && paying() ? setup() : undefined}
         fallback={
           <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-            {titleField(true)}
-            <Show when={setup()?.phase === "ready" ? setup() : undefined}>
-              {(current) => storageReady(current())}
-            </Show>
-            {addCause()}
-            <Show
-              when={setup()?.phase === "ready"}
-              fallback={continueAction(true)}
-            >
-              {goLiveAction(true)}
+            <Show when={!broadcast()} fallback={broadcastControls(true)}>
+              {titleField(true)}
+              <Show when={setup()?.phase === "ready" ? setup() : undefined}>
+                {(current) => storageReady(current())}
+              </Show>
+              {addCause()}
+              <Show
+                when={setup()?.phase === "ready"}
+                fallback={continueAction(true)}
+              >
+                {goLiveAction(true)}
+              </Show>
             </Show>
           </div>
         }
@@ -384,35 +505,45 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </header>
       <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
       <Show
-        when={setup()}
+        when={!broadcast()}
         fallback={
-          <>
+          <div class="grid gap-5">
             {desktopCamera()}
-            {titleField()}
-            {addCause()}
-            <div class="flex justify-end border-t border-border-soft pt-4">
-              {continueAction(false)}
-            </div>
-          </>
+            {broadcastControls(false)}
+          </div>
         }
       >
-        {(current) => (
-          <Show
-            when={current().phase === "ready"}
-            fallback={payment(current(), false)}
+        <Show
+            when={setup()}
+            fallback={
+              <>
+                {desktopCamera()}
+                {titleField()}
+                {addCause()}
+                <div class="flex justify-end border-t border-border-soft pt-4">
+                  {continueAction(false)}
+                </div>
+              </>
+            }
           >
-            <div class="grid gap-5">
-              {desktopCamera()}
-              {titleField()}
-              {storageReady(current())}
-              {addCause()}
-              <div class="flex justify-end border-t border-border-soft pt-4">
-                {goLiveAction(false)}
-              </div>
-            </div>
+            {(current) => (
+              <Show
+                when={current().phase === "ready"}
+                fallback={payment(current(), false)}
+              >
+                <div class="grid gap-5">
+                  {desktopCamera()}
+                  {titleField()}
+                  {storageReady(current())}
+                  {addCause()}
+                  <div class="flex justify-end border-t border-border-soft pt-4">
+                    {goLiveAction(false)}
+                  </div>
+                </div>
+              </Show>
+            )}
           </Show>
-        )}
-      </Show>
+        </Show>
     </section>
   );
 

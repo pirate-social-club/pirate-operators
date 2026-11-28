@@ -16,6 +16,7 @@ import {
 import { mediaClient } from "./client.ts";
 import { liveClient } from "./live-client.ts";
 import { LiveBroadcastFlow } from "./live-broadcast.tsx";
+import { startLiveCapture } from "./live-capture.ts";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
@@ -282,6 +283,7 @@ function CommunityHostView(
       owner.assert();
       return owner.current.session.csrf;
     }),
+    startCapture: startLiveCapture,
   });
   const close = (open: boolean) => {
     const current = lease.active();
@@ -329,7 +331,6 @@ function CommunityHostView(
       >
         <LiveBroadcastFlow
           onClose={() => setLiveOpen(false)}
-          onGoLive={() => setLiveOpen(false)}
           ports={livePorts()}
         />
       </Show>

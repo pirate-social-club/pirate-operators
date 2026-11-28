@@ -1,0 +1,219 @@
+import Hls from "hls.js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { Button, IconArrowLeft, Type } from "../design-system.ts";
+import type { LiveBroadcastView } from "../../../../packages/community/live.ts";
+import { readPublicLiveBroadcast } from "./live-client.ts";
+
+interface WatchMeasurements {
+  readonly firstPictureMs?: number;
+  readonly cameraDelayMs?: number;
+  readonly stalls: number;
+}
+
+/** Signed-out public live/replay player for one community post URL. The same
+ * metadata endpoint describes the live state and the post-End replay state. */
+export function LiveWatchPage(props: {
+  readonly postId: string;
+  readonly onBack?: () => void;
+}) {
+  const openedAtMs = Date.now();
+  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
+  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired">("loading");
+  const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
+  const [muted, setMuted] = createSignal(true);
+  let video: HTMLVideoElement | undefined;
+  let hls: Hls | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let frameCallback = 0;
+  let attachAttempt = 0;
+  let disposed = false;
+
+  void readPublicLiveBroadcast(props.postId).then((current) => {
+    if (disposed) return;
+    setBroadcast(current);
+    setState(
+      current.state === "ended" && Date.now() >= current.replayUntilMs
+        ? "expired"
+        : "ready",
+    );
+  }).catch(() => {
+    if (!disposed) setState("unavailable");
+  });
+
+  const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number }) => {
+    const merged = { ...measurements(), ...next };
+    setMeasurements(merged);
+    (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements = {
+      postId: props.postId,
+      openedAtMs,
+      ...merged,
+    };
+  };
+  const measureFrame = () => {
+    if (disposed || !video) return;
+    const nowMs = Date.now();
+    const current = measurements();
+    const next: { firstPictureMs?: number; cameraDelayMs?: number } = {};
+    if (current.firstPictureMs === undefined && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)
+      next.firstPictureMs = nowMs - openedAtMs;
+    const playingDate = hls?.playingDate;
+    if (playingDate) next.cameraDelayMs = Math.max(0, nowMs - playingDate.getTime());
+    if (Object.keys(next).length) publishMeasurements(next);
+    if ("requestVideoFrameCallback" in video) {
+      frameCallback = video.requestVideoFrameCallback(() => measureFrame());
+    }
+  };
+  const clearPlayer = () => {
+    if (video && "cancelVideoFrameCallback" in video && frameCallback)
+      video.cancelVideoFrameCallback(frameCallback);
+    frameCallback = 0;
+    hls?.destroy();
+    hls = undefined;
+  };
+  const attach = (current: LiveBroadcastView) => {
+    if (!video || disposed || state() !== "ready") return;
+    clearPlayer();
+    attachAttempt += 1;
+    const source = `/api/public/live/${props.postId}/${current.playlistPath}`;
+    if (Hls.isSupported()) {
+      const player = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        backBufferLength: 90,
+        liveSyncDurationCount: 2,
+      });
+      hls = player;
+      player.on(Hls.Events.ERROR, (_event, data) => {
+        const retriablePlaylist =
+          attachAttempt < 30 &&
+          ["manifestLoadError", "manifestLoadTimeOut", "levelLoadError", "levelLoadTimeOut"].includes(data.details);
+        if (retriablePlaylist && !disposed) {
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => attach(current), 750);
+          return;
+        }
+        if (data.fatal && !disposed) setState("unavailable");
+      });
+      player.on(Hls.Events.FRAG_BUFFERED, () => measureFrame());
+      player.loadSource(source);
+      player.attachMedia(video);
+      return;
+    }
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = source;
+      void video.play().catch(() => undefined);
+      video.addEventListener("loadeddata", () => measureFrame(), { once: true });
+      return;
+    }
+    setState("unavailable");
+  };
+  createEffect(
+    () => [broadcast(), state()] as const,
+    ([current, currentState]) => {
+      if (current && currentState === "ready") attach(current);
+    },
+  );
+  onCleanup(() => {
+    disposed = true;
+    clearTimeout(retryTimer);
+    clearPlayer();
+  });
+  const waitingCopy = (current: LiveBroadcastView) =>
+    current.state === "live"
+      ? "Preparing live video"
+      : "Preparing recording";
+  return (
+    <main
+      class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
+      data-live-watch
+      data-live-watch-state={state()}
+      data-live-broadcast-state={broadcast()?.state ?? "loading"}
+      data-first-picture-ms={measurements().firstPictureMs}
+      data-camera-delay-ms={measurements().cameraDelayMs}
+      data-stall-count={measurements().stalls}
+    >
+      <header class="z-10 flex h-14 items-center gap-2 bg-gradient-to-b from-black/80 to-transparent px-3">
+        <Button
+          aria-label="Back"
+          class="size-10 rounded-full p-0 text-white hover:bg-white/10"
+          onClick={props.onBack ?? (() => history.back())}
+          type="button"
+          variant="ghost"
+        >
+          <IconArrowLeft class="size-5" />
+        </Button>
+        <div class="min-w-0 flex-1">
+          <Type as="h1" class="truncate text-white" variant="body-strong">
+            {broadcast()?.title ?? "Live"}
+          </Type>
+        </div>
+        <Show when={broadcast()?.state === "live"}>
+          <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
+            <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
+          </div>
+        </Show>
+      </header>
+      <Show
+        when={state() === "ready" && broadcast() ? broadcast() : undefined}
+        fallback={
+          <section class="grid place-items-center p-6 text-center">
+            <div class="grid max-w-sm justify-items-center gap-4">
+              <Show when={state() === "loading"}>
+                <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
+                <Type as="p" variant="body">Loading live post</Type>
+              </Show>
+              <Show when={state() === "expired"}>
+                <Type as="h2" variant="h2">Replay unavailable</Type>
+                <Type as="p" variant="caption">This replay is no longer offered. Copies viewers already made are not controlled by the community.</Type>
+              </Show>
+              <Show when={state() === "unavailable"}>
+                <Type as="h2" variant="h2">Live post unavailable</Type>
+                <Type as="p" variant="caption">This post could not be loaded here.</Type>
+              </Show>
+            </div>
+          </section>
+        }
+      >
+        {(current) => (
+          <section class="relative min-h-0" aria-label={current().state === "live" ? "Watch live" : "Watch replay"}>
+            <video
+              autoplay
+              class="h-full w-full object-contain"
+              controls
+              muted={muted()}
+              playsinline
+              ref={(element) => {
+                video = element;
+                element.addEventListener("waiting", () =>
+                  publishMeasurements({ stalls: measurements().stalls + 1 })
+                );
+              }}
+            />
+            <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
+              <Show when={measurements().firstPictureMs === undefined}>
+                <div class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur">
+                  <span class="size-8 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
+                  <Type as="p" class="text-white" variant="body">{waitingCopy(current())}</Type>
+                </div>
+              </Show>
+            </div>
+            <div class="absolute bottom-4 right-4 flex gap-2">
+              <Button
+                class="rounded-full bg-black/60 text-white hover:bg-black/80"
+                onClick={() => {
+                  setMuted(!muted());
+                  if (video) video.muted = !muted();
+                  void video?.play().catch(() => undefined);
+                }}
+                type="button"
+                variant="ghost"
+              >
+                {muted() ? "Unmute" : "Mute"}
+              </Button>
+            </div>
+          </section>
+        )}
+      </Show>
+    </main>
+  );
+}
