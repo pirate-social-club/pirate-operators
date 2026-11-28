@@ -16,6 +16,7 @@ import {
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import { ownerOnly } from "../packages/community/owner-policy.ts";
+import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
 interface LiveEnv {
   DB: D1Database;
@@ -27,6 +28,7 @@ interface LiveAuthorityRuntime {
   readonly ports: {
     readonly ownerAuthorization?: unknown;
     readonly ownerVerification?: OwnerVerification;
+    readonly liveTransport?: LiveMediaTransport;
   };
 }
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
@@ -247,6 +249,8 @@ export async function communityLiveApi(
     return null;
   insist(!url.search, "invalid_request", 400);
   const nowMs = Date.now();
+  const liveRuntime = await authority();
+  const transport = liveRuntime.ports.liveTransport;
 
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
@@ -268,13 +272,22 @@ export async function communityLiveApi(
     const path = publicLive[2]!;
     insist(validFileName(path), "invalid_request", 400);
     insist(!publicExpiryReply(stored, nowMs), "live_replay_expired", 410);
-    const objectKey = broadcastFileKey(context.communityId, stored.id, path);
-    const media = await env.MEDIA.get(objectKey);
-    insist(media, "live_media_not_found", 404);
     const headers = new Headers({
       "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
       "content-type": contentType(path),
     });
+    if (transport) {
+      const bytes = path.endsWith(".m3u8")
+        ? await transport.readPlaylist(stored)
+        : await transport.readMedia(stored, path);
+      insist(bytes, "live_media_not_found", 404);
+      const bodyBytes = new Uint8Array(bytes.byteLength);
+      bodyBytes.set(bytes);
+      return new Response(request.method === "HEAD" ? null : bodyBytes, { headers });
+    }
+    const objectKey = broadcastFileKey(context.communityId, stored.id, path);
+    const media = await env.MEDIA.get(objectKey);
+    insist(media, "live_media_not_found", 404);
     if (media.etag) headers.set("etag", media.etag);
     return new Response(request.method === "HEAD" ? null : media.body, { headers });
   }
@@ -361,7 +374,7 @@ export async function communityLiveApi(
       state: "live",
       startedAtMs: nowMs,
       replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
-      playlistPath: "master.m3u8",
+      playlistPath: "live.m3u8",
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
@@ -395,15 +408,24 @@ export async function communityLiveApi(
     await env.MEDIA.put(broadcastFileKey(context.communityId, id, path), body, {
       httpMetadata: { contentType: contentType(path) },
     });
+    if (transport)
+      await transport.accept({
+        broadcast: stored,
+        path,
+        bytes: new Uint8Array(body),
+        contentType: contentType(path),
+      });
     return reply({ stored: true }, 201);
   }
   if (!broadcastItem![2]) {
     insist(read, "method_not_allowed", 405);
-    return reply({ broadcast: stored });
+    const publication = transport ? await transport.status(stored) : localPublication();
+    return reply({ broadcast: { ...stored, publication } });
   }
   insist(request.method === "POST", "method_not_allowed", 405);
   exact(await jsonBody(request), []);
   if (stored.state === "ended") return reply({ broadcast: stored });
+  if (transport) await transport.drain(stored);
   const ended: StoredLiveBroadcast = {
     ...stored,
     state: "ended",
@@ -411,5 +433,6 @@ export async function communityLiveApi(
     updatedAtMs: nowMs,
   };
   await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
-  return reply({ broadcast: ended });
+  const publication = transport ? await transport.status(ended) : localPublication();
+  return reply({ broadcast: { ...ended, publication } });
 }

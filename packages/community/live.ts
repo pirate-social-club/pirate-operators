@@ -30,6 +30,19 @@ export interface LiveSetupReadResponse {
   readonly setup: LiveSetupView;
 }
 
+export interface LivePublicationView {
+  readonly mode: "local-service" | "swarm";
+  readonly playback: "service" | "direct-gateway";
+  readonly pendingFiles: number;
+  readonly activeUploads: number;
+  readonly pendingPlaylistUpdates: number;
+  readonly confirmedFiles: number;
+  readonly confirmedPlaylistUpdates: number;
+  readonly confirmedBytes: number;
+  readonly failedFiles: number;
+  readonly lastError?: string;
+}
+
 export const LIVE_BROADCAST_VERSION = "pirate.community-live-broadcast/1" as const;
 export type LiveBroadcastState = "live" | "ended";
 export interface LiveBroadcastView {
@@ -46,7 +59,8 @@ export interface LiveBroadcastView {
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
-  readonly playlistPath: "master.m3u8";
+  readonly playlistPath: "live.m3u8";
+  readonly publication?: LivePublicationView;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
 }

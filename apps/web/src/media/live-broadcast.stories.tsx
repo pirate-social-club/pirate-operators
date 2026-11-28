@@ -38,7 +38,7 @@ function broadcastFor(setup: LiveSetupView): LiveBroadcastView {
     state: "live",
     startedAtMs: createdAt,
     replayUntilMs: createdAt + 72 * 60 * 60 * 1000,
-    playlistPath: "master.m3u8",
+    playlistPath: "live.m3u8",
     createdAtMs: createdAt,
     updatedAtMs: createdAt,
   };

@@ -1,6 +1,7 @@
 // Local live-demo composition: the real community handlers, migrations, D1,
 // R2, cookies, CSRF and SIWE verification. Publication indexing is empty and
 // funding remains the explicit fixture; no chain, provider or funded effect.
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:https";
 import { X509Certificate, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,7 @@ import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { communityFetch, type CommunityDependencies } from "../services/community-application.ts";
+import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { verifyLoginOffline } from "./login-verifier.ts";
 import { communityRuntime } from "../test/community-runtime.ts";
 import { configuration as baselineConfiguration, publisher } from "../test/fixtures/release-admission.ts";
@@ -142,7 +144,65 @@ const assets = {
     }
   },
 };
+async function swarmApiFixture() {
+  const uploads = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>();
+  const fixture = createHttpServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => {
+      const url = new URL(request.url ?? "/", "http://swarm.fixture"), body = Buffer.concat(chunks);
+      response.setHeader("access-control-allow-origin", "*");
+      if (request.method === "POST" && url.pathname === "/bzz") {
+        const reference = createHash("sha256").update(body).digest("hex");
+        uploads.set(reference, body);
+        response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
+        const data = uploads.get(url.pathname.split("/")[2]!);
+        response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+        return;
+      }
+      if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
+        const owner = url.pathname.split("/")[2]!, prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
+        feeds.set(owner, { payload: body.subarray(8), index });
+        response.writeHead(201, { "content-type": "application/json" })
+          .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+        const feed = feeds.get(url.pathname.split("/")[2]!);
+        if (!feed) {
+          response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
+          return;
+        }
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
+          "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
+        }).end(feed.payload);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+  });
+  fixture.listen(0, "127.0.0.1");
+  await once(fixture, "listening");
+  const address = fixture.address();
+  if (!address || typeof address === "string") throw new Error("Missing Swarm fixture listener");
+  return { fixture, url: `http://127.0.0.1:${address.port}` };
+}
 const runtime = await communityRuntime({ profiles: true });
+const swarmFixture = process.env.PIRATE_LIVE_SWARM_FIXTURE === "1" ? await swarmApiFixture() : null;
+const swarmEnvironment = swarmFixture ? {
+  ...process.env,
+  LIVE_SWARM_NODE_URL: swarmFixture.url,
+  LIVE_SWARM_GATEWAY_URL: swarmFixture.url,
+  LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+  LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+} : process.env;
+const swarm = swarmConfiguration(swarmEnvironment);
+const liveTransport = swarm ? createSwarmLiveTransport(runtime.media, swarm) : undefined;
 const dependencies: CommunityDependencies = {
   configuration: async () => configuration,
   freshConfiguration: async () => configuration,
@@ -151,6 +211,7 @@ const dependencies: CommunityDependencies = {
   releaseRuntime: () => ({
     release: { ownerGrant: { ownerWallet } },
     ownerAuthorization,
+    liveTransport,
     checkServices: async () => undefined,
   }) as never,
   publicReads: {
@@ -168,6 +229,7 @@ const env = {
   APPLICATION_PROFILE_HASH: `0x${"33".repeat(32)}`,
   COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+  ...(swarm?.gatewayUrl ? { LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl } : {}),
 } as never;
 server.on("request", (incoming, outgoing) => {
   void (async () => {
@@ -196,10 +258,11 @@ const pin = createHash("sha256").update(spki).digest("base64");
 console.log(`local TLS public key pin: ${pin}`);
 console.log(`local live demo ready: ${canonicalOrigin}/`);
 console.log(`owner wallet admitted for this run: ${ownerWallet}`);
-console.log("transport: local service-object HLS/CMAF; funding: local fixture");
+console.log(`transport: ${liveTransport ? "Swarm feed plus immutable gateway media" : "local service-object HLS/CMAF"}; funding: local fixture`);
+if (swarm) console.log(`swarm node: ${swarm.nodeUrl}; gateway: ${swarm.gatewayUrl}${swarmFixture ? " (local API fixture, not a Bee node)" : ""}`);
 if (!process.env.PIRATE_LIVE_DEMO_CERT) {
   console.log("Open this run in an isolated Chromium profile, or supply a trusted local certificate with PIRATE_LIVE_DEMO_CERT and PIRATE_LIVE_DEMO_KEY:");
   console.log(`chromium --user-data-dir="$(mktemp -d)" --ignore-certificate-errors-spki-list="${pin}" "${canonicalOrigin}/"`);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => server.close(async () => { await runtime.dispose(); process.exit(0); }));
+  process.once(signal, () => server.close(async () => { swarmFixture?.fixture.close(); await runtime.dispose(); process.exit(0); }));

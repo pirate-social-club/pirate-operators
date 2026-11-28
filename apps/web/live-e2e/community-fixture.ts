@@ -135,7 +135,7 @@ function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
     startedAtMs: broadcast.startedAtMs,
     ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
     replayUntilMs: broadcast.replayUntilMs,
-    playlistPath: "master.m3u8",
+    playlistPath: "live.m3u8",
     createdAtMs: broadcast.startedAtMs,
     updatedAtMs: broadcast.endedAtMs ?? broadcast.startedAtMs,
   };

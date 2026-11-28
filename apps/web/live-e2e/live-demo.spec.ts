@@ -11,7 +11,7 @@ test("owner broadcasts through the local community service and the public feed l
   const publisher = privateKeyToAccount(generatePrivateKey());
   const server = spawn(process.execPath, ["harness/live-demo.ts"], {
     cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-    env: { ...process.env, PIRATE_LIVE_OWNER_ADDRESS: publisher.address, PIRATE_LIVE_DEMO_PORT: "0" },
+    env: { ...process.env, PIRATE_LIVE_OWNER_ADDRESS: publisher.address, PIRATE_LIVE_DEMO_PORT: "0", PIRATE_LIVE_SWARM_FIXTURE: "1" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   let browser: Browser | undefined;
@@ -72,6 +72,8 @@ test("owner broadcasts through the local community service and the public feed l
     await expect(card).toBeVisible();
     expect(new URL((await card.getAttribute("href"))!, origin).href).toBe(postUrl);
     await card.click();
+    const viewerRequests: string[] = [];
+    viewer.on("request", req => { try { viewerRequests.push(new URL(req.url()).pathname); } catch { /* blob and data object URLs are not gateway media */ } });
     const watch = viewer.locator("[data-live-watch]");
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
     await expect(viewer.getByRole("button", { name: "Sign in" })).toHaveCount(0);
@@ -85,6 +87,7 @@ test("owner broadcasts through the local community service and the public feed l
     }));
     expect(decoded.frames).toBeGreaterThan(0);
     expect(decoded.audioBytes).toBeGreaterThan(0);
+    expect(viewerRequests.some(path => path.startsWith("/bzz/"))).toBe(true);
     const playbackElement = await video.elementHandle();
     await page.getByRole("button", { name: "End live", exact: true }).click();
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
@@ -123,7 +126,7 @@ test("owner broadcasts through the local community service and the public feed l
     expect(await guest.cookies()).toHaveLength(0);
     await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify({
       origin, postUrl, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
-      funding: "local fixture", storage: "local D1/R2", signIn: "signed SIWE fixture wallet",
+      funding: "local fixture", storage: "local D1/R2 publication journal plus explicit local Swarm API fixture", signIn: "signed SIWE fixture wallet",
       capture, decoded, timeBeforeEnd, liveMeasurements, seek, replayOpenedWithoutFeed: true, finalState: post.state,
     }, null, 2));
     await Promise.all([host.close(), guest.close()]);
