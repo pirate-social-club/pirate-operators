@@ -68,6 +68,7 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
+import { communityLiveApi } from "./community-live.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -749,6 +750,8 @@ async function communityFetchBusiness(
         ),
       );
     }
+    const live = await communityLiveApi(request, env, context, reply);
+    if (live) return live;
     const release = await communityReleaseApi(
       request,
       env,

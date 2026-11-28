@@ -1,4 +1,4 @@
-import { onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -14,6 +14,8 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
+import { liveClient } from "./live-client.ts";
+import { LiveBroadcastFlow } from "./live-broadcast.tsx";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
@@ -264,6 +266,23 @@ function CommunityHostView(
       />
     ),
   };
+  const [liveOpen, setLiveOpen] = createSignal(false);
+  const livePorts = () => ({
+    openPreview: () =>
+      navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
+        },
+        audio: true,
+      }),
+    ...liveClient(() => {
+      owner.assert();
+      return owner.current.session.csrf;
+    }),
+  });
   const close = (open: boolean) => {
     const current = lease.active();
     if (!open) lease.close();
@@ -271,6 +290,20 @@ function CommunityHostView(
   };
   return (
     <>
+      <Show
+        when={liveOpen()}
+        fallback={
+          <>
+            <div class="mb-4 flex justify-end">
+              <Button
+                disabled={!capability().allowed}
+                onClick={() => setLiveOpen(true)}
+                type="button"
+                variant="outline"
+              >
+                Live
+              </Button>
+            </div>
       <CommunityPostComposer
         open={props.open}
         onOpenChange={close}
@@ -291,6 +324,15 @@ function CommunityHostView(
           if (current) props.onOpenChange(false);
         }}
       />
+          </>
+        }
+      >
+        <LiveBroadcastFlow
+          onClose={() => setLiveOpen(false)}
+          onGoLive={() => setLiveOpen(false)}
+          ports={livePorts()}
+        />
+      </Show>
       <FormNote>
         Text, images, collaborator splits and public video posting are
         unavailable here.
