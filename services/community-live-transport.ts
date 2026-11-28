@@ -14,6 +14,7 @@ export interface LiveMediaTransport {
   readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
   status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
   drain(broadcast: LiveBroadcastView): Promise<void>;
+  finalize(broadcast: LiveBroadcastView): Promise<void>;
 }
 export function localPublication(): LivePublicationView {
   return {

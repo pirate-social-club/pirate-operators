@@ -15,8 +15,9 @@ import { directoryV3Build } from "../packages/community/web2-directory.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
+import { ownerGrantDigest, type OwnerBudgetGrant } from "../packages/release/owner-grant.ts";
 import { communityFetch, type CommunityDependencies } from "../services/community-application.ts";
-import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import { swarmConfiguration } from "../services/community-live-swarm.ts";
 import { verifyLoginOffline } from "./login-verifier.ts";
 import { communityRuntime } from "../test/community-runtime.ts";
 import { configuration as baselineConfiguration, publisher } from "../test/fixtures/release-admission.ts";
@@ -83,6 +84,29 @@ const ownerAuthorization = {
   authorization: authorizationBody,
   signature: await ownerController.signMessage({ message: { raw: hashJson(authorizationBody) as Hex } }),
 };
+const ownerGrantBody = {
+  schema: "pirate.owner-publishing-grant/1" as const,
+  sha256: `0x${"00".repeat(32)}`,
+  communityId: configuration.communityId,
+  communityOrigin: canonicalOrigin,
+  ownerWallet,
+  policy: configuration.policies.admission,
+  destination: {
+    chainId: configuration.chainId,
+    postsContract: configuration.postsContract,
+    publisher: configuration.publisher,
+  },
+  validFrom: authorizationBody.validFrom,
+  expiresAt: authorizationBody.expiresAt,
+  limits: {
+    songs: 1,
+    pinAdds: 1,
+    pinBytes: "1",
+    recognitionRequests: 1,
+    postFeeWei: "1",
+  },
+};
+const ownerGrant: OwnerBudgetGrant = { ...ownerGrantBody, sha256: ownerGrantDigest(ownerGrantBody as OwnerBudgetGrant) };
 const postsCode = "0x1234" as Hex;
 const runtimeCodeHash = keccak256(postsCode);
 const deployment = {
@@ -145,7 +169,7 @@ const assets = {
   },
 };
 async function swarmApiFixture() {
-  const uploads = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>();
+  const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>();
   const fixture = createHttpServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
@@ -164,10 +188,21 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
-        const owner = url.pathname.split("/")[2]!, prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
+        const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
+          signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
+        const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
         feeds.set(owner, { payload: body.subarray(8), index });
+        if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
+          const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
+          socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
+        }
         response.writeHead(201, { "content-type": "application/json" })
           .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
+        const data = socChunks.get(url.pathname.split("/")[2]!);
+        response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
         return;
       }
       if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
@@ -202,18 +237,11 @@ const swarmEnvironment = swarmFixture ? {
   LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
 } : process.env;
 const swarm = swarmConfiguration(swarmEnvironment);
-const liveTransport = swarm ? createSwarmLiveTransport(runtime.media, swarm) : undefined;
 const dependencies: CommunityDependencies = {
   configuration: async () => configuration,
   freshConfiguration: async () => configuration,
   verifyLogin: verifyLoginOffline,
   creatorHealth: async () => false,
-  releaseRuntime: () => ({
-    release: { ownerGrant: { ownerWallet } },
-    ownerAuthorization,
-    liveTransport,
-    checkServices: async () => undefined,
-  }) as never,
   publicReads: {
     client: emptyChainClient,
     profile: { address: configuration.postsContract, runtimeCodeHash, deploymentBlock: 0n },
@@ -228,8 +256,26 @@ const env = {
   PLAN_ID: deployment.planId,
   APPLICATION_PROFILE_HASH: `0x${"33".repeat(32)}`,
   COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+  MANAGED_PROFILE_HASH: "local-live-managed-fixture",
+  MANAGED_RELEASE_SERVICE: {
+    fetch: async (request: Request) => {
+      if (new URL(request.url).pathname === "/health")
+        return Response.json({
+          profileHash: "local-live-managed-fixture",
+          ownerRelease: { configured: true, grantSha256: ownerGrant.sha256 },
+        });
+      return Response.json({ error: "managed_fixture_route_unavailable" }, { status: 404 });
+    },
+  },
+  OWNER_GRANT_JSON: JSON.stringify(ownerGrant),
+  OWNER_AUTHORIZATION_JSON: JSON.stringify(ownerAuthorization),
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
-  ...(swarm?.gatewayUrl ? { LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl } : {}),
+  ...(swarm ? {
+    LIVE_SWARM_NODE_URL: swarm.nodeUrl,
+    LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl,
+    LIVE_SWARM_POSTAGE_BATCH_ID: swarm.postageBatchId,
+    LIVE_SWARM_FEED_PRIVATE_KEY: swarm.feedPrivateKey,
+  } : {}),
 } as never;
 server.on("request", (incoming, outgoing) => {
   void (async () => {
@@ -258,7 +304,7 @@ const pin = createHash("sha256").update(spki).digest("base64");
 console.log(`local TLS public key pin: ${pin}`);
 console.log(`local live demo ready: ${canonicalOrigin}/`);
 console.log(`owner wallet admitted for this run: ${ownerWallet}`);
-console.log(`transport: ${liveTransport ? "Swarm feed plus immutable gateway media" : "local service-object HLS/CMAF"}; funding: local fixture`);
+console.log(`transport: ${swarm ? "Swarm feed plus immutable gateway media" : "local service-object HLS/CMAF"}; funding: local fixture`);
 if (swarm) console.log(`swarm node: ${swarm.nodeUrl}; gateway: ${swarm.gatewayUrl}${swarmFixture ? " (local API fixture, not a Bee node)" : ""}`);
 if (!process.env.PIRATE_LIVE_DEMO_CERT) {
   console.log("Open this run in an isolated Chromium profile, or supply a trusted local certificate with PIRATE_LIVE_DEMO_CERT and PIRATE_LIVE_DEMO_KEY:");

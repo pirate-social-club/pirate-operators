@@ -333,7 +333,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       class={`flex items-center justify-center ${mobile ? "h-full px-2 pb-14 pt-22" : "min-h-64"}`}
     >
       <div aria-live="polite" class="grid justify-items-center gap-5 text-center">
-        <span class="size-12 animate-spin rounded-full border-[3px] border-[#333333] border-t-[#dcdde0]" aria-hidden="true" />
+        <span class="size-12 animate-spin rounded-full border-[3px] border-neutral-700 border-t-neutral-200" aria-hidden="true" />
         <div class="grid justify-items-center gap-3">
           <Type as="h3" class="text-2xl font-semibold tracking-tight" variant="h3">
             {current.phase === "confirming" ? "Confirming payment" : "Preparing your live"}
@@ -438,7 +438,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       data-live-phase={phase()}
     >
       <Show when={!paying()}>
-        <div class="absolute inset-0 bg-[#111417]" aria-hidden="true" />
+        <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
         <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
         <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       </Show>
@@ -491,7 +491,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
 
   const desktopCamera = () => (
-    <div class="relative aspect-video overflow-hidden rounded-xl bg-[#111417]">
+    <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
       <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
       <div class="absolute right-3 top-3">{micButton(true)}</div>
     </div>

@@ -19,6 +19,7 @@ import {
 import { requireOwnerGrantScope } from "../packages/release/owner-release.ts";
 import { firstSong } from "./first-song-profile.ts";
 import { isWeb2Deployment, communityIpfsTransport, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
+import { configuredSwarmLiveTransport } from "./community-live-swarm.ts";
 
 export interface FirstSongRuntimeEnv {
   DB: D1Database;
@@ -45,6 +46,10 @@ export interface FirstSongRuntimeEnv {
   /** Reviewed existing account fence; missing input fails closed for the new policy. */
   CATALOG_ACCOUNT_FENCE?: (accountId:string,wallet:string,authorId:string)=>Promise<void>;
   CATALOG_TRANSPORT?: (request:Request)=>Promise<Response>;
+  LIVE_SWARM_NODE_URL?: string;
+  LIVE_SWARM_GATEWAY_URL?: string;
+  LIVE_SWARM_POSTAGE_BATCH_ID?: string;
+  LIVE_SWARM_FEED_PRIVATE_KEY?: string;
   /** Trusted service binding; the configured managed origin remains the request scope. */
   MANAGED_RELEASE_SERVICE?: Fetcher;
 }
@@ -198,6 +203,7 @@ export function ownerSongRuntime(
       now: () => Math.floor(Date.now() / 1000),
       maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
     } : undefined,
+    liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {
       insist(await managedReady(grant!), "release_service_unavailable", 503);
     },

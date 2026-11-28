@@ -34,6 +34,15 @@ test("owner broadcasts through the local community service and the public feed l
     const guest = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await host.newPage();
     const viewer = await guest.newPage();
+    let broadcastId = "", endPublication: unknown;
+    page.on("response", response => {
+      void (async () => {
+        if (response.url().includes("/go-live"))
+          broadcastId = ((await response.json()) as { broadcast: { id: string } }).broadcast.id;
+        if (response.url().includes("/end"))
+          endPublication = ((await response.json()) as { broadcast: { publication?: unknown } }).broadcast.publication;
+      })().catch(() => undefined);
+    });
     page.setDefaultTimeout(12_000);
     viewer.setDefaultTimeout(12_000);
     const title = "Local community broadcast";
@@ -81,6 +90,11 @@ test("owner broadcasts through the local community service and the public feed l
     await expect.poll(() => video.evaluate(node => (node as HTMLVideoElement).currentTime), { timeout: 20_000 }).toBeGreaterThan(3);
     const timeBeforeEnd = await video.evaluate(node => (node as HTMLVideoElement).currentTime);
     const liveMeasurements = await watch.evaluate(node => ({ ...((node as HTMLElement).dataset) }));
+    expect(broadcastId).toMatch(/^[a-f0-9-]{36}$/);
+    const ownerBroadcast = await host.request.get(origin + `/api/live/broadcast/${broadcastId}`);
+    expect(ownerBroadcast.ok()).toBe(true);
+    const livePublication = ((await ownerBroadcast.json()) as { broadcast: { publication?: Record<string, unknown> } }).broadcast.publication;
+    expect(livePublication).toMatchObject({ mode: "swarm", playback: "direct-gateway" });
     const decoded = await video.evaluate((node: HTMLVideoElement) => ({
       frames: node.getVideoPlaybackQuality().totalVideoFrames,
       audioBytes: (node as HTMLVideoElement & { webkitAudioDecodedByteCount: number }).webkitAudioDecodedByteCount,
@@ -91,6 +105,7 @@ test("owner broadcasts through the local community service and the public feed l
     const playbackElement = await video.elementHandle();
     await page.getByRole("button", { name: "End live", exact: true }).click();
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
+    expect(endPublication).toMatchObject({ mode: "swarm", failedFiles: 0 });
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 8_000 });
     expect(await playbackElement!.evaluate(node => node === document.querySelector("video"))).toBe(true);
     expect(viewer.url()).toBe(postUrl);
@@ -127,7 +142,7 @@ test("owner broadcasts through the local community service and the public feed l
     await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify({
       origin, postUrl, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
       funding: "local fixture", storage: "local D1/R2 publication journal plus explicit local Swarm API fixture", signIn: "signed SIWE fixture wallet",
-      capture, decoded, timeBeforeEnd, liveMeasurements, seek, replayOpenedWithoutFeed: true, finalState: post.state,
+      capture, decoded, timeBeforeEnd, liveMeasurements, livePublication, endPublication, transportSelection: "normal community owner runtime", seek, replayOpenedWithoutFeed: true, finalState: post.state,
     }, null, 2));
     await Promise.all([host.close(), guest.close()]);
   } finally {

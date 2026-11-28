@@ -60,6 +60,9 @@ export interface LiveBroadcastView {
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
   readonly playlistPath: "live.m3u8";
+  /** Transport selected when this broadcast was created. Absence in pre-Swarm
+   * records is the original local service-object mode. */
+  readonly mediaTransport?: "local-service" | "swarm";
   readonly publication?: LivePublicationView;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;

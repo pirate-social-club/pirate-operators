@@ -127,7 +127,7 @@ function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast 
   )
     return null;
   const slug = value.slug ?? liveSlug(value.title, value.postId);
-  return { ...value, slug, postPath: livePostPath(slug) };
+  return { ...value, slug, postPath: livePostPath(slug), mediaTransport: value.mediaTransport ?? "local-service" };
 }
 function validFileName(value: string | undefined): value is string {
   return !!value && FILE_NAME.test(value) && value !== "." && value !== ".." && !value.includes("%");
@@ -172,6 +172,14 @@ function contentType(path: string) {
   if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
   if (path.endsWith(".m4s") || path.endsWith(".mp4")) return "video/mp4";
   return "application/octet-stream";
+}
+function broadcastTransport(
+  broadcast: StoredLiveBroadcast,
+  configured: LiveMediaTransport | undefined,
+) {
+  if (broadcast.mediaTransport !== "swarm") return null;
+  insist(configured, "live_swarm_transport_unavailable", 503);
+  return configured;
 }
 function publicBroadcast(row: StoredLiveBroadcast): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
@@ -250,7 +258,7 @@ export async function communityLiveApi(
   insist(!url.search, "invalid_request", 400);
   const nowMs = Date.now();
   const liveRuntime = await authority();
-  const transport = liveRuntime.ports.liveTransport;
+  const configuredTransport = liveRuntime.ports.liveTransport;
 
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
@@ -276,10 +284,11 @@ export async function communityLiveApi(
       "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
       "content-type": contentType(path),
     });
-    if (transport) {
+    const playbackTransport = broadcastTransport(stored, configuredTransport);
+    if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")
-        ? await transport.readPlaylist(stored)
-        : await transport.readMedia(stored, path);
+        ? await playbackTransport.readPlaylist(stored)
+        : await playbackTransport.readMedia(stored, path);
       insist(bytes, "live_media_not_found", 404);
       const bodyBytes = new Uint8Array(bytes.byteLength);
       bodyBytes.set(bytes);
@@ -375,6 +384,7 @@ export async function communityLiveApi(
       startedAtMs: nowMs,
       replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
+      mediaTransport: configuredTransport ? "swarm" : "local-service",
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
@@ -408,8 +418,9 @@ export async function communityLiveApi(
     await env.MEDIA.put(broadcastFileKey(context.communityId, id, path), body, {
       httpMetadata: { contentType: contentType(path) },
     });
-    if (transport)
-      await transport.accept({
+    const uploadTransport = broadcastTransport(stored, configuredTransport);
+    if (uploadTransport)
+      await uploadTransport.accept({
         broadcast: stored,
         path,
         bytes: new Uint8Array(body),
@@ -419,13 +430,15 @@ export async function communityLiveApi(
   }
   if (!broadcastItem![2]) {
     insist(read, "method_not_allowed", 405);
-    const publication = transport ? await transport.status(stored) : localPublication();
+    const readTransport = broadcastTransport(stored, configuredTransport);
+    const publication = readTransport ? await readTransport.status(stored) : localPublication();
     return reply({ broadcast: { ...stored, publication } });
   }
   insist(request.method === "POST", "method_not_allowed", 405);
   exact(await jsonBody(request), []);
   if (stored.state === "ended") return reply({ broadcast: stored });
-  if (transport) await transport.drain(stored);
+  const endTransport = broadcastTransport(stored, configuredTransport);
+  if (endTransport) await endTransport.finalize(stored);
   const ended: StoredLiveBroadcast = {
     ...stored,
     state: "ended",
@@ -433,6 +446,6 @@ export async function communityLiveApi(
     updatedAtMs: nowMs,
   };
   await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
-  const publication = transport ? await transport.status(ended) : localPublication();
+  const publication = endTransport ? await endTransport.status(ended) : localPublication();
   return reply({ broadcast: { ...ended, publication } });
 }
