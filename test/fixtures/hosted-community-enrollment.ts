@@ -147,8 +147,12 @@ function compile() {
   );
   return artifacts;
 }
-export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343 } = {}) {
+export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean } = {}) {
   const chainId = options.chainId ?? 31337,
+    // Explicit compatible fees keep the chain's real EIP-1559 validation active
+    // under the opt-in low-fee quote; viem's oracle-derived tip would exceed the
+    // low base fee cap. Unset otherwise so default consumers are unchanged.
+    adminFees = options.lowFeeQuote ? { maxFeePerGas: 30000000n, maxPriorityFeePerGas: 1000000n } : {},
     fixtureChain = { ...foundry, id: chainId };
   const compiled = compile(),
     portReservation = createServer();
@@ -173,14 +177,13 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       "1",
       "--max-persisted-states",
       "10000",
-      // The signed runtime caps publication gasPrice at 30,000,000 wei. Anvil's
-      // default min priority fee alone quotes 1 gwei, which the guard correctly
-      // refuses; match web2-first-song-chain.ts so the quote is inside the cap.
-      "--block-base-fee-per-gas",
-      "1000000",
-      "--gas-price",
-      "1000000",
-      "--disable-min-priority-fee",
+      // Opt-in low-fee quote for packaged publication rehearsal: the signed
+      // runtime caps gasPrice at 30,000,000 wei and anvil's default 1 gwei min
+      // priority floor alone exceeds that. Off by default; other consumers keep
+      // the prior fee market. Matches web2-first-song-chain.ts when enabled.
+      ...(options.lowFeeQuote
+        ? ["--block-base-fee-per-gas", "1000000", "--gas-price", "1000000", "--disable-min-priority-fee"]
+        : []),
       "--silent",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -321,6 +324,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       chain: fixtureChain,
     });
     const hash = await wallet.deployContract({
+      ...adminFees,
       abi: compiled.CommunityDirectoryV3!.abi,
       bytecode: compiled.CommunityDirectoryV3!.bytecode,
       args: [admin.address],
@@ -329,6 +333,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     assert(receipt.contractAddress);
     const directory = lower(receipt.contractAddress);
     const postsHash = await wallet.deployContract({
+      ...adminFees,
       abi: compiled.CommunityPostsV1!.abi,
       bytecode: compiled.CommunityPostsV1!.bytecode,
       args: [directory],
@@ -341,6 +346,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       deploymentBlock: String(postsReceipt.blockNumber),
     };
     const configure = await wallet.writeContract({
+      ...adminFees,
       address: directory,
       abi: directoryV3Abi,
       functionName: "configureRegistrar",
