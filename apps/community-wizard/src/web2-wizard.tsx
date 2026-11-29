@@ -10,6 +10,10 @@ import {
 import { Web2StorageSection, pendingRequest } from "./web2-storage.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import { Web2DnsSection } from "./web2-dns.tsx";
+// The brand mark asset is copied with provenance from the approved
+// community-setup preview design system (@pirate/web-solid-ui
+// pirate-brand-mark pattern, logo_ghost_sm.png) and bundled by Vite.
+import brandMarkUrl from "./assets/pirate-brand-mark.png?inline";
 import type { DnsView } from "../server/web2-dns-setup.ts";
 
 /** Installed composition of the approved Storybook community-setup flow: a
@@ -212,7 +216,15 @@ export function Web2Wizard() {
   };
 
   return (
-    <section class="linux-setup" aria-label="Web2 community setup">
+    <section class="web2-theme" aria-label="Web2 community setup">
+      <header class="web2-brand">
+        <div class="web2-brand-inner">
+          <img src={brandMarkUrl} alt="" width="32" height="32" class="web2-brand-mark" />
+          <span class="web2-brand-name">Pirate</span>
+          <span class="web2-brand-divider" aria-hidden="true" />
+          <span class="web2-brand-context">Community setup</span>
+        </div>
+      </header>
       <Show when={error()}>
         <p role="alert">{error()}</p>
       </Show>
@@ -275,6 +287,7 @@ export function Web2Wizard() {
               </p>
               <div class="hub-card">
                 <div class="hub-row" data-testid="hub-web-address">
+                  <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
                   <div class="hub-row-text">
                     <h2>Community web address</h2>
                     <p>
@@ -300,6 +313,7 @@ export function Web2Wizard() {
                   </button>
                 </div>
                 <div class="hub-row" data-testid="hub-hns">
+                  <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 0 0 6.4.4l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.7 1.7"/><path d="M14 10a4.5 4.5 0 0 0-6.4-.4l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.7-1.7"/></svg></span>
                   <div class="hub-row-text">
                     <h2>Handshake TLD</h2>
                     <p>Offer member names such as nightshift.harbor.</p>
@@ -308,6 +322,7 @@ export function Web2Wizard() {
                   <button type="button" onClick={() => go("hns")}>Details</button>
                 </div>
                 <div class="hub-row" data-testid="hub-ens">
+                  <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5 5.5 12.2 12 16.5l6.5-4.3z"/><path d="M5.5 13.6 12 21.5l6.5-7.9L12 18z"/></svg></span>
                   <div class="hub-row-text">
                     <h2>ENS name (.eth)</h2>
                     <p>Point an ENS name to a read-only copy of a release.</p>
@@ -800,7 +815,7 @@ export function Web2Wizard() {
                           : "")
                       }
                     >
-                      {railDone()[index()] && index() < railCurrent() ? "✓" : index() + 1}
+                      {index() < railCurrent() || railDone()[index()] ? "✓" : index() + 1}
                     </span>
                     <span class={index() === railCurrent() ? "rail-current" : "rail-label"}>
                       {label}
@@ -812,9 +827,19 @@ export function Web2Wizard() {
           </aside>
         </div>
         <footer class="setup-footer">
+          <Show when={error() || waitingForInstallation() || Boolean(view()?.selection || view()?.dns?.selection || view()?.busy || (view()?.mediaStorage && view()!.mediaStorage!.state !== "empty"))}>
+            <button
+              type="button"
+              class="footer-refresh"
+              disabled={busy()}
+              onClick={() => void perform(() => api.state(), true)}
+            >
+              Refresh retained setup
+            </button>
+          </Show>
           <Show when={!continuation() && activeScreen() === "hub"}>
             <button type="button" class="footer-back" onClick={() => { setNameDraft(communityName()); go("name"); }}>
-              Edit name
+              <span aria-hidden="true" class="nav-arrow-back">←</span>Edit name
             </button>
             <button
               type="button"
@@ -822,27 +847,27 @@ export function Web2Wizard() {
               disabled={!dnsVerified() || locked()}
               onClick={() => go("storage")}
             >
-              Continue setup
+              Continue setup<span aria-hidden="true" class="nav-arrow">→</span>
             </button>
           </Show>
           <Show when={!continuation() && activeScreen() === "name"}>
             <button type="submit" form="name-form" class="footer-primary">
-              Continue
+              Continue<span aria-hidden="true" class="nav-arrow">→</span>
             </button>
           </Show>
           <Show when={!continuation() && (activeScreen() === "address" || activeScreen() === "hns" || activeScreen() === "ens")}>
             <button type="button" class="footer-back" onClick={() => go("hub")}>
-              Back to addresses
+              <span aria-hidden="true" class="nav-arrow-back">←</span>Back to addresses
             </button>
           </Show>
           <Show when={continuation() && storageDetour()}>
             <button type="button" class="footer-back" onClick={() => setStorageDetour(false)}>
-              Back to setup
+              <span aria-hidden="true" class="nav-arrow-back">←</span>Back to setup
             </button>
           </Show>
           <Show when={!continuation() && activeScreen() === "storage"}>
             <button type="button" class="footer-back" onClick={() => go("hub")}>
-              Back to addresses
+              <span aria-hidden="true" class="nav-arrow-back">←</span>Back to addresses
             </button>
             <button
               type="button"
@@ -850,21 +875,16 @@ export function Web2Wizard() {
               disabled={!storageSaved() || locked()}
               onClick={() => go("wallet")}
             >
-              Continue setup
+              Continue setup<span aria-hidden="true" class="nav-arrow">→</span>
             </button>
           </Show>
           <Show when={!continuation() && activeScreen() === "wallet"}>
             <button type="button" class="footer-back" onClick={() => go("storage")}>
-              Back to media storage
+              <span aria-hidden="true" class="nav-arrow-back">←</span>Back to media storage
             </button>
           </Show>
         </footer>
-        <button
-          disabled={busy()}
-          onClick={() => void perform(() => api.state(), true)}
-        >
-          Refresh retained setup
-        </button>
+
       </Show>
     </section>
   );
