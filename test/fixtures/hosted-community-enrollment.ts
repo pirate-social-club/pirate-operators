@@ -173,6 +173,14 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       "1",
       "--max-persisted-states",
       "10000",
+      // The signed runtime caps publication gasPrice at 30,000,000 wei. Anvil's
+      // default min priority fee alone quotes 1 gwei, which the guard correctly
+      // refuses; match web2-first-song-chain.ts so the quote is inside the cap.
+      "--block-base-fee-per-gas",
+      "1000000",
+      "--gas-price",
+      "1000000",
+      "--disable-min-priority-fee",
       "--silent",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
