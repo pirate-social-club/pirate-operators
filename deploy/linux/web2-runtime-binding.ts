@@ -228,6 +228,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
+  const publishingActivationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
   const targetDigest = web2TargetDigest(
     policy.target,
     ingress,
@@ -314,6 +318,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
         ...structuredClone(policy.graph.applicationBindings),
         { name: "COMMUNITY_NAME", text: draft.name },
         { name: "PLAN_ID", text: draft.deployment.planId },
+        ...(ownerOnly(draft.configuration.policies.admission) && publishing ? [
+          {name:"WEB2_PUBLISHING_ACTIVATION_JSON",file:publishingActivationFile},
+        ] : []),
         ...(attachment ? [
           {name:"OWNER_GRANT_JSON",text:JSON.stringify(attachment.selection.grant)},
           {name:"OWNER_AUTHORIZATION_JSON",text:JSON.stringify(attachment.authorization)},
@@ -343,6 +350,21 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       draftDigest: canonicalDigest(draft),
       revokedPlanIds: [],
     };
+  }
+  async function ensurePublishingActivationFile() {
+    if (!publishing) return;
+    await privateDirectory(dirname(publishingActivationFile));
+    try {
+      const file = await open(
+        publishingActivationFile,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      await file.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    await syncDirectory(dirname(publishingActivationFile));
   }
   async function hostInputs(
     bound: BoundRuntime,
@@ -406,6 +428,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       hostFingerprint: policy.hostFingerprint,
       minimumGeneration: policy.generation,
     });
+    await ensurePublishingActivationFile();
     return {
       release: bound.release,
       applicationRelease: bound.applicationRelease,
@@ -486,6 +509,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
           "web2-binding-intent",
           intent,
         );
+        await ensurePublishingActivationFile();
         await authenticate(draft);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(

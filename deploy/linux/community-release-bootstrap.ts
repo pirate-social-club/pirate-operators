@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { bytesToHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hashJson, insist } from "../../packages/community/common.ts";
@@ -7,6 +7,7 @@ import { parseWeb2ProfileDocument } from "../../packages/community/web2-director
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import {
   readPrivateJSON,
+  readPrivateText,
   verifyRecord,
   type SignedRecord,
 } from "./installed-records.ts";
@@ -16,6 +17,7 @@ import {
 } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import type { Web2PublishingAttachment } from "./web2-operator-inputs.ts";
+import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "./community-publication-pins.ts";
 import { communityReleaseService } from "./community-release-service.ts";
@@ -27,9 +29,6 @@ export interface CommunityPackageStorage
   publisherKey: { reference: string; generation: number };
   /** Transport to the canonical HTTPS application, injectable in qualification. */
   canonicalTransport?: (request: Request) => Promise<Response>;
-  /** When activation supersedes the install plan, the registration backend
-   * authenticates the active attachment for this exact signed original. */
-  activeAttachment?(plan: Web2InstallPlan): Promise<Web2PublishingAttachment>;
 }
 
 export async function openInstalledCommunityStorage(
@@ -102,7 +101,16 @@ export async function openInstalledCommunityStorage(
             "community_pin_installation_changed",
             403,
           );
-          if (storage.activeAttachment) return storage.activeAttachment(plan);
+          const activationPath = join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json");
+          const activation = await readPrivateText(activationPath).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return "";
+            throw error;
+          });
+          if (activation) {
+            const body = verifyRecord(JSON.parse(activation) as SignedRecord<unknown>, binding.trust);
+            return web2PublishingActivationBody(body, plan).attachment;
+          }
+          insist(plan.publishingAttachmentDigest, "community_pin_grant_inactive", 403);
           const intent = await readPrivateJSON<{
             publishingAttachment?: Web2PublishingAttachment;
           }>(join(policy.bindingDirectory, "web2-binding-intent.json"));

@@ -55,6 +55,7 @@ import { web2Wire } from "./web2-journal.ts";
 export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
+  activate?(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft): Promise<void>;
 }
 export type Web2PublishingView = ReturnType<
   Awaited<ReturnType<typeof createWeb2PublishingSetup>>["snapshot"]
@@ -340,6 +341,7 @@ export async function createWeb2PublishingSetup(
       digest: hashJson(original),
     });
     await journal.save({ ...j, attachmentPending: false, attachment });
+    await input.publishing?.activate?.(attachment, draft);
   }
   return {
     snapshot,
