@@ -167,10 +167,10 @@ test("live publication requires the authorized community owner and the post URL 
     };
     await upload("init.m4s", "fixture-init");
     assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
-    assert.deepEqual(await liveFeedPosts(community.db, configuration.communityId), []);
+    assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
     await upload("segment-1.m4s", "fixture-cmaf-segment");
     assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
-    assert.deepEqual(await liveFeedPosts(community.db, configuration.communityId), []);
+    assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
     await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
     const publicLive = await call(`/api/public/live/${startedBody.broadcast.postId}`);
     assert.equal(publicLive!.status, 200);
@@ -188,7 +188,7 @@ test("live publication requires the authorized community owner and the post URL 
     const retriedBody = await retriedStart!.json() as { broadcast: { id: string; postId: string } };
     assert.equal(retriedBody.broadcast.id, startedBody.broadcast.id);
     assert.equal(retriedBody.broadcast.postId, startedBody.broadcast.postId);
-    assert.equal((await liveFeedPosts(community.db, configuration.communityId)).length, 1);
+    assert.equal((await liveFeedPosts(community.db, community.media, configuration.communityId)).length, 1);
     const publicMedia = await call(
       `/api/public/live/${startedBody.broadcast.postId}/segment-1.m4s`,
     );
@@ -238,7 +238,7 @@ test("live publication requires the authorized community owner and the post URL 
     const failedEnd = await call(`/api/live/broadcast/${failedBroadcast.id}/end`, "POST", "{}", jsonHeaders(ownerHeaders));
     assert.equal(failedEnd!.status, 200);
     assert.equal((await call(`/api/public/live/${failedBroadcast.postId}`))!.status, 404);
-    const visiblePosts = await liveFeedPosts(community.db, configuration.communityId);
+    const visiblePosts = await liveFeedPosts(community.db, community.media, configuration.communityId);
     assert.equal(visiblePosts.length, 1);
     assert.equal(visiblePosts[0]!.postId, startedBody.broadcast.postId);
     const artifact = {
@@ -640,7 +640,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
       throw error;
     }
   };
-  const startBroadcast = async (requestId: string) => {
+  const createSetup = async (requestId: string) => {
     const jsonHeaders = { ...ownerHeaders, "content-type": "application/json" };
     const created = await call("/api/live/setup", "POST", JSON.stringify({ requestId, title: "Swarm recovery live" }), jsonHeaders);
     assert.equal(created!.status, 201);
@@ -650,6 +650,10 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     const storedSetup = JSON.parse(await storedObject!.text()) as { createdAtMs: number };
     storedSetup.createdAtMs -= 9_000;
     await community.media.put(setupKey, JSON.stringify(storedSetup));
+    return setup;
+  };
+  const startBroadcast = async (requestId: string) => {
+    const setup = await createSetup(requestId);
     const started = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
     assert.equal(started!.status, 201);
     return (await started!.json() as { broadcast: { id: string; postId: string } }).broadcast;
@@ -666,7 +670,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     { ...ownerHeaders, "content-type": "application/json" },
   );
   return {
-    community, configuration, swarm, call, startBroadcast, upload, end, ownerHeaders,
+    community, configuration, swarm, call, createSetup, startBroadcast, upload, end, ownerHeaders,
     replaceTransport() {
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
     },
@@ -675,6 +679,114 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     },
   };
 }
+
+test("legacy public live posts remain visible with and without the admission migration", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const postId = "44".repeat(32), broadcastId = crypto.randomUUID(), slug = `legacy-live-${postId}`,
+      startedAtMs = Date.now() - 60_000, endedAtMs = Date.now() - 30_000;
+    const legacy = {
+      schema: "pirate.community-live-broadcast/1", id: broadcastId, setupId: crypto.randomUUID(),
+      communityId: harness.configuration.communityId, accountId: "legacy-account", postId: `0x${postId}`,
+      slug, postPath: `/posts/${slug}/`, title: "Legacy replay", state: "ended", startedAtMs, endedAtMs,
+      replayUntilMs: Date.now() + 60_000, playlistPath: "live.m3u8", mediaTransport: "local-service",
+      createdAtMs: startedAtMs, updatedAtMs: endedAtMs,
+    };
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/broadcast/${broadcastId}/broadcast.json`,
+      JSON.stringify(legacy),
+    );
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/post/0x${postId}/broadcast.json`,
+      JSON.stringify({ id: broadcastId }),
+    );
+    const withMigration = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(withMigration.length, 1);
+    assert.equal(withMigration[0]!.postId, `0x${postId}`);
+    assert.equal((await harness.call(`/api/public/live/0x${postId}`))!.status, 200);
+    assert.equal((await harness.call(`/api/public/live-post/${slug}`))!.status, 200);
+    await harness.community.db.prepare(`DROP TABLE live_broadcasts`).run();
+    const withoutMigration = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(withoutMigration.length, 1);
+    assert.equal((await harness.call(`/api/public/live/0x${postId}`))!.status, 200);
+    assert.equal((await harness.call(`/api/public/live-post/${slug}`))!.status, 200);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-legacy-admission-compatibility.json",
+      JSON.stringify({ schema: "pirate.live-legacy-admission-compatibility/1", postId: `0x${postId}`, slug, withMigration: withMigration.length, withoutMigration: withoutMigration.length }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("Swarm playlist confirmation admits the post without another owner request", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-admission-no-owner-poll");
+    assert.equal((await harness.call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    let admittedAtMs: number | null = null;
+    const startedAtMs = Date.now();
+    while (Date.now() - startedAtMs < 5_000) {
+      if ((await harness.call(`/api/public/live/${broadcast.postId}`))!.status === 200) {
+        admittedAtMs = Date.now();
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(admittedAtMs, "confirmed playable playlist must admit the post without an owner status request");
+    const feed = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(feed.length, 1);
+    assert.equal(feed[0]!.postId, broadcast.postId);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-admission-durable-confirmation.json",
+      JSON.stringify({ schema: "pirate.live-admission-durable-confirmation/1", postId: broadcast.postId, admissionObservedMs: admittedAtMs - startedAtMs, feedCount: feed.length }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("one active broadcast is enforced and an empty unpublished start releases the community", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const first = await harness.startBroadcast("fixture-live-active-first");
+    const secondSetup = await harness.createSetup("fixture-live-active-second");
+    const secondStart = await harness.call(`/api/live/setup/${secondSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(secondStart!.status, 409);
+    assert.deepEqual(await secondStart!.json(), { error: "live_broadcast_active" });
+    const emptyEnd = await harness.end(first);
+    assert.equal(emptyEnd!.status, 200);
+    assert.equal((await harness.call(`/api/public/live/${first.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId), []);
+
+    const thirdSetup = await harness.createSetup("fixture-live-active-third");
+    const fourthSetup = await harness.createSetup("fixture-live-active-fourth");
+    const concurrent = await Promise.all([
+      harness.call(`/api/live/setup/${thirdSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders),
+      harness.call(`/api/live/setup/${fourthSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders),
+    ]);
+    assert.deepEqual(concurrent.map((response) => response!.status).sort(), [201, 409]);
+    const activeRows = await harness.community.db.prepare(
+      `SELECT COUNT(*) AS count FROM live_broadcasts WHERE community_id=? AND admission_state IN ('preparing','live')`,
+    ).bind(harness.configuration.communityId).first<Record<string, unknown>>();
+    assert.equal(Number(activeRows?.count), 1);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-one-active-release.json",
+      JSON.stringify({ schema: "pirate.live-one-active-release/1", secondStartStatus: secondStart!.status, emptyEndStatus: emptyEnd!.status, concurrentStatuses: concurrent.map((response) => response!.status).sort(), activeCount: Number(activeRows?.count) }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
 
 test("a failed final Swarm playlist write does not mark the post ended, and a later End retry confirms replay", async () => {
   const fixture = await startSwarmFixture();

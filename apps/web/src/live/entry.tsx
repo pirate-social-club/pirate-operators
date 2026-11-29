@@ -569,6 +569,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     setStatus("");
   });
+  let feedRefreshInFlight = false;
+  const feedRefreshTimer = setInterval(() => {
+    if (
+      walletPage || feedRefreshInFlight || document.visibilityState === "hidden" ||
+      !boot() || !feed() || (view() !== "home" && view() !== "songs")
+    ) return;
+    feedRefreshInFlight = true;
+    void get<CommunityFeed>("/api/feed").then((posts) => {
+      if (posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId)
+        setFeed(posts);
+    }).catch(() => undefined).finally(() => {
+      feedRefreshInFlight = false;
+    });
+  }, 1_000);
+  onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
     communityId: () => boot()?.communityId ?? "",
     identity: () =>

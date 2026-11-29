@@ -20,3 +20,5 @@ CREATE TABLE IF NOT EXISTS live_broadcasts (
 );
 CREATE INDEX IF NOT EXISTS live_broadcasts_visible
   ON live_broadcasts(community_id, admission_state, created_at_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS live_broadcasts_one_active
+  ON live_broadcasts(community_id) WHERE admission_state IN ('preparing','live');

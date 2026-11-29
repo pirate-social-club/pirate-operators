@@ -397,9 +397,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           const existing = await payloadState(writer, indexHex, payloadHash);
           if (existing === "match") {
             if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
-            await finishEvent(broadcast, runtime, current.sequence, {
+            const finished = await finishEvent(broadcast, runtime, current.sequence, {
               status: "confirmed", reference: playlistReference, feedIndex: indexHex, payloadSha256: payloadHash,
             });
+            if (finished) await admitConfirmedPlaylist(broadcast);
             return;
           }
           if (existing === "conflict") throw new Error("swarm_feed_payload_conflict");
@@ -414,9 +415,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           if (uncertain !== "match") throw error;
         }
         if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
-        await finishEvent(broadcast, runtime, current.sequence, {
+        const finished = await finishEvent(broadcast, runtime, current.sequence, {
           status: "confirmed", reference: playlistReference ?? uploadReference, feedIndex: indexHex, payloadSha256: payloadHash,
         });
+        if (finished) await admitConfirmedPlaylist(broadcast);
         return;
       } catch (error) {
         const message = errorMessage(error);
@@ -643,6 +645,37 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     runtime.playlistReceipts.set(row.sequence, receipt);
     return receipt;
   }
+  async function playlistAdmissionReady(broadcast: LiveBroadcastView) {
+    const runtime = runtimeFor(broadcast);
+    const rows = await events(broadcast);
+    const confirmedMedia = (path: string, beforeSequence: number) => rows.some((candidate) =>
+      candidate.kind === "media" && candidate.path === path && candidate.sequence < beforeSequence &&
+      candidate.status === "confirmed" && !!candidate.reference);
+    for (const row of [...rows].reverse()) {
+      if (row.kind !== "playlist" || row.status !== "confirmed") continue;
+      const receipt = await playlistReceipt(row, runtime);
+      if (!receipt || receipt.highestContiguousMediaSegment < 1) continue;
+      const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
+      if (!object) continue;
+      const paths = playlistMediaPaths(new TextDecoder().decode(await object.arrayBuffer()));
+      if (paths.includes("init.m4s") && paths.includes("segment-1.m4s") &&
+        confirmedMedia("init.m4s", row.sequence) && confirmedMedia("segment-1.m4s", row.sequence))
+        return true;
+    }
+    return false;
+  }
+  async function admitConfirmedPlaylist(broadcast: LiveBroadcastView) {
+    if (!(await playlistAdmissionReady(broadcast))) return;
+    const table = await db.prepare(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
+    ).first<Record<string, unknown>>();
+    if (!table) return;
+    const now = Date.now();
+    await db.prepare(
+      `UPDATE live_broadcasts SET admission_state='live', admitted_at_ms=?, revision=revision+1, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND admission_state='preparing'`,
+    ).bind(now, now, broadcast.communityId, broadcast.id).run();
+  }
   return {
     mode: "swarm",
     playback: "direct-gateway",
@@ -699,23 +732,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       return summarize(await events(broadcast), runtime, state);
     },
     async admissionReady(broadcast) {
-      const runtime = runtimeFor(broadcast);
-      const rows = await events(broadcast);
-      const confirmedMedia = (path: string, beforeSequence: number) => rows.some((candidate) =>
-        candidate.kind === "media" && candidate.path === path && candidate.sequence < beforeSequence &&
-        candidate.status === "confirmed" && !!candidate.reference);
-      for (const row of [...rows].reverse()) {
-        if (row.kind !== "playlist" || row.status !== "confirmed") continue;
-        const receipt = await playlistReceipt(row, runtime);
-        if (!receipt || receipt.highestContiguousMediaSegment < 1) continue;
-        const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
-        if (!object) continue;
-        const paths = playlistMediaPaths(new TextDecoder().decode(await object.arrayBuffer()));
-        if (paths.includes("init.m4s") && paths.includes("segment-1.m4s") &&
-          confirmedMedia("init.m4s", row.sequence) && confirmedMedia("segment-1.m4s", row.sequence))
-          return true;
-      }
-      return false;
+      return playlistAdmissionReady(broadcast);
     },
     async journal(broadcast) {
       const runtime = runtimeFor(broadcast);

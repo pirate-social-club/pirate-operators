@@ -283,10 +283,23 @@ test("owner broadcasts through the local community service and the public feed l
     expect(viewerRequests.some(url => new URL(url).pathname.startsWith("/bzz/"))).toBe(true);
     const playbackElement = await video.elementHandle();
     if (viewerTimer) clearInterval(viewerTimer);
-    const endResponsePromise = page.waitForResponse(response => response.url().includes("/end") && response.request().method() === "POST");
+    const endResponsePromise = page.waitForResponse(
+      response => response.url().includes("/end") && response.request().method() === "POST",
+      { timeout: replayVerificationWindowMs },
+    );
     const endClickAtMs = Date.now();
+    Object.assign(artifact, { endResponseDeadlineAtMs: endClickAtMs + replayVerificationWindowMs });
     await page.getByRole("button", { name: "End live", exact: true }).click();
-    const endResponse = await endResponsePromise;
+    let endResponse;
+    try {
+      endResponse = await endResponsePromise;
+    } catch (error) {
+      Object.assign(artifact, {
+        incompleteFinalization: true,
+        endResponseError: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
     const endBody = await endResponse.json() as { broadcast: { endedAtMs?: number; terminalWriteCompletedAtMs?: number; publication?: unknown } };
     const endResponseAtMs = Date.now();
     endPublication = endBody.broadcast.publication;
