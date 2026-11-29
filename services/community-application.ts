@@ -1,4 +1,7 @@
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
+import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
+import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
+import { exact, object } from "../packages/community/common.ts";
 import { nativeBusinessResponse } from "./application-native-readback.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
 import { canonicalPath } from "../packages/recognition/canonical-protocol.ts";
@@ -175,6 +178,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
+  WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
 }
 export interface CommunityDependencies {
@@ -318,10 +322,28 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
   try {
     const actual=provided??dependencies(env), deployment=actual.deployment??deploymentProfile(env);
+    let businessEnv = env;
     if (isWeb2Deployment(deployment)) {
       if(env.NATIVE_APPLICATION_ORIGINAL_JSON) {
         const original=await web2ApplicationOriginal(env);
-        insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
+        const activationText = env.WEB2_PUBLISHING_ACTIVATION_JSON;
+        if (activationText) {
+          const signed = object(JSON.parse(activationText));
+          exact(signed,["schema","keyId","body","signature"]);
+          await verifyNativeRecord(signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>, original.trust, 503);
+          const activation = web2PublishingActivationBody(signed.body, original.record.body),
+            attachment = activation.attachment;
+          businessEnv = { ...env,
+            OWNER_GRANT_JSON: JSON.stringify(attachment.selection.grant),
+            OWNER_AUTHORIZATION_JSON: JSON.stringify(attachment.authorization),
+            WEB2_PUBLISHING_ATTACHMENT_SHA256: attachment.digest,
+            WEB2_PUBLISHING_ATTACHMENT_JSON: JSON.stringify(attachment),
+            WEB2_PUBLISHING_SELECTION_SHA256: attachment.selection.selectionDigest,
+            OWNER_GRANT_ADMISSION_REFERENCE: attachment.selection.admissionReference,
+          };
+        } else {
+          insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
+        }
       }
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
       const path=new URL(request.url).pathname;
@@ -330,7 +352,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     return await nativeBusinessResponse({request,env,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,env,actual)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual)});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
