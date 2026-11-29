@@ -170,6 +170,7 @@ const assets = {
 };
 async function swarmApiFixture() {
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>();
+  const pendingFeedCorruption = new Map<string, { payload: Buffer; readsRemaining: number }>();
   const fixture = createHttpServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
@@ -196,7 +197,10 @@ async function swarmApiFixture() {
         const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
           signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
         const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
-        feeds.set(owner, { payload: body.subarray(8), index });
+        const payload = body.subarray(8);
+        feeds.set(owner, { payload, index });
+        const corruptAfterReads = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_CORRUPT_FEED_AFTER_READS ?? 0);
+        if (corruptAfterReads > 0) pendingFeedCorruption.set(owner, { payload, readsRemaining: corruptAfterReads });
         if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
           const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
           socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
@@ -221,6 +225,14 @@ async function swarmApiFixture() {
           "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
           "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
         }).end(feed.payload);
+        const pending = pendingFeedCorruption.get(url.pathname.split("/")[2]!);
+        if (pending && pending.payload === feed.payload) {
+          pending.readsRemaining--;
+          if (pending.readsRemaining <= 0) {
+            pendingFeedCorruption.delete(url.pathname.split("/")[2]!);
+            setImmediate(() => { feed.payload[0] = feed.payload[0]! ^ 0xff; });
+          }
+        }
         return;
       }
       response.writeHead(404).end();

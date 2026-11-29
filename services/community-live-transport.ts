@@ -15,6 +15,7 @@ export interface LivePublicationJournalEvent {
   readonly status: "pending" | "uploading" | "confirmed" | "failed" | "skipped";
   readonly byteLength: number;
   readonly captureCompletedAtMs?: number;
+  readonly ingestSha256?: string;
   readonly receivedAtMs: number;
   readonly serviceReceivedAtMs: number;
   readonly confirmedAtMs?: number;
@@ -28,6 +29,7 @@ export interface LivePublicationJournalEvent {
     readonly mediaSegmentCount: number;
     readonly highestContiguousMediaSegment: number;
     readonly closing: boolean;
+    readonly segmentDurations: readonly { readonly segment: number; readonly durationSeconds: number }[];
   };
 }
 export interface LivePublicationJournal {

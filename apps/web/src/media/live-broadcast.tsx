@@ -68,6 +68,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
   const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
   const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
+  const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [flipping, setFlipping] = createSignal(false);
@@ -209,9 +210,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setError("");
     let incomplete = false;
     try {
-      await capture()?.stop().catch(() => {
+      const activeCapture = capture();
+      await activeCapture?.stop().catch(() => {
         incomplete = true;
       });
+      setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
       const ended = await props.ports.endBroadcast(current.id);
       stream()?.getTracks().forEach(track => track.stop());
       setStream(null);
@@ -409,7 +412,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </section>
   );
   const endedControls = (current: LiveBroadcastView, mobile: boolean) => (
-    <section aria-label="Live ended" class="grid gap-3" data-live-ended>
+    <section aria-label="Live ended" class="grid gap-3" data-live-ended data-capture-encoder-stopped-at-ms={encoderStoppedAtMs() === undefined ? undefined : String(encoderStoppedAtMs())}>
       <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">Live ended</Type>
       <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
         The same post link now opens the replay while it remains available.

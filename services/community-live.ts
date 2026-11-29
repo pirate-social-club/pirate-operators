@@ -458,6 +458,7 @@ export async function communityLiveApi(
     updatedAtMs: terminalWriteAtMs,
   };
   await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
+  const terminalWriteCompletedAtMs = Date.now();
   const publication = endTransport ? await endTransport.status(ended) : localPublication();
-  return reply({ broadcast: { ...ended, publication } });
+  return reply({ broadcast: { ...ended, terminalWriteCompletedAtMs, publication } });
 }

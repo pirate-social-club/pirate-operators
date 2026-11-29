@@ -18,6 +18,7 @@ export interface LiveCaptureSession {
   readonly uploadedPaths: () => readonly string[];
   readonly bytesUploaded: () => number;
   readonly stop: () => Promise<void>;
+  readonly encoderStoppedAtMs: () => number | undefined;
   readonly cancel: () => Promise<void>;
 }
 export interface LiveCaptureOptions {
@@ -132,13 +133,16 @@ export async function startLiveCapture(
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();
   let ended = false;
+  let encoderStoppedAtMs: number | undefined;
   return {
     error: errorPromise,
+    encoderStoppedAtMs: () => encoderStoppedAtMs,
     uploadedPaths: () => uploaded,
     bytesUploaded: () => bytes,
     async stop() {
       if (ended) return;
       ended = true;
+      encoderStoppedAtMs ??= Date.now();
       videoSource.close();
       audioSource.close();
       await output.finalize();

@@ -52,6 +52,8 @@ interface Runtime {
   leaseOwner?: string;
   playablePlaylists: Set<number>;
   captureCompletedAtMs: Map<number, number>;
+  ingestSha256: Map<number, string>;
+  playlistReceipts: Map<number, LivePublicationJournalEvent["playlist"]>;
   workVersion: number;
   wakePromise: Promise<void>;
   wakeResolve: () => void;
@@ -192,7 +194,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     if (!runtime) {
       let wakeResolve!: () => void;
       const wakePromise = new Promise<void>((resolve) => { wakeResolve = resolve; });
-      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), workVersion: 0, wakePromise, wakeResolve };
+      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve };
       runtimes.set(id, runtime);
     }
     return runtime;
@@ -605,7 +607,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
     return row ? eventRow(row) : null;
   }
-  async function playlistReceipt(row: EventRow): Promise<LivePublicationJournalEvent["playlist"]> {
+  async function playlistReceipt(row: EventRow, runtime: Runtime): Promise<LivePublicationJournalEvent["playlist"]> {
+    const cached = runtime.playlistReceipts.get(row.sequence);
+    if (cached) return cached;
     const object = await bucket.get(versionKey(row.communityId, row.broadcastId, row));
     if (!object) return undefined;
     const text = new TextDecoder().decode(await object.arrayBuffer());
@@ -614,16 +618,30 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       .filter((value): value is string => !!value)
       .map(Number)
       .sort((a, b) => a - b);
+    const segmentDurations: { segment: number; durationSeconds: number }[] = [];
+    let durationSeconds: number | undefined;
+    for (const line of text.split(/\r?\n/)) {
+      const duration = /^#EXTINF:([0-9.]+)/.exec(line.trim())?.[1];
+      if (duration !== undefined) durationSeconds = Number(duration);
+      const segment = /^segment-(\d+)\.m4s$/.exec(line.trim())?.[1];
+      if (segment && durationSeconds !== undefined && Number.isFinite(durationSeconds)) {
+        segmentDurations.push({ segment: Number(segment), durationSeconds });
+        durationSeconds = undefined;
+      }
+    }
     let highest = 0;
     for (const value of numbers) {
       if (value !== highest + 1) break;
       highest = value;
     }
-    return {
+    const receipt = {
       mediaSegmentCount: numbers.length,
       highestContiguousMediaSegment: highest,
       closing: text.includes("#EXT-X-ENDLIST"),
+      segmentDurations,
     };
+    runtime.playlistReceipts.set(row.sequence, receipt);
+    return receipt;
   }
   return {
     mode: "swarm",
@@ -632,7 +650,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const runtime = runtimeFor(input.broadcast);
       await ensurePublication(input.broadcast);
       const sequence = await allocateSequence(input.broadcast);
+      const ingestSha256 = await sha256Hex(input.bytes);
       if (input.captureCompletedAtMs) runtime.captureCompletedAtMs.set(sequence, input.captureCompletedAtMs);
+      runtime.ingestSha256.set(sequence, ingestSha256);
       const row: EventRow = {
         communityId: input.broadcast.communityId,
         broadcastId: input.broadcast.id,
@@ -646,6 +666,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       };
       await bucket.put(versionKey(input.broadcast.communityId, input.broadcast.id, row), input.bytes, {
         httpMetadata: { contentType: input.contentType },
+        customMetadata: {
+          ingestsha256: ingestSha256,
+          ...(input.captureCompletedAtMs ? { capturecompletedatms: String(input.captureCompletedAtMs) } : {}),
+        },
       });
       await db.prepare(
         `INSERT INTO live_swarm_publication_events
@@ -678,6 +702,18 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const runtime = runtimeFor(broadcast);
       const state = await ensurePublication(broadcast);
       const rows = await events(broadcast);
+      const storedMetadata = async (row: EventRow) => {
+        const memoryCapture = runtime.captureCompletedAtMs.get(row.sequence), memoryDigest = runtime.ingestSha256.get(row.sequence);
+        if (memoryCapture && memoryDigest) return { captureCompletedAtMs: memoryCapture, ingestSha256: memoryDigest };
+        const object = await bucket.head(versionKey(row.communityId, row.broadcastId, row)).catch(() => null);
+        const entries = Object.entries(object?.customMetadata ?? {}).map(([key, value]) => [key.toLowerCase(), value]);
+        const meta = Object.fromEntries(entries) as Record<string, string>;
+        const capture = Number(meta.capturecompletedatms);
+        return {
+          captureCompletedAtMs: memoryCapture ?? (Number.isSafeInteger(capture) && capture > 0 ? capture : undefined),
+          ingestSha256: memoryDigest ?? (meta.ingestsha256 || undefined),
+        };
+      };
       return {
         mode: "swarm" as const,
         playback: "direct-gateway" as const,
@@ -690,7 +726,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           kind: row.kind,
           status: row.status,
           byteLength: row.byteLength,
-          ...(runtime.captureCompletedAtMs.get(row.sequence) ? { captureCompletedAtMs: runtime.captureCompletedAtMs.get(row.sequence) } : {}),
+          ...await storedMetadata(row),
           receivedAtMs: row.receivedAtMs,
           serviceReceivedAtMs: row.receivedAtMs,
           ...(row.confirmedAtMs ? { confirmedAtMs: row.confirmedAtMs, nodeAcknowledgedAtMs: row.confirmedAtMs } : {}),
@@ -699,7 +735,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           ...(row.feedIndex ? { feedIndex: row.feedIndex } : {}),
           ...(row.payloadSha256 ? { payloadSha256: row.payloadSha256 } : {}),
           ...(row.error ? { error: row.error } : {}),
-          ...(row.kind === "playlist" ? { playlist: await playlistReceipt(row) } : {}),
+          ...(row.kind === "playlist" ? { playlist: await playlistReceipt(row, runtime) } : {}),
         }))),
       };
     },

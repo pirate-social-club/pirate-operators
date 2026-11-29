@@ -57,6 +57,7 @@ function ports(initial: LiveSetupView): LiveBroadcastPorts {
       error: new Promise<void>(() => undefined),
       uploadedPaths: () => [],
       bytesUploaded: () => 0,
+      encoderStoppedAtMs: () => undefined,
       stop: async () => undefined,
       cancel: async () => undefined,
     }),
