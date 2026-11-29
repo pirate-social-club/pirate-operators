@@ -57,9 +57,6 @@ function requestKey(communityId: string, accountId: string, requestId: string) {
 function broadcastKey(communityId: string, id: string) {
   return `live/${communityId}/broadcast/${id}/broadcast.json`;
 }
-function broadcastPointerKey(communityId: string, setupId: string) {
-  return `live/${communityId}/setup/${setupId}/broadcast.json`;
-}
 function broadcastFileKey(communityId: string, id: string, path: string) {
   return `live/${communityId}/broadcast/${id}/media/${path}`;
 }
@@ -130,6 +127,82 @@ function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast 
   const slug = value.slug ?? liveSlug(value.title, value.postId);
   return { ...value, slug, postPath: livePostPath(slug), mediaTransport: value.mediaTransport ?? "local-service" };
 }
+
+type AdmissionState = "preparing" | "live" | "ended" | "unpublished";
+interface BroadcastAuthority {
+  readonly admissionState: AdmissionState;
+  readonly revision: number;
+  readonly broadcast: StoredLiveBroadcast;
+}
+function authorityFromRow(row: Record<string, unknown> | null | undefined): BroadcastAuthority | null {
+  if (!row) return null;
+  try {
+    const broadcast = validBroadcast(JSON.parse(String(row.broadcast_json)) as StoredLiveBroadcast);
+    const admissionState = String(row.admission_state) as AdmissionState;
+    if (!broadcast || !["preparing", "live", "ended", "unpublished"].includes(admissionState)) return null;
+    return { admissionState, revision: Number(row.revision), broadcast };
+  } catch {
+    return null;
+  }
+}
+async function broadcastAuthority(db: D1Database, communityId: string, id: string) {
+  const row = await db.prepare(
+    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+  ).bind(communityId, id).first<Record<string, unknown>>();
+  return authorityFromRow(row);
+}
+async function broadcastAuthorityBySetup(db: D1Database, communityId: string, setupId: string) {
+  const row = await db.prepare(
+    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts WHERE community_id=? AND setup_id=?`,
+  ).bind(communityId, setupId).first<Record<string, unknown>>();
+  return authorityFromRow(row);
+}
+async function visibleBroadcastAuthority(db: D1Database, communityId: string, column: "post_id" | "slug", value: string) {
+  const row = await db.prepare(
+    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
+     WHERE community_id=? AND ${column}=? AND admission_state IN ('live','ended')`,
+  ).bind(communityId, value).first<Record<string, unknown>>();
+  return authorityFromRow(row);
+}
+function playlistHasFirstPlayableMedia(playlist: string) {
+  const init = /^#EXT-X-MAP:URI="init\.m4s"/m.test(playlist);
+  const firstSegment = playlist.split(/\r?\n/).some((line) => line.trim() === "segment-1.m4s");
+  return init && firstSegment;
+}
+async function admitAuthority(db: D1Database, broadcast: StoredLiveBroadcast) {
+  const now = Date.now();
+  const result = await db.prepare(
+    `UPDATE live_broadcasts SET admission_state='live', admitted_at_ms=?, revision=revision+1, updated_at_ms=?
+     WHERE community_id=? AND broadcast_id=? AND admission_state='preparing'`,
+  ).bind(now, now, broadcast.communityId, broadcast.id).run();
+  return result.meta.changes === 1;
+}
+async function admitIfPlayable(
+  db: D1Database,
+  bucket: R2Bucket,
+  configuredTransport: LiveMediaTransport | undefined,
+  broadcast: StoredLiveBroadcast,
+) {
+  const authority = await broadcastAuthority(db, broadcast.communityId, broadcast.id);
+  if (!authority || authority.admissionState !== "preparing") return false;
+  let ready = false;
+  if (broadcast.mediaTransport === "swarm") {
+    ready = !!configuredTransport?.admissionReady && await configuredTransport.admissionReady(broadcast);
+  } else {
+    const object = await bucket.get(broadcastFileKey(broadcast.communityId, broadcast.id, "live.m3u8"));
+    if (object) {
+      const playlist = await object.text();
+      const init = playlistHasFirstPlayableMedia(playlist)
+        ? await bucket.head(broadcastFileKey(broadcast.communityId, broadcast.id, "init.m4s"))
+        : null;
+      const segment = init
+        ? await bucket.head(broadcastFileKey(broadcast.communityId, broadcast.id, "segment-1.m4s"))
+        : null;
+      ready = !!init && !!segment;
+    }
+  }
+  return ready ? await admitAuthority(db, broadcast) : false;
+}
 function validFileName(value: string | undefined): value is string {
   return !!value && FILE_NAME.test(value) && value !== "." && value !== ".." && !value.includes("%");
 }
@@ -191,31 +264,22 @@ function publicExpiryReply(broadcast: StoredLiveBroadcast, nowMs: number) {
 }
 
 export async function findLiveBroadcastBySlug(
-  bucket: R2Bucket,
+  db: D1Database,
   communityId: string,
   slug: string,
 ): Promise<StoredLiveBroadcast | null> {
   insist(/^[a-z0-9][a-z0-9-]{1,80}$/.test(slug), "invalid_request", 400);
-  const id = /-([0-9a-f]{64})$/.exec(slug)?.[1];
-  const index = id ? `post/0x${id}` : `post-slug/${slug}`;
-  const pointer = await readJson<{ id?: unknown }>(bucket, `live/${communityId}/${index}/broadcast.json`);
-  if (!pointer || typeof pointer.id !== "string") return null;
-  const stored = validBroadcast(await readJson<StoredLiveBroadcast>(bucket, broadcastKey(communityId, pointer.id)));
-  return stored?.slug === slug ? stored : null;
+  const authority = await visibleBroadcastAuthority(db, communityId, "slug", slug);
+  return authority?.broadcast ?? null;
 }
 
-/** List broadcast directories without scanning their media segments. */
-export async function liveFeedPosts(bucket: R2Bucket, communityId: string) {
-  const rows: StoredLiveBroadcast[] = [];
-  let cursor: string | undefined;
-  do {
-    const page: R2Objects = await bucket.list({ prefix: `live/${communityId}/broadcast/`, delimiter: "/", cursor });
-    for (const prefix of page.delimitedPrefixes) {
-      const stored = validBroadcast(await readJson<StoredLiveBroadcast>(bucket, prefix + "broadcast.json"));
-      if (stored?.communityId === communityId) rows.push(stored);
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+/** List admitted broadcasts from the transactional live authority. */
+export async function liveFeedPosts(db: D1Database, communityId: string) {
+  const result = await db.prepare(
+    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
+     WHERE community_id=? AND admission_state IN ('live','ended') ORDER BY created_at_ms DESC LIMIT 100`,
+  ).bind(communityId).all<Record<string, unknown>>();
+  const rows = result.results.map(authorityFromRow).filter((row): row is BroadcastAuthority => !!row).map((row) => row.broadcast);
   rows.sort((a, b) => b.startedAtMs - a.startedAtMs);
   return rows.map((row) => ({
     schema: "pirate.community-live-post/1" as const,
@@ -263,7 +327,7 @@ export async function communityLiveApi(
 
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
-    const stored = await findLiveBroadcastBySlug(env.MEDIA, context.communityId, publicLiveSlug[1]!);
+    const stored = await findLiveBroadcastBySlug(env.DB, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
     return reply({ broadcast: publicBroadcast(stored) });
   }
@@ -271,11 +335,8 @@ export async function communityLiveApi(
   if (publicLive) {
     insist(request.method === "GET" || request.method === "HEAD", "method_not_allowed", 405);
     const postId = publicLive[1]!;
-    const pointerKey = `live/${context.communityId}/post/${postId}/broadcast.json`;
-    const pointer = await readJson<{ id?: unknown }>(env.MEDIA, pointerKey);
-    const stored = pointer && typeof pointer.id === "string"
-      ? validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, pointer.id)))
-      : null;
+    const visibleAuthority = await visibleBroadcastAuthority(env.DB, context.communityId, "post_id", postId);
+    const stored = visibleAuthority?.broadcast ?? null;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
     if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored) });
     const path = publicLive[2]!;
@@ -361,12 +422,8 @@ export async function communityLiveApi(
     await requireLiveOwner(authority, session);
     const current = setupView(stored, nowMs);
     insist(current.phase === "ready", "live_setup_not_ready", 409);
-    const pointer = await readJson<{ id?: unknown }>(env.MEDIA, broadcastPointerKey(context.communityId, id));
-    if (pointer && typeof pointer.id === "string") {
-      const existing = validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, pointer.id)));
-      insist(existing, "live_broadcast_not_found", 404);
-      return reply({ setup: current, broadcast: existing });
-    }
+    const existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+    if (existingAuthority) return reply({ setup: current, broadcast: existingAuthority.broadcast });
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);
@@ -389,10 +446,18 @@ export async function communityLiveApi(
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
-    await writeJson(env.MEDIA, broadcastKey(context.communityId, broadcastId), broadcast);
-    await writeJson(env.MEDIA, broadcastPointerKey(context.communityId, id), { id: broadcastId });
-    await writeJson(env.MEDIA, `live/${context.communityId}/post/${postId}/broadcast.json`, { id: broadcastId });
-    return reply({ setup: current, broadcast }, 201);
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO live_broadcasts
+       (community_id,broadcast_id,setup_id,account_id,author_id,post_id,slug,admission_state,broadcast_json,revision,created_at_ms,updated_at_ms)
+       VALUES (?,?,?,?,?,?,?,'preparing',?,0,?,?)`,
+    ).bind(
+      context.communityId, broadcastId, id, session.account_id, session.author_id ?? null,
+      postId, slug, JSON.stringify(broadcast), nowMs, nowMs,
+    ).run();
+    const admittedAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+    insist(admittedAuthority, "live_broadcast_not_found", 404);
+    return reply({ setup: current, broadcast: admittedAuthority.broadcast },
+      admittedAuthority.broadcast.id === broadcastId ? 201 : 200);
   }
 
   const item = broadcastItem ?? broadcastFile;
@@ -401,7 +466,8 @@ export async function communityLiveApi(
   const session = read
     ? await accountSession(request, env.DB, context)
     : await authenticatedWrite(request, env.DB, context);
-  const stored = validBroadcast(await readJson<StoredLiveBroadcast>(env.MEDIA, broadcastKey(context.communityId, id)));
+  const broadcastOwnerAuthority = await broadcastAuthority(env.DB, context.communityId, id);
+  const stored = broadcastOwnerAuthority?.broadcast ?? null;
   insist(
     stored && stored.accountId === session.account_id && stored.communityId === context.communityId,
     "live_broadcast_not_found",
@@ -430,10 +496,12 @@ export async function communityLiveApi(
         contentType: contentType(path),
         ...(captureCompletedAtMs ? { captureCompletedAtMs } : {}),
       });
+    await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
     return reply({ stored: true }, 201);
   }
   if (!broadcastItem![2]) {
     insist(read, "method_not_allowed", 405);
+    await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
     const readTransport = broadcastTransport(stored, configuredTransport);
     const publication = readTransport ? await readTransport.status(stored) : localPublication();
     return reply({ broadcast: { ...stored, publication } });
@@ -450,6 +518,7 @@ export async function communityLiveApi(
   if (stored.state === "ended") return reply({ broadcast: stored });
   const endTransport = broadcastTransport(stored, configuredTransport);
   if (endTransport) await endTransport.finalize(stored);
+  await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
   const terminalWriteAtMs = Date.now();
   const ended: StoredLiveBroadcast = {
     ...stored,
@@ -457,7 +526,14 @@ export async function communityLiveApi(
     endedAtMs: terminalWriteAtMs,
     updatedAtMs: terminalWriteAtMs,
   };
-  await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
+  const terminalJson = JSON.stringify(ended);
+  const writeResult = await env.DB.prepare(
+    `UPDATE live_broadcasts SET broadcast_json=?,
+     admission_state=CASE WHEN admission_state IN ('live','ended') THEN 'ended' ELSE 'unpublished' END,
+     revision=revision+1, updated_at_ms=?
+     WHERE community_id=? AND broadcast_id=?`,
+  ).bind(terminalJson, terminalWriteAtMs, context.communityId, id).run();
+  insist(writeResult.meta.changes === 1, "live_broadcast_not_found", 404);
   const terminalWriteCompletedAtMs = Date.now();
   const publication = endTransport ? await endTransport.status(ended) : localPublication();
   return reply({ broadcast: { ...ended, terminalWriteCompletedAtMs, publication } });

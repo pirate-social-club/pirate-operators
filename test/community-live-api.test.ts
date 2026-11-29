@@ -16,7 +16,7 @@ import {
   UNREGISTERED_OWNER_POLICY_HASH,
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
-import { communityLiveApi } from "../services/community-live.ts";
+import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
@@ -151,24 +151,44 @@ test("live publication requires the authorized community owner and the post URL 
       broadcast: { id: string; postId: string; state: string };
     };
     assert.equal(startedBody.broadcast.state, "live");
-    const mediaBytes = new TextEncoder().encode("fixture-cmaf-segment");
-    const upload = await call(
-      `/api/live/broadcast/${startedBody.broadcast.id}/file/segment-1.m4s`,
-      "PUT",
-      mediaBytes,
-      {
-        ...ownerHeaders,
-        "content-type": "application/octet-stream",
-        "content-length": String(mediaBytes.byteLength),
-      },
-    );
-    assert.equal(upload!.status, 201);
+    const upload = async (path: string, text: string) => {
+      const bytes = new TextEncoder().encode(text);
+      const response = await call(
+        `/api/live/broadcast/${startedBody.broadcast.id}/file/${path}`,
+        "PUT",
+        bytes,
+        {
+          ...ownerHeaders,
+          "content-type": "application/octet-stream",
+          "content-length": String(bytes.byteLength),
+        },
+      );
+      assert.equal(response!.status, 201);
+    };
+    await upload("init.m4s", "fixture-init");
+    assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(community.db, configuration.communityId), []);
+    await upload("segment-1.m4s", "fixture-cmaf-segment");
+    assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(community.db, configuration.communityId), []);
+    await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
     const publicLive = await call(`/api/public/live/${startedBody.broadcast.postId}`);
     assert.equal(publicLive!.status, 200);
     assert.equal(
       (await publicLive!.json() as { broadcast: { state: string } }).broadcast.state,
       "live",
     );
+    const retriedStart = await call(
+      `/api/live/setup/${createdBody.setup.id}/go-live`,
+      "POST",
+      undefined,
+      ownerHeaders,
+    );
+    assert.equal(retriedStart!.status, 200);
+    const retriedBody = await retriedStart!.json() as { broadcast: { id: string; postId: string } };
+    assert.equal(retriedBody.broadcast.id, startedBody.broadcast.id);
+    assert.equal(retriedBody.broadcast.postId, startedBody.broadcast.postId);
+    assert.equal((await liveFeedPosts(community.db, configuration.communityId)).length, 1);
     const publicMedia = await call(
       `/api/public/live/${startedBody.broadcast.postId}/segment-1.m4s`,
     );
@@ -190,6 +210,50 @@ test("live publication requires the authorized community owner and the post URL 
     assert.equal(
       (await replay!.json() as { broadcast: { state: string } }).broadcast.state,
       "ended",
+    );
+
+    const failedCreate = await call(
+      "/api/live/setup",
+      "POST",
+      JSON.stringify({ requestId: "fixture-live-create-unplayable", title: "Unplayable live" }),
+      jsonHeaders(ownerHeaders),
+    );
+    assert.equal(failedCreate!.status, 201);
+    const failedSetup = (await failedCreate!.json() as { setup: { id: string } }).setup;
+    const failedSetupKey = `live/${configuration.communityId}/setup/${failedSetup.id}.json`;
+    const failedSetupObject = JSON.parse(await (await community.media.get(failedSetupKey))!.text()) as { createdAtMs: number };
+    failedSetupObject.createdAtMs -= 9_000;
+    await community.media.put(failedSetupKey, JSON.stringify(failedSetupObject));
+    const failedStart = await call(`/api/live/setup/${failedSetup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(failedStart!.status, 201);
+    const failedBroadcast = (await failedStart!.json() as { broadcast: { id: string; postId: string } }).broadcast;
+    const failedInit = new TextEncoder().encode("init-only");
+    const failedUpload = await call(
+      `/api/live/broadcast/${failedBroadcast.id}/file/init.m4s`,
+      "PUT",
+      failedInit,
+      { ...ownerHeaders, "content-type": "application/octet-stream", "content-length": String(failedInit.byteLength) },
+    );
+    assert.equal(failedUpload!.status, 201);
+    const failedEnd = await call(`/api/live/broadcast/${failedBroadcast.id}/end`, "POST", "{}", jsonHeaders(ownerHeaders));
+    assert.equal(failedEnd!.status, 200);
+    assert.equal((await call(`/api/public/live/${failedBroadcast.postId}`))!.status, 404);
+    const visiblePosts = await liveFeedPosts(community.db, configuration.communityId);
+    assert.equal(visiblePosts.length, 1);
+    assert.equal(visiblePosts[0]!.postId, startedBody.broadcast.postId);
+    const artifact = {
+      schema: "pirate.live-admission-integration/1",
+      admittedPostId: startedBody.broadcast.postId,
+      retriedSameBroadcast: retriedBody.broadcast.id === startedBody.broadcast.id,
+      retriedSamePost: retriedBody.broadcast.postId === startedBody.broadcast.postId,
+      visiblePostIds: visiblePosts.map((row) => row.postId),
+      unplayablePostId: failedBroadcast.postId,
+      unplayablePublicStatus: 404,
+    };
+    await mkdir(".local/live-broadcast-product-20261128", { recursive: true });
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-admission-integration.json",
+      JSON.stringify(artifact, null, 2),
     );
   } finally {
     await community.dispose();
@@ -322,15 +386,31 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       });
       assert.equal(response!.status, 201);
     };
+    assert.equal((await call(`/api/public/live/${broadcast.postId}`))!.status, 404);
     await upload("init.m4s", "fixture-init");
     await upload("segment-1.m4s", "fixture-segment");
+    assert.equal((await call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    let admitted = false;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await call(`/api/live/broadcast/${broadcast.id}`, "GET", undefined, ownerHeaders);
+      admitted = (await call(`/api/public/live/${broadcast.postId}`))!.status === 200;
+      if (admitted) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(admitted, true, "first confirmed playable playlist must admit the post");
     await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    const retried = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(retried!.status, 200);
+    const retriedBody = await retried!.json() as { broadcast: { id: string; postId: string } };
+    assert.equal(retriedBody.broadcast.id, broadcast.id);
+    assert.equal(retriedBody.broadcast.postId, broadcast.postId);
     const ended = await call(`/api/live/broadcast/${broadcast.id}/end`, "POST", "{}", jsonHeaders);
     assert.equal(ended!.status, 200);
     const endedBody = await ended!.json() as { broadcast: { publication?: Record<string, number | string> } };
     assert.equal(endedBody.broadcast.publication?.mode, "swarm");
     assert.equal(endedBody.broadcast.publication?.confirmedFiles, 2);
-    assert.equal(endedBody.broadcast.publication?.confirmedPlaylistUpdates, 1);
+    assert.equal(endedBody.broadcast.publication?.confirmedPlaylistUpdates, 2);
     assert.equal(endedBody.broadcast.publication?.failedFiles, 0);
     const playlistResponse = await call(`/api/public/live/${broadcast.postId}/live.m3u8`);
     assert.equal(playlistResponse!.status, 200);
@@ -608,10 +688,10 @@ test("a failed final Swarm playlist write does not mark the post ended, and a la
     const firstEnd = await harness.end(broadcast);
     assert.equal(firstEnd!.status, 503);
     assert.deepEqual(await firstEnd!.json(), { error: "live_final_playlist_unconfirmed" });
-    const stored = JSON.parse(await (await harness.community.media.get(
-      `live/${harness.configuration.communityId}/broadcast/${broadcast.id}/broadcast.json`,
-    ))!.text()) as { state: string };
-    assert.equal(stored.state, "live");
+    const stored = await harness.community.db.prepare(
+      `SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(JSON.parse(String(stored?.broadcast_json)).state, "live");
     fixture.setFailSoc(false);
     const retryEnd = await harness.end(broadcast);
     assert.equal(retryEnd!.status, 200);
@@ -672,9 +752,12 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
   try {
     harness.setTransportEnabled(false);
     const broadcast = await harness.startBroadcast("fixture-live-local-preserved");
-    await harness.upload(broadcast, "segment-local.m4s", "local-mode-segment");
+    await harness.upload(broadcast, "init.m4s", "local-init");
+    await harness.upload(broadcast, "segment-1.m4s", "local-mode-segment");
+    assert.equal((await harness.call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
     harness.setTransportEnabled(true);
-    const media = await harness.call(`/api/public/live/${broadcast.postId}/segment-local.m4s`);
+    const media = await harness.call(`/api/public/live/${broadcast.postId}/segment-1.m4s`);
     assert.equal(media!.status, 200);
     assert.equal(await media!.text(), "local-mode-segment");
     const ended = await harness.end(broadcast);
@@ -928,10 +1011,10 @@ test("a live-only playlist cannot finalize as replay until the closing playlist 
     assert.equal(firstEnd!.status, 503);
     const firstBody = await firstEnd!.json() as { error?: string };
     assert.equal(firstBody.error, "live_closing_playlist_unconfirmed");
-    const stored = JSON.parse(await (await harness.community.media.get(
-      `live/${harness.configuration.communityId}/broadcast/${broadcast.id}/broadcast.json`,
-    ))!.text()) as { state: string };
-    assert.equal(stored.state, "live");
+    const stored = await harness.community.db.prepare(
+      `SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(JSON.parse(String(stored?.broadcast_json)).state, "live");
     await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
     const retryEnd = await harness.end(broadcast);
     assert.equal(retryEnd!.status, 200);

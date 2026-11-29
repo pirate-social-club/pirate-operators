@@ -698,6 +698,25 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const state = await ensurePublication(broadcast);
       return summarize(await events(broadcast), runtime, state);
     },
+    async admissionReady(broadcast) {
+      const runtime = runtimeFor(broadcast);
+      const rows = await events(broadcast);
+      const confirmedMedia = (path: string, beforeSequence: number) => rows.some((candidate) =>
+        candidate.kind === "media" && candidate.path === path && candidate.sequence < beforeSequence &&
+        candidate.status === "confirmed" && !!candidate.reference);
+      for (const row of [...rows].reverse()) {
+        if (row.kind !== "playlist" || row.status !== "confirmed") continue;
+        const receipt = await playlistReceipt(row, runtime);
+        if (!receipt || receipt.highestContiguousMediaSegment < 1) continue;
+        const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
+        if (!object) continue;
+        const paths = playlistMediaPaths(new TextDecoder().decode(await object.arrayBuffer()));
+        if (paths.includes("init.m4s") && paths.includes("segment-1.m4s") &&
+          confirmedMedia("init.m4s", row.sequence) && confirmedMedia("segment-1.m4s", row.sequence))
+          return true;
+      }
+      return false;
+    },
     async journal(broadcast) {
       const runtime = runtimeFor(broadcast);
       const state = await ensurePublication(broadcast);

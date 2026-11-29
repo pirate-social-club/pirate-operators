@@ -48,6 +48,8 @@ export interface LiveMediaTransport {
   readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
   status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
   journal?(broadcast: LiveBroadcastView): Promise<LivePublicationJournal>;
+  /** True once a non-closing confirmed playlist references confirmed initialization and first contiguous media. */
+  admissionReady?(broadcast: LiveBroadcastView): Promise<boolean>;
   drain(broadcast: LiveBroadcastView): Promise<void>;
   finalize(broadcast: LiveBroadcastView): Promise<void>;
 }

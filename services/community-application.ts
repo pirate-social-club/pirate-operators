@@ -613,7 +613,7 @@ async function communityFetchBusiness(
       let assetRequest = request;
       const livePage = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(url.pathname);
       if (livePage) {
-        const broadcast = await findLiveBroadcastBySlug(env.MEDIA, context.communityId, livePage[1]!);
+        const broadcast = await findLiveBroadcastBySlug(env.DB, context.communityId, livePage[1]!);
         if (broadcast) assetRequest = new Request(url.origin + "/", request);
       }
       const asset = await env.ASSETS.fetch(assetRequest),
@@ -867,7 +867,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
-        livePosts: await liveFeedPosts(env.MEDIA, config.communityId),
+        livePosts: await liveFeedPosts(env.DB, config.communityId),
       };
       return reply(feed);
     }
