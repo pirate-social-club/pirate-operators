@@ -1189,7 +1189,7 @@ async function communityFetchBusiness(
 async function recoverLivePublications(env: CommunityEnv) {
   const config = swarmConfiguration(env);
   if (!config) return;
-  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false });
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
   try {
     await transport.recover();
   } finally {

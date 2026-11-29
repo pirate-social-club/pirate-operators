@@ -750,3 +750,121 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
     server.kill("SIGTERM");
   }
 });
+test("host retries a lost service acknowledgement and still finishes replay", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const page = await host.newPage();
+    let droppedStatus = 0;
+    const mediaRequests: string[] = [], uiErrors: string[] = [];
+    page.on("pageerror", error => uiErrors.push(error.message));
+    await page.route("**/api/live/broadcast/*/file/*", async route => {
+      const name = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      mediaRequests.push(name);
+      if (name === "segment-2.m4s" && !droppedStatus) {
+        const response = await route.fetch();
+        droppedStatus = response.status();
+        await route.abort("connectionreset");
+        return;
+      }
+      await route.continue();
+    });
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill("Recovered host upload");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(() => droppedStatus, { timeout: 15_000 }).toBe(201);
+    await expect.poll(async () => {
+      const current = await journal();
+      return current?.events.filter(row => row.path === "segment-3.m4s" && row.status === "confirmed").length ?? 0;
+    }, { timeout: 18_000 }).toBe(1);
+    const beforeEnd = await journal();
+    const segmentTwoRows = beforeEnd?.events.filter(row => row.path === "segment-2.m4s") ?? [];
+    expect(segmentTwoRows).toHaveLength(1);
+    expect(mediaRequests.filter(name => name === "segment-2.m4s").length).toBeGreaterThan(1);
+    const hostFailureMessages = await page.getByText("The live upload stopped. End the live and try again.", { exact: true }).count();
+    expect(hostFailureMessages).toBe(0);
+    const endPromise = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 20_000 });
+    await page.getByRole("button", { name: "End live", exact: true }).click();
+    const endResponse = await endPromise;
+    const endBody = await endResponse.json() as { broadcast?: { state?: string; publication?: { failedFiles?: number } } };
+    const afterEnd = await journal();
+    Object.assign(artifact, {
+      schema: "pirate.live-host-lost-response/1",
+      droppedStatus,
+      browserRequests: mediaRequests,
+      segmentTwoJournalRows: segmentTwoRows.length,
+      endStatus: endResponse.status(),
+      endState: endBody.broadcast?.state,
+      failedFiles: endBody.broadcast?.publication?.failedFiles,
+      beforeEnd: beforeEnd?.events.map(({ path, status }) => ({ path, status })),
+      afterEnd: afterEnd?.events.map(({ path, status }) => ({ path, status })),
+      hostFailureMessageVisible: hostFailureMessages > 0,
+      uiErrors,
+      serverErrors,
+    });
+    await writeFile(test.info().outputPath("live-host-lost-response.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    expect(endResponse.status()).toBe(200);
+    expect(endBody.broadcast?.state).toBe("ended");
+    expect(endBody.broadcast?.publication?.failedFiles).toBe(0);
+    expect(uiErrors).toEqual([]);
+    await host.close();
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-host-lost-response.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});

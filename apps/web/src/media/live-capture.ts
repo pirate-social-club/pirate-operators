@@ -81,9 +81,17 @@ export async function startLiveCapture(
   const enqueueUpload = (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
     uploadChain = uploadChain.then(async () => {
       if (failed) throw failed;
-      await options.upload(path, body, { captureCompletedAtMs });
-      uploaded.push(path);
-      bytes += body.byteLength;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await options.upload(path, body, { captureCompletedAtMs });
+          uploaded.push(path);
+          bytes += body.byteLength;
+          return;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
     }).catch((error) => {
       failed = error instanceof Error ? error : new Error(String(error));
       rejectError(failed);

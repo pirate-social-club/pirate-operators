@@ -193,7 +193,7 @@ export function swarmConfiguration(env: SwarmConfigEnvironment): SwarmLiveConfig
   return { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey };
 }
 
-export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, config: SwarmLiveConfig, options?: { recoverOnStart?: boolean }): LiveMediaTransport {
+export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, config: SwarmLiveConfig, options?: { recoverOnStart?: boolean; releaseRecoveredLease?: boolean }): LiveMediaTransport {
   const bee = new Bee(config.nodeUrl, { timeout: 20_000 });
   const key = new PrivateKey(config.feedPrivateKey.replace(/^0x/, ""));
   const owner = key.publicKey().address().toHex();
@@ -785,6 +785,11 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const running = wake(broadcast, runtime, Number.isSafeInteger(throughSequence) ? throughSequence : 0);
       if (running) await running;
       if (!closed) await reconcileAdmission(broadcast);
+      if (options?.releaseRecoveredLease && runtime.leaseOwner && !closed)
+        await db.prepare(
+          `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
+           WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+        ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run();
     }
   }
   if (options?.recoverOnStart !== false)
@@ -806,8 +811,26 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     async accept(input) {
       const runtime = runtimeFor(input.broadcast);
       await ensurePublication(input.broadcast);
-      const sequence = await allocateSequence(input.broadcast);
       const ingestSha256 = await sha256Hex(input.bytes);
+      const prior = await db.prepare(
+        `SELECT * FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND path=? ORDER BY sequence DESC LIMIT 1`,
+      ).bind(input.broadcast.communityId, input.broadcast.id, input.path).first<Record<string, unknown>>();
+      if (prior) {
+        const priorRow = eventRow(prior);
+        const object = await bucket.head(versionKey(priorRow.communityId, priorRow.broadcastId, priorRow)).catch(() => null);
+        const metadata = Object.fromEntries(Object.entries(object?.customMetadata ?? {}).map(([key, value]) => [key.toLowerCase(), value]));
+        if ((runtime.ingestSha256.get(priorRow.sequence) ?? metadata.ingestsha256) === ingestSha256) {
+          if (priorRow.status === "failed")
+            await db.prepare(
+              `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'`,
+            ).bind(priorRow.communityId, priorRow.broadcastId, priorRow.sequence).run();
+          wake(input.broadcast, runtime);
+          return;
+        }
+      }
+      const sequence = await allocateSequence(input.broadcast);
       if (input.captureCompletedAtMs) runtime.captureCompletedAtMs.set(sequence, input.captureCompletedAtMs);
       runtime.ingestSha256.set(sequence, ingestSha256);
       const row: EventRow = {

@@ -1019,12 +1019,30 @@ test("the Linux scheduler restarts unfinished uploads when the saved publisher l
     assert.deepEqual(after.map((row) => row.status), ["confirmed", "confirmed", "confirmed"]);
     const feedWrites = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
     assert.equal(feedWrites, 1);
+    const releasedLease = await harness.community.db.prepare(
+      `SELECT lease_owner,lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(releasedLease?.lease_owner, null);
+    assert.equal(Number(releasedLease?.lease_expires_at_ms), 0);
+    harness.replaceTransport();
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-two");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await waitFor(async () => {
+      const rows = await eventRows();
+      return rows.filter((row) => row.path === "segment-2.m4s" && row.status === "confirmed").length === 1 &&
+        rows.filter((row) => row.path === "live.m3u8" && row.status === "confirmed").length === 2;
+    }, "host media did not continue after scheduled recovery released its lease");
+    const continued = await eventRows();
+    const continuedFeedWrites = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    assert.equal(continuedFeedWrites, 2);
     const directory = ".local/live-broadcast-product-20261128";
     await mkdir(directory, { recursive: true });
     await writeFile(`${directory}/live-scheduler-lease-recovery.json`, JSON.stringify({
       schema: "pirate.live-scheduler-lease-recovery/1",
       before,
       after,
+      continued,
+      continuedFeedWrites,
       schedulerOwnedRecoveryMs: schedulerReturnedAtMs - schedulerStartedAtMs,
       nodeMediaRequests: fixture.requests.filter((row) => row === "POST /bzz").length,
       feedWrites,
@@ -1376,7 +1394,6 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
     fixture.loseBzzAck("segment-1.m4s");
     await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-one");
     await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-two");
-    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
     await waitFor(async () => {
       const rows = (await harness.community.db.prepare(
         `SELECT path,status,attempts FROM live_swarm_publication_events
@@ -1384,15 +1401,32 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
       ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
       return rows.length === 3 && rows.every((row) => row.status === "confirmed");
     }, "lost ordinary upload acknowledgement was not retried");
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    harness.replaceTransport();
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-one");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await waitFor(async () => (await harness.community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed", "playlist publication did not finish after the retried media uploads");
+    await waitFor(async () => (await harness.community.db.prepare(
+      `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.admission_state === "live", "admission did not finish after the retried media uploads");
     const rows = (await harness.community.db.prepare(
       `SELECT path,status,attempts,reference,byte_length FROM live_swarm_publication_events
        WHERE community_id=? AND broadcast_id=? AND kind='media' ORDER BY sequence`,
     ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
     const segmentOneRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-1.m4s");
     const segmentTwoRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-2.m4s");
+    const segmentOneAcknowledgements = fixture.requestEvents.filter((row) => row.type === "acknowledgement" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-1.m4s");
     assert.equal(segmentOneRequests.length, 2);
     assert.equal(segmentTwoRequests.length, 1);
     assert.equal(segmentOneRequests[0]?.bytes, segmentOneRequests[1]?.bytes);
+    assert.equal(segmentOneAcknowledgements.length, 2);
+    assert.ok(segmentOneAcknowledgements[0]?.reference);
+    assert.equal(segmentOneAcknowledgements[0]?.reference, segmentOneAcknowledgements[1]?.reference);
     assert.equal(rows.filter((row) => row.path === "segment-1.m4s").length, 1);
     assert.equal(rows.find((row) => row.path === "segment-2.m4s")?.attempts, 1);
     const directory = ".local/live-broadcast-product-20261128";
@@ -1402,6 +1436,7 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
       rows,
       segmentOneLogicalRows: rows.filter((row) => row.path === "segment-1.m4s").length,
       segmentOneRequestBytes: segmentOneRequests.map((row) => row.bytes),
+      segmentOneAcknowledgementReferences: segmentOneAcknowledgements.map((row) => row.reference),
       segmentTwoRequestBytes: segmentTwoRequests.map((row) => row.bytes),
       feedWrites: fixture.requests.filter((row) => row.startsWith("POST /soc/")).length,
     }, null, 2));
