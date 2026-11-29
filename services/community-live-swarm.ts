@@ -512,7 +512,12 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     runtime.pumping = true;
     try {
       queueAdmissionRecovery(broadcast, runtime);
-      if (!(await acquireLease(broadcast, runtime))) return;
+      let acquired = false;
+      for (let leaseAttempt = 0; leaseAttempt < 8 && !closed; leaseAttempt++) {
+        if (await acquireLease(broadcast, runtime)) { acquired = true; break; }
+        await sleep(Math.min(1_000, 100 * (leaseAttempt + 1)));
+      }
+      if (!acquired) return;
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
         const rows = await actionableEvents(broadcast, runtime, throughSequence);
@@ -548,6 +553,11 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       }
     } finally {
       runtime.pumping = false;
+      if (runtime.leaseOwner && !closed)
+        await db.prepare(
+          `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
+           WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+        ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run().catch(() => undefined);
       if (runtime.rewakeAfterPump) {
         runtime.rewakeAfterPump = false;
         wake(broadcast, runtime);
@@ -819,27 +829,15 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const runtime = runtimeFor(input.broadcast);
       await ensurePublication(input.broadcast);
       const ingestSha256 = await sha256Hex(input.bytes);
-      const prior = await db.prepare(
-        `SELECT * FROM live_swarm_publication_events
-         WHERE community_id=? AND broadcast_id=? AND path=? ORDER BY sequence DESC LIMIT 1`,
-      ).bind(input.broadcast.communityId, input.broadcast.id, input.path).first<Record<string, unknown>>();
-      if (prior) {
-        const priorRow = eventRow(prior);
-        const object = await bucket.head(versionKey(priorRow.communityId, priorRow.broadcastId, priorRow)).catch(() => null);
-        const metadata = Object.fromEntries(Object.entries(object?.customMetadata ?? {}).map(([key, value]) => [key.toLowerCase(), value]));
-        if ((runtime.ingestSha256.get(priorRow.sequence) ?? metadata.ingestsha256) === ingestSha256) {
-          if (priorRow.status === "failed")
-            await db.prepare(
-              `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'`,
-            ).bind(priorRow.communityId, priorRow.broadcastId, priorRow.sequence).run();
-          wake(input.broadcast, runtime);
-          return;
-        }
+      if (input.captureCompletedAtMs) {
+        const latest = await db.prepare(
+          `SELECT capture_completed_at_ms FROM live_swarm_publication_events
+           WHERE community_id=? AND broadcast_id=? AND path=? ORDER BY sequence DESC LIMIT 1`,
+        ).bind(input.broadcast.communityId, input.broadcast.id, input.path).first<Record<string, unknown>>();
+        const latestCapture = Number(latest?.capture_completed_at_ms ?? 0);
+        if (latestCapture > 0 && input.captureCompletedAtMs < latestCapture) return;
       }
       const sequence = await allocateSequence(input.broadcast);
-      if (input.captureCompletedAtMs) runtime.captureCompletedAtMs.set(sequence, input.captureCompletedAtMs);
-      runtime.ingestSha256.set(sequence, ingestSha256);
       const row: EventRow = {
         communityId: input.broadcast.communityId,
         broadcastId: input.broadcast.id,
@@ -858,11 +856,32 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           ...(input.captureCompletedAtMs ? { capturecompletedatms: String(input.captureCompletedAtMs) } : {}),
         },
       });
-      await db.prepare(
-        `INSERT INTO live_swarm_publication_events
-         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts)
-         VALUES (?,?,?,?,?,?,?,?,0)`,
-      ).bind(row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status, row.byteLength, row.receivedAtMs).run();
+      const inserted = await db.prepare(
+        `INSERT OR IGNORE INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms)
+         VALUES (?,?,?,?,?,?,?,?,0,?,?)`,
+      ).bind(
+        row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status,
+        row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null,
+      ).run();
+      if (!inserted.meta.changes) {
+        const existing = await db.prepare(
+          `SELECT * FROM live_swarm_publication_events
+           WHERE community_id=? AND broadcast_id=? AND path=? AND ingest_sha256=? ORDER BY sequence LIMIT 1`,
+        ).bind(input.broadcast.communityId, input.broadcast.id, input.path, ingestSha256).first<Record<string, unknown>>();
+        if (existing) {
+          const existingRow = eventRow(existing);
+          if (existingRow.status === "failed")
+            await db.prepare(
+              `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'`,
+            ).bind(existingRow.communityId, existingRow.broadcastId, existingRow.sequence).run();
+        }
+        wake(input.broadcast, runtime);
+        return;
+      }
+      if (input.captureCompletedAtMs) runtime.captureCompletedAtMs.set(sequence, input.captureCompletedAtMs);
+      runtime.ingestSha256.set(sequence, ingestSha256);
       wake(input.broadcast, runtime);
     },
     async readPlaylist(broadcast) {

@@ -39,6 +39,7 @@ export async function communityRuntime(options: { v4?: boolean; profiles?: boole
     if (options.profiles) await apply(db, "0019_community_profiles.sql");
     await apply(db, "0023_live_swarm_publication.sql");
     await apply(db, "0024_live_broadcast_admission.sql");
+    await apply(db, "0025_live_ingest_identity.sql");
     return { db, media, applyV4, dispose: () => runtime.dispose() };
   } catch (error) {
     await runtime.dispose();

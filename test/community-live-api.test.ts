@@ -663,10 +663,11 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     assert.equal(started!.status, 201);
     return (await started!.json() as { broadcast: { id: string; postId: string } }).broadcast;
   };
-  const upload = async (broadcast: { id: string }, path: string, body: string) => {
+  const upload = async (broadcast: { id: string }, path: string, body: string, captureCompletedAtMs?: number) => {
     const bytes = new TextEncoder().encode(body);
     const response = await call(`/api/live/broadcast/${broadcast.id}/file/${path}`, "PUT", bytes, {
       ...ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+      ...(captureCompletedAtMs ? { "x-live-capture-completed-at-ms": String(captureCompletedAtMs) } : {}),
     });
     assert.equal(response!.status, 201);
   };
@@ -1440,6 +1441,100 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
       segmentTwoRequestBytes: segmentTwoRequests.map((row) => row.bytes),
       feedWrites: fixture.requests.filter((row) => row.startsWith("POST /soc/")).length,
     }, null, 2));
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("overlapping and late retry uploads keep one durable ingest identity per path revision", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-ingest-identity");
+    const base = Date.now();
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const confirmed = async (path: string) => waitFor(async () =>
+      (await rows()).filter((row) => row.path === path).at(-1)?.status === "confirmed", `missing confirmation for ${path}`);
+    await harness.upload(broadcast, "init.m4s", "fixture-init", base);
+    await confirmed("init.m4s");
+    await Promise.all([
+      harness.upload(broadcast, "segment-1.m4s", "original-media", base + 1),
+      harness.upload(broadcast, "segment-1.m4s", "original-media", base + 1),
+    ]);
+    await confirmed("segment-1.m4s");
+    const mediaRows = (await rows()).filter((row) => row.path === "segment-1.m4s");
+    assert.equal(mediaRows.length, 1, "overlapping identical media uploads must share one journal row");
+    const openPlaylist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    const closingPlaylist = openPlaylist + "#EXT-X-ENDLIST\n";
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await confirmed("live.m3u8");
+    await harness.upload(broadcast, "live.m3u8", closingPlaylist, base + 3);
+    await confirmed("live.m3u8");
+    const writesWhenClosed = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const rowsWhenClosed = (await rows()).filter((row) => row.path === "live.m3u8").length;
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    const rowsAfterRetry = (await rows()).filter((row) => row.path === "live.m3u8").length;
+    assert.equal(rowsAfterRetry, rowsWhenClosed, "a byte-identical late retry must not add a journal row");
+    const end = await harness.end(broadcast);
+    const endBody = await end!.json() as { broadcast?: { state?: string }, error?: string };
+    const feedWritesAfterRetry = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-ingest-identity.json`, JSON.stringify({
+      schema: "pirate.live-ingest-identity/1",
+      mediaRowCount: mediaRows.length,
+      playlistRowsWhenClosed: rowsWhenClosed,
+      playlistRowsAfterRetry: rowsAfterRetry,
+      writesWhenClosed,
+      feedWritesAfterRetry,
+      endStatus: end!.status,
+      endState: endBody.broadcast?.state,
+      rows: await rows(),
+    }, null, 2));
+    assert.equal(end!.status, 200);
+    assert.equal(endBody.broadcast?.state, "ended");
+    assert.equal(feedWritesAfterRetry, writesWhenClosed, "the late older retry must not publish again");
+    const olderRetryRequests = fixture.requestEvents.filter((row) =>
+      row.type === "request" && row.method === "POST" && row.path === "/bzz" && String(row.name).startsWith("segment-1"));
+    assert.equal(olderRetryRequests.length, 1, "the shared media row must upload to the node once");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a stale playlist revision cannot replace a newer confirmed revision", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-stale-revision");
+    const base = Date.now();
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const confirmed = async (path: string) => waitFor(async () =>
+      (await rows()).filter((row) => row.path === path).at(-1)?.status === "confirmed", `missing confirmation for ${path}`);
+    await harness.upload(broadcast, "init.m4s", "fixture-init", base);
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment", base + 1);
+    const openPlaylist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    const closingPlaylist = openPlaylist + "#EXT-X-ENDLIST\n";
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await confirmed("live.m3u8");
+    await harness.upload(broadcast, "live.m3u8", closingPlaylist, base + 3);
+    await confirmed("live.m3u8");
+    const rowsBefore = (await rows()).length;
+    const variedOlder = openPlaylist.replace("2.0", "1.9");
+    await harness.upload(broadcast, "live.m3u8", variedOlder, base + 2);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal((await rows()).length, rowsBefore, "an older capture revision must not create a journal row");
+    const end = await harness.end(broadcast);
+    assert.equal(end!.status, 200);
   } finally {
     harness.closeTransport();
     await harness.community.dispose();

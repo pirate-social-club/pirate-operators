@@ -868,3 +868,124 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     server.kill("SIGTERM");
   }
 });
+
+test("a second End click after an outage re-uploads the closing playlist and finishes replay", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const page = await host.newPage();
+    let allowClosing = false;
+    const closingRequests: Array<{ digest: string; result: string }> = [];
+    const captureErrors: string[] = [];
+    page.on("pageerror", error => captureErrors.push(error.message));
+    await page.route("**/api/live/broadcast/*/file/live.m3u8", async route => {
+      const raw = route.request().postDataBuffer() ?? Buffer.alloc(0);
+      if (!raw.toString().includes("#EXT-X-ENDLIST")) return route.continue();
+      const entry = { digest: createHash("sha256").update(raw).digest("hex"), result: "forwarded" };
+      closingRequests.push(entry);
+      if (!allowClosing) {
+        entry.result = "temporarily-offline";
+        return route.abort("connectionreset");
+      }
+      return route.continue();
+    });
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill("Recovered end broadcast");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(async () => (await journal())?.events.filter(row => row.kind === "playlist" && row.status === "confirmed").length, { timeout: 20_000 }).toBeGreaterThan(0);
+    const clickEnd = async () => {
+      const pending = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 25_000 });
+      await page.getByRole("button", { name: "End live", exact: true }).click();
+      const response = await pending;
+      const body = await response.json() as { error?: string; broadcast?: { state?: string } };
+      return { status: response.status(), error: body.error, state: body.broadcast?.state };
+    };
+    const first = await clickEnd();
+    expect(first.status).toBe(503);
+    const requestsDuringOutage = closingRequests.length;
+    expect(requestsDuringOutage).toBeGreaterThan(0);
+    allowClosing = true;
+    const second = await clickEnd();
+    const closingRows = (await journal())?.events.filter(row => (row.playlist as { closing?: boolean } | undefined)?.closing) ?? [];
+    const publicResponse = await host.request.get(origin + "/api/public/live/" + goLiveBody.broadcast.postId);
+    const publicData = await publicResponse.json() as { broadcast?: { state?: string } };
+    Object.assign(artifact, {
+      schema: "pirate.live-retry-end-after-outage/1",
+      originalPostPath: goLiveBody.broadcast.postPath,
+      first,
+      second,
+      closingRequests,
+      requestsDuringOutage,
+      captureErrors,
+      publicState: publicData.broadcast?.state,
+      closingRows: closingRows.map(row => ({ status: row.status, sequence: row.sequence })),
+    });
+    await writeFile(test.info().outputPath("live-retry-end-after-outage.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    expect(second.status).toBe(200);
+    expect(second.state).toBe("ended");
+    expect(publicData.broadcast?.state).toBe("ended");
+    expect(closingRows.length).toBe(1);
+    expect(closingRows[0]?.status).toBe("confirmed");
+    expect(new Set(closingRequests.map(row => row.digest)).size).toBe(1);
+    expect(closingRequests.length).toBeGreaterThan(requestsDuringOutage);
+    await host.close();
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-retry-end-after-outage.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});

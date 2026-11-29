@@ -78,26 +78,45 @@ export async function startLiveCapture(
     rejectError = reject;
   });
   let uploadChain = Promise.resolve();
+  let pendingSequence = 0;
+  const pending = new Map<number, { path: string; body: ArrayBuffer; captureCompletedAtMs: number }>();
+  const uploadFile = async (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await options.upload(path, body, { captureCompletedAtMs });
+        return;
+      } catch (error) {
+        if (attempt === 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+  };
+  const acknowledge = (id: number, path: string, byteLength: number) => {
+    if (!pending.delete(id)) return;
+    uploaded.push(path);
+    bytes += byteLength;
+  };
   const enqueueUpload = (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
+    const id = ++pendingSequence;
+    pending.set(id, { path, body, captureCompletedAtMs });
     uploadChain = uploadChain.then(async () => {
       if (failed) throw failed;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          await options.upload(path, body, { captureCompletedAtMs });
-          uploaded.push(path);
-          bytes += body.byteLength;
-          return;
-        } catch (error) {
-          if (attempt === 2) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-        }
-      }
+      const file = pending.get(id);
+      if (!file) return;
+      await uploadFile(file.path, file.body, file.captureCompletedAtMs);
+      acknowledge(id, file.path, file.body.byteLength);
     }).catch((error) => {
       failed = error instanceof Error ? error : new Error(String(error));
       rejectError(failed);
       throw failed;
     });
     return uploadChain;
+  };
+  const flushPending = async () => {
+    for (const [id, file] of [...pending.entries()]) {
+      await uploadFile(file.path, file.body, file.captureCompletedAtMs);
+      acknowledge(id, file.path, file.body.byteLength);
+    }
   };
   const target = new PathedTarget(
     "master.m3u8",
@@ -148,14 +167,16 @@ export async function startLiveCapture(
     uploadedPaths: () => uploaded,
     bytesUploaded: () => bytes,
     async stop() {
-      if (ended) return;
-      ended = true;
-      encoderStoppedAtMs ??= Date.now();
-      videoSource.close();
-      audioSource.close();
-      await output.finalize();
-      await uploadChain;
-      if (failed) throw failed;
+      if (!ended) {
+        ended = true;
+        encoderStoppedAtMs ??= Date.now();
+        videoSource.close();
+        audioSource.close();
+        await output.finalize();
+      }
+      await uploadChain.catch(() => undefined);
+      await flushPending();
+      if (failed && pending.size) throw failed;
     },
     async cancel() {
       if (ended) return;
