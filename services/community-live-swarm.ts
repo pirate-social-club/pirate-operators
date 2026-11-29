@@ -52,6 +52,8 @@ interface Runtime {
   leaseOwner?: string;
   playablePlaylists: Set<number>;
   workVersion: number;
+  wakePromise: Promise<void>;
+  wakeResolve: () => void;
 }
 const PARALLEL_MEDIA_UPLOADS = 2;
 const RETRIES = 3;
@@ -187,7 +189,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     const id = `${broadcast.communityId}/${broadcast.id}`;
     let runtime = runtimes.get(id);
     if (!runtime) {
-      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), workVersion: 0 };
+      let wakeResolve!: () => void;
+      const wakePromise = new Promise<void>((resolve) => { wakeResolve = resolve; });
+      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), workVersion: 0, wakePromise, wakeResolve };
       runtimes.set(id, runtime);
     }
     return runtime;
@@ -513,7 +517,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
         }
         if (startedMedia || startedPlaylist || observedWork !== runtime.workVersion) continue;
         if (runtime.active.size || runtime.feedInFlight) {
-          const waiting = [...runtime.active.values()];
+          const waiting = [...runtime.active.values(), runtime.wakePromise];
           if (runtime.feedInFlight) waiting.push(runtime.feedChain);
           await Promise.race(waiting);
           continue;
@@ -555,7 +559,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     };
   }
   function wake(broadcast: LiveBroadcastView, runtime: Runtime) {
-    void pump(broadcast, runtime).catch(() => undefined);
+    const resolve = runtime.wakeResolve;
+    runtime.wakePromise = new Promise<void>((next) => { runtime.wakeResolve = next; });
+    resolve();
+    if (!runtime.pumping) void pump(broadcast, runtime).catch(() => undefined);
   }
   async function downloadPlaylist(broadcast: LiveBroadcastView) {
     const state = await ensurePublication(broadcast);

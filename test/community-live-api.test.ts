@@ -689,6 +689,41 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
   }
 });
 
+test("a later media arrival fills the free upload slot while the first acknowledgement is held", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-staggered-media");
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(() => fixture.requests.includes("POST /bzz"), "first media request missing");
+    const secondUploadAtMs = Date.now();
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "second upload did not start before the first acknowledgement");
+    const rowsBeforeRelease = (await harness.community.db.prepare(
+      "SELECT path,status FROM live_swarm_publication_events WHERE broadcast_id=? ORDER BY sequence",
+    ).bind(broadcast.id).all()).results;
+    const releaseAtMs = Date.now();
+    fixture.holdBzz(false);
+    await waitFor(() => fixture.requestEvents.filter((event) => event.path === "/bzz" && event.type === "acknowledgement").length === 2, "missing acknowledgements after release");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    assert.equal((await harness.end(broadcast))!.status, 200);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/staggered-media.json`, JSON.stringify({
+      schema: "pirate.live-staggered-media/1",
+      secondUploadAtMs,
+      releaseAtMs,
+      rowsBeforeRelease,
+      mediaEvents: fixture.requestEvents.filter((event) => event.path === "/bzz"),
+    }, null, 2));
+  } finally {
+    fixture.holdBzz(false);
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
 test("a media backlog still publishes the newest contiguous playable playlist before final replay completion", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
