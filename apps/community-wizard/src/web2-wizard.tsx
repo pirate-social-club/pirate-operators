@@ -1,4 +1,4 @@
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
 import { formatEther, type TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import {createWeb2MossWindow} from "./web2-moss-window.ts";
@@ -7,10 +7,23 @@ import {
   type Web2Action,
   type Web2Snapshot,
 } from "./web2-api.ts";
-import { Web2StorageSection } from "./web2-storage.tsx";
+import { Web2StorageSection, pendingRequest } from "./web2-storage.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import { Web2DnsSection } from "./web2-dns.tsx";
 import type { DnsView } from "../server/web2-dns-setup.ts";
+
+/** Installed composition of the approved Storybook community-setup flow: a
+ * name-first screen, the central Addresses and names hub, the server-derived
+ * progress rail, and the DNS, media-storage and controller-wallet screens,
+ * followed by the real enrollment, installation, registration and publishing
+ * continuation. Navigation is browser state, but every completion fact on the
+ * rail and every gate derives from the authoritative server snapshot — never
+ * from local progress. The community name stays a browser draft until the
+ * existing dns-select action submits it together with the hostname. Section
+ * actions remain inline inside their owning sections; the footer carries only
+ * navigation. */
+
+type Screen = "name" | "hub" | "address" | "hns" | "ens" | "storage" | "wallet";
 
 export function Web2Wizard() {
   const api = createWeb2WizardClient();
@@ -22,7 +35,7 @@ export function Web2Wizard() {
   const [snapshot, setSnapshot] = createSignal<Web2Snapshot>(),
     [error, setError] = createSignal(""),
     [busy, setBusy] = createSignal(false);
-  const 
+  const
     [controller, setController] = createSignal(""),
     [owner, setOwner] = createSignal("");
   const [rolesReviewed, setRolesReviewed] = createSignal(false),
@@ -30,8 +43,25 @@ export function Web2Wizard() {
     [accepted, setAccepted] = createSignal(false),
     [reviewed, setReviewed] = createSignal(false),
     [waitingForInstallation, setWaitingForInstallation] = createSignal(false);
+  // Navigation is pure browser state. The community name is a draft here until
+  // dns-select persists it with the hostname; afterwards the server selection
+  // re-hydrates the display.
+  const [screen, setScreen] = createSignal<Screen | null>(null);
+  // Media storage management does not end at enrollment: check, rotation and
+  // lost-reply recovery stay reachable from the continuation through the same
+  // snapshot and actions. The detour is browser-only navigation — returning
+  // never resubmits or redoes any enrollment step.
+  const [storageDetour, setStorageDetour] = createSignal(false);
+  const [nameDraft, setNameDraft] = createSignal("");
+  const [nameError, setNameError] = createSignal("");
   const view = () => snapshot()?.view;
   const locked = () => busy() || Boolean(view()?.busy);
+
+  const communityName = () =>
+    nameDraft().trim() || view()?.selection?.name || view()?.dns?.selection?.name || "";
+  const dnsVerified = () => view()?.dns?.control === "verified";
+  const storageSaved = () => view()?.mediaStorage?.state === "saved";
+
   async function perform(work: () => Promise<Web2Snapshot>, readOnly = false) {
     if (busy() || (!readOnly && view()?.busy)) return;
     setBusy(true);
@@ -56,6 +86,45 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state());
   });
+  // The first authoritative snapshot derives where an interrupted or restarted
+  // session resumes: the earliest incomplete required step. Afterwards the
+  // operator owns navigation; enrollment then pins content to the continuation.
+  const initialScreen = (v: NonNullable<Web2Snapshot["view"]>): Screen => {
+    if (v.selection) return "wallet";
+    if (!v.dns?.selection) return "name";
+    if (v.dns.control !== "verified") return "address";
+    if (v.mediaStorage?.state !== "saved" || pendingRequest()) return "storage";
+    return "wallet";
+  };
+  const activeScreen = (): Screen => {
+    const current = screen();
+    if (current) return current;
+    const v = view();
+    return v ? initialScreen(v) : "name";
+  };
+  // Once enrollment is prepared the flow belongs to the installation,
+  // registration and publishing continuation; navigation no longer applies.
+  const continuation = () => Boolean(view()?.selection);
+
+  function go(next: Screen) {
+    setNameError("");
+    setScreen(next);
+    requestAnimationFrame(() => {
+      document.querySelector(".linux-setup")?.scrollTo(0, 0);
+      document.querySelector<HTMLElement>(".linux-setup h1, .linux-setup h2")?.focus?.();
+    });
+  }
+  function submitName() {
+    const draft = nameDraft().trim();
+    if (!draft) {
+      setNameError("Enter a community name.");
+      document.getElementById("community-name")?.focus();
+      return;
+    }
+    setNameDraft(draft);
+    go("hub");
+  }
+
   const send = async (
     action: Web2Action,
     input: Record<string, unknown> = {},
@@ -120,13 +189,30 @@ export function Web2Wizard() {
       );
     return result.signature;
   }
+
+  // Progress rail completion is read off the authoritative snapshot only. The
+  // current marker follows navigation; a step never completes because the
+  // browser merely visited or left a screen.
+  const railLabels = [
+    "Community name",
+    "Addresses and names",
+    "Media storage",
+    "Controller wallet",
+  ] as const;
+  const railDone = () => [
+    Boolean(view()?.dns?.selection?.name || view()?.selection?.name),
+    dnsVerified(),
+    storageSaved(),
+    continuation(),
+  ];
+  const railCurrent = () => {
+    const s = activeScreen();
+    if (continuation()) return 3;
+    return s === "name" ? 0 : s === "storage" ? 2 : s === "wallet" ? 3 : 1;
+  };
+
   return (
     <section class="linux-setup" aria-label="Web2 community setup">
-      <h1>Set up your HTTPS community</h1>
-      <p>
-        Create a community on your Linux host. HNS, names, learning and Dance
-        are separate later steps.
-      </p>
       <Show when={error()}>
         <p role="alert">{error()}</p>
       </Show>
@@ -140,403 +226,639 @@ export function Web2Wizard() {
         when={snapshot()}
         fallback={<p role="status">Connecting to the paired setup runner…</p>}
       >
-        <p>
-          Network: {view()!.policy.chainId}. Hosted enrollment:{" "}
-          {view()!.policy.serviceOrigin}.
-        </p>
-        <Show
-          when={!view()!.selection}
-          fallback={
-            <>
+        <div class="setup-layout">
+          <main class="setup-content">
+          <Switch>
+            <Match when={!continuation() && activeScreen() === "name"}>
+              <h1 tabindex="-1">Name your community</h1>
+              <p>Choose the name members will see when they join.</p>
+              <form
+                id="name-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitName();
+                }}
+              >
+                <label for="community-name">Community name</label>
+                <input
+                  id="community-name"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="Harbor Lights"
+                  value={nameDraft()}
+                  aria-invalid={nameError() ? "true" : "false"}
+                  onInput={(e) => {
+                    setNameDraft(e.currentTarget.value);
+                    setNameError("");
+                  }}
+                />
+                <Show when={nameError()}>
+                  <p role="alert">{nameError()}</p>
+                </Show>
+              </form>
+              <details>
+                <summary>How do I reach the wizard on my VPS?</summary>
+                <p>
+                  Someone with SSH access starts the helper on the VPS and
+                  forwards its port to your computer. Open the local setup
+                  address and enter the one-time code from the server terminal
+                  within five minutes.
+                </p>
+                <p>You choose the public address for members in the next step.</p>
+              </details>
+            </Match>
+            <Match when={!continuation() && activeScreen() === "hub"}>
+              <h1 tabindex="-1">Addresses and names</h1>
+              <p>
+                Set the web address members use to open {communityName() || "your community"}.
+                You can add member names and a release mirror later.
+              </p>
+              <div class="hub-card">
+                <div class="hub-row" data-testid="hub-web-address">
+                  <div class="hub-row-text">
+                    <h2>Community web address</h2>
+                    <p>
+                      {view()?.dns?.selection?.hostname ||
+                        "Open the community and sign in from any browser."}
+                    </p>
+                    <p class={"hub-status" + (dnsVerified() ? " hub-verified" : "")}>
+                      {dnsVerified()
+                        ? "Domain control verified · HTTPS checked after installation"
+                        : view()?.dns?.control === "mismatch"
+                          ? "Required · Check the TXT value"
+                          : view()?.dns?.selection
+                            ? "Required · DNS check pending"
+                            : "Required"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={locked()}
+                    onClick={() => go("address")}
+                  >
+                    {dnsVerified() ? "View" : view()?.dns?.selection ? "Continue" : "Set up"}
+                  </button>
+                </div>
+                <div class="hub-row" data-testid="hub-hns">
+                  <div class="hub-row-text">
+                    <h2>Handshake TLD</h2>
+                    <p>Offer member names such as nightshift.harbor.</p>
+                    <p class="hub-status">Optional · Unavailable in this pilot</p>
+                  </div>
+                  <button type="button" onClick={() => go("hns")}>Details</button>
+                </div>
+                <div class="hub-row" data-testid="hub-ens">
+                  <div class="hub-row-text">
+                    <h2>ENS name (.eth)</h2>
+                    <p>Point an ENS name to a read-only copy of a release.</p>
+                    <p class="hub-status">Optional · Unavailable in this pilot</p>
+                  </div>
+                  <button type="button" onClick={() => go("ens")}>Details</button>
+                </div>
+              </div>
+              <p class="setup-note">
+                {dnsVerified()
+                  ? "You can continue with both optional names skipped."
+                  : "Verify control of the web address to continue."}
+              </p>
+            </Match>
+            <Match when={!continuation() && activeScreen() === "address"}>
+              <h1 tabindex="-1">Set your web address</h1>
+              <Web2DnsSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => dnsAct(action, input)}
+                draftName={() => nameDraft()}
+              />
+            </Match>
+            <Match when={!continuation() && activeScreen() === "hns"}>
+              <h1 tabindex="-1">Handshake member names</h1>
+              <p>
+                Connect a Handshake top-level domain you control to offer
+                eligible members names beneath it.
+              </p>
+              <p>
+                Handshake setup is unavailable in this pilot. You can revisit
+                it in Community Management when enabled.
+              </p>
+            </Match>
+            <Match when={!continuation() && activeScreen() === "ens"}>
+              <h1 tabindex="-1">ENS release mirror</h1>
+              <p>
+                Use an ENS name you control to point readers to a published,
+                read-only copy of your community.
+              </p>
+              <p>Members sign in at the community web address.</p>
+              <p>
+                ENS release mirroring is unavailable in this pilot. You can
+                revisit it in Community Management when enabled.
+              </p>
+            </Match>
+            <Match when={!continuation() && activeScreen() === "storage"}>
+              <h1 tabindex="-1">Media storage</h1>
+              <Web2StorageSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => storageAct(action, input)}
+              />
+            </Match>
+            <Match when={!continuation() && activeScreen() === "wallet"}>
+              <h1 tabindex="-1">Connect your controller wallet</h1>
+              <p>
+                This wallet will authorize registration and control your
+                community settings.
+              </p>
+              <p>
+                Network: {view()!.policy.chainId}. Hosted enrollment:{" "}
+                {view()!.policy.serviceOrigin}.
+              </p>
+              <div class="hub-card">
+                <div class="hub-row">
+                  <div class="hub-row-text">
+                    <h2>{view()?.dns?.selection?.name || communityName()}</h2>
+                    <p>{view()?.dns?.selection?.hostname}</p>
+                    <p class="hub-status hub-verified">
+                      Domain control verified. Handshake and ENS skipped.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void perform(async () => {
+                    const state = await send("prepare", {
+                      controller: controller(),
+                      publisher: view()!.serverPublisher?.address ?? "",
+                      noticeAccepted: accepted(),
+                    });
+                    return state;
+                  });
+                }}
+              >
+                <p data-testid="enrollment-identity">
+                  Community: {view()!.dns?.selection?.name ?? ""} at{" "}
+                  {view()!.dns?.verifiedHostname ?? ""}
+                </p>
+                <button
+                  type="button"
+                  disabled={locked()}
+                  onClick={() =>
+                    void perform(async () => {
+                      const account = await wallet().connect();
+                      setController(account.address);
+                      if (!owner()) setOwner(account.address);
+                      setRolesReviewed(false);
+                      return api.state();
+                    })
+                  }
+                >
+                  Connect MOSS
+                </button>
+                <p>Controller: {controller() || "Connect your human controller"}</p>
+                <p>
+                  Server publisher:{" "}
+                  {view()!.serverPublisher?.address ??
+                    "Managed publisher custody unavailable"}
+                </p>
+                <label>
+                  Owner wallet
+                  <input
+                    required
+                    pattern="0x[a-fA-F0-9]{40}"
+                    value={owner()}
+                    onInput={(e) => {
+                      setOwner(e.currentTarget.value.toLowerCase());
+                      setRolesReviewed(false);
+                      setOwnerReviewed(false);
+                    }}
+                    disabled={locked()}
+                  />
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={rolesReviewed()}
+                    onChange={(e) => setRolesReviewed(e.currentTarget.checked)}
+                    disabled={locked()}
+                  />
+                  I reviewed the controller, owner and server publisher
+                </label>
+                <p>{view()!.notice}</p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={accepted()}
+                    onChange={(e) => setAccepted(e.currentTarget.checked)}
+                    disabled={locked()}
+                  />
+                  I accept this pilot notice and its storage limitations.
+                </label>
+                <button
+                  type="submit"
+                  disabled={
+                    locked() ||
+                    !accepted() ||
+                    !rolesReviewed() ||
+                    !controller() ||
+                    !view()!.serverPublisher
+                  }
+                >
+                  Prepare enrollment
+                </button>
+              </form>
+            </Match>
+            <Match when={continuation() && storageDetour()}>
+              <h1 tabindex="-1">Media storage</h1>
+              <p data-testid="storage-detour-identity">
+                Community: {view()!.selection!.name} at {view()!.selection!.origin}
+              </p>
+              <Web2StorageSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => storageAct(action, input)}
+              />
+            </Match>
+            <Match when={continuation()}>
+              <h1 tabindex="-1">Set up your HTTPS community</h1>
               <h2>{view()!.selection!.name}</h2>
               <p>{view()!.selection!.origin}</p>
               <p>Controller: {view()!.selection!.controller}</p>
               <p>Publisher: {view()!.selection!.publisher}</p>
               <p>Community: {view()!.selection!.communityId}</p>
-            </>
-          }
-        >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void perform(async () => {
-                const state = await send("prepare", {
-                  controller: controller(),
-                  publisher: view()!.serverPublisher?.address ?? "",
-                  noticeAccepted: accepted(),
-                });
-                return state;
-              });
-            }}
-          >
-            <p data-testid="enrollment-identity">
-              Community: {view()!.dns?.selection?.name ?? ""} at{" "}
-              {view()!.dns?.verifiedHostname ?? ""}
-            </p>
+              <p role="status">Setup state: {view()!.phase}</p>
+              <Show when={view()!.selection && !view()!.challenge}>
+                <button
+                  disabled={locked()}
+                  onClick={() => void perform(() => send("resume-prepare"))}
+                >
+                  Resume original preparation
+                </button>
+              </Show>
+              <Show when={view()!.challenge}>
+                <p>{view()!.notice}</p>
+                <p>
+                  Policy: {view()!.policy.admissionPolicy.version} (
+                  {view()!.policy.admissionPolicy.sha256}). Initial controller gas:{" "}
+                  {formatEther(BigInt(view()!.policy.controllerInitialWei))} ETH.
+                  Initial publisher gas:{" "}
+                  {formatEther(BigInt(view()!.policy.publisherInitialWei))} ETH.
+                </p>
+                <p>
+                  Your wallet authorizes this community, its controller and publisher,
+                  exact origin, configuration and selected pilot policy. It does not
+                  send a community transaction.
+                </p>
+                <Show when={!view()!.controllerAuthorized}>
+                  <button
+                    disabled={locked()}
+                    onClick={() =>
+                      void perform(async () =>
+                        send("authorize", { signature: await sign(view()!.challenge) }),
+                      )
+                    }
+                  >
+                    Authorize the exact community installation
+                  </button>
+                </Show>
+                <Show when={view()!.controllerAuthorized}>
+                  <button
+                    disabled={locked()}
+                    onClick={() => void perform(() => send("reconcile"))}
+                  >
+                    Reconcile original enrollment
+                  </button>
+                </Show>
+              </Show>
+              <Show when={view()!.controllerAuthorized}>
+                <h2>Install on this Linux host</h2>
+                <Show
+                  when={view()!.installationAvailable}
+                  fallback={
+                    <p>
+                      The real Linux Web2 installer is unavailable. Enrollment is
+                      retained; this community is not reported installed.
+                    </p>
+                  }
+                >
+                  <button
+                    disabled={locked()}
+                    onClick={() => void perform(() => send("installation-prepare"))}
+                  >
+                    Review Linux installation
+                  </button>
+                  <Show when={view()!.installPlan}>
+                    <p>
+                      Install {view()!.installPlan!.summary.name} at{" "}
+                      {view()!.installPlan!.summary.origin}, using the authorized
+                      controller and publisher shown above. Names, learning and Dance
+                      remain disabled.
+                    </p>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={reviewed()}
+                        onChange={(e) => setReviewed(e.currentTarget.checked)}
+                        disabled={locked()}
+                      />
+                      I reviewed this installation on the selected host.
+                    </label>
+                    <button
+                      disabled={locked() || !reviewed()}
+                      onClick={() =>
+                        void perform(async () => {
+                          const current = view()!;
+                          const installationSignature = current.installationApproved
+                            ? undefined
+                            : await sign(current.installationChallenge);
+                          return send("install", {
+                            planId: current.installPlan!.planId,
+                            planDigest: current.installPlan!.planDigest,
+                            approved: true,
+                            ...(installationSignature === undefined
+                              ? {}
+                              : { installationSignature }),
+                          });
+                        })
+                      }
+                    >
+                      Install reviewed community
+                    </button>
+                    <button
+                      disabled={locked()}
+                      onClick={() => void perform(() => send("installation-status"))}
+                    >
+                      Read installation status
+                    </button>
+                  </Show>
+                </Show>
+              </Show>
+              <Show
+                when={
+                  view()!.controllerAuthorized &&
+                  view()!.observation?.state === "running" &&
+                  !view()!.enrollment?.operations.some(
+                  (op) => op.kind === "registration" && op.state === "consumed",
+                )
+                }
+              >
+                <h2>Community registration</h2>
+                <p>
+                  Registration starts automatically after the registrar verifies a
+                  fresh signed public HTTPS readback of this exact installation. Only
+                  that verified original is registered; a lost reply is reconciled
+                  rather than replaced.
+                </p>
+                <button
+                  disabled={locked()}
+                  onClick={() => void perform(() => send("reconcile"))}
+                >
+                  Reconcile original enrollment
+                </button>
+              </Show>
+              <Show
+                when={view()!.enrollment?.operations.some(
+                  (op) => op.kind === "registration" && op.state === "consumed",
+                )}
+              >
+                <Show when={view()!.fundingAvailable}>
+                  <h2>Initial publication gas</h2>
+                  <p>
+                    Pirate supplies the policy's capped initial gas allocation. Each
+                    distinct recipient authorizes this enrollment; no funding key is
+                    collected.
+                  </p>
+                  <For each={view()!.recipients}>
+                    {(r) => (
+                      <p>
+                        {r.address}: {formatEther(BigInt(r.value))} ETH
+                      </p>
+                    )}
+                  </For>
+                  <button
+                    disabled={locked()}
+                    onClick={() => void perform(() => send("topup"))}
+                  >
+                    {view()!.fundingAuthorized
+                      ? "Retry original gas allocation"
+                      : "Authorize initial gas allocation"}
+                  </button>
+                </Show>
+                <h2>Owner publishing authorization</h2>
+                <p>
+                  Publishing is reviewed separately from enrollment, login and song
+                  terms. Policy: {view()!.policy.admissionPolicy.version} (
+                  {view()!.policy.admissionPolicy.sha256}).
+                </p>
+                <Show when={!view()!.publishing}>
+                  <label>
+                    Nominated owner wallet
+                    <input
+                      pattern="0x[a-fA-F0-9]{40}"
+                      value={owner() || view()!.selection!.controller}
+                      onInput={(e) => {
+                        setOwner(e.currentTarget.value.toLowerCase());
+                        setRolesReviewed(false);
+                      }}
+                      disabled={locked()}
+                    />
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={rolesReviewed()}
+                      onChange={(e) => setRolesReviewed(e.currentTarget.checked)}
+                      disabled={locked()}
+                    />
+                    I reviewed the controller, owner and server publisher for
+                    publishing
+                  </label>
+                  <button
+                    disabled={locked() || !rolesReviewed()}
+                    onClick={() =>
+                      void perform(() =>
+                        send("publishing-prepare", {
+                          ownerWallet: owner() || view()!.selection!.controller,
+                          rolesReviewed: rolesReviewed(),
+                        }),
+                      )
+                    }
+                  >
+                    Review owner publishing
+                  </button>
+                </Show>
+                <Show when={view()!.publishing}>
+                  <p>Owner: {view()!.publishing!.authorization.ownerWallet}</p>
+                  <p>
+                    Window: {view()!.publishing!.authorization.validFrom} through{" "}
+                    {view()!.publishing!.authorization.expiresAt} (Unix seconds).
+                  </p>
+                  <p>
+                    Destination: chain{" "}
+                    {view()!.publishing!.selection.grant.destination.chainId}, Posts{" "}
+                    {view()!.publishing!.selection.grant.destination.postsContract},
+                    publisher{" "}
+                    {view()!.publishing!.selection.grant.destination.publisher}.
+                  </p>
+                  <p>
+                    Limits: songs {view()!.publishing!.selection.grant.limits.songs};
+                    pin additions {view()!.publishing!.selection.grant.limits.pinAdds}
+                    ; pin bytes {view()!.publishing!.selection.grant.limits.pinBytes};
+                    recognition requests{" "}
+                    {view()!.publishing!.selection.grant.limits.recognitionRequests};
+                    post fee wei{" "}
+                    {view()!.publishing!.selection.grant.limits.postFeeWei}.
+                  </p>
+                  <Show when={!view()!.publishing!.authorized}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={ownerReviewed()}
+                        onChange={(e) => setOwnerReviewed(e.currentTarget.checked)}
+                        disabled={locked()}
+                      />
+                      I reviewed the owner policy, window, destination and every
+                      service limit
+                    </label>
+                    <button
+                      disabled={locked() || !ownerReviewed()}
+                      onClick={() =>
+                        void perform(async () =>
+                          send("publishing-authorize", {
+                            signature: await sign(
+                              view()!.publishing!.typedData,
+                              view()!.publishing!.requestDigest,
+                            ),
+                            requestDigest: view()!.publishing!.requestDigest,
+                            reviewed: ownerReviewed(),
+                          }),
+                        )
+                      }
+                    >
+                      Authorize owner publishing
+                    </button>
+                  </Show>
+                  <Show
+                    when={
+                      view()!.publishing!.authorized && !view()!.publishing!.attached
+                    }
+                  >
+                    <button
+                      disabled={locked() || (!view()!.publishing!.pending && !view()!.publishing!.live)}
+                      onClick={() =>
+                        void perform(() =>
+                          send(
+                            view()!.publishing!.pending
+                              ? "publishing-reconcile"
+                              : "publishing-attach",
+                          ),
+                        )
+                      }
+                    >
+                      {view()!.publishing!.pending
+                        ? "Reconcile original publishing attachment"
+                        : "Attach reviewed publishing grant"}
+                    </button>
+                  </Show>
+                  <Show when={view()!.publishing!.attached}>
+                    <p>{view()!.publishing!.live ? "Publishing grant attached" : "Original grant attachment recorded; window expired"}</p>
+                  </Show>
+                </Show>
+              </Show>
+              <h2>Media storage</h2>
+              <p>
+                Check, rotate or recover the community media credential for this
+                installation. Returning continues this same enrollment.
+              </p>
+              <button
+                type="button"
+                disabled={locked()}
+                onClick={() => setStorageDetour(true)}
+              >
+                Open media storage
+              </button>
+              <Show when={view()!.observation}>
+                <p role="status">
+                  Last installation observation: {view()!.observation!.state}
+                </p>
+              </Show>
+            </Match>
+          </Switch>
+          </main>
+          <aside class="setup-rail" aria-label="Setup progress">
+            <h2>Setup progress</h2>
+            <ol>
+              <For each={railLabels}>
+                {(label, index) => (
+                  <li aria-current={index() === railCurrent() ? "step" : undefined}>
+                    <span
+                      aria-hidden="true"
+                      class={
+                        "rail-marker" +
+                        (railDone()[index()] || index() <= railCurrent()
+                          ? " rail-active"
+                          : "")
+                      }
+                    >
+                      {railDone()[index()] && index() < railCurrent() ? "✓" : index() + 1}
+                    </span>
+                    <span class={index() === railCurrent() ? "rail-current" : "rail-label"}>
+                      {label}
+                    </span>
+                  </li>
+                )}
+              </For>
+            </ol>
+          </aside>
+        </div>
+        <footer class="setup-footer">
+          <Show when={!continuation() && activeScreen() === "hub"}>
+            <button type="button" class="footer-back" onClick={() => { setNameDraft(communityName()); go("name"); }}>
+              Edit name
+            </button>
             <button
               type="button"
-              disabled={locked()}
-              onClick={() =>
-                void perform(async () => {
-                  const account = await wallet().connect();
-                  setController(account.address);
-                  if (!owner()) setOwner(account.address);
-                  setRolesReviewed(false);
-                  return api.state();
-                })
-              }
+              class="footer-primary"
+              disabled={!dnsVerified() || locked()}
+              onClick={() => go("storage")}
             >
-              Connect MOSS
-            </button>
-            <p>Controller: {controller() || "Connect your human controller"}</p>
-            <p>
-              Server publisher:{" "}
-              {view()!.serverPublisher?.address ??
-                "Managed publisher custody unavailable"}
-            </p>
-            <label>
-              Owner wallet
-              <input
-                required
-                pattern="0x[a-fA-F0-9]{40}"
-                value={owner()}
-                onInput={(e) => {
-                  setOwner(e.currentTarget.value.toLowerCase());
-                  setRolesReviewed(false);
-                  setOwnerReviewed(false);
-                }}
-                disabled={locked()}
-              />
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={rolesReviewed()}
-                onChange={(e) => setRolesReviewed(e.currentTarget.checked)}
-                disabled={locked()}
-              />
-              I reviewed the controller, owner and server publisher
-            </label>
-            <p>{view()!.notice}</p>
-            <label>
-              <input
-                type="checkbox"
-                checked={accepted()}
-                onChange={(e) => setAccepted(e.currentTarget.checked)}
-                disabled={locked()}
-              />
-              I accept this pilot notice and its storage limitations.
-            </label>
-            <button
-              type="submit"
-              disabled={
-                locked() ||
-                !accepted() ||
-                !rolesReviewed() ||
-                !controller() ||
-                !view()!.serverPublisher
-              }
-            >
-              Prepare enrollment
-            </button>
-          </form>
-        </Show>
-        <p role="status">Setup state: {view()!.phase}</p>
-        <Web2DnsSection
-          view={() => view()}
-          locked={locked}
-          act={(action, input) => dnsAct(action, input)}
-        />
-        <Show when={view()!.selection || view()!.dns?.verifiedHostname}>
-          <Web2StorageSection
-            view={() => view()}
-            locked={locked}
-            act={(action, input) => storageAct(action, input)}
-          />
-        </Show>
-        <Show when={view()!.selection && !view()!.challenge}>
-          <button
-            disabled={locked()}
-            onClick={() => void perform(() => send("resume-prepare"))}
-          >
-            Resume original preparation
-          </button>
-        </Show>
-        <Show when={view()!.challenge}>
-          <p>{view()!.notice}</p>
-          <p>
-            Policy: {view()!.policy.admissionPolicy.version} (
-            {view()!.policy.admissionPolicy.sha256}). Initial controller gas:{" "}
-            {formatEther(BigInt(view()!.policy.controllerInitialWei))} ETH.
-            Initial publisher gas:{" "}
-            {formatEther(BigInt(view()!.policy.publisherInitialWei))} ETH.
-          </p>
-          <p>
-            Your wallet authorizes this community, its controller and publisher,
-            exact origin, configuration and selected pilot policy. It does not
-            send a community transaction.
-          </p>
-          <Show when={!view()!.controllerAuthorized}>
-            <button
-              disabled={locked()}
-              onClick={() =>
-                void perform(async () =>
-                  send("authorize", { signature: await sign(view()!.challenge) }),
-                )
-              }
-            >
-              Authorize the exact community installation
+              Continue setup
             </button>
           </Show>
-          <Show when={view()!.controllerAuthorized}>
-            <button
-              disabled={locked()}
-              onClick={() => void perform(() => send("reconcile"))}
-            >
-              Reconcile original enrollment
+          <Show when={!continuation() && activeScreen() === "name"}>
+            <button type="submit" form="name-form" class="footer-primary">
+              Continue
             </button>
           </Show>
-        </Show>
-        <Show when={view()!.controllerAuthorized}>
-          <h2>Install on this Linux host</h2>
-          <Show
-            when={view()!.installationAvailable}
-            fallback={
-              <p>
-                The real Linux Web2 installer is unavailable. Enrollment is
-                retained; this community is not reported installed.
-              </p>
-            }
-          >
-            <button
-              disabled={locked()}
-              onClick={() => void perform(() => send("installation-prepare"))}
-            >
-              Review Linux installation
-            </button>
-            <Show when={view()!.installPlan}>
-              <p>
-                Install {view()!.installPlan!.summary.name} at{" "}
-                {view()!.installPlan!.summary.origin}, using the authorized
-                controller and publisher shown above. Names, learning and Dance
-                remain disabled.
-              </p>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={reviewed()}
-                  onChange={(e) => setReviewed(e.currentTarget.checked)}
-                  disabled={locked()}
-                />
-                I reviewed this installation on the selected host.
-              </label>
-              <button
-                disabled={locked() || !reviewed()}
-                onClick={() =>
-                  void perform(async () => {
-                    const current = view()!;
-                    const installationSignature = current.installationApproved
-                      ? undefined
-                      : await sign(current.installationChallenge);
-                    return send("install", {
-                      planId: current.installPlan!.planId,
-                      planDigest: current.installPlan!.planDigest,
-                      approved: true,
-                      ...(installationSignature === undefined
-                        ? {}
-                        : { installationSignature }),
-                    });
-                  })
-                }
-              >
-                Install reviewed community
-              </button>
-              <button
-                disabled={locked()}
-                onClick={() => void perform(() => send("installation-status"))}
-              >
-                Read installation status
-              </button>
-            </Show>
-          </Show>
-        </Show>
-        <Show
-          when={
-            view()!.controllerAuthorized &&
-            view()!.observation?.state === "running" &&
-            !view()!.enrollment?.operations.some(
-            (op) => op.kind === "registration" && op.state === "consumed",
-          )
-          }
-        >
-          <h2>Community registration</h2>
-          <p>
-            Registration starts automatically after the registrar verifies a
-            fresh signed public HTTPS readback of this exact installation. Only
-            that verified original is registered; a lost reply is reconciled
-            rather than replaced.
-          </p>
-          <button
-            disabled={locked()}
-            onClick={() => void perform(() => send("reconcile"))}
-          >
-            Reconcile original enrollment
-          </button>
-        </Show>
-        <Show
-          when={view()!.enrollment?.operations.some(
-            (op) => op.kind === "registration" && op.state === "consumed",
-          )}
-        >
-          <Show when={view()!.fundingAvailable}>
-            <h2>Initial publication gas</h2>
-            <p>
-              Pirate supplies the policy's capped initial gas allocation. Each
-              distinct recipient authorizes this enrollment; no funding key is
-              collected.
-            </p>
-            <For each={view()!.recipients}>
-              {(r) => (
-                <p>
-                  {r.address}: {formatEther(BigInt(r.value))} ETH
-                </p>
-              )}
-            </For>
-            <button
-              disabled={locked()}
-              onClick={() => void perform(() => send("topup"))}
-            >
-              {view()!.fundingAuthorized
-                ? "Retry original gas allocation"
-                : "Authorize initial gas allocation"}
+          <Show when={!continuation() && (activeScreen() === "address" || activeScreen() === "hns" || activeScreen() === "ens")}>
+            <button type="button" class="footer-back" onClick={() => go("hub")}>
+              Back to addresses
             </button>
           </Show>
-          <h2>Owner publishing authorization</h2>
-          <p>
-            Publishing is reviewed separately from enrollment, login and song
-            terms. Policy: {view()!.policy.admissionPolicy.version} (
-            {view()!.policy.admissionPolicy.sha256}).
-          </p>
-          <Show when={!view()!.publishing}>
-            <label>
-              Nominated owner wallet
-              <input
-                pattern="0x[a-fA-F0-9]{40}"
-                value={owner() || view()!.selection!.controller}
-                onInput={(e) => {
-                  setOwner(e.currentTarget.value.toLowerCase());
-                  setRolesReviewed(false);
-                }}
-                disabled={locked()}
-              />
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={rolesReviewed()}
-                onChange={(e) => setRolesReviewed(e.currentTarget.checked)}
-                disabled={locked()}
-              />
-              I reviewed the controller, owner and server publisher for
-              publishing
-            </label>
-            <button
-              disabled={locked() || !rolesReviewed()}
-              onClick={() =>
-                void perform(() =>
-                  send("publishing-prepare", {
-                    ownerWallet: owner() || view()!.selection!.controller,
-                    rolesReviewed: rolesReviewed(),
-                  }),
-                )
-              }
-            >
-              Review owner publishing
+          <Show when={continuation() && storageDetour()}>
+            <button type="button" class="footer-back" onClick={() => setStorageDetour(false)}>
+              Back to setup
             </button>
           </Show>
-          <Show when={view()!.publishing}>
-            <p>Owner: {view()!.publishing!.authorization.ownerWallet}</p>
-            <p>
-              Window: {view()!.publishing!.authorization.validFrom} through{" "}
-              {view()!.publishing!.authorization.expiresAt} (Unix seconds).
-            </p>
-            <p>
-              Destination: chain{" "}
-              {view()!.publishing!.selection.grant.destination.chainId}, Posts{" "}
-              {view()!.publishing!.selection.grant.destination.postsContract},
-              publisher{" "}
-              {view()!.publishing!.selection.grant.destination.publisher}.
-            </p>
-            <p>
-              Limits: songs {view()!.publishing!.selection.grant.limits.songs};
-              pin additions {view()!.publishing!.selection.grant.limits.pinAdds}
-              ; pin bytes {view()!.publishing!.selection.grant.limits.pinBytes};
-              recognition requests{" "}
-              {view()!.publishing!.selection.grant.limits.recognitionRequests};
-              post fee wei{" "}
-              {view()!.publishing!.selection.grant.limits.postFeeWei}.
-            </p>
-            <Show when={!view()!.publishing!.authorized}>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={ownerReviewed()}
-                  onChange={(e) => setOwnerReviewed(e.currentTarget.checked)}
-                  disabled={locked()}
-                />
-                I reviewed the owner policy, window, destination and every
-                service limit
-              </label>
-              <button
-                disabled={locked() || !ownerReviewed()}
-                onClick={() =>
-                  void perform(async () =>
-                    send("publishing-authorize", {
-                      signature: await sign(
-                        view()!.publishing!.typedData,
-                        view()!.publishing!.requestDigest,
-                      ),
-                      requestDigest: view()!.publishing!.requestDigest,
-                      reviewed: ownerReviewed(),
-                    }),
-                  )
-                }
-              >
-                Authorize owner publishing
-              </button>
-            </Show>
-            <Show
-              when={
-                view()!.publishing!.authorized && !view()!.publishing!.attached
-              }
+          <Show when={!continuation() && activeScreen() === "storage"}>
+            <button type="button" class="footer-back" onClick={() => go("hub")}>
+              Back to addresses
+            </button>
+            <button
+              type="button"
+              class="footer-primary"
+              disabled={!storageSaved() || locked()}
+              onClick={() => go("wallet")}
             >
-              <button
-                disabled={locked() || (!view()!.publishing!.pending && !view()!.publishing!.live)}
-                onClick={() =>
-                  void perform(() =>
-                    send(
-                      view()!.publishing!.pending
-                        ? "publishing-reconcile"
-                        : "publishing-attach",
-                    ),
-                  )
-                }
-              >
-                {view()!.publishing!.pending
-                  ? "Reconcile original publishing attachment"
-                  : "Attach reviewed publishing grant"}
-              </button>
-            </Show>
-            <Show when={view()!.publishing!.attached}>
-              <p>{view()!.publishing!.live ? "Publishing grant attached" : "Original grant attachment recorded; window expired"}</p>
-            </Show>
+              Continue setup
+            </button>
           </Show>
-        </Show>
-        <Show when={view()!.observation}>
-          <p role="status">
-            Last installation observation: {view()!.observation!.state}
-          </p>
-        </Show>
+          <Show when={!continuation() && activeScreen() === "wallet"}>
+            <button type="button" class="footer-back" onClick={() => go("storage")}>
+              Back to media storage
+            </button>
+          </Show>
+        </footer>
         <button
           disabled={busy()}
           onClick={() => void perform(() => api.state(), true)}

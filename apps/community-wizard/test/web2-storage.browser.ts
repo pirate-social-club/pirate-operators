@@ -72,35 +72,28 @@ test("operator saves the media token, loses the reply, and recovers the same gen
 
     await page.goto(f.origin + "/?setup=linux-web2");
     await expect(
-      page.getByRole("heading", { name: "Set up your HTTPS community" }),
+      page.getByRole("heading", { name: "Name your community" }),
     ).toBeVisible();
     // DNS verification comes first; storage appears once control is proven,
     // before enrollment preparation.
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
 
-    // DNS verification is the enrollment precondition: the operator proves
-    // control of the community hostname first, and preparation consumes that
-    // proof server-side rather than any typed-in origin.
-    const verifyDns = async () => {
-      const dnsSection = page.getByTestId("dns-section");
-      await dnsSection.getByLabel("Community name", { exact: true }).fill(f.communityName);
-      await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
-      await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
-      const txtName = await page.getByLabel("TXT record name").inputValue();
-      const txtValue = await page.getByLabel("TXT value").inputValue();
-      f.dnsAnswers.txt.set(txtName, [txtValue]);
-      await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
-      await expect(page.getByTestId("dns-verified")).toBeVisible();
-    };
-    await verifyDns();
-    await initiateWindow("Connect MOSS");
-    await page.getByLabel("I reviewed the controller, owner and server publisher").check();
-    await expect(page.getByLabel("Pilot invitation")).toHaveCount(0);
-    await page.getByLabel("I accept this pilot notice", { exact: false }).check();
-    await page.getByRole("button", { name: "Prepare enrollment", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "Authorize the exact community installation" }),
-    ).toBeVisible();
+    // The operator names the community as a browser draft, proves control of
+    // the community hostname, and reaches storage through the hub — all before
+    // any wallet connection or enrollment preparation.
+    await page.getByLabel("Community name").fill(f.communityName);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await page.getByTestId("hub-web-address").getByRole("button", { name: "Set up" }).click();
+    const dnsSection = page.getByTestId("dns-section");
+    await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
+    await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
+    const txtName = await page.getByLabel("TXT record name").inputValue();
+    const txtValue = await page.getByLabel("TXT value").inputValue();
+    f.dnsAnswers.txt.set(txtName, [txtValue]);
+    await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
+    await expect(page.getByTestId("dns-verified")).toBeVisible();
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
 
     // The storage step is now visible. The token field is masked and empty.
     await expect(

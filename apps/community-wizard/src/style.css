@@ -598,3 +598,36 @@ pre.command {
  .linux-setup .card button { white-space:normal; margin-top:8px; }
  .linux-setup .card button + button { margin-left:0; }
 }
+
+/* Installed community-setup composition: name-first screen, Addresses and
+ * names hub, server-derived progress rail and footer navigation, in the
+ * wizard's own Root theme. */
+.linux-setup .setup-layout { max-width:1120px; margin:0 auto; padding:28px 5vw 40px; display:grid; grid-template-columns:minmax(0,704px) minmax(168px,208px); gap:48px; align-items:start; }
+.linux-setup .setup-content { display:grid; gap:18px; align-content:start; }
+.linux-setup .setup-content h1 { font-size:1.7rem; margin:0 0 4px; color:#233a2d; }
+.linux-setup .setup-content h1:focus { outline:none; }
+.linux-setup .setup-rail { border-left:1px solid #dedfd3; padding-left:24px; position:sticky; top:24px; }
+.linux-setup .setup-rail h2 { font-size:0.95rem; margin:0; color:#334831; }
+.linux-setup .setup-rail ol { list-style:none; margin:18px 0 0; padding:0; display:grid; gap:16px; }
+.linux-setup .setup-rail li { display:flex; align-items:center; gap:10px; }
+.linux-setup .rail-marker { display:grid; place-items:center; width:24px; height:24px; border-radius:50%; font-size:12px; font-weight:600; background:#e6e8db; color:#6b766c; flex-shrink:0; }
+.linux-setup .rail-marker.rail-active { background:#d7e2c8; color:#33512e; }
+.linux-setup .rail-label { font-size:13px; color:#6b766c; }
+.linux-setup .rail-current { font-size:13px; font-weight:600; color:#233a2d; }
+.linux-setup .hub-card { border:1px solid #dedfd3; border-radius:10px; background:#fffefb; overflow:hidden; }
+.linux-setup .hub-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:18px; padding:20px 22px; }
+.linux-setup .hub-row + .hub-row { border-top:1px solid #eceee2; }
+.linux-setup .hub-row-text h2 { font-size:1.02rem; margin:0; color:#2c4630; }
+.linux-setup .hub-row-text p { margin:4px 0 0; font-size:0.9rem; color:#51614e; overflow-wrap:anywhere; }
+.linux-setup .hub-status { color:#6b766c; font-size:0.85rem; }
+.linux-setup .hub-verified { color:#3f6b34; font-weight:600; }
+.linux-setup .setup-note { font-size:0.9rem; color:#61715f; }
+.linux-setup .setup-footer { max-width:1120px; margin:0 auto; padding:14px 5vw 22px; display:flex; justify-content:flex-end; gap:12px; border-top:1px solid #dedfd3; }
+.linux-setup .setup-footer:empty { display:none; }
+.linux-setup .footer-back { background:none; border:1px solid #cfd4c2; border-radius:6px; padding:9px 16px; color:#415c37; margin-right:auto; }
+.linux-setup .footer-primary { background:#293f31; color:#f7f7eb; border:none; border-radius:6px; padding:9px 20px; }
+.linux-setup .footer-primary:disabled { background:#a9b39f; }
+@media(max-width:850px) {
+ .linux-setup .setup-layout { grid-template-columns:minmax(0,1fr); gap:24px; }
+ .linux-setup .setup-rail { display:none; }
+}

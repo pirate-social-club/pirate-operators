@@ -52,6 +52,11 @@ export function Web2DnsSection(props: {
     action: "dns-select" | "dns-check",
     input: Record<string, unknown>,
   ) => Promise<DnsView | null>;
+  /** Browser-held draft collected on the name-first screen. The name stays a
+   * draft until dns-select submits it together with the hostname; once the
+   * server holds a selection its name is authoritative. When neither exists
+   * the editable input renders as a fallback. */
+  draftName?: () => string;
 }) {
   const [editing, setEditing] = createSignal(false);
   const [entryError, setEntryError] = createSignal("");
@@ -63,13 +68,26 @@ export function Web2DnsSection(props: {
   const control = () => dns()?.control ?? "unstarted";
   const verified = () => control() === "verified";
   // The entry form shows when nothing is selected yet or the operator asked
-  // to change the address. A change invalidates the old proof server-side.
-  const entering = () => !dns()?.selection || editing();
+  // to change the address. A hostname change invalidates the old proof
+  // server-side; a reselection with the same hostname keeps it. An explicitly
+  // edited name draft that differs from the persisted selection also reopens
+  // the form, because that change only exists once dns-select submits it.
+  const draftDiffers = () => {
+    const draft = props.draftName?.().trim();
+    return Boolean(draft && dns()?.selection && draft !== dns()!.selection!.name);
+  };
+  const entering = () => !dns()?.selection || editing() || draftDiffers();
+
+  // The authoritative name is the server's selection once made, otherwise the
+  // browser draft carried from the name-first screen. Only the fallback path
+  // reads the editable input.
+  const fixedName = () =>
+    props.draftName?.().trim() || dns()?.selection?.name || "";
 
   async function submitSelection(event: Event) {
     event.preventDefault();
     setEntryError("");
-    const name = nameInput?.value.trim() ?? "";
+    const name = fixedName() || (nameInput?.value.trim() ?? "");
     const hostname = hostInput?.value.trim() ?? "";
     if (!name) {
       setEntryError("Enter a community name.");
@@ -108,16 +126,27 @@ export function Web2DnsSection(props: {
       <Show when={entering()}>
         <form onSubmit={submitSelection}>
           <p>You choose the public address for members in this step.</p>
-          <label>
-            Community name
-            <input
-              ref={nameInput}
-              type="text"
-              autocomplete="off"
-              value={dns()?.selection?.name ?? ""}
-              disabled={props.locked()}
-            />
-          </label>
+          <Show
+            when={fixedName()}
+            fallback={
+              <label>
+                Community name
+                <input
+                  ref={nameInput}
+                  type="text"
+                  autocomplete="off"
+                  value={dns()?.selection?.name ?? ""}
+                  disabled={props.locked()}
+                />
+              </label>
+            }
+          >
+            {(fixed) => (
+              <p data-testid="dns-fixed-name">
+                Community: {fixed()}
+              </p>
+            )}
+          </Show>
           <label>
             Community web address
             <input

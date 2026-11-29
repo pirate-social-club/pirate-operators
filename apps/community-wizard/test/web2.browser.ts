@@ -8,7 +8,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
   page,
   context,
 }, info) => {
-  test.setTimeout(120000);
+  test.setTimeout(180000);
   const previous = process.cwd();
   // The real native chain fixture consumes repository-owned compiled artifacts.
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -71,25 +71,105 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
         requests.push({ path: url.pathname, method: request.method() });
     });
     await page.goto(f.origin + "/?setup=linux-web2");
+
+    // The approved entry is the name-first screen, with the server-derived
+    // progress rail beside it. An empty draft cannot continue.
     await expect(
-      page.getByRole("heading", { name: "Set up your HTTPS community" }),
+      page.getByRole("heading", { name: "Name your community" }),
+    ).toBeVisible();
+    const rail = page.getByLabel("Setup progress");
+    await expect(rail).toBeVisible();
+    for (const label of ["Community name", "Addresses and names", "Media storage", "Controller wallet"])
+      await expect(rail.getByText(label, { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByText("Enter a community name.")).toBeVisible();
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+
+    // The central hub. Setup cannot continue until domain control is proven,
+    // and the unavailable optional names stay truthful about the pilot.
+    await expect(
+      page.getByRole("heading", { name: "Addresses and names" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("hub-hns")).toContainText("Unavailable in this pilot");
+    await expect(page.getByTestId("hub-ens")).toContainText("Unavailable in this pilot");
+    await expect(page.getByTestId("hub-ens")).not.toContainText("after your first release");
+    await expect(
+      page.getByRole("button", { name: "Continue setup", exact: true }),
+    ).toBeDisabled();
+    await page.getByTestId("hub-hns").getByRole("button", { name: "Details" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Handshake member names" }),
+    ).toBeVisible();
+    await expect(page.getByText("unavailable in this pilot", { exact: false })).toBeVisible();
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Addresses and names" }),
     ).toBeVisible();
 
-    // DNS verification is the enrollment precondition: the operator proves
-    // control of the community hostname first, and preparation consumes that
-    // proof server-side rather than any typed-in origin.
-    const verifyDns = async () => {
-      const dnsSection = page.getByTestId("dns-section");
-      await dnsSection.getByLabel("Community name", { exact: true }).fill(f.communityName);
-      await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
-      await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
-      const txtName = await page.getByLabel("TXT record name").inputValue();
-      const txtValue = await page.getByLabel("TXT value").inputValue();
-      f.dnsAnswers.txt.set(txtName, [txtValue]);
-      await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
-      await expect(page.getByTestId("dns-verified")).toBeVisible();
-    };
-    await verifyDns();
+    // The address screen carries the draft as fixed context: the name is not
+    // re-entered here, and it is not persisted until dns-select submits it
+    // with the hostname.
+    await page.getByTestId("hub-web-address").getByRole("button", { name: "Set up" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Set your web address" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("dns-fixed-name")).toHaveText("Community: Harbor Lights");
+    const dnsSection = page.getByTestId("dns-section");
+    await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
+    await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
+    const txtName = await page.getByLabel("TXT record name").inputValue();
+    const txtValue = await page.getByLabel("TXT value").inputValue();
+    // A wrong value mismatches; the corrected value verifies.
+    f.dnsAnswers.txt.set(txtName, ["pirate-verify=previous-code"]);
+    await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
+    await expect(page.getByTestId("dns-mismatch")).toBeVisible();
+    f.dnsAnswers.txt.set(txtName, [txtValue]);
+    f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
+    await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
+    await expect(page.getByTestId("dns-verified")).toBeVisible();
+
+    // The normal edit path: returning to the name screen prefills the
+    // persisted draft, changing it re-opens the selection form, and dns-select
+    // with the same hostname keeps the verified proof — no re-check needed.
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await page.getByRole("button", { name: "Edit name", exact: true }).click();
+    await expect(page.getByLabel("Community name")).toHaveValue("Harbor Lights");
+    await page.getByLabel("Community name").fill("Harbor Nights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Addresses and names" }),
+    ).toBeVisible();
+    await expect(page.getByText("Harbor Nights", { exact: false }).first()).toBeVisible();
+    await page.getByTestId("hub-web-address").getByRole("button", { name: "View" }).click();
+    // The edited draft differs from the persisted selection, so the form is
+    // presented again with the new name fixed and the same hostname retained.
+    await expect(page.getByTestId("dns-fixed-name")).toHaveText("Community: Harbor Nights");
+    await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
+    await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
+    await expect(page.getByTestId("dns-verified")).toBeVisible();
+    expect((await f.state()).dns?.selection?.name).toBe("Harbor Nights");
+
+    // Back at the hub the verified gate is open; storage comes next.
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Connect media storage" }),
+    ).toBeVisible();
+    const field = page.getByLabel("Filebase IPFS RPC API token");
+    await expect(field).toHaveAttribute("type", "password");
+    f.filebase.accepted.set("token-alpha", 3);
+    await field.fill("token-alpha");
+    await page.getByRole("button", { name: "Check and save token", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Token saved", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
+
+    // The controller wallet screen connects MOSS and prepares enrollment.
+    await expect(
+      page.getByRole("heading", { name: "Connect your controller wallet" }),
+    ).toBeVisible();
     await initiateWindow("Connect MOSS");
     await expect(page.getByLabel("Owner wallet", {exact:true})).toHaveValue(f.prepareInput.controller);
     await page.getByLabel("Owner wallet", {exact:true}).fill(f.nominatedOwner);
@@ -97,9 +177,32 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await page
       .getByLabel("I accept this pilot notice", { exact: false })
       .check();
+    await expect(page.getByTestId("enrollment-identity")).toContainText("Harbor Nights");
     await page
       .getByRole("button", { name: "Prepare enrollment", exact: true })
       .click();
+    await expect(
+      page.getByRole("button", { name: "Authorize the exact community installation" }),
+    ).toBeVisible();
+    expect(await f.preparationCount()).toBe(1);
+
+    // A real hosted wizard restart mid-enrollment: the same original
+    // preparation resumes without duplication, the credential state survives
+    // redacted, and the install and publishing activation remain reachable
+    // through normal entry afterwards.
+    await f.restart();
+    // The restarted runner listens on a fresh loopback port; the pairing
+    // cookie is host-scoped and still authenticates the new origin.
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(
+      page.getByRole("button", { name: "Authorize the exact community installation" }),
+    ).toBeVisible();
+    expect(await f.preparationCount()).toBe(1);
+    const restartedState = await f.state();
+    expect(restartedState.mediaStorage?.state).toBe("saved");
+    expect(restartedState.mediaStorage?.generation).toBe(1);
+    expect((await page.content()).includes("token-alpha")).toBe(false);
+
     await initiateWindow("Authorize the exact community installation");
     await expect(page.getByRole("alert")).toContainText("cancelled");
     expect((await f.state()).controllerAuthorized).toBe(false);
@@ -214,6 +317,33 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
           r.path === "/api/secrets",
       ),
     ).toBe(false);
+
+    // The continuation keeps a normal-entry route back to the original storage
+    // section: rotation works there after enrollment and installation, and
+    // returning continues the same original without redoing any step.
+    await page.getByRole("button", { name: "Open media storage", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Token saved", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByTestId("storage-detour-identity")).toContainText("Harbor Nights");
+    await page.getByText("Replace or revoke this token", { exact: true }).click();
+    await page.getByRole("button", { name: "Replace token", exact: true }).click();
+    await page.getByLabel("Filebase IPFS RPC API token").fill("token-beta");
+    f.filebase.accepted.set("token-beta", 5);
+    await page.getByRole("button", { name: "Check and save replacement", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Token saved", exact: true }),
+    ).toBeVisible();
+    expect((await f.state()).mediaStorage?.generation).toBe(2);
+    await page.getByRole("button", { name: "Back to setup", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Set up your HTTPS community" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Publishing grant attached", { exact: true }),
+    ).toBeVisible();
+    expect(await f.preparationCount()).toBe(1);
+    expect(f.broadcasts()).toBe(before);
     await page.screenshot({
       path: info.outputPath("web2-automatic-registration.png"),
       fullPage: true,

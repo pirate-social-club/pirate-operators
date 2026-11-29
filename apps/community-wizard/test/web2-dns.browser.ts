@@ -23,23 +23,25 @@ test("operator proves DNS control before enrollment, then saves storage with los
     ]);
     await page.goto(f.origin + "/?setup=linux-web2");
     await expect(
-      page.getByRole("heading", { name: "Set up your HTTPS community" }),
+      page.getByRole("heading", { name: "Name your community" }),
     ).toBeVisible();
 
-    // Before anything else: the web address step is present, and media
-    // storage is not — it unlocks only after control is verified.
-    await expect(
-      page.getByRole("heading", { name: "Community web address" }),
-    ).toBeVisible();
+    // Before anything else: media storage is not reachable — it unlocks only
+    // after control is verified.
     await expect(
       page.getByRole("heading", { name: "Connect media storage" }),
     ).toHaveCount(0);
 
-    // Community name and custom hostname first.
+    // Community name first as a browser draft, then the custom hostname on
+    // the address screen, where the draft is fixed context rather than input.
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Addresses and names" }),
+    ).toBeVisible();
+    await page.getByTestId("hub-web-address").getByRole("button", { name: "Set up" }).click();
     const dnsSection = page.getByTestId("dns-section");
-    await dnsSection
-      .getByLabel("Community name", { exact: true })
-      .fill("Harbor Lights");
+    await expect(page.getByTestId("dns-fixed-name")).toHaveText("Community: Harbor Lights");
     await dnsSection
       .getByLabel("Community web address", { exact: true })
       .fill("songs.example.com");
@@ -81,10 +83,6 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await page.getByTestId("dns-routing").getByText("Route traffic").click();
     await expect(page.getByLabel("server IPv4 address")).toHaveValue("203.0.113.10");
 
-    // Storage is now visible — still before any wallet or enrollment.
-    await expect(
-      page.getByRole("heading", { name: "Connect media storage" }),
-    ).toBeVisible();
 
     // Changing the hostname invalidates the old proof: the challenge form
     // returns with a fresh code and the verified card is gone.
@@ -118,8 +116,10 @@ test("operator proves DNS control before enrollment, then saves storage with los
       .click();
     await expect(page.getByTestId("dns-verified")).toBeVisible();
 
-    // Continue to storage and repeat the lost-reply recovery, still with no
-    // enrollment preparation anywhere in the run.
+    // Continue to storage through the hub and repeat the lost-reply recovery,
+    // still with no enrollment preparation anywhere in the run.
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Connect media storage" }),
     ).toBeVisible();
@@ -147,14 +147,19 @@ test("operator proves DNS control before enrollment, then saves storage with los
     ).toBeVisible();
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
 
-    // A plain browser refresh keeps the interrupted step through the
-    // retained non-secret request id.
+    // A plain browser refresh resumes at the storage step and keeps the
+    // interrupted step through the retained non-secret request id.
     await page.reload();
     await expect(
       page.getByRole("button", { name: "Check saved token", exact: true }),
     ).toBeVisible();
-    // The DNS proof survives the same refresh unchanged.
-    await expect(page.getByTestId("dns-verified")).toBeVisible();
+    // The DNS proof survives the same refresh unchanged, read back on the hub.
+    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
+    await expect(page.getByTestId("hub-web-address")).toContainText("Domain control verified");
+    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Check saved token", exact: true }),
+    ).toBeVisible();
 
     await page
       .getByRole("button", { name: "Check saved token", exact: true })
