@@ -128,7 +128,7 @@ test(
         const cid = url.pathname.replace(/^\/ipfs\//, "");
         const bytes = pins.get(cid);
         if (!bytes) return new Response("not found", { status: 404 });
-        return new Response(bytes, { status: 200 });
+        return new Response(Buffer.from(bytes), { status: 200 });
       }
       return new Response("unexpected fixture target", { status: 502 });
     };
