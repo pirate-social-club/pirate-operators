@@ -577,7 +577,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ) return;
     feedRefreshInFlight = true;
     void get<CommunityFeed>("/api/feed").then((posts) => {
-      if (posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId)
+      if (
+        posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId &&
+        JSON.stringify(posts) !== JSON.stringify(feed())
+      )
         setFeed(posts);
     }).catch(() => undefined).finally(() => {
       feedRefreshInFlight = false;
