@@ -26,6 +26,7 @@ import type { OperationResult, Reconciliation } from "./publication.ts";
 
 export interface ReleasePorts {
   client: ManagedClient;
+  communityStorage?: true;
   grantHash: string;
   /** Registered releases only. Absent under the unregistered owner policy. */
   registrationOperator?: Address;

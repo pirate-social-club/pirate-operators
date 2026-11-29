@@ -129,7 +129,8 @@ export default {
         const { managedDigest, requireDedicatedManagedSigner, selectionFor } = await import("../packages/release/managed-publishing-admission.ts"),
           r = await service.forCommunity(managedDigest(community)), current = await service.current(r),
           signer = requireDedicatedManagedSigner(managedDigest(env.MODERATION_SIGNER_PRIVATE_KEY), r.deployment.rpcUrl);
-        insist(typeof env.FILEBASE_IPFS_TOKEN === "string" && env.FILEBASE_IPFS_TOKEN.length > 0 && env.FILEBASE_IPFS_TOKEN.length <= 8192 &&
+        insist((request.headers.get("x-pirate-pin-custody") === "community" ||
+          (typeof env.FILEBASE_IPFS_TOKEN === "string" && env.FILEBASE_IPFS_TOKEN.length > 0 && env.FILEBASE_IPFS_TOKEN.length <= 8192)) &&
           signer.address.toLowerCase() === current.policies.moderationSigner, "managed_release_credentials_unavailable", 503);
         insist(managedDigest(grantDigest) === r.grant.sha256, "managed_selection_changed", 409);
         const observation = await service.journal.observation(r, selectionFor(r).selectionDigest);

@@ -56,6 +56,9 @@ class SqliteStatement {
     return row as T;
   }
   async all<T>(): Promise<{ results: T[]; success: true }> {
+    return this.allSync<T>();
+  }
+  allSync<T>(): { results: T[]; success: true } {
     const stmt = this.statement();
     return { results: stmt.all(...this.values) as T[], success: true };
   }
@@ -65,6 +68,7 @@ class SqliteStatement {
 }
 
 export interface SqliteD1 {
+  withSession(constraint: "first-primary"): Pick<SqliteD1, "prepare" | "batch">;
   prepare(sql: string): SqliteStatement;
   batch<T>(statements: SqliteStatement[]): Promise<{ results: T[]; success: true }[]>;
   exec(sql: string): Promise<void>;
@@ -80,12 +84,17 @@ export function openSqliteD1(file: string): SqliteD1 {
   db.exec("PRAGMA foreign_keys=ON");
   db.exec("PRAGMA busy_timeout=5000");
   const client: SqliteD1 = {
+    withSession(constraint) {
+      assert.equal(constraint, "first-primary");
+      return client;
+    },
     prepare: (sql) => new SqliteStatement(db, sql),
     async batch<T>(statements: SqliteStatement[]) {
       db.exec("BEGIN IMMEDIATE");
       try {
         const out: { results: T[]; success: true }[] = [];
-        for (const statement of statements) out.push(await statement.all<T>());
+        // Keep the entire SQLite transaction in a single synchronous turn.
+        for (const statement of statements) out.push(statement.allSync<T>());
         db.exec("COMMIT");
         return out;
       } catch (error) {

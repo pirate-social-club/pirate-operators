@@ -248,3 +248,15 @@ test("pending recognition recording refuses a new catalog upload after real owne
   assert.deepEqual(recovered.originalCall,original.originalCall);
   assert.deepEqual(recovered.operations,original.operations);
 });
+
+test("installed community pinner publishes the approved catalog song once across a lost Filebase reply", {timeout: 180000}, async t => {
+  const fixture = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(fixture.close);
+  fixture.loseNextPinAcknowledgement();
+  const song = await fixture.publish(await fixture.login(), { restart: true });
+  assert.equal(song.job.phase, "published");
+  assert.equal(fixture.effects.pinAdds, 3);
+  assert.equal(fixture.effects.broadcasts, 1);
+  await fixture.assertPublicSong(song);
+  await fixture.assertLocalPinReceipts(song.jobId);
+});

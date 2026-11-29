@@ -293,10 +293,10 @@ export async function createCommunityMediaStorage(
     },
     /** Resolve the active generation for local publication use only. The
      * plaintext exists inside the action callback and is zeroized after. */
-    async useToken<T>(action: (token: string) => Promise<T>): Promise<T> {
+    async useToken<T>(action: (token: string) => Promise<T>, generation?: number): Promise<T> {
       assert(!disposed);
       await input.lease.assertHeld();
-      const record = await active();
+      const record = generation === undefined ? await active() : await load(generation);
       insist(record, "media_storage_credential_missing", 409);
       return input.channel.withKey(
         input.keyRef,
@@ -345,7 +345,7 @@ export async function createCommunityMediaStorage(
           : probe.state === "declined"
             ? { state: "declined" as const }
             : { state: "unavailable" as const };
-      });
+      }, record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
       // reverting to a bare saved appearance.

@@ -255,7 +255,7 @@ export async function runWeb2Native(configPath: string) {
     const file = join(scratch, mode + ".capnp");
     await writeExclusive(
       file,
-      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket),
+      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true),
     );
     await syncDirectory(scratch);
     await current();

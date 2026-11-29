@@ -1,3 +1,12 @@
+import { communityStorageHost } from "./community-storage-host.ts";
+import { socketFetch } from "./community-pin-socket.ts";
+import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
+import { openCommunityPinExecutor, type CommunityPinJournalView } from "../../deploy/linux/community-publication-pins.ts";
+import { communityReleaseService } from "../../deploy/linux/community-release-service.ts";
+import { listenCommunityRelease } from "../../deploy/linux/community-release-socket.ts";
+import { communityPinSocket } from "../../deploy/linux/community-release-path.ts";
+import { pinOperationId } from "../../packages/release/artifacts.ts";
+import { ownerReleaseKey } from "../../packages/release/owner-release.ts";
 import {managedAdmissionFixture} from "./managed-admission-gate.ts";
 import { web2OwnerAuthorizationData } from "./web2-first-song-chain.ts";
 import type { OwnerAuthorization } from "../../packages/community/owner-authorization.ts";
@@ -86,7 +95,7 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean } = {}) {
+export async function web2FirstSongFixture(options: { localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime(),
     mf = new Miniflare({
@@ -98,7 +107,14 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
     });
   let chain: Awaited<ReturnType<typeof web2SongChain>> | undefined;
   let http: Awaited<ReturnType<typeof canonicalHttpFixture>> | undefined;
+  let local: Awaited<ReturnType<typeof openCommunityPinExecutor>> | undefined;
+  let storage: Awaited<ReturnType<typeof communityStorageHost>> | undefined;
+  let listener: Awaited<ReturnType<typeof listenCommunityRelease>> | undefined;
+  let startLocal: (() => Promise<void>) | undefined;
   const close = async () => {
+    await listener?.close();
+    await local?.close();
+    await storage?.close();
     const results = await Promise.allSettled([
       http?.close(),
       chain?.close(),
@@ -193,6 +209,7 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
       )
       .run();
     chain = await web2SongChain(recognition,{contractController:options.contractController,evidenceDirectory:evidenceDirectory+"/first-song"});
+    if (options.song) await chain.rpc("evm_setIntervalMining", [1]);
     const c = chain;
     const deployment = c.deployment,
       now = Math.floor(Date.now() / 1000),
@@ -640,6 +657,36 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
           }
         : {}),
     } as unknown as ManagedEnv;
+    if (options.localStorage) {
+      insist(options.http && options.authorizationVersion === 2, "installed_catalog_fixture_required");
+      storage = await communityStorageHost(scope.hostInstallationId);
+      const host = storage;
+      const token = crypto.randomUUID();
+      const send = async (request: Request) => {
+        if (new URL(request.url).origin === "https://rpc.filebase.io")
+          assert.equal(request.headers.get("authorization"), "Bearer " + token);
+        else assert.equal(request.headers.has("authorization"), false);
+        return pinTransport(request);
+      };
+      const vault = await openCommunityMediaVault({ ...host, stateRoot: host.root, keyRef: "community-media", keyGeneration: 1,
+        installationId: scope.hostInstallationId, send });
+      assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
+      const readbackKeyFile = host.root + "/fixture-readback.key";
+      startLocal = async () => {
+        await listener?.close();
+        await local?.close();
+        local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send});
+        listener = await listenCommunityRelease(readbackKeyFile, deployment.origin, communityReleaseService({
+          installationId:scope.hostInstallationId, deployment, currentConfiguration:current,
+          currentAttachment:async () => attachment, pins:local,
+          managedGrant:{reconcile:async digest => ({selectionDigest:digest, grantDigest:grant.sha256,
+            admissionReference:selection.admissionReference, state:managedAdmission.revoked ? "absent" : "attached"})},
+          source:{signer:web2Publisher,chain:canonicalChain,transport:request=>http!.transport(request)},
+        }));
+      };
+      await startLocal();
+      env.COMMUNITY_PIN_SERVICE = {fetch:(request:Request)=>socketFetch(communityPinSocket(readbackKeyFile),request)} as Fetcher;
+    }
     if (options.http)
       http = await canonicalHttpFixture(
         new Map([
@@ -663,6 +710,8 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
     let acceptedPin: SignedServiceRequest | undefined;
     env.MANAGED_RELEASE_SERVICE = {
       async fetch(request: Request) {
+        if (options.localStorage && new URL(request.url).pathname.startsWith("/v1/owner-releases/"))
+          throw Error("community pin escaped to the managed service");
         if(new URL(request.url).pathname === "/health")healthRequests.push({community:request.headers.get("x-pirate-community"),grant:request.headers.get("x-pirate-owner-grant")});
         const wire =
           new URL(request.url).pathname === "/v1/owner-releases/pin"
@@ -737,14 +786,14 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
       };
     }
     type Account = Awaited<ReturnType<typeof login>>;
-    const audio = new Uint8Array(1600 * 417);
-    for (let i = 0; i < 1600; i++) audio.set([0xff, 0xfb, 0x90, 0], i * 417);
+    const audio = options.song?.audio ?? new Uint8Array(1600 * 417);
+    if (!options.song) for (let i = 0; i < 1600; i++) audio.set([0xff, 0xfb, 0x90, 0], i * 417);
     const reserve = (account: Account) =>
       account.write(
         "/api/uploads",
         "POST",
         JSON.stringify({
-          title: "Actual Web2 first song",
+          title: options.song?.title ?? "Actual Web2 first song",
           language: "en",
           lyrics: options.lyrics ?? "We sail away\nWe sail away",
           original: true,
@@ -783,11 +832,12 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
         { "content-type": "audio/mpeg" },
       );
       assert.equal(uploaded.status, 200, await uploaded.clone().text());
-      for (const slot of ["instrumental", "vocals"]) {
+      for (const slot of ["instrumental", "vocals"] as const) {
+        const stemBytes = options.song?.[slot] ?? audio;
         const reservedStem = await account.write(
           `/api/uploads/${submissionId}/stems/${slot}`,
           "POST",
-          JSON.stringify({ sha256: sha256(audio), byteLength: audio.length }),
+          JSON.stringify({ sha256: sha256(stemBytes), byteLength: stemBytes.length }),
           { "content-type": "application/json" },
         );
         assert.equal(
@@ -798,7 +848,7 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
         const stem = await account.write(
           `/api/uploads/${submissionId}/stems/${slot}`,
           "PUT",
-          audio,
+          stemBytes,
           { "content-type": "audio/mpeg" },
         );
         assert.equal(stem.status, 200, await stem.clone().text());
@@ -862,6 +912,7 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
               else originalBeforeRestart.set(op.operation_id, op.prepared_json);
             }
           catalog = build();
+          await startLocal?.();
           restarts++;
           await communityScheduled(env);
         }
@@ -934,6 +985,19 @@ export async function web2FirstSongFixture(options: { http?: boolean; authorizat
       login,
       publish,
       reserve,
+      restartLocalPinner: startLocal,
+      async assertLocalPinReceipts(jobId:string) {
+        assert(local);
+        const key = ownerReleaseKey(grant, jobId), receipts = [];
+        for (const role of ["audio", "lyrics", "post_manifest"] as const) {
+          const row: CommunityPinJournalView | null = await local.journal(pinOperationId(key, role));
+          assert.equal(row?.state, "confirmed");
+          assert.equal(row?.grantHash, key);
+          receipts.push({role, operationId:row!.operationId, result:row!.result});
+        }
+        assert.equal((await managedDb.prepare("SELECT COUNT(*) AS count FROM funded_pins").first())?.count, 0);
+        return receipts;
+      },
       async recognitionSnapshot(jobId:string) {
         const reservation=(await recognitionDb.prepare("SELECT * FROM shared_recognition_reservations WHERE job_id=?").bind(jobId).first<Reservation>())!;
         assert(reservation);

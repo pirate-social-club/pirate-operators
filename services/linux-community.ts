@@ -15,6 +15,8 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
   if(isWeb2Deployment(deployment)){
     const original=await web2ApplicationOriginal(env);
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
+    if (env.WEB2_PUBLISHING_ATTACHMENT_JSON)
+      insist(env.COMMUNITY_PIN_SERVICE, "community_pin_service_unavailable", 503);
     const digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
     return {...env,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
       const row=await env.DB.withSession("first-primary").prepare(`SELECT a.account_id

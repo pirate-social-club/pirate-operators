@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { randomBytes, generateKeyPairSync } from "node:crypto";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { randomBytes } from "node:crypto";
 
 // VPS-local pin execution for community-owned publication, end to end on the
 // real key agent, the real encrypted vault, the real SQLite journal and the
@@ -18,63 +18,10 @@ test(
   "community pin execution journals, recovers a lost reply and verifies retrieval",
   { timeout: 60000 },
   async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "pirate-pin-exec-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    for (const name of ["operation", "keys", "agent", "vault", "pins"])
-      await mkdir(join(root, name), { mode: 0o700 });
-    const { processIdentity, acquireOperation } = await import(
-      "../deploy/linux/backend-state.ts"
-    );
-    const frame = await processIdentity(process.pid);
-    assert(frame);
     const installationId = "fixture-community-pin-installation";
-    const lease = await acquireOperation(
-      join(root, "operation"),
-      "pin-executor-test",
-      installationId,
-      { purpose: "integration" },
-      frame.pidNamespace,
-    );
-    const pair = generateKeyPairSync("ed25519");
-    await writeFile(
-      join(root, "keys", "issuer.der"),
-      pair.privateKey.export({ format: "der", type: "pkcs8" }),
-      { mode: 0o600 },
-    );
-    const master = randomBytes(32);
-    await writeFile(join(root, "keys", "master"), master, { mode: 0o600 });
-    const { startManagedKeyAgent, createManagedKeyClient } = await import(
-      "../deploy/linux/managed-key-channel.ts"
-    );
-    const authenticationKey = randomBytes(32);
-    const agent = await startManagedKeyAgent({
-      socket: join(root, "agent", "key.sock"),
-      directory: join(root, "agent"),
-      installationId,
-      authenticationKey,
-      lease,
-      keys: [
-        {
-          ref: "community-media",
-          generation: 1,
-          path: join(root, "keys", "master"),
-          bytes: 32,
-        },
-      ],
-      signingKeyFile: join(root, "keys", "issuer.der"),
-      trust: {
-        keyId: "pin-executor-test-issuer",
-        spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-      },
-      permittedProfileDigests: new Set<string>(),
-      capturedRoots: [],
-    });
-    const channel = await createManagedKeyClient({
-      socket: join(root, "agent", "key.sock"),
-      installationId,
-      authenticationKey,
-      lease,
-    });
+    const host = await communityStorageHost(installationId);
+    const { root, channel, lease } = host;
+    t.after(host.close);
     const { preparePin } = await import("../packages/community/ipfs.ts");
     const { openCommunityMediaVault } = await import(
       "../deploy/linux/community-media-bootstrap.ts"
@@ -87,7 +34,7 @@ test(
     const pins = new Map<string, Uint8Array>();
     const adds: { cid: string; bytes: number }[] = [];
     const requests: string[] = [];
-    let dropNextAdd = false;
+    let dropNextAdd = false, outage = false;
     const transport = async (request: Request): Promise<Response> => {
       const url = new URL(request.url);
       requests.push(request.method + " " + url.origin + url.pathname + url.search);
@@ -96,6 +43,7 @@ test(
       if (url.origin === "https://rpc.filebase.io") {
         assert.equal(bearer, token, "provider saw an unexpected credential");
         if (url.pathname === "/api/v0/pin/ls") {
+          if (outage) return new Response(null, {status:503});
           const wanted = url.searchParams.get("arg");
           const keys: Record<string, { Type: string }> = {};
           for (const [cid] of pins)
@@ -169,10 +117,17 @@ test(
     // Genesis Again: the approved bytes and the intent computed from them.
     const audio = new Uint8Array(1600 * 417);
     for (let i = 0; i < 1600; i++) audio.set([0xff, 0xfb, 0x90, 0], i * 417);
-    randomBytes(0); // shape parity with the song fixture construction
     const intent = await preparePin(audio, "audio/mpeg");
     const operationId = "0x" + randomBytes(32).toString("hex");
 
+    outage = true;
+    await assert.rejects(executor.pin(operationId, grant, intent, audio, "execute"), /community_storage_access_unconfirmed/);
+    assert.equal(adds.length, 0);
+    outage = false;
+    await assert.rejects(executor.pin(operationId, grant, intent, audio, "execute", async () => {
+      throw Error("fixture_grant_withdrawn_before_dispatch");
+    }), /fixture_grant_withdrawn_before_dispatch/);
+    assert.equal(adds.length, 0);
     const first = await executor.pin(operationId, grant, intent, audio, "execute");
     assert.equal(first.state, "confirmed");
     if (first.state === "confirmed") {
@@ -231,7 +186,6 @@ test(
     );
 
     await executor.close();
-    channel.dispose();
-    await agent.close();
+
   },
 );
