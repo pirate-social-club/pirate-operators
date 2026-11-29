@@ -1,5 +1,6 @@
 import { expect, test, type Browser } from "@playwright/test";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,7 @@ test("owner broadcasts through the local community service and the public feed l
     stdio: ["ignore", "pipe", "pipe"],
   });
   let browser: Browser | undefined;
+  let journalTimer: ReturnType<typeof setInterval> | undefined, probeTimer: ReturnType<typeof setInterval> | undefined;
   const serverErrors: string[] = [], artifact: Record<string, unknown> = {};
   server.stderr?.on("data", chunk => {
     serverErrors.push(String(chunk));
@@ -51,14 +53,56 @@ test("owner broadcasts through the local community service and the public feed l
       const body = await response.json() as { broadcast: { publication?: Record<string, unknown> } };
       publicationSamples.push({ label, atMs: Date.now(), publication: body.broadcast.publication });
     };
-    page.on("response", response => {
-      void (async () => {
-        if (response.url().includes("/go-live"))
-          broadcastId = ((await response.json()) as { broadcast: { id: string } }).broadcast.id;
-        if (response.url().includes("/end"))
-          endPublication = ((await response.json()) as { broadcast: { publication?: unknown } }).broadcast.publication;
-      })().catch(() => undefined);
-    });
+    type JournalEvent = {
+      sequence: number; path: string; kind: string; status: string; byteLength: number;
+      captureCompletedAtMs?: number; receivedAtMs: number; serviceReceivedAtMs?: number; confirmedAtMs?: number; nodeAcknowledgedAtMs?: number;
+      reference?: string; feedIndex?: string; payloadSha256?: string; playlist?: { highestContiguousMediaSegment: number; closing: boolean };
+    };
+    type Journal = { gatewayUrl: string; feedOwner: string; feedTopic: string; events: JournalEvent[] };
+    const journalSamples: Array<Record<string, unknown>> = [];
+    const gatewayObservations: Array<Record<string, unknown>> = [];
+    Object.assign(artifact, { journalSamples, gatewayObservations });
+    const observedGatewayReferences = new Set<string>(), gatewayInFlight = new Set<string>();
+    const gatewayProbePromises: Promise<void>[] = [];
+    const fetchJournal = async (): Promise<Journal | null> => {
+      if (!broadcastId) return null;
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`).catch(() => null);
+      return response?.ok() ? await response.json() as Journal : null;
+    };
+    const sampleJournal = async (label: string) => {
+      const journal = await fetchJournal();
+      if (!journal) return;
+      const inventory = journal.events.filter(row => row.kind === "media" && row.path.startsWith("segment-") && ["pending", "uploading"].includes(row.status)).length;
+      journalSamples.push({ label, atMs: Date.now(), pendingOrUploadingMediaSegments: inventory, journal });
+    };
+    const probeGatewayReferences = async () => {
+      const journal = await fetchJournal();
+      if (!journal) return;
+      for (const row of journal.events) {
+        if (row.kind !== "media" || row.status !== "confirmed" || !row.reference) continue;
+        if (observedGatewayReferences.has(row.reference) || gatewayInFlight.has(row.reference)) continue;
+        gatewayInFlight.add(row.reference);
+        const reference = row.reference, path = row.path, firstProbeAtMs = Date.now();
+        gatewayProbePromises.push((async () => {
+          try {
+            const response = await host.request.get(`${journal.gatewayUrl.replace(/\/+$/, "")}/bzz/${reference}/`, { timeout: 5_000 });
+            if (!response.ok()) return;
+            const body = await response.body();
+            if (!observedGatewayReferences.has(reference)) {
+              observedGatewayReferences.add(reference);
+              gatewayObservations.push({
+                path, reference, firstProbeAtMs, firstSuccessfulAtMs: Date.now(), byteLength: body.byteLength,
+                sha256: createHash("sha256").update(body).digest("hex"),
+              });
+            }
+          } catch {
+            // A later sample retries; absence stays explicit in the final receipt.
+          } finally {
+            gatewayInFlight.delete(reference);
+          }
+        })());
+      }
+    };
     page.setDefaultTimeout(12_000);
     viewer.setDefaultTimeout(12_000);
     const title = "Local community broadcast";
@@ -87,7 +131,12 @@ test("owner broadcasts through the local community service and the public feed l
     });
     await page.getByLabel("Live title").fill(title);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string } };
+    broadcastId = goLiveBody.broadcast.id;
+    journalTimer = setInterval(() => void sampleJournal("interval"), 1_000);
+    probeTimer = setInterval(() => void probeGatewayReferences(), 500);
     await expect(page.locator("[data-live-broadcasting]")).toBeVisible();
     const goLiveAtMs = Date.now();
     await samplePublication("go-live");
@@ -166,10 +215,16 @@ test("owner broadcasts through the local community service and the public feed l
     expect(decoded.audioBytes).toBeGreaterThan(0);
     expect(viewerRequests.some(url => new URL(url).pathname.startsWith("/bzz/"))).toBe(true);
     const playbackElement = await video.elementHandle();
+    const endResponsePromise = page.waitForResponse(response => response.url().includes("/end") && response.request().method() === "POST");
+    const endClickAtMs = Date.now();
     await page.getByRole("button", { name: "End live", exact: true }).click();
+    const endResponse = await endResponsePromise;
+    const endBody = await endResponse.json() as { broadcast: { endedAtMs?: number; publication?: unknown } };
+    const endResponseAtMs = Date.now();
+    endPublication = endBody.broadcast.publication;
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_END_TIMEOUT_MS ?? (fixtureUploadDelayMs > 0 ? 60_000 : 15_000)) });
     expect(endPublication).toMatchObject({ mode: "swarm", failedFiles: 0 });
-    Object.assign(artifact, { endPublication });
+    Object.assign(artifact, { endPublication, endClickAtMs, endResponseAtMs, terminalWriteAtMs: endBody.broadcast.endedAtMs ?? null });
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: Number(process.env.PIRATE_LIVE_VIEWER_END_TIMEOUT_MS ?? 8_000) });
     expect(await playbackElement!.evaluate(node => node === document.querySelector("video"))).toBe(true);
     expect(viewer.url()).toBe(postUrl);
@@ -177,13 +232,77 @@ test("owner broadcasts through the local community service and the public feed l
     const post = feed.livePosts.find((row: { title: string }) => row.title === title);
     expect(post).toMatchObject({ postUrl: new URL(postUrl).pathname, state: "ended" });
     const playlist = await guest.request.get(origin + "/api/public/live/" + post.postId + "/live.m3u8");
-    expect(await playlist.text()).toContain("#EXT-X-ENDLIST");
+    const finalPlaylistText = await playlist.text();
+    expect(finalPlaylistText).toContain("#EXT-X-ENDLIST");
+    if (journalTimer) clearInterval(journalTimer);
+    if (probeTimer) clearInterval(probeTimer);
+    await sampleJournal("after-end");
+    await probeGatewayReferences();
+    await Promise.allSettled(gatewayProbePromises);
+    await expect.poll(async () => {
+      await probeGatewayReferences();
+      await Promise.allSettled(gatewayProbePromises);
+      const journal = await fetchJournal();
+      if (!journal) return -1;
+      return journal.events.filter(row =>
+        row.kind === "media" && row.reference && !observedGatewayReferences.has(row.reference)).length;
+    }, { timeout: Number(process.env.PIRATE_LIVE_GATEWAY_PROBE_TIMEOUT_MS ?? 10_000), intervals: [500] }).toBe(0);
+    const finalJournal = await fetchJournal();
+    if (!finalJournal) throw new Error("live_publication_journal_unavailable");
+    const mediaRows = finalJournal.events.filter(row => row.kind === "media" && row.reference);
+    const journalReferences = new Set(mediaRows.map(row => row.reference));
+    const playlistReferences = [...finalPlaylistText.matchAll(/\/bzz\/([0-9a-f]{64})\//g)].map(match => match[1]);
+    const closingPlaylist = finalJournal.events.filter(row => row.kind === "playlist" && row.playlist?.closing).at(-1);
+    const independentPublicVerification: Record<string, unknown> = { feedObserved: false };
+    if (closingPlaylist?.payloadSha256) {
+      const feedResponse = await host.request.get(
+        `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}/`,
+        { timeout: 10_000 },
+      ).catch(() => null);
+      independentPublicVerification.feedStatus = feedResponse?.status() ?? null;
+      if (feedResponse?.ok()) {
+        const payload = await feedResponse.body();
+        const payloadSha256 = createHash("sha256").update(payload).digest("hex");
+        let resolved = payload, playlistReference: string | undefined;
+        try {
+          const decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
+          if (decoded.schema === "pirate.live-playlist-reference/1" && decoded.reference) {
+            playlistReference = decoded.reference;
+            const playlistResponse = await host.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: 10_000 });
+            if (playlistResponse.ok()) resolved = await playlistResponse.body();
+          }
+        } catch {
+          // Short playlists are carried directly as feed payloads.
+        }
+        Object.assign(independentPublicVerification, {
+          feedObserved: true,
+          feedIndex: closingPlaylist.feedIndex,
+          payloadSha256,
+          payloadMatchesIntent: payloadSha256 === closingPlaylist.payloadSha256,
+          ...(playlistReference ? { playlistReference } : {}),
+          resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
+        });
+      }
+    }
+    const mediaReceipts = mediaRows.map(row => ({
+      ...row,
+      gateway: gatewayObservations.find(observation => observation.reference === row.reference) ?? { unobserved: true },
+    }));
+    const receiptVerificationCompletedAtMs = Date.now();
+    Object.assign(artifact, { journalSamples, finalJournal, mediaReceipts, playlistReferences, independentPublicVerification, receiptVerificationCompletedAtMs });
+    expect(independentPublicVerification).toMatchObject({ feedObserved: true, payloadMatchesIntent: true, resolvedPlaylistMatchesServiceRead: true });
+    expect(playlistReferences.length).toBeGreaterThan(0);
+    expect(playlistReferences.every(reference => journalReferences.has(reference))).toBe(true);
+    expect(mediaReceipts.every(row => !(row.gateway as { unobserved?: boolean }).unobserved)).toBe(true);
 
     const later = await guest.newPage();
     const requests: string[] = [];
     later.on("request", req => requests.push(new URL(req.url()).pathname));
+    const replayOpenStartedAtMs = Date.now();
     await later.goto(postUrl);
     const replay = later.locator("video");
+    await expect.poll(() => replay.evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames), { timeout: Number(process.env.PIRATE_LIVE_REPLAY_TIMEOUT_MS ?? 5_000) }).toBeGreaterThan(0);
+    const replayFirstFrameAtMs = Date.now();
     await expect.poll(() => replay.evaluate(node => {
       const duration = (node as HTMLVideoElement).duration;
       return Number.isFinite(duration) ? duration : 0;
@@ -216,12 +335,19 @@ test("owner broadcasts through the local community service and the public feed l
       capture, decoded, requestedLiveSeconds, broadcastWallClockMs: Date.now() - goLiveAtMs,
       timeBeforeEnd, liveMeasurements, livePublication, publicationSamples, endPublication,
       transportSelection: "normal community owner runtime", viewerRequests, seek,
+      journalSamples, finalJournal, mediaReceipts, playlistReferences, receiptVerificationCompletedAtMs,
+      replayOpenStartedAtMs, replayFirstFrameAtMs,
+      replayOpenToFirstFrameMs: replayFirstFrameAtMs - replayOpenStartedAtMs,
+      endClickToVerifiedReplayFirstFrameMs: replayFirstFrameAtMs - endClickAtMs,
+      terminalWriteToVerifiedReplayFirstFrameMs: endBody.broadcast.endedAtMs ? replayFirstFrameAtMs - endBody.broadcast.endedAtMs : null,
       replayOpenedWithoutFeed: true, finalState: post.state, serverErrors,
     });
     await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify(artifact, null, 2));
     artifactWritten = true;
     await Promise.all([host.close(), guest.close()]);
   } finally {
+    if (journalTimer) clearInterval(journalTimer);
+    if (probeTimer) clearInterval(probeTimer);
     if (!artifactWritten && (Object.keys(artifact).length || serverErrors.length))
       await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
     await browser?.close();

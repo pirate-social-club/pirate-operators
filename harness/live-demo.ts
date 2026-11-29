@@ -275,6 +275,7 @@ const env = {
   OWNER_GRANT_JSON: JSON.stringify(ownerGrant),
   OWNER_AUTHORIZATION_JSON: JSON.stringify(ownerAuthorization),
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+  LIVE_SWARM_RECEIPT_DEBUG: "1",
   ...(swarm ? {
     LIVE_SWARM_NODE_URL: swarm.nodeUrl,
     LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl,

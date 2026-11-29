@@ -29,10 +29,10 @@ export interface LiveBroadcastPorts {
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
-  readonly uploadFile: (id: string, path: string, body: ArrayBuffer) => Promise<void>;
+  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
-    upload: (path: string, body: ArrayBuffer) => Promise<void>;
+    upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
   readonly copyAddress?: (address: string) => Promise<boolean>;
 }
@@ -183,7 +183,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       try {
         session = await props.ports.startCapture({
           stream: currentStream,
-          upload: (path, body) => props.ports.uploadFile(started.broadcast.id, path, body),
+          upload: (path, body, metadata) => props.ports.uploadFile(started.broadcast.id, path, body, metadata),
         });
       } catch (captureError) {
         await props.ports.endBroadcast(started.broadcast.id).catch(() => undefined);

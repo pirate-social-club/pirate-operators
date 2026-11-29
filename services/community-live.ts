@@ -22,6 +22,7 @@ interface LiveEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
   LIVE_FUNDING_ADDRESS?: string;
+  LIVE_SWARM_RECEIPT_DEBUG?: string;
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;
@@ -242,7 +243,7 @@ export async function communityLiveApi(
 ) {
   const url = new URL(request.url);
   const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
-  const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(url.pathname);
+  const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end|\/journal)?$/.exec(url.pathname);
   const broadcastFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(url.pathname);
   const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(url.pathname);
   const publicLiveSlug = /^\/api\/public\/live-post\/([a-z0-9][a-z0-9-]{1,80})$/.exec(url.pathname);
@@ -419,12 +420,15 @@ export async function communityLiveApi(
       httpMetadata: { contentType: contentType(path) },
     });
     const uploadTransport = broadcastTransport(stored, configuredTransport);
+    const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
+    const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;
     if (uploadTransport)
       await uploadTransport.accept({
         broadcast: stored,
         path,
         bytes: new Uint8Array(body),
         contentType: contentType(path),
+        ...(captureCompletedAtMs ? { captureCompletedAtMs } : {}),
       });
     return reply({ stored: true }, 201);
   }
@@ -434,16 +438,24 @@ export async function communityLiveApi(
     const publication = readTransport ? await readTransport.status(stored) : localPublication();
     return reply({ broadcast: { ...stored, publication } });
   }
+  if (broadcastItem![2] === "/journal") {
+    insist(read, "method_not_allowed", 405);
+    insist(env.LIVE_SWARM_RECEIPT_DEBUG === "1", "live_broadcast_not_found", 404);
+    const journalTransport = broadcastTransport(stored, configuredTransport);
+    insist(journalTransport?.journal, "live_publication_journal_unavailable", 404);
+    return reply(await journalTransport.journal(stored));
+  }
   insist(request.method === "POST", "method_not_allowed", 405);
   exact(await jsonBody(request), []);
   if (stored.state === "ended") return reply({ broadcast: stored });
   const endTransport = broadcastTransport(stored, configuredTransport);
   if (endTransport) await endTransport.finalize(stored);
+  const terminalWriteAtMs = Date.now();
   const ended: StoredLiveBroadcast = {
     ...stored,
     state: "ended",
-    endedAtMs: nowMs,
-    updatedAtMs: nowMs,
+    endedAtMs: terminalWriteAtMs,
+    updatedAtMs: terminalWriteAtMs,
   };
   await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
   const publication = endTransport ? await endTransport.status(ended) : localPublication();

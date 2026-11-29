@@ -48,10 +48,13 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
       return reply.broadcast;
     },
-    async uploadFile(id: string, path: string, body: ArrayBuffer): Promise<void> {
+    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }): Promise<void> {
       await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
         method: "PUT",
-        headers: { "content-type": "application/octet-stream" },
+        headers: {
+          "content-type": "application/octet-stream",
+          ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
+        },
         body,
       });
     },

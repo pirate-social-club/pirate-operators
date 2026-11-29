@@ -22,7 +22,7 @@ export interface LiveCaptureSession {
 }
 export interface LiveCaptureOptions {
   readonly stream: MediaStream;
-  readonly upload: (path: string, body: ArrayBuffer) => Promise<void>;
+  readonly upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
   readonly videoBitrate?: number;
   readonly audioBitrate?: number;
   readonly targetDurationSeconds?: number;
@@ -77,10 +77,10 @@ export async function startLiveCapture(
     rejectError = reject;
   });
   let uploadChain = Promise.resolve();
-  const enqueueUpload = (path: string, body: ArrayBuffer) => {
+  const enqueueUpload = (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
     uploadChain = uploadChain.then(async () => {
       if (failed) throw failed;
-      await options.upload(path, body);
+      await options.upload(path, body, { captureCompletedAtMs });
       uploaded.push(path);
       bytes += body.byteLength;
     }).catch((error) => {
@@ -94,7 +94,7 @@ export async function startLiveCapture(
     "master.m3u8",
     ({ path }) =>
       new BufferTarget({
-        onFinalize: (buffer) => enqueueUpload(path, buffer),
+        onFinalize: (buffer) => enqueueUpload(path, buffer, Date.now()),
       }),
   );
   const output = new Output({
