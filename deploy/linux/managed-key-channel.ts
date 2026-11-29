@@ -30,7 +30,7 @@ export async function createManagedKeyClient(input:{socket:string; installationI
   const key=Buffer.from(input.authenticationKey);const expected=await lstat(input.socket);
   assert(expected.isSocket() && expected.uid===process.getuid!() && !(expected.mode&0o077));
   let disposed=false;
-  async function call(action:"key"|"sign-profile",ref:string,generation:number,body?:unknown) {
+  async function call(action:"key"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     assert(!disposed);await input.lease.assertHeld();
     const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
@@ -57,6 +57,7 @@ export async function createManagedKeyClient(input:{socket:string; installationI
       return withSecret(ref,generation,async key=>{assert(key.length===32);return action(key);});
     },
     signProfile:(body:unknown,generation:number)=>call("sign-profile","profile",generation,body),
+    signWeb2Record:(body:unknown,generation:number)=>call("sign-web2-record","host-issuer",generation,body),
     dispose(){if(!disposed){disposed=true;key.fill(0);}}
   };
 }
@@ -66,6 +67,10 @@ export async function startManagedKeyAgent(input:{
   socket:string;directory:string;installationId:string;authenticationKey:Uint8Array;lease:OperationLease;
   keys:ReadonlyArray<{ref:string;generation:number;path:string;bytes:number}>;signingKeyFile:string;trust:TrustAnchor;
   permittedProfileDigests:ReadonlySet<string>;
+  /** Exact Web2 dynamic-record schemas this installed issuer may sign inside
+   * the agent. Absent means every Web2 dynamic record is refused; key bytes
+   * never leave the agent for a caller-side signer. */
+  permittedWeb2RecordSchemas?:ReadonlySet<string>;
   capturedRoots:string[];
 }) {
   await privateDirectory(input.directory);assert(input.socket.startsWith(input.directory+"/") && input.authenticationKey.byteLength===32);
@@ -85,9 +90,19 @@ export async function startManagedKeyAgent(input:{
       const file=await privateFile(selected.path,8192);
       const bytes=await file.readFile();await file.close();
       try {assert(bytes.length===selected.bytes);value=bytes.toString("base64url");} finally {bytes.fill(0);}
-    } else {
-      assert(r.action==="sign-profile" && r.ref==="profile" && r.body.installationId===input.installationId &&
+    } else if(r.action==="sign-profile") {
+      assert(r.ref==="profile" && r.body.installationId===input.installationId &&
         r.body.generation===r.generation && input.permittedProfileDigests.has(canonicalDigest(r.body.profile)),"profile_signing_denied");
+      const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
+      try {value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
+    } else {
+      assert(r.action==="sign-web2-record" && r.ref==="host-issuer" && r.body && typeof r.body==="object" &&
+        input.permittedWeb2RecordSchemas?.has((r.body as {schema?:unknown}).schema as string),"web2_record_signing_denied");
+      const body=r.body as Record<string,unknown>,graph=body.graph as Record<string,unknown>|undefined;
+      assert(body.installationId===input.installationId || graph?.installationId===input.installationId,"web2_record_signing_denied");
+      if(body.schema==="pirate.linux-web2-install-plan/1" || body.schema==="pirate.linux-web2-host-admission/1" ||
+        body.schema==="pirate.web2-publishing-activation/1")
+        assert(body.generation===r.generation,"web2_record_signing_denied");
       const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       try {value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
     }
