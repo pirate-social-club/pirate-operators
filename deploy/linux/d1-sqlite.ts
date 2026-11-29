@@ -53,7 +53,10 @@ class SqliteStatement {
     const row = stmt.get(...this.values) as Record<string, unknown> | undefined;
     if (!row) return null;
     if (column !== undefined) return row[column] as T;
-    return row as T;
+    // node:sqlite rows are null-prototype objects; D1 rows are ordinary records
+    // and strict canonicalization refuses anything else. Normalize at the
+    // boundary, preserving columns, values and the no-row null.
+    return { ...row } as T;
   }
   async all<T>(): Promise<{ results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } }> {
     return this.allSync<T>();
@@ -67,7 +70,7 @@ class SqliteStatement {
       const ran = stmt.run(...this.values) as { changes: number | bigint; lastInsertRowid: number | bigint };
       return { results: [] as T[], success: true, meta: { changes: Number(ran.changes), last_row_id: ran.lastInsertRowid } };
     }
-    const rows = stmt.all(...this.values) as T[];
+    const rows = (stmt.all(...this.values) as Record<string, unknown>[]).map(row => ({ ...row }) as T);
     // Row-returning writes yield exactly the rows they changed, including zero
     // rows for a no-op conflict; plain reads never count as changes.
     return { results: rows, success: true, meta: { changes: write ? rows.length : 0, last_row_id: 0 } };
