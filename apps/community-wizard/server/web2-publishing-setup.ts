@@ -340,8 +340,8 @@ export async function createWeb2PublishingSetup(
       ...original,
       digest: hashJson(original),
     });
-    await journal.save({ ...j, attachmentPending: false, attachment });
     await input.publishing?.activate?.(attachment, draft);
+    await journal.save({ ...j, attachmentPending: false, attachment });
   }
   return {
     snapshot,

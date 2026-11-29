@@ -80,6 +80,7 @@ import {
 } from "../../deploy/linux/backend-state.ts";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
 
 export async function hostedWizardFixture(
   options: {
@@ -96,6 +97,7 @@ export async function hostedWizardFixture(
     scriptedInstallation?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
+    activation?(attachment: Web2PublishingAttachment): Promise<void>;
     /** False where the test drives DNS verification through the real browser
      * or actions itself; the fixture pre-verifies through real HTTP otherwise
      * so enrollment tests start from the honest precondition. */
@@ -507,7 +509,7 @@ export async function hostedWizardFixture(
       notice,
       hostInstallationId:"wizard-host-fixture",
       ...(!options.missingCustody ? {publisherProof:signing.publisher} : {}),
-      ...(options.publishing ? {publishing:{grants:signing.grants,chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
+      ...(options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),
       deployment: options.invalidDeployment
         ? { ...hostDeployment, ipfsGateways: [] }
@@ -854,7 +856,7 @@ export async function hostedWizardFixture(
         await stopServer();
         await start();
       },
-      async artifact(label: string, view: Web2WizardView) {
+      async artifact(label: string, view: Web2WizardView, details?: unknown) {
         const operations = view.enrollment
           ? await allOperations(db, view.enrollment.enrollmentId)
           : [];
@@ -890,6 +892,8 @@ export async function hostedWizardFixture(
               plan: original.plan,
               policy: policyDocument(policy),
               broadcasts: chain.effects.broadcasts - before,
+              attachmentEffects: signing.attachmentEffects(),
+              ...(details === undefined ? {} : { details }),
               operations: operations.map((o) => ({
                 kind: o.kind,
                 transactionHash: o.tx_hash,

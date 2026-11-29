@@ -136,6 +136,79 @@ test("the Wizard gates registration on a running installation and publishing on 
 });
 
 
+test("an interrupted publishing activation reconciles the retained approval after restart", async () => {
+  const activations: string[] = [];
+  const f = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    activation: async (attachment) => {
+      activations.push(attachment.digest);
+      if (activations.length === 1)
+        throw Error("interrupted local publishing activation write");
+    },
+  });
+  try {
+    let view = await f.prepare();
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    await f.install();
+    await f.mine();
+    view = await f.send("reconcile", {});
+    assert.equal(
+      view.enrollment?.operations.some(
+        (operation) =>
+          operation.kind === "registration" && operation.state === "consumed",
+      ),
+      true,
+    );
+    view = await f.send("publishing-prepare", {
+      ownerWallet: f.nominatedOwner,
+      rolesReviewed: true,
+    });
+    assert(view.publishing);
+    view = await f.send("publishing-authorize", {
+      signature: await f.sign(view.publishing.typedData),
+      requestDigest: view.publishing.requestDigest,
+      reviewed: true,
+    });
+
+    const failed = await f.post("publishing-attach", {});
+    assert.equal(failed.status, 502);
+    assert.equal(activations.length, 1);
+    assert.equal(f.attachmentEffects(), 1);
+
+    await f.restart();
+    view = await f.send("reconcile", {});
+    assert(view.publishing);
+    const onReload = {
+      attached: view.publishing.attached,
+      pending: view.publishing.pending,
+      calls: activations.length,
+      effects: f.attachmentEffects(),
+    };
+    assert.deepEqual(onReload, { attached: false, pending: true, calls: 1, effects: 1 });
+
+    view = await f.send("publishing-reconcile", {});
+    assert(view.publishing);
+    const afterReconcile = {
+      attached: view.publishing.attached,
+      pending: view.publishing.pending,
+      calls: activations.length,
+      effects: f.attachmentEffects(),
+    };
+    assert.deepEqual(afterReconcile, { attached: true, pending: false, calls: 2, effects: 1 });
+    assert.equal(new Set(activations).size, 1);
+    assert.equal(f.broadcasts(), 1);
+    await f.artifact("publishing-activation-interruption", view, {
+      firstWriteResponse: failed.status,
+      onReload,
+      afterReconcile,
+      sameAttachment: true,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 test("an interrupted install restart reuses the retained installation approval for the same plan", async () => {
   const f = await hostedWizardFixture({
     scriptedInstallation: true,
