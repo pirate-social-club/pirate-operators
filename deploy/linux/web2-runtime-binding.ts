@@ -252,7 +252,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     await lease.assertHeld();
     await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
     assert(draft.origin === policy.origin, "web2_binding_origin_changed");
-    await authenticateWeb2InstallEnrollment(chain, draft);
+    const enrollment = await authenticateWeb2InstallEnrollment(chain, draft);
     const controller = await createLocalController(policy.target, lease);
     try {
       const host = await controller.inspectHost(AbortSignal.timeout(45000));
@@ -265,6 +265,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     }
     live();
     await lease.assertHeld();
+    return enrollment;
   }
   function validateIntent(intent: BindingIntent, draft?: LinuxWeb2Draft) {
     assert(
@@ -466,7 +467,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
-        await authenticate(draft);
+        const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {
           validateIntent(bound.intent, draft);
@@ -476,18 +477,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
         if (intent) validateIntent(intent, draft);
         else {
           let attachment: Web2PublishingAttachment | undefined;
-          if (ownerOnly(draft.configuration.policies.admission) && publishing) {
-            try {
-              attachment = await publishing.attachment(draft);
-            } catch (error) {
-              const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-              assert(
-                code === "registration_not_confirmed" ||
-                  code === "web2_publishing_attachment_required",
-                "web2_publishing_attachment_unavailable",
-              );
-            }
-          }
+          if (
+            ownerOnly(draft.configuration.policies.admission) &&
+            publishing &&
+            enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+          )
+            attachment = await publishing.attachment(draft);
           const graph = graphFor(draft, attachment);
           intent = {
             schema: "pirate.web2-runtime-binding-intent/1",
