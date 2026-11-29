@@ -1,7 +1,7 @@
 // Local live-demo composition: the real community handlers, migrations, D1,
 // R2, cookies, CSRF and SIWE verification. Publication indexing is empty and
 // funding remains the explicit fixture; no chain, provider or funded effect.
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import { X509Certificate, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -170,8 +170,9 @@ const assets = {
 };
 async function swarmApiFixture() {
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>();
+  const feedHistory = new Map<string, Array<{ payload: Buffer; index: number; atMs: number }>>();
   const pendingFeedCorruption = new Map<string, { payload: Buffer; readsRemaining: number }>();
-  const fixture = createHttpServer((request, response) => {
+  const handle = (request: IncomingMessage, response: ServerResponse, independentGateway: boolean) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     request.on("end", () => {
@@ -199,6 +200,7 @@ async function swarmApiFixture() {
         const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
         const payload = body.subarray(8);
         feeds.set(owner, { payload, index });
+        feedHistory.set(owner, [...(feedHistory.get(owner) ?? []), { payload, index, atMs: Date.now() }]);
         const corruptAfterReads = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_CORRUPT_FEED_AFTER_READS ?? 0);
         if (corruptAfterReads > 0) pendingFeedCorruption.set(owner, { payload, readsRemaining: corruptAfterReads });
         if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
@@ -215,21 +217,31 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
-        const feed = feeds.get(url.pathname.split("/")[2]!);
+        const owner = url.pathname.split("/")[2]!;
+        const history = feedHistory.get(owner) ?? [];
+        let feed = feeds.get(owner);
+        const propagationMs = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_FEED_PROPAGATION_MS ?? 0);
+        if (independentGateway && propagationMs > 0 && history.at(-1) && Date.now() - history.at(-1)!.atMs < propagationMs)
+          feed = history.length > 1 ? history.at(-2) : undefined;
         if (!feed) {
           response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
           return;
+        }
+        let payload = feed.payload;
+        if (independentGateway && process.env.PIRATE_LIVE_SWARM_FIXTURE_CORRUPT_INDEPENDENT_FEED === "1") {
+          payload = Buffer.from(feed.payload);
+          payload[0] = payload[0]! ^ 0xff;
         }
         response.writeHead(200, {
           "content-type": "application/octet-stream",
           "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
           "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
-        }).end(feed.payload);
-        const pending = pendingFeedCorruption.get(url.pathname.split("/")[2]!);
+        }).end(payload);
+        const pending = pendingFeedCorruption.get(owner);
         if (pending && pending.payload === feed.payload) {
           pending.readsRemaining--;
           if (pending.readsRemaining <= 0) {
-            pendingFeedCorruption.delete(url.pathname.split("/")[2]!);
+            pendingFeedCorruption.delete(owner);
             setImmediate(() => { feed.payload[0] = feed.payload[0]! ^ 0xff; });
           }
         }
@@ -237,19 +249,22 @@ async function swarmApiFixture() {
       }
       response.writeHead(404).end();
     });
-  });
+  };
+  const fixture = createHttpServer((request, response) => handle(request, response, false));
+  const gateway = createHttpServer((request, response) => handle(request, response, true));
   fixture.listen(0, "127.0.0.1");
-  await once(fixture, "listening");
-  const address = fixture.address();
-  if (!address || typeof address === "string") throw new Error("Missing Swarm fixture listener");
-  return { fixture, url: `http://127.0.0.1:${address.port}` };
+  gateway.listen(0, "127.0.0.1");
+  await Promise.all([once(fixture, "listening"), once(gateway, "listening")]);
+  const address = fixture.address(), gatewayAddress = gateway.address();
+  if (!address || typeof address === "string" || !gatewayAddress || typeof gatewayAddress === "string") throw new Error("Missing Swarm fixture listener");
+  return { fixture, gateway, url: `http://127.0.0.1:${address.port}`, gatewayUrl: `http://127.0.0.1:${gatewayAddress.port}` };
 }
 const runtime = await communityRuntime({ profiles: true });
 const swarmFixture = process.env.PIRATE_LIVE_SWARM_FIXTURE === "1" ? await swarmApiFixture() : null;
 const swarmEnvironment = swarmFixture ? {
   ...process.env,
   LIVE_SWARM_NODE_URL: swarmFixture.url,
-  LIVE_SWARM_GATEWAY_URL: swarmFixture.url,
+  LIVE_SWARM_GATEWAY_URL: swarmFixture.gatewayUrl,
   LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
   LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
 } : process.env;
@@ -329,4 +344,4 @@ if (!process.env.PIRATE_LIVE_DEMO_CERT) {
   console.log(`chromium --user-data-dir="$(mktemp -d)" --ignore-certificate-errors-spki-list="${pin}" "${canonicalOrigin}/"`);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => server.close(async () => { swarmFixture?.fixture.close(); await runtime.dispose(); process.exit(0); }));
+  process.once(signal, () => server.close(async () => { swarmFixture?.fixture.close(); swarmFixture?.gateway.close(); await runtime.dispose(); process.exit(0); }));

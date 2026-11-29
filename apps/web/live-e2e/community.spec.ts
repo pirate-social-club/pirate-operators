@@ -140,16 +140,57 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
 
   const viewerContext = await browser.newContext();
   const viewer = await viewerContext.newPage();
+  const liveMediaResponses: Array<{ path: string; status: number; atMs: number }> = [];
+  viewer.on("response", response => {
+    const url = new URL(response.url());
+    if (url.pathname.startsWith("/api/public/live/"))
+      liveMediaResponses.push({ path: url.pathname, status: response.status(), atMs: Date.now() });
+  });
   await serve(viewer, false, false, false, "strict-origin", {
     membership: false,
     liveStore,
   });
   await viewer.goto(postUrl);
   await expect(viewer.locator("[data-live-watch]")).toBeVisible();
-  await expect.poll(async () => viewer.evaluate(() =>
-    (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
-      .__pirateLiveMeasurements?.firstPictureMs
-  ), { timeout: 20_000 }).toBeGreaterThan(0);
+  const playbackDiagnostics = async () => ({
+    measurements: await viewer.evaluate(() =>
+      (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
+    ).catch((error: unknown) => ({ evaluationError: error instanceof Error ? error.message : String(error) })),
+    video: await viewer.locator("video").evaluate((node: HTMLVideoElement) => ({
+      readyState: node.readyState,
+      networkState: node.networkState,
+      paused: node.paused,
+      ended: node.ended,
+      currentTime: node.currentTime,
+      duration: node.duration,
+      autoplay: node.autoplay,
+      muted: node.muted,
+      videoWidth: node.videoWidth,
+      videoHeight: node.videoHeight,
+      decodedFrames: node.getVideoPlaybackQuality().totalVideoFrames,
+      droppedFrames: node.getVideoPlaybackQuality().droppedVideoFrames,
+      error: node.error ? { code: node.error.code, message: node.error.message } : null,
+      buffered: Array.from({ length: node.buffered.length }, (_, index) => ({
+        start: node.buffered.start(index), end: node.buffered.end(index),
+      })),
+    })).catch((error: unknown) => ({ evaluationError: error instanceof Error ? error.message : String(error) })),
+    liveMediaResponses,
+    fixtureFiles: [...broadcast.files.keys()],
+  });
+  try {
+    await expect.poll(async () => viewer.evaluate(() =>
+      (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
+        .__pirateLiveMeasurements?.firstPictureMs
+    ), { timeout: 20_000 }).toBeGreaterThan(0);
+  } catch (error) {
+    const diagnostics = await playbackDiagnostics();
+    await writeFile(test.info().outputPath("live-first-picture-diagnostics.json"), JSON.stringify(diagnostics, null, 2));
+    await test.info().attach("live-first-picture-diagnostics", {
+      body: JSON.stringify(diagnostics, null, 2),
+      contentType: "application/json",
+    });
+    throw error;
+  }
   await expect.poll(async () => viewer.evaluate(() =>
     (window as unknown as { __pirateLiveMeasurements?: { cameraDelayMs?: number } })
       .__pirateLiveMeasurements?.cameraDelayMs
@@ -181,6 +222,7 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   );
   const receipt = {
     postUrl,
+    playbackDiagnostics: await playbackDiagnostics(),
     liveMeasurement,
     replayMeasurement,
     files: [...broadcast.files.entries()].map(([path, body]) => ({ path, bytes: body.byteLength })),

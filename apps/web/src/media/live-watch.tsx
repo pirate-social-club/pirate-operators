@@ -63,6 +63,9 @@ export function LiveWatchPage(props: {
       ...merged,
     };
   };
+  const ensurePlayback = () => {
+    if (video?.paused && !video.ended) void video.play().catch(() => undefined);
+  };
   const measureFrame = () => {
     if (disposed || !video) return;
     const nowMs = Date.now();
@@ -73,8 +76,11 @@ export function LiveWatchPage(props: {
     const playingDate = hls?.playingDate;
     if (playingDate) next.cameraDelayMs = Math.max(0, nowMs - playingDate.getTime());
     if (Object.keys(next).length) publishMeasurements(next);
-    if ("requestVideoFrameCallback" in video) {
-      frameCallback = video.requestVideoFrameCallback(() => measureFrame());
+    if ("requestVideoFrameCallback" in video && !frameCallback) {
+      frameCallback = video.requestVideoFrameCallback(() => {
+        frameCallback = 0;
+        measureFrame();
+      });
     }
   };
   const clearPlayer = () => {
@@ -113,6 +119,7 @@ export function LiveWatchPage(props: {
       });
       player.loadSource(source);
       player.attachMedia(video);
+      ensurePlayback();
       return;
     }
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -211,6 +218,11 @@ export function LiveWatchPage(props: {
                 element.addEventListener("waiting", () =>
                   publishMeasurements({ stalls: measurements().stalls + 1 })
                 );
+                for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
+                  element.addEventListener(event, () => {
+                    ensurePlayback();
+                    measureFrame();
+                  });
               }}
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">

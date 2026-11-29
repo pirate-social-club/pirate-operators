@@ -335,62 +335,118 @@ test("owner broadcasts through the local community service and the public feed l
     if (!closingPlaylist?.payloadSha256) {
       verificationFailures.push("closing playlist payload intent unavailable");
     } else if (finalJournal) {
-      const feedFetchStartedAtMs = Date.now();
-      let feedResponse: Awaited<ReturnType<typeof host.request.get>> | null = null;
-      let feedFetchError: string | null = null;
-      try {
-        feedResponse = await guest.request.get(
-          `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}/`,
-          { timeout: 10_000 },
-        );
-      } catch (error) {
-        feedFetchError = error instanceof Error ? error.message : String(error);
-      }
-      const feedFetchCompletedAtMs = Date.now();
-      Object.assign(independentPublicVerification, {
-        feedFetchStartedAtMs,
-        feedFetchCompletedAtMs,
-        feedFetchElapsedFromEndClickMs: feedFetchCompletedAtMs - endClickAtMs,
-        replayVerificationWindowMs,
-        feedObservedWithinReplayWindow: feedFetchCompletedAtMs - endClickAtMs <= replayVerificationWindowMs,
-        feedStatus: feedResponse?.status() ?? null,
-        ...(feedFetchError ? { feedFetchError } : {}),
-      });
-      if (feedResponse?.ok()) {
-        const observedFeedIndex = feedResponse.headers()["swarm-feed-index"] ?? null;
-        const payload = await feedResponse.body();
-        const payloadSha256 = createHash("sha256").update(payload).digest("hex");
-        let resolved = payload, playlistReference: string | undefined,
-          playlistReferenceStatus: number | null = null, playlistReferenceError: string | null = null;
-        let decoded: { schema?: string; reference?: string } | null = null;
+      const feedVerificationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
+      const feedAttempts: Array<Record<string, unknown>> = [];
+      const feedIndexValue = (value: unknown) => typeof value === "string" && /^[0-9a-f]+$/i.test(value) ? BigInt(`0x${value}`) : null;
+      const expectedIndexValue = feedIndexValue(closingPlaylist.feedIndex);
+      const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      for (;;) {
+        const feedFetchStartedAtMs = Date.now();
+        let feedResponse: Awaited<ReturnType<typeof guest.request.get>> | null = null;
+        let feedFetchError: string | null = null;
         try {
-          decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
-        } catch {
-          decoded = null;
+          feedResponse = await guest.request.get(
+            `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}/`,
+            { timeout: Math.min(10_000, Math.max(1, feedVerificationDeadlineAtMs - Date.now())) },
+          );
+        } catch (error) {
+          feedFetchError = error instanceof Error ? error.message : String(error);
         }
-        if (decoded?.schema === "pirate.live-playlist-reference/1" && decoded.reference) {
-          playlistReference = decoded.reference;
-          try {
-            const playlistResponse = await guest.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: 10_000 });
-            playlistReferenceStatus = playlistResponse.status();
-            if (playlistResponse.ok()) resolved = await playlistResponse.body();
-          } catch (error) {
-            playlistReferenceError = error instanceof Error ? error.message : String(error);
+        const feedFetchCompletedAtMs = Date.now();
+        const attempt: Record<string, unknown> = {
+          feedFetchStartedAtMs,
+          feedFetchCompletedAtMs,
+          feedFetchElapsedFromEndClickMs: feedFetchCompletedAtMs - endClickAtMs,
+          feedStatus: feedResponse?.status() ?? null,
+          ...(feedFetchError ? { feedFetchError } : {}),
+        };
+        let retryable = false, terminal = false;
+        if (feedResponse?.ok()) {
+          const observedFeedIndex = feedResponse.headers()["swarm-feed-index"] ?? null;
+          const payload = await feedResponse.body();
+          const payloadSha256 = createHash("sha256").update(payload).digest("hex");
+          Object.assign(attempt, { observedFeedIndex, payloadSha256 });
+          const observedIndexValue = feedIndexValue(observedFeedIndex);
+          if (observedFeedIndex === closingPlaylist.feedIndex) {
+            if (payloadSha256 === closingPlaylist.payloadSha256) {
+              let resolved = payload, playlistReference: string | undefined,
+                playlistReferenceStatus: number | null = null, playlistReferenceError: string | null = null;
+              let decoded: { schema?: string; reference?: string } | null = null;
+              try {
+                decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
+              } catch {
+                decoded = null;
+              }
+              if (decoded?.schema === "pirate.live-playlist-reference/1" && decoded.reference) {
+                playlistReference = decoded.reference;
+                try {
+                  const playlistResponse = await guest.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: 10_000 });
+                  playlistReferenceStatus = playlistResponse.status();
+                  if (playlistResponse.ok()) resolved = await playlistResponse.body();
+                } catch (error) {
+                  playlistReferenceError = error instanceof Error ? error.message : String(error);
+                }
+              }
+              Object.assign(attempt, {
+                ...(playlistReference ? { playlistReference, playlistReferenceStatus } : {}),
+                ...(playlistReferenceError ? { playlistReferenceError } : {}),
+                resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
+              });
+              Object.assign(independentPublicVerification, {
+                feedObserved: true,
+                expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+                observedFeedIndex,
+                feedIndexMatches: true,
+                payloadSha256,
+                expectedPayloadSha256: closingPlaylist.payloadSha256,
+                payloadMatchesIntent: true,
+                ...(playlistReference ? { playlistReference, playlistReferenceStatus } : {}),
+                ...(playlistReferenceError ? { playlistReferenceError } : {}),
+                resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
+              });
+              retryable = !!(playlistReference && (playlistReferenceError || playlistReferenceStatus !== 200));
+            } else {
+              Object.assign(independentPublicVerification, {
+                feedObserved: true,
+                expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+                observedFeedIndex,
+                feedIndexMatches: true,
+                payloadSha256,
+                expectedPayloadSha256: closingPlaylist.payloadSha256,
+                payloadMatchesIntent: false,
+                hashConflictAtExpectedIndex: true,
+                resolvedPlaylistMatchesServiceRead: false,
+              });
+              terminal = true;
+            }
+          } else {
+            retryable = expectedIndexValue !== null && observedIndexValue !== null && observedIndexValue < expectedIndexValue;
+            if (!retryable) terminal = true;
           }
+        } else {
+          retryable = true;
         }
-        Object.assign(independentPublicVerification, {
-          feedObserved: true,
-          expectedFeedIndex: closingPlaylist.feedIndex ?? null,
-          observedFeedIndex,
-          feedIndexMatches: observedFeedIndex === closingPlaylist.feedIndex,
-          payloadSha256,
-          expectedPayloadSha256: closingPlaylist.payloadSha256,
-          payloadMatchesIntent: payloadSha256 === closingPlaylist.payloadSha256,
-          ...(playlistReference ? { playlistReference, playlistReferenceStatus } : {}),
-          ...(playlistReferenceError ? { playlistReferenceError } : {}),
-          resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
-        });
+        feedAttempts.push(attempt);
+        if (!retryable || terminal || Date.now() + 500 > feedVerificationDeadlineAtMs) break;
+        await sleep(Math.min(500, Math.max(1, feedVerificationDeadlineAtMs - Date.now())));
       }
+      const firstAttempt = feedAttempts[0], lastAttempt = feedAttempts.at(-1);
+      Object.assign(independentPublicVerification, {
+        feedFetchStartedAtMs: firstAttempt?.feedFetchStartedAtMs ?? null,
+        feedFetchCompletedAtMs: lastAttempt?.feedFetchCompletedAtMs ?? null,
+        feedFetchElapsedFromEndClickMs: lastAttempt?.feedFetchCompletedAtMs ? Number(lastAttempt.feedFetchCompletedAtMs) - endClickAtMs : null,
+        replayVerificationWindowMs,
+        replayVerificationDeadlineAtMs: feedVerificationDeadlineAtMs,
+        feedObservedWithinReplayWindow: !!lastAttempt?.feedFetchCompletedAtMs && Number(lastAttempt.feedFetchCompletedAtMs) <= feedVerificationDeadlineAtMs,
+        feedStatus: lastAttempt?.feedStatus ?? null,
+        feedAttempts,
+        ...(lastAttempt?.feedFetchError ? { feedFetchError: lastAttempt.feedFetchError } : {}),
+        ...(independentPublicVerification.feedObserved ? {} : {
+          observedFeedIndex: lastAttempt?.observedFeedIndex ?? null,
+          expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+          payloadSha256: lastAttempt?.payloadSha256 ?? null,
+        }),
+      });
     }
     if (!finalPlaylistHasEndlist) verificationFailures.push("service-read final playlist lacks ENDLIST");
     if (!independentPublicVerification.feedObserved) verificationFailures.push(`public feed unobserved; last status ${String(independentPublicVerification.feedStatus ?? "none")}`);
@@ -467,7 +523,11 @@ test("owner broadcasts through the local community service and the public feed l
         replayOpenStartedAtMs = Date.now();
         await later.goto(postUrl);
         const replay = later.locator("video");
-        await expect.poll(() => replay.evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames), { timeout: Number(process.env.PIRATE_LIVE_REPLAY_TIMEOUT_MS ?? 5_000) }).toBeGreaterThan(0);
+        const replayObservationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
+        await expect.poll(
+          () => replay.evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames),
+          { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) },
+        ).toBeGreaterThan(0);
         replayFirstFrameAtMs = Date.now();
         await expect.poll(() => replay.evaluate(node => {
           const duration = (node as HTMLVideoElement).duration;
@@ -520,6 +580,7 @@ test("owner broadcasts through the local community service and the public feed l
       viewerSamples, stallIntervals, viewerSummary, journalSamples, finalJournal, mediaReceipts, unresolvedMediaReferences,
       playlistReferences, expectedOrderedReferences, playlistOrderMatchesRecording, playlistOrderMismatches,
       independentPublicVerification, verificationFailures, replayFailure, gatewayObservations, gatewayProbeAttempts, receiptVerificationCompletedAtMs,
+      replayVerificationDeadlineAtMs: endClickAtMs + replayVerificationWindowMs,
       replayOpenStartedAtMs, replayFirstFrameAtMs,
       replayOpenToFirstFrameMs: replayOpenStartedAtMs !== null && replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - replayOpenStartedAtMs : null,
       endClickToVerifiedReplayFirstFrameMs: replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - endClickAtMs : null,
