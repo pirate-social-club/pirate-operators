@@ -60,6 +60,7 @@ interface Runtime {
   admissionRetryNeeded: boolean;
   admissionRecoveryRunning: boolean;
   pumpPromise?: Promise<void>;
+  rewakeAfterPump?: boolean;
 }
 const PARALLEL_MEDIA_UPLOADS = 4;
 const RETRIES = 3;
@@ -547,6 +548,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       }
     } finally {
       runtime.pumping = false;
+      if (runtime.rewakeAfterPump) {
+        runtime.rewakeAfterPump = false;
+        wake(broadcast, runtime);
+      }
     }
   }
   async function waitForRuntime(runtime: Runtime) {
@@ -588,6 +593,8 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       const running = pump(broadcast, runtime, throughSequence);
       runtime.pumpPromise = running;
       void running.catch(() => undefined);
+    } else {
+      runtime.rewakeAfterPump = true;
     }
     return runtime.pumpPromise;
   }
