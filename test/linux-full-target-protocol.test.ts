@@ -20,7 +20,7 @@ import {fixtureDraft,fixtureProfile} from "./linux-shared-native-profile-fixture
 // Protocol/crypto/filesystem cases only. No fake backend or native/service acceptance.
 async function fixture(){
  const root=await mkdtemp(join(tmpdir(),"pirate-full-target-source-"));
- for(const name of ["operation","keys","agent","vault","cohort","staging","configuration","control"])await mkdir(join(root,name),{mode:0o700});
+ for(const name of ["operation","keys","agent","vault","cohort","staging","configuration","control","signing"])await mkdir(join(root,name),{mode:0o700});
  const frame=await processIdentity(process.pid);assert(frame);
  const installationId="fixture-explicit-linux-installation";
  const lease=await acquireOperation(join(root,"operation"),"source-protocol",installationId,{purpose:"unit-boundary"},frame.pidNamespace);
@@ -85,12 +85,12 @@ test("wrong key and corrupted ciphertext never return a profile and remove only 
   assert.deepEqual(await readdir(join(f.root,"staging")),[]);
  }finally{await f.close();}
 });
-async function agentFixture(f:Awaited<ReturnType<typeof fixture>>,web2Schemas:string[]=[]){
+async function agentFixture(f:Awaited<ReturnType<typeof fixture>>,web2Signing?:Parameters<typeof startManagedKeyAgent>[0]["web2Signing"]){
  const authenticationKey=randomBytes(32),socket=join(f.root,"agent","key.sock");
  const agent=await startManagedKeyAgent({socket,directory:join(f.root,"agent"),installationId:f.installationId,authenticationKey,lease:f.lease,
   keys:[{ref:"vault",generation:1,path:join(f.root,"keys","master"),bytes:32}],signingKeyFile:join(f.root,"keys","issuer.der"),trust:f.trust,
-  permittedProfileDigests:new Set(),permittedWeb2RecordSchemas:new Set(web2Schemas),capturedRoots:[join(f.root,"cohort")]});
- const client=await createManagedKeyClient({socket,installationId:f.installationId,authenticationKey,lease:f.lease});
+  permittedProfileDigests:new Set(),...(web2Signing?{web2Signing}:{}),capturedRoots:[join(f.root,"cohort")]});
+ const client=await createManagedKeyClient({socket,installationId:f.installationId,authenticationKey,lease:f.lease,web2SigningDirectory:join(f.root,"signing")});
  return {agent,client};
 }
 test("real authenticated Unix key exchange disposes delivered bytes and journals nonce",{timeout:20000},async()=>{
@@ -106,16 +106,15 @@ test("wrong generation and disposed management channel fail closed",{timeout:200
   a.client.dispose();await assert.rejects(a.client.withKey("vault",1,async()=>{}));
  }finally{a?.client.dispose();await a?.agent.close();await f.close();}
 });
-test("Web2 dynamic issuer records sign inside the admitted agent and missing admission fails closed",{timeout:20000},async()=>{
+test("Web2 dynamic issuer records use bounded admitted handoff and missing admission fails closed",{timeout:20000},async()=>{
  const f=await fixture();let a:Awaited<ReturnType<typeof agentFixture>>|undefined;try{
   const body={schema:"pirate.linux-web2-host-admission/1" as const,installationId:f.installationId,directoryInstallationId:"0x"+"ab".repeat(32),communityId:"0x"+"cd".repeat(32),
    generation:1,issuedAt:1,expiresAt:2,hostFingerprint:"host",releaseArtifactDigest:"0x"+"ef".repeat(32),targetDigest:"d".repeat(64),draftDigest:"0x"+"12".repeat(32),revokedPlanIds:[]};
   a=await agentFixture(f);
-  await assert.rejects(a.client.signWeb2Record(body,1),/web2_record_signing_denied|key_channel_incomplete/);
+  await assert.rejects(a.client.signWeb2Record({purpose:"host-admission",body,generation:1}),/web2_record_signing_denied|key_channel_incomplete/);
   await a.client.dispose();await a.agent.close();
-  a=await agentFixture(f,["pirate.linux-web2-host-admission/1"]);
-  const signed=await a.client.signWeb2Record(body,1) as import("../deploy/linux/installed-records.ts").SignedRecord<typeof body>;
-  const {verifyRecord}=await import("../deploy/linux/installed-records.ts");
+  a=await agentFixture(f,{directory:join(f.root,"signing"),admissions:[{purpose:"host-admission",generation:1,hostFingerprint:"host",releaseArtifactDigest:"0x"+"ef".repeat(32),targetDigest:"d".repeat(64)}]});
+  const signed=await a.client.signWeb2Record({purpose:"host-admission",body,generation:1}) as import("../deploy/linux/installed-records.ts").SignedRecord<typeof body>;
   assert.deepEqual(verifyRecord(signed,f.trust),body);
   assert(!JSON.stringify(signed).includes(f.privateKey.toString("base64url")));
  }finally{a?.client.dispose();await a?.agent.close();await f.close();}
