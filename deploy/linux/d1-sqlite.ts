@@ -55,12 +55,22 @@ class SqliteStatement {
     if (column !== undefined) return row[column] as T;
     return row as T;
   }
-  async all<T>(): Promise<{ results: T[]; success: true }> {
+  async all<T>(): Promise<{ results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } }> {
     return this.allSync<T>();
   }
-  allSync<T>(): { results: T[]; success: true } {
+  allSync<T>(): { results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } } {
     const stmt = this.statement();
-    return { results: stmt.all(...this.values) as T[], success: true };
+    // D1 batch consumers read meta.changes after writes. node:sqlite exposes
+    // write counts only through run(); reads keep result rows with zero changes.
+    const write = /^\s*(insert|update|delete|replace)\b/i.test(this.sql);
+    if (write && !/\breturning\b/i.test(this.sql)) {
+      const ran = stmt.run(...this.values) as { changes: number | bigint; lastInsertRowid: number | bigint };
+      return { results: [] as T[], success: true, meta: { changes: Number(ran.changes), last_row_id: ran.lastInsertRowid } };
+    }
+    const rows = stmt.all(...this.values) as T[];
+    // Row-returning writes yield exactly the rows they changed, including zero
+    // rows for a no-op conflict; plain reads never count as changes.
+    return { results: rows, success: true, meta: { changes: write ? rows.length : 0, last_row_id: 0 } };
   }
   async raw(): Promise<unknown[][]> {
     throw new Error("d1_sqlite_raw_unsupported");
@@ -70,7 +80,7 @@ class SqliteStatement {
 export interface SqliteD1 {
   withSession(constraint: "first-primary"): Pick<SqliteD1, "prepare" | "batch">;
   prepare(sql: string): SqliteStatement;
-  batch<T>(statements: SqliteStatement[]): Promise<{ results: T[]; success: true }[]>;
+  batch<T>(statements: SqliteStatement[]): Promise<{ results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } }[]>;
   exec(sql: string): Promise<void>;
   close(): void;
 }
@@ -92,7 +102,7 @@ export function openSqliteD1(file: string): SqliteD1 {
     async batch<T>(statements: SqliteStatement[]) {
       db.exec("BEGIN IMMEDIATE");
       try {
-        const out: { results: T[]; success: true }[] = [];
+        const out: { results: T[]; success: true; meta: { changes: number; last_row_id: number | bigint } }[] = [];
         // Keep the entire SQLite transaction in a single synchronous turn.
         for (const statement of statements) out.push(statement.allSync<T>());
         db.exec("COMMIT");
