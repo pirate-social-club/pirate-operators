@@ -27,6 +27,8 @@ type VaultInputs = Parameters<typeof openCommunityMediaVault>[0];
 export interface CommunityPackageStorage
   extends Pick<VaultInputs, "channel" | "keyRef" | "keyGeneration" | "send"> {
   publisherKey: { reference: string; generation: number };
+  /** Reads the recovered registration and the paired wizard's live publishing journal. */
+  registeredAttachment?(): Promise<Web2PublishingAttachment>;
   /** Transport to the canonical HTTPS application, injectable in qualification. */
   canonicalTransport?: (request: Request) => Promise<Response>;
 }
@@ -108,7 +110,11 @@ export async function openInstalledCommunityStorage(
           });
           if (activation) {
             const body = verifyRecord(JSON.parse(activation) as SignedRecord<unknown>, binding.trust);
-            return web2PublishingActivationBody(body, plan).attachment;
+            const attached = web2PublishingActivationBody(body, plan).attachment;
+            insist(storage.registeredAttachment, "community_pin_registration_unavailable", 503);
+            const registered = await storage.registeredAttachment();
+            insist(hashJson(registered) === hashJson(attached), "community_pin_grant_changed", 403);
+            return attached;
           }
           insist(plan.publishingAttachmentDigest, "community_pin_grant_inactive", 403);
           const intent = await readPrivateJSON<{

@@ -47,9 +47,8 @@ export async function listenCommunityRelease(
             body: Buffer.concat(chunks),
           }),
         );
-        res
-          .writeHead(response.status, Object.fromEntries(response.headers))
-          .end(Buffer.from(await response.arrayBuffer()));
+        const body = Buffer.from(await response.arrayBuffer());
+        res.writeHead(response.status, Object.fromEntries(response.headers)).end(body);
       } catch {
         res.writeHead(503, { "cache-control": "no-store" }).end();
       }
