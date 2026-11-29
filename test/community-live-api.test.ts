@@ -884,7 +884,7 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
   }
 });
 
-test("a later media arrival fills the free upload slot while the first acknowledgement is held", async () => {
+test("later media arrivals fill the available upload slots while the first acknowledgement is held", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
   try {
@@ -895,13 +895,18 @@ test("a later media arrival fills the free upload slot while the first acknowled
     const secondUploadAtMs = Date.now();
     await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
     await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "second upload did not start before the first acknowledgement");
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-2");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 3, "third upload did not start before the first acknowledgement");
+    await harness.upload(broadcast, "segment-3.m4s", "fixture-segment-3");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 4, "fourth upload did not start before the first acknowledgement");
     const rowsBeforeRelease = (await harness.community.db.prepare(
       "SELECT path,status FROM live_swarm_publication_events WHERE broadcast_id=? ORDER BY sequence",
     ).bind(broadcast.id).all()).results;
+    assert.equal(rowsBeforeRelease.filter((row) => row.status === "uploading").length, 4);
     const releaseAtMs = Date.now();
     fixture.holdBzz(false);
-    await waitFor(() => fixture.requestEvents.filter((event) => event.path === "/bzz" && event.type === "acknowledgement").length === 2, "missing acknowledgements after release");
-    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    await waitFor(() => fixture.requestEvents.filter((event) => event.path === "/bzz" && event.type === "acknowledgement").length === 4, "missing acknowledgements after release");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n#EXTINF:2,\nsegment-2.m4s\n#EXTINF:2,\nsegment-3.m4s\n#EXT-X-ENDLIST\n');
     assert.equal((await harness.end(broadcast))!.status, 200);
     const directory = ".local/live-broadcast-product-20261128";
     await mkdir(directory, { recursive: true });

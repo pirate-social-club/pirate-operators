@@ -58,7 +58,7 @@ interface Runtime {
   wakePromise: Promise<void>;
   wakeResolve: () => void;
 }
-const PARALLEL_MEDIA_UPLOADS = 2;
+const PARALLEL_MEDIA_UPLOADS = 4;
 const RETRIES = 3;
 const LEASE_MS = 90_000;
 const FINALIZE_TIMEOUT_MS = 20_000;
