@@ -1,7 +1,8 @@
 // Explicit HTTP/browser fixtures against the actual built default App.
 // Actual SDK/Penpal cases below retain the real pinned transport unchanged.
 // No cryptography/D1/provider/device/publication/release acceptance is claimed.
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { serveStudy } from "./study-fixture.ts";
 import {
@@ -35,41 +36,6 @@ test("Web2 owner can open the composer with membership disabled and no join or n
   await page.screenshot({path: test.info().outputPath("web2-owner-composer.png"), fullPage: true});
   await test.info().attach("membership-disabled-requests", {body: JSON.stringify(state.events, null, 2), contentType: "application/json"});
 });
-
-async function mockCameraAndMicrophone(page: Page) {
-  await page.addInitScript(() => {
-    navigator.mediaDevices.getUserMedia = async () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = 320;
-      canvas.height = 180;
-      const context = canvas.getContext("2d")!;
-      const draw = () => {
-        const now = Date.now();
-        context.fillStyle = `hsl(${now / 20 % 360} 70% 35%)`;
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.fillStyle = "white";
-        context.font = "22px monospace";
-        context.fillText(String(now), 12, 96);
-      };
-      draw();
-      setInterval(draw, 33);
-      const stream = canvas.captureStream(30);
-      const audioContext = new AudioContext();
-      await audioContext.resume().catch(() => undefined);
-      const oscillator = audioContext.createOscillator();
-      const gain = audioContext.createGain();
-      const destination = audioContext.createMediaStreamDestination();
-      oscillator.frequency.value = 440;
-      gain.gain.value = 0.02;
-      oscillator.connect(gain);
-      gain.connect(destination);
-      oscillator.start();
-      const audio = destination.stream.getAudioTracks()[0];
-      if (audio) stream.addTrack(audio);
-      return stream;
-    };
-  });
-}
 
 test("phone Live uses the full composer viewport", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -110,7 +76,6 @@ test("phone Live uses the full composer viewport", async ({ page }) => {
 test("owner broadcasts, signed-out viewer watches live, and the same post becomes the replay", async ({ page, browser }) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 1280, height: 900 });
-  await mockCameraAndMicrophone(page);
   const liveStore = createLiveFixtureStore();
   await serve(page, true, false, true, "strict-origin", {
     membership: false,
@@ -175,7 +140,12 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
       })),
     })).catch((error: unknown) => ({ evaluationError: error instanceof Error ? error.message : String(error) })),
     liveMediaResponses,
-    fixtureFiles: [...broadcast.files.keys()],
+    fixtureFiles: [...broadcast.files.entries()].map(([path, body]) => ({
+      path,
+      byteLength: body.byteLength,
+      sha256: createHash("sha256").update(body).digest("hex"),
+      ...(path.endsWith(".m3u8") ? { text: body.toString("utf8") } : { firstBytesHex: body.subarray(0, 32).toString("hex") }),
+    })),
   });
   try {
     await expect.poll(async () => viewer.evaluate(() =>
@@ -213,10 +183,23 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
     (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
       .__pirateLiveMeasurements?.firstPictureMs
   ), { timeout: 20_000 }).toBeGreaterThan(0);
-  await viewer.locator("video").evaluate((element: HTMLVideoElement) => {
-    element.currentTime = Math.min(1, Math.max(0, element.duration - 0.5));
-  });
-  await expect.poll(async () => viewer.locator("video").evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(0);
+  const replayVideo = viewer.locator("video");
+  await replayVideo.evaluate((element: HTMLVideoElement) => element.pause());
+  const pausedAt = await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime);
+  await viewer.waitForTimeout(400);
+  expect(await replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(true);
+  expect(Math.abs(await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime) - pausedAt)).toBeLessThan(0.05);
+  const pausedSeekTarget = await replayVideo.evaluate((element: HTMLVideoElement) =>
+    Math.min(element.duration - 0.1, element.currentTime + Math.min(1, Math.max(0.25, element.duration / 3)))
+  );
+  await replayVideo.evaluate((element: HTMLVideoElement, target: number) => {
+    element.currentTime = target;
+  }, pausedSeekTarget);
+  await viewer.waitForTimeout(400);
+  expect(await replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(true);
+  expect(Math.abs(await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime) - pausedSeekTarget)).toBeLessThan(0.1);
+  await replayVideo.evaluate((element: HTMLVideoElement) => void element.play());
+  await expect.poll(async () => replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(false);
   const replayMeasurement = await viewer.evaluate(() =>
     (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
   );

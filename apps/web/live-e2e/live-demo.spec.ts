@@ -380,7 +380,7 @@ test("owner broadcasts through the local community service and the public feed l
               if (decoded?.schema === "pirate.live-playlist-reference/1" && decoded.reference) {
                 playlistReference = decoded.reference;
                 try {
-                  const playlistResponse = await guest.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: 10_000 });
+                  const playlistResponse = await guest.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: Math.min(10_000, Math.max(1, feedVerificationDeadlineAtMs - Date.now())) });
                   playlistReferenceStatus = playlistResponse.status();
                   if (playlistResponse.ok()) resolved = await playlistResponse.body();
                 } catch (error) {
@@ -521,14 +521,16 @@ test("owner broadcasts through the local community service and the public feed l
         const later = await guest.newPage();
         later.on("request", req => requests.push(new URL(req.url()).pathname));
         replayOpenStartedAtMs = Date.now();
-        await later.goto(postUrl);
-        const replay = later.locator("video");
         const replayObservationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
+        await later.goto(postUrl, { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) });
+        const replay = later.locator("video");
         await expect.poll(
           () => replay.evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames),
           { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) },
         ).toBeGreaterThan(0);
         replayFirstFrameAtMs = Date.now();
+        if (replayFirstFrameAtMs > replayObservationDeadlineAtMs)
+          throw new Error(`verified replay first frame missed the replay deadline by ${replayFirstFrameAtMs - replayObservationDeadlineAtMs} ms`);
         await expect.poll(() => replay.evaluate(node => {
           const duration = (node as HTMLVideoElement).duration;
           return Number.isFinite(duration) ? duration : 0;
@@ -584,6 +586,7 @@ test("owner broadcasts through the local community service and the public feed l
       replayOpenStartedAtMs, replayFirstFrameAtMs,
       replayOpenToFirstFrameMs: replayOpenStartedAtMs !== null && replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - replayOpenStartedAtMs : null,
       endClickToVerifiedReplayFirstFrameMs: replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - endClickAtMs : null,
+      replayFirstFrameWithinDeadline: replayFirstFrameAtMs !== null ? replayFirstFrameAtMs <= endClickAtMs + replayVerificationWindowMs : null,
       encoderStoppedAtMs, lastMediaAcknowledgedAtMs, drainFromEncoderStopMs: encoderStoppedAtMs ? lastMediaAcknowledgedAtMs - encoderStoppedAtMs : null,
       terminalWritePreWriteAtMs: endBody.broadcast.endedAtMs ?? null, terminalWriteCompletedAtMs: endBody.broadcast.terminalWriteCompletedAtMs ?? null,
       terminalWriteToVerifiedReplayFirstFrameMs: endBody.broadcast.terminalWriteCompletedAtMs && replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - endBody.broadcast.terminalWriteCompletedAtMs : null,

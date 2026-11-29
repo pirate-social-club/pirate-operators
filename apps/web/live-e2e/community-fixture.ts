@@ -641,7 +641,9 @@ export async function serveCommunity(
       const broadcast = liveStore.broadcasts.get(liveFile[1]!);
       expect(broadcast).toBeTruthy();
       expect(broadcast!.state).toBe("live");
-      broadcast!.files.set(decodeURIComponent(liveFile[2]!), Buffer.from(request.postDataBuffer() ?? Buffer.alloc(0)));
+      const body = request.postDataBuffer();
+      if (!body?.byteLength) return json({ error: "live_media_body_missing" }, 400);
+      broadcast!.files.set(decodeURIComponent(liveFile[2]!), Buffer.from(body));
       return json({ stored: true }, 201);
     }
     const liveBroadcast = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(path);

@@ -54,7 +54,7 @@ export function LiveWatchPage(props: {
   void readBroadcast(true);
   const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
 
-  const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number }) => {
+  const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number; playbackError?: string }) => {
     const merged = { ...measurements(), ...next };
     setMeasurements(merged);
     (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements = {
@@ -63,8 +63,9 @@ export function LiveWatchPage(props: {
       ...merged,
     };
   };
+  let startupPlayback = true;
   const ensurePlayback = () => {
-    if (video?.paused && !video.ended) void video.play().catch(() => undefined);
+    if (startupPlayback && video?.paused && !video.ended) void video.play().catch(() => undefined);
   };
   const measureFrame = () => {
     if (disposed || !video) return;
@@ -112,6 +113,7 @@ export function LiveWatchPage(props: {
           retryTimer = setTimeout(() => attach(current), 750);
           return;
         }
+        publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
         if (data.fatal && !disposed) setState("unavailable");
       });
       player.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -218,6 +220,8 @@ export function LiveWatchPage(props: {
                 element.addEventListener("waiting", () =>
                   publishMeasurements({ stalls: measurements().stalls + 1 })
                 );
+                element.addEventListener("pause", () => { startupPlayback = false; });
+                element.addEventListener("playing", () => { startupPlayback = false; });
                 for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
                   element.addEventListener(event, () => {
                     ensurePlayback();
