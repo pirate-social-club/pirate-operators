@@ -178,7 +178,7 @@ export async function openInstalledCommunityStorage(
                 ...d.posts,
                 deploymentBlock: BigInt(d.posts.deploymentBlock),
               },
-              ipfs: communityIpfsTransport(d),
+              ipfs: communityIpfsTransport(d, chain.send),
               ownerVerification: {
                 client: chain.client,
                 currentConfiguration,
