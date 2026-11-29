@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Hex } from "viem";
 import {
@@ -51,6 +52,7 @@ import {
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
+  type CommunityIngressWaitObservation,
   type PublicIngress,
 } from "./public-ingress.ts";
 import {
@@ -471,12 +473,23 @@ export async function createWeb2Installation(
         await retainPublicIngress(ingress, lease);
         await current();
         await controller.start(AbortSignal.timeout(120000), current);
-        await waitForCommunityIngress(
-          ingress,
-          body.draft.enrollment.communityId,
-          current,
-          installationProbe(body),
-        );
+        let ingressWait: CommunityIngressWaitObservation | undefined;
+        try {
+          await waitForCommunityIngress(
+            ingress,
+            body.draft.enrollment.communityId,
+            current,
+            installationProbe(body),
+            { observe: (observation) => { ingressWait = observation; } },
+          );
+        } finally {
+          if (ingressWait)
+            await writeFile(
+              join(selected.planDirectory, "web2-ingress-wait-observation.json"),
+              JSON.stringify(ingressWait, null, 2) + "\n",
+              { mode: 0o600 },
+            ).catch(() => {});
+        }
         await current();
         if (edge) {
           const actual = await processIdentity(edge.identity.hostPid);

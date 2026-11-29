@@ -425,6 +425,49 @@ export interface CommunityIngressInstallationProbe
 /** A real application response over verified upstream TLS, not a readiness flag. */
 class ApplicationBootPending extends Error {}
 
+export interface CommunityIngressAttemptObservation {
+  tlsEstablished: boolean;
+  httpStatus: number | null;
+  socketTimeoutObserved: boolean;
+}
+
+export interface CommunityIngressWaitObservation {
+  schema: "pirate.community-ingress-wait-observation/1";
+  attempts: number;
+  elapsedMs: number;
+  outcome: "ready" | "deadline_exceeded" | "error";
+  retryable: {
+    connectionRefused: number;
+    connectionReset: number;
+    pipe: number;
+    applicationBootPending: number;
+    silentUpstream: number;
+  };
+  last?: {
+    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "silent_upstream" | "nonretryable";
+    errorName?: string;
+    errorCode?: string;
+    tlsEstablished: boolean;
+    httpStatus: number | null;
+    socketTimeoutObserved: boolean;
+  };
+}
+
+export interface CommunityIngressWaitDiagnostic {
+  observe?: (observation: CommunityIngressWaitObservation) => void;
+}
+
+function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObservation) {
+  const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
+  if (code === "ECONNREFUSED") return "connection_refused" as const;
+  if (code === "ECONNRESET") return "connection_reset" as const;
+  if (code === "EPIPE") return "pipe" as const;
+  if (attempt.socketTimeoutObserved && attempt.httpStatus === null) return "silent_upstream" as const;
+  if (error instanceof ApplicationBootPending) return "application_boot_pending" as const;
+  if (attempt.httpStatus === null && attempt.tlsEstablished) return "silent_upstream" as const;
+  return error === undefined ? "ready" as const : "nonretryable" as const;
+}
+
 /** Read-only startup wait. No create/start, journal replacement or TLS fallback.
  * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
 export async function waitForCommunityIngress(
@@ -432,24 +475,64 @@ export async function waitForCommunityIngress(
   expectedCommunityId: string,
   assertCurrent: () => Promise<void>,
   installation?: CommunityIngressInstallationProbe,
+  diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
-  const signal = AbortSignal.timeout(60000);
+  const started = Date.now(), signal = AbortSignal.timeout(60000);
+  const observation: CommunityIngressWaitObservation = {
+    schema: "pirate.community-ingress-wait-observation/1",
+    attempts: 0,
+    elapsedMs: 0,
+    outcome: "error",
+    retryable: { connectionRefused: 0, connectionReset: 0, pipe: 0, applicationBootPending: 0, silentUpstream: 0 },
+  };
+  let finished = false;
+  const finish = (outcome: CommunityIngressWaitObservation["outcome"]) => {
+    if (finished) return;
+    finished = true;
+    observation.outcome = outcome;
+    observation.elapsedMs = Date.now() - started;
+    diagnostic.observe?.(structuredClone(observation));
+  };
+  const aborted = () => {
+    try { signal.throwIfAborted(); return false; } catch { return true; }
+  };
   for (;;) {
-    signal.throwIfAborted();
-    await assertCurrent();
-    signal.throwIfAborted();
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    const attempt: CommunityIngressAttemptObservation = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false };
+    observation.attempts++;
     try {
-      await inspectCommunityIngress(ingress, expectedCommunityId, false, signal, installation);
+      await inspectCommunityIngress(ingress, expectedCommunityId, false, signal, installation, attempt);
     } catch (error) {
+      const cls = ingressAttemptClass(error, attempt);
+      if (cls === "connection_refused") observation.retryable.connectionRefused++;
+      else if (cls === "connection_reset") observation.retryable.connectionReset++;
+      else if (cls === "pipe") observation.retryable.pipe++;
+      else if (cls === "application_boot_pending") observation.retryable.applicationBootPending++;
+      else if (cls === "silent_upstream") observation.retryable.silentUpstream++;
+      observation.last = {
+        class: cls,
+        errorName: error instanceof Error ? error.name : undefined,
+        errorCode: error instanceof Error && "code" in error ? String(error.code) : undefined,
+        tlsEstablished: attempt.tlsEstablished,
+        httpStatus: attempt.httpStatus,
+        socketTimeoutObserved: attempt.socketTimeoutObserved,
+      };
       const notListening = error instanceof Error && "code" in error &&
         ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
-      if (!(error instanceof ApplicationBootPending) && !notListening) throw error;
-      await delay(250, undefined, { signal });
+      if (!(error instanceof ApplicationBootPending) && !notListening) {
+        finish(aborted() ? "deadline_exceeded" : "error");
+        throw error;
+      }
+      try { await delay(250, undefined, { signal }); } catch (delayError) { finish("deadline_exceeded"); throw delayError; }
       continue;
     }
-    await assertCurrent();
-    signal.throwIfAborted();
-    return;
+    observation.last = { class: "ready", tlsEstablished: attempt.tlsEstablished, httpStatus: attempt.httpStatus, socketTimeoutObserved: attempt.socketTimeoutObserved };
+    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    finish("ready");
+    return observation;
   }
 }
 
@@ -459,7 +542,13 @@ export async function inspectCommunityIngress(
   throughIngress = false,
   signal?: AbortSignal,
   installation?: CommunityIngressInstallationProbe,
+  attemptObservation?: CommunityIngressAttemptObservation,
 ) {
+  if (attemptObservation) {
+    attemptObservation.tlsEstablished = false;
+    attemptObservation.httpStatus = null;
+    attemptObservation.socketTimeoutObserved = false;
+  }
   const bytes = throughIngress
     ? ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -496,6 +585,10 @@ export async function inspectCommunityIngress(
         signal,
       },
       (res) => {
+        if (attemptObservation) {
+          attemptObservation.tlsEstablished = true;
+          attemptObservation.httpStatus = res.statusCode ?? null;
+        }
         let body = "";
         res.on("data", (chunk) => {
           body += String(chunk);
@@ -566,10 +659,16 @@ export async function inspectCommunityIngress(
         });
       },
     );
+    if (attemptObservation) {
+      req.once("socket", (socket) => {
+        socket.once("secureConnect", () => { attemptObservation.tlsEstablished = true; });
+      });
+    }
     req.once("error", reject);
-    req.once("timeout", () =>
-      req.destroy(new ApplicationBootPending("application_readback_timeout")),
-    );
+    req.once("timeout", () => {
+      if (attemptObservation) attemptObservation.socketTimeoutObserved = true;
+      req.destroy(new ApplicationBootPending("application_readback_timeout"));
+    });
     req.end();
   });
 }
