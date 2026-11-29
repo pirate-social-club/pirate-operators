@@ -40,6 +40,12 @@ export interface LivePublicationView {
   readonly confirmedPlaylistUpdates: number;
   readonly confirmedBytes: number;
   readonly failedFiles: number;
+  readonly feedOwner?: string;
+  readonly feedTopic?: string;
+  readonly finalSequence?: number;
+  readonly finalFeedIndex?: string;
+  readonly finalPayloadSha256?: string;
+  readonly finalConfirmedAtMs?: number;
   readonly lastError?: string;
 }
 

@@ -364,18 +364,22 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
 interface SwarmFixtureControls {
   readonly port: number;
   readonly requests: string[];
+  readonly requestEvents: Array<Record<string, unknown>>;
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
   setFailSoc(value: boolean): void;
   holdSoc(value: boolean): void;
+  holdBzz(value: boolean): void;
+  releaseBzz(count: number): void;
   dropHeldSoc(): void;
   acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
-    feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [];
-  let failSoc = false, holdSoc = false, loseAcceptedSoc = false;
-  const held: Array<() => void> = [];
+    feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
+    requestEvents: Array<Record<string, unknown>> = [];
+  let failSoc = false, holdSoc = false, holdBzzUploads = false, loseAcceptedSoc = false;
+  const held: Array<() => void> = [], heldBzz: Array<() => void> = [];
   const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
     const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
       signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
@@ -385,8 +389,14 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
       const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
       socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
     }
-    return () => response.writeHead(201, { "content-type": "application/json" })
-      .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+    return () => {
+      requestEvents.push({
+        type: "acknowledgement", atMs: Date.now(), method: "POST", path: url.pathname,
+        bytes: body.byteLength, feedIndex: index,
+      });
+      response.writeHead(201, { "content-type": "application/json" })
+        .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+    };
   };
   const bee = http.createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -395,14 +405,27 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
       void (async () => {
         const url = new URL(request.url ?? "/", "http://bee.fixture"), body = Buffer.concat(chunks);
         requests.push(`${request.method} ${url.pathname}`);
+        requestEvents.push({
+          type: "request", atMs: Date.now(), method: request.method, path: url.pathname,
+          name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
+        });
         if (request.method === "POST" && url.pathname === "/bzz") {
+          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push(resolve));
           const reference = createHash("sha256").update(body).digest("hex");
           uploads.set(reference, body);
+          requestEvents.push({
+            type: "acknowledgement", atMs: Date.now(), method: request.method, path: url.pathname,
+            name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength, reference,
+          });
           response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
-          const data = uploads.get(url.pathname.split("/")[2]!);
+          const reference = url.pathname.split("/")[2]!, data = uploads.get(reference);
+          requestEvents.push({
+            type: "public-fetch", atMs: Date.now(), method: request.method, path: url.pathname,
+            reference, status: data ? 200 : 404, bytes: data?.byteLength ?? 0,
+          });
           response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
           return;
         }
@@ -446,9 +469,17 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
   return {
     port: (bee.address() as { port: number }).port,
     requests,
+    requestEvents,
     feeds,
     setFailSoc(value) { failSoc = value; },
     holdSoc(value) { holdSoc = value; },
+    holdBzz(value) {
+      holdBzzUploads = value;
+      if (!value) while (heldBzz.length) heldBzz.shift()!();
+    },
+    releaseBzz(count) {
+      for (let index = 0; index < count && heldBzz.length; index++) heldBzz.shift()!();
+    },
     dropHeldSoc() {
       failSoc = true;
       holdSoc = false;
@@ -461,7 +492,9 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     },
     async close() {
       holdSoc = false;
+      holdBzzUploads = false;
       while (held.length) held.shift()!();
+      while (heldBzz.length) heldBzz.shift()!();
       bee.closeAllConnections();
       await new Promise<void>((resolve) => bee.close(() => resolve()));
     },
@@ -553,7 +586,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     { ...ownerHeaders, "content-type": "application/json" },
   );
   return {
-    community, configuration, swarm, call, startBroadcast, upload, end,
+    community, configuration, swarm, call, startBroadcast, upload, end, ownerHeaders,
     replaceTransport() {
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
     },
@@ -650,6 +683,132 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
     assert.equal(endedBody.broadcast.mediaTransport, "local-service");
     assert.equal(endedBody.broadcast.publication?.mode, "local-service");
     assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 0);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a media backlog still publishes the newest contiguous playable playlist before final replay completion", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-playable-backlog");
+    const readback = await harness.call(`/api/live/broadcast/${broadcast.id}`, "GET", undefined, harness.ownerHeaders);
+    assert.equal(readback!.status, 200);
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_owner='blocked-test', lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+    ).bind(Date.now() + 60_000, harness.configuration.communityId, broadcast.id).run();
+    fixture.holdBzz(true);
+    const mediaUploads: Record<string, { captureAtMs: number; serviceAcceptedAtMs: number }> = {};
+    const uploadMedia = async (path: string, body: string) => {
+      const captureAtMs = Date.now();
+      await harness.upload(broadcast, path, body);
+      mediaUploads[path] = { captureAtMs, serviceAcceptedAtMs: Date.now() };
+    };
+    await uploadMedia("init.m4s", "fixture-init");
+    await uploadMedia("segment-1.m4s", "fixture-segment-1");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await uploadMedia("segment-2.m4s", "fixture-segment-2");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    await harness.upload(broadcast, "master.m3u8", "#EXTM3U\n");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length >= 2, "initial media uploads did not reach the node fixture");
+    fixture.releaseBzz(2);
+    try {
+      await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "a playable playlist was not published while the media backlog existed");
+    } catch (error) {
+      const rows = (await harness.community.db.prepare(
+        `SELECT sequence,path,kind,status,attempts,reference,error FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all()).results;
+      console.error("backlog diagnostic", JSON.stringify({ requests: fixture.requests, rows, keys: (await harness.community.media.list()).objects.map((row) => row.key) }, null, 2));
+      throw error;
+    }
+    const backlog = await harness.community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s' AND kind='media'`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(backlog?.status, "uploading");
+    const liveFeed = [...fixture.feeds.values()].at(-1);
+    assert.ok(liveFeed);
+    const livePlaylist = liveFeed!.payload.toString("utf8");
+    assert.equal((livePlaylist.match(/https:\/\/gateway\.fixture\/bzz\//g) ?? []).length, 2);
+    assert.equal(livePlaylist.includes("#EXT-X-ENDLIST"), false);
+    fixture.holdBzz(false);
+    await waitFor(() => fixture.requests.filter((row) => row.startsWith("POST /soc/")).length >= 2, "the newer two-segment playlist was not published after its media confirmed");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n#EXT-X-ENDLIST\n');
+    const finalizationStartedAtMs = Date.now();
+    const ended = await harness.end(broadcast);
+    const finalizationMs = Date.now() - finalizationStartedAtMs;
+    assert.equal(ended!.status, 200);
+    const playlist = await harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlist!.status, 200);
+    const finalPlaylist = await playlist!.text();
+    assert.equal((finalPlaylist.match(/#EXTINF:/g) ?? []).length, 2);
+    assert.match(finalPlaylist, /#EXT-X-ENDLIST/);
+    const eventRows = (await harness.community.db.prepare(
+      `SELECT sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,reference,feed_index,payload_sha256,attempts
+       FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all()).results as Array<Record<string, unknown>>;
+    const segments = [];
+    for (const row of eventRows.filter((row) => row.kind === "media")) {
+      const path = String(row.path), reference = typeof row.reference === "string" ? row.reference : undefined;
+      const fetchStartedAtMs = reference ? Date.now() : undefined;
+      const publicResponse = reference
+        ? await fetch(`http://127.0.0.1:${fixture.port}/bzz/${reference}/`)
+        : undefined;
+      const firstPublicFetchAtMs = reference ? Date.now() : undefined;
+      if (publicResponse) {
+        assert.equal(publicResponse.status, 200);
+        await publicResponse.arrayBuffer();
+      }
+      const uploadTiming = mediaUploads[path] ?? { captureAtMs: undefined, serviceAcceptedAtMs: undefined };
+      segments.push({
+        path,
+        sequence: row.sequence,
+        bytes: row.byte_length,
+        captureAtMs: uploadTiming.captureAtMs,
+        serviceAcceptedAtMs: uploadTiming.serviceAcceptedAtMs,
+        serviceReceivedAtMs: row.received_at_ms,
+        nodeAcknowledgedAtMs: row.confirmed_at_ms,
+        firstPublicFetchAtMs,
+        publicFetchMs: reference && fetchStartedAtMs ? firstPublicFetchAtMs! - fetchStartedAtMs : undefined,
+        reference,
+        status: row.status,
+      });
+    }
+    const feedVersions = [];
+    for (const row of eventRows.filter((row) => row.kind === "playlist" && (row.status === "confirmed" || row.status === "skipped"))) {
+      const key = `live/${harness.configuration.communityId}/broadcast/${broadcast.id}/swarm-version/${String(row.sequence).padStart(8, "0")}/live.m3u8`;
+      const originalObject = await harness.community.media.get(key), original = originalObject ? await originalObject.text() : "";
+      const segmentNumbers = [...original.matchAll(/segment-(\d+)\.m4s/g)].map((match) => Number(match[1]));
+      feedVersions.push({
+        sequence: row.sequence,
+        status: row.status,
+        receivedAtMs: row.received_at_ms,
+        confirmedAtMs: row.confirmed_at_ms,
+        feedIndex: row.feed_index,
+        payloadSha256: row.payload_sha256,
+        highestPlayableSegment: segmentNumbers.length ? Math.max(...segmentNumbers) : 0,
+      });
+    }
+    const publication = (await ended!.json() as { broadcast: { publication?: unknown } }).broadcast.publication;
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/playable-backlog.json`, JSON.stringify({
+      schema: "pirate.live-playable-backlog/1",
+      broadcastId: broadcast.id,
+      finalizationStartedAtMs,
+      finalizationMs,
+      backlogAtFirstPlaylist: backlog,
+      segments,
+      feedVersions,
+      publication,
+      fixtureRequests: fixture.requests,
+      fixtureRequestEvents: fixture.requestEvents,
+    }, null, 2));
   } finally {
     await harness.community.dispose();
     await fixture.close();

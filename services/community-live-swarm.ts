@@ -50,6 +50,8 @@ interface Runtime {
   feedInFlight: number;
   pumping: boolean;
   leaseOwner?: string;
+  playablePlaylists: Set<number>;
+  workVersion: number;
 }
 const PARALLEL_MEDIA_UPLOADS = 2;
 const RETRIES = 3;
@@ -125,6 +127,15 @@ function eventRow(row: Record<string, unknown>): EventRow {
     error: optionalString(row.error),
   };
 }
+function playlistMediaPaths(text: string) {
+  const paths: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const map = /^\s*#EXT-X-MAP:URI="([^"]+)"/.exec(line);
+    const path = map?.[1] ?? (line.trim() && !line.trimStart().startsWith("#") ? line.trim() : undefined);
+    if (path && !paths.includes(path)) paths.push(path);
+  }
+  return paths;
+}
 function rewritePlaylist(text: string, referenceFor: (path: string) => string | undefined, gatewayUrl: string) {
   const gateway = gatewayUrl.replace(/\/+$/, "");
   const referenceUrl = (path: string) => {
@@ -176,7 +187,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     const id = `${broadcast.communityId}/${broadcast.id}`;
     let runtime = runtimes.get(id);
     if (!runtime) {
-      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false };
+      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), workVersion: 0 };
       runtimes.set(id, runtime);
     }
     return runtime;
@@ -303,17 +314,6 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
   async function payloadMatches(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
     return (await payloadState(writer, indexHex, expectedSha256)) === "match";
   }
-  async function waitForPriorMedia(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number) {
-    for (;;) {
-      const rows = (await events(broadcast)).filter((row) => row.kind === "media" && row.sequence < sequence && row.status !== "confirmed");
-      if (!rows.length) return;
-      const failed = rows.find((row) => row.status === "failed");
-      if (failed) throw new Error(`swarm_media_unpublished:${failed.path}:${failed.error ?? failed.status}`);
-      const active = rows.map((row) => runtime.active.get(row.sequence)).filter(Boolean) as Promise<void>[];
-      if (active.length) await Promise.all(active);
-      else await sleep(25);
-    }
-  }
   async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     for (;;) {
       if (!(await hasLease(broadcast, runtime))) return;
@@ -360,7 +360,6 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       } else if (current.attempts >= RETRIES) return;
       await markUploading(broadcast, current);
       try {
-        await waitForPriorMedia(broadcast, runtime, current.sequence);
         if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
         const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
         if (!object) throw new Error("swarm_versioned_playlist_missing");
@@ -423,12 +422,37 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       }
     }
   }
-  async function hasLaterPlaylist(broadcast: LiveBroadcastView, sequence: number) {
-    const row = await db.prepare(
-      `SELECT sequence FROM live_swarm_publication_events
-       WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND sequence>? LIMIT 1`,
-    ).bind(broadcast.communityId, broadcast.id, sequence).first<Record<string, unknown>>();
-    return !!row;
+  async function playlistPlayable(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow, rows?: EventRow[]) {
+    if (runtime.playablePlaylists.has(row.sequence)) return true;
+    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
+    if (!object) return false;
+    const original = new TextDecoder().decode(await object.arrayBuffer());
+    const allRows = rows ?? await events(broadcast);
+    const ready = playlistMediaPaths(original).every((path) => {
+      const candidates = allRows.filter((candidate) =>
+        candidate.kind === "media" && candidate.path === path && candidate.sequence < row.sequence);
+      const media = candidates.at(-1);
+      return media?.status === "confirmed" && !!media.reference;
+    });
+    if (ready) runtime.playablePlaylists.add(row.sequence);
+    return ready;
+  }
+  async function newestPlayablePlaylist(broadcast: LiveBroadcastView, runtime: Runtime) {
+    const rows = await events(broadcast);
+    const playlists = rows.filter((row) =>
+      row.kind === "playlist" && (row.status === "pending" || row.status === "uploading" || row.status === "confirmed"));
+    for (const row of [...playlists].reverse()) {
+      if (row.status === "confirmed" || await playlistPlayable(broadcast, runtime, row, rows)) return row;
+    }
+    return null;
+  }
+  async function skipPlaylistsBefore(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number) {
+    const rows = await events(broadcast);
+    for (const row of rows) {
+      if (row.kind !== "playlist" || row.sequence >= sequence) continue;
+      if ((row.status === "pending" || row.status === "uploading") && !runtime.feedQueued.has(row.sequence))
+        await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
+    }
   }
   async function actionableEvents(broadcast: LiveBroadcastView, runtime: Runtime) {
     const rows = await db.prepare(
@@ -441,6 +465,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
   function startMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     const active = publishMedia(broadcast, runtime, row).finally(() => {
       runtime.active.delete(row.sequence);
+      runtime.workVersion++;
     });
     runtime.active.set(row.sequence, active);
   }
@@ -453,6 +478,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       } finally {
         runtime.feedQueued.delete(row.sequence);
         runtime.feedInFlight--;
+        runtime.workVersion++;
       }
     });
   }
@@ -463,33 +489,33 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       if (!(await acquireLease(broadcast, runtime))) return;
       for (;;) {
         if (!(await hasLease(broadcast, runtime))) return;
-        const rows = await actionableEvents(broadcast, runtime), row = rows[0];
-        if (row) {
+        const rows = await actionableEvents(broadcast, runtime);
+        const observedWork = runtime.workVersion;
+        let startedMedia = false;
+        for (const row of rows) {
           if (row.kind === "master") {
             await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
             continue;
           }
-          if (row.kind === "media") {
-            if (runtime.active.size >= PARALLEL_MEDIA_UPLOADS) {
-              await Promise.race(runtime.active.values());
-              continue;
-            }
+          if (row.kind === "media" && runtime.active.size < PARALLEL_MEDIA_UPLOADS) {
             startMedia(broadcast, runtime, row);
-            continue;
+            startedMedia = true;
           }
-          if (await hasLaterPlaylist(broadcast, row.sequence)) {
-            await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
-            continue;
+        }
+        const playlist = await newestPlayablePlaylist(broadcast, runtime);
+        let startedPlaylist = false;
+        if (playlist) {
+          await skipPlaylistsBefore(broadcast, runtime, playlist.sequence);
+          if (playlist.status !== "confirmed" && !runtime.feedQueued.has(playlist.sequence)) {
+            startPlaylist(broadcast, runtime, playlist);
+            startedPlaylist = true;
           }
-          startPlaylist(broadcast, runtime, row);
-          continue;
         }
-        if (runtime.active.size) {
-          await Promise.race(runtime.active.values());
-          continue;
-        }
-        if (runtime.feedInFlight) {
-          await runtime.feedChain;
+        if (startedMedia || startedPlaylist || observedWork !== runtime.workVersion) continue;
+        if (runtime.active.size || runtime.feedInFlight) {
+          const waiting = [...runtime.active.values()];
+          if (runtime.feedInFlight) waiting.push(runtime.feedChain);
+          await Promise.race(waiting);
           continue;
         }
         return;
@@ -504,7 +530,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     }
     await runtime.feedChain;
   }
-  function summarize(rows: EventRow[], runtime: Runtime): LivePublicationView {
+  function summarize(rows: EventRow[], runtime: Runtime, state?: PublicationRow): LivePublicationView {
     const failed = rows.filter((row) => row.status === "failed");
     const confirmed = rows.filter((row) => row.status === "confirmed");
     return {
@@ -517,6 +543,14 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       confirmedPlaylistUpdates: rows.filter((row) => row.kind === "playlist" && row.status === "confirmed").length,
       confirmedBytes: confirmed.reduce((sum, row) => sum + row.byteLength, 0),
       failedFiles: failed.length,
+      ...(state ? {
+        feedOwner: state.feedOwner,
+        feedTopic: state.feedTopic,
+        ...(state.finalSequence !== undefined ? { finalSequence: state.finalSequence } : {}),
+        ...(state.finalFeedIndex ? { finalFeedIndex: state.finalFeedIndex } : {}),
+        ...(state.finalPayloadSha256 ? { finalPayloadSha256: state.finalPayloadSha256 } : {}),
+        ...(state.finalConfirmedAtMs !== undefined ? { finalConfirmedAtMs: state.finalConfirmedAtMs } : {}),
+      } : {}),
       ...(failed.at(-1)?.error ? { lastError: failed.at(-1)!.error! } : {}),
     };
   }
@@ -608,8 +642,8 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     },
     async status(broadcast) {
       const runtime = runtimeFor(broadcast);
-      await ensurePublication(broadcast);
-      return summarize(await events(broadcast), runtime);
+      const state = await ensurePublication(broadcast);
+      return summarize(await events(broadcast), runtime, state);
     },
     async drain(broadcast) {
       const runtime = runtimeFor(broadcast);

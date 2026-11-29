@@ -7,6 +7,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const physicalDevices = process.env.PIRATE_LIVE_TEST_DEVICES === "physical";
 const realSwarm = !!process.env.PIRATE_LIVE_REAL_SWARM;
+const fixtureUploadDelayMs = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS ?? 0);
 test("owner broadcasts through the local community service and the public feed link becomes a seekable replay", async ({ playwright }) => {
   test.setTimeout(Number(process.env.PIRATE_LIVE_TEST_TIMEOUT_MS ?? 90_000));
   const publisher = privateKeyToAccount(generatePrivateKey());
@@ -64,6 +65,7 @@ test("owner broadcasts through the local community service and the public feed l
     const challenge = await host.request.post(origin + "/api/auth/challenge", {
       headers: { origin }, data: { address: publisher.address },
     });
+    Object.assign(artifact, { challengeStatus: challenge.status() });
     expect(challenge.ok()).toBe(true);
     const { id, message } = await challenge.json();
     const login = await host.request.post(origin + "/api/auth/verify", {
@@ -126,6 +128,17 @@ test("owner broadcasts through the local community service and the public feed l
         await page.waitForTimeout(5_000);
         await samplePublication("live");
       }
+    } else if (fixtureUploadDelayMs > 0) {
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: 25_000 },
+      ).toBeGreaterThan(0.5);
+      const advancedFrom = await video.evaluate(node => (node as HTMLVideoElement).currentTime);
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: 20_000 },
+      ).toBeGreaterThan(advancedFrom + 3);
+      Object.assign(artifact, { fixtureUploadDelayMs, playbackAdvancedFrom: advancedFrom });
     } else {
       await expect.poll(
         () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
@@ -139,6 +152,10 @@ test("owner broadcasts through the local community service and the public feed l
     expect(ownerBroadcast.ok()).toBe(true);
     const livePublication = ((await ownerBroadcast.json()) as { broadcast: { publication?: Record<string, unknown> } }).broadcast.publication;
     expect(livePublication).toMatchObject({ mode: "swarm", playback: "direct-gateway" });
+    if (fixtureUploadDelayMs > 0) {
+      expect(Number(livePublication!.confirmedPlaylistUpdates)).toBeGreaterThanOrEqual(2);
+      expect(Number(livePublication!.pendingFiles) + Number(livePublication!.activeUploads)).toBeGreaterThan(0);
+    }
     publicationSamples.push({ label: "before-end", atMs: Date.now(), publication: livePublication });
     Object.assign(artifact, { requestedLiveSeconds, timeBeforeEnd, liveMeasurements, livePublication, publicationSamples, viewerRequests, broadcastWallClockMs: Date.now() - goLiveAtMs });
     const decoded = await video.evaluate((node: HTMLVideoElement) => ({
@@ -150,7 +167,7 @@ test("owner broadcasts through the local community service and the public feed l
     expect(viewerRequests.some(url => new URL(url).pathname.startsWith("/bzz/"))).toBe(true);
     const playbackElement = await video.elementHandle();
     await page.getByRole("button", { name: "End live", exact: true }).click();
-    await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_END_TIMEOUT_MS ?? 15_000) });
+    await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_END_TIMEOUT_MS ?? (fixtureUploadDelayMs > 0 ? 60_000 : 15_000)) });
     expect(endPublication).toMatchObject({ mode: "swarm", failedFiles: 0 });
     Object.assign(artifact, { endPublication });
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: Number(process.env.PIRATE_LIVE_VIEWER_END_TIMEOUT_MS ?? 8_000) });
@@ -205,7 +222,7 @@ test("owner broadcasts through the local community service and the public feed l
     artifactWritten = true;
     await Promise.all([host.close(), guest.close()]);
   } finally {
-    if (!artifactWritten && Object.keys(artifact).length)
+    if (!artifactWritten && (Object.keys(artifact).length || serverErrors.length))
       await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
     await browser?.close();
     server.kill("SIGTERM");

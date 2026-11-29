@@ -178,8 +178,13 @@ async function swarmApiFixture() {
       response.setHeader("access-control-allow-origin", "*");
       if (request.method === "POST" && url.pathname === "/bzz") {
         const reference = createHash("sha256").update(body).digest("hex");
-        uploads.set(reference, body);
-        response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+        const acknowledge = () => {
+          uploads.set(reference, body);
+          response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+        };
+        const delay = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS ?? 0);
+        if (delay > 0) setTimeout(acknowledge, delay);
+        else acknowledge();
         return;
       }
       if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
