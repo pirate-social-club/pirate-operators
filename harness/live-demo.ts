@@ -325,8 +325,8 @@ const runScheduler = async () => {
     schedulerRunning = false;
   }
 };
-const schedulerTimer = setInterval(() => void runScheduler(), 250);
-schedulerTimer.unref();
+const schedulerTimer = swarmFixture ? setInterval(() => void runScheduler(), 250) : undefined;
+schedulerTimer?.unref();
 server.on("request", (incoming, outgoing) => {
   void (async () => {
     const localUrl = new URL(incoming.url ?? "/", canonicalOrigin);
@@ -341,7 +341,7 @@ server.on("request", (incoming, outgoing) => {
     for (const [name, value] of Object.entries(incoming.headers)) {
       if (typeof value === "string") headers.set(name, value);
     }
-    if (localUrl.pathname === "/api/local-live-debug/restart-live-transport" && incoming.method === "POST") {
+    if (swarmFixture && localUrl.pathname === "/api/local-live-debug/restart-live-transport" && incoming.method === "POST") {
       const input = JSON.parse(body?.toString("utf8") || "{}") as { broadcastId?: string; leaseMs?: number };
       if (typeof input.broadcastId !== "string" || typeof input.leaseMs !== "number" || !Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1 || input.leaseMs > 90_000) {
         outgoing.writeHead(400, { "content-type": "application/json" });
@@ -376,4 +376,4 @@ if (!process.env.PIRATE_LIVE_DEMO_CERT) {
   console.log(`chromium --user-data-dir="$(mktemp -d)" --ignore-certificate-errors-spki-list="${pin}" "${canonicalOrigin}/"`);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => server.close(async () => { clearInterval(schedulerTimer); swarmFixture?.fixture.close(); swarmFixture?.gateway.close(); await runtime.dispose(); process.exit(0); }));
+  process.once(signal, () => server.close(async () => { if (schedulerTimer) clearInterval(schedulerTimer); swarmFixture?.fixture.close(); swarmFixture?.gateway.close(); await runtime.dispose(); process.exit(0); }));

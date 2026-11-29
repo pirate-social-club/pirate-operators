@@ -18,7 +18,7 @@ import {
 } from "../packages/community/owner-policy.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { communityScheduled } from "../services/community-application.ts";
-import { configuredSwarmLiveTransport, createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
   configuration as baselineConfiguration,
@@ -451,6 +451,7 @@ interface SwarmFixtureControls {
   holdSoc(value: boolean): void;
   holdBzz(value: boolean): void;
   releaseBzz(count: number): void;
+  loseBzzAck(name: string): void;
   dropHeldSoc(): void;
   acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
@@ -460,7 +461,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
     requestEvents: Array<Record<string, unknown>> = [];
   let failSoc = false, holdSoc = false, holdBzzUploads = false, loseAcceptedSoc = false;
-  const held: Array<() => void> = [], heldBzz: Array<() => void> = [];
+  const held: Array<() => void> = [], heldBzz: Array<() => void> = [], lostBzzNames = new Set<string>();
   const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
     const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
       signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
@@ -498,7 +499,9 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
             type: "acknowledgement", atMs: Date.now(), method: request.method, path: url.pathname,
             name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength, reference,
           });
-          response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+          const lose = lostBzzNames.delete(url.searchParams.get("name") ?? "");
+          if (lose) response.destroy();
+          else response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
@@ -561,6 +564,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     releaseBzz(count) {
       for (let index = 0; index < count && heldBzz.length; index++) heldBzz.shift()!();
     },
+    loseBzzAck(name: string) { lostBzzNames.add(name); },
     dropHeldSoc() {
       failSoc = true;
       holdSoc = false;
@@ -1000,16 +1004,15 @@ test("the Linux scheduler restarts unfinished uploads when the saved publisher l
     harness.closeTransport();
     fixture.holdBzz(false);
 
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1, expiresAtMs - Date.now() + 25)));
+    const schedulerStartedAtMs = Date.now();
     await communityScheduled(schedulerEnv);
     const schedulerReturnedAtMs = Date.now();
-    assert.ok(schedulerReturnedAtMs < expiresAtMs, "test did not scan before the saved lease expired");
-
-    await waitFor(async () => {
-      const row = await harness.community.db.prepare(
-        `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
-      ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
-      return row?.admission_state === "live";
-    }, "scheduler-recovered publisher did not admit the first playable playlist after lease expiry");
+    assert.ok(schedulerStartedAtMs >= expiresAtMs, "test did not scan after the saved lease expired");
+    const row = await harness.community.db.prepare(
+      `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(row?.admission_state, "live");
     const publicResponse = await harness.call(`/api/public/live/${broadcast.postId}`);
     assert.equal(publicResponse!.status, 200);
     const after = await eventRows();
@@ -1022,13 +1025,12 @@ test("the Linux scheduler restarts unfinished uploads when the saved publisher l
       schema: "pirate.live-scheduler-lease-recovery/1",
       before,
       after,
-      leaseExpiryDelayMs: expiresAtMs - schedulerReturnedAtMs,
+      schedulerOwnedRecoveryMs: schedulerReturnedAtMs - schedulerStartedAtMs,
       nodeMediaRequests: fixture.requests.filter((row) => row === "POST /bzz").length,
       feedWrites,
       publicStatus: publicResponse!.status,
     }, null, 2));
   } finally {
-    configuredSwarmLiveTransport(schedulerEnv)?.close();
     fixture.holdBzz(false);
     await harness.community.dispose();
     await fixture.close();
@@ -1359,6 +1361,50 @@ test("a recovered feed write first accepts an already-written matching payload w
     assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, writesBeforeRecovery);
     const body = await recoveredEnd!.json() as { broadcast: { state: string } };
     assert.equal(body.broadcast.state, "ended");
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a lost ordinary upload acknowledgement retries the same logical segment and leaves later uploads recoverable", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-lost-media-ack");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    fixture.loseBzzAck("segment-1.m4s");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-one");
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-two");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await waitFor(async () => {
+      const rows = (await harness.community.db.prepare(
+        `SELECT path,status,attempts FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind='media' ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+      return rows.length === 3 && rows.every((row) => row.status === "confirmed");
+    }, "lost ordinary upload acknowledgement was not retried");
+    const rows = (await harness.community.db.prepare(
+      `SELECT path,status,attempts,reference,byte_length FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='media' ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const segmentOneRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-1.m4s");
+    const segmentTwoRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-2.m4s");
+    assert.equal(segmentOneRequests.length, 2);
+    assert.equal(segmentTwoRequests.length, 1);
+    assert.equal(segmentOneRequests[0]?.bytes, segmentOneRequests[1]?.bytes);
+    assert.equal(rows.filter((row) => row.path === "segment-1.m4s").length, 1);
+    assert.equal(rows.find((row) => row.path === "segment-2.m4s")?.attempts, 1);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-upload-retry.json`, JSON.stringify({
+      schema: "pirate.live-upload-retry/1",
+      rows,
+      segmentOneLogicalRows: rows.filter((row) => row.path === "segment-1.m4s").length,
+      segmentOneRequestBytes: segmentOneRequests.map((row) => row.bytes),
+      segmentTwoRequestBytes: segmentTwoRequests.map((row) => row.bytes),
+      feedWrites: fixture.requests.filter((row) => row.startsWith("POST /soc/")).length,
+    }, null, 2));
   } finally {
     await harness.community.dispose();
     await fixture.close();

@@ -69,7 +69,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, liveFeedPosts } from "./community-live.ts";
-import { configuredSwarmLiveTransport } from "./community-live-swarm.ts";
+import { createSwarmLiveTransport, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -1187,7 +1187,14 @@ async function communityFetchBusiness(
   }
 }
 async function recoverLivePublications(env: CommunityEnv) {
-  await configuredSwarmLiveTransport(env)?.recover();
+  const config = swarmConfiguration(env);
+  if (!config) return;
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false });
+  try {
+    await transport.recover();
+  } finally {
+    transport.close();
+  }
 }
 export async function communityScheduled(
   env: CommunityEnv,
