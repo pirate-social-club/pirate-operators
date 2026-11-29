@@ -624,3 +624,128 @@ test("owner broadcasts through the local community service and the public feed l
     server.kill("SIGTERM");
   }
 });
+test("publisher lease recovery admits one watchable post while browsers stay idle", async ({ playwright }) => {
+  test.setTimeout(45_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "2500",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const guest = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await host.newPage();
+    const viewer = await guest.newPage();
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    const title = "Recovered publisher broadcast";
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill(title);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    await viewer.goto(origin);
+
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(async () => {
+      const current = await journal();
+      const status = (path: string) => current?.events.filter(row => row.path === path).at(-1)?.status;
+      return status("init.m4s") === "uploading" && status("segment-1.m4s") === "uploading";
+    }, { timeout: 12_000 }).toBe(true);
+    const beforeRestart = await journal();
+    const restart = await host.request.post(origin + "/api/local-live-debug/restart-live-transport", {
+      data: { broadcastId, leaseMs: 1_800 },
+    });
+    expect(restart.ok()).toBe(true);
+    const restartedAtMs = Date.now();
+
+    const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
+    await expect(card).toHaveCount(1, { timeout: 18_000 });
+    await expect(card).toBeVisible({ timeout: 1_000 });
+    const cardVisibleAtMs = Date.now();
+    const visibleCardCount = await card.count();
+    expect(visibleCardCount).toBe(1);
+    const cardUrl = new URL((await card.getAttribute("href"))!, origin);
+    expect(cardUrl.origin).toBe(origin);
+    expect(cardUrl.pathname).toBe(`/posts/${goLiveBody.broadcast.postId}/`);
+    await card.click();
+    const watch = viewer.locator("[data-live-watch]");
+    await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
+    const video = viewer.locator("video");
+    await expect.poll(
+      () => video.evaluate(node => (node as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames),
+      { timeout: 12_000 },
+    ).toBeGreaterThan(0);
+    const firstFrameAtMs = Date.now();
+    const afterRecovery = await journal();
+    const confirmedPlaylistCount = afterRecovery?.events.filter(row => row.kind === "playlist" && row.status === "confirmed").length ?? 0;
+    expect(confirmedPlaylistCount).toBeGreaterThan(0);
+    Object.assign(artifact, {
+      schema: "pirate.live-scheduler-restart-browser/1",
+      broadcastId,
+      postId: goLiveBody.broadcast.postId,
+      postUrl: cardUrl.href,
+      beforeRestart,
+      afterRecovery,
+      restartedAtMs,
+      cardVisibleAtMs,
+      restartToVisibleCardMs: cardVisibleAtMs - restartedAtMs,
+      restartToFirstFrameMs: firstFrameAtMs - restartedAtMs,
+      visibleCardCount,
+      confirmedPlaylistCount,
+      fixtureUploadDelayMs: 2_500,
+      shortenedLeaseMs: 1_800,
+      serverErrors,
+    });
+    await writeFile(test.info().outputPath("live-scheduler-restart-browser.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    await Promise.all([host.close(), guest.close()]);
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-scheduler-restart-browser.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});

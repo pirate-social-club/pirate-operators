@@ -17,7 +17,8 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
-import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import { communityScheduled } from "../services/community-application.ts";
+import { configuredSwarmLiveTransport, createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
   configuration as baselineConfiguration,
@@ -675,6 +676,9 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
       liveTransport.close();
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
     },
+    closeTransport() {
+      liveTransport.close();
+    },
     setTransportEnabled(value: boolean) {
       transportEnabled = value;
     },
@@ -955,6 +959,77 @@ test("new starts require the admission migration while an upgraded legacy active
       authority,
     }, null, 2));
   } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("the Linux scheduler restarts unfinished uploads when the saved publisher lease expires", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  const schedulerEnv = {
+    DB: harness.community.db,
+    MEDIA: harness.community.media,
+    JOBS: { send: async () => undefined },
+    COMMUNITY_NAME: "live scheduler fixture",
+    PLAN_ID: "0".repeat(64),
+    APPLICATION_PROFILE_HASH: `0x${"33".repeat(32)}`,
+    COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+    MANAGED_PROFILE_HASH: "live-scheduler-managed-fixture",
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  } as never;
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-scheduler-lease-recovery");
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "initial uploads did not reach the node fixture");
+    const eventRows = async () => (await harness.community.db.prepare(
+      `SELECT path,status,attempts FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string,unknown>>()).results;
+    const before = await eventRows();
+    const expiresAtMs = Date.now() + 1_800;
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+    ).bind(expiresAtMs, harness.configuration.communityId, broadcast.id).run();
+    harness.closeTransport();
+    fixture.holdBzz(false);
+
+    await communityScheduled(schedulerEnv);
+    const schedulerReturnedAtMs = Date.now();
+    assert.ok(schedulerReturnedAtMs < expiresAtMs, "test did not scan before the saved lease expired");
+
+    await waitFor(async () => {
+      const row = await harness.community.db.prepare(
+        `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+      ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+      return row?.admission_state === "live";
+    }, "scheduler-recovered publisher did not admit the first playable playlist after lease expiry");
+    const publicResponse = await harness.call(`/api/public/live/${broadcast.postId}`);
+    assert.equal(publicResponse!.status, 200);
+    const after = await eventRows();
+    assert.deepEqual(after.map((row) => row.status), ["confirmed", "confirmed", "confirmed"]);
+    const feedWrites = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    assert.equal(feedWrites, 1);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-scheduler-lease-recovery.json`, JSON.stringify({
+      schema: "pirate.live-scheduler-lease-recovery/1",
+      before,
+      after,
+      leaseExpiryDelayMs: expiresAtMs - schedulerReturnedAtMs,
+      nodeMediaRequests: fixture.requests.filter((row) => row === "POST /bzz").length,
+      feedWrites,
+      publicStatus: publicResponse!.status,
+    }, null, 2));
+  } finally {
+    configuredSwarmLiveTransport(schedulerEnv)?.close();
+    fixture.holdBzz(false);
     await harness.community.dispose();
     await fixture.close();
   }

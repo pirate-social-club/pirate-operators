@@ -52,6 +52,7 @@ export interface LiveMediaTransport {
   admissionReady?(broadcast: LiveBroadcastView): Promise<boolean>;
   drain(broadcast: LiveBroadcastView): Promise<void>;
   finalize(broadcast: LiveBroadcastView): Promise<void>;
+  recover(): Promise<void>;
   close(): void;
 }
 export function localPublication(): LivePublicationView {

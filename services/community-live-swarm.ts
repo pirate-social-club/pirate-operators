@@ -59,6 +59,7 @@ interface Runtime {
   wakeResolve: () => void;
   admissionRetryNeeded: boolean;
   admissionRecoveryRunning: boolean;
+  leaseRetry?: { atMs: number; cancel(): void };
 }
 const PARALLEL_MEDIA_UPLOADS = 4;
 const RETRIES = 3;
@@ -243,6 +244,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>();
     return rows.results.map(eventRow);
   }
+  function cancelLeaseRetry(runtime: Runtime) {
+    runtime.leaseRetry?.cancel();
+    runtime.leaseRetry = undefined;
+  }
   async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime) {
     await ensurePublication(broadcast);
     runtime.leaseOwner ??= crypto.randomUUID();
@@ -250,7 +255,24 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       `UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?, updated_at_ms=?
        WHERE community_id=? AND broadcast_id=? AND (lease_owner=? OR lease_expires_at_ms<?)`,
     ).bind(runtime.leaseOwner, now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner, now).run();
-    return result.meta.changes === 1;
+    if (result.meta.changes === 1) {
+      cancelLeaseRetry(runtime);
+      return true;
+    }
+    return false;
+  }
+  async function scheduleLeaseRetry(broadcast: LiveBroadcastView, runtime: Runtime) {
+    if (closed) return;
+    const state = await publication(broadcast);
+    const atMs = state.leaseExpiresAtMs;
+    if (runtime.leaseRetry?.atMs === atMs) return;
+    cancelLeaseRetry(runtime);
+    const timer = setTimeout(() => {
+      runtime.leaseRetry = undefined;
+      wake(broadcast, runtime);
+    }, Math.max(1, atMs - Date.now() + 25));
+    (timer as unknown as { unref?: () => void }).unref?.();
+    runtime.leaseRetry = { atMs, cancel: () => clearTimeout(timer) };
   }
   async function hasLease(broadcast: LiveBroadcastView, runtime: Runtime) {
     if (!runtime.leaseOwner) return false;
@@ -506,7 +528,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     runtime.pumping = true;
     try {
       queueAdmissionRecovery(broadcast, runtime);
-      if (!(await acquireLease(broadcast, runtime))) return;
+      if (!(await acquireLease(broadcast, runtime))) {
+        await scheduleLeaseRetry(broadcast, runtime);
+        return;
+      }
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
         const rows = await actionableEvents(broadcast, runtime);
@@ -916,9 +941,13 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
         await sleep(250);
       }
     },
+    recover: recoverActiveBroadcasts,
     close() {
       closed = true;
-      for (const runtime of runtimes.values()) runtime.wakeResolve();
+      for (const runtime of runtimes.values()) {
+        cancelLeaseRetry(runtime);
+        runtime.wakeResolve();
+      }
     },
   };
 }
@@ -938,6 +967,11 @@ export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
   if (existing?.key === key) return existing.transport;
   existing?.transport.close();
   const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config);
+  const close = transport.close.bind(transport);
+  transport.close = () => {
+    if (transports.get(env.DB)?.transport === transport) transports.delete(env.DB);
+    close();
+  };
   transports.set(env.DB, { key, transport });
   return transport;
 }

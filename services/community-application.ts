@@ -69,6 +69,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, liveFeedPosts } from "./community-live.ts";
+import { configuredSwarmLiveTransport } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -1185,6 +1186,9 @@ async function communityFetchBusiness(
     );
   }
 }
+async function recoverLivePublications(env: CommunityEnv) {
+  await configuredSwarmLiveTransport(env)?.recover();
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -1195,6 +1199,7 @@ export async function communityScheduled(
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
     await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverLivePublications(env);
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -1224,6 +1229,11 @@ export async function communityScheduled(
   }
   try {
     await recoverCommunityJobs(env.DB, env.JOBS);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await recoverLivePublications(env);
   } catch (error) {
     failures.push(error);
   }
