@@ -4,7 +4,7 @@ import {
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { exact, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
@@ -508,6 +508,7 @@ export async function communityLiveApi(
         insist(existing, "live_broadcast_not_found", 404);
         return reply({ setup: current, broadcast: existing });
       }
+      insist(false, "live_admission_migration_required", 503);
     }
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
@@ -531,14 +532,10 @@ export async function communityLiveApi(
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
-    if (!authorityTable) {
-      await writeJson(env.MEDIA, broadcastKey(context.communityId, broadcastId), broadcast);
-      await writeJson(env.MEDIA, `live/${context.communityId}/setup/${id}/broadcast.json`, { id: broadcastId });
-      await writeJson(env.MEDIA, `live/${context.communityId}/post/${postId}/broadcast.json`, { id: broadcastId });
-      return reply({ setup: current, broadcast }, 201);
-    }
     for (const legacy of await legacyLiveBroadcasts(env.MEDIA, context.communityId))
       await adoptLegacyBroadcast(env.DB, legacy);
+    const upgradedExisting = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+    if (upgradedExisting) return reply({ setup: current, broadcast: upgradedExisting.broadcast });
     const active = await env.DB.prepare(
       `SELECT broadcast_id FROM live_broadcasts WHERE community_id=? AND admission_state IN ('preparing','live') LIMIT 1`,
     ).bind(context.communityId).first<Record<string, unknown>>();
@@ -620,15 +617,22 @@ export async function communityLiveApi(
   exact(await jsonBody(request), []);
   if (stored.state === "ended") return reply({ broadcast: stored });
   const endTransport = broadcastTransport(stored, configuredTransport);
+  let finalizationError: CommunityError | undefined;
   if (endTransport) {
-    const beforeEnd = await endTransport.status(stored);
-    const emptyUnpublishedStart = broadcastOwnerAuthority?.admissionState === "preparing" &&
-      beforeEnd.pendingFiles === 0 && beforeEnd.activeUploads === 0 &&
-      beforeEnd.pendingPlaylistUpdates === 0 && beforeEnd.confirmedFiles === 0 &&
-      beforeEnd.confirmedPlaylistUpdates === 0 && beforeEnd.failedFiles === 0;
-    if (!emptyUnpublishedStart) await endTransport.finalize(stored);
+    try {
+      await endTransport.finalize(stored);
+    } catch (error) {
+      if (!(error instanceof CommunityError)) throw error;
+      finalizationError = error;
+    }
   }
   await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+  let cancelUnpublished = false;
+  if (finalizationError) {
+    const currentAuthority = await broadcastAuthority(env.DB, context.communityId, id);
+    if (currentAuthority?.admissionState !== "preparing") throw finalizationError;
+    cancelUnpublished = true;
+  }
   const terminalWriteAtMs = Date.now();
   const ended: StoredLiveBroadcast = {
     ...stored,
@@ -642,8 +646,9 @@ export async function communityLiveApi(
       `UPDATE live_broadcasts SET broadcast_json=?,
        admission_state=CASE WHEN admission_state IN ('live','ended') THEN 'ended' ELSE 'unpublished' END,
        revision=revision+1, updated_at_ms=?
-       WHERE community_id=? AND broadcast_id=?`,
+       WHERE community_id=? AND broadcast_id=?${cancelUnpublished ? " AND admission_state='preparing'" : ""}`,
     ).bind(terminalJson, terminalWriteAtMs, context.communityId, id).run();
+    if (writeResult.meta.changes !== 1 && cancelUnpublished && finalizationError) throw finalizationError;
     insist(writeResult.meta.changes === 1, "live_broadcast_not_found", 404);
   } else {
     await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
