@@ -681,7 +681,7 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
-    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string } };
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
     const broadcastId = goLiveBody.broadcast.id;
     await viewer.goto(origin);
 
@@ -708,8 +708,8 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
     const visibleCardCount = await card.count();
     expect(visibleCardCount).toBe(1);
     const cardUrl = new URL((await card.getAttribute("href"))!, origin);
-    expect(cardUrl.origin).toBe(origin);
-    expect(cardUrl.pathname).toBe(`/posts/${goLiveBody.broadcast.postId}/`);
+    const expectedPostUrl = new URL(goLiveBody.broadcast.postPath, origin);
+    expect(cardUrl.href).toBe(expectedPostUrl.href);
     await card.click();
     const watch = viewer.locator("[data-live-watch]");
     await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
@@ -727,6 +727,7 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
       broadcastId,
       postId: goLiveBody.broadcast.postId,
       postUrl: cardUrl.href,
+      expectedPostUrl: expectedPostUrl.href,
       beforeRestart,
       afterRecovery,
       restartedAtMs,
