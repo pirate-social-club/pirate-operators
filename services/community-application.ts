@@ -341,6 +341,9 @@ export async function web2PublishingActivationEnvironment(
     WEB2_PUBLISHING_ATTACHMENT_JSON: JSON.stringify(attachment),
     WEB2_PUBLISHING_SELECTION_SHA256: attachment.selection.selectionDigest,
     OWNER_GRANT_ADMISSION_REFERENCE: attachment.selection.admissionReference,
+    // The signed plan-bound activation is the only authenticated post-registration
+    // channel; absent the field, any legacy static binding is preserved untouched.
+    ...(activation.managedProfileHash ? { MANAGED_PROFILE_HASH: activation.managedProfileHash } : {}),
   };
 }
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{

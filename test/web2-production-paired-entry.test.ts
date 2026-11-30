@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { AUTHORITATIVE_ANSWER, decode, encode, type Answer } from "@dnsquery/dns-packet";
+import { build } from "esbuild";
+import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
@@ -18,6 +20,7 @@ import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profi
 import { preparePin, publicGateways } from "../packages/community/ipfs.ts";
 import { keccak256, serializeTransaction, type Hex } from "viem";
 import { provisionWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
+import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import { web2TargetDigest } from "../deploy/linux/web2-runtime-binding.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
@@ -589,7 +592,8 @@ test("production paired wizard drives consumed registration through managed atta
   const derivedSigned = installed.provisionSigner(derived);
   await services.admitDerivedRegistration(derivedSigned);
   const derivedInputsBody = { schema: "pirate.linux-web2-managed-service-inputs/1" as const, installationId: installed.installationId,
-    serviceTrust: installed.trust, registration: derivedSigned, publisherPolicy: installed.record.body.publisherPolicy };
+    serviceTrust: installed.trust, registration: derivedSigned, publisherPolicy: installed.record.body.publisherPolicy,
+    managedProfileHash: hashText("managed fixture profile"), managedProfileGeneration: 1 };
   const derivedInputs = await provisionWeb2ManagedServiceInputs({ body: derivedInputsBody, trust: installed.trust,
     signing: installed.key, keyReference: "host-issuer", generation: 1 });
   await writeFile(installed.installedInputsFile, canonical(derivedInputs), { mode: 0o600 });
@@ -647,6 +651,122 @@ test("production paired wizard drives consumed registration through managed atta
   const original = verifyRecord(activation, installed.trust);
   assert.equal(original.installationId, installed.installationId);
   assert.equal(original.attachment.selection.scope.enrollmentId, view.enrollment?.enrollmentId);
+  assert.equal(original.managedProfileHash, hashText("managed fixture profile"));
+  assert.equal(original.managedProfileGeneration, 1);
+  const plan = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile);
+  const finalPlan = verifyRecord(plan, installed.trust);
+  const nativeOriginal = canonical({
+    schema: "pirate.web2-native-application-original/1", trust: installed.trust,
+    durableScope: finalPlan.durableScope, record: plan,
+    release: installed.provisionSigner({
+      schema: "pirate.complete-linux-web2-release/1",
+      artifactDigest: finalPlan.releaseArtifactDigest, sourceDigest: finalPlan.releaseSourceDigest,
+      graph: { installationId: finalPlan.installationId, durableScope: finalPlan.durableScope,
+        directoryRuntimeBinding: JSON.stringify(finalPlan.draft.deployment) },
+    }),
+  });
+  // Restart the actual Linux Worker against one persistent D1 store. Read the
+  // signed activation file on each boot as native workerd's text embed does.
+  const app = await build({ entryPoints: ["services/linux-community.ts"], bundle: true, write: false,
+    format: "esm", platform: "browser", external: ["node:*"], logLevel: "silent" });
+  const sessionToken = randomBytes(32).toString("hex"), csrf = randomBytes(32).toString("hex");
+  async function checkPublication(ready: boolean, initialize = false) {
+    const worker = new Miniflare({
+      name: "linux-publication-profile", modules: true, script: app.outputFiles[0]!.text,
+      compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+      d1Databases: { DB: "paired-application" }, d1Persist: join(evidence, "application-d1"),
+      r2Buckets: ["MEDIA"],
+      bindings: {
+        NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginal,
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+        WEB2_PUBLISHING_ACTIVATION_JSON: await readFile(activationFile, "utf8"),
+        RECOGNITION_PROFILE_JSON: JSON.stringify(configuration.policies.recognition),
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + Buffer.from(services.publisherKey).toString("hex"),
+      },
+      serviceBindings: {
+        COMMUNITY_PIN_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+        MANAGED_RELEASE_SERVICE: async (request: MiniflareRequest) =>
+          services.health(Object.fromEntries(request.headers)),
+      },
+      outboundService: async (request: MiniflareRequest) => {
+        const url = new URL(request.url);
+        assert([new URL(deployment.rpcUrl).origin, ...deployment.ipfsGateways.map(gateway => new URL(gateway).origin)].includes(url.origin));
+        const result = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
+          body: request.method === "POST" ? await request.arrayBuffer() : undefined });
+        return new MiniflareResponse(await result.arrayBuffer(), { status: result.status, headers: Object.fromEntries(result.headers) });
+      },
+    });
+    try {
+      if (initialize) {
+        const db = await worker.getD1Database("DB");
+        await db.batch([
+          db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT NOT NULL, original_json TEXT NOT NULL)"),
+          db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
+        ]);
+        for (const name of ["0001_setup.sql", "0002_first_song.sql"]) {
+          const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
+          await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
+        }
+        await initializeWeb2NativeOriginal(db, nativeOriginal);
+        const now = Date.now();
+        await db.batch([
+          db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind("owner", hashText("fixture owner author"), now),
+          db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind("binding", "owner", derived.scope.ownerWallet, now),
+          db.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,?,?,?)").bind(
+            hashText(sessionToken), configuration.communityId, origin, "owner", "binding", csrf, now + 600000),
+        ]);
+      }
+      const response = await worker.dispatchFetch(origin + "/api/capabilities");
+      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal((await response.json() as { publication: boolean }).publication, ready);
+      // Invalid declaration allows the real owner route to show whether it
+      // passed the managed-service gate without reserving a submission.
+      const reserve = await worker.dispatchFetch(origin + "/api/uploads", {
+        method: "POST", body: "{}", headers: {
+          origin, cookie: "__Host-community_session=" + sessionToken,
+          "x-csrf-token": csrf, "content-type": "application/json", "idempotency-key": sessionToken,
+        },
+      });
+      assert.equal(reserve.status, ready ? 400 : 503, await reserve.clone().text());
+      assert.deepEqual(await reserve.json(), { error: ready ? "invalid_fields" : "release_service_unavailable" });
+    } finally {
+      await worker.dispose();
+    }
+  }
+  await checkPublication(true, true);
+  const nextHash = hashText("managed fixture profile with another installation");
+  await services.setManagedProfileHash(nextHash);
+  await checkPublication(false);
+  async function writeManagedProfile(managedProfileGeneration: number, managedProfileHash: Hex) {
+    const signed = await provisionWeb2ManagedServiceInputs({ body: {
+      ...derivedInputsBody, managedProfileGeneration, managedProfileHash,
+    }, trust: installed.trust, signing: installed.key, keyReference: "host-issuer", generation: 1 });
+    await writeFile(installed.installedInputsFile, canonical(signed), { mode: 0o600 });
+  }
+  await writeManagedProfile(1, nextHash);
+  await assert.rejects(f.send("publishing-reconcile", {}), /web2_publishing_activation_changed/);
+  assert.deepEqual(await readPrivateJSON(activationFile), activation);
+  await writeFile(installed.installedInputsFile, canonical({
+    ...derivedInputs, body: { ...derivedInputs.body, managedProfileHash: nextHash, managedProfileGeneration: 2 },
+  }), { mode: 0o600 });
+  await assert.rejects(f.send("publishing-reconcile", {}));
+  assert.deepEqual(await readPrivateJSON(activationFile), activation);
+  await writeManagedProfile(2, nextHash);
+  view = await f.send("publishing-reconcile", {});
+  assert.equal(view.publishing?.attached, true);
+  const updated = await readPrivateJSON<SignedRecord<Web2PublishingActivation>>(activationFile);
+  assert.deepEqual(verifyRecord(updated, installed.trust), {
+    ...original, managedProfileGeneration: 2, managedProfileHash: nextHash,
+  });
+  assert.deepEqual(await readPrivateJSON(installPlanFile), plan);
+  await checkPublication(true);
+  await services.setManagedProfileHash(original.managedProfileHash);
+  await checkPublication(false);
+  await services.setManagedProfileHash(nextHash);
+  await writeFile(installed.installedInputsFile, canonical(derivedInputs), { mode: 0o600 });
+  await assert.rejects(f.send("publishing-reconcile", {}), /web2_publishing_activation_changed/);
+  assert.deepEqual(await readPrivateJSON(activationFile), updated);
+  await writeManagedProfile(2, nextHash);
 
   // Publisher and grant credentials stay available while the disposable issuer
   // file is absent. Replay must reuse the signed record without calling it.
@@ -655,7 +775,7 @@ test("production paired wizard drives consumed registration through managed atta
   await f.restart();
   view = await f.send("publishing-reconcile", {});
   assert.equal(view.publishing?.attached, true);
-  assert.deepEqual(await readPrivateJSON(activationFile), activation);
+  assert.deepEqual(await readPrivateJSON(activationFile), updated);
   assert.equal(f.broadcasts(), 1);
 
   const report = join(evidence, "paired-positive.json");
@@ -664,6 +784,7 @@ test("production paired wizard drives consumed registration through managed atta
     consumedRegistration: consumed, transactionHash: registrationOperation?.transactionHash,
     grantRequests, publishingAttached: view.publishing?.attached, setupBroadcasts: f.broadcasts(),
     replayWithoutIssuer: true, recoveredChainFirstPlanAfterEnrollmentProgress: true,
+    installedProfiles: { matching: true, mismatchRefused: true, updatedAfterRestart: true, oldHashRefused: true },
   }, null, 2) + "\n", { mode: 0o600 });
   t.diagnostic(report);
 });

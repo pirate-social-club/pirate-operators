@@ -246,7 +246,9 @@ export async function startManagedKeyAgent(input:{
         } else {
           if(envelope.purpose!=="publishing-activation" || admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
           assert(body.schema==="pirate.web2-publishing-activation/1","web2_record_signing_denied");
-          exactKeys(body,["schema","installationId","generation","planId","draftDigest","attachmentDigest","attachment"]);
+          exactKeys(body,["schema","installationId","generation","planId","draftDigest","attachmentDigest","attachment",
+            ...(Object.hasOwn(body,"managedProfileHash")?["managedProfileHash"]:[]),
+            ...(Object.hasOwn(body,"managedProfileGeneration")?["managedProfileGeneration"]:[])]);
           const planRecord=await readPrivateJSON<SignedRecord<any>>(admission.installPlanFile,16*1024**2),
             plan=verifyRecord(planRecord,input.trust);
           web2PublishingActivationBody(body as Parameters<typeof web2PublishingActivationBody>[0],plan);

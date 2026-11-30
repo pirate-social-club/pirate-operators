@@ -161,6 +161,8 @@ export async function createProductionWeb2BootstrapInputs(
       bytes: string;
       grant: ManagedOwnerGrantPort;
       registration: { registrationOriginal: { transactionHash: string } };
+      managedProfileHash?: string;
+      managedProfileGeneration?: number;
     }
     let managedLate: ManagedLate | undefined;
     const loadManaged = async (): Promise<ManagedLate> => {
@@ -182,7 +184,8 @@ export async function createProductionWeb2BootstrapInputs(
         canonical(policyDocument(parsePolicyDocument(inputs.publisherPolicy))) === canonical(policyDocument(policy)),
         "managed_installed_custody_changed", 409);
       const managed = await openManaged(record);
-      managedLate = { bytes, grant: managed.managedGrant, registration };
+      managedLate = { bytes, grant: managed.managedGrant, registration,
+        managedProfileHash: inputs.managedProfileHash, managedProfileGeneration: inputs.managedProfileGeneration };
       return managedLate;
     };
     const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0 }), cacheTime: 0 });
@@ -278,7 +281,7 @@ export async function createProductionWeb2BootstrapInputs(
       const original = await consumedOriginal(draft);
       insist(loaded.registration.registrationOriginal.transactionHash.toLowerCase() ===
         original.transactionHash.toLowerCase(), "web2_publishing_original_transaction_changed", 409);
-      return { grant: loaded.grant, plan: original.plan };
+      return { ...loaded, plan: original.plan };
     };
     const grants: ManagedOwnerGrantPort = legacy?.managedGrant ?? {
       prepare: (scope, draft) => requireExactOriginal(draft).then(({ grant }) => grant.prepare(scope)),
@@ -286,24 +289,33 @@ export async function createProductionWeb2BootstrapInputs(
       reconcile: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.reconcile(digest)),
     };
     async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
-      const plan = policyCustody
-        ? (await requireExactOriginal(draft)).plan
-        : await readOriginalPlan();
+      const exactOriginal = policyCustody ? await requireExactOriginal(draft) : null;
+      const plan = exactOriginal ? exactOriginal.plan : await readOriginalPlan();
+      const managedProfileHash = exactOriginal?.managedProfileHash ?? legacyInputs?.managedProfileHash;
+      const managedProfileGeneration = exactOriginal?.managedProfileGeneration ?? legacyInputs?.managedProfileGeneration;
       // The chain-first path embeds its attachment in the signed release when
       // the install plan is created. Only a previously installed plan is activated.
       if (!plan && policyCustody) return;
       insist(plan, "web2_publishing_registration_required", 409);
-      const body = web2PublishingActivationBodyFor({ plan, attachment });
-      // The runtime binder creates an empty placeholder. A retained signature
-      // is reused only when it authenticates the exact same activation body.
-      let current = "";
-      try { current = await readPrivateText(activationFile); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (current.length > 0) {
-        const retained = verifyRecord(JSON.parse(current) as SignedRecord<typeof body>, cfg.trust);
-        assert.equal(canonical(retained), canonical(body), "web2 publishing activation changed");
-        return;
+      const body = web2PublishingActivationBodyFor({ plan, attachment,
+        managedProfileHash: managedProfileHash as `0x${string}` | undefined, managedProfileGeneration });
+      async function readActivation() {
+        try { return await readPrivateText(activationFile); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return ""; throw error; }
       }
+      // Wizard actions and the foreground service lease serialize writes to this file.
+      const current = await readActivation();
+      if (current.length > 0) {
+        const retained = web2PublishingActivationBody(
+          verifyRecord(JSON.parse(current) as SignedRecord<unknown>, cfg.trust), plan);
+        if (canonical(retained) === canonical(body)) return;
+        const { managedProfileHash: previousHash, managedProfileGeneration: previousGeneration, ...retainedScope } = retained;
+        const { managedProfileHash: nextHash, managedProfileGeneration: nextGeneration, ...nextScope } = body;
+        const previous = previousGeneration ?? (previousHash ? 1 : 0);
+        insist(exactOriginal && nextHash && nextGeneration !== undefined && nextGeneration > previous &&
+          canonical(retainedScope) === canonical(nextScope), "web2_publishing_activation_changed", 409);
+      }
+      await lease.assertHeld();
       const signed = await signDynamic("publishing-activation", body, body.generation), bytes = canonical(signed) + "\n";
       const temporary = activationFile + ".tmp-" + randomBytes(12).toString("hex");
       const file = await open(temporary, "wx", 0o600);
@@ -312,6 +324,10 @@ export async function createProductionWeb2BootstrapInputs(
           await file.writeFile(bytes);
           await file.sync();
         } finally { await file.close(); }
+        if (exactOriginal)
+          insist(canonical(await managedRecord()) === exactOriginal.bytes, "managed_installed_binding_changed", 409);
+        await lease.assertHeld();
+        insist(await readActivation() === current, "web2_publishing_activation_changed", 409);
         await rename(temporary, activationFile);
         await syncDirectory(dirname(activationFile));
       } finally { await rm(temporary, { force: true }); }

@@ -331,7 +331,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     const installedBody = (): InstalledWeb2ManagedServiceInputs => {
       const r = structuredClone(registration); r.custody.generation = generation;
       const { custodyBindingDigest: _digest, ...body } = r.custody; r.custody.custodyBindingDigest = hashJson(body);
-      return { schema: "pirate.linux-web2-managed-service-inputs/1", installationId, serviceTrust: trust, registration: sign(r), publisherPolicy: policyDocument(publisherPolicy) };
+      return { schema: "pirate.linux-web2-managed-service-inputs/1", installationId, serviceTrust: trust, registration: sign(r), publisherPolicy: policyDocument(publisherPolicy),
+        managedProfileHash: hashText("managed fixture profile") };
     };
     return {
       get db() { return db; }, chain, registration, selection, publisherKey, credential, rows, budgets,
@@ -339,6 +340,10 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       afterNextCanonicalRead: (hook: () => Promise<unknown>) => { afterRead = hook; },
       afterCanonicalAction: (action: string, run: () => Promise<unknown>) => { canonicalActionHook = { action, run }; }, pinAdds: () => pinAdds,
       health: (headers: Record<string, string> = {}) => runtime.dispatchFetch(registration.serviceOrigin + "/health", { headers }),
+      async setManagedProfileHash(hash: Hex) {
+        managedBindings.SERVICE_PROFILE_HASH = hash;
+        await updateRuntime();
+      },
       async activeRegistry(state: "disabled" | "removed") {
         managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = canonical({ ...publishing,
           registrations: state === "removed" ? [] : publishing.registrations,
