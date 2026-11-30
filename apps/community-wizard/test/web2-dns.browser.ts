@@ -137,9 +137,15 @@ test("operator proves DNS control before enrollment, then saves storage with los
       },
       { times: 1 },
     );
+    const lostReply = page.waitForEvent("requestfailed", {
+      predicate: (request) =>
+        new URL(request.url()).pathname === "/api/web2/storage-save" &&
+        request.method() === "POST",
+    });
     await page
       .getByRole("button", { name: "Check and save token", exact: true })
       .click();
+    await lostReply;
     // The reply is lost: the interrupted step offers recovery immediately,
     // without a refresh and without the token input.
     await expect(

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onCleanup, onSettled, Show, Switch, Match } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
 import { formatEther, type TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import {createWeb2MossWindow} from "./web2-moss-window.ts";
@@ -101,7 +101,7 @@ export function Web2Wizard() {
     (serverBusy) => {
       if (!serverBusy) return;
       const timer = setInterval(() => void perform(() => api.state(), true), 750);
-      onCleanup(() => clearInterval(timer));
+      return () => clearInterval(timer);
     },
   );
   // The first authoritative snapshot derives where an interrupted or restarted
