@@ -286,10 +286,14 @@ test("paired prepare succeeds with managed record absent and late grant transpor
           const controlDirectory = join(directory, "control");
           await mkdir(controlDirectory, { mode: 0o700 });
           configPath = join(directory, "backend.json");
-          await writeFile(configPath, canonical({
+          const sourcePath = "node_modules/viem/_esm/accounts/privateKeyToAccount.js";
+          const sourceSha256 = hashText("disposable packaged dependency");
+          const backendConfiguration = {
             schema: "pirate.production-web2-bootstrap/1", installationId: installed.installationId, controlDirectory,
             trust: installed.trust, bootstrap: installed.provisionSigner({
               schema: "pirate.linux-web2-bootstrap-release/1", artifactDigest, sourceDigest,
+              files: { ["source/" + sourcePath]: sourceSha256 },
+              sourceHashes: { [sourcePath]: sourceSha256 },
             }),
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
@@ -306,7 +310,13 @@ test("paired prepare succeeds with managed record absent and late grant transpor
             media: { keyRef: "community-media", keyGeneration: 1 }, dns: { serverIpv4: ipv4 },
             canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
             wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
+          };
+          await writeFile(configPath, canonical({
+            ...backendConfiguration,
+            wizard: { ...backendConfiguration.wizard, issuerPrivateKey: "disposable forbidden field" },
           }), { mode: 0o600, flag: "wx" });
+          await assert.rejects(createProductionWeb2BootstrapInputs(configPath), /production_issuer_private_key_refused/);
+          await writeFile(configPath, canonical(backendConfiguration), { mode: 0o600 });
         }
         capturedFactory = await createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: countingManagedTransport, dnsResolver: resolver,

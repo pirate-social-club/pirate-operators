@@ -74,7 +74,14 @@ export async function createProductionWeb2BootstrapInputs(
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
     "media", "dns", "canonicalIngress", "wizard"]);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
-  assert(!/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(JSON.stringify(cfg)), "production_issuer_private_key_refused");
+  // Signed inventory keys are public filenames. Keep screening their values
+  // and the rest of the configuration for embedded private signing material.
+  const screenedConfiguration = JSON.stringify(cfg, function (this: unknown, key, value: unknown) {
+    if (this === cfg.bootstrap?.body && (key === "files" || key === "sourceHashes") &&
+        value !== null && typeof value === "object") return Object.values(value);
+    return value;
+  });
+  assert(!/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(screenedConfiguration), "production_issuer_private_key_refused");
   exactKeys(cfg.keyAgent as unknown as Record<string, unknown>, ["socket", "web2SigningDirectory"]);
   assert(cfg.keyAgent.socket.startsWith("/") && cfg.keyAgent.web2SigningDirectory.startsWith("/") &&
     cfg.managedInputsFile.startsWith("/") && cfg.keyAuthenticationFile.startsWith("/"));
