@@ -192,6 +192,16 @@ export async function createProductionWeb2BootstrapInputs(
         throw error;
       }
     };
+    function assertSameRegistration(retained: LinuxWeb2Draft, current: LinuxWeb2Draft) {
+      const identity = (draft: LinuxWeb2Draft) => ({
+        ...draft, enrollment: { ...draft.enrollment, operations: [] },
+      });
+      const original = (draft: LinuxWeb2Draft) => draft.enrollment.operations.find(op =>
+        op.kind === "registration" && op.state === "consumed" && op.receipt !== null)?.transactionHash;
+      assert.equal(canonical(identity(retained)), canonical(identity(current)), "web2_post_receipt_draft_changed");
+      const transactionHash = original(retained);
+      assert(transactionHash && transactionHash === original(current), "web2_post_receipt_draft_changed");
+    }
     async function consumedOriginal(value?: LinuxWeb2Draft) {
       const plan = await readOriginalPlan();
       let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
@@ -236,16 +246,15 @@ export async function createProductionWeb2BootstrapInputs(
         insist(wizard.installDraft, "web2_publishing_registration_required", 409);
         assert.equal(canonical(wizard.installDraft), canonical(linuxWeb2DraftFrom(plan.draft)), "web2_post_receipt_draft_changed");
         draft = linuxWeb2DraftFrom({ ...wizard.installDraft, enrollment: wizard.enrollment });
-        if (value) assert.equal(canonical(linuxWeb2DraftFrom(value)), canonical(draft), "web2_post_receipt_draft_changed");
+        if (value) assertSameRegistration(linuxWeb2DraftFrom(value), draft);
       } else {
         // An already-registered Wizard can attach before installation creates
         // a signed plan. A retained selection forbids using this earlier path.
         insist(value && wizard.installPlan === null, "web2_publishing_registration_required", 409);
-        draft = linuxWeb2DraftFrom(value);
-        assert.equal(canonical(draft.enrollment), canonical(wizard.enrollment), "web2_post_receipt_draft_changed");
-        if (wizard.installDraft) {
-          assert.equal(canonical(wizard.installDraft), canonical(draft), "web2_post_receipt_draft_changed");
-        }
+        const selected = linuxWeb2DraftFrom(value);
+        draft = linuxWeb2DraftFrom({ ...selected, enrollment: wizard.enrollment });
+        assertSameRegistration(selected, draft);
+        if (wizard.installDraft) assertSameRegistration(linuxWeb2DraftFrom(wizard.installDraft), draft);
       }
       if (policyCustody) {
         assert(draft.origin === bindingPolicy.origin && draft.configuration.publisher === custodyBinding.publisher,

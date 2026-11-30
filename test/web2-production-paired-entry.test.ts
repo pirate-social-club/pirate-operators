@@ -598,9 +598,18 @@ test("production paired wizard drives consumed registration through managed atta
     enrollment: await authenticateWeb2InstallEnrollment(authority, registeredDraft),
   });
   const heldPlanFile = installPlanFile + ".fixture-held";
+  const advancedEnrollment = {
+    ...registeredDraft.enrollment,
+    operations: [...registeredDraft.enrollment.operations, {
+      kind: "topup", state: "planned", transactionHash: null, receipt: null,
+    }],
+  };
   await rename(installPlanFile, heldPlanFile);
   try {
-    const beforePlan = { ...wizardOriginal, installPlan: null, installDraft: null, observation: null, pending: null };
+    const beforePlan = {
+      ...wizardOriginal, enrollment: advancedEnrollment,
+      installPlan: null, installDraft: null, observation: null, pending: null,
+    };
     await writeFile(f.journal, canonical(beforePlan));
     const selection = await grants.prepare(derived.scope, registeredDraft);
     await writeFile(installPlanFile, canonical(registeredPlan), { flag: "wx", mode: 0o600 });
@@ -644,7 +653,7 @@ test("production paired wizard drives consumed registration through managed atta
     scope: "Production paired wizard through consumed registration, managed grant attach and activation",
     consumedRegistration: consumed, transactionHash: registrationOperation?.transactionHash,
     grantRequests, publishingAttached: view.publishing?.attached, setupBroadcasts: f.broadcasts(),
-    replayWithoutIssuer: true,
+    replayWithoutIssuer: true, recoveredChainFirstPlanAfterEnrollmentProgress: true,
   }, null, 2) + "\n", { mode: 0o600 });
   t.diagnostic(report);
 });
