@@ -224,6 +224,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     nodeResponse(await (await runtime.getWorker("recognition")).fetch(url, await workerRequestInit(new Request(url, init))));
   let agent: Awaited<ReturnType<typeof startManagedKeyAgent>> | undefined,
     key: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined,
+    keyAgentSocket: string | undefined, keyAuthentication: Uint8Array | undefined,
     lease: Awaited<ReturnType<typeof acquireOperation>> | undefined,
     installed: SignedRecord<InstalledWeb2ManagedServiceInputs> | undefined, lost: string | undefined,
     redirect = false, attachCalls = 0, crossed = 0, root: string | undefined;
@@ -424,9 +425,11 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           await mkdir(leases, { mode: 0o700 }); await mkdir(keys, { mode: 0o700 }); await privateDirectory(leases); await privateDirectory(keys);
           const identity = await processIdentity(process.pid); assert(identity);
           lease = await acquireOperation(leases, "managed-service-fixture", installationId, { selection: selection.selectionDigest }, identity.pidNamespace);
-          const material = [{ ref: "publisher", bytes: publisherKey }, { ref: "service-auth", bytes: Buffer.from(credential) }, { ref: "host-issuer", bytes: privateIssuer }];
+          const material = [{ ref: "publisher", bytes: publisherKey }, { ref: "service-auth", bytes: Buffer.from(credential) }, { ref: "host-issuer", bytes: privateIssuer },
+            { ref: "community-media", bytes: randomBytes(32) }];
           for (const item of material) await writeFile(join(keys, item.ref), item.bytes, { mode: 0o600 });
           const authenticationKey = randomBytes(32), socket = join(keys, "agent.sock");
+          keyAgentSocket = socket; keyAuthentication = new Uint8Array(authenticationKey);
           agent = await startManagedKeyAgent({ socket, directory: keys, installationId, authenticationKey, lease,
             keys: material.map(item => ({ ref: item.ref, generation: 1, path: join(keys, item.ref), bytes: item.bytes.length })),
             signingKeyFile: join(keys, "host-issuer"), trust, permittedProfileDigests: new Set(), capturedRoots: [join(root, "never-key-payload")] });
@@ -438,6 +441,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         }
         const selectedLease = lease, selectedKey = key; assert(selectedLease && selectedKey && installed);
         return { record: installed, trust, key: selectedKey, lease: selectedLease, now: () => Math.floor(Date.now() / 1000),
+          installationId, keyAgentSocket: keyAgentSocket!, keyAuthentication: keyAuthentication!,
+          installedInputsFile: join(root!, "installed-inputs.json"), provisionSigner: sign,
           currentInstalled: async () => { assert(root); return readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(join(root, "installed-inputs.json")); }, transport };
       },
       async mutateCustodyGeneration() {
