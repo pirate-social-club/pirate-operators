@@ -39,6 +39,8 @@ jobs:
           npm ci --ignore-scripts --prefix apps/web
           npm ci --ignore-scripts --prefix apps/community-wizard
           forge build
+      - name: Build Wizard assets for integration tests
+        run: npm run build --prefix apps/community-wizard
       - name: Install media test tools
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
