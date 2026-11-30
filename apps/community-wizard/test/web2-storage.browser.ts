@@ -124,8 +124,12 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     ).toBeVisible();
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
 
-    // A plain browser refresh keeps the interrupted state: the non-secret
-    // request id survived in session storage, the token did not.
+    // The interrupted screen appears while the original save is still running.
+    // Wait for the committed generation before testing a lost reply and reload.
+    await expect.poll(async () => {
+      const state = await f.state();
+      return { generation: state.mediaStorage?.generation, busy: state.busy };
+    }).toEqual({ generation: 1, busy: false });
     await page.reload();
     await expect(
       page.getByRole("heading", { name: "Save confirmation interrupted" }),
@@ -168,12 +172,18 @@ test("operator saves the media token, loses the reply, and recovers the same gen
       },
       { times: 1 },
     );
+    const probesBeforeReplacement = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
     await page.getByRole("button", { name: "Check and save replacement", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Check saved token", exact: true }),
     ).toBeVisible();
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
+    await expect.poll(async () => {
+      const state = await f.state();
+      return { generation: state.mediaStorage?.generation, busy: state.busy };
+    }).toEqual({ generation: 2, busy: false });
     const replaceProbes = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
+    expect(replaceProbes).toBe(probesBeforeReplacement + 1);
     // Reconciliation recovers the committed replacement generation and clears
     // replacement mode: the saved step renders with no further probe.
     await page.getByRole("button", { name: "Check saved token", exact: true }).click();
