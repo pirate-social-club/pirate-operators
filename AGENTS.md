@@ -5,6 +5,8 @@ confirmed D1 through D6 and authorized public repository creation on 2026-11-03.
 The initial coordinator bootstrap publishes main after local checks. Later
 changes use named branches and pull requests under the workspace lifecycle.
 
+For fresh installations, the [November 30 community address requirements](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements) govern the Wizard, registrar and naming work. An operator can bring only HNS or only ENS. Specify how the installed app authenticates its origin before enabling either path.
+
 The workspace_owner's November 14 delivery decision selects a single Linux
 profile and the [Web2 release plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md).
 Web2 and HNS communities use the same on-chain identity, publications and

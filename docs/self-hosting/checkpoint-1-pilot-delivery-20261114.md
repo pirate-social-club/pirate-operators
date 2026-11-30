@@ -1,4 +1,14 @@
-# Web2 release and optional HNS delivery plan
+# Community address requirements and Web2 pilot delivery plan
+
+## Community address requirements
+
+On November 30 the workspace owner set three fresh-install cases. An operator can supply a Web2 domain, only a Handshake TLD, or only an ENS name. The HNS and ENS cases must complete without asking the operator to acquire, configure or prove control of a Web2 domain. For the first operator release, qualify one complete path that works without a custom Web2 domain. Add the other as it passes the same installed checks. The ordinary HTTPS pilot can qualify shared installation and publication work.
+
+The current Wizard and registrar implement the Web2 pilot described below. Keep that path available while defining the interactive origin for the other two cases. A service-issued HTTPS hostname is one option under review. Record who operates that service, which origin receives the sign-in and API requests, and how the registrar binds the operator, installation and chosen name. Preserve host-bound sessions and original-operation recovery.
+
+Acceptance for each case starts from a fresh paired Wizard. Record the chosen name, the resolver or gateway and browser used, independent installation verification, the community identity, and the actual origin for sign-in and posting. An HNS visitor must reach the community at `club.<tld>`. For ENS, exercise native resolution and try `https://<name>.eth.limo` in an ordinary browser. Verify the community and song served by each path. Then test the wallet, sign-in, Study and posting against the chosen API origin with third-party cookies blocked. Report any unsupported action at the address where it fails. An ENS contenthash that opens a static release proves the read path only. See the [ENS gateway documentation](https://docs.ens.domains/dweb/intro/). The installed song and restart rehearsal can proceed on ordinary HTTPS while the other entry paths are built.
+
+## Existing Web2 pilot
 
 The [November 28 onboarding decision](community-storage-onboarding.md) supersedes the original public media custody and invite-gated registration assignments for new communities. The earlier invited-pilot evidence below describes that implementation. Setup is permissionless after domain control, controller authorization and independent verification of the installed site. Optional fee sponsorship has a separate policy.
 
@@ -342,7 +352,7 @@ The contract foundations, repaired baseline, first-song runtime and invited
 hosted enrollment service are merged and CI-qualified source. Acceptance status is recorded in [First-song acceptance status](#first-song-acceptance-status). Defer further plan-review loops unless a concrete
 implementation finding changes an accepted boundary.
 
-## Additional addresses (deferred, after the Web2 pilot)
+## November 15 address design for the Web2 pilot
 
 The workspace_owner approved these three separate levels on November 15, 2026.
 None changes the order, dependencies or acceptance of checkpoints 1–5. The ENS

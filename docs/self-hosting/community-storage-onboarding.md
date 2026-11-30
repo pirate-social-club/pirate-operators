@@ -2,7 +2,9 @@
 
 The November 28 owner decision applies to new Linux communities. Each community controls and pays for its public media storage. Filebase is the initial provider. Another provider such as Pinata can use the same publication boundary once it has a qualified adapter. The initial wizard offers one storage integration.
 
-## What the operator does
+## What the operator does in the Web2 pilot
+
+The [fresh-install address requirements](checkpoint-1-pilot-delivery-20261114.md#community-address-requirements) also cover operators who bring only HNS or only ENS. The DNS steps below apply when the operator chooses a Web2 domain.
 
 1. Open the paired setup helper from a desktop browser. The current bootstrap requires someone with SSH access to start the helper on a supported VPS, forward the loopback listener and enter its short-lived pairing code. After authenticated startup, the launcher must print one exact, copyable SSH forwarding command and its matching loopback URL. That pairing authenticates a private setup session. Ordinary community registration is permissionless.
 2. Give the community a name. In Addresses and names, establish the canonical HTTPS address. Show a host-assigned address when the selected provider can supply one. For a custom domain, show the exact host-bound TXT proof and routing records for the selected server. Keep control, routing and installed-site checks independent. HNS preparation is optional, returns to the hub and grants naming rights only after verified attachment. The ENS read-only mirror also returns to the hub and requires a published release. Show availability at each entry point.
