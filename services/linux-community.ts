@@ -5,7 +5,7 @@ import {
   type CommunityEnv,
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
-import { canonical, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, insist } from "../packages/community/common.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 
@@ -44,8 +44,13 @@ export default {
         status: 503, headers: { "cache-control": "no-store" },
       });
     }
-    const bound=await installedOriginal(env,deployment);
-    return await communityFetch(request, bound);
+    try {
+      const bound=await installedOriginal(env,deployment);
+      return await communityFetch(request, bound);
+    } catch(error) {
+      if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+      throw error;
+    }
   },
   async queue(batch, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);

@@ -522,10 +522,14 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       await mf.setOptions({ modules: true, script: await readFile(join(cwd, "worker/worker.mjs"), "utf8"),
         compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "hosted-fixture" }, d1Persist: journal,
         bindings, outboundService: async (request: import("miniflare").Request) => {
-          const url = new URL(request.url); assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
+          const url = new URL(request.url), relay = async (response: Response) =>
+            new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
+          if (url.origin === "https://community.example" && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET")
+            return relay(await readInstallation(request.url, { method: request.method, headers: Object.fromEntries(request.headers) }));
+          assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
           const response = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
             body: request.method === "GET" || request.method === "HEAD" ? undefined : new Uint8Array(await request.arrayBuffer()), redirect: "error" });
-          return new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
+          return relay(response);
         } });
       db = await mf.getD1Database("DB");
     };
@@ -598,17 +602,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         return a.signTransaction(tx);
       },
     });
-    const runtime: HostedRuntime = {
-      db,
-      policy,
-      ...(pkg ? { schemaContext: pkg.profile.configuration.schemaContext } : {}),
-      client,
-      now: () => state.clock,
-      registrar: signer(registrar),
-      funder: signer(funder),
-      readConfiguration: async (uri) =>
-        fetch(`${proxyUrl}/ipfs/${uri.slice(7)}`),
-      readInstallation: async (url, init) => {
+    const readInstallation: typeof fetch = async (url, init) => {
         if (state.readInstallation) return state.readInstallation(url, init);
         const requestUrl = new URL(String(url)),
           id = requestUrl.searchParams.get("communityId");
@@ -647,7 +641,18 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
           },
           { headers: { "cache-control": "no-store" } },
         );
-      },
+    };
+    const runtime: HostedRuntime = {
+      db,
+      policy,
+      ...(pkg ? { schemaContext: pkg.profile.configuration.schemaContext } : {}),
+      client,
+      now: () => state.clock,
+      registrar: signer(registrar),
+      funder: signer(funder),
+      readConfiguration: async (uri) =>
+        fetch(`${proxyUrl}/ipfs/${uri.slice(7)}`),
+      readInstallation,
     };
     const enrollment = createHostedEnrollmentService(runtime),
       funding = createHostedFundingService(runtime);
