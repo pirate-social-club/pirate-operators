@@ -9,6 +9,7 @@ export const COMMUNITY_MEDIA_MIGRATION = "0015_community_media.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
+export const GUEST_STUDY_MIGRATION = "0023_guest_study.sql";
 export const LEARNING_AUTHORITY_MIGRATION = "0018_learning_authority.sql";
 export const REWARD_CLOSURE_MIGRATION = "0014_reward_closure_snapshots.sql";
 export const OWNER_PUBLISHING_MIGRATION = "0012_owner_budget_windows.sql";
@@ -18,6 +19,9 @@ export const LEARNING_AUTHORIZATION_MIGRATION =
  * Migrations a community package applies. Rewards, owner publishing and the
  * V4 sign-in authorization are opt-in, in that deployed order: V4 appends
  * after 0012, so it requires owner publishing, which requires rewards.
+ * Guest bearer storage is deliberately unfiltered base schema: an empty table
+ * does not enable the route, while every fresh or upgraded installed database
+ * has it before an operator admits the exact guest policy.
  */
 export function communityMigrations(
   names: string[],

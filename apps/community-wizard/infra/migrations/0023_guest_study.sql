@@ -14,3 +14,5 @@ CREATE TABLE guest_study_bearers (
   CHECK (expires_at > created_at)
 );
 CREATE INDEX guest_study_bearers_expiry ON guest_study_bearers(expires_at);
+
+INSERT INTO setup_schema(version) VALUES(23);
