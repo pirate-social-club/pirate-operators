@@ -43,7 +43,13 @@ import {
   loadOriginalPolicy,
   redeemEnrollment,
   savePreparation,
+  saveEnsPreparation,
+  loadEnsProof,
 } from "../packages/community/hosted-enrollment-store.ts";
+import {
+  parseHostedEnsObservation,
+  verifyHostedEnsRequest,
+} from "./hosted-ens-verification.ts";
 import {
   executeHostedOperation,
   reconcileHostedOperation,
@@ -300,6 +306,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "uri",
           "noticeSha256",
           ...(Object.hasOwn(body, "inviteToken") ? ["inviteToken"] : []),
+          ...(Object.hasOwn(body, "ensVerification") ? ["ensVerification"] : []),
         ]);
         insist(typeof body.uri === "string", "invalid_prepare");
         insist(
@@ -343,12 +350,32 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "configuration_pin_unavailable",
           503,
         );
+        let ensProof: Awaited<ReturnType<typeof verifyHostedEnsRequest>> | undefined;
+        if (Object.hasOwn(body, "ensVerification")) {
+          insist(r.ens, "ens_verification_unavailable", 503);
+          ensProof = await verifyHostedEnsRequest({
+            value: body.ensVerification,
+            reader: r.ens.reader,
+            config: r.ens.config,
+            now,
+          });
+          insist(
+            ensProof.request.commitment === plan.commitment &&
+              ensProof.request.installationId === plan.config.installationId &&
+              ensProof.request.communityId === plan.config.communityId &&
+              ensProof.request.controller === plan.config.controller &&
+              ensProof.request.origin === plan.config.app.origin,
+            "ens_plan_binding_mismatch",
+            409,
+          );
+        }
         const ph = policyHash(r.policy),
           requestHash = hashText(
             canonical({
               plan: plan.commitment,
               policy: ph,
               notice: r.policy.noticeSha256,
+              ...(ensProof ? { ensVerification: ensProof.request } : {}),
             }),
           );
         const candidate: Enrollment = {
@@ -368,7 +395,14 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           noticeSha256: r.policy.noticeSha256,
           plan,
         };
-        const e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        const e = ensProof
+          ? await saveEnsPreparation(r.db, candidate, requestHash, r.policy, {
+              node: ensProof.request.node,
+              assignmentDigest: ensProof.request.assignmentDigest,
+              request: canonical(ensProof.request),
+              observation: canonical(ensProof.observation),
+            })
+          : await savePreparation(r.db, candidate, requestHash, r.policy);
         insist(e.expiresAt > r.now(), "enrollment_inactive", 409);
         return hostedResponse({
           schema: e.schema,
@@ -386,7 +420,34 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           409,
         );
         await redeemEnrollment(r.db, e, r.now());
-        await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
+        await executeHostedOperation(r, e, "registration", undefined, async () => {
+          await verifyHostedInstallation(r, e, body.installationCommitment);
+          const proof = await loadEnsProof(r.db, e.id);
+          if (proof) {
+            insist(r.ens, "ens_verification_unavailable", 503);
+            let checked: Awaited<ReturnType<typeof verifyHostedEnsRequest>>;
+            try {
+              checked = await verifyHostedEnsRequest({
+                value: JSON.parse(proof.request),
+                reader: r.ens.reader,
+                config: r.ens.config,
+                now: r.now(),
+              });
+            } catch (error) {
+              if (error instanceof CommunityError && error.code === "ens_contenthash_mismatch")
+                throw new CommunityError("ens_contenthash_changed", 409);
+              throw error;
+            }
+            const original = parseHostedEnsObservation(JSON.parse(proof.observation));
+            insist(
+              checked.observation.resolver === original.resolver &&
+                checked.observation.contenthash === original.contenthash &&
+                checked.observation.assignmentDigest === original.assignmentDigest,
+              "ens_contenthash_changed",
+              409,
+            );
+          }
+        });
       }
       return hostedResponse(await publicHostedStatus(r, e));
     } catch (error) {

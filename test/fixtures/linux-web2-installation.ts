@@ -33,6 +33,27 @@ export async function availablePort() {
   );
   return address.port;
 }
+export async function availablePortInRange(min: number, max: number, exclude: ReadonlySet<number> = new Set()) {
+  assert(Number.isInteger(min) && Number.isInteger(max) && min >= 1 && min <= max && max <= 65535);
+  for (let port = min; port <= max; port++) {
+    if (exclude.has(port)) continue;
+    const server = tcpServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.once("listening", resolve);
+        server.listen(port, "127.0.0.1");
+      });
+      await new Promise<void>((resolve, reject) =>
+        server.close((e) => (e ? reject(e) : resolve())),
+      );
+      return port;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    }
+  }
+  throw Error("no_port_available_in_range");
+}
 export async function ingressFixture() {
   const parent = process.env.TMPDIR,
     executableInput = process.env.PIRATE_CADDY_BINARY,

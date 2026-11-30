@@ -22,7 +22,7 @@ import type { Hex } from "viem";
 // SHA-256 of canonical ordered sqlite_master name/type/normalized SQL, generated
 // from the exact unapplied schema. Runtime never repairs or initializes a DB.
 export const HOSTED_SCHEMA_SHA256 =
-  "0xc8cd02e64c342f7daedc0a26b8a86ce9801f9aaeffac604de4589c81b2655a61";
+  "0x79e95d532efdb4a7b60d3b8942bfbb97ab36309875cfa5361562304f7577f275";
 /** Private package context; never part of policy or an HTTP/signature envelope. */
 export interface HostedSchemaContext {
   readonly schema: "pirate.hosted-schema-alchemy/1";
@@ -228,6 +228,62 @@ export async function savePreparation(
     .bind(e.id)
     .first<{ request_hash: string; body: string }>();
   insist(row?.request_hash === requestHash, "invite_preparation_conflict", 409);
+  return parseEnrollment(JSON.parse(row.body));
+}
+export interface StoredEnsProof {
+  preparation_id: string;
+  node: string;
+  assignment_digest: string;
+  request: string;
+  observation: string;
+}
+export async function loadEnsProof(db: D1Database, id: Hex) {
+  return await db
+    .prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?")
+    .bind(sharedBytes32(id))
+    .first<StoredEnsProof>() ?? null;
+}
+export async function saveEnsPreparation(
+  db: D1Database,
+  e: Enrollment,
+  requestHash: Hex,
+  p: HostedPolicy,
+  proof: { node: Hex; assignmentDigest: Hex; request: string; observation: string },
+) {
+  const existing = await db
+    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
+    .bind(e.id)
+    .first<{ request_hash: string; body: string }>();
+  if (existing) insist(existing.request_hash === requestHash, "invite_preparation_conflict", 409);
+  const body = canonical(enrollmentDocument(e));
+  await db.batch([
+    db.prepare(
+      "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+    ).bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p))),
+    db.prepare(
+      "INSERT INTO hosted_ens_proofs(preparation_id,node,assignment_digest,request,observation) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+    ).bind(e.id, proof.node, proof.assignmentDigest, proof.request, proof.observation),
+  ]);
+  const row = await db
+    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
+    .bind(e.id)
+    .first<{ request_hash: string; body: string }>();
+  insist(row?.request_hash === requestHash, "invite_preparation_conflict", 409);
+  const saved = await loadEnsProof(db, e.id);
+  if (!saved) {
+    const conflict = await db
+      .prepare("SELECT preparation_id FROM hosted_ens_proofs WHERE node=? OR assignment_digest=? LIMIT 1")
+      .bind(proof.node, proof.assignmentDigest)
+      .first<{ preparation_id: string }>();
+    insist(!conflict, "ens_assignment_reused", 409);
+    insist(false, "ens_proof_unavailable", 503);
+  }
+  insist(
+    saved.node === proof.node && saved.assignment_digest === proof.assignmentDigest &&
+      saved.request === proof.request && saved.observation === proof.observation,
+    "ens_assignment_reused",
+    409,
+  );
   return parseEnrollment(JSON.parse(row.body));
 }
 export function activeCondition(e: Enrollment, now: number) {

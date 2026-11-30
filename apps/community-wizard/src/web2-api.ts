@@ -28,7 +28,8 @@ export type Web2Action =
   | "storage-check"
   | "storage-reconcile"
   | "dns-select"
-  | "dns-check";
+  | "dns-check"
+  | "ens-select";
 const actions: readonly string[] = [
   "prepare",
   "resume-prepare",
@@ -48,6 +49,7 @@ const actions: readonly string[] = [
   "storage-reconcile",
   "dns-select",
   "dns-check",
+  "ens-select",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);

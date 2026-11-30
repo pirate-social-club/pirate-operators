@@ -14,6 +14,11 @@ import type {
   DnsView,
   Web2DnsSetup,
 } from "./web2-dns-setup.ts";
+import type {
+  EnsView,
+  EnsVerificationRequest,
+  Web2EnsSetup,
+} from "./web2-ens-setup.ts";
 import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-inputs.ts";
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import {
@@ -123,6 +128,7 @@ export interface Web2WizardView {
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
+  ens: EnsView | null;
 }
 /** What an action reply adds to the view: storage actions carry their typed
  * outcome alongside the composed snapshot, so the browser never casts. */
@@ -158,6 +164,7 @@ export interface Web2SetupInputs {
    * with the real key channel. Absent only where no vault exists. */
   mediaStorage?: CommunityMediaStorage;
   dns?: Web2DnsSetup;
+  ens?: Web2EnsSetup;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
   transport?: typeof fetch;
@@ -260,6 +267,7 @@ export async function createWeb2Setup(
       publishing: publishing.snapshot(),
       mediaStorage: storageCache,
       dns: input.dns?.snapshot() ?? null,
+      ens: input.ens?.snapshot() ?? null,
       notice,
       policy: {
         chainId: policy.deployment.chainId,
@@ -370,19 +378,25 @@ export async function createWeb2Setup(
         // enrollment can only ever be prepared for the hostname the operator
         // actually proved control of. The same origin is what the signing
         // window shows and what the registrar's installed-site check reads.
-        insist(input.dns, "web2_dns_unavailable", 503);
-        const dnsState = input.dns.snapshot();
-        insist(
-          dnsState.verifiedHostname !== null && dnsState.selection !== null,
-          "web2_dns_control_required",
-          409,
-        );
-        const selected: SelectionInput = {
-          name: dnsState.selection.name,
-          origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
-          controller: inputAddress(body.controller, "controller"),
-          publisher: inputAddress(body.publisher, "publisher"),
-        };
+        const dnsState = input.dns?.snapshot() ?? null;
+        const ensState = input.ens?.snapshot() ?? null;
+        const dnsVerified = dnsState?.verifiedHostname !== null && dnsState?.selection != null;
+        const ensSelected = ensState?.selection != null;
+        insist(!(dnsVerified && ensSelected), "web2_address_selection_conflict", 409);
+        insist(dnsVerified || ensSelected, "web2_dns_control_required", 409);
+        const selected: SelectionInput = ensSelected
+          ? {
+              name: ensState.selection!.name,
+              origin: httpsOrigin(ensState.assignedOrigin),
+              controller: inputAddress(body.controller, "controller"),
+              publisher: inputAddress(body.publisher, "publisher"),
+            }
+          : {
+              name: dnsState!.selection!.name,
+              origin: httpsOrigin(`https://${dnsState!.verifiedHostname}`),
+              controller: inputAddress(body.controller, "controller"),
+              publisher: inputAddress(body.publisher, "publisher"),
+            };
         if (!journal.request) {
           insist(
             input.publisherProof && serverPublisher,
@@ -428,13 +442,24 @@ export async function createWeb2Setup(
           await save();
           const plan = parsePlan(journal.plan),
             bytes = new TextEncoder().encode(canonical(plan.config));
+          let ensVerification: EnsVerificationRequest | undefined;
+          if (ensSelected) {
+            insist(input.hostInstallationId, "web2_host_identity_required", 503);
+            ensVerification = await input.ens!.bindVerificationRequest({
+              hostInstallationId: input.hostInstallationId,
+              installationId: plan.config.installationId,
+              communityId: plan.config.communityId,
+              controller: plan.config.controller,
+              commitment: plan.commitment,
+            });
+          }
           await input.pinConfiguration({
             operationId: plan.commitment,
             uri: plan.uri,
             bytes,
             sha256: hashJson(plan.config),
           });
-          journal.prepared = await client.prepare(plan);
+          journal.prepared = await client.prepare(plan, undefined, ensVerification);
         }
         journal.phase = "prepared";
       } else if (action === "authorize") {
@@ -786,10 +811,24 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
-  // DNS actions never touch the enrollment journal: the DNS module carries
-  // its own journaled proof state, and verification must be possible before
-  // any wallet connection or enrollment preparation. They share the busy
-  // serialization for the same reason storage actions do.
+  // DNS and ENS address actions never touch the enrollment journal: their modules
+  // carry journaled proof or selection state before wallet connection and enrollment
+  // preparation. They share the busy serialization for the same reason storage actions do.
+  async function runEns(action: string, value: unknown) {
+    insist(input.ens, "web2_ens_unavailable", 503);
+    const ens = input.ens;
+    const body = object(structuredClone(value));
+    delete body.revision;
+    busy = true;
+    try {
+      exact(body, ["name", "ensName"]);
+      if (action === "ens-select") await ens.select(body);
+      else throw new CommunityError("web2_action_unknown", 400);
+    } finally {
+      busy = false;
+    }
+    return snapshot();
+  }
   async function runDns(action: string, value: unknown) {
     insist(input.dns, "web2_dns_unavailable", 503);
     const dns = input.dns;
@@ -815,7 +854,9 @@ export async function createWeb2Setup(
         ? runStorage(action, value)
         : action.startsWith("dns-")
           ? runDns(action, value)
-          : run(action, value);
+          : action.startsWith("ens-")
+            ? runEns(action, value)
+            : run(action, value);
       active = task.catch(() => {});
       return task;
     },

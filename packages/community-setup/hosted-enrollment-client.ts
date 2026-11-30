@@ -274,7 +274,11 @@ export function createHostedEnrollmentClient(
     return status;
   }
   return {
-    async prepare(planInput: Web2RegistrationPlan, inviteToken?: string) {
+    async prepare(
+      planInput: Web2RegistrationPlan,
+      inviteToken?: string,
+      ensVerification?: unknown,
+    ) {
       const plan = parsePlan(planDocument(planInput));
       assertDeployment(policy, plan);
       if (inviteToken !== undefined)
@@ -288,6 +292,7 @@ export function createHostedEnrollmentClient(
         config: plan.config,
         uri: plan.uri,
         noticeSha256: policy.noticeSha256,
+        ...(ensVerification === undefined ? {} : { ensVerification }),
       });
       return checkedHostedPreparation(value, plan, policy, clock());
     },

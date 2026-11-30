@@ -10,11 +10,13 @@ import {
 import { Web2StorageSection, pendingRequest } from "./web2-storage.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import { Web2DnsSection } from "./web2-dns.tsx";
+import { Web2EnsSection } from "./web2-ens.tsx";
 // The brand mark asset is copied with provenance from the approved
 // community-setup preview design system (@pirate/web-solid-ui
 // pirate-brand-mark pattern, logo_ghost_sm.png) and bundled by Vite.
 import brandMarkUrl from "./assets/pirate-brand-mark.png?inline";
 import type { DnsView } from "../server/web2-dns-setup.ts";
+import type { EnsView } from "../server/web2-ens-setup.ts";
 
 /** Installed composition of the approved Storybook community-setup flow: a
  * name-first screen, the central Addresses and names hub, the server-derived
@@ -62,8 +64,10 @@ export function Web2Wizard() {
   const locked = () => busy() || Boolean(view()?.busy);
 
   const communityName = () =>
-    nameDraft().trim() || view()?.selection?.name || view()?.dns?.selection?.name || "";
+    nameDraft().trim() || view()?.selection?.name || view()?.dns?.selection?.name || view()?.ens?.selection?.name || "";
   const dnsVerified = () => view()?.dns?.control === "verified";
+  const ensSelected = () => Boolean(view()?.ens?.selection);
+  const addressReady = () => dnsVerified() || ensSelected();
   const storageSaved = () => view()?.mediaStorage?.state === "saved";
 
   async function perform(work: () => Promise<Web2Snapshot>, readOnly = false) {
@@ -95,8 +99,8 @@ export function Web2Wizard() {
   // operator owns navigation; enrollment then pins content to the continuation.
   const initialScreen = (v: NonNullable<Web2Snapshot["view"]>): Screen => {
     if (v.selection) return "wallet";
-    if (!v.dns?.selection) return "name";
-    if (v.dns.control !== "verified") return "address";
+    if (!v.dns?.selection && !v.ens?.selection) return "name";
+    if (v.dns?.selection && v.dns.control !== "verified" && !v.ens?.selection) return "address";
     if (v.mediaStorage?.state !== "saved" || pendingRequest()) return "storage";
     return "wallet";
   };
@@ -174,6 +178,18 @@ export function Web2Wizard() {
     });
     return dns ?? null;
   }
+  async function ensAct(
+    action: "ens-select",
+    input: Record<string, unknown>,
+  ): Promise<EnsView | null> {
+    let ens: EnsView | null | undefined;
+    await perform(async () => {
+      const snap = await send(action, input);
+      ens = snap.view.ens;
+      return snap;
+    });
+    return ens ?? null;
+  }
   async function sign(
     data: unknown,
     requestDigest = hashJson(data),
@@ -204,8 +220,8 @@ export function Web2Wizard() {
     "Controller wallet",
   ] as const;
   const railDone = () => [
-    Boolean(view()?.dns?.selection?.name || view()?.selection?.name),
-    dnsVerified(),
+    Boolean(view()?.dns?.selection?.name || view()?.ens?.selection?.name || view()?.selection?.name),
+    addressReady(),
     storageSaved(),
     continuation(),
   ];
@@ -292,16 +308,20 @@ export function Web2Wizard() {
                     <h2>Community web address</h2>
                     <p>
                       {view()?.dns?.selection?.hostname ||
-                        "Open the community and sign in from any browser."}
+                        (view()?.ens ? "Use your own domain, or use ENS with the assigned pilot origin." : "Open the community and sign in from any browser.")}
                     </p>
                     <p class={"hub-status" + (dnsVerified() ? " hub-verified" : "")}>
                       {dnsVerified()
                         ? "Domain control verified · HTTPS checked after installation"
-                        : view()?.dns?.control === "mismatch"
-                          ? "Required · Check the TXT value"
-                          : view()?.dns?.selection
-                            ? "Required · DNS check pending"
-                            : "Required"}
+                        : ensSelected()
+                          ? "Optional when ENS is selected"
+                          : view()?.dns?.control === "mismatch"
+                            ? "Required · Check the TXT value"
+                            : view()?.dns?.selection
+                              ? "Required · DNS check pending"
+                              : view()?.ens
+                                ? "Choose this or ENS"
+                                : "Required"}
                     </p>
                   </div>
                   <button
@@ -325,16 +345,18 @@ export function Web2Wizard() {
                   <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5 5.5 12.2 12 16.5l6.5-4.3z"/><path d="M5.5 13.6 12 21.5l6.5-7.9L12 18z"/></svg></span>
                   <div class="hub-row-text">
                     <h2>ENS name (.eth)</h2>
-                    <p>Point an ENS name to a read-only copy of a release.</p>
-                    <p class="hub-status">Optional · Unavailable in this pilot</p>
+                    <p>{view()?.ens ? "Use an ENS name with the pilot HTTPS origin assigned to this installation." : "Point an ENS name to a read-only copy of a release."}</p>
+                    <p class={"hub-status" + (ensSelected() ? " hub-verified" : "")}>{view()?.ens ? (ensSelected() ? "Selected · Registrar verification required" : "Available") : "Optional · Unavailable in this pilot"}</p>
                   </div>
-                  <button type="button" onClick={() => go("ens")}>Details</button>
+                  <button type="button" onClick={() => go("ens")}>{view()?.ens ? (ensSelected() ? "View" : "Set up") : "Details"}</button>
                 </div>
               </div>
               <p class="setup-note">
-                {dnsVerified()
-                  ? "You can continue with both optional names skipped."
-                  : "Verify control of the web address to continue."}
+                {addressReady()
+                  ? "You can continue once an address path is selected."
+                  : view()?.ens
+                    ? "Verify a web domain or select the ENS pilot path to continue."
+                    : "Verify control of the web address to continue."}
               </p>
             </Match>
             <Match when={!continuation() && activeScreen() === "address"}>
@@ -358,16 +380,13 @@ export function Web2Wizard() {
               </p>
             </Match>
             <Match when={!continuation() && activeScreen() === "ens"}>
-              <h1 tabindex="-1">ENS release mirror</h1>
-              <p>
-                Use an ENS name you control to point readers to a published,
-                read-only copy of your community.
-              </p>
-              <p>Members sign in at the community web address.</p>
-              <p>
-                ENS release mirroring is unavailable in this pilot. You can
-                revisit it in Community Management when enabled.
-              </p>
+              <h1 tabindex="-1">ENS community address</h1>
+              <Web2EnsSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => ensAct(action, input)}
+                draftName={() => nameDraft()}
+              />
             </Match>
             <Match when={!continuation() && activeScreen() === "storage"}>
               <h1 tabindex="-1">Media storage</h1>
@@ -390,10 +409,12 @@ export function Web2Wizard() {
               <div class="hub-card">
                 <div class="hub-row">
                   <div class="hub-row-text">
-                    <h2>{view()?.dns?.selection?.name || communityName()}</h2>
-                    <p>{view()?.dns?.selection?.hostname}</p>
+                    <h2>{view()?.dns?.selection?.name || view()?.ens?.selection?.name || communityName()}</h2>
+                    <p>{view()?.dns?.selection?.hostname || view()?.ens?.selection?.normalizedName}</p>
                     <p class="hub-status hub-verified">
-                      Domain control verified. Handshake and ENS skipped.
+                      {ensSelected()
+                        ? "ENS selected; registrar verification is required before registration."
+                        : "Domain control verified. Handshake and ENS skipped."}
                     </p>
                   </div>
                 </div>
@@ -412,8 +433,8 @@ export function Web2Wizard() {
                 }}
               >
                 <p data-testid="enrollment-identity">
-                  Community: {view()!.dns?.selection?.name ?? ""} at{" "}
-                  {view()!.dns?.verifiedHostname ?? ""}
+                  Community: {(view()!.dns?.selection?.name || view()!.ens?.selection?.name) ?? ""} at{" "}
+                  {view()!.dns?.verifiedHostname ?? view()!.ens?.assignedOrigin ?? ""}
                 </p>
                 <button
                   type="button"
@@ -827,7 +848,7 @@ export function Web2Wizard() {
           </aside>
         </div>
         <footer class="setup-footer">
-          <Show when={error() || waitingForInstallation() || Boolean(view()?.selection || view()?.dns?.selection || view()?.busy || (view()?.mediaStorage && view()!.mediaStorage!.state !== "empty"))}>
+          <Show when={error() || waitingForInstallation() || Boolean(view()?.selection || view()?.dns?.selection || view()?.ens?.selection || view()?.busy || (view()?.mediaStorage && view()!.mediaStorage!.state !== "empty"))}>
             <button
               type="button"
               class="footer-refresh"
@@ -844,7 +865,7 @@ export function Web2Wizard() {
             <button
               type="button"
               class="footer-primary"
-              disabled={!dnsVerified() || locked()}
+              disabled={!addressReady() || locked()}
               onClick={() => go("storage")}
             >
               Continue setup<span aria-hidden="true" class="nav-arrow">→</span>

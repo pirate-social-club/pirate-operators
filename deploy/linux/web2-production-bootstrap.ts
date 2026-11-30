@@ -11,6 +11,7 @@ import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/communit
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
 import type { IpfsTransport } from "../../packages/community/ipfs.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
+import { createWeb2EnsSetup } from "../../apps/community-wizard/server/web2-ens-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { Web2SetupInputs } from "../../apps/community-wizard/server/web2-setup.ts";
@@ -42,6 +43,7 @@ interface Configuration {
   wizardDirectory: string;
   media: { keyRef: string; keyGeneration: number };
   dns: { serverIpv4: string };
+  ens?: { assignment: unknown };
   canonicalIngress: { port: number; caFile: string };
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & { policy: unknown };
 }
@@ -65,9 +67,12 @@ export async function createProductionWeb2BootstrapInputs(
   proofSeam: Web2ProductionProofSeam = {},
 ): Promise<Web2BootstrapInputs> {
   const cfg = await readPrivateJSON<Configuration>(configurationFile, 16 * 1024 ** 2);
-  exactKeys(cfg as unknown as Record<string, unknown>, ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
+  const configurationKeys = ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
-    "media", "dns", "canonicalIngress", "wizard"]);
+    "media", "dns", "canonicalIngress", "wizard"];
+  exactKeys(cfg as unknown as Record<string, unknown>, cfg.ens === undefined ? configurationKeys : [...configurationKeys, "ens"]);
+  if (cfg.ens !== undefined)
+    exactKeys(cfg.ens as unknown as Record<string, unknown>, ["assignment"]);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
   assert(!/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(JSON.stringify(cfg)), "production_issuer_private_key_refused");
   exactKeys(cfg.keyAgent as unknown as Record<string, unknown>, ["socket", "web2SigningDirectory"]);
@@ -205,11 +210,24 @@ export async function createProductionWeb2BootstrapInputs(
         await privateDirectory(dnsDirectory);
         const dns = await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: cfg.dns.serverIpv4,
           ...(proofSeam.dnsResolver ? { resolver: proofSeam.dnsResolver } : {}) });
+        let ens;
+        if (cfg.ens) {
+          const ensDirectory = join(input.directory, "ens-journal");
+          await mkdir(ensDirectory, { recursive: true, mode: 0o700 });
+          await privateDirectory(ensDirectory);
+          ens = await createWeb2EnsSetup({
+            directory: ensDirectory,
+            receipt: cfg.ens.assignment,
+            trust: cfg.trust,
+            hostInstallationId: cfg.installationId,
+            assignedOrigin: cfg.bindingPolicy.body.origin,
+          });
+        }
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,
           keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration, installationId: cfg.installationId,
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, dns, hostInstallationId: cfg.installationId,
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, dns, ...(ens ? { ens } : {}), hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof: managed.publisher, signingOrigin: cfg.signingOrigin, publishing,
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {

@@ -18,6 +18,7 @@ import {
   type Enrollment,
   type HostedPolicy,
 } from "./hosted-enrollment.ts";
+import type { EnsReader, HostedEnsConfiguration } from "../../services/hosted-ens-verification.ts";
 import {
   bindWeb2RegistrationTransaction,
   observeWeb2Registration,
@@ -62,6 +63,8 @@ export interface HostedRuntime {
   readConfiguration: (uri: string) => Promise<Response>;
   /** Optional injection point for tests of the real public HTTPS installation readback. */
   readInstallation?: typeof fetch;
+  /** Optional read-only ENS verifier port. Its absence disables only ENS proof admission. */
+  ens?: { config: HostedEnsConfiguration; reader: EnsReader };
 }
 interface TransferIntent {
   to: Address;

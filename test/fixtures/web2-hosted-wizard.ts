@@ -2,7 +2,7 @@ import { createWeb2Journal, web2Wire } from "../../apps/community-wizard/server/
 import { prepareWeb2WizardRegistration } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { createHostedEnrollmentClient } from "../../packages/community-setup/hosted-enrollment-client.ts";
 import { parseEnrollment, planDocument } from "../../packages/community/hosted-enrollment.ts";
-import { operatorSigningFixture, availablePort } from "./linux-web2-installation.ts";
+import { operatorSigningFixture, availablePortInRange } from "./linux-web2-installation.ts";
 import { CommunityError } from "../../packages/community/common.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 // Actual Wizard HTTP + hosted handlers + D1 + existing real 6343 V3/Posts chain.
@@ -626,9 +626,11 @@ export async function hostedWizardFixture(
         const nonceDirectory = join(directory, "pairing-nonces");
         await mkdir(nonceDirectory, { mode: 0o700, recursive: true });
         const pairingSecret = randomBytes(32), code = pairingSecret.toString("base64url");
+        const frontPort = await availablePortInRange(43200, 43249),
+          innerPort = await availablePortInRange(43200, 43249, new Set([frontPort]));
         paired = await startPairedOperator({
           installationId: inputs.hostInstallationId,
-          frontPort: await availablePort(), innerPort: await availablePort(),
+          frontPort, innerPort,
           pairingSecret, pairingNonceDirectory: nonceDirectory, setup: "linux-web2",
           assertHeld: () => current.binding.lease.assertHeld(),
           createRuntime: (authorization) => current.createWizard({

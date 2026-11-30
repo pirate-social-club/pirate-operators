@@ -692,8 +692,9 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     const prepare = async (
       i: { body: unknown },
       signerAccount = controller,
+      handler?: (request: Request) => Promise<Response>,
     ) => {
-      const response = await post("/prepare", i.body);
+      const response = await post("/prepare", i.body, handler);
       assert.equal(response.status, 200, JSON.stringify(response));
       const e = await loadEnrollment(db, response.body.enrollmentId as Hex);
       const controllerSignature = await signerAccount.signTypedData(
