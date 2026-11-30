@@ -2,7 +2,7 @@ import { createWeb2Journal, web2Wire } from "../../apps/community-wizard/server/
 import { prepareWeb2WizardRegistration } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { createHostedEnrollmentClient } from "../../packages/community-setup/hosted-enrollment-client.ts";
 import { parseEnrollment, planDocument } from "../../packages/community/hosted-enrollment.ts";
-import { operatorSigningFixture } from "./linux-web2-installation.ts";
+import { operatorSigningFixture, availablePort } from "./linux-web2-installation.ts";
 import { CommunityError } from "../../packages/community/common.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 // Actual Wizard HTTP + hosted handlers + D1 + existing real 6343 V3/Posts chain.
@@ -33,6 +33,7 @@ import {
 import {
   provisionHostedInvite,
   allOperations,
+  loadEnrollment,
 } from "../../packages/community/hosted-enrollment-store.ts";
 import {
   enrollmentTypedData,
@@ -41,6 +42,14 @@ import {
 } from "../../packages/community/hosted-enrollment.ts";
 import type { HostedRuntime } from "../../packages/community/hosted-topup-chain.ts";
 import { createHostedEnrollmentService } from "../../services/hosted-community-enrollment.ts";
+import {
+  installationReadbackMessage,
+  installationReadbackTypedData,
+} from "../../packages/community/web2-installation-readback.ts";
+import {
+  installationPlanCommitmentTypedData,
+  unsignedInstallationPlanCommitment,
+} from "../../packages/community/web2-installation-commitment.ts";
 import { createHostedFundingService } from "../../services/hosted-community-funding.ts";
 import {
   web2SongChain,
@@ -51,24 +60,64 @@ import {
 } from "./web2-first-song-chain.ts";
 import {
   createWeb2Setup,
+  type Web2SetupInputs,
+  type Web2ActionView,
   type Web2WizardView,
 } from "../../apps/community-wizard/server/web2-setup.ts";
+import { createWeb2DnsSetup } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { LinuxInputError } from "../../packages/community-setup/shared-linux-profile.ts";
+import {
+  createCommunityMediaStorage,
+  type CommunityMediaStorage,
+} from "../../deploy/linux/community-media-storage.ts";
+import {
+  startManagedKeyAgent,
+  createManagedKeyClient,
+} from "../../deploy/linux/managed-key-channel.ts";
+import type { Web2BootstrapInputs } from "../../deploy/linux/web2-service.ts";
+import { startPairedOperator } from "../../deploy/linux/bootstrap-local-target.ts";
+import {
+  processIdentity,
+  acquireOperation,
+} from "../../deploy/linux/backend-state.ts";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
 
 export async function hostedWizardFixture(
   options: {
     contractController?: boolean;
     sameRecipient?: boolean;
+    /** Seed only the service-admitted funding enrollment preparation. The test
+     * still uses the Wizard's real authorize/install/registration sequence. */
+    fundedEnrollment?: boolean;
     invalidDeployment?: boolean;
     publishing?: boolean;
     grantWindowSeconds?:number;
     signingOrigin?:string;
     observeInstallationAttempts?:boolean;
+    scriptedInstallation?: boolean;
+    failFirstApply?: boolean;
     missingCustody?: boolean;
+    activation?(attachment: Web2PublishingAttachment): Promise<void>;
+    productionEntry?: {
+      chain: Awaited<ReturnType<typeof web2SongChain>>;
+      hostInstallationId: string;
+      policy: HostedPolicy;
+      notice: string;
+      open(context: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & {
+        directory: string; transport: typeof fetch;
+      }): Promise<Web2BootstrapInputs>;
+    };
+    /** False where the test drives DNS verification through the real browser
+     * or actions itself; the fixture pre-verifies through real HTTP otherwise
+     * so enrollment tests start from the honest precondition. */
+    preVerifyDns?: boolean;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "pw2-wizard-"));
+  const hostInstallationId = options.productionEntry?.hostInstallationId ?? "wizard-host-fixture";
   const publicRecognition = {
     schema: "pirate.recognition-profile/1" as const,
     namespace: hashText("Wizard fixture recognition"),
@@ -76,7 +125,7 @@ export async function hostedWizardFixture(
     signer: web2Other.address.toLowerCase(),
     providerBindingSha256: hashText("explicit content fixture"),
   };
-  const chain = await web2SongChain({
+  const chain = options.productionEntry?.chain ?? await web2SongChain({
     ...publicRecognition,
     sha256: hashJson(publicRecognition),
   });
@@ -87,6 +136,17 @@ export async function hostedWizardFixture(
     d1Databases: ["DB"],
   });
   let server: ReturnType<typeof createWizardServer> | undefined;
+  let paired: Awaited<ReturnType<typeof startPairedOperator>> | undefined;
+  let factory: Web2BootstrapInputs | undefined;
+  let fixtureMediaClose: (() => Promise<void>) | undefined;
+  const closeChain = () => options.productionEntry ? Promise.resolve() : chain.close();
+  async function stopPaired() {
+    await paired?.close();
+    paired = undefined;
+    await factory?.closeControl();
+    factory = undefined;
+  }
+  let sessionCookie = "wizard_fixture=paired";
   let setup: Awaited<ReturnType<typeof createWeb2Setup>> | undefined;
   let origin = "",
     csrf = "",
@@ -96,7 +156,7 @@ export async function hostedWizardFixture(
   const origins: string[] = [];
   let nextStatusGate: { enter: () => void; wait: Promise<void> } | undefined;
   const statusReleases = new Set<() => void>();
-  const nativeDirectory = resolve(".local/web2-owner-signing-implementation/completion/hosted-wizard/native");
+  const nativeDirectory = options.productionEntry ? join(directory, "native") : resolve(".local/web2-owner-signing-implementation/completion/hosted-wizard/native");
   const nativePath = join(
     nativeDirectory,
     `fixture-${process.pid}-${publicId().slice(2, 18)}.json`,
@@ -148,9 +208,9 @@ export async function hostedWizardFixture(
       installationId: _installation,
       ...deployment
     } = chain.profile;
-    const notice =
+    const notice = options.productionEntry?.notice ??
       "Disposable local pilot: no backup or public availability guarantee.";
-    const policy: HostedPolicy = {
+    const policy: HostedPolicy = options.productionEntry?.policy ?? {
       schema: "pirate.hosted-enrollment-policy/1",
       pilotId: "wizard-fixture",
       serviceOrigin: "https://hosted.example",
@@ -197,10 +257,57 @@ export async function hostedWizardFixture(
       },
       funder: {
         address: policy.funder,
-        signTransaction: (tx) => web2Other.signTransaction(tx),
+        signTransaction: (tx) => (policy.funder === web2Controller.address.toLowerCase() ? web2Controller : web2Other).signTransaction(tx),
       },
       readConfiguration: (uri) =>
         fetch(chain.deployment.ipfsGateways[0] + "/ipfs/" + uri.slice(7)),
+      // Explicit external-site fixture: the registrar-facing HTTPS endpoint is
+      // represented by the prepared enrollment's immutable configuration while
+      // the Wizard ordering integration is assembled. Failure behavior itself
+      // is exercised against the hosted service fixture, not by this stand-in.
+      readInstallation: async (url) => {
+        const requestUrl = new URL(String(url)),
+          id = requestUrl.searchParams.get("enrollmentId");
+        if (!id) return Response.json({ error: "missing enrollment" }, { status: 503, headers: { "cache-control": "no-store" } });
+        try {
+          const enrollment = await loadEnrollment(db, id as `0x${string}`),
+            config = enrollment.plan.config,
+            publisherAccount = [web2Publisher, web2Controller, web2Owner].find(
+              (account) => account.address.toLowerCase() === config.publisher,
+            ) ?? web2Controller,
+            message = installationReadbackMessage({
+              enrollmentId: id as Hex,
+              config,
+              nonce: requestUrl.searchParams.get("nonce") as Hex,
+              installation: {
+                generation: 1,
+                planId: "web2-" + (requestUrl.searchParams.get("enrollmentId") as Hex).slice(2),
+                durableScope: "a".repeat(64),
+                releaseArtifactDigest: ("0x" + "b".repeat(64)) as Hex,
+                releaseSourceDigest: ("0x" + "c".repeat(64)) as Hex,
+                targetDigest: "d".repeat(64),
+                hostFingerprint: "fixture-installation",
+              },
+            }),
+            signature = await publisherAccount.signTypedData(
+              installationReadbackTypedData(config, message),
+            );
+          return Response.json(
+            {
+              schema: "pirate.web2-installation-readback-response/1",
+              configuration: config,
+              proof: {
+                schema: "pirate.web2-installation-readback/1",
+                ...message,
+                signature,
+              },
+            },
+            { headers: { "cache-control": "no-store" } },
+          );
+        } catch {
+          return Response.json({ error: "installation unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
+        }
+      },
     };
     const enrollment = createHostedEnrollmentService(runtime),
       funding = createHostedFundingService(runtime);
@@ -232,18 +339,19 @@ export async function hostedWizardFixture(
       await client.waitForTransactionReceipt({ hash: init });
       await chain.rpc("anvil_mine", ["0x40", "0x0"]);
     }
-    const inviteToken = token();
-    await provisionHostedInvite(
-      db,
-      policy,
-      {
-        id: publicId(),
-        token: inviteToken,
-        allowanceId: publicId(),
-        expiresAt: runtime.now() + 3500,
-      },
-      runtime.now(),
-    );
+    const inviteToken = options.sameRecipient || options.fundedEnrollment ? token() : undefined;
+    if (inviteToken)
+      await provisionHostedInvite(
+        db,
+        policy,
+        {
+          id: publicId(),
+          token: inviteToken,
+          allowanceId: publicId(),
+          expiresAt: runtime.now() + 3500,
+        },
+        runtime.now(),
+      );
     const before = chain.effects.broadcasts;
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
@@ -262,7 +370,7 @@ export async function hostedWizardFixture(
         dropRedeem = false;
         throw Error("real handler completed; acknowledgement lost");
       }
-      if (request.url.endsWith("/prepare") && dropPrepare) {
+      if (request.url.endsWith("/prepare") && dropPrepare && response.ok) {
         dropPrepare = false;
         throw Error("real preparation saved; acknowledgement lost");
       }
@@ -283,21 +391,155 @@ export async function hostedWizardFixture(
       directoryProfile: _profile,
       ...hostDeployment
     } = chain.deployment;
-    const signing = await operatorSigningFixture(directory,policy,options);
+    const signing = options.productionEntry ? undefined : await operatorSigningFixture(directory,policy,options);
+    // Real key-agent custody for the community media credential vault, the
+    // same construction the Linux bootstrap performs. The Filebase transport
+    // is the one injected boundary; the test controls token acceptance.
+    async function openFixtureMedia() {
+      for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "media-cohort", "dns-journal"])
+        await mkdir(join(directory, name), { mode: 0o700 });
+      const mediaFrame = await processIdentity(process.pid);
+      assert(mediaFrame);
+      const mediaLease = await acquireOperation(
+        join(directory, "media-operation"),
+        "wizard-media-storage",
+        hostInstallationId,
+        { purpose: "integration" },
+        mediaFrame.pidNamespace,
+      );
+      const mediaPair = generateKeyPairSync("ed25519");
+      await writeFile(
+        join(directory, "media-keys", "issuer.der"),
+        mediaPair.privateKey.export({ format: "der", type: "pkcs8" }),
+        { mode: 0o600 },
+      );
+      await writeFile(join(directory, "media-keys", "master"), randomBytes(32), { mode: 0o600 });
+      const mediaAuthKey = randomBytes(32);
+      const mediaAgent = await startManagedKeyAgent({
+        socket: join(directory, "media-agent", "key.sock"),
+        directory: join(directory, "media-agent"),
+        installationId: hostInstallationId,
+        authenticationKey: mediaAuthKey,
+        lease: mediaLease,
+        keys: [
+          {
+            ref: "community-media",
+            generation: 1,
+            path: join(directory, "media-keys", "master"),
+            bytes: 32,
+          },
+        ],
+        signingKeyFile: join(directory, "media-keys", "issuer.der"),
+        trust: {
+          keyId: "wizard-media-issuer",
+          spki: mediaPair.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+        },
+        permittedProfileDigests: new Set(),
+        capturedRoots: [join(directory, "media-cohort")],
+      });
+      fixtureMediaClose = () => mediaAgent.close();
+      const mediaChannel = await createManagedKeyClient({
+        socket: join(directory, "media-agent", "key.sock"),
+        installationId: hostInstallationId,
+        authenticationKey: mediaAuthKey,
+        lease: mediaLease,
+      });
+      fixtureMediaClose = async () => { mediaChannel.dispose(); await mediaAgent.close(); };
+      return { mediaLease, mediaChannel };
+    }
+    const fixtureMedia = options.productionEntry ? undefined : await openFixtureMedia();
+    const filebase = {
+      accepted: new Map<string, number>(),
+      calls: [] as Array<{ method: string; path: string; authorization: string | null }>,
+    };
+    const filebaseTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      const authorization = request.headers.get("authorization");
+      filebase.calls.push({
+        method: request.method,
+        path: url.pathname + url.search,
+        authorization,
+      });
+      const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+      if (!filebase.accepted.has(token))
+        return new Response("refused", { status: 401 });
+      const pins: Record<string, { Type: string }> = {};
+      for (let i = 0; i < filebase.accepted.get(token)!; i++)
+        pins["bafybeig" + String(i).padStart(40, "0")] = { Type: "recursive" };
+      return new Response(JSON.stringify({ Keys: pins }), { status: 200 });
+    };
+    // The community identity the fixture proves through real DNS verification:
+    // preparation derives name and origin from that proof, so these exist only
+    // for assertions and for the pre-verified selection.
+    const communityName = "Wizard Garden";
+    const communityHostname = "wizard-community.example";
     const prepareInput = {
-      name:"Wizard Garden",origin:"https://wizard-community.example",controller,
-      publisher:options.sameRecipient ? controller : web2Publisher.address.toLowerCase(),inviteToken,noticeAccepted:true,
+      controller,
+      publisher:options.sameRecipient ? controller : web2Publisher.address.toLowerCase(),noticeAccepted:true,
     };
     let installationAttempts=0;
     const installationUnavailable=async()=>{installationAttempts++;throw Error("fixture installation must not run after an expired owner window");};
+    // Explicit Wizard sequencing stand-in. It preserves the draft, selection and
+    // running state for UI/server tests; it is not installer, container, ingress
+    // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
+    const scripted=()=>{
+      let plan:import("../../packages/community-setup/linux-web2-profile.ts").LinuxWeb2PlanSummary|null=null,
+        running=false,
+        applyFailed=!options.failFirstApply;
+      return {
+        async prepare(value:unknown) {
+          const draft=linuxWeb2DraftFrom(value),
+            registration=draft.enrollment.operations.find(op=>op.kind==="registration"&&op.state==="consumed");
+          plan={
+            planId:"web2-"+draft.enrollment.enrollmentId.slice(2),
+            planDigest:hashText(canonical(draft)).slice(2),
+            installationId:hostInstallationId,
+            binding:{
+              generation:1,
+              planId:"web2-" + draft.enrollment.enrollmentId.slice(2),
+              durableScope:"a".repeat(64),
+              releaseArtifactDigest:("0x" + "b".repeat(64)) as `0x${string}`,
+              releaseSourceDigest:("0x" + "c".repeat(64)) as `0x${string}`,
+              targetDigest:"d".repeat(64),
+              hostFingerprint:"fixture-installation",
+            },
+            summary:{
+              communityId:draft.configuration.communityId,
+              origin:draft.configuration.app.origin,
+              name:draft.configuration.app.label,
+              controller:draft.configuration.controller,
+              publisher:draft.configuration.publisher,
+              registrationTransaction:registration?.transactionHash ?? null,
+              verifiedListing:false,
+              namesEnabled:false,
+              learningEnabled:false,
+              danceEnabled:false,
+            },
+          };
+          return structuredClone(plan);
+        },
+        async apply(selection:{planId:string;planDigest:string}) {
+          if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
+          if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
+          running=true;
+          return {...selection,installationId:plan.installationId,state:"running" as const};
+        },
+        async status(selection:{planId:string;planDigest:string}) {
+          if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
+          return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
+        },
+        async close() {},
+      };
+    };
+    const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
       policy,
-      ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : {}),
+      ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       notice,
-      hostInstallationId:"wizard-host-fixture",
-      ...(!options.missingCustody ? {publisherProof:signing.publisher} : {}),
-      ...(options.publishing ? {publishing:{grants:signing.grants,chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
+      hostInstallationId:hostInstallationId,
+      ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),
+      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),
       deployment: options.invalidDeployment
         ? { ...hostDeployment, ipfsGateways: [] }
@@ -308,47 +550,185 @@ export async function hostedWizardFixture(
         policies: chain.current().policies,
       },
       transport,
+      mediaStorage: undefined as CommunityMediaStorage | undefined,
+      dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
       },
     };
-    if(options.sameRecipient) {
-      const selected={name:prepareInput.name,origin:prepareInput.origin,controller,publisher:controller};
+    if(options.fundedEnrollment) {
+      const selected={name:communityName,origin:"https://"+communityHostname,controller,publisher:prepareInput.publisher as Hex};
       const {plan,deployment}=await prepareWeb2WizardRegistration(policy,inputs.configuration,inputs.deployment,selected);
       await inputs.pinConfiguration({uri:plan.uri,bytes:new TextEncoder().encode(canonical(plan.config))});
-      const oldClient=createHostedEnrollmentClient(policy,transport),prepared=await oldClient.prepare(plan,inviteToken);
+      const oldClient=createHostedEnrollmentClient(policy,transport),prepared=await oldClient.prepare(plan,inviteToken!);
+      const {journal,save}=await createWeb2Journal(directory,policy,inputs.hostInstallationId,runtime.now);
+      Object.assign(journal,{request:selected,plan:web2Wire(planDocument(plan)),deployment,prepared,phase:"prepared"});
+      await save();
+    }
+    if(options.sameRecipient) {
+      const selected={name:communityName,origin:"https://"+communityHostname,controller,publisher:controller};
+      const {plan,deployment}=await prepareWeb2WizardRegistration(policy,inputs.configuration,inputs.deployment,selected);
+      await inputs.pinConfiguration({uri:plan.uri,bytes:new TextEncoder().encode(canonical(plan.config))});
+      const oldClient=createHostedEnrollmentClient(policy,transport),prepared=await oldClient.prepare(plan,inviteToken!);
       const e=parseEnrollment(prepared.enrollment),proof=await web2Owner.signTypedData(enrollmentTypedData(e));
-      await oldClient.redeem(prepared,proof);await chain.rpc("anvil_mine",["0x40","0x0"]);
+      const unsigned=unsignedInstallationPlanCommitment({
+        enrollmentId:e.id,
+        communityId:e.plan.profile.communityId,
+        installationId:e.plan.profile.installationId,
+        generation:1,
+        planId:"web2-" + e.id.slice(2),
+        durableScope:"a".repeat(64),
+        releaseArtifactDigest:("0x" + "b".repeat(64)) as Hex,
+        releaseSourceDigest:("0x" + "c".repeat(64)) as Hex,
+        targetDigest:"d".repeat(64),
+        hostFingerprint:"fixture-installation",
+      });
+      const installationCommitment={schema:"pirate.web2-installation-plan-commitment/1",...unsigned,
+        controllerSignature:await web2Owner.signTypedData(installationPlanCommitmentTypedData(e.plan.profile,unsigned))};
+      await oldClient.redeem(prepared,proof,installationCommitment);await chain.rpc("anvil_mine",["0x40","0x0"]);
       await oldClient.topup(prepared,proof,[{recipient:controller,signature:proof}]);await chain.rpc("anvil_mine",["0x40","0x0"]);
       const {journal,save}=await createWeb2Journal(directory,policy,inputs.hostInstallationId,runtime.now);
-      Object.assign(journal,{request:selected,inviteToken,plan:web2Wire(planDocument(plan)),deployment,prepared,
+      Object.assign(journal,{request:selected,plan:web2Wire(planDocument(plan)),deployment,prepared,
         controllerSignature:proof,recipientProofs:[{recipient:controller,signature:proof}],
         enrollment:await oldClient.status(prepared,proof),phase:"funded"});
       await save();
     }
+    let dnsVerified = false;
+    const dnsAnswers = {
+      txt: new Map<string, string[]>(),
+      a: new Map<string, string[]>(),
+    };
+    const dnsError = (code: string) =>
+      Object.assign(new Error(code), { code });
+    const dnsResolver = {
+      async resolveTxt(name: string) {
+        const found = dnsAnswers.txt.get(name);
+        if (!found) throw dnsError("ENODATA");
+        return found.map((value) => [value]);
+      },
+      async resolve4(name: string) {
+        const found = dnsAnswers.a.get(name);
+        if (!found) throw dnsError("ENODATA");
+        return found;
+      },
+      async resolve6() {
+        throw dnsError("ENODATA");
+      },
+    };
     const start = async () => {
-      setup = await createWeb2Setup(directory, inputs);
-      server = createWizardServer(
-        undefined,
-        resolve("apps/community-wizard/dist"),
-        { infisical: false, cloudflare: false },
-        {
-          web2: setup,
-          async authorizeWeb2(req) {
-            // A private test channel, not a claim about the Linux pairing issuer.
-            if (req.headers.cookie !== "wizard_fixture=paired")
-              throw new LinuxInputError(
-                "operator_pairing_required",
-                "Use the original paired runner.",
-              );
+      if (options.productionEntry) {
+        const current = await options.productionEntry.open({
+          directory, deployment: inputs.deployment, configuration: inputs.configuration, transport, notice,
+        });
+        factory = current;
+        const installation = inputs.installation;
+        assert(installation, "production fixture requires an explicit installation port");
+        const nonceDirectory = join(directory, "pairing-nonces");
+        await mkdir(nonceDirectory, { mode: 0o700, recursive: true });
+        const pairingSecret = randomBytes(32), code = pairingSecret.toString("base64url");
+        paired = await startPairedOperator({
+          installationId: inputs.hostInstallationId,
+          frontPort: await availablePort(), innerPort: await availablePort(),
+          pairingSecret, pairingNonceDirectory: nonceDirectory, setup: "linux-web2",
+          assertHeld: () => current.binding.lease.assertHeld(),
+          createRuntime: (authorization) => current.createWizard({
+            directory, dist: resolve("apps/community-wizard/dist"), installation, authorization,
+          }),
+        });
+        origin = paired.origin;
+        const linked = await fetch(origin + "/pair", {
+          method: "POST", redirect: "manual", headers: { origin },
+          body: new URLSearchParams({ code }),
+        });
+        assert.equal(linked.status, 303);
+        const cookie = linked.headers.get("set-cookie")?.split(";")[0];
+        assert(cookie);
+        sessionCookie = cookie;
+        pairingSecret.fill(0);
+      } else {
+        assert(fixtureMedia);
+        inputs.mediaStorage?.dispose();
+        inputs.mediaStorage = await createCommunityMediaStorage({
+          directory: join(directory, "media-vault"),
+          lease: fixtureMedia.mediaLease,
+          channel: fixtureMedia.mediaChannel,
+          keyRef: "community-media",
+          keyGeneration: 1,
+          installationId: hostInstallationId,
+          send: filebaseTransport,
+        });
+        inputs.dns = await createWeb2DnsSetup({
+          directory: join(directory, "dns-journal"),
+          resolver: dnsResolver,
+          // TEST-NET-3 documentation range: a stand-in for the public address
+          // the packaged deployment will supply, never a real host.
+          serverIpv4: "203.0.113.10",
+        });
+        setup = await createWeb2Setup(directory, inputs);
+        server = createWizardServer(
+          undefined,
+          resolve("apps/community-wizard/dist"),
+          { infisical: false, cloudflare: false },
+          {
+            web2: setup,
+            async authorizeWeb2(req) {
+              // A private test channel, not a claim about the Linux pairing issuer.
+              if (req.headers.cookie !== "wizard_fixture=paired")
+                throw new LinuxInputError(
+                  "operator_pairing_required",
+                  "Use the original paired runner.",
+                );
+            },
           },
-        },
-      );
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      origin =
-        "http://127.0.0.1:" + (server.address() as { port: number }).port;
+        );
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        origin =
+          "http://127.0.0.1:" + (server.address() as { port: number }).port;
+      }
       origins.push(origin);
+      if (!options.productionEntry && options.preVerifyDns !== false && !dnsVerified) {
+        // Self-contained plain HTTP: raw() is declared later in fixture setup
+        // order, so the pre-verification cannot use it. Same real server
+        // surface, same cookie, origin and CSRF requirements.
+        const act = async (action: string, payload: object) => {
+          const stateResponse = await fetch(origin + "/api/web2/state", {
+            headers: { cookie: sessionCookie },
+          });
+          const stateBody = (await stateResponse.json()) as { csrf: string };
+          const response = await fetch(origin + "/api/web2/" + action, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: sessionCookie,
+              origin,
+              "x-wizard-token": stateBody.csrf,
+            },
+            body: JSON.stringify(payload),
+          });
+          if (response.status !== 200)
+            throw Error("fixture " + action + " failed: " + response.status);
+          return (await response.json()) as {
+            view: {
+              dns: {
+                challenge: { txtName: string; value: string } | null;
+                control: string;
+              };
+            };
+          };
+        };
+        const selected = await act("dns-select", {
+          name: communityName,
+          hostname: communityHostname,
+        });
+        dnsAnswers.txt.set(selected.view.dns.challenge!.txtName, [
+          selected.view.dns.challenge!.value,
+        ]);
+        const checked = await act("dns-check", {});
+        if (checked.view.dns.control !== "verified")
+          throw Error("fixture dns verification did not verify");
+        dnsVerified = true;
+      }
       await recordNative("running");
     };
     await start();
@@ -375,7 +755,7 @@ export async function hostedWizardFixture(
                 "content-type": "application/json",
                 ...(overrides.pair === false
                   ? {}
-                  : { cookie: "wizard_fixture=paired" }),
+                  : { cookie: sessionCookie }),
                 ...(method === "POST"
                   ? {
                       origin: overrides.origin ?? origin,
@@ -439,15 +819,30 @@ export async function hostedWizardFixture(
     const send = async (action: string, input: unknown) => {
       const r = await post(action, input);
       assert.equal(r.status, 200, JSON.stringify(r.body));
-      return r.body.view as unknown as Web2WizardView;
+      return r.body.view as unknown as Web2ActionView;
     };
     const sign = async (typed: unknown, actor = controller) =>
       (actor.toLowerCase() === web2Publisher.address.toLowerCase()
         ? web2Publisher
         : web2Owner
       ).signTypedData(typed as ReturnType<typeof enrollmentTypedData>);
+    const install = async () => {
+      let view = await send("installation-prepare", {});
+      const plan = view.installPlan;
+      assert(plan);
+      assert(view.installationChallenge);
+      view = await send("install", {
+        planId: plan.planId,
+        planDigest: plan.planDigest,
+        approved: true,
+        installationSignature: await sign(view.installationChallenge),
+      });
+      assert.equal(view.observation?.state, "running");
+      return view;
+    };
     const stopServer = async () => {
       await setup?.settled();
+      await stopPaired();
       if (server?.listening) {
         server.closeAllConnections();
         await new Promise<void>((resolve, reject) =>
@@ -464,19 +859,22 @@ export async function hostedWizardFixture(
       nominatedOwner:web2Other.address.toLowerCase(),
       signingJournal:join(directory,"web2-signing-sidecar.json"),
       loseAttachmentReply:(outcome:"before"|"after"="after")=>signing!.loseAttachmentReply(outcome),
-      waitForGrantExpiry:()=>signing.waitForGrantExpiry(),
-      attachmentEffects:()=>signing.attachmentEffects(),
-      attachmentUnknown:(value:boolean)=>signing.attachmentUnknown(value),
-      custodyUnavailable:()=>signing.custodyUnavailable(),
+      waitForGrantExpiry:()=>signing!.waitForGrantExpiry(),
+      attachmentEffects:()=>signing!.attachmentEffects(),
+      attachmentUnknown:(value:boolean)=>signing!.attachmentUnknown(value),
+      custodyUnavailable:()=>signing!.custodyUnavailable(),
       changeGrantSelection:(kind:"publisher")=>signing!.changeGrantSelection(kind),
       journal: join(directory, "web2-wizard-original.json"),
-      inviteToken,
+      dnsAnswers,
       prepareInput,
+      communityName,
+      communityHostname,
       raw,
       state,
       post,
       send,
       sign,
+      install,
       prepare: () => send("prepare", prepareInput),
       prepareResponse: () => post("prepare", prepareInput),
       dropRedeemReply: () => {
@@ -505,6 +903,9 @@ export async function hostedWizardFixture(
         return { entered, release };
       },
       broadcasts: () => chain.effects.broadcasts - before,
+      preparationOriginal: () => db.prepare("SELECT id,request_hash,body FROM hosted_preparations").first<{
+        id: string; request_hash: string; body: string;
+      }>(),
       preparationCount: async () =>
         (await db
           .prepare("SELECT COUNT(*) AS n FROM hosted_preparations")
@@ -521,7 +922,7 @@ export async function hostedWizardFixture(
         await stopServer();
         await start();
       },
-      async artifact(label: string, view: Web2WizardView) {
+      async artifact(label: string, view: Web2WizardView, details?: unknown) {
         const operations = view.enrollment
           ? await allOperations(db, view.enrollment.enrollmentId)
           : [];
@@ -557,6 +958,8 @@ export async function hostedWizardFixture(
               plan: original.plan,
               policy: policyDocument(policy),
               broadcasts: chain.effects.broadcasts - before,
+              attachmentEffects: signing!.attachmentEffects(),
+              ...(details === undefined ? {} : { details }),
               operations: operations.map((o) => ({
                 kind: o.kind,
                 transactionHash: o.tx_hash,
@@ -572,12 +975,15 @@ export async function hostedWizardFixture(
         );
         return artifactPath;
       },
+      filebase,
       async close() {
         for (const release of statusReleases) release();
+        inputs.mediaStorage?.dispose();
         const results = await Promise.allSettled([
           stopServer(),
           mf.dispose(),
-          chain.close(),
+          closeChain(),
+          fixtureMediaClose?.(),
         ]);
         const failures = results.filter((r) => r.status === "rejected");
         await recordNative(failures.length ? "cleanup-uncertain" : "closed");
@@ -592,14 +998,13 @@ export async function hostedWizardFixture(
   } catch (error) {
     server?.closeAllConnections();
     server?.close();
-    const results = await Promise.allSettled([mf.dispose(), chain.close()]);
-    if (results.every((r) => r.status === "fulfilled"))
-      await rm(directory, { recursive: true });
+    const results = await Promise.allSettled([stopPaired(), mf.dispose(), closeChain(), fixtureMediaClose?.()]);
     await recordNative(
       results.every((r) => r.status === "fulfilled")
         ? "closed"
         : "cleanup-uncertain",
     ).catch(() => {});
+    if (results.every((r) => r.status === "fulfilled")) await rm(directory, { recursive: true });
     throw error;
   }
 }

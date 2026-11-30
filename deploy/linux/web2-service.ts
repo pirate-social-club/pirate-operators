@@ -24,6 +24,10 @@ import {
   type PairedOperatorRuntime,
   type PairedOperatorInputs,
 } from "./bootstrap-local-target.ts";
+import {
+  forwardingOutput,
+  sshForwardingHint,
+} from "./operator-forwarding.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import {
   linuxWeb2DraftFrom,
@@ -38,6 +42,9 @@ import {
   type Web2RuntimeBindingInputs,
 } from "./web2-runtime-binding.ts";
 
+import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import type { CommunityMediaStorage } from "./community-media-storage.ts";
+
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
   release: SignedRecord<Web2BootstrapRelease>;
@@ -47,6 +54,7 @@ export interface Web2LocalInstallationConfiguration {
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
+  communityStorage?: CommunityPackageStorage;
   /** Release only the foreground control lock after its listeners have stopped.
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
@@ -54,6 +62,7 @@ export interface Web2BootstrapInputs {
     directory: string;
     dist: string;
     installation: LinuxWeb2Installation;
+    mediaStorage?: CommunityMediaStorage;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -212,7 +221,9 @@ export async function launchWeb2LocalInstallation(
       signal,
     ),
     secret = randomBytes(32);
+  let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   try {
+    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
     await installation.resumeOriginal();
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
@@ -228,6 +239,7 @@ export async function launchWeb2LocalInstallation(
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
+          ...(storage ? {mediaStorage:storage.vault} : {}),
         }),
     });
     const pairingCode = secret.toString("base64url");
@@ -250,6 +262,7 @@ export async function launchWeb2LocalInstallation(
           // Stop explicit service ingress first; closing only setup never does so.
           await installation.shutdownService();
           await closeSetup();
+          await storage?.close();
           await inputs.closeControl();
         })().catch((error) => {
           serviceStop = undefined;
@@ -261,6 +274,7 @@ export async function launchWeb2LocalInstallation(
     const cleanup = async () => {
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
+      await storage?.close();
       await inputs.closeControl();
     };
     try {
@@ -316,14 +330,15 @@ export async function runWeb2Service(configurationFile: string) {
       );
       owner = session;
       if (cancellation.signal.aborted) stop();
-      else
+      else {
+        const port = Number(new URL(session.origin).port);
         process.stdout.write(
-          "Open " +
-            session.origin +
-            "\nPrivate pairing code: " +
-            session.pairingCode +
-            "\n",
+          forwardingOutput(
+            sshForwardingHint(port, process.env),
+            session.pairingCode,
+          ),
         );
+      }
     } catch (error) {
       if (!(error instanceof Web2ServiceStartupFailure)) throw error;
       owner = error;

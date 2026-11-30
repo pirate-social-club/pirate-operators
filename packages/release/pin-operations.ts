@@ -42,6 +42,7 @@ export async function fundedPin(
   credential: string,
   send?: IpfsTransport,
   mode: "execute" | "reconcile" = "execute",
+  claimPrepared?: () => Promise<boolean>,
 ): Promise<PinStatus> {
   bytes32(id);
   bytes32(grant.sha256);
@@ -120,15 +121,10 @@ export async function fundedPin(
       pin: JSON.parse(row.result_json) as RetainedPin,
     };
   }
-  const claimed =
-    mode === "execute" && row.state === "prepared"
-      ? await db
-          .prepare(
-            "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' RETURNING operation_id",
-          )
-          .bind(id)
-          .first()
-      : null;
+  const claim = claimPrepared ?? (() => db.prepare(
+    "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' RETURNING operation_id"
+  ).bind(id).first());
+  const claimed = mode === "execute" && row.state === "prepared" && await claim();
   try {
     const pin = claimed
       ? await addPin(
@@ -136,7 +132,8 @@ export async function fundedPin(
           bytes,
           credential,
           async (receipt) => {
-            const saved = canonical(receipt);
+            // Provider text is untrusted and may echo a bearer credential.
+            const saved = canonical(claimPrepared ? {status:receipt.status, bodySha256:receipt.bodySha256} : receipt);
             await db
               .prepare(
                 "UPDATE funded_pins SET provider_receipt_json=? WHERE operation_id=? AND provider_receipt_json IS NULL",

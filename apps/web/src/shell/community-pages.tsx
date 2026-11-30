@@ -19,7 +19,7 @@ import { CommunityPostCard } from "./reference/community-post-card.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
 import { YourSongsPage } from "./reference/your-songs-page.tsx";
-import { projectSongPosts, songLibrary } from "./decentralized-adapter.ts";
+import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
 import { TelegramGuestTrialRoute } from "../telegram/guest-trial-route.tsx";
@@ -57,15 +57,17 @@ const back = () =>
 
 /** Pure page assembly. Reference layout/markup lives in the copied components. */
 export function CommunityPages(props: CommunityPagesProps) {
-  const posts = () =>
-    props.feed
-      ? projectSongPosts(
-          props.feed,
-          props.integrations?.postAuthors?.communityId === props.communityId
-            ? props.integrations.postAuthors
-            : undefined,
-        )
-      : [];
+  const projectPosts = createPostProjector();
+  const posts = () => {
+    if (!props.feed) return [];
+    const authors = props.integrations?.postAuthors?.();
+    return projectPosts(
+      props.feed,
+      authors && authors.communityId === props.communityId
+        ? authors
+        : undefined,
+    );
+  };
   const community = () => ({
     id: props.communityId,
     name: props.name,

@@ -1,13 +1,19 @@
-import type { Web2WizardView } from "../server/web2-setup.ts";
+import type {
+  Web2ActionView,
+  Web2WizardView,
+} from "../server/web2-setup.ts";
 export type { Web2WizardView };
 export interface Web2Snapshot {
   available: true;
   csrf: string;
-  view: Web2WizardView;
+  /** The action view: storage action replies carry their typed outcome here,
+   * part of the public contract rather than a cast. */
+  view: Web2ActionView;
 }
 export type Web2Action =
   | "prepare"
   | "resume-prepare"
+  | "authorize"
   | "redeem"
   | "reconcile"
   | "topup"
@@ -17,10 +23,16 @@ export type Web2Action =
   | "publishing-reconcile"
   | "installation-prepare"
   | "install"
-  | "installation-status";
+  | "installation-status"
+  | "storage-save"
+  | "storage-check"
+  | "storage-reconcile"
+  | "dns-select"
+  | "dns-check";
 const actions: readonly string[] = [
   "prepare",
   "resume-prepare",
+  "authorize",
   "redeem",
   "reconcile",
   "topup",
@@ -31,6 +43,11 @@ const actions: readonly string[] = [
   "installation-prepare",
   "install",
   "installation-status",
+  "storage-save",
+  "storage-check",
+  "storage-reconcile",
+  "dns-select",
+  "dns-check",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
