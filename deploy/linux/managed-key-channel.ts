@@ -9,6 +9,7 @@ import {canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedR
 import {canonicalProfile} from "./profile-canonical.ts";
 import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
 import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
+import {parseEnsIpnsAssignment} from "../../packages/community/ens-ipns.ts";
 
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
@@ -30,7 +31,7 @@ async function exchange(socket:Socket, request?:unknown):Promise<any> {
     if(request!==undefined)socket.once("connect",()=>socket.write(JSON.stringify(request)+"\n"));
   });
 }
-export type Web2SigningPurpose="full-release"|"application-release"|"host-admission"|"install-plan"|"publishing-activation";
+export type Web2SigningPurpose="full-release"|"application-release"|"host-admission"|"install-plan"|"publishing-activation"|"ens-ipns-assignment";
 export interface Web2ReleaseSigningAdmission {
   purpose:"full-release"|"application-release";generation:number;
   /** Owner-admitted signed bootstrap record whose artifact inventory is
@@ -51,7 +52,13 @@ export interface Web2ActivationSigningAdmission {
    * derived from that authenticated record rather than mutable caller scope. */
   installPlanFile:string;
 }
-export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission;
+export interface Web2EnsAssignmentSigningAdmission {
+  purpose:"ens-ipns-assignment";generation:number;
+  /** One explicitly admitted assisted-pilot assignment. The exact timestamp is
+   * admission data so the channel cannot mint a fresh assignment at will. */
+  origin:string;ipnsName:string;issuedAt:number;
+}
+export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission|Web2EnsAssignmentSigningAdmission;
 const handoffName=(kind:"intent"|"signed",digest:string)=>{
   assert(/^[a-f0-9]{64}$/.test(digest),"web2_signing_handoff_digest_invalid");
   return `web2-${kind}-${digest}.json`;
@@ -174,6 +181,10 @@ export async function startManagedKeyAgent(input:{
       } else if(admission.purpose==="install-plan"){
         assert(/^[a-f0-9]{64}$/.test(admission.durableScope)&&/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&
           /^0x[0-9a-f]{64}$/.test(admission.releaseSourceDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
+      } else if(admission.purpose==="ens-ipns-assignment"){
+        exactKeys(admission as unknown as Record<string,unknown>,["purpose","generation","origin","ipnsName","issuedAt"]);
+        parseEnsIpnsAssignment({schema:"pirate.web2-ens-ipns-assignment/1",installationId:input.installationId,
+          generation:admission.generation,origin:admission.origin,ipnsName:admission.ipnsName,issuedAt:admission.issuedAt});
       } else {
         if(admission.purpose!=="publishing-activation")assert.fail("web2_record_admission_invalid");
         assert(admission.installPlanFile.startsWith("/"),"web2_record_admission_invalid");
@@ -243,6 +254,12 @@ export async function startManagedKeyAgent(input:{
           const enrollment=body.enrollment as {enrollmentId?:unknown};
           assert(typeof enrollment.enrollmentId==="string" && /^0x[0-9a-f]{64}$/.test(enrollment.enrollmentId) &&
             body.planId==="web2-"+enrollment.enrollmentId.slice(2),"web2_record_signing_denied");
+        } else if(envelope.purpose==="ens-ipns-assignment") {
+          assert(admission.purpose==="ens-ipns-assignment" && body.schema==="pirate.web2-ens-ipns-assignment/1","web2_record_signing_denied");
+          exactKeys(body,["schema","installationId","generation","origin","ipnsName","issuedAt"]);
+          parseEnsIpnsAssignment(body);
+          assert(body.origin===admission.origin && body.ipnsName===admission.ipnsName && body.issuedAt===admission.issuedAt,
+            "web2_record_signing_denied");
         } else {
           if(envelope.purpose!=="publishing-activation" || admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
           assert(body.schema==="pirate.web2-publishing-activation/1","web2_record_signing_denied");
