@@ -57,6 +57,7 @@ import { configuration } from "./fixtures/release-admission.ts";
 import { journaledProviderCall } from "../packages/moderation/provider-journal.ts";
 import {
   communityMigrations,
+  GUEST_STUDY_MIGRATION,
   managedMigrations,
 } from "../harness/package-migrations.ts";
 
@@ -946,9 +947,12 @@ test("deployment packages add the publishing migrations only when owner publishi
     ownerPublishing: false,
     v4: false,
   });
-  // Profiles are shared baseline schema, after optional feature migrations.
+  // Profiles and guest bearer storage are shared baseline schema.
   const baseline = names.filter(
-    (name) => name < "0011_" || name === "0019_community_profiles.sql",
+    (name) =>
+      name < "0011_" ||
+      name === "0019_community_profiles.sql" ||
+      name === GUEST_STUDY_MIGRATION,
   );
   assert.deepEqual(deployed, [...baseline, "0011_manual_rewards.sql"].sort());
   assert.equal(deployed.includes("0012_owner_budget_windows.sql"), false);
