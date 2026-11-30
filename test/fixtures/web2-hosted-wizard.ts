@@ -67,6 +67,7 @@ import {
 import { createWeb2DnsSetup } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { LinuxInputError } from "../../packages/community-setup/shared-linux-profile.ts";
+import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
@@ -106,6 +107,7 @@ export async function hostedWizardFixture(
       hostInstallationId: string;
       policy: HostedPolicy;
       notice: string;
+      retainInstallPlan?(draft: LinuxWeb2Draft, summary: LinuxWeb2PlanSummary): Promise<LinuxWeb2PlanSummary>;
       open(context: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & {
         directory: string; transport: typeof fetch;
       }): Promise<Web2BootstrapInputs>;
@@ -246,6 +248,7 @@ export async function hostedWizardFixture(
       cacheTime: 0,
       pollingInterval: 20,
     });
+    let retainedInstallSummary: LinuxWeb2PlanSummary | undefined;
     const runtime: HostedRuntime = {
       db,
       policy,
@@ -279,7 +282,7 @@ export async function hostedWizardFixture(
               enrollmentId: id as Hex,
               config,
               nonce: requestUrl.searchParams.get("nonce") as Hex,
-              installation: {
+              installation: retainedInstallSummary?.binding ?? {
                 generation: 1,
                 planId: "web2-" + (requestUrl.searchParams.get("enrollmentId") as Hex).slice(2),
                 durableScope: "a".repeat(64),
@@ -516,6 +519,10 @@ export async function hostedWizardFixture(
               danceEnabled:false,
             },
           };
+          if (options.productionEntry?.retainInstallPlan) {
+            plan = await options.productionEntry.retainInstallPlan(draft, plan);
+            retainedInstallSummary = plan;
+          }
           return structuredClone(plan);
         },
         async apply(selection:{planId:string;planDigest:string}) {

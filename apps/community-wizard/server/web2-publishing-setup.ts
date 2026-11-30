@@ -175,7 +175,7 @@ export async function createWeb2PublishingSetup(
     insist(j, "web2_publishing_review_required", 409);
     const c = await context(draft, j.selection.scope.ownerWallet);
     const selected = configuredGrantSelection(
-      await input.publishing!.grants.prepare(structuredClone(c.scope)),
+      await input.publishing!.grants.prepare(structuredClone(c.scope), draft),
       c.scope,
     );
     insist(
@@ -220,7 +220,7 @@ export async function createWeb2PublishingSetup(
       }
       const c = await context(draft, ownerWallet),
         selection = configuredGrantSelection(
-          await input.publishing!.grants.prepare(structuredClone(c.scope)),
+          await input.publishing!.grants.prepare(structuredClone(c.scope), draft),
           c.scope,
         ),
         grant = selection.grant;
@@ -286,14 +286,14 @@ export async function createWeb2PublishingSetup(
     );
     const port = input.publishing!.grants;
     if (!j.accepted) {
-      await port.reconcile(j.selection.selectionDigest);
+      await port.reconcile(j.selection.selectionDigest, draft);
       return;
     }
     await validateOwnerAuthorization(j.accepted, c.config, c.verification);
     // Retain before attach. After an unknown reply, reconcile the original
     // before any retry. The configured service owns its idempotency/admission.
     let observation = requireGrantObservation(
-      await port.reconcile(j.selection.selectionDigest),
+      await port.reconcile(j.selection.selectionDigest, draft),
       j.selection,
     );
     if (action === "publishing-attach" && observation.state === "absent") {
@@ -307,7 +307,7 @@ export async function createWeb2PublishingSetup(
       );
       try {
         observation = requireGrantObservation(
-          await port.attach(j.selection.selectionDigest),
+          await port.attach(j.selection.selectionDigest, draft),
           j.selection,
         );
       } catch (error) {
@@ -354,7 +354,7 @@ export async function createWeb2PublishingSetup(
         409,
       );
       const observation = requireGrantObservation(
-        await input.publishing!.grants.reconcile(j.selection.selectionDigest),
+        await input.publishing!.grants.reconcile(j.selection.selectionDigest, draft),
         j.selection,
       );
       insist(

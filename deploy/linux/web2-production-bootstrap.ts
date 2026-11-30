@@ -1,11 +1,12 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, join } from "node:path";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { createPublicClient, http } from "viem";
-import { canonical } from "../../packages/community/common.ts";
+import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
@@ -13,16 +14,20 @@ import type { IpfsTransport } from "../../packages/community/ipfs.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
+import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import type { Web2SetupInputs } from "../../apps/community-wizard/server/web2-setup.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import { privateDirectory, privateFile } from "./backend-state.ts";
+import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
+import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
+import { publicIngressFrom } from "./public-ingress.ts";
+import { web2TargetDigest } from "./web2-runtime-binding.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
-import type { Web2PublishingAttachment } from "./web2-operator-inputs.ts";
+import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import type { Web2BootstrapInputs } from "./web2-service.ts";
 
 type KeyClient = Awaited<ReturnType<typeof createManagedKeyClient>>;
@@ -117,54 +122,195 @@ export async function createProductionWeb2BootstrapInputs(
       return signed;
     };
     const managedRecord = async () => readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(cfg.managedInputsFile, 16 * 1024 ** 2);
-    const initialManagedRecord = await managedRecord();
-    const managed = await createWeb2ManagedServiceInputs({ record: initialManagedRecord, trust: cfg.managedInputsTrust, key: channel, lease,
-      now: () => Math.floor(Date.now() / 1000), currentInstalled: managedRecord,
-      ...(proofSeam.managedTransport ? { transport: proofSeam.managedTransport } : {}) });
-    const installedInputs = verifyRecord(initialManagedRecord, cfg.managedInputsTrust),
-      managedRegistration = verifyRecord(installedInputs.registration, installedInputs.serviceTrust);
+    const now = () => Math.floor(Date.now() / 1000);
+    const openManaged = (record: SignedRecord<InstalledWeb2ManagedServiceInputs>) =>
+      createWeb2ManagedServiceInputs({ record, trust: cfg.managedInputsTrust, key: channel, lease,
+        now, currentInstalled: managedRecord,
+        ...(proofSeam.managedTransport ? { transport: proofSeam.managedTransport } : {}) });
+    // A publisher key can be selected before the community exists. The managed
+    // service record is issued later, against the consumed registration.
+    const policyCustody = bindingPolicy.publisherCustody;
+    if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
+      assert(policyCustody && typeof policyCustody.keyReference === "string" &&
+        policyCustody.keyReference.length > 0 && policyCustody.keyReference.length <= 256 &&
+        Number.isSafeInteger(policyCustody.generation) && policyCustody.generation > 0 &&
+        typeof policyCustody.publisher === "string", "web2_publisher_custody_selection_required");
+    }
+    // Older policies still open and validate the same installed adapter at boot.
+    // Neither its publisher nor its grant port accepts a replacement record.
+    const initialManagedRecord = policyCustody ? null : await managedRecord();
+    const legacy = initialManagedRecord ? await openManaged(initialManagedRecord) : null;
+    const legacyInputs = initialManagedRecord ? verifyRecord(initialManagedRecord, cfg.managedInputsTrust) : null;
+    const selection = policyCustody ?? verifyRecord(legacyInputs!.registration, legacyInputs!.serviceTrust).custody;
+    const custodyBinding = Object.freeze({
+      keyReference: selection.keyReference, generation: selection.generation,
+      installationId: cfg.installationId, publisher: selection.publisher.toLowerCase() as `0x${string}`,
+    });
+    const publisherProof = legacy?.publisher ?? createWeb2PublisherProofSigner({
+      key: channel, ...custodyBinding, lease, policy, now,
+      currentBinding: async () => structuredClone(custodyBinding),
+    });
+    interface ManagedLate {
+      bytes: string;
+      grant: ManagedOwnerGrantPort;
+      registration: { registrationOriginal: { transactionHash: string } };
+    }
+    let managedLate: ManagedLate | undefined;
+    const loadManaged = async (): Promise<ManagedLate> => {
+      let record: SignedRecord<InstalledWeb2ManagedServiceInputs>;
+      try { record = await managedRecord(); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CommunityError("managed_inputs_unavailable", 503);
+        throw error;
+      }
+      const bytes = canonical(record);
+      if (managedLate?.bytes === bytes) return managedLate;
+      const inputs = verifyRecord(record, cfg.managedInputsTrust),
+        registration = verifyRecord(inputs.registration, inputs.serviceTrust);
+      insist(registration.custody?.keyReference === custodyBinding.keyReference &&
+        registration.custody.generation === custodyBinding.generation &&
+        registration.custody.installationId === custodyBinding.installationId &&
+        typeof registration.custody.publisher === "string" &&
+        registration.custody.publisher.toLowerCase() === custodyBinding.publisher &&
+        canonical(policyDocument(parsePolicyDocument(inputs.publisherPolicy))) === canonical(policyDocument(policy)),
+        "managed_installed_custody_changed", 409);
+      const managed = await openManaged(record);
+      managedLate = { bytes, grant: managed.managedGrant, registration };
+      return managedLate;
+    };
     const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0 }), cacheTime: 0 });
     const chain = { client, send: proofSeam.contentTransport ?? ((request: Request) => fetch(request, { redirect: "manual" })),
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
       deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
     const activationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-publishing-activation.json");
-    const originalPath = () => join(cfg.bindingPolicy.body.bindingDirectory, "web2-original.json");
-    async function writeActivation(attachment: Web2PublishingAttachment) {
-      const originalRecord = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath()),
-        plan = verifyRecord(originalRecord, cfg.trust),
-        body = web2PublishingActivationBodyFor({ plan, attachment }),
-        signed = await signDynamic("publishing-activation", body, body.generation), bytes = canonical(signed) + "\n";
-      let current = "";
-      try { current = await readFile(activationFile, "utf8"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (current) { assert.equal(current, bytes, "web2 publishing activation changed"); return; }
-      const temporary = activationFile + ".tmp-" + process.pid;
-      await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
-      await rename(temporary, activationFile);
-    }
-    const activate = async (attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) => {
-      linuxWeb2DraftFrom(draft); await writeActivation(attachment);
+    const originalPath = join(bindingPolicy.bindingDirectory, "web2-original.json");
+    const readOriginalPlan = async () => {
+      try {
+        return verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), cfg.trust);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
     };
-    const publishing = { chain, grants: managed.managedGrant, activate };
+    async function consumedOriginal(value?: LinuxWeb2Draft) {
+      const plan = await readOriginalPlan();
+      let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
+      try {
+        wizard = await readPrivateJSON(join(cfg.wizardDirectory, "web2-wizard-original.json"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new CommunityError("web2_publishing_registration_required", 409);
+        }
+        throw error;
+      }
+      insist(wizard.schema === "pirate.web2-wizard-original/1" && wizard.enrollment,
+        "web2_publishing_registration_required", 409);
+
+      if (plan && policyCustody) {
+        const targetDigest = web2TargetDigest(
+          bindingPolicy.target, publicIngressFrom(bindingPolicy.ingress), bindingPolicy.nativeRuntimeDirectory);
+        const summary = wizard.installPlan;
+        // Prepare retains the signed plan before its summary returns to the
+        // Wizard. A restart at that cut may revalidate the same original draft.
+        const matchesSelection = summary === null
+          ? wizard.pending === "installation-prepare"
+          : summary && plan.planId === summary.planId &&
+            canonicalDigest(plan) === summary.planDigest &&
+            summary.installationId === cfg.installationId &&
+            plan.generation === summary.binding.generation;
+        assert(plan.schema === "pirate.linux-web2-install-plan/1" && matchesSelection &&
+          plan.planId === "web2-" + wizard.enrollment.enrollmentId.slice(2) &&
+          plan.installationId === cfg.installationId &&
+          plan.durableScope === bindingPolicy.graph.durableScope &&
+          Number.isSafeInteger(plan.generation) && plan.generation >= bindingPolicy.generation &&
+          plan.releaseArtifactDigest === bootstrapBody.artifactDigest &&
+          plan.releaseSourceDigest === bootstrapBody.sourceDigest &&
+          plan.targetDigest === targetDigest && plan.hostFingerprint === bindingPolicy.hostFingerprint &&
+          plan.registrationAuthority.registrar === chain.registrar &&
+          plan.registrationAuthority.registrarRevision === String(chain.registrarRevision) &&
+          plan.registrationAuthority.maxSafeBlockAgeSeconds === String(chain.maxSafeBlockAgeSeconds),
+          "web2_original_installation_changed");
+      }
+      let draft: LinuxWeb2Draft;
+      if (plan) {
+        insist(wizard.installDraft, "web2_publishing_registration_required", 409);
+        assert.equal(canonical(wizard.installDraft), canonical(linuxWeb2DraftFrom(plan.draft)), "web2_post_receipt_draft_changed");
+        draft = linuxWeb2DraftFrom({ ...wizard.installDraft, enrollment: wizard.enrollment });
+        if (value) assert.equal(canonical(linuxWeb2DraftFrom(value)), canonical(draft), "web2_post_receipt_draft_changed");
+      } else {
+        // An already-registered Wizard can attach before installation creates
+        // a signed plan. A retained selection forbids using this earlier path.
+        insist(value && wizard.installPlan === null, "web2_publishing_registration_required", 409);
+        draft = linuxWeb2DraftFrom(value);
+        assert.equal(canonical(draft.enrollment), canonical(wizard.enrollment), "web2_post_receipt_draft_changed");
+        if (wizard.installDraft) {
+          assert.equal(canonical(wizard.installDraft), canonical(draft), "web2_post_receipt_draft_changed");
+        }
+      }
+      if (policyCustody) {
+        assert(draft.origin === bindingPolicy.origin && draft.configuration.publisher === custodyBinding.publisher,
+          "web2_original_installation_changed");
+      }
+      insist(draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed"),
+        "web2_publishing_registration_required", 409);
+      const authority = await authenticateWeb2InstallEnrollment(chain, draft);
+      assert(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required");
+      return { plan, draft, transactionHash: authority.transactionHash };
+    }
+    const requireExactOriginal = async (draft?: LinuxWeb2Draft) => {
+      const loaded = await loadManaged();
+      const original = await consumedOriginal(draft);
+      insist(loaded.registration.registrationOriginal.transactionHash.toLowerCase() ===
+        original.transactionHash.toLowerCase(), "web2_publishing_original_transaction_changed", 409);
+      return { grant: loaded.grant, plan: original.plan };
+    };
+    const grants: ManagedOwnerGrantPort = legacy?.managedGrant ?? {
+      prepare: (scope, draft) => requireExactOriginal(draft).then(({ grant }) => grant.prepare(scope)),
+      attach: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.attach(digest)),
+      reconcile: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.reconcile(digest)),
+    };
+    async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
+      const plan = policyCustody
+        ? (await requireExactOriginal(draft)).plan
+        : await readOriginalPlan();
+      // The chain-first path embeds its attachment in the signed release when
+      // the install plan is created. Only a previously installed plan is activated.
+      if (!plan && policyCustody) return;
+      insist(plan, "web2_publishing_registration_required", 409);
+      const body = web2PublishingActivationBodyFor({ plan, attachment });
+      // The runtime binder creates an empty placeholder. A retained signature
+      // is reused only when it authenticates the exact same activation body.
+      let current = "";
+      try { current = await readPrivateText(activationFile); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      if (current.length > 0) {
+        const retained = verifyRecord(JSON.parse(current) as SignedRecord<typeof body>, cfg.trust);
+        assert.equal(canonical(retained), canonical(body), "web2 publishing activation changed");
+        return;
+      }
+      const signed = await signDynamic("publishing-activation", body, body.generation), bytes = canonical(signed) + "\n";
+      const temporary = activationFile + ".tmp-" + randomBytes(12).toString("hex");
+      const file = await open(temporary, "wx", 0o600);
+      try {
+        try {
+          await file.writeFile(bytes);
+          await file.sync();
+        } finally { await file.close(); }
+        await rename(temporary, activationFile);
+        await syncDirectory(dirname(activationFile));
+      } finally { await rm(temporary, { force: true }); }
+    }
+    const publishing = { chain, grants, activate };
     const publishingReader = await createWeb2PublishingSetup(cfg.wizardDirectory, {
-      hostInstallationId: cfg.installationId, publisher: managed.publisher,
-      publishing: { chain, grants: managed.managedGrant }, now: () => Math.floor(Date.now() / 1000),
+      hostInstallationId: cfg.installationId, publisher: publisherProof,
+      publishing: { chain, grants }, now: () => Math.floor(Date.now() / 1000),
     });
     const currentAttachment = async () => {
-      const originalRecord = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath()),
-        plan = verifyRecord(originalRecord, cfg.trust), originalDraft = linuxWeb2DraftFrom(plan.draft),
-        wizard = await readPrivateJSON<Record<string, unknown>>(join(cfg.wizardDirectory, "web2-wizard-original.json"));
-      assert(wizard.installDraft && typeof wizard.installDraft === "object" && wizard.enrollment && typeof wizard.enrollment === "object",
-        "web2_publishing_registration_required");
-      const postReceipt = linuxWeb2DraftFrom({ ...(wizard.installDraft as Record<string, unknown>), enrollment: wizard.enrollment });
-      assert.equal(canonical({ ...postReceipt, enrollment: originalDraft.enrollment }), canonical(originalDraft), "web2_post_receipt_draft_changed");
-      const registration = postReceipt.enrollment.operations.find((op) => op.kind === "registration");
-      assert(registration?.state === "consumed" && registration.transactionHash && registration.receipt !== null, "web2_publishing_registration_required");
-      const authority = await authenticateWeb2InstallEnrollment(chain, postReceipt);
-      assert.equal(authority.schema, "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required");
+      const { plan, draft } = await consumedOriginal();
+      insist(plan, "web2_publishing_registration_required", 409);
       const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(activationFile),
         activation = web2PublishingActivationBody(verifyRecord(activationRecord, cfg.trust), plan),
-        attachment = await publishingReader.attachment(postReceipt);
+        attachment = await publishingReader.attachment(draft);
       assert.equal(activation.attachmentDigest, attachment.digest, "web2_publishing_activation_attachment_changed");
       assert.equal(canonical(activation.attachment), canonical(attachment), "web2_publishing_activation_attachment_changed");
       assert.equal(activation.installationId === cfg.installationId && activation.generation === plan.generation, true,
@@ -191,9 +337,9 @@ export async function createProductionWeb2BootstrapInputs(
             call.setTimeout(30000, () => call.destroy(Error("canonical_readback_timeout"))); call.on("error", reject); call.end(payload);
           });
         },
-        publisherKey: { reference: managedRegistration.custody.keyReference, generation: managedRegistration.custody.generation } },
+        publisherKey: { reference: custodyBinding.keyReference, generation: custodyBinding.generation } },
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
-        publishing: { directory: cfg.wizardDirectory, grants: managed.managedGrant, publisher: managed.publisher },
+        publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
         signApplicationRelease: (body) => signDynamic("application-release", body, cfg.bindingPolicy.body.generation),
         signAdmission: (body) => signDynamic("host-admission", body, body.generation),
@@ -210,7 +356,7 @@ export async function createProductionWeb2BootstrapInputs(
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, dns, hostInstallationId: cfg.installationId,
-          custody: { assertHeld: () => lease.assertHeld() }, publisherProof: managed.publisher, signingOrigin: cfg.signingOrigin, publishing,
+          custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
             if (!pins) {

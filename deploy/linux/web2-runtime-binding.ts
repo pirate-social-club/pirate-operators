@@ -65,6 +65,11 @@ export interface Web2RuntimeBindingPolicy {
   graph: Omit<NativeGraph, "directoryRuntimeBinding">;
   target: InstalledTarget;
   ingress: PublicIngress;
+  /** Public, non-secret publisher custody selection fixed at signing time. The
+   * managed registration may appear only after the original registration
+   * transaction exists inside the Wizard, so the pre-enrollment publisher
+   * proof binding lives here rather than in a separate signing service. */
+  publisherCustody?: { keyReference: string; generation: number; publisher: string };
   currentAdmissionFile: string;
   bindingDirectory: string;
   nativeRuntimeDirectory: string;
