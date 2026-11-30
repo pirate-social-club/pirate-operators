@@ -51,6 +51,7 @@ export interface StudyingSurfaceProps {
   /** Rich reward content shown below the header on the completion state. */
   rewardSlot?: JSX.Element;
   sayItBackIdleLabel?: string;
+  recordingGuidance?: string;
   state: StudyingSurfaceState;
 }
 
@@ -137,7 +138,11 @@ function StudyResultBox(props: { correct: boolean; heard?: string; label?: strin
   );
 }
 
-function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "say_it_back" }> }) {
+function SayItBackState(props: {
+  recordingGuidance?: string;
+  state: Extract<StudyingSurfaceState, { kind: "say_it_back" }>;
+}) {
+  const guidance = () => props.state.guidance ?? props.recordingGuidance;
   return (
     <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7">
       <StudyPrompt instruction="Say it back:" prompt={props.state.exercise.prompt} />
@@ -156,9 +161,9 @@ function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "s
           {props.state.submitError}
         </Type>
       </Show>
-      <Show when={props.state.guidance}>
+      <Show when={guidance()}>
         <Type as="p" class="text-muted-foreground" role="status" variant="body">
-          {props.state.guidance}
+          {guidance()}
         </Type>
       </Show>
     </div>
@@ -407,6 +412,7 @@ function completeStateOf(state: StudyingSurfaceState) {
 
 function Body(props: {
   onOptionSelect?: (optionId: string) => void;
+  recordingGuidance?: string;
   rewardSlot?: JSX.Element;
   state: StudyingSurfaceState;
 }) {
@@ -416,7 +422,12 @@ function Body(props: {
         {(state) => <LockedState state={state()} />}
       </Show>
       <Show when={sayItBackStateOf(props.state)}>
-        {(state) => <SayItBackState state={state()} />}
+        {(state) => (
+          <SayItBackState
+            recordingGuidance={props.recordingGuidance}
+            state={state()}
+          />
+        )}
       </Show>
       <Show when={multipleChoiceStateOf(props.state)}>
         {(state) => (
@@ -445,7 +456,11 @@ function primaryActionIcon(state: StudyingSurfaceState): JSX.Element {
 
 export function StudyingSurface(props: StudyingSurfaceProps) {
   const complete = () => props.state.kind === "complete";
-  const recordingBlocked = () => props.state.kind === "say_it_back" && props.state.phase === "blocked";
+  const recordingBlocked = () =>
+    props.state.kind === "say_it_back" &&
+    (props.state.phase === "blocked" ||
+      (props.recordingGuidance !== undefined &&
+        (props.state.phase === "idle" || props.state.phase === "listening")));
   // Unknown recordings are rendered by the route's ErrorState, never as a
   // disabled action inside the exercise surface.
   const primaryLabel = () => recordingBlocked()
@@ -500,7 +515,12 @@ export function StudyingSurface(props: StudyingSurfaceProps) {
         />
       ) : undefined}
     >
-      <Body onOptionSelect={props.onOptionSelect} rewardSlot={props.rewardSlot} state={props.state} />
+      <Body
+        onOptionSelect={props.onOptionSelect}
+        recordingGuidance={props.recordingGuidance}
+        rewardSlot={props.rewardSlot}
+        state={props.state}
+      />
     </LearningActivityFrame>
   );
 }

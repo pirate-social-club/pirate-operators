@@ -20,7 +20,8 @@ export interface StudyScreenProps {
   onExit?: () => void;
   onConnect?: () => void;
   rewardSlot?: JSX.Element;
-  recorder?: StudyingRecorder;
+  recorder?: StudyingRecorder | null;
+  recordingGuidance?: string;
   account?: string;
   postId?: string;
   lessonId?: string;
@@ -60,7 +61,10 @@ function OwnedStudyScreen(
     props.account === owner.account &&
     props.postId === owner.postId &&
     props.lessonId === owner.lessonId;
-  const recorder = props.recorder ?? createStudyingBrowserRecorder();
+  const recorder =
+    props.recorder === undefined
+      ? createStudyingBrowserRecorder()
+      : (props.recorder ?? undefined);
   const [completed, setCompleted] = createSignal<StudyLesson>();
   const client = createOperatorStudyingClient(
     owner.client,
@@ -84,7 +88,7 @@ function OwnedStudyScreen(
     if (!active) return;
     active = false;
     client.dispose();
-    void recorder.cancel?.();
+    void recorder?.cancel?.();
     clearLesson?.();
   };
   const clear = () => {
@@ -103,6 +107,7 @@ function OwnedStudyScreen(
       postId={owner.postId ?? "owned-lesson-port"}
       client={client}
       recorder={recorder}
+      recordingGuidance={props.recordingGuidance}
       onExit={exit}
       onConnect={props.onConnect}
       onAuthRequired={clear}
