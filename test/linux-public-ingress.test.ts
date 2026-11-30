@@ -8,12 +8,55 @@ import {
   type ProcessIdentity,
 } from "../deploy/linux/backend-state.ts";
 import {
+  renderPublicIngress,
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
   type CommunityIngressWaitObservation,
 } from "../deploy/linux/public-ingress.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
+
+test("public ACME requires an explicit issuer and accepts an optional contact", () => {
+  const tls = {
+    kind: "public-acme",
+    directory: "https://acme-v02.api.letsencrypt.org/directory",
+  };
+  const input = {
+    schema: "pirate.linux-public-ingress/1",
+    origin: "https://community.example",
+    upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example",
+    upstreamCaFile: "/config/root.pem",
+    upstreamCaSha256: "0".repeat(64),
+    executable: "/tools/caddy",
+    executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile",
+    dataDirectory: "/state/caddy",
+    httpPort: 80,
+    httpsPort: 443,
+    tls,
+  };
+  const withoutContact = renderPublicIngress(input);
+  assert(withoutContact.includes(`\n  acme_ca "${tls.directory}"\n`));
+  assert.doesNotMatch(withoutContact, /\n  email /);
+  const contact = "operator@example.com";
+  const withContact = renderPublicIngress({
+    ...input,
+    tls: { ...tls, email: contact },
+  });
+  assert.equal(withContact, withoutContact.replace(
+    `acme_ca "${tls.directory}"`,
+    `acme_ca "${tls.directory}"\n  email "${contact}"`,
+  ));
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, email: "" } }),
+    /explicit_acme_issuer_required/,
+  );
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, directory: "http://acme.example" } }),
+    /explicit_acme_issuer_required/,
+  );
+});
 
 // The native launcher verifies and initializes real storage after Docker start.
 // Its TLS listener must become ready without repeating any installation action.

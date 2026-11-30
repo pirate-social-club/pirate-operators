@@ -58,7 +58,7 @@ export interface PublicIngress {
   httpPort: number;
   httpsPort: number;
   tls:
-    | { kind: "public-acme"; directory: string; email: string }
+    | { kind: "public-acme"; directory: string; email?: string }
     | { kind: "local-fixture-ca" };
 }
 const absolute = (value: unknown) => {
@@ -128,8 +128,10 @@ export function publicIngressFrom(value: unknown): PublicIngress {
   const t = object(row.tls);
   let tls: PublicIngress["tls"];
   if (t.kind === "public-acme") {
-    exact(t, ["kind", "directory", "email"]);
-    assert(typeof t.directory === "string" && typeof t.email === "string");
+    const hasEmail = Object.hasOwn(t, "email"),
+      email = t.email;
+    exact(t, hasEmail ? ["kind", "directory", "email"] : ["kind", "directory"]);
+    assert(typeof t.directory === "string");
     const issuer = new URL(t.directory);
     assert(
       issuer.protocol === "https:" &&
@@ -138,7 +140,8 @@ export function publicIngressFrom(value: unknown): PublicIngress {
         !issuer.hash &&
         !issuer.search &&
         !/[\s\\]/.test(t.directory) &&
-        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t.email),
+        (!hasEmail ||
+          (typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))),
       "explicit_acme_issuer_required",
     );
     assert(
@@ -146,7 +149,11 @@ export function publicIngressFrom(value: unknown): PublicIngress {
         !["localhost", "127.0.0.1", "[::1]"].includes(publicUrl.hostname),
       "public_dns_origin_required",
     );
-    tls = { kind: t.kind, directory: t.directory, email: t.email };
+    tls = {
+      kind: t.kind,
+      directory: t.directory,
+      ...(typeof email === "string" ? { email } : {}),
+    };
   } else {
     exact(t, ["kind"]);
     assert(t.kind === "local-fixture-ca", "explicit_tls_mode_required");
@@ -172,10 +179,11 @@ export function publicIngressFrom(value: unknown): PublicIngress {
 export function renderPublicIngress(value: unknown): string {
   const p = publicIngressFrom(value),
     q = JSON.stringify;
-  const issuer =
-    p.tls.kind === "public-acme"
-      ? `\n  acme_ca ${q(p.tls.directory)}\n  email ${q(p.tls.email)}`
-      : "";
+  let issuer = "";
+  if (p.tls.kind === "public-acme") {
+    issuer = `\n  acme_ca ${q(p.tls.directory)}`;
+    if (p.tls.email) issuer += `\n  email ${q(p.tls.email)}`;
+  }
   return `{
   admin off
   persist_config off
