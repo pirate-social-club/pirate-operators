@@ -93,12 +93,11 @@ async function readAt(reader: EnsReader, input: {
     chainError(error);
   }
 }
-export async function verifyHostedEnsRequest(input: {
+export async function validateHostedEnsRequest(input: {
   value: unknown;
-  reader: EnsReader;
   config: HostedEnsConfiguration;
   now: number;
-}): Promise<{ request: EnsVerificationRequest; observation: HostedEnsObservation }> {
+}): Promise<{ request: EnsVerificationRequest }> {
   let request: EnsVerificationRequest;
   try {
     request = parseEnsVerificationRequest(input.value);
@@ -117,6 +116,16 @@ export async function verifyHostedEnsRequest(input: {
     "ens_assignment_invalid",
     409,
   );
+  return { request };
+}
+export async function verifyHostedEnsRequest(input: {
+  value: unknown;
+  reader: EnsReader;
+  config: HostedEnsConfiguration;
+  now: number;
+}): Promise<{ request: EnsVerificationRequest; observation: HostedEnsObservation }> {
+  const { request } = await validateHostedEnsRequest(input);
+  const now = input.now;
   let chainId: number, safe: { number: bigint; hash: Hex; timestamp: bigint };
   try {
     chainId = await input.reader.getChainId();

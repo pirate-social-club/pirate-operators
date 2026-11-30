@@ -20,6 +20,7 @@ import type { EnsReader, HostedEnsObservation } from "../services/hosted-ens-ver
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 
 const ipnsName = "k2k4r8jlbiy8gw3it0ymb8l5s4ws7ddidx8hjgdgpoj3cji7m0knh7gn";
+const changedIpnsName = "k2k4r8jm7tsuqhwi19ose56erp48l77uilosswcadlidi3i0qj1ohpfr";
 const registry = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" as Address;
 const resolver = "0x000000000000000000000000000000000000beef" as Address;
 const zero = "0x0000000000000000000000000000000000000000" as Address;
@@ -34,6 +35,7 @@ function ensKeys() {
 function readerDouble(input: {
   now: () => number;
   contenthash: () => Hex;
+  blockNumber?: () => bigint;
   resolver?: () => Address;
   supported?: () => boolean;
   fail?: boolean;
@@ -49,7 +51,7 @@ function readerDouble(input: {
       calls.push("block");
       if (input.fail) throw Error("rpc down");
       return {
-        number: 12345678n,
+        number: input.blockNumber?.() ?? 12345678n,
         hash: ("0x" + "ab".repeat(32)) as Hex,
         timestamp: BigInt(input.now()),
       };
@@ -74,6 +76,8 @@ async function proofFor(input: {
   privateKey: Uint8Array;
   ensName?: string;
   issuedAt?: number;
+  generation?: number;
+  ipnsName?: string;
   hostInstallationId?: string;
 }) {
   const plan = prepareWeb2Registration(
@@ -86,9 +90,9 @@ async function proofFor(input: {
   const assignment: EnsIpnsAssignment = {
     schema: "pirate.web2-ens-ipns-assignment/1",
     installationId: input.hostInstallationId ?? "pilot-host-installation",
-    generation: 1,
+    generation: input.generation ?? 1,
     origin: input.body.config.app.origin,
-    ipnsName,
+    ipnsName: input.ipnsName ?? ipnsName,
     issuedAt: input.issuedAt ?? input.clock,
   };
   const receipt = signRecord(assignment, input.trust, input.privateKey);
@@ -104,8 +108,8 @@ async function proofFor(input: {
     communityId: input.body.config.communityId,
     controller: input.body.config.controller,
     origin: assignment.origin,
-    ipnsName,
-    expectedContenthash: encodeIpnsContenthash(ipnsName),
+    ipnsName: assignment.ipnsName,
+    expectedContenthash: encodeIpnsContenthash(assignment.ipnsName),
     commitment: plan.commitment,
   };
 }
@@ -183,14 +187,24 @@ test("hosted registrar admits one exact ENS contenthash assignment and rejects c
     assert.equal(reused.status, 409);
     assert.equal(reused.body.error, "ens_assignment_reused");
 
-    observedContenthash = encodeIpnsContenthash("k2k4r8jm7tsuqhwi19ose56erp48l77uilosswcadlidi3i0qj1ohpfr");
+    observedContenthash = encodeIpnsContenthash(changedIpnsName);
     const changed = await f.post("/redeem", prepared.registrationAuth, ensService);
     assert.equal(changed.status, 409);
     assert.equal(changed.body.error, "ens_contenthash_changed");
     assert.equal(f.state.sendCount, 0);
 
     const outageReader = readerDouble({ now: () => f.state.clock, contenthash: () => expected, fail: true }).reader;
-    const outage = await f.post("/prepare", { ...selected.body, ensVerification: proof }, createHostedEnrollmentService({ ...ensRuntime, ens: { ...ensRuntime.ens, reader: outageReader } }));
+    const freshOutage = await f.permissionless();
+    const outageProof = await proofFor({
+      body: freshOutage.body,
+      registrar: f.policy.registrar,
+      registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock,
+      trust: keys.trust,
+      privateKey: keys.privateKey,
+      ensName: "outage-pilot.eth",
+    });
+    const outage = await f.post("/prepare", { ...freshOutage.body, ensVerification: outageProof }, createHostedEnrollmentService({ ...ensRuntime, ens: { ...ensRuntime.ens, reader: outageReader } }));
     assert.equal(outage.status, 503);
     assert.equal(outage.body.error, "ens_chain_unavailable");
 
@@ -303,6 +317,130 @@ test("packaged hosted factory emits ENS configuration and preserves legacy prepa
       actorBoundary: "the packaged worker used a local JSON-RPC ENS double through the real Miniflare outbound transport; no public chain read, deployment, migration of an existing database, or transaction broadcast occurred",
     };
     const file = join(artifactDirectory, "hosted-ens-package-proof.json");
+    await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
+    t.diagnostic(file);
+  } finally {
+    await f.close();
+  }
+});
+
+test("ENS prepare retry preserves the original while uniqueness conflicts leave no usable preparation", async (t) => {
+  const f = await hostedFixture();
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "hosted-ens-retry-"));
+  try {
+    const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName);
+    let observedContenthash = expected, observedBlock = 12345678n;
+    const double = readerDouble({
+      now: () => f.state.clock,
+      contenthash: () => observedContenthash,
+      blockNumber: () => observedBlock,
+    });
+    const service = createHostedEnrollmentService({
+      ...f.runtime,
+      ens: {
+        config: {
+          registry,
+          chainId: 1,
+          assignmentTrust: keys.trust,
+          maxAssignmentAgeSeconds: 3600,
+          maxBlockAgeSeconds: 300,
+        },
+        reader: double.reader,
+      },
+    });
+    const selected = await f.permissionless();
+    const proof = await proofFor({
+      body: selected.body,
+      registrar: f.policy.registrar,
+      registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock,
+      trust: keys.trust,
+      privateKey: keys.privateKey,
+    });
+    const prepared = await f.prepare({ body: { ...selected.body, ensVerification: proof } }, f.accounts.controller, service);
+    const beforeRows = await f.db.prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?").bind(prepared.e.id).all();
+    assert.equal(beforeRows.results.length, 1);
+    const originalProof = beforeRows.results[0] as { request: string; observation: string; ipns_name: string };
+    assert.equal(originalProof.ipns_name, ipnsName);
+    assert.equal(originalProof.request, canonical(proof));
+    const readsAfterFirstPrepare = double.calls.length;
+
+    f.state.clock += 120;
+    observedBlock += 17n;
+    const repeated = await f.post("/prepare", { ...selected.body, ensVerification: proof }, service);
+    assert.equal(repeated.status, 200, JSON.stringify(repeated));
+    assert.equal(repeated.body.enrollmentId, prepared.e.id);
+    assert.equal(repeated.body.expiresAt, prepared.e.expiresAt);
+    assert.equal(double.calls.length, readsAfterFirstPrepare);
+    const readsImmediatelyAfterRepeat = double.calls.length;
+    const afterRepeat = await f.db.prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?").bind(prepared.e.id).all();
+    assert.equal(afterRepeat.results.length, 1);
+    assert.deepEqual(afterRepeat.results[0], beforeRows.results[0]);
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_preparations").all()).results.length, 1);
+
+    const conflictingInput = await f.permissionless();
+    const conflictingProof = await proofFor({
+      body: conflictingInput.body,
+      registrar: f.policy.registrar,
+      registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock,
+      trust: keys.trust,
+      privateKey: keys.privateKey,
+      ensName: "same-ipns-pilot.eth",
+      generation: 2,
+    });
+    const conflicting = await f.post("/prepare", { ...conflictingInput.body, ensVerification: conflictingProof }, service);
+    assert.equal(conflicting.status, 409);
+    assert.equal(conflicting.body.error, "ens_ipns_reused");
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_preparations").all()).results.length, 1);
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_ens_proofs").all()).results.length, 1);
+
+    const legacyInput = await f.permissionless();
+    const legacy = await f.post("/prepare", legacyInput.body, service);
+    assert.equal(legacy.status, 200, JSON.stringify(legacy));
+    const legacyUpgradeProof = await proofFor({
+      body: legacyInput.body,
+      registrar: f.policy.registrar,
+      registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock,
+      trust: keys.trust,
+      privateKey: keys.privateKey,
+      ensName: "legacy-upgrade-pilot.eth",
+      generation: 3,
+      ipnsName: changedIpnsName,
+    });
+    const legacyUpgrade = await f.post("/prepare", { ...legacyInput.body, ensVerification: legacyUpgradeProof }, service);
+    assert.equal(legacyUpgrade.status, 409);
+    assert.equal(legacyUpgrade.body.error, "invite_preparation_conflict");
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_preparations").all()).results.length, 2);
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_ens_proofs").all()).results.length, 1);
+
+    observedContenthash = encodeIpnsContenthash(changedIpnsName);
+    const changed = await f.post("/redeem", prepared.registrationAuth, service);
+    assert.equal(changed.status, 409);
+    assert.equal(changed.body.error, "ens_contenthash_changed");
+    assert.equal(f.state.sendCount, 0);
+
+    const artifact = {
+      scope: "ENS prepare retry consistency, canonical IPNS uniqueness, and verify-before-live-redeem",
+      repeatedEnrollmentId: repeated.body.enrollmentId,
+      originalEnrollmentId: prepared.e.id,
+      originalExpiresAt: prepared.e.expiresAt,
+      repeatedExpiresAt: repeated.body.expiresAt,
+      chainReadsAfterFirstPrepare: readsAfterFirstPrepare,
+      chainReadsAfterRepeat: readsImmediatelyAfterRepeat,
+      chainReadsAtEnd: double.calls.length,
+      ipnsConflictError: conflicting.body.error,
+      legacyUpgradeError: legacyUpgrade.body.error,
+      changedReadbackError: changed.body.error,
+      preparationRows: (await f.db.prepare("SELECT * FROM hosted_preparations").all()).results.length,
+      proofRows: (await f.db.prepare("SELECT * FROM hosted_ens_proofs").all()).results.length,
+      storedIpnsName: originalProof.ipns_name,
+      transactionBroadcasts: f.state.sendCount,
+      liveEnsReadPerformed: false,
+      actorBoundary: "local ENS reader double only; no exploit probe, key use beyond disposable fixture signing, deployment, public chain read, or transaction broadcast",
+    };
+    const file = join(artifactDirectory, "hosted-ens-retry-proof.json");
     await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
     t.diagnostic(file);
   } finally {

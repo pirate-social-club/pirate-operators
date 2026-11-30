@@ -45,9 +45,11 @@ import {
   savePreparation,
   saveEnsPreparation,
   loadEnsProof,
+  loadPreparation,
 } from "../packages/community/hosted-enrollment-store.ts";
 import {
   parseHostedEnsObservation,
+  validateHostedEnsRequest,
   verifyHostedEnsRequest,
 } from "./hosted-ens-verification.ts";
 import {
@@ -350,21 +352,20 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "configuration_pin_unavailable",
           503,
         );
-        let ensProof: Awaited<ReturnType<typeof verifyHostedEnsRequest>> | undefined;
+        let ensValidation: Awaited<ReturnType<typeof validateHostedEnsRequest>> | undefined;
         if (Object.hasOwn(body, "ensVerification")) {
           insist(r.ens, "ens_verification_unavailable", 503);
-          ensProof = await verifyHostedEnsRequest({
+          ensValidation = await validateHostedEnsRequest({
             value: body.ensVerification,
-            reader: r.ens.reader,
             config: r.ens.config,
             now,
           });
           insist(
-            ensProof.request.commitment === plan.commitment &&
-              ensProof.request.installationId === plan.config.installationId &&
-              ensProof.request.communityId === plan.config.communityId &&
-              ensProof.request.controller === plan.config.controller &&
-              ensProof.request.origin === plan.config.app.origin,
+            ensValidation.request.commitment === plan.commitment &&
+              ensValidation.request.installationId === plan.config.installationId &&
+              ensValidation.request.communityId === plan.config.communityId &&
+              ensValidation.request.controller === plan.config.controller &&
+              ensValidation.request.origin === plan.config.app.origin,
             "ens_plan_binding_mismatch",
             409,
           );
@@ -375,7 +376,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
               plan: plan.commitment,
               policy: ph,
               notice: r.policy.noticeSha256,
-              ...(ensProof ? { ensVerification: ensProof.request } : {}),
+              ...(ensValidation ? { ensVerification: ensValidation.request } : {}),
             }),
           );
         const candidate: Enrollment = {
@@ -395,14 +396,39 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           noticeSha256: r.policy.noticeSha256,
           plan,
         };
-        const e = ensProof
-          ? await saveEnsPreparation(r.db, candidate, requestHash, r.policy, {
+        let e: Enrollment;
+        if (ensValidation) {
+          const original = await loadPreparation(r.db, candidate.id);
+          if (original) {
+            insist(original.requestHash === requestHash, "invite_preparation_conflict", 409);
+            const proof = await loadEnsProof(r.db, candidate.id);
+            insist(
+              proof && proof.node === ensValidation.request.node &&
+                proof.assignment_digest === ensValidation.request.assignmentDigest &&
+                proof.ipns_name === ensValidation.request.ipnsName &&
+                proof.request === canonical(ensValidation.request),
+              "ens_original_changed",
+              503,
+            );
+            e = original.enrollment;
+          } else {
+            const ensProof = await verifyHostedEnsRequest({
+              value: body.ensVerification,
+              reader: r.ens!.reader,
+              config: r.ens!.config,
+              now,
+            });
+            e = await saveEnsPreparation(r.db, candidate, requestHash, r.policy, {
               node: ensProof.request.node,
               assignmentDigest: ensProof.request.assignmentDigest,
+              ipnsName: ensProof.request.ipnsName,
               request: canonical(ensProof.request),
               observation: canonical(ensProof.observation),
-            })
-          : await savePreparation(r.db, candidate, requestHash, r.policy);
+            });
+          }
+        } else {
+          e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        }
         insist(e.expiresAt > r.now(), "enrollment_inactive", 409);
         return hostedResponse({
           schema: e.schema,

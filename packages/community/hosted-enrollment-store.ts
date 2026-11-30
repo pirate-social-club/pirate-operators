@@ -1,4 +1,4 @@
-import { canonical, exact, hashText, insist, object, token } from "./common.ts";
+import { canonical, CommunityError, exact, hashText, insist, object, token } from "./common.ts";
 import { sharedBytes32 } from "./shared-identity.ts";
 import {
   configureBudget,
@@ -22,7 +22,7 @@ import type { Hex } from "viem";
 // SHA-256 of canonical ordered sqlite_master name/type/normalized SQL, generated
 // from the exact unapplied schema. Runtime never repairs or initializes a DB.
 export const HOSTED_SCHEMA_SHA256 =
-  "0x79e95d532efdb4a7b60d3b8942bfbb97ab36309875cfa5361562304f7577f275";
+  "0xd9bb8398f8f518b6f8869fa3299b2b13257a83c72c96a30463f55f9851cc40b4";
 /** Private package context; never part of policy or an HTTP/signature envelope. */
 export interface HostedSchemaContext {
   readonly schema: "pirate.hosted-schema-alchemy/1";
@@ -234,6 +234,7 @@ export interface StoredEnsProof {
   preparation_id: string;
   node: string;
   assignment_digest: string;
+  ipns_name: string;
   request: string;
   observation: string;
 }
@@ -243,48 +244,82 @@ export async function loadEnsProof(db: D1Database, id: Hex) {
     .bind(sharedBytes32(id))
     .first<StoredEnsProof>() ?? null;
 }
+export async function loadPreparation(db: D1Database, id: Hex) {
+  const row = await db
+    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
+    .bind(sharedBytes32(id))
+    .first<{ request_hash: string; body: string }>();
+  if (!row) return null;
+  return { enrollment: parseEnrollment(JSON.parse(row.body)), requestHash: sharedBytes32(row.request_hash) };
+}
+function ensReuseError(row: StoredEnsProof, proof: { node: Hex; assignmentDigest: Hex; ipnsName: string }) {
+  if (row.assignment_digest === proof.assignmentDigest) return new CommunityError("ens_assignment_reused", 409);
+  if (row.ipns_name === proof.ipnsName) return new CommunityError("ens_ipns_reused", 409);
+  return new CommunityError("ens_name_reused", 409);
+}
+function sameEnsOriginal(
+  saved: StoredEnsProof,
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string; request: string },
+) {
+  return saved.node === proof.node && saved.assignment_digest === proof.assignmentDigest &&
+    saved.ipns_name === proof.ipnsName && saved.request === proof.request;
+}
+async function conflictingEnsProof(
+  db: D1Database,
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string },
+) {
+  return await db
+    .prepare("SELECT * FROM hosted_ens_proofs WHERE node=? OR assignment_digest=? OR ipns_name=? ORDER BY preparation_id LIMIT 1")
+    .bind(proof.node, proof.assignmentDigest, proof.ipnsName)
+    .first<StoredEnsProof>() ?? null;
+}
 export async function saveEnsPreparation(
   db: D1Database,
   e: Enrollment,
   requestHash: Hex,
   p: HostedPolicy,
-  proof: { node: Hex; assignmentDigest: Hex; request: string; observation: string },
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string; request: string; observation: string },
 ) {
-  const existing = await db
-    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
-    .bind(e.id)
-    .first<{ request_hash: string; body: string }>();
-  if (existing) insist(existing.request_hash === requestHash, "invite_preparation_conflict", 409);
-  const body = canonical(enrollmentDocument(e));
-  await db.batch([
-    db.prepare(
-      "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
-    ).bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p))),
-    db.prepare(
-      "INSERT INTO hosted_ens_proofs(preparation_id,node,assignment_digest,request,observation) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
-    ).bind(e.id, proof.node, proof.assignmentDigest, proof.request, proof.observation),
-  ]);
-  const row = await db
-    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
-    .bind(e.id)
-    .first<{ request_hash: string; body: string }>();
-  insist(row?.request_hash === requestHash, "invite_preparation_conflict", 409);
-  const saved = await loadEnsProof(db, e.id);
-  if (!saved) {
-    const conflict = await db
-      .prepare("SELECT preparation_id FROM hosted_ens_proofs WHERE node=? OR assignment_digest=? LIMIT 1")
-      .bind(proof.node, proof.assignmentDigest)
-      .first<{ preparation_id: string }>();
-    insist(!conflict, "ens_assignment_reused", 409);
-    insist(false, "ens_proof_unavailable", 503);
+  const existing = await loadPreparation(db, e.id);
+  if (existing) {
+    insist(existing.requestHash === requestHash, "invite_preparation_conflict", 409);
+    const saved = await loadEnsProof(db, e.id);
+    insist(saved, "ens_proof_unavailable", 503);
+    insist(sameEnsOriginal(saved, proof), "ens_original_changed", 503);
+    return existing.enrollment;
   }
-  insist(
-    saved.node === proof.node && saved.assignment_digest === proof.assignmentDigest &&
-      saved.request === proof.request && saved.observation === proof.observation,
-    "ens_assignment_reused",
-    409,
-  );
-  return parseEnrollment(JSON.parse(row.body));
+  const conflict = await conflictingEnsProof(db, proof);
+  if (conflict) throw ensReuseError(conflict, proof);
+  const body = canonical(enrollmentDocument(e));
+  try {
+    await db.batch([
+      db.prepare(
+        "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?)",
+      ).bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p))),
+      db.prepare(
+        "INSERT INTO hosted_ens_proofs(preparation_id,node,assignment_digest,ipns_name,request,observation) VALUES(?,?,?,?,?,?)",
+      ).bind(e.id, proof.node, proof.assignmentDigest, proof.ipnsName, proof.request, proof.observation),
+    ]);
+  } catch (error) {
+    // A racing identical request may have committed after the precheck. Recover
+    // that exact original; a different winner is a conflict and neither batch
+    // leaves a usable new preparation because D1 batch failure is atomic.
+    const row = await loadPreparation(db, e.id);
+    if (row) {
+      insist(row.requestHash === requestHash, "invite_preparation_conflict", 409);
+      const saved = await loadEnsProof(db, e.id);
+      insist(saved && sameEnsOriginal(saved, proof), "ens_original_changed", 503);
+      return row.enrollment;
+    }
+    const winner = await conflictingEnsProof(db, proof);
+    if (winner) throw ensReuseError(winner, proof);
+    throw error;
+  }
+  const row = await loadPreparation(db, e.id);
+  insist(row?.requestHash === requestHash, "invite_preparation_conflict", 409);
+  const saved = await loadEnsProof(db, e.id);
+  insist(saved && sameEnsOriginal(saved, proof) && saved.observation === proof.observation, "ens_proof_unavailable", 503);
+  return row.enrollment;
 }
 export function activeCondition(e: Enrollment, now: number) {
   if (e.inviteId === null)
