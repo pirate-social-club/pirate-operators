@@ -2,7 +2,7 @@
 
 ## Community address requirements
 
-On November 30 the workspace owner set three fresh-install cases. An operator can supply a Web2 domain, only a Handshake TLD, or only an ENS name. The HNS and ENS cases must complete without asking the operator to acquire, configure or prove control of a Web2 domain. This supersedes Web2-first onboarding as the product finish line.
+On November 30 the workspace owner set three fresh-install cases. An operator can supply a Web2 domain, only a Handshake TLD, or only an ENS name. The HNS and ENS cases must complete without asking the operator to acquire, configure or prove control of a Web2 domain. For the first operator release, qualify one complete path that works without a custom Web2 domain. Add the other as it passes the same installed checks. The ordinary HTTPS pilot can qualify shared installation and publication work.
 
 The current Wizard and registrar implement the Web2 pilot described below. Keep that path available while defining the interactive origin for the other two cases. A service-issued HTTPS hostname is one option under review. Record who operates that service, which origin receives the sign-in and API requests, and how the registrar binds the operator, installation and chosen name. Preserve host-bound sessions and original-operation recovery.
 

@@ -2,7 +2,7 @@
 
 Pirate operators is the standalone, pre-launch implementation of independently operated Pirate communities. It contains the Solid community client, Linux/Web2 installation path, Worker services, MegaETH testnet contracts, publication pipeline, and local acceptance harness.
 
-An operator must be able to start a community with a Web2 domain, a Handshake TLD alone, or an ENS (.eth) name alone. The HNS and ENS paths must work without the operator supplying a Web2 domain. The interactive origin and its proof for those paths are open design decisions. See the [community address requirements and delivery plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
+An operator must be able to start a community with a Web2 domain, a Handshake TLD alone, or an ENS (.eth) name alone. The HNS and ENS paths must work without the operator supplying a Web2 domain. The first operator release can qualify either HNS-only or ENS-only setup and add the other after its installed checks pass. The interactive origin and its proof for these paths are open design decisions. See the [community address requirements and delivery plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
 
 The current Linux Wizard implements the ordinary HTTPS pilot. Its next installed milestone is a fresh operator publishing a song through the community’s Filebase account and a signed-out listener playing that song before and after restart. The expanded journey includes Study, Karaoke, Dance and rewards. Spaces remain deferred.
 
