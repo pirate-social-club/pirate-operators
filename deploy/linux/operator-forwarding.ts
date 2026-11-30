@@ -20,10 +20,10 @@ const destinationPattern =
 
 export function sshForwardingHint(
   port: number,
-  env: Pick<
+  env: Partial<Pick<
     NodeJS.ProcessEnv,
     "SSH_CONNECTION" | "USER" | "LOGNAME" | "PIRATE_SSH_DESTINATION" | "PIRATE_SSH_PORT"
-  >,
+  >>,
 ): ForwardingHint {
   assertPort(port);
   const url = `http://127.0.0.1:${port}`;

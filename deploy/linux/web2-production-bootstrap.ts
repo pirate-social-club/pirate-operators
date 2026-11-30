@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { request as httpsRequest } from "node:https";
 import { dirname, join } from "node:path";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createPublicClient, http } from "viem";
 import { canonical } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -15,7 +15,7 @@ import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { Web2SetupInputs } from "../../apps/community-wizard/server/web2-setup.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
-import { privateFile } from "./backend-state.ts";
+import { privateDirectory, privateFile } from "./backend-state.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
@@ -199,7 +199,11 @@ export async function createProductionWeb2BootstrapInputs(
         signAdmission: (body) => signDynamic("host-admission", body, body.generation),
         signProfile: (body, generation) => signDynamic("install-plan", body, generation) },
       async createWizard(input) {
-        const dns = await createWeb2DnsSetup({ directory: join(input.directory, "dns-journal"), serverIpv4: cfg.dns.serverIpv4,
+        await privateDirectory(input.directory);
+        const dnsDirectory = join(input.directory, "dns-journal");
+        await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
+        await privateDirectory(dnsDirectory);
+        const dns = await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: cfg.dns.serverIpv4,
           ...(proofSeam.dnsResolver ? { resolver: proofSeam.dnsResolver } : {}) });
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,
           keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration, installationId: cfg.installationId,
@@ -234,7 +238,7 @@ export async function createProductionWeb2BootstrapInputs(
   }
 }
 
-assert(process.argv[2]?.startsWith("/"), "installed_web2_service_configuration_required");
 export async function createWeb2BootstrapInputs(): Promise<Web2BootstrapInputs> {
+  assert(process.argv[2]?.startsWith("/"), "installed_web2_service_configuration_required");
   return createProductionWeb2BootstrapInputs(join(dirname(process.argv[2]!), "service-secrets/backend.json"));
 }
