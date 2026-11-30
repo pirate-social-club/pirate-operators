@@ -181,7 +181,7 @@ export async function verifyHostedInstallation(
     response = await transport(url.toString(), {
       method: "GET",
       cache: "no-store",
-      redirect: "error",
+      redirect: "manual",
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });

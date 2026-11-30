@@ -33,7 +33,7 @@ test("packaged registration and initial topup retain exact originals through key
     assert(f.worker);
     const p = await f.prepare(await f.invite());
     f.state.dropSend = 1;
-    assert.equal((await f.post("/redeem", p.auth)).status, 200);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
     const original = (await allOperations(f.db, p.e.id))[0]!;
     assert(original.raw && original.tx_hash);
     assert.equal(keccak256(original.raw), original.tx_hash);
@@ -75,16 +75,16 @@ test("packaged effect keys are lazy and missing or wrong roles cannot replace re
     await f.worker.restart({ registrar: null, funder: null });
     const p = await f.prepare(await f.invite());
     assert.equal((await f.post("/status", p.auth)).status, 200);
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     const before = await allOperations(f.db, p.e.id);
     assert.equal(before.length, 1); assert.equal(before[0]!.raw, null);
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart({ registrar: `0x${"01".repeat(32)}`, funder: null });
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     assert.deepEqual(await allOperations(f.db, p.e.id), before);
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart();
-    assert.equal((await f.post("/redeem", p.auth)).status, 200);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
     assert.equal((await allOperations(f.db, p.e.id))[0]!.nonce, before[0]!.nonce);
     await f.worker.evidence("lazy-role-refusals", { preservedNonce: before[0]!.nonce, sends: f.state.sendCount });
   } finally { await f.close(); }
@@ -194,7 +194,7 @@ test("D1 rejects protected metadata mutation while packaged originals and counte
   try {
     assert(f.worker); await f.worker.restart({ registrar: null, funder: null });
     const i = await f.invite(), p = await f.prepare(i);
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     const original = await allOperations(f.db, p.e.id),
       schema = (await f.db.prepare("SELECT name,type,sql FROM sqlite_master ORDER BY name").all()).results,
       budgets = (await f.db.prepare("SELECT * FROM spending_budgets ORDER BY scope,period,asset").all()).results;
