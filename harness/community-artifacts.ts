@@ -130,7 +130,7 @@ export async function buildCommunityArtifacts(options: CommunityArtifactOptions)
   const clientSources = await communityClientInventory(root);
   const migrations = communityMigrations(
     await readdir(join(root, "apps/community-wizard/infra/migrations")),
-    options.migrations,
+    { ...options.migrations, guestStudy: options.target === "linux" },
   );
   const names = await artifactFiles(assetsRoot);
   insist(names.includes("index.html"), "community_artifact_entry_missing", 409);

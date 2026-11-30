@@ -1,4 +1,4 @@
-import { createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
 import { formatEther, type TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import {createWeb2MossWindow} from "./web2-moss-window.ts";
@@ -94,6 +94,16 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state());
   });
+  // A reload can capture an in-flight operation. Refresh that snapshot without
+  // replaying the operation so navigation unlocks when the server settles.
+  createEffect(
+    () => view()?.busy === true,
+    (serverBusy) => {
+      if (!serverBusy) return;
+      const timer = setInterval(() => void perform(() => api.state(), true), 750);
+      return () => clearInterval(timer);
+    },
+  );
   // The first authoritative snapshot derives where an interrupted or restarted
   // session resumes: the earliest incomplete required step. Afterwards the
   // operator owns navigation; enrollment then pins content to the continuation.

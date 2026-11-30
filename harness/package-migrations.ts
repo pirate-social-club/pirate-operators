@@ -9,6 +9,7 @@ export const COMMUNITY_MEDIA_MIGRATION = "0015_community_media.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
+export const GUEST_STUDY_MIGRATION = "0023_guest_study.sql";
 export const LEARNING_AUTHORITY_MIGRATION = "0018_learning_authority.sql";
 export const REWARD_CLOSURE_MIGRATION = "0014_reward_closure_snapshots.sql";
 export const OWNER_PUBLISHING_MIGRATION = "0012_owner_budget_windows.sql";
@@ -18,6 +19,8 @@ export const LEARNING_AUTHORIZATION_MIGRATION =
  * Migrations a community package applies. Rewards, owner publishing and the
  * V4 sign-in authorization are opt-in, in that deployed order: V4 appends
  * after 0012, so it requires owner publishing, which requires rewards.
+ * Linux packages select guest bearer storage for the pilot. Hosted profiles
+ * retain their existing migration history until a hosted rollout is reviewed.
  */
 export function communityMigrations(
   names: string[],
@@ -32,6 +35,7 @@ export function communityMigrations(
     dance?: boolean;
     /** Fresh private stores, independent of V4 login/public result authority. */
     privateDance?: boolean;
+    guestStudy?: boolean;
   },
 ) {
   insist(
@@ -81,6 +85,7 @@ export function communityMigrations(
         selected.privateDance,
     )
     .filter((p) => p !== DANCE_PRIVATE_MIGRATION || selected.privateDance)
+    .filter((p) => p !== GUEST_STUDY_MIGRATION || selected.guestStudy)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,

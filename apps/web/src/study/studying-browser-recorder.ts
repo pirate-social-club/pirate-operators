@@ -13,6 +13,24 @@ const CONTENT_TYPES: readonly SupportedContentType[] = [
 const MAX_DURATION_MS = 60_000;
 const MAX_CAPTURE_BYTES = 524_288;
 
+/** Browser capability check only: no user-agent inference and no microphone prompt. */
+export function studyingBrowserRecordingSupported(): boolean {
+  try {
+    const mediaDevices = globalThis.navigator?.mediaDevices as
+      | MediaDevices
+      | undefined;
+    return Boolean(
+      typeof mediaDevices?.getUserMedia === "function" &&
+        typeof MediaRecorder !== "undefined" &&
+        CONTENT_TYPES.some((candidate) =>
+          MediaRecorder.isTypeSupported(candidate),
+        ),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function recordingContentType(recorder: MediaRecorder): SupportedContentType {
   const normalized = recorder.mimeType.split(";", 1)[0]?.toLowerCase();
   const supported = CONTENT_TYPES.find((candidate) => candidate === normalized);

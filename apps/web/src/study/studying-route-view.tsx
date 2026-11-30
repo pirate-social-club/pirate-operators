@@ -57,6 +57,8 @@ export interface StudyingRouteViewProps {
   client: StudyingClient;
   /** Mic seam. Absent recorder => the say-it-back card explains it cannot record. */
   recorder?: StudyingRecorder;
+  /** Plain host guidance shown on spoken cards when capture is unavailable. */
+  recordingGuidance?: string;
   onExit?: () => void;
   onKaraoke?: () => void;
   onStudyAgain?: () => void;
@@ -384,7 +386,9 @@ function LoadedStudyingLesson(
         surface: {
           ...latest,
           phase: "idle" as const,
-          submitError: "Voice recording is not available in this browser.",
+          submitError:
+            props.recordingGuidance ??
+            "Voice recording is not available in this browser.",
         },
       }));
       return;
@@ -592,6 +596,7 @@ function LoadedStudyingLesson(
                 onOptionSelect={handleOptionSelect}
                 onPrimaryAction={handlePrimaryAction}
                 onStudyAgain={props.onStudyAgain}
+                recordingGuidance={props.recordingGuidance}
                 rewardLabel={props.payload.reward_label}
                 rewardSlot={
                   <>

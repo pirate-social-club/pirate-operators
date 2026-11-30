@@ -22,7 +22,7 @@ export default {
       if (index < saved.length) {
         const row = saved[index];
         if (row.ordinal !== index + 1 || row.name !== migration.name || row.sha256 !== migration.sha256 ||
-          row.release_sha256 !== plan.releaseSha256) throw new Error('Migration ledger changed');
+          !/^[a-f0-9]{64}$/.test(row.release_sha256)) throw new Error('Migration ledger changed');
         continue;
       }
       await env.DB.batch([

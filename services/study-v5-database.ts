@@ -1,14 +1,18 @@
 import type { DanceFence } from "../packages/dance/contracts.ts";
-import type { DancePrivateRequestSession } from "./dance-private-session.ts";
 import { StudyError } from "../packages/study/contracts.ts";
 
 /** Reuse the actual request session's accepting predicates. Prefixing the real
  * D1 batch with a failing expression aborts that same transaction on authority
  * loss. No guard schema, public permission or command/nonce is introduced.
  * Prepared statements/results/CAS metadata remain those of the native engine. */
+export interface StudyV5AuthoritySession {
+  readonly fences: readonly DanceFence[];
+  check(): Promise<void>;
+}
+
 export function studyV5Database(
   db: D1Database,
-  session: DancePrivateRequestSession,
+  session: StudyV5AuthoritySession,
   checkRuntime: () => void,
   sourceFences: () => readonly DanceFence[] = () => [],
 ): D1Database {
