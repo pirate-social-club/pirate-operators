@@ -131,7 +131,7 @@ export async function verifyHostedEnsRequest(input: {
   });
   let resolver: Address;
   try {
-    resolver = address(resolverValue);
+    resolver = address(String(resolverValue).toLowerCase());
   } catch {
     throw new CommunityError("ens_resolver_unanswered", 409);
   }

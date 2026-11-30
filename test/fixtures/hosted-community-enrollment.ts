@@ -18,6 +18,7 @@ import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare
 import {
   createPublicClient,
   createWalletClient,
+  encodeAbiParameters,
   http,
   keccak256,
   type Abi,
@@ -147,7 +148,21 @@ function compile() {
   );
   return artifacts;
 }
-export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean } = {}) {
+export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: {
+  packaged?: boolean;
+  chainId?: 31337 | 6343;
+  lowFeeQuote?: boolean;
+  ens?: {
+    registry?: Address;
+    chainId?: number;
+    assignmentTrust: { keyId: string; spki: string };
+    maxAssignmentAgeSeconds?: number;
+    maxBlockAgeSeconds?: number;
+    resolver?: Address;
+    contenthash: Hex;
+    supported?: boolean;
+  };
+} = {}) {
   const chainId = options.chainId ?? 31337,
     // Explicit compatible fees keep the chain's real EIP-1559 validation active
     // under the opt-in low-fee quote; viem's oracle-derived tip would exceed the
@@ -235,6 +250,11 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       funderSignatures: 0,
       failRpc: false,
       beforeSend: undefined as (() => Promise<void>) | undefined,
+      ensCalls: [] as string[],
+      ensResolver: options.ens?.resolver ?? ("0x000000000000000000000000000000000000beef" as Address),
+      ensContenthash: options.ens?.contenthash ?? "0x" as Hex,
+      ensSupported: options.ens?.supported ?? true,
+      ensFail: false,
     };
   // A real HTTP transport proxy may lose a response only after the actual RPC
   // processed it. It does not fabricate chain methods or successful receipts.
@@ -254,7 +274,57 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       return;
     }
     const body = Buffer.concat(chunks),
-      parsed = JSON.parse(body.toString()) as { method?: string };
+      parsed = JSON.parse(body.toString()) as { method?: string; params?: unknown[]; id?: unknown };
+    if (req.url === "/ens-rpc") {
+      const reply = (result: unknown) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, result }));
+      };
+      state.ensCalls.push(String(parsed.method));
+      if (state.ensFail) {
+        res.writeHead(503);
+        res.end("fixture ENS RPC unavailable");
+        return;
+      }
+      if (parsed.method === "eth_chainId") {
+        reply(`0x${(options.ens?.chainId ?? 1).toString(16)}`);
+        return;
+      }
+      if (parsed.method === "eth_getBlockByNumber") {
+        const number = 12345678n, zeroHash = `0x${"0".repeat(64)}`;
+        reply({
+          baseFeePerGas: "0x1", blobGasUsed: "0x0", difficulty: "0x0", excessBlobGas: "0x0", extraData: "0x",
+          gasLimit: "0x1c9c380", gasUsed: "0x0", hash: `0x${"ab".repeat(32)}`, logsBloom: `0x${"00".repeat(256)}`,
+          miner: "0x0000000000000000000000000000000000000000", mixHash: zeroHash, nonce: "0x0000000000000000",
+          number: `0x${number.toString(16)}`, parentHash: zeroHash, receiptsRoot: zeroHash, sha3Uncles: zeroHash,
+          size: "0x1", stateRoot: zeroHash, timestamp: `0x${Math.floor(state.clock).toString(16)}`, totalDifficulty: "0x0",
+          transactions: [], transactionsRoot: zeroHash, uncles: [], withdrawals: [], withdrawalsRoot: zeroHash,
+        });
+        return;
+      }
+      if (parsed.method === "eth_call") {
+        const call = object((parsed.params as unknown[])[0]), data = String(call.data), selector = data.slice(0, 10).toLowerCase();
+        state.ensCalls.push(`eth_call:${selector}`);
+        if (selector === "0x0178b8bf") {
+          reply(encodeAbiParameters([{ type: "address" }], [state.ensResolver]));
+          return;
+        }
+        if (selector === "0x01ffc9a7") {
+          reply(encodeAbiParameters([{ type: "bool" }], [state.ensSupported]));
+          return;
+        }
+        if (selector === "0xbc1c58d1") {
+          reply(encodeAbiParameters([{ type: "bytes" }], [state.ensContenthash]));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: -32601, message: "unsupported fixture ENS call" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: -32601, message: "unsupported fixture ENS method" } }));
+      return;
+    }
     if (
       parsed.method === "eth_sendRawTransaction" &&
       state.dropBeforeSend > 0
@@ -411,7 +481,15 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     const evidenceDirectory = await mkdtemp(join(process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ?? tmpdir(), "hosted-fixture-"));
     const evidence = async (label: string, value: unknown) => writeFile(join(evidenceDirectory, label + ".json"), JSON.stringify(value, null, 2), { mode: 0o600 });
     const packageInput = { identity: { prefix: "pirate-hosted-local-fixture", packageProfile: "hosted-enrollment" as const, planId: publicId(),
-      state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/" };
+      state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/",
+      ...(options.ens ? { ens: {
+        registry: options.ens.registry ?? ("0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" as Address),
+        chainId: options.ens.chainId ?? 1,
+        rpcUrl: proxyUrl + "/ens-rpc",
+        assignmentTrust: options.ens.assignmentTrust,
+        maxAssignmentAgeSeconds: options.ens.maxAssignmentAgeSeconds ?? 3600,
+        maxBlockAgeSeconds: options.ens.maxBlockAgeSeconds ?? 300,
+      } } : {}) };
     const pkg = options.packaged ? await hostedCommunityPackage(packageInput, await ownedManagedPackageDependencies()) : undefined;
     const packageDirectory = pkg ? await mkdtemp(join(tmpdir(), "hosted-worker-package-")) : undefined;
     const cwd = pkg ? await writeHostedCommunityPackage(packageDirectory!, pkg) : undefined;

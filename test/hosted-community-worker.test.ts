@@ -11,6 +11,7 @@ test("packaged hosted prepare reaches the real factory and installed Alchemy D1 
   const f = await hostedFixture({}, { packaged: true });
   try {
     assert(f.worker);
+    assert(!Object.hasOwn(f.worker.pkg.profile.configuration, "ens"));
     const i = await f.invite(), prepared = await f.prepare(i);
     assert.equal(prepared.e.inviteId, i.id);
     assert.equal(prepared.e.plan.profile.installationId, i.profile.installationId);

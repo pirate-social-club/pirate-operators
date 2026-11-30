@@ -244,3 +244,68 @@ test("hosted registrar admits one exact ENS contenthash assignment and rejects c
     await f.close();
   }
 });
+
+test("packaged hosted factory emits ENS configuration and preserves legacy prepare compatibility", async (t) => {
+  const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName);
+  const f = await hostedFixture({}, {
+    packaged: true,
+    ens: { assignmentTrust: keys.trust, contenthash: expected },
+  });
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "hosted-ens-package-"));
+  try {
+    assert(f.worker);
+    const configuration = f.worker.pkg.profile.configuration as Record<string, unknown> & {
+      ens?: Record<string, unknown>;
+    };
+    assert(configuration.ens, "packaged ENS configuration absent");
+    assert.equal(configuration.ens.registry, registry);
+    assert.equal(configuration.ens.chainId, 1);
+    assert.equal(configuration.ens.rpcUrl, f.proxyUrl + "/ens-rpc");
+    assert.deepEqual(configuration.ens.assignmentTrust, keys.trust);
+    assert.equal(configuration.ens.maxAssignmentAgeSeconds, 3600);
+    assert.equal(configuration.ens.maxBlockAgeSeconds, 300);
+    assert.equal((f.worker.pkg.profile.configuration as { schemaContext: unknown }).schemaContext !== undefined, true);
+
+    const selected = await f.permissionless();
+    const proof = await proofFor({
+      body: selected.body,
+      registrar: f.policy.registrar,
+      registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock,
+      trust: keys.trust,
+      privateKey: keys.privateKey,
+    });
+    const prepared = await f.prepare({ body: { ...selected.body, ensVerification: proof } }, f.accounts.controller);
+    const rows = await f.db.prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?").bind(prepared.e.id).all();
+    assert.equal(rows.results.length, 1);
+    assert(f.state.ensCalls.includes("eth_chainId"));
+    assert(f.state.ensCalls.includes("eth_call:0x0178b8bf"));
+    assert(f.state.ensCalls.includes("eth_call:0x01ffc9a7"));
+    assert(f.state.ensCalls.includes("eth_call:0xbc1c58d1"));
+
+    const legacy = await f.prepare(await f.permissionless());
+    assert.equal(legacy.e.plan.config.app.origin, "https://community.example");
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_preparations").all()).results.length, 2);
+    assert.equal((await f.db.prepare("SELECT * FROM hosted_ens_proofs").all()).results.length, 1);
+
+    const artifact = {
+      scope: "packaged hosted worker with a fresh isolated D1 and the current initial schema",
+      packageProfile: f.worker.pkg.profile.packageProfile,
+      configurationEns: configuration.ens,
+      legacyPrepareAccepted: true,
+      ensPrepareAccepted: true,
+      proofRows: 1,
+      preparationRows: 2,
+      ensRpcCalls: f.state.ensCalls,
+      migrationLedger: (await f.db.prepare("SELECT name,hash FROM __alchemy_migrations ORDER BY id").all()).results,
+      liveEnsReadPerformed: false,
+      externalD1MigrationDesigned: false,
+      actorBoundary: "the packaged worker used a local JSON-RPC ENS double through the real Miniflare outbound transport; no public chain read, deployment, migration of an existing database, or transaction broadcast occurred",
+    };
+    const file = join(artifactDirectory, "hosted-ens-package-proof.json");
+    await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
+    t.diagnostic(file);
+  } finally {
+    await f.close();
+  }
+});
