@@ -5,7 +5,7 @@ import { alias, dedupe } from "./vite.shared.ts";
 
 export default defineConfig({
   root: "src/guest-study",
-  base: "/",
+  base: "./",
   plugins: [tailwindcss(), solid()],
   resolve: { alias, dedupe },
   build: {
