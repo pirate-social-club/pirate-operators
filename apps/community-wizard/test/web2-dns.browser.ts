@@ -137,6 +137,9 @@ test("operator proves DNS control before enrollment, then saves storage with los
       },
       { times: 1 },
     );
+    const lostSaveReply = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).pathname === "/api/web2/storage-save",
+    });
     await page
       .getByRole("button", { name: "Check and save token", exact: true })
       .click();
@@ -147,8 +150,13 @@ test("operator proves DNS control before enrollment, then saves storage with los
     ).toBeVisible();
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
 
-    // A plain browser refresh resumes at the storage step and keeps the
-    // interrupted step through the retained non-secret request id.
+    // Refresh after the client sees the lost reply and the original save has
+    // finished. The retained non-secret request id must still recover it.
+    await lostSaveReply;
+    await expect.poll(async () => {
+      const state = await f.state();
+      return { generation: state.mediaStorage?.generation, busy: state.busy };
+    }).toEqual({ generation: 1, busy: false });
     await page.reload();
     await expect(
       page.getByRole("button", { name: "Check saved token", exact: true }),

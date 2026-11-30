@@ -218,6 +218,11 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     const broadcastsBeforeRegistration = f.broadcasts();
     await initiateWindow("Install reviewed community");
     expect(signedTypes.filter((type) => type === "InstallationPlan")).toHaveLength(1);
+    // Closing the signing window precedes the first install request settling.
+    await expect.poll(async () => {
+      const state = await f.state();
+      return state.installationApproved && !state.busy;
+    }).toBe(true);
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration);
     await page.reload();
     await expect(
