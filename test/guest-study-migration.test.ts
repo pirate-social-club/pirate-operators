@@ -43,7 +43,7 @@ const guestTable = async (db: D1Database) =>
     )
     .first());
 
-test("guest bearer migration is base package schema for hosted and complete Linux selections", async () => {
+test("guest bearer migration appends to Linux selections and leaves hosted history intact", async () => {
   const names = (await readdir(new URL("../" + base, import.meta.url))).sort();
   for (const selected of [
     { rewards: false, ownerPublishing: false, v4: false },
@@ -56,12 +56,16 @@ test("guest bearer migration is base package schema for hosted and complete Linu
       dance: true,
     },
   ]) {
-    const migrations = communityMigrations(names, selected);
-    assert.equal(migrations.at(-1), GUEST_STUDY_MIGRATION);
+    const baseline = communityMigrations(names, selected);
+    assert.equal(baseline.includes(GUEST_STUDY_MIGRATION), false);
     assert.equal(
-      migrations.filter((name) => name === GUEST_STUDY_MIGRATION).length,
+      names.filter((name) => name === GUEST_STUDY_MIGRATION).length,
       1,
     );
+    assert.deepEqual(communityMigrations(names, { ...selected, guestStudy: true }), [
+      ...baseline,
+      GUEST_STUDY_MIGRATION,
+    ]);
   }
 });
 

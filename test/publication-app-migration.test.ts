@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { readdir, mkdir, writeFile } from "node:fs/promises";
-import {
-  communityMigrations,
-  GUEST_STUDY_MIGRATION,
-} from "../harness/package-migrations.ts";
+import { communityMigrations } from "../harness/package-migrations.ts";
 import { authorityD1Fixture, sha } from "./learning-authority-d1-fixture.ts";
 
 async function artifact(t: TestContext, label: string, value: unknown) {
@@ -30,17 +27,15 @@ test("publication journal migration is explicit and independent of V4 authorizat
   const base = { rewards: false, ownerPublishing: false, v4: false };
   const historical = communityMigrations(names, base);
   assert.equal(historical.includes("0020_publication_consent.sql"), false);
-  assert.equal(historical.at(-2), "0019_community_profiles.sql");
-  assert.equal(historical.at(-1), GUEST_STUDY_MIGRATION);
+  assert.equal(historical.at(-1), "0019_community_profiles.sql");
   const selected = communityMigrations(names, {
     ...base,
     publicationConsent: true,
   });
   assert.deepEqual(selected, [
-    ...historical.slice(0, -1),
+    ...historical,
     "0020_publication_consent.sql",
     "0021_publication_installed_selection.sql",
-    GUEST_STUDY_MIGRATION,
   ]);
   assert.equal(selected.includes("0013_learning_authorization.sql"), false);
   assert.equal(selected.includes("0018_learning_authority.sql"), false);

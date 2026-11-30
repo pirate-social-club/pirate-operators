@@ -19,9 +19,8 @@ export const LEARNING_AUTHORIZATION_MIGRATION =
  * Migrations a community package applies. Rewards, owner publishing and the
  * V4 sign-in authorization are opt-in, in that deployed order: V4 appends
  * after 0012, so it requires owner publishing, which requires rewards.
- * Guest bearer storage is deliberately unfiltered base schema: an empty table
- * does not enable the route, while every fresh or upgraded installed database
- * has it before an operator admits the exact guest policy.
+ * Linux packages select guest bearer storage for the pilot. Hosted profiles
+ * retain their existing migration history until a hosted rollout is reviewed.
  */
 export function communityMigrations(
   names: string[],
@@ -36,6 +35,7 @@ export function communityMigrations(
     dance?: boolean;
     /** Fresh private stores, independent of V4 login/public result authority. */
     privateDance?: boolean;
+    guestStudy?: boolean;
   },
 ) {
   insist(
@@ -85,6 +85,7 @@ export function communityMigrations(
         selected.privateDance,
     )
     .filter((p) => p !== DANCE_PRIVATE_MIGRATION || selected.privateDance)
+    .filter((p) => p !== GUEST_STUDY_MIGRATION || selected.guestStudy)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,

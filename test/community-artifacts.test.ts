@@ -8,6 +8,7 @@ import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactFiles, buildCommunityArtifacts, communityBuildEnvironment, communityClientInventory } from "../harness/community-artifacts.ts";
+import { GUEST_STUDY_MIGRATION } from "../harness/package-migrations.ts";
 
 async function fixture() {
   const base = await realpath(await mkdtemp(join(tmpdir(), "community-artifacts-")));
@@ -41,6 +42,12 @@ test("portable artifacts build the real application with explicit asset fixtures
     assert.deepEqual(Object.keys(result.assets).sort(), ["entry.js", "index.html"]);
     assert.ok(result.migrations.includes("0001_setup.sql"));
     assert.ok(!result.migrations.includes("0013_learning_authorization.sql"));
+    assert.ok(!result.migrations.includes(GUEST_STUDY_MIGRATION));
+    const linux = await buildCommunityArtifacts({
+      sourceRoot: await realpath(process.cwd()), assetDirectory: f.assets,
+      migrations: migrationSelection, target: "linux",
+    });
+    assert.deepEqual(linux.migrations, [...result.migrations, GUEST_STUDY_MIGRATION]);
     assert.ok(result.sourceHashes["services/community-application.ts"]);
     assert.ok(result.sourceHashes["harness/community-artifacts.ts"]);
     assert.ok(result.sourceHashes["harness/package-migrations.ts"]);
