@@ -158,6 +158,9 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await page.getByRole("button", { name: "Replace token", exact: true }).click();
     await page.getByLabel("Filebase IPFS RPC API token").fill("token-beta");
     f.filebase.accepted.set("token-beta", 5);
+    const replaceProbesBefore = f.filebase.calls.filter(
+      (c) => c.path.includes("/pin/ls"),
+    ).length;
     await page.route(
       "**/api/web2/storage-save",
       async (route) => {
@@ -173,7 +176,11 @@ test("operator saves the media token, loses the reply, and recovers the same gen
       page.getByRole("button", { name: "Check saved token", exact: true }),
     ).toBeVisible();
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
+    // The UI can expose recovery while the intercepted request is still in
+    // flight. Count the original probe only after the replacement commits.
+    await expect.poll(async () => (await f.state()).mediaStorage?.generation).toBe(2);
     const replaceProbes = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
+    expect(replaceProbes).toBe(replaceProbesBefore + 1);
     // Reconciliation recovers the committed replacement generation and clears
     // replacement mode: the saved step renders with no further probe.
     await page.getByRole("button", { name: "Check saved token", exact: true }).click();
