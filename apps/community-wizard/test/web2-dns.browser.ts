@@ -148,11 +148,22 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
 
     // A plain browser refresh resumes at the storage step and keeps the
-    // interrupted step through the retained non-secret request id.
+    // interrupted request id. The first read can still see a busy server.
+    let sawBusySnapshot = false;
+    await page.route("**/api/web2/state", async (route) => {
+      const response = await route.fetch();
+      const snapshot = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...snapshot, view: { ...snapshot.view, busy: true } },
+      });
+      sawBusySnapshot = true;
+    }, { times: 1 });
     await page.reload();
     await expect(
       page.getByRole("button", { name: "Check saved token", exact: true }),
     ).toBeVisible();
+    expect(sawBusySnapshot).toBe(true);
     // The DNS proof survives the same refresh unchanged, read back on the hub.
     await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
     await expect(page.getByTestId("hub-web-address")).toContainText("Domain control verified");
