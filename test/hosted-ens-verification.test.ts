@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Address, Hex } from "viem";
+import { createServer } from "node:http";
+import { decodeFunctionData, encodeAbiParameters, type Address, type Hex } from "viem";
 import { signRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import {
@@ -16,7 +17,7 @@ import { wei } from "../packages/community/hosted-enrollment.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import { createHostedEnrollmentService } from "../services/hosted-community-enrollment.ts";
-import type { EnsReader, HostedEnsObservation } from "../services/hosted-ens-verification.ts";
+import { verifyHostedEnsRequest, type EnsReader, type HostedEnsObservation } from "../services/hosted-ens-verification.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 
 const ipnsName = "k2k4r8jlbiy8gw3it0ymb8l5s4ws7ddidx8hjgdgpoj3cji7m0knh7gn";
@@ -24,6 +25,29 @@ const changedIpnsName = "k2k4r8jm7tsuqhwi19ose56erp48l77uilosswcadlidi3i0qj1ohpf
 const registry = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" as Address;
 const resolver = "0x000000000000000000000000000000000000beef" as Address;
 const zero = "0x0000000000000000000000000000000000000000" as Address;
+
+const documentedMainnetUniversalResolver = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe" as Address;
+const testUniversalResolverAbi = [{
+  type: "function", name: "resolve", stateMutability: "view",
+  inputs: [{ name: "name", type: "bytes" }, { name: "data", type: "bytes" }],
+  outputs: [{ name: "data", type: "bytes" }, { name: "resolver", type: "address" }],
+}] as const;
+function assertExactUniversalResolverNodeCalldata(proof: { node: Hex }, details: Array<{ to: string; data: Hex; blockTag?: unknown }>) {
+  const call = details.find((candidate) => candidate.data.slice(0, 10).toLowerCase() === "0x9061b923");
+  assert(call, "Universal Resolver resolve calldata absent");
+  assert.equal(call.to, documentedMainnetUniversalResolver.toLowerCase());
+  const decoded = decodeFunctionData({ abi: testUniversalResolverAbi, data: call.data });
+  const [encodedName, recordCalldata] = decoded.args as [Hex, Hex];
+  assert.equal(encodedName, "0x0a70696c6f742d746573740365746800");
+  assert.equal(recordCalldata.toLowerCase(), `0xbc1c58d1${proof.node.slice(2).toLowerCase()}`);
+  return { to: call.to, encodedName, recordCalldata };
+}
+async function acceptanceArtifactDirectory(label: string) {
+  const root = process.env.ENS_UR_ACCEPTANCE_ARTIFACTS;
+  if (!root) return mkdtemp(join(tmpdir(), label));
+  await mkdir(root, { recursive: true });
+  return mkdtemp(join(root, label));
+}
 
 function ensKeys() {
   const pair = generateKeyPairSync("ed25519");
@@ -324,6 +348,93 @@ test("packaged hosted factory emits ENS configuration and preserves legacy prepa
   }
 });
 
+test("packaged worker composition verifies ENSv2 through the configured Universal Resolver and keeps absent-option legacy behavior", async (t) => {
+  const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName);
+  const universalResolverAddress = "0xce01f8eee7e479c928f8919abd53e553a36cef67" as Address;
+  const v2Resolver = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8".toLowerCase() as Address;
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "hosted-ens-ur-package-"));
+  const artifact: Record<string, unknown> = { scope: "packaged hosted worker composition with real Miniflare outbound transport", liveEnsReadPerformed: false, transactionBroadcasts: 0 };
+  // Configured v2 path: the package factory binds universalResolver into the
+  // emitted configuration, configuredHostedRuntime forwards it, and the real
+  // viem client — ccipRead explicitly disabled — resolves through the pinned
+  // Universal Resolver at the same safe block.
+  const v2 = await hostedFixture({}, {
+    packaged: true,
+    ens: {
+      assignmentTrust: keys.trust,
+      contenthash: "0x",
+      universalResolver: universalResolverAddress,
+      universalResolution: { contenthash: expected, resolver: v2Resolver },
+    },
+  });
+  try {
+    assert(v2.worker);
+    const configuration = v2.worker.pkg.profile.configuration as { ens?: Record<string, unknown> };
+    assert(configuration.ens, "packaged ENS configuration absent");
+    assert.equal(configuration.ens.universalResolver, universalResolverAddress);
+    assert.equal(configuration.ens.registry, registry);
+    artifact.configurationUniversalResolver = configuration.ens.universalResolver;
+
+    const selected = await v2.permissionless();
+    const proof = await proofFor({
+      body: selected.body, registrar: v2.policy.registrar, registrarRevision: v2.policy.registrarRevision,
+      clock: v2.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+    });
+    const prepared = await v2.prepare({ body: { ...selected.body, ensVerification: proof } }, v2.accounts.controller);
+    const rows = await v2.db.prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?").bind(prepared.e.id).all();
+    assert.equal(rows.results.length, 1);
+    const observation = JSON.parse((rows.results[0] as { observation: string }).observation) as HostedEnsObservation;
+    assert.equal(observation.resolver, v2Resolver);
+    assert.equal(observation.contenthash, expected);
+    assert.equal(observation.blockNumber, "12345678");
+    assert(v2.state.ensCalls.includes("eth_call:0x9061b923"), "universal resolver resolve call absent: " + v2.state.ensCalls.join(","));
+    assert(!v2.state.ensCalls.includes("eth_call:0x0178b8bf"), "legacy registry read used in v2 mode");
+    assert(!v2.state.ensCalls.includes("eth_call:0x01ffc9a7"), "legacy interface read used in v2 mode");
+    assert(!v2.state.ensCalls.includes("eth_call:0xbc1c58d1"), "legacy direct contenthash read used in v2 mode");
+    artifact.v2 = {
+      prepareAccepted: true,
+      observationResolver: observation.resolver,
+      observationBlockNumber: observation.blockNumber,
+      resolverHashBinding: "observation carries the UR-returned resolver, exact contenthash, pinned safe block number and hash; redemption re-verifies and strictly compares all three",
+      ensRpcCalls: v2.state.ensCalls,
+    };
+  } finally {
+    await v2.close();
+  }
+  // Absent-option compatibility: without universalResolver the same packaged
+  // composition keeps the byte legacy behavior — direct registry, interface
+  // and contenthash reads, no universal resolver call.
+  const legacy = await hostedFixture({}, {
+    packaged: true,
+    ens: { assignmentTrust: keys.trust, contenthash: expected },
+  });
+  try {
+    const configuration = legacy.worker!.pkg.profile.configuration as { ens?: Record<string, unknown> };
+    assert(configuration.ens);
+    assert.equal(Object.hasOwn(configuration.ens, "universalResolver"), false);
+    const selected = await legacy.permissionless();
+    const proof = await proofFor({
+      body: selected.body, registrar: legacy.policy.registrar, registrarRevision: legacy.policy.registrarRevision,
+      clock: legacy.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+    });
+    await legacy.prepare({ body: { ...selected.body, ensVerification: proof } }, legacy.accounts.controller);
+    assert(legacy.state.ensCalls.includes("eth_call:0x0178b8bf"), "legacy registry read absent");
+    assert(legacy.state.ensCalls.includes("eth_call:0xbc1c58d1"), "legacy direct contenthash read absent");
+    assert(!legacy.state.ensCalls.includes("eth_call:0x9061b923"), "universal resolver read used in legacy mode");
+    artifact.legacy = {
+      prepareAccepted: true,
+      configurationOmitsUniversalResolver: true,
+      ensRpcCalls: legacy.state.ensCalls,
+    };
+    artifact.actorBoundary = "two packaged workers used local JSON-RPC ENS doubles through the real Miniflare outbound transport; no public chain read, CCIP gateway, deployment, wallet, or transaction broadcast occurred";
+    const file = join(artifactDirectory, "hosted-ens-ur-package-proof.json");
+    await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
+    t.diagnostic(file);
+  } finally {
+    await legacy.close();
+  }
+});
+
 test("ENS prepare retry preserves the original while uniqueness conflicts leave no usable preparation", async (t) => {
   const f = await hostedFixture();
   const artifactDirectory = await mkdtemp(join(tmpdir(), "hosted-ens-retry-"));
@@ -446,4 +557,213 @@ test("ENS prepare retry preserves the original while uniqueness conflicts leave 
   } finally {
     await f.close();
   }
+});
+
+test("universal resolver path verifies an ENSv2-shaped name at one safe block and refuses changed contenthash", async () => {
+  const f = await hostedFixture();
+  const artifactDirectory = await mkdtemp(join(tmpdir(), "hosted-ens-ur-proof-"));
+  const artifact: Record<string, unknown> = { baseRevision: "0c95159f1c1274e05e15f40bf499cb0019a6f9de", liveEnsReadPerformed: false, transactionBroadcasts: 0 };
+  try {
+    const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName);
+    const universalResolverAddress = "0xce01f8eee7e479c928f8919abd53e553a36cef67" as Address;
+    const v2Resolver = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" as Address;
+    // An ENSv2-shaped double: the permissioned resolver exposes no standalone
+    // record getters and no legacy interface ids, so any direct v1 read throws.
+    // Resolution happens only through the pinned Universal Resolver at one safe
+    // block; a CCIP-shaped revert would surface as a thrown call error and stay
+    // fail-closed through ens_chain_unavailable.
+    const calls: string[] = [];
+    const urReader: EnsReader = {
+      async getChainId() { calls.push("chainId"); return 1; },
+      async getBlock() {
+        calls.push("block");
+        return { number: 12345678n, hash: ("0x" + "ab".repeat(32)) as Hex, timestamp: BigInt(f.state.clock) };
+      },
+      async readContract(call) {
+        calls.push(`${call.functionName}@${call.blockNumber}`);
+        if (call.functionName === "resolve") {
+          assert.equal(call.address, universalResolverAddress);
+          const [encodedName, recordCall] = call.args as [Hex, Hex];
+          assert.equal(encodedName, "0x0a70696c6f742d746573740365746800");
+          assert.equal(String(recordCall).slice(0, 10), "0xbc1c58d1");
+          return [encodeAbiParameters([{ type: "bytes" }], [expected]), v2Resolver];
+        }
+        throw Error("direct v1 getter used on an ENSv2-shaped resolver");
+      },
+    };
+    const ensRuntime = {
+      ...f.runtime,
+      ens: {
+        config: {
+          registry, universalResolver: universalResolverAddress, chainId: 1,
+          assignmentTrust: keys.trust, maxAssignmentAgeSeconds: 3600, maxBlockAgeSeconds: 300,
+        },
+        reader: urReader,
+      },
+    };
+    const ensService = createHostedEnrollmentService(ensRuntime);
+    const selected = await f.permissionless();
+    const proof = await proofFor({
+      body: selected.body, registrar: f.policy.registrar, registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+    });
+    const prepared = await f.prepare({ body: { ...selected.body, ensVerification: proof } }, f.accounts.controller, ensService);
+    const rows = await f.db.prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?").bind(prepared.e.id).all();
+    assert.equal(rows.results.length, 1);
+    const observation = JSON.parse((rows.results[0] as { observation: string }).observation) as HostedEnsObservation;
+    assert.equal(observation.resolver, v2Resolver.toLowerCase());
+    assert.equal(observation.contenthash, expected);
+    assert.equal(observation.blockNumber, "12345678");
+    assert(calls.includes("resolve@12345678"));
+    assert(!calls.some((c) => c.startsWith("resolver@") || c.startsWith("supportsInterface@") || c.startsWith("contenthash@")));
+    artifact.prepareObservationResolver = observation.resolver;
+    artifact.allReadsPinnedAtSafeBlock = calls.filter((c) => c.includes("@")).every((c) => c.endsWith("@12345678"));
+
+    // Redemption-time recheck: enrollment reruns the same verifier and strictly
+    // compares resolver, contenthash and assignment digest with the original
+    // durable observation. Exercise that exact comparison without broadcasting.
+    const recheck = await verifyHostedEnsRequest({
+      value: proof, reader: urReader, config: ensRuntime.ens.config, now: f.state.clock,
+    });
+    assert.equal(recheck.observation.resolver, observation.resolver);
+    assert.equal(recheck.observation.contenthash, observation.contenthash);
+    assert.equal(recheck.observation.assignmentDigest, observation.assignmentDigest);
+    artifact.redemptionRecheckMatchesOriginal = true;
+
+    const unwrappedReader: EnsReader = { ...urReader, async readContract(call) {
+      assert.equal(call.functionName, "resolve");
+      return [expected, v2Resolver];
+    } };
+    await assert.rejects(
+      verifyHostedEnsRequest({ value: proof, reader: unwrappedReader, config: ensRuntime.ens.config, now: f.state.clock }),
+      { code: "ens_contenthash_mismatch", status: 409 },
+    );
+    artifact.unwrappedResultRefused = true;
+
+    // Refusal: the same name resolving to a different contenthash is refused.
+    const wrong = encodeIpnsContenthash(changedIpnsName);
+    const refusingReader: EnsReader = { ...urReader, async readContract(call) {
+      if (call.functionName === "resolve") return [encodeAbiParameters([{ type: "bytes" }], [wrong]), v2Resolver];
+      throw Error("direct v1 getter used");
+    } };
+    const fresh = await f.permissionless();
+    const freshProof = await proofFor({
+      body: fresh.body, registrar: f.policy.registrar, registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+    });
+    const refused = await f.post("/prepare", { ...fresh.body, ensVerification: freshProof }, createHostedEnrollmentService({ ...ensRuntime, ens: { ...ensRuntime.ens, reader: refusingReader } }));
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, "ens_contenthash_mismatch");
+    artifact.refusalError = refused.body.error;
+
+    artifact.legacyPositiveUnchanged = "the pre-existing direct-v1 test in this file passes unmodified";
+    artifact.actorBoundary = "local ENS reader doubles only; no public ENS read, CCIP gateway, hosted redeploy, wallet, or transaction broadcast";
+    await writeFile(join(artifactDirectory, "hosted-ens-ur-proof.json"), JSON.stringify(artifact, null, 2));
+    console.log("universal-resolver artifact:", join(artifactDirectory, "hosted-ens-ur-proof.json"));
+  } finally {
+    await f.close();
+  }
+});
+
+
+test("packaged registrar rejects Universal Resolver OffchainLookup with zero gateway attempts and exact node calldata", async (t) => {
+  const gatewayAttempts: Array<{ method?: string; url?: string }> = [];
+  const gateway = createServer((request, response) => {
+    gatewayAttempts.push({ method: request.method, url: request.url });
+    response.writeHead(500, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "gateway must not be called" }));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await new Promise((resolve) => gateway.once("listening", resolve));
+  const address = gateway.address();
+  assert(address && typeof address === "object");
+  const gatewayUrl = `http://127.0.0.1:${address.port}/ccip-read`;
+  const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName);
+  const v2Resolver = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+  const artifactDirectory = await acceptanceArtifactDirectory("hosted-ens-ur-offchain-");
+  const artifact: Record<string, unknown> = { scope: "packaged Worker registrar rejects CCIP-read OffchainLookup before any gateway use", universalResolverDouble: documentedMainnetUniversalResolver, liveEnsReadPerformed: false, transactionBroadcasts: 0 };
+  const f = await hostedFixture({}, {
+    packaged: true,
+    ens: {
+      assignmentTrust: keys.trust,
+      contenthash: "0x" as Hex,
+      universalResolver: documentedMainnetUniversalResolver.toLowerCase() as Address,
+      universalResolution: { contenthash: expected, resolver: v2Resolver },
+      universalOffchainLookup: { gatewayUrl },
+    },
+  });
+  try {
+    const selected = await f.permissionless();
+    const proof = await proofFor({
+      body: selected.body, registrar: f.policy.registrar, registrarRevision: f.policy.registrarRevision,
+      clock: f.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+    });
+    const rejected = await f.post("/prepare", { ...selected.body, ensVerification: proof });
+    assert.equal(rejected.status, 503);
+    assert.equal(rejected.body.error, "ens_chain_unavailable");
+    assert.equal(gatewayAttempts.length, 0);
+    artifact.prepareStatus = rejected.status;
+    artifact.prepareError = rejected.body.error;
+    artifact.gatewayAttempts = gatewayAttempts.length;
+    artifact.exactNodeCalldata = assertExactUniversalResolverNodeCalldata(proof, f.state.ensCallDetails);
+    artifact.actorBoundary = "documented mainnet Universal Resolver address existed only as a loopback JSON-RPC double; the CCIP gateway URL was a loopback counting double and was never called";
+    const file = join(artifactDirectory, "hosted-ens-ur-offchain-rejection.json");
+    await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
+    t.diagnostic(file);
+  } finally {
+    await f.close();
+    await new Promise((resolve) => gateway.close(resolve));
+  }
+});
+
+test("packaged registrar redeem refuses changed v2 contenthash or resolver before broadcast", async (t) => {
+  const keys = ensKeys(), expected = encodeIpnsContenthash(ipnsName), changed = encodeIpnsContenthash(changedIpnsName);
+  const originalResolver = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+  const changedResolver = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc" as Address;
+  const artifactDirectory = await acceptanceArtifactDirectory("hosted-ens-ur-redeem-");
+  const artifact: Record<string, unknown> = { scope: "packaged Worker registrar redeem rechecks the v2 Universal Resolver observation before registration broadcast", universalResolverDouble: documentedMainnetUniversalResolver, liveEnsReadPerformed: false };
+  const cases: Array<{ name: "contenthash" | "resolver"; mutate(state: any): void }> = [
+    { name: "contenthash", mutate: (state) => { state.ensUniversal.contenthash = changed; } },
+    { name: "resolver", mutate: (state) => { state.ensUniversal.resolver = changedResolver; } },
+  ];
+  artifact.cases = [];
+  for (const item of cases) {
+    const f = await hostedFixture({}, {
+      packaged: true,
+      ens: {
+        assignmentTrust: keys.trust,
+        contenthash: "0x" as Hex,
+        universalResolver: documentedMainnetUniversalResolver.toLowerCase() as Address,
+        universalResolution: { contenthash: expected, resolver: originalResolver },
+      },
+    });
+    try {
+      const selected = await f.permissionless();
+      const proof = await proofFor({
+        body: selected.body, registrar: f.policy.registrar, registrarRevision: f.policy.registrarRevision,
+        clock: f.state.clock, trust: keys.trust, privateKey: keys.privateKey,
+      });
+      const prepared = await f.prepare({ body: { ...selected.body, ensVerification: proof } }, f.accounts.controller);
+      assert.equal(f.state.sendCount, 0);
+      assert(f.state.ensUniversal, "universal resolver double missing");
+      item.mutate(f.state);
+      const rejected = await f.post("/redeem", prepared.registrationAuth);
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.body.error, "ens_contenthash_changed");
+      assert.equal(f.state.sendCount, 0);
+      (artifact.cases as unknown[]).push({
+        changed: item.name,
+        redeemStatus: rejected.status,
+        redeemError: rejected.body.error,
+        transactionBroadcasts: f.state.sendCount,
+        exactNodeCalldata: assertExactUniversalResolverNodeCalldata(proof, f.state.ensCallDetails),
+      });
+    } finally {
+      await f.close();
+    }
+  }
+  artifact.actorBoundary = "two packaged Workers used loopback JSON-RPC doubles at the documented mainnet Universal Resolver address; no public chain read, gateway use, wallet action, or transaction broadcast occurred";
+  const file = join(artifactDirectory, "hosted-ens-ur-redeem-refusal.json");
+  await writeFile(file, JSON.stringify(artifact, null, 2), { mode: 0o600 });
+  t.diagnostic(file);
 });

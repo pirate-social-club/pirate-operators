@@ -40,11 +40,14 @@ export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCom
   let ens: (HostedEnsConfiguration & { rpcUrl: string }) | undefined;
   if (Object.hasOwn(value, "ens")) {
     const row = object(value.ens);
-    exact(row, ["registry", "chainId", "rpcUrl", "assignmentTrust", "maxAssignmentAgeSeconds", "maxBlockAgeSeconds"]);
+    exact(row, Object.hasOwn(row, "universalResolver")
+      ? ["registry", "universalResolver", "chainId", "rpcUrl", "assignmentTrust", "maxAssignmentAgeSeconds", "maxBlockAgeSeconds"]
+      : ["registry", "chainId", "rpcUrl", "assignmentTrust", "maxAssignmentAgeSeconds", "maxBlockAgeSeconds"]);
     const trust = object(row.assignmentTrust);
     exact(trust, ["keyId", "spki"]);
     ens = Object.freeze({
       registry: address(row.registry),
+      ...(Object.hasOwn(row, "universalResolver") ? { universalResolver: address(row.universalResolver) } : {}),
       chainId: integer(row.chainId, 1, 2 ** 31 - 1),
       rpcUrl: endpoint(row.rpcUrl, false),
       assignmentTrust: Object.freeze({ keyId: text(trust.keyId, 128), spki: text(trust.spki, 4096) }),
@@ -86,12 +89,16 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
   const ens = config.ens === undefined ? undefined : {
     config: Object.freeze({
       registry: config.ens.registry,
+      ...(config.ens.universalResolver ? { universalResolver: config.ens.universalResolver } : {}),
       chainId: config.ens.chainId,
       assignmentTrust: config.ens.assignmentTrust,
       maxAssignmentAgeSeconds: config.ens.maxAssignmentAgeSeconds,
       maxBlockAgeSeconds: config.ens.maxBlockAgeSeconds,
     }),
-    reader: publicClientEnsReader(createPublicClient({ transport: http(config.ens.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) })),
+    // Offchain resolution is explicitly disabled: a CCIP-read lookup would
+    // introduce gateway egress and evidence semantics this verifier does not
+    // review, so any resolver requiring it reverts and stays fail-closed.
+    reader: publicClientEnsReader(createPublicClient({ ccipRead: false, transport: http(config.ens.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) })),
   };
   return { db: env.DB, policy, schemaContext: config.schemaContext, ...(ens ? { ens } : {}),
     client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) }),

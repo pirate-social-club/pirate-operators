@@ -19,6 +19,7 @@ import {
   createPublicClient,
   createWalletClient,
   encodeAbiParameters,
+  encodeErrorResult,
   http,
   keccak256,
   type Abi,
@@ -153,6 +154,9 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
   chainId?: 31337 | 6343;
   lowFeeQuote?: boolean;
   ens?: {
+    universalResolver?: Address;
+    universalResolution?: { contenthash: Hex; resolver: Address };
+    universalOffchainLookup?: { gatewayUrl: string };
     registry?: Address;
     chainId?: number;
     assignmentTrust: { keyId: string; spki: string };
@@ -251,9 +255,12 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       failRpc: false,
       beforeSend: undefined as (() => Promise<void>) | undefined,
       ensCalls: [] as string[],
+      ensCallDetails: [] as Array<{ to: string; data: Hex; blockTag?: unknown }>,
       ensResolver: options.ens?.resolver ?? ("0x000000000000000000000000000000000000beef" as Address),
       ensContenthash: options.ens?.contenthash ?? "0x" as Hex,
       ensSupported: options.ens?.supported ?? true,
+      ensUniversal: options.ens?.universalResolution ?? null,
+      ensUniversalOffchainLookup: options.ens?.universalOffchainLookup ?? null,
       ensFail: false,
     };
   // A real HTTP transport proxy may lose a response only after the actual RPC
@@ -305,6 +312,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       if (parsed.method === "eth_call") {
         const call = object((parsed.params as unknown[])[0]), data = String(call.data), selector = data.slice(0, 10).toLowerCase();
         state.ensCalls.push(`eth_call:${selector}`);
+        state.ensCallDetails.push({ to: String(call.to).toLowerCase(), data: data as Hex, blockTag: (parsed.params as unknown[])[1] });
         if (selector === "0x0178b8bf") {
           reply(encodeAbiParameters([{ type: "address" }], [state.ensResolver]));
           return;
@@ -315,6 +323,26 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
         }
         if (selector === "0xbc1c58d1") {
           reply(encodeAbiParameters([{ type: "bytes" }], [state.ensContenthash]));
+          return;
+        }
+        if (selector === "0x9061b923" && state.ensUniversal) {
+          if (state.ensUniversalOffchainLookup) {
+            const offchainLookup = encodeErrorResult({
+              abi: [{ type: "error", name: "OffchainLookup", inputs: [
+                { name: "sender", type: "address" }, { name: "urls", type: "string[]" },
+                { name: "callData", type: "bytes" }, { name: "callbackFunction", type: "bytes4" },
+                { name: "extraData", type: "bytes" },
+              ] }],
+              errorName: "OffchainLookup",
+              args: [state.ensUniversal.resolver, [state.ensUniversalOffchainLookup.gatewayUrl], "0x", "0x00000000", "0x"],
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: 3, message: "execution reverted: OffchainLookup", data: offchainLookup } }));
+            return;
+          }
+          // resolve wraps the resolver's ABI-encoded return value with its address.
+          const result = encodeAbiParameters([{ type: "bytes" }], [state.ensUniversal.contenthash]);
+          reply(encodeAbiParameters([{ type: "bytes" }, { type: "address" }], [result, state.ensUniversal.resolver]));
           return;
         }
         res.writeHead(200, { "content-type": "application/json" });
@@ -484,6 +512,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/",
       ...(options.ens ? { ens: {
         registry: options.ens.registry ?? ("0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" as Address),
+        ...(options.ens.universalResolver ? { universalResolver: options.ens.universalResolver } : {}),
         chainId: options.ens.chainId ?? 1,
         rpcUrl: proxyUrl + "/ens-rpc",
         assignmentTrust: options.ens.assignmentTrust,

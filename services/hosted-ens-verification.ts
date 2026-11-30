@@ -1,5 +1,6 @@
 import type { Address, Hex, PublicClient } from "viem";
-import { zeroAddress } from "viem";
+import { decodeFunctionResult, encodeFunctionData, toHex, zeroAddress } from "viem";
+import { packetToBytes } from "viem/ens";
 import { CommunityError, insist, integer, object, exact, text } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import {
@@ -12,6 +13,12 @@ import {
 
 export interface HostedEnsConfiguration {
   registry: Address;
+  // Optional canonical Universal Resolver read path for ENSv2-shaped resolvers.
+  // When configured, resolution goes through resolve(bytes,bytes) at the same
+  // safe block instead of the legacy direct registry/getter path; CCIP-read
+  // offchain resolution stays fail-closed because no gateway callback is
+  // implemented here.
+  universalResolver?: Address;
   chainId: number;
   assignmentTrust: AssignmentTrustAnchor;
   maxAssignmentAgeSeconds: number;
@@ -55,6 +62,11 @@ const resolverAbi = [{
   inputs: [{ name: "node", type: "bytes32" }], outputs: [{ name: "", type: "bytes" }],
 }] as const;
 
+const universalResolverAbi = [{
+  type: "function", name: "resolve", stateMutability: "view",
+  inputs: [{ name: "name", type: "bytes" }, { name: "data", type: "bytes" }],
+  outputs: [{ name: "data", type: "bytes" }, { name: "resolver", type: "address" }],
+}] as const;
 function chainError(error: unknown): never {
   if (error instanceof CommunityError) throw error;
   throw new CommunityError("ens_chain_unavailable", 503);
@@ -135,25 +147,57 @@ export async function verifyHostedEnsRequest(input: {
   }
   insist(chainId === input.config.chainId, "ens_chain_unavailable", 503);
   insist(now + 300 >= Number(safe.timestamp) && now - Number(safe.timestamp) <= input.config.maxBlockAgeSeconds, "ens_observation_stale", 503);
-  const resolverValue = await readAt(input.reader, {
-    address: input.config.registry, abi: registryAbi, functionName: "resolver", args: [request.node], blockNumber: safe.number,
-  });
   let resolver: Address;
-  try {
-    resolver = address(String(resolverValue).toLowerCase());
-  } catch {
-    throw new CommunityError("ens_resolver_unanswered", 409);
+  let contenthash: Hex;
+  if (input.config.universalResolver) {
+    // Canonical read path for migrated ENSv2 names: the Universal Resolver is
+    // the stable resolution entry point, so a cleared or stale v1 registry
+    // entry is never consulted. The record calldata is the same ENSIP-7
+    // contenthash profile; a resolver requiring CCIP-read reverts here, which
+    // stays fail-closed as ens_chain_unavailable rather than following a
+    // gateway. Every read happens at the one pinned safe block.
+    const data = encodeFunctionData({ abi: resolverAbi, functionName: "contenthash", args: [request.node] });
+    const resolved = await readAt(input.reader, {
+      address: input.config.universalResolver, abi: universalResolverAbi, functionName: "resolve",
+      args: [toHex(packetToBytes(request.ensName)), data], blockNumber: safe.number,
+    });
+    insist(Array.isArray(resolved) && resolved.length === 2, "ens_contenthash_mismatch", 409);
+    const [record, resolvedResolver] = resolved;
+    insist(typeof record === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(record), "ens_contenthash_mismatch", 409);
+    try {
+      resolver = address(String(resolvedResolver).toLowerCase());
+    } catch {
+      throw new CommunityError("ens_resolver_unanswered", 409);
+    }
+    insist(resolver !== zeroAddress, "ens_resolver_unanswered", 409);
+    // Universal Resolver returns the inner resolver's ABI return data.
+    try {
+      contenthash = decodeFunctionResult({
+        abi: resolverAbi, functionName: "contenthash", data: record as Hex,
+      }).toLowerCase() as Hex;
+    } catch {
+      throw new CommunityError("ens_contenthash_mismatch", 409);
+    }
+  } else {
+    const resolverValue = await readAt(input.reader, {
+      address: input.config.registry, abi: registryAbi, functionName: "resolver", args: [request.node], blockNumber: safe.number,
+    });
+    try {
+      resolver = address(String(resolverValue).toLowerCase());
+    } catch {
+      throw new CommunityError("ens_resolver_unanswered", 409);
+    }
+    insist(resolver !== zeroAddress, "ens_resolver_unanswered", 409);
+    const supported = await readAt(input.reader, {
+      address: resolver, abi: resolverAbi, functionName: "supportsInterface", args: ["0xbc1c58d1"], blockNumber: safe.number,
+    });
+    insist(supported === true, "ens_contenthash_unsupported", 409);
+    const contenthashValue = await readAt(input.reader, {
+      address: resolver, abi: resolverAbi, functionName: "contenthash", args: [request.node], blockNumber: safe.number,
+    });
+    insist(typeof contenthashValue === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(contenthashValue), "ens_contenthash_mismatch", 409);
+    contenthash = contenthashValue.toLowerCase() as Hex;
   }
-  insist(resolver !== zeroAddress, "ens_resolver_unanswered", 409);
-  const supported = await readAt(input.reader, {
-    address: resolver, abi: resolverAbi, functionName: "supportsInterface", args: ["0xbc1c58d1"], blockNumber: safe.number,
-  });
-  insist(supported === true, "ens_contenthash_unsupported", 409);
-  const contenthashValue = await readAt(input.reader, {
-    address: resolver, abi: resolverAbi, functionName: "contenthash", args: [request.node], blockNumber: safe.number,
-  });
-  insist(typeof contenthashValue === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(contenthashValue), "ens_contenthash_mismatch", 409);
-  const contenthash = contenthashValue.toLowerCase() as Hex;
   let ipns = "";
   try {
     ipns = decodeIpnsContenthash(contenthash);
