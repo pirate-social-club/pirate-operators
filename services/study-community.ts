@@ -67,6 +67,8 @@ export interface StudyEnv extends KaraokeEnv, StudyPrivateV5Env {
   /** Explicit release selection; missing fresh inputs never fall back to V4. */
   STUDY_RUNTIME?: "private-v5";
   STUDY_GRADER_ACTIVATION?: string;
+  /** Operator-enabled cookie-free pilot policy; absent means the route is dark. */
+  GUEST_STUDY_POLICY?: string;
   STUDY_TELEGRAM_AUTHORITY?: Fetcher;
   STUDY_RESULTS_V3_CONTRACT?: string;
   /** The V4 results contract; must equal the directory's learningRecords. */

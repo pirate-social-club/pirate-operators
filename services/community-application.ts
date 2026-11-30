@@ -4,7 +4,10 @@ import { web2PublishingActivationBody } from "../packages/community/web2-publish
 import { exact, object } from "../packages/community/common.ts";
 import { nativeBusinessResponse } from "./application-native-readback.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
-import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
+import {
+  canonicalPath,
+  communityPinSourcePath,
+} from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { connectedPublicResultsAction } from "./learning-public-results.ts";
@@ -17,7 +20,12 @@ import {
   type AuthorityRecoveryPorts,
 } from "../packages/community-setup/authority-recovery.ts";
 import { privateKeyToAccount } from "viem/accounts";
-import { BaseError, ContractFunctionRevertedError, keccak256, type Hex } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  keccak256,
+  type Hex,
+} from "viem";
 import {
   installationReadbackMessage,
   installationReadbackTypedData,
@@ -44,10 +52,17 @@ import {
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
-import { communityPrivatePractice, requirePrivateStudy } from "./community-private-practice.ts";
+import {
+  communityPrivatePractice,
+  requirePrivateStudy,
+} from "./community-private-practice.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
-import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { guestStudyApi } from "./guest-study-api.ts";
+import {
+  directoryV3Abi,
+  parseWeb2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
 import { readSignInMessageV4 } from "../packages/protocol/learning-results-v4.ts";
 import { directoryHistoryCache } from "../packages/community/configuration-index.ts";
 import { publicResultManifest } from "../packages/records/result-manifest.ts";
@@ -68,7 +83,12 @@ import type {
   CommunitySessionView,
 } from "../packages/community/application-api.ts";
 import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
-import { readCommunityDeploymentProfile, communityIpfsTransport, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
+import {
+  readCommunityDeploymentProfile,
+  communityIpfsTransport,
+  isWeb2Deployment,
+  type CommunityDeploymentProfile,
+} from "./community-deployment-profile.ts";
 import { firstSong } from "./first-song-profile.ts";
 import { learningPolicyPage } from "./learning-policy-pages.ts";
 import { learningV3Disclosure } from "./learning-policy-v3.ts";
@@ -143,14 +163,14 @@ import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
 import type { FirstSongDriverPorts } from "./first-song-driver.ts";
-import {
-  ownerCurated,
-  ownerOnly,
-} from "../packages/community/owner-policy.ts";
+import { ownerCurated, ownerOnly } from "../packages/community/owner-policy.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
-import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from "./dance-production-defaults.ts";
+import {
+  createDanceProductionDefaults,
+  type DanceProductionRuntimeInputs,
+} from "./dance-production-defaults.ts";
 
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
@@ -184,7 +204,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
-  freshConfiguration?():Promise<CommunityConfig>;
+  freshConfiguration?(): Promise<CommunityConfig>;
   /** Required server-side connected composition: authenticate explicit action,
    * reconstruct account/wallet/scope/cutoff/nonce, compare predecessor, and
    * retain the same actionId across uncertain retries. Never trust body facts. */
@@ -207,57 +227,105 @@ export interface CommunityDependencies {
   now?: () => number;
   rewards?: Omit<RewardsApiPorts, "db" | "profile" | "now">;
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
-  privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
+  privateDance?(
+    config: CommunityConfig,
+  ): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(env: CommunityEnv) {
   const factory = createDanceProductionDefaults({
-    db: env.DB, bucket: env.MEDIA, enqueue: async job => { await env.JOBS.send(job); },
+    db: env.DB,
+    bucket: env.MEDIA,
+    enqueue: async (job) => {
+      await env.JOBS.send(job);
+    },
     selected: env.DANCE_PRODUCTION_INPUTS,
   });
   return async (config: CommunityConfig) => {
-    if (env.DANCE_REWARD_SOURCE_JSON || env.DANCE_REWARD_SOURCE_SELECTION_HASH) {
-      insist(env.DANCE_REWARD_SOURCE_JSON && env.DANCE_REWARD_SOURCE_SELECTION_HASH &&
-        env.DANCE_PRODUCTION_INPUTS?.selectionHash === env.DANCE_REWARD_SOURCE_SELECTION_HASH,
-        "dance_production_source_selection_changed", 503);
-      selectedDanceRewardSource(env.DANCE_REWARD_SOURCE_JSON, env.DANCE_REWARD_SOURCE_SELECTION_HASH);
+    if (
+      env.DANCE_REWARD_SOURCE_JSON ||
+      env.DANCE_REWARD_SOURCE_SELECTION_HASH
+    ) {
+      insist(
+        env.DANCE_REWARD_SOURCE_JSON &&
+          env.DANCE_REWARD_SOURCE_SELECTION_HASH &&
+          env.DANCE_PRODUCTION_INPUTS?.selectionHash ===
+            env.DANCE_REWARD_SOURCE_SELECTION_HASH,
+        "dance_production_source_selection_changed",
+        503,
+      );
+      selectedDanceRewardSource(
+        env.DANCE_REWARD_SOURCE_JSON,
+        env.DANCE_REWARD_SOURCE_SELECTION_HASH,
+      );
     }
     return factory(config);
   };
 }
-function deploymentProfile(env:CommunityEnv) {
-  return env.COMMUNITY_DEPLOYMENT_PROFILE_JSON ? readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON) : firstSong;
+function deploymentProfile(env: CommunityEnv) {
+  return env.COMMUNITY_DEPLOYMENT_PROFILE_JSON
+    ? readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON)
+    : firstSong;
 }
 function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
 ): CommunityDependencies {
-  const deployment=deploymentProfile(env);
-  const privatePractice=communityPrivatePractice(env,deployment);
-  const client = megaethReadClient((method, ms) =>
-    timing.record(`rpc_${method}`, ms),deployment.rpcUrl
+  const deployment = deploymentProfile(env);
+  const privatePractice = communityPrivatePractice(env, deployment);
+  const client = megaethReadClient(
+    (method, ms) => timing.record(`rpc_${method}`, ms),
+    deployment.rpcUrl,
   );
-  const content=communityIpfsTransport(deployment);
+  const content = communityIpfsTransport(deployment);
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
   // Each deployment version selects its own closed authenticated reader.
-  const readHistory=async():Promise<CommunityConfig[]>=>{
+  const readHistory = async (): Promise<CommunityConfig[]> => {
     if (isWeb2Deployment(deployment)) {
-      const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
-        policy={now: () => BigInt(Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds)};
-      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,origin:deployment.origin})
-        : await readWeb2Community(client,profile,policy,transport);
-      insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
+      const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
+        policy = {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(
+            deployment.freshness.maxSafeBlockAgeSeconds,
+          ),
+        };
+      const read = privatePractice
+        ? await readAndCacheWeb2Configuration({
+            db: env.DB,
+            client,
+            profile,
+            policy,
+            transport,
+            origin: deployment.origin,
+          })
+        : await readWeb2Community(client, profile, policy, transport);
+      insist(
+        read.eligibility.status === "available",
+        "community_authority_unavailable",
+        503,
+      );
       return [...read.history];
     }
-    const directory = {...deployment.directoryProfile, deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock)};
-    return readConfigurationHistory(client,directory,transport,directoryHistoryCache(env.DB,client,directory));
+    const directory = {
+      ...deployment.directoryProfile,
+      deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+    };
+    return readConfigurationHistory(
+      client,
+      directory,
+      transport,
+      directoryHistoryCache(env.DB, client, directory),
+    );
   };
-  let history:Promise<CommunityConfig[]>|undefined;
-  const configurationHistory=()=>history??=timing.measure("configuration",readHistory);
+  let history: Promise<CommunityConfig[]> | undefined;
+  const configurationHistory = () =>
+    (history ??= timing.measure("configuration", readHistory));
   return {
     deployment,
-    freshConfiguration:async()=> (await readHistory()).at(-1)!,
-    privateDance: isWeb2Deployment(deployment) ? undefined : communityPrivateDanceDefaults(env),
+    freshConfiguration: async () => (await readHistory()).at(-1)!,
+    privateDance: isWeb2Deployment(deployment)
+      ? undefined
+      : communityPrivateDanceDefaults(env),
     async configuration() {
       return (await configurationHistory()).at(-1)!;
     },
@@ -270,8 +338,12 @@ function dependencies(
       manifestAvailable: async (hash) => !!(await publicResultManifest(hash)),
     },
     async verifyLogin(address, proof, signature) {
-      const client = megaethReadClient(undefined,deployment.rpcUrl);
-      insist((await client.getChainId()) === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
+      const client = megaethReadClient(undefined, deployment.rpcUrl);
+      insist(
+        (await client.getChainId()) === deployment.directoryProfile.chainId,
+        "wrong_moss_network",
+        503,
+      );
       // The plain and the V4 sign-in are both personal-sign texts; this
       // covers EOAs and ERC-1271/6492 smart accounts such as MOSS.
       return client.verifyMessage({ address, message: proof, signature });
@@ -319,22 +391,37 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
-type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
+type Web2InstalledOriginal = Awaited<
+  ReturnType<typeof web2ApplicationOriginal>
+>;
 export async function web2PublishingActivationEnvironment(
   env: CommunityEnv,
   original: Web2InstalledOriginal,
 ): Promise<CommunityEnv> {
   const activationText = env.WEB2_PUBLISHING_ACTIVATION_JSON;
   if (!activationText) {
-    insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
+    insist(
+      original.record.body.publishingAttachmentDigest ===
+        env.WEB2_PUBLISHING_ATTACHMENT_SHA256,
+      "web2_publishing_attachment_changed",
+      503,
+    );
     return env;
   }
   const signed = object(JSON.parse(activationText));
-  exact(signed,["schema","keyId","body","signature"]);
-  await verifyNativeRecord(signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>, original.trust, 503);
-  const activation = web2PublishingActivationBody(signed.body, original.record.body),
+  exact(signed, ["schema", "keyId", "body", "signature"]);
+  await verifyNativeRecord(
+    signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>,
+    original.trust,
+    503,
+  );
+  const activation = web2PublishingActivationBody(
+      signed.body,
+      original.record.body,
+    ),
     attachment = activation.attachment;
-  return { ...env,
+  return {
+    ...env,
     OWNER_GRANT_JSON: JSON.stringify(attachment.selection.grant),
     OWNER_AUTHORIZATION_JSON: JSON.stringify(attachment.authorization),
     WEB2_PUBLISHING_ATTACHMENT_SHA256: attachment.digest,
@@ -343,44 +430,89 @@ export async function web2PublishingActivationEnvironment(
     OWNER_GRANT_ADMISSION_REFERENCE: attachment.selection.admissionReference,
   };
 }
-export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
+export async function communityFetch(
+  request: Request,
+  env: CommunityEnv,
+  provided?: CommunityDependencies,
+): Promise<Response> {
   try {
-    const actual=provided??dependencies(env), deployment=actual.deployment??deploymentProfile(env);
+    const actual = provided ?? dependencies(env),
+      deployment = actual.deployment ?? deploymentProfile(env);
     let businessEnv = env;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON)
-      businessEnv = await web2PublishingActivationEnvironment(env, await web2ApplicationOriginal(env));
+      businessEnv = await web2PublishingActivationEnvironment(
+        env,
+        await web2ApplicationOriginal(env),
+      );
     if (isWeb2Deployment(deployment)) {
-      insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
-      const path=new URL(request.url).pathname;
-      insist(!web2ExcludedPath(path) || privatePracticeAllows(communityPrivatePractice(env,deployment),path), "feature_unavailable", 404);
+      insist(
+        !request.headers.has("X-Pirate-Native-Request"),
+        "web2_native_profile_unqualified",
+        503,
+      );
+      const path = new URL(request.url).pathname;
+      insist(
+        !web2ExcludedPath(path) ||
+          privatePracticeAllows(
+            communityPrivatePractice(env, deployment),
+            path,
+          ),
+        "feature_unavailable",
+        404,
+      );
     }
-    return await nativeBusinessResponse({request,env:businessEnv,
-      configuration:freshAuthority(actual, deployment),
-      privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual)});
-  } catch(error) {
-    if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+    return await nativeBusinessResponse({
+      request,
+      env: businessEnv,
+      configuration: freshAuthority(actual, deployment),
+      privateDance: actual.privateDance,
+      business: () => communityFetchBusiness(request, businessEnv, actual),
+    });
+  } catch (error) {
+    if (error instanceof CommunityError)
+      return Response.json(
+        { error: error.code },
+        { status: error.status, headers: { "cache-control": "no-store" } },
+      );
     throw error;
   }
 }
-function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
-  if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
-  return ports.freshConfiguration??ports.configuration;
+function freshAuthority(
+  ports: CommunityDependencies,
+  deployment: CommunityDeploymentProfile,
+) {
+  if (isWeb2Deployment(deployment))
+    insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
+  return ports.freshConfiguration ?? ports.configuration;
 }
 function web2ExcludedPath(path: string) {
-  return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
-    ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
-    "/api/rewards", "/api/operator/rewards", "/api/operator/song-alignment", "/api/community/join",
-    "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+  return (
+    /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
+    [
+      "/api/study",
+      "/api/karaoke",
+      "/api/learning",
+      "/api/media",
+      "/api/dance",
+      "/api/member-name",
+      "/api/rewards",
+      "/api/operator/rewards",
+      "/api/operator/song-alignment",
+      "/api/community/join",
+      "/learning",
+      "/study",
+      "/karaoke",
+    ].some((prefix) => path === prefix || path.startsWith(prefix + "/"))
+  );
 }
 async function communityFetchBusiness(
   request: Request,
   env: CommunityEnv,
   ports?: CommunityDependencies,
 ): Promise<Response> {
-  const deployment=ports?.deployment??deploymentProfile(env);
+  const deployment = ports?.deployment ?? deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
-  const privatePractice=communityPrivatePractice(env,deployment);
+  const privatePractice = communityPrivatePractice(env, deployment);
   const timing = new RequestTiming();
   ports ??= dependencies(env, timing);
   const url = new URL(request.url),
@@ -391,16 +523,27 @@ async function communityFetchBusiness(
     };
   try {
     insist(url.origin === deployment.origin, "wrong_community_host", 403);
-    insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname), "feature_unavailable", 404);
+    insist(
+      !web2 ||
+        !web2ExcludedPath(url.pathname) ||
+        privatePracticeAllows(privatePractice, url.pathname),
+      "feature_unavailable",
+      404,
+    );
     // This release joins private Study only. Explicit selection cannot route
     // unfinished private Karaoke/Dance into their historical public handlers.
-    if(web2 && privatePracticeAllows(privatePractice,url.pathname) &&
-      !["/api/study","/study"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
-      insist(false,"private_activity_runtime_unavailable",503);
-    const policy = !web2 && learningPolicyPage(
-      url.pathname,
-      !!env.STUDY_RESULTS_V4_CONTRACT,
-    );
+    if (
+      web2 &&
+      privatePracticeAllows(privatePractice, url.pathname) &&
+      !["/api/study", "/study"].some(
+        (prefix) =>
+          url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
+      )
+    )
+      insist(false, "private_activity_runtime_unavailable", 503);
+    const policy =
+      !web2 &&
+      learningPolicyPage(url.pathname, !!env.STUDY_RESULTS_V4_CONTRACT);
     if (policy) return policy;
     const context = {
       communityId: deployment.directoryProfile.communityId,
@@ -411,27 +554,46 @@ async function communityFetchBusiness(
       profile: publicPostsProfile(deployment),
     };
     const configuration = async (fresh = false) => {
-      const config = await (web2 && fresh ? freshAuthority(ports,deployment)() : ports.configuration());
+      const config = await (web2 && fresh
+        ? freshAuthority(ports, deployment)()
+        : ports.configuration());
       insist(
         config.communityId === context.communityId &&
           config.app.origin === context.origin,
         "community_configuration_changed",
         503,
       );
-      if (isWeb2Deployment(deployment)) insist(config.schema === "pirate.community-config/4" &&
-        config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
-        config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
-        config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
+      if (isWeb2Deployment(deployment))
+        insist(
+          config.schema === "pirate.community-config/4" &&
+            config.chainId === deployment.directoryProfile.chainId &&
+            config.directory === deployment.directoryProfile.directory &&
+            config.communityKey === deployment.directoryProfile.communityKey &&
+            config.installationId ===
+              deployment.directoryProfile.installationId &&
+            config.postsContract === deployment.posts.address,
+          "community_configuration_changed",
+          503,
+        );
       return config;
     };
-    if (url.pathname === canonicalPath || url.pathname === communityPinSourcePath) {
+    if (
+      url.pathname === canonicalPath ||
+      url.pathname === communityPinSourcePath
+    ) {
       const local = url.pathname === communityPinSourcePath;
       insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);
       insist(web2, "not_found", 404);
-      const config = await configuration(true), runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment);
+      const config = await configuration(true),
+        runtime =
+          ports.releaseRuntime?.(config) ??
+          firstSongRuntime(env, config, () => configuration(true), deployment);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed");
+      return communityCanonicalFetch(
+        request,
+        runtime.catalog,
+        local ? "community-pinner" : "managed",
+      );
     }
     if (
       ports.privateDance &&
@@ -466,13 +628,29 @@ async function communityFetchBusiness(
       const config = await configuration(true);
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
-      if(ownerOnly(config.policies.admission)) {
-        insist(runtime.release.ownerGrant,"owner_grant_unavailable",503);
-        await requireAuthorizedOwner(runtime.ownerAuthorization,config,runtime.release.ownerGrant.ownerWallet,undefined,runtime.ownerVerification);
+        firstSongRuntime(
+          env,
+          config,
+          freshAuthority(ports, deployment),
+          deployment,
+        );
+      if (ownerOnly(config.policies.admission)) {
+        insist(runtime.release.ownerGrant, "owner_grant_unavailable", 503);
+        await requireAuthorizedOwner(
+          runtime.ownerAuthorization,
+          config,
+          runtime.release.ownerGrant.ownerWallet,
+          undefined,
+          runtime.ownerVerification,
+        );
       }
       await runtime.checkServices();
-      if (web2) insist(canonical(await configuration(true)) === canonical(config), "community_authority_changed", 409);
+      if (web2)
+        insist(
+          canonical(await configuration(true)) === canonical(config),
+          "community_authority_changed",
+          409,
+        );
       return { config, ports: runtime };
     };
     // Display only: whether this account sees release controls. The release
@@ -483,12 +661,18 @@ async function communityFetchBusiness(
         if (ownerOnly(config.policies.admission)) {
           const runtime =
             ports.releaseRuntime?.(config) ??
-            firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+            firstSongRuntime(
+              env,
+              config,
+              freshAuthority(ports, deployment),
+              deployment,
+            );
           await requireAuthorizedOwner(
             runtime.ownerAuthorization,
             config,
             wallet,
-            undefined, runtime.ownerVerification,
+            undefined,
+            runtime.ownerVerification,
           );
           return true;
         }
@@ -693,17 +877,18 @@ async function communityFetchBusiness(
         // Only a V4 community has public results by sign-in; no RPC
         // otherwise. With V4 configured, a failed configuration read is
         // "pending", never "unavailable", which would offer V3 enrollment.
-        publicResults: web2 || !env.STUDY_RESULTS_V4_CONTRACT
-          ? "unavailable"
-          : await configuration().then(
-              (config) =>
-                publicResults(
-                  env.DB,
-                  session.account_id,
-                  !!signInV4(env, config),
-                ),
-              () => "pending" as const,
-            ),
+        publicResults:
+          web2 || !env.STUDY_RESULTS_V4_CONTRACT
+            ? "unavailable"
+            : await configuration().then(
+                (config) =>
+                  publicResults(
+                    env.DB,
+                    session.account_id,
+                    !!signInV4(env, config),
+                  ),
+                () => "pending" as const,
+              ),
         publisher: await sessionPublisher(session.account_id, session.wallet),
       };
       return reply(view);
@@ -789,12 +974,25 @@ async function communityFetchBusiness(
       context,
       ready,
       reply,
-      async()=>{
+      async () => {
         // Authenticated owned uncertain jobs may wake original reconciliation.
         // Their driver enforces live eligibility only at NEW-effect boundaries.
-        const config=await configuration(true),runtime=ports.releaseRuntime?.(config) ?? firstSongRuntime(env,config,freshAuthority(ports,deployment),deployment);
-        if(web2) insist(canonical(await configuration(true))===canonical(config),"community_authority_changed",409);
-        return {config,ports:runtime};
+        const config = await configuration(true),
+          runtime =
+            ports.releaseRuntime?.(config) ??
+            firstSongRuntime(
+              env,
+              config,
+              freshAuthority(ports, deployment),
+              deployment,
+            );
+        if (web2)
+          insist(
+            canonical(await configuration(true)) === canonical(config),
+            "community_authority_changed",
+            409,
+          );
+        return { config, ports: runtime };
       },
     );
     if (release) return release;
@@ -824,27 +1022,35 @@ async function communityFetchBusiness(
           503,
         );
         const [code, unknown] = await Promise.all([
-          client.getCode({ address: profile.directory, blockNumber: safe.number! }),
-          client.readContract({
+          client.getCode({
             address: profile.directory,
-            abi: directoryV3Abi,
-            functionName: "getCommunity",
-            args: [profile.communityId],
             blockNumber: safe.number!,
-          }).then(
-            () => false,
-            (cause: unknown) => {
-              const reverted = cause instanceof BaseError
-                ? cause.walk((part) => part instanceof ContractFunctionRevertedError)
-                : null;
-              if (
-                reverted instanceof ContractFunctionRevertedError &&
-                reverted.data?.errorName === "UnknownCommunity"
-              )
-                return true;
-              throw cause;
-            },
-          ),
+          }),
+          client
+            .readContract({
+              address: profile.directory,
+              abi: directoryV3Abi,
+              functionName: "getCommunity",
+              args: [profile.communityId],
+              blockNumber: safe.number!,
+            })
+            .then(
+              () => false,
+              (cause: unknown) => {
+                const reverted =
+                  cause instanceof BaseError
+                    ? cause.walk(
+                        (part) => part instanceof ContractFunctionRevertedError,
+                      )
+                    : null;
+                if (
+                  reverted instanceof ContractFunctionRevertedError &&
+                  reverted.data?.errorName === "UnknownCommunity"
+                )
+                  return true;
+                throw cause;
+              },
+            ),
         ]);
         const recheck = await client.getBlock({ blockNumber: safe.number! });
         insist(
@@ -921,8 +1127,9 @@ async function communityFetchBusiness(
         throw new CommunityError("installation_readback_unavailable", 503);
       }
       insist(
-        privateKeyToAccount(env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex).address.toLowerCase() ===
-          web2Config.publisher,
+        privateKeyToAccount(
+          env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
+        ).address.toLowerCase() === web2Config.publisher,
         "installation_readback_unavailable",
         503,
       );
@@ -961,16 +1168,20 @@ async function communityFetchBusiness(
       } catch {
         /* Fail closed while a required peer is unavailable. */
       }
-      let privateStudy=false;
-      if(web2 && privatePractice?.activities.study) {
-        try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
-        catch { /* A selected but unavailable runtime never falls back to V4. */ }
+      let privateStudy = false;
+      if (web2 && privatePractice?.activities.study) {
+        try {
+          requirePrivateStudy(env, config, privatePractice);
+          privateStudy = true;
+        } catch {
+          /* A selected but unavailable runtime never falls back to V4. */
+        }
       }
       const capabilities: CommunityCapabilities = {
-        ...(web2 ? {membership: false} : {}),
+        ...(web2 ? { membership: false } : {}),
         ...(!web2 && env.REWARDS_PROFILE_JSON ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
-        ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
+        ...(privateStudy ? { studyRuntime: "private-v5" as const } : {}),
         schema: "pirate.community-capabilities/1",
         signIn: true,
         ...(!web2 && env.KARAOKE_SERVICE_MODE === "internal"
@@ -987,8 +1198,9 @@ async function communityFetchBusiness(
                 privacyUrl: learningV4Disclosure.privacyUrl,
               },
             }
-          : !web2 && env.STUDY_RESULTS_V3_CONTRACT?.toLowerCase() ===
-              config.learningRecords.toLowerCase()
+          : !web2 &&
+              env.STUDY_RESULTS_V3_CONTRACT?.toLowerCase() ===
+                config.learningRecords.toLowerCase()
             ? {
                 learningPolicy: {
                   version: 3 as const,
@@ -1111,24 +1323,40 @@ async function communityFetchBusiness(
         return reply(view);
       });
     }
-    const privateStudyRoute=web2 && url.pathname.startsWith("/api/study/");
-    const privateHistory=privateStudyRoute && request.method==="POST" &&
-      /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}\/history$/.test(url.pathname);
-    let studyAdmissionLost=false;
-    const currentPrivateStudy=()=>{
-      if(canonical(communityPrivatePractice(env,deployment)) !== canonical(privatePractice)) studyAdmissionLost=true;
-      insist(!studyAdmissionLost,"study_private_v5_runtime_changed",409);
+    const guestStudy = await guestStudyApi(
+      request,
+      { ...karaokePorts, env },
+      context,
+    );
+    if (guestStudy) return guestStudy;
+    const privateStudyRoute = web2 && url.pathname.startsWith("/api/study/");
+    const privateHistory =
+      privateStudyRoute &&
+      request.method === "POST" &&
+      /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}\/history$/.test(
+        url.pathname,
+      );
+    let studyAdmissionLost = false;
+    const currentPrivateStudy = () => {
+      if (
+        canonical(communityPrivatePractice(env, deployment)) !==
+        canonical(privatePractice)
+      )
+        studyAdmissionLost = true;
+      insist(!studyAdmissionLost, "study_private_v5_runtime_changed", 409);
       // Exporting saved private work needs no live speech/operator runtime.
       // The exact history adapter still enforces session, CSRF and D1 guards.
-      if(!privateHistory) requirePrivateStudy(env,config,privatePractice);
+      if (!privateHistory) requirePrivateStudy(env, config, privatePractice);
     };
-    if(privateStudyRoute) currentPrivateStudy();
-    const study = await (privateStudyRoute ? studyV5PrivateHttp : studyCommunityApi)(
+    if (privateStudyRoute) currentPrivateStudy();
+    const study = await (
+      privateStudyRoute ? studyV5PrivateHttp : studyCommunityApi
+    )(
       request,
       { ...karaokePorts, env },
       context,
       security,
-      ...(privateStudyRoute ? [currentPrivateStudy] as const : []),
+      ...(privateStudyRoute ? ([currentPrivateStudy] as const) : []),
     );
     if (study) return study;
     if (url.pathname.startsWith("/api/")) {
@@ -1137,12 +1365,14 @@ async function communityFetchBusiness(
       const body = await jsonBody(request);
       if (url.pathname === "/api/auth/challenge") {
         const loginAt = (ports.now ?? Date.now)();
-        const v4 = web2 ? undefined : await publicationSignInAtLogin(
-          env,
-          env.DB,
-          body.address,
-          signInV4(env, config),
-        );
+        const v4 = web2
+          ? undefined
+          : await publicationSignInAtLogin(
+              env,
+              env.DB,
+              body.address,
+              signInV4(env, config),
+            );
         // SIWE keeps the wall clock. A V4 sign-in's issuedAt comes from the
         // application's own clock, backdated by at most a minute for wallet
         // clocks behind it and never to or before the account's last
@@ -1158,10 +1388,16 @@ async function communityFetchBusiness(
           context,
           text(body.id, 64),
           text(body.signature, 32768),
-          web2 ? (address, proof, signature) => {
-            insist(!readSignInMessageV4(proof), "learning_sign_in_unavailable", 403);
-            return ports.verifyLogin(address, proof, signature);
-          } : ports.verifyLogin,
+          web2
+            ? (address, proof, signature) => {
+                insist(
+                  !readSignInMessageV4(proof),
+                  "learning_sign_in_unavailable",
+                  403,
+                );
+                return ports.verifyLogin(address, proof, signature);
+              }
+            : ports.verifyLogin,
           (ports.now ?? Date.now)(),
         );
         // The V4 sign-in is only stored: it is relayed when the learner
@@ -1340,19 +1576,32 @@ export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
 ) {
-  const deployment=provided?.deployment??deploymentProfile(env);
+  const deployment = provided?.deployment ?? deploymentProfile(env);
   if (isWeb2Deployment(deployment)) {
-    const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
-    insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin, "community_configuration_changed", 503);
+    const ports = provided ?? dependencies(env),
+      config = await freshAuthority(ports, deployment)();
+    insist(
+      config.schema === "pirate.community-config/4" &&
+        config.communityId === deployment.directoryProfile.communityId &&
+        config.app.origin === deployment.origin,
+      "community_configuration_changed",
+      503,
+    );
     await recoverCommunityJobs(env.DB, env.JOBS);
-    await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
-    const privatePractice=communityPrivatePractice(env,deployment);
-    if(privatePractice?.activities.study) {
-      requirePrivateStudy(env,config,privatePractice);
-      await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
-        client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
-      },now:ports.now});
+    await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
+    const privatePractice = communityPrivatePractice(env, deployment);
+    if (privatePractice?.activities.study) {
+      requirePrivateStudy(env, config, privatePractice);
+      await recoverStudyLessons({
+        env,
+        db: env.DB,
+        config,
+        reads: ports.publicReads ?? {
+          client: megaethReadClient(undefined, deployment.rpcUrl),
+          profile: publicPostsProfile(deployment),
+        },
+        now: ports.now,
+      });
     }
     return;
   }
@@ -1429,8 +1678,12 @@ export async function communityScheduled(
       failures.push(error);
     }
   }
-  if (provided?.privateDance || env.DANCE_PRODUCTION_INPUTS || env.DANCE_REWARD_SOURCE_JSON ||
-    env.DANCE_REWARD_SOURCE_SELECTION_HASH) {
+  if (
+    provided?.privateDance ||
+    env.DANCE_PRODUCTION_INPUTS ||
+    env.DANCE_REWARD_SOURCE_JSON ||
+    env.DANCE_REWARD_SOURCE_SELECTION_HASH
+  ) {
     try {
       ports ??= provided ?? dependencies(env);
       const config = await ports.configuration();
@@ -1477,9 +1730,11 @@ export async function communityQueue(
   env: CommunityEnv,
   provided?: CommunityDependencies,
 ) {
-  const deployment=provided?.deployment??deploymentProfile(env);
+  const deployment = provided?.deployment ?? deploymentProfile(env);
   const ports = provided ?? dependencies(env);
-  let config = await (isWeb2Deployment(deployment) ? freshAuthority(ports,deployment)() : ports.configuration());
+  let config = await (isWeb2Deployment(deployment)
+    ? freshAuthority(ports, deployment)()
+    : ports.configuration());
   insist(
     config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin,
@@ -1492,9 +1747,14 @@ export async function communityQueue(
     try {
       const job = message.body;
       if (isWeb2Deployment(deployment)) {
-        config = await freshAuthority(ports,deployment)();
-        insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
-          config.app.origin === deployment.origin, "community_configuration_changed", 503);
+        config = await freshAuthority(ports, deployment)();
+        insist(
+          config.schema === "pirate.community-config/4" &&
+            config.communityId === deployment.directoryProfile.communityId &&
+            config.app.origin === deployment.origin,
+          "community_configuration_changed",
+          503,
+        );
         publication = undefined;
       }
       if (job.kind === "community-media/1") {
@@ -1509,7 +1769,12 @@ export async function communityQueue(
       } else {
         publication ??=
           ports.releaseRuntime?.(config) ??
-          firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+          firstSongRuntime(
+            env,
+            config,
+            freshAuthority(ports, deployment),
+            deployment,
+          );
         await runCommunityJob(publication, env.JOBS, job.jobId);
       }
       message.ack();

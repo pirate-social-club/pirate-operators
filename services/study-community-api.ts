@@ -1,6 +1,7 @@
 import {
   accountSession,
   authenticatedWrite,
+  type AccountSession,
 } from "../packages/community/accounts.ts";
 import {
   bytes32,
@@ -14,30 +15,15 @@ import { StudyError } from "../packages/study/contracts.ts";
 import { liveStudy, type StudyCommunityPorts } from "./study-community.ts";
 import { studyPrivateHistory } from "./study-history.ts";
 
-export async function studyCommunityApi(
+export async function studyCommunityAuthorizedApi(
   request: Request,
   ports: StudyCommunityPorts,
   context: { communityId: `0x${string}`; origin: string },
   headers: Headers,
+  session: AccountSession,
 ): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/study/")) return null;
-  // Writes refuse a foreign Origin before reading the session.
-  if (request.method !== "GET") requestOrigin(request, context.origin);
-  const current = await accountSession(request, ports.db, context);
-  // The page names the account whose lesson it shows. If the session cookie now
-  // belongs to another account, refuse before CSRF, whose token also changed,
-  // so the page learns why and clears instead of reporting a failed save.
-  const expected = request.headers.get("x-study-account");
-  if (
-    expected !== null &&
-    expected.toLowerCase() !== current.wallet.toLowerCase()
-  )
-    throw new StudyError("study_account_changed", 409);
-  const session =
-    request.method === "GET"
-      ? current
-      : await authenticatedWrite(request, ports.db, context);
   const reply = (value: unknown) => Response.json(value, { headers });
   const history =
     /^\/api\/study\/lessons\/([a-zA-Z0-9_-]{16,128})\/history$/.exec(
@@ -114,4 +100,31 @@ export async function studyCommunityApi(
     return reply(await study.submit(id, attempt, request));
   }
   throw new StudyError("study_route_not_found", 404);
+}
+
+export async function studyCommunityApi(
+  request: Request,
+  ports: StudyCommunityPorts,
+  context: { communityId: `0x${string}`; origin: string },
+  headers: Headers,
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/api/study/")) return null;
+  // Writes refuse a foreign Origin before reading the session.
+  if (request.method !== "GET") requestOrigin(request, context.origin);
+  const current = await accountSession(request, ports.db, context);
+  // The page names the account whose lesson it shows. If the session cookie now
+  // belongs to another account, refuse before CSRF, whose token also changed,
+  // so the page learns why and clears instead of reporting a failed save.
+  const expected = request.headers.get("x-study-account");
+  if (
+    expected !== null &&
+    expected.toLowerCase() !== current.wallet.toLowerCase()
+  )
+    throw new StudyError("study_account_changed", 409);
+  const session =
+    request.method === "GET"
+      ? current
+      : await authenticatedWrite(request, ports.db, context);
+  return studyCommunityAuthorizedApi(request, ports, context, headers, session);
 }
