@@ -6,9 +6,9 @@ runner_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 BASE_COMMIT="d8902ff027043094f072e2fcdd1850da7b98a3a2"
 BASE_ARCHIVE_SHA256="0e126ac183444e2f6faf6f81c1109348aea3f96209255dc952596b17436a4c43"
-OVERLAY_SHA256="3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c"
-WORKER_SHA256="90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da"
-DORMANT_CONFIG_SHA256="b7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8"
+OVERLAY_SHA256="1a665c26902eea0649cecae4b93cc25204a33ff4044ac2d1911fb10d70b01c73"
+WORKER_SHA256="3f342ba632e5754e5a8bac8137a0cbe55dbb89021bcad9f756c41cc823b65cf0"
+DORMANT_CONFIG_SHA256="b3b00828b3fc2bef8a8595374884c541ae37f9a8eb56cea0158adbbbd861a23e"
 ROOT_LOCK_SHA256="2c257694e5ebf640b9eab2a8587b347681ab77585a3e16f8364747c589335702"
 WEB_LOCK_SHA256="8d0ee26394bcf2ed343e54cceb39e517ce9f14dfed4c4a45ecf3c02229e12722"
 WIZARD_LOCK_SHA256="cfd01a4ce346f812c4d48f387ff4cf9bb2fe786525cc826de18a31ba20752d4f"
@@ -207,7 +207,7 @@ const tap = fs.readFileSync(path.join(dir, "qualified-wizard-tests.tap"), "utf8"
 const mounted = JSON.parse(fs.readFileSync(path.join(dir, "wizard-mounted-successor.json"), "utf8"));
 const retry = JSON.parse(fs.readFileSync(path.join(dir, "wizard-approval-retry.json"), "utf8"));
 if (!tap.includes("ℹ tests 2") || !tap.includes("ℹ pass 2") || !tap.includes("ℹ fail 0")) process.exit(1);
-if (mounted.sha256 !== "0x90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da") process.exit(1);
+if (mounted.sha256 !== "0x3f342ba632e5754e5a8bac8137a0cbe55dbb89021bcad9f756c41cc823b65cf0") process.exit(1);
 if (retry.wizardBase !== "d8902ff027043094f072e2fcdd1850da7b98a3a2" || retry.broadcasts !== 1 || retry.samePreparedAndSignedOriginal !== true) process.exit(1);
 NODE
 
@@ -242,14 +242,28 @@ fi
     --configuration "$dormant_config" \
     --configuration-sha256 "$DORMANT_CONFIG_SHA256" \
     >"$output_dir/resource-collection.json" 2>"$output_dir/resource-collection.err"
+  ./run.sh \
+    >"$output_dir/resource-collection-canary.json" 2>"$output_dir/resource-collection-canary.err"
 )
-node - "$output_dir/resource-collection.json" <<'NODE'
+node - "$output_dir/resource-collection.json" "$output_dir/resource-collection-canary.json" <<'NODE'
 const fs = require("node:fs");
 const x = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-if (x.workerModuleSha256 !== "90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da") process.exit(1);
-if (x.configurationSha256 !== "0xb7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8") process.exit(1);
+const canary = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (x.input !== "digest-pinned-mount") process.exit(1);
+if (x.workerModuleSha256 !== "3f342ba632e5754e5a8bac8137a0cbe55dbb89021bcad9f756c41cc823b65cf0") process.exit(1);
+if (x.configurationSha256 !== "0xb3b00828b3fc2bef8a8595374884c541ae37f9a8eb56cea0158adbbbd861a23e") process.exit(1);
 if (!Array.isArray(x.signerBindings) || x.signerBindings.length !== 0) process.exit(1);
 if (!Array.isArray(x.actions) || x.actions.length !== 0) process.exit(1);
+if (canary.input !== "inert-canary") process.exit(1);
+if (canary.workerModuleSha256 !== "3c4fb7c99bed6fdad8add87dfbf051757d5d992f4441b262a69360c695085b9a") process.exit(1);
+if (canary.configurationSha256 !== "0x07f7697e6f803476234be681469eedbbca5a667d0f5ef4a612e86d38b96aff77") process.exit(1);
+if (!Array.isArray(canary.signerBindings) || canary.signerBindings.length !== 0) process.exit(1);
+if (!Array.isArray(canary.actions) || canary.actions.length !== 0) process.exit(1);
+if (!Array.isArray(canary.negativeControls) || canary.negativeControls.length !== 6) process.exit(1);
+for (const control of ["wrong_worker_digest", "wrong_configuration_digest", "legacy_two_entry_configuration",
+  "noncanonical_configuration", "superseded_release_digest_configuration", "changed_0003_bytes"]) {
+  if (!canary.negativeControls.includes(control)) process.exit(1);
+}
 NODE
 
 MIGRATION_STATUS="$migration_status" OUTPUT_DIR="$output_dir" ARCHIVE_MODE="$archive_mode" node <<'NODE'
@@ -270,9 +284,9 @@ const receipt = {
   hostedReleaseAnchor: {
     reviewedExactCommit: "d8902ff027043094f072e2fcdd1850da7b98a3a2",
     independentChecksums: {
-      sourceOverlaySha256: "3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c",
-      workerSha256: "90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da",
-      dormantConfigurationSha256: "b7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8",
+      sourceOverlaySha256: "1a665c26902eea0649cecae4b93cc25204a33ff4044ac2d1911fb10d70b01c73",
+      workerSha256: "3f342ba632e5754e5a8bac8137a0cbe55dbb89021bcad9f756c41cc823b65cf0",
+      dormantConfigurationSha256: "b3b00828b3fc2bef8a8595374884c541ae37f9a8eb56cea0158adbbbd861a23e",
       rootPackageLockSha256: "2c257694e5ebf640b9eab2a8587b347681ab77585a3e16f8364747c589335702",
       webPackageLockSha256: "8d0ee26394bcf2ed343e54cceb39e517ce9f14dfed4c4a45ecf3c02229e12722",
       wizardPackageLockSha256: "cfd01a4ce346f812c4d48f387ff4cf9bb2fe786525cc826de18a31ba20752d4f"
@@ -286,9 +300,9 @@ const receipt = {
       : "no fixed archive digest; archive bytes are generated with git archive from the reviewed exact commit"
   },
   baseCommit: "d8902ff027043094f072e2fcdd1850da7b98a3a2",
-  overlaySha256: "3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c",
-  workerSha256: "90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da",
-  dormantConfigurationSha256: "b7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8",
+  overlaySha256: "1a665c26902eea0649cecae4b93cc25204a33ff4044ac2d1911fb10d70b01c73",
+  workerSha256: "3f342ba632e5754e5a8bac8137a0cbe55dbb89021bcad9f756c41cc823b65cf0",
+  dormantConfigurationSha256: "b3b00828b3fc2bef8a8595374884c541ae37f9a8eb56cea0158adbbbd861a23e",
   migrationStatus: process.env.MIGRATION_STATUS,
   evidence: {
     worker: "worker-candidate.mjs",
