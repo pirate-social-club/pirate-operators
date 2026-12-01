@@ -2,6 +2,8 @@
 set -euo pipefail
 umask 077
 
+runner_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
 BASE_COMMIT="d8902ff027043094f072e2fcdd1850da7b98a3a2"
 BASE_ARCHIVE_SHA256="0e126ac183444e2f6faf6f81c1109348aea3f96209255dc952596b17436a4c43"
 OVERLAY_SHA256="3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c"
@@ -191,7 +193,11 @@ check_sha256 "$WORKER_SHA256" "$output_dir/worker-candidate.mjs" "Worker candida
 cp "$output_dir/worker-candidate.mjs" "$materialized/integration/worker-candidate.mjs"
 (
   cd "$materialized/integration"
-  ./run-integration.sh >"$output_dir/integration-run.log" 2>&1
+  if test "${GITHUB_ACTIONS:-}" = "true" && test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"; then
+    "$runner_dir/run-worker-successor-github-netns.sh" "$materialized/integration" >"$output_dir/integration-run.log" 2>&1
+  else
+    ./run-integration.sh >"$output_dir/integration-run.log" 2>&1
+  fi
 )
 node - "$materialized/integration" <<'NODE'
 const fs = require("node:fs");
