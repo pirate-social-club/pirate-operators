@@ -23,6 +23,8 @@ jobs:
     uses: ./.github/workflows/community-wizard.yml
   creator:
     uses: ./.github/workflows/creator-spike.yml
+  worker-successor:
+    uses: ./.github/workflows/worker-successor.yml
   image-runtime-ca:
     name: image-runtime-ca
     runs-on: ubuntu-24.04
@@ -57,7 +59,7 @@ jobs:
   release-ready:
     name: release-ready
     if: always()
-    needs: [local, web, study, karaoke, wizard, creator, image-runtime-ca]
+    needs: [local, web, study, karaoke, wizard, creator, worker-successor, image-runtime-ca]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -69,9 +71,10 @@ jobs:
           KARAOKE_RESULT: ${{ needs.karaoke.result }}
           WIZARD_RESULT: ${{ needs.wizard.result }}
           CREATOR_RESULT: ${{ needs.creator.result }}
+          WORKER_SUCCESSOR_RESULT: ${{ needs.worker-successor.result }}
           IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
         run: |
           set -euo pipefail
-          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
+          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$WORKER_SUCCESSOR_RESULT" "$IMAGE_RESULT"; do
             test "$result" = success
           done
