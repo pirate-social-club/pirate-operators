@@ -1,0 +1,40 @@
+{
+  "baseCommit": "d8902ff027043094f072e2fcdd1850da7b98a3a2",
+  "hostedReleaseAnchor": {
+    "reviewedExactCommit": "d8902ff027043094f072e2fcdd1850da7b98a3a2",
+    "independentChecksums": {
+      "sourceOverlaySha256": "3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c",
+      "workerSha256": "90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da",
+      "dormantConfigurationSha256": "b7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8",
+      "lockfileSha256": {
+        "package-lock.json": "2c257694e5ebf640b9eab2a8587b347681ab77585a3e16f8364747c589335702",
+        "apps/web/package-lock.json": "8d0ee26394bcf2ed343e54cceb39e517ce9f14dfed4c4a45ecf3c02229e12722",
+        "apps/community-wizard/package-lock.json": "cfd01a4ce346f812c4d48f387ff4cf9bb2fe786525cc826de18a31ba20752d4f"
+      }
+    }
+  },
+  "baseArchiveSha256": {
+    "value": "0e126ac183444e2f6faf6f81c1109348aea3f96209255dc952596b17436a4c43",
+    "appliesTo": "supplied-archive mode only",
+    "notAGitArchiveInvariant": true,
+    "gitArchiveMode": "no fixed archive digest; archive bytes are generated with git archive from the reviewed exact commit"
+  },
+  "sourceOverlaySha256": "3f40e005c566487788ec152f6ddebc95409fe3e334c4ac650a00eb0df8179d5c",
+  "workerSha256": "90997c311257f3e5027524891120f4cb967b4bc9b10391df4f089ec4810204da",
+  "dormantConfigurationSha256": "b7e4ef73bb1e42166a9a47c655a28fe8caef44b2f55218c76d7b53bdbaa921d8",
+  "lockfileSha256": {
+    "package-lock.json": "2c257694e5ebf640b9eab2a8587b347681ab77585a3e16f8364747c589335702",
+    "apps/web/package-lock.json": "8d0ee26394bcf2ed343e54cceb39e517ce9f14dfed4c4a45ecf3c02229e12722",
+    "apps/community-wizard/package-lock.json": "cfd01a4ce346f812c4d48f387ff4cf9bb2fe786525cc826de18a31ba20752d4f"
+  },
+  "protectedR3Inputs": {
+    "worker.mjs": "394eb8fa89df1e94e5d19c67fee5184a61ac26b59317142089f3a67a767bb057",
+    "HOSTED-CONFIGURATION.private.json": "b2c9e185fef2b72f4ff9bf5eed4ed97d5986de1b00b898c3e750d86b4a907139",
+    "publicArtifacts": "excluded"
+  },
+  "webDanceTypecheckDependencies": {
+    "@solidjs/web": "2.0.0-rc.21",
+    "solid-js": "2.0.0-rc.21",
+    "mediabunny": "1.55.5"
+  }
+}

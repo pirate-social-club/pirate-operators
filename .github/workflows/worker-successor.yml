@@ -1,0 +1,69 @@
+name: Worker successor exact source
+'on':
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  exact-source:
+    name: worker-successor-exact-source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        id: foundry
+        continue-on-error: true
+        with:
+          version: v1.9.0
+      - name: Retry pinned Foundry installation
+        if: steps.foundry.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Require exact release inputs
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git cat-file -e d8902ff027043094f072e2fcdd1850da7b98a3a2^{commit}
+          test -x harness/ci/run-worker-successor-ci.sh
+          test -f release/jazleeuw-successor/source-overlay.tar.gz
+          test -f release/jazleeuw-successor/worker-dormant-configuration.unsigned.json
+      - name: Run exact-source Worker qualification
+        run: |
+          set -euo pipefail
+          harness/ci/run-worker-successor-ci.sh \
+            --source-root "$GITHUB_WORKSPACE" \
+            --overlay release/jazleeuw-successor/source-overlay.tar.gz \
+            --dormant-config release/jazleeuw-successor/worker-dormant-configuration.unsigned.json \
+            --dependency-mode ci \
+            --output-dir "$RUNNER_TEMP/worker-successor-exact-source"
+      - name: Upload non-secret qualification evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: worker-successor-exact-source
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/worker-successor-exact-source/qualification.json
+            ${{ runner.temp }}/worker-successor-exact-source/worker-candidate.mjs
+            ${{ runner.temp }}/worker-successor-exact-source/resource-collection.json
+            ${{ runner.temp }}/worker-successor-exact-source/migration-skipped.json
+            ${{ runner.temp }}/worker-successor-exact-source/root-typecheck.log
+            ${{ runner.temp }}/worker-successor-exact-source/worker-targeted-typecheck.log
+            ${{ runner.temp }}/worker-successor-exact-source/worker-esbuild.log
+            ${{ runner.temp }}/worker-successor-exact-source/integration-run.log
+            ${{ runner.temp }}/worker-successor-exact-source/materialized/integration/qualified-wizard-tests.tap
+            ${{ runner.temp }}/worker-successor-exact-source/materialized/integration/wizard-mounted-successor.json
+            ${{ runner.temp }}/worker-successor-exact-source/materialized/integration/wizard-approval-retry.json
