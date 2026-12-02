@@ -9,7 +9,6 @@ import { Button, FormNote } from "../design-system.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
   CATALOG_RELEASE_POLICY,
-  requiresDeclaredRating,
   songCapability,
   type CommunityHostContext,
 } from "./community-contracts.ts";
@@ -107,11 +106,9 @@ function CommunityHostView(
   const issue = () =>
     !capability().allowed
       ? capability().reason
-      : requiresDeclaredRating(policy()) && !r.rating()
-        ? "Declare the release rating before uploading."
-        : policy() === CATALOG_RELEASE_POLICY && r.allowsDerivatives() === null
-          ? "Choose whether derivative use is allowed before uploading."
-          : "";
+      : policy() === CATALOG_RELEASE_POLICY && r.allowsDerivatives() === null
+        ? "Choose whether derivative use is allowed before uploading."
+        : "";
   const flow = {
     get prepared() {
       return (
@@ -151,7 +148,6 @@ function CommunityHostView(
           file: r.song().primaryAudioUpload!,
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
-          rating: r.rating(),
           allowsDerivatives: r.allowsDerivatives(),
         });
         return lease.active();
@@ -233,8 +229,6 @@ function CommunityHostView(
         release={{
           authorized: () => capability().allowed,
           policy,
-          rating: r.rating,
-          onRating: r.setRating,
           allowsDerivatives: r.allowsDerivatives,
           onAllowsDerivatives: r.setAllowsDerivatives,
           language: () =>

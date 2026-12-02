@@ -74,7 +74,6 @@ export function shellFixture(origin = "https://fixture.invalid") {
     file,
     instrumental: file,
     vocals: file,
-    rating: "general",
   };
   let phase = "admission",
     master = false,

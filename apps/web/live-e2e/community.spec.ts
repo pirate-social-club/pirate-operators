@@ -169,8 +169,9 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).toBeEnabled();
   await expect(composer.getByRole("checkbox")).toHaveCount(0);
   await expect(
-    composer.getByRole("radio", { name: "General", exact: true }),
-  ).toBeChecked();
+    composer.getByRole("radio", { name: /^(General|18\+)$/ }),
+  ).toHaveCount(0);
+  expect(original!.body.rating).toBe("general");
   const restored = await retainedRelease(page, state.accountId);
   expect(restored!.requestId).toBe(original!.requestId);
   expect(restored!.body).toEqual(original!.body);

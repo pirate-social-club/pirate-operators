@@ -173,7 +173,6 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
     file,
     instrumental: file,
     vocals: file,
-    rating: "general",
   });
   await controller.publish();
   seedOwner.dispose();

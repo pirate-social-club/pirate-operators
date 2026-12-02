@@ -27,7 +27,6 @@ export interface SongReleaseInput {
   file: File;
   instrumental: File;
   vocals: File;
-  rating: "general" | "adult" | null;
   allowsDerivatives?: boolean | null;
 }
 export type SongCommand =
@@ -194,7 +193,7 @@ export class CommunitySongController {
     if (draft.hashes.audio !== draft.body.audioSha256)
       throw new Error("Saved master digest changed.");
   }
-  private async capture(input: SongReleaseInput) {
+  private async capture(input: SongReleaseInput, rating: "general" | "adult" = "general") {
     if (!songCapability(this.owner.current).allowed)
       throw new Error(songCapability(this.owner.current).reason);
     for (const file of [input.file, input.instrumental, input.vocals]) {
@@ -211,8 +210,6 @@ export class CommunitySongController {
     )
       throw new Error("Check the title, lyrics and language.");
     const policy = this.owner.current.capabilities.policyVersion;
-    if (requiresDeclaredRating(policy) && !input.rating)
-      throw new Error("Declare the release rating before reserving it.");
     let terms: { revision: 1; allowsDerivatives: boolean } | undefined;
     if (policy === CATALOG_RELEASE_POLICY) {
       if (typeof input.allowsDerivatives !== "boolean")
@@ -234,7 +231,7 @@ export class CommunitySongController {
       acceptedPolicy: policy,
       audioSha256: hashes.audio,
       audioBytes: input.file.size,
-      ...(requiresDeclaredRating(policy) ? { rating: input.rating! } : {}),
+      ...(requiresDeclaredRating(policy) ? { rating } : {}),
       ...(terms ? { terms } : {}),
     };
     return {
@@ -455,7 +452,7 @@ export class CommunitySongController {
           pending: null,
         });
       } else if (input) {
-        const next = await this.capture(input);
+        const next = await this.capture(input, this.record.body.rating);
         if (
           next.bodyDigest !== this.record.bodyDigest ||
           next.hashes.instrumental !== this.record.hashes.instrumental ||

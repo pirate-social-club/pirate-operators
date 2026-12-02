@@ -335,6 +335,16 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "installation-prepare" && journal.installPlan && journal.pending !== "installation-prepare") {
+      exact(body, []);
+      insist(input.installation, "web2_installation_unavailable", 503);
+      checkInstallationPlan(journal.installPlan, journal.installDraft);
+      return snapshot();
+    }
+    // Only the selected host can settle an unknown installation effect.
+    insist(journal.pending !== "install" || action === "install" || action === "installation-status",
+      "web2_installation_status_required", 409);
+    let uncertainInstall = false;
     busy = true;
     try {
       if (action === "resume-prepare") {
@@ -644,10 +654,10 @@ export async function createWeb2Setup(
         if (action !== "installation-prepare")
           insist(journal.installPlan, "web2_installation_review_required", 409);
         if (!journal.installDraft) journal.installDraft = enrollmentDraft();
-        journal.revision++;
-        journal.pending = action;
-        await save();
         if (!journal.installPlan) {
+          journal.revision++;
+          journal.pending = "installation-prepare";
+          await save();
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
             structuredClone(journal.installationReselection) ?? undefined,
@@ -694,6 +704,8 @@ export async function createWeb2Setup(
             await input.installation.checkRegisteredApproval(selection, candidate);
           }
           journal.installationCommitment = candidate;
+          journal.revision++;
+          journal.pending = "install";
           // The operator's approval is part of the pre-effect original. It must
           // be durable before Docker/launcher effects, so a restart during apply
           // reconciles this same installation instead of requesting a new review.
@@ -705,8 +717,13 @@ export async function createWeb2Setup(
               ? await input.installation.apply(selection)
               : await input.installation.status(selection);
           checkObservation(observation, p);
+          // An unavailable read cannot disprove the last confirmed running observation.
+          if (action === "installation-status" && observation.state === "unavailable")
+            insist(!canReselectInstallation(journal), "web2_installation_readback_unavailable", 503);
           journal.observation = observation;
-          journal.phase =
+          uncertainInstall = journal.pending === "install" &&
+            (observation.state === "unavailable" || observation.state === "starting");
+          journal.phase = uncertainInstall ? "unknown" :
             observation.state === "running" ? "running" : "pending";
           if (
             observation.state === "running" &&
@@ -733,7 +750,7 @@ export async function createWeb2Setup(
           }
         }
       } else insist(false, "unknown_web2_action", 404);
-      journal.pending = null;
+      journal.pending = uncertainInstall ? "install" : null;
       journal.revision++;
       await save();
     } catch (error) {

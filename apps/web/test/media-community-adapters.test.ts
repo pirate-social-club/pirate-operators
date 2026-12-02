@@ -114,7 +114,6 @@ function input(): SongReleaseInput {
       type: "audio/mpeg",
     }),
     vocals: new File(["vocals"], "vocals.mp3", { type: "audio/mpeg" }),
-    rating: "general",
   };
 }
 function server() {
@@ -454,7 +453,7 @@ test(
 );
 
 test(
-  "capabilities, curated policy, rating and account aliases deny before reservation",
+  "capabilities, curated policy, catalog permissions and account aliases deny before reservation",
   { timeout: 4000 },
   async () => {
     for (const policy of [OWNER_RELEASE_POLICY, catalogPolicy])
@@ -464,7 +463,6 @@ test(
         "publication",
         "unknown-policy",
         "curated",
-        "rating",
         ...(policy === catalogPolicy ? ["terms" as const] : []),
         "length",
       ] as const) {
@@ -481,7 +479,6 @@ test(
         if (kind === "terms") value.allowsDerivatives = null;
         if (kind === "curated")
           current.capabilities.policyVersion = SINGLE_CURATED_RELEASE;
-        if (kind === "rating") value.rating = null;
         if (kind === "length") value.title = "x".repeat(201);
         const owner = captureCommunityOwner(() => current),
           controller = new CommunitySongController({

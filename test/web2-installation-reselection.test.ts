@@ -91,3 +91,43 @@ for (const refused of [false, true]) {
     }
   });
 }
+
+for (const interruptedInstall of [false, true]) {
+  test(`retired-host status preserves the original recovery decision across restart (lost Install: ${interruptedInstall})`, async () => {
+    const f = await hostedWizardFixture({ scriptedInstallation: true, publishing: true });
+    try {
+      const prepared = await f.prepare();
+      await f.send("authorize", { signature: await f.sign(prepared.challenge) });
+      await f.install();
+      await f.mine();
+      const initial = await f.send("reconcile", {});
+      const { planId, planDigest } = initial.installPlan!;
+      const selection = { planId, planDigest };
+      f.retireScriptedInstallation();
+      f.refuseHostedStatus();
+      if (interruptedInstall)
+        assert.equal((await f.post("install", { ...selection, approved: true })).status, 502);
+      const before = JSON.parse(await readFile(f.journal, "utf8"));
+      const review = await f.send("installation-prepare", {});
+      assert.deepEqual(review.installPlan, initial.installPlan);
+      assert.deepEqual(JSON.parse(await readFile(f.journal, "utf8")), before);
+      assert.equal((await f.post("installation-status", {})).status, 502);
+      f.reportInstallationUnavailable(true);
+      assert.equal((await f.post("installation-status", {})).status, interruptedInstall ? 200 : 503);
+      await f.restart();
+      const hostedCalls = f.hostedCalls();
+      assert.equal((await f.post("reconcile", {})).status, 409);
+      await f.restart();
+      const after = JSON.parse(await readFile(f.journal, "utf8"));
+      assert.deepEqual(after.installationCommitment, before.installationCommitment);
+      assert.deepEqual(after.enrollment, before.enrollment);
+      assert.equal(after.pending, interruptedInstall ? "install" : "reconcile");
+      assert.equal((await f.state()).installationReselectionAvailable, !interruptedInstall);
+      assert.equal((await f.post("installation-reselect", selection)).status, interruptedInstall ? 409 : 200);
+      assert.equal(f.hostedCalls() - hostedCalls, interruptedInstall ? 0 : 1);
+      assert.equal(f.broadcasts(), 1);
+    } finally {
+      await f.close();
+    }
+  });
+}

@@ -493,6 +493,7 @@ export async function hostedWizardFixture(
     // running state for UI/server tests; it is not installer, container, ingress
     // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
     let scriptedRetired = false, scriptedSuccessorDrift: "generation" | "digest" | "target" | null = null;
+    let scriptedStatusUnavailable = false;
     let fixtureNow: number | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
       now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
@@ -556,12 +557,15 @@ export async function hostedWizardFixture(
         },
         async apply(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
+          if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
           if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
           running=true;
           return {...selection,installationId:plan.installationId,state:"running" as const};
         },
         async status(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
+          if (scriptedStatusUnavailable) return {...selection, installationId:plan.installationId, state:"unavailable" as const};
+          if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
           return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
         },
         async close() {},
@@ -894,6 +898,7 @@ export async function hostedWizardFixture(
       installationAttempts:()=>installationAttempts,
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
+      reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
       async advanceChainClock(timestamp: number) {

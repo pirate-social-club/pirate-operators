@@ -15,7 +15,6 @@ async function composerCase(root: HTMLElement, policy: string) {
   let prepareCalls = 0,
     posted = 0,
     finish!: (value: boolean) => void;
-  const [rating, setRating] = createSignal<"general" | "adult" | null>(null);
   const [allowsDerivatives, setAllowsDerivatives] = createSignal<
     boolean | null
   >(null);
@@ -38,13 +37,11 @@ async function composerCase(root: HTMLElement, policy: string) {
         release={{
           authorized: () => true,
           policy: () => policy,
-          rating,
-          onRating: setRating,
           allowsDerivatives,
           onAllowsDerivatives: setAllowsDerivatives,
           language: () => "en",
           issue: () =>
-            !rating() || (catalog && allowsDerivatives() === null)
+            catalog && allowsDerivatives() === null
               ? "Choose the required release settings"
               : "",
         }}
@@ -95,15 +92,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     check(!checkbox, "unexpected release acknowledgement checkbox");
     for (const path of ["/terms", "/privacy"])
       check(root.querySelector(`a[href="${path}"]`), `missing ${path} link`);
-    button("Next")!.click();
-    await settle();
-    check(Number(prepareCalls) === 0, "missing declared rating started upload");
-    const general = root.querySelector<HTMLInputElement>(
-      'input[type="radio"][value="general"]',
-    );
-    check(general, "actual declared rating producer absent");
-    general.click();
-    await settle();
+    check(!root.querySelector('[aria-label="Declared release rating"]'), "unexpected age selector");
     if (catalog) {
       button("Next")!.click();
       await settle();
@@ -144,6 +133,7 @@ async function composerCase(root: HTMLElement, policy: string) {
         !root.textContent?.includes("Remix and sell"),
       "backend review claims unsupported licensing",
     );
+    check(!root.textContent?.includes("Declared rating"), "unexpected age on Review");
     if (catalog)
       check(
         root.textContent?.includes("Not allowed"),

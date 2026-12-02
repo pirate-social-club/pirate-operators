@@ -43,6 +43,7 @@ import {
   createWeb2RuntimeBinder,
   optionalWeb2Record,
   type Web2RuntimeBindingInputs,
+  type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
@@ -69,6 +70,25 @@ export interface Web2BootstrapInputs {
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
+/** A clean successor can open the Wizard to select its predecessor. Once it
+ * has bound a runtime, require the saved selection before inspecting that
+ * runtime: restoring a binding can itself materialize missing host records. */
+export async function resumeWithWeb2Journal(
+  wizardDirectory: string,
+  policy: Pick<Web2RuntimeBindingPolicy, "bindingDirectory" | "retiredBindingPolicyFile" | "retiredBindingPolicyDigest">,
+  resume: (journal: Journal | null) => Promise<void>,
+) {
+  const journal = await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
+  if (!journal)
+    assert(!await optionalWeb2Record(join(wizardDirectory, "web2-wizard-initialized.json")), "web2_original_missing");
+  if (!journal?.installationReselection &&
+      (policy.retiredBindingPolicyFile !== undefined || policy.retiredBindingPolicyDigest !== undefined)) {
+    assert(!await optionalWeb2Record(join(policy.bindingDirectory, "web2-bound-runtime.json")),
+      "web2_installation_reselection_required");
+    return;
+  }
+  await resume(journal);
+}
 /** The setup port is available before enrollment exists. Only its
  * prepare method may bind the real persisted enrollment to a strict runtime. */
 export async function createWeb2BootstrapInstallation(
@@ -76,6 +96,8 @@ export async function createWeb2BootstrapInstallation(
   wizardDirectory: string,
   signal?: AbortSignal,
 ) {
+  const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
+  const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
   const binder = await createWeb2RuntimeBinder(inputs);
   let installation: Web2InstalledService | undefined,
     closed = false,
@@ -133,10 +155,7 @@ export async function createWeb2BootstrapInstallation(
   };
   return {
     port,
-    async resumeOriginal() {
-      const journal = await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
-      if (!journal)
-        assert(!await optionalWeb2Record(join(wizardDirectory, "web2-wizard-initialized.json")), "web2_original_missing");
+    resumeOriginal: () => resumeWithWeb2Journal(wizardDirectory, recoveryPolicy, async (journal) => {
       const fence = journal?.installationReselection;
       const host = await binder.retained(fence);
       if (host) {
@@ -156,7 +175,7 @@ export async function createWeb2BootstrapInstallation(
         }
         await installation.resumeOriginal();
       }
-    },
+    }),
     async shutdownService() {
       closed = true;
       await idle;
@@ -256,7 +275,6 @@ export async function launchWeb2LocalInstallation(
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   try {
     if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
-    await installation.resumeOriginal();
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
       frontPort: runtime.frontPort,
@@ -265,6 +283,7 @@ export async function launchWeb2LocalInstallation(
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
       assertHeld: () => inputs.binding.lease.assertHeld(),
+      beforeListen: () => installation.resumeOriginal(),
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,

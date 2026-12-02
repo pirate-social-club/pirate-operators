@@ -76,6 +76,7 @@ export interface Web2InstallationHostInputs {
   hostFingerprint: string;
   nativeRuntimeDirectory: string;
   now: () => number;
+  checkVacancy?(plan: Web2InstallPlan, created: boolean): Promise<void>;
   signProfile(
     body: Web2InstallPlan,
     generation: number,
@@ -89,7 +90,7 @@ export async function createWeb2Installation(
   input: Web2InstallationHostInputs,
   signal?: AbortSignal,
 ): Promise<Web2InstalledService> {
-  const { lease, signProfile, now } = input;
+  const { lease, signProfile, now, checkVacancy } = input;
   const selected = structuredClone({
     release: input.release,
     applicationRelease: input.applicationRelease,
@@ -452,6 +453,8 @@ export async function createWeb2Installation(
         const prior = await optionalRecord(
           join(selected.planDirectory, "web2-start-intent.json"),
         );
+        if (!prior) await checkVacancy?.(body, false);
+        let neverStarted = !prior;
         await retain(selected.planDirectory, "web2-launch", {
           schema: "pirate.linux-web2-launch/1",
           release: selected.release,
@@ -473,6 +476,7 @@ export async function createWeb2Installation(
             state.resources.every((r) => r.actual !== null),
             "original_start_effect_uncertain",
           );
+          neverStarted = state.resources.every((r) => r.actual.State.Status === "created");
         } else {
           await retain(selected.planDirectory, "web2-start-intent", intent);
           await current();
@@ -480,6 +484,7 @@ export async function createWeb2Installation(
         }
         await retainPublicIngress(ingress, lease);
         await current();
+        if (neverStarted) await checkVacancy?.(body, true);
         await controller.start(AbortSignal.timeout(120000), current);
         let ingressWait: CommunityIngressWaitObservation | undefined;
         try {

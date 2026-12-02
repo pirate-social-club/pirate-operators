@@ -8,6 +8,7 @@ import { enrollmentTypedData, parseEnrollment } from "../../packages/community/h
 import { unsignedInstallationPlanCommitment, installationPlanCommitmentTypedData, type Web2InstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { processIdentity, privateDirectory, sameProcess } from "./backend-state.ts";
 import { canonicalDigest, evidenceId, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import type { createLocalController } from "./local-target-controller.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { authenticateWeb2Enrollment, type Web2ChainAuthority, type Web2EnrollmentEvidence } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -80,7 +81,8 @@ function writableMounts(policy: Web2RuntimeBindingPolicy) {
  * were for running that generation; it is read here only as an inventory.
  * Archive contents and their custody are proved separately by the operator. */
 export async function checkRetiredWeb2Target(
-  policy: Web2RuntimeBindingPolicy, prior: LinuxWeb2PlanSummary, trust: TrustAnchor,
+  policy: Web2RuntimeBindingPolicy, prior: LinuxWeb2PlanSummary | number, trust: TrustAnchor,
+  retainedFiles: ReadonlySet<string> = new Set(),
 ) {
   const file = policy.retiredBindingPolicyFile, digest = policy.retiredBindingPolicyDigest;
   insist(typeof file === "string" && isAbsolute(file) && typeof digest === "string" &&
@@ -88,14 +90,23 @@ export async function checkRetiredWeb2Target(
   const record = await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(file);
   insist(canonicalDigest(record) === digest, retired, 409);
   const old = verifyRecord(record, trust);
-  const binding = prior.binding, ingress = publicIngressFrom(old.ingress);
+  const ingress = publicIngressFrom(old.ingress);
   insist(old.schema === "pirate.web2-runtime-binding-policy/1" &&
-    old.installationId === prior.installationId && old.target.installationId === old.installationId &&
+    old.target.installationId === old.installationId &&
     old.graph.installationId === old.installationId && old.bindingDirectory === old.graph.stateRoots.configuration &&
-    old.generation === binding.generation && old.graph.durableScope === binding.durableScope &&
-    old.hostFingerprint === binding.hostFingerprint && old.origin === prior.summary.origin && ingress.origin === old.origin &&
-    old.bootstrapArtifactDigest === binding.releaseArtifactDigest && old.bootstrapSourceDigest === binding.releaseSourceDigest &&
-    web2TargetDigest(old.target, ingress, old.nativeRuntimeDirectory) === binding.targetDigest, retired, 409);
+    ingress.origin === old.origin, retired, 409);
+  if (typeof prior === "number") {
+    // The Wizard already retained the digest of this exact successor policy,
+    // including the digest of its issuer-signed historical inventory.
+    insist(old.generation === prior, retired, 409);
+  } else {
+    const binding = prior.binding;
+    insist(old.installationId === prior.installationId && old.generation === binding.generation &&
+      old.graph.durableScope === binding.durableScope && old.hostFingerprint === binding.hostFingerprint &&
+      old.origin === prior.summary.origin && old.bootstrapArtifactDigest === binding.releaseArtifactDigest &&
+      old.bootstrapSourceDigest === binding.releaseSourceDigest &&
+      web2TargetDigest(old.target, ingress, old.nativeRuntimeDirectory) === binding.targetDigest, retired, 409);
+  }
   // The caller inspected all Docker mounts touching the successor's writable
   // roots. They must cover the same paths on the same daemon as the prior target.
   insist(policy.installationId === old.installationId && policy.generation > old.generation &&
@@ -103,20 +114,47 @@ export async function checkRetiredWeb2Target(
     policy.origin === old.origin && policy.target.daemonId === old.target.daemonId &&
     policy.target.stateRoot === old.target.stateRoot &&
     canonical(writableMounts(policy)) === canonical(writableMounts(old)), retired, 409);
-  await checkVacatedTarget(old);
-  await checkVacatedTarget(policy);
+  await checkVacatedTarget(old, retainedFiles);
+  await checkVacatedTarget(policy, retainedFiles);
 }
 
-async function checkVacatedTarget(policy: Web2RuntimeBindingPolicy) {
+export async function checkWeb2CutoverHost(
+  controller: Awaited<ReturnType<typeof createLocalController>>, policy: Web2RuntimeBindingPolicy,
+  prior: LinuxWeb2PlanSummary | number, trust: TrustAnchor, retainedFiles = new Set<string>(),
+  created = false,
+) {
+  const host = await controller.inspectHost(AbortSignal.timeout(45000));
+  insist(host.supported && host.fingerprint === policy.hostFingerprint, retired, 409);
+  const expectedIds: string[] = [];
+  for (const { actual, spec } of host.resources) {
+    if (created) {
+      // Docker has created this exact recorded container, but its native
+      // application has never started. No durable application bytes belong to it.
+      insist(actual?.State.Status === "created" && !actual.State.Running, retired, 409);
+      expectedIds.push(actual.Id);
+      retainedFiles.add(join(policy.target.resourceDirectory, evidenceId(spec.key) + ".json"));
+    } else insist(actual === null, retired, 409);
+  }
+  const labelled = await controller.command(["container", "ls", "--all", "--quiet", "--no-trunc", "--filter",
+    "label=io.pirate.installation=" + policy.installationId], AbortSignal.timeout(45000));
+  const ids = labelled.text.trim().split(/\s+/).filter(Boolean).sort();
+  insist(canonical(ids) === canonical(expectedIds.sort()), retired, 409);
+  await checkRetiredWeb2Target(policy, prior, trust, retainedFiles);
+}
+
+async function checkVacatedTarget(policy: Web2RuntimeBindingPolicy, retainedFiles: ReadonlySet<string>) {
+  const checkAbsent = async (path: string) => {
+    if (!retainedFiles.has(path)) await absent(path);
+  };
   const configuration = policy.bindingDirectory;
   for (const name of ["web2-binding-intent", "web2-bound-runtime", "web2-original", "web2-launch",
     "web2-start-intent", "web2-ingress-wait-observation"])
-    await absent(join(configuration, name + ".json"));
-  await absent(policy.currentAdmissionFile);
-  await absent(join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json"));
-  await absent(join(policy.target.maintenanceDirectory, "maintenance-guard.json"));
+    await checkAbsent(join(configuration, name + ".json"));
+  await checkAbsent(policy.currentAdmissionFile);
+  await checkAbsent(join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json"));
+  await checkAbsent(join(policy.target.maintenanceDirectory, "maintenance-guard.json"));
   for (const spec of policy.target.containers)
-    await absent(join(policy.target.resourceDirectory, evidenceId(spec.key) + ".json"));
+    await checkAbsent(join(policy.target.resourceDirectory, evidenceId(spec.key) + ".json"));
 
   const roots = policy.graph.stateRoots;
   for (const role of new Set(["database", "objects", "jobs", "scheduler", "readiness",

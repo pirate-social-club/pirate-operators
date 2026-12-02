@@ -25,6 +25,8 @@ export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
   setup?:"linux"|"linux-web2";
   assertHeld():Promise<void>;
+  /** Run host recovery after the Wizard validates its state, before either listener opens. */
+  beforeListen?():Promise<void>;
   createRuntime(authorization:{authorize(request:IncomingMessage,action:"read"|"write"):Promise<void>}):Promise<PairedOperatorRuntime>;
 }
 /** Startup can fail after the genuine runtime is listening. Its original
@@ -50,14 +52,19 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   const internal=randomBytes(32),pairing=Buffer.from(input.pairingSecret),session=randomBytes(32),origin="http://127.0.0.1:"+input.frontPort;
   const sessionHash=createHash("sha256").update(session).digest();let paired=false,attempts=0,closed=false;
   transient.push(internal,pairing,session,sessionHash);
-  const expires=Date.now()+5*60000;
   const runtime=await input.createRuntime({async authorize(req:IncomingMessage){
       await input.assertHeld();
       const value=req.headers["x-pirate-private-forwarder"];assert(typeof value==="string" && /^[a-f0-9]{64}$/.test(value) &&
         timingSafeEqual(Buffer.from(value,"hex"),internal),"actual_paired_forwarder_required");
       assert(req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1");
     }});
-  activeRuntime=runtime;await runtime.listen(input.innerPort);
+  activeRuntime=runtime;
+  if(input.beforeListen){
+    await input.assertHeld();
+    await input.beforeListen();
+    await input.assertHeld();
+  }
+  await runtime.listen(input.innerPort);
   const proxy=createServer((req,res)=>{void(async()=>{
     await input.assertHeld();
     assert(!closed && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
@@ -97,6 +104,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     forward.on("error",()=>res.destroy());req.on("error",()=>forward.destroy());req.pipe(forward);
   })().catch(()=>{if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');else res.destroy();});});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
+  const expires=Date.now()+5*60000;
   const timer=setTimeout(()=>{closed=true;session.fill(0);},30*60000);activeTimer=timer;
   let closeWork:Promise<void>|undefined,closeRequested=false,proxyClosed=false,runtimeClosed=false,beforeClosed=false;
   let beforeClose:(()=>Promise<void>)|undefined;

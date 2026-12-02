@@ -15,15 +15,10 @@ import type {
   SongFlowRuntime,
 } from "../reference/src/features/posts/post-composer/types.ts";
 import type { ComposerSteps } from "../reference/src/features/posts/post-composer/composer-steps.ts";
-import {
-  CATALOG_RELEASE_POLICY,
-  requiresDeclaredRating,
-} from "../community-contracts.ts";
+import { CATALOG_RELEASE_POLICY } from "../community-contracts.ts";
 export interface CommunityReleaseUI {
   authorized(): boolean;
   policy(): string;
-  rating(): "general" | "adult" | null;
-  onRating(value: "general" | "adult"): void;
   allowsDerivatives(): boolean | null;
   onAllowsDerivatives(value: boolean): void;
   language(): string;
@@ -94,19 +89,6 @@ export function SongRightsStep(props: Props) {
             Privacy
           </a>
         </nav>
-        <Show when={requiresDeclaredRating(props.release.policy())}>
-          <RadioGroup
-            aria-label="Declared release rating"
-            value={props.release.rating() ?? ""}
-            onChange={(value) => {
-              if (value === "general" || value === "adult")
-                props.release.onRating(value);
-            }}
-          >
-            <RadioGroupItem value="general">General</RadioGroupItem>
-            <RadioGroupItem value="adult">18+</RadioGroupItem>
-          </RadioGroup>
-        </Show>
         <Show when={props.release.policy() === CATALOG_RELEASE_POLICY}>
           <RadioGroup
             aria-label="Derivative use"
@@ -175,12 +157,6 @@ export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
                   ? "Allowed"
                   : "Not allowed"
             }
-          />
-        </Show>
-        <Show when={props.release.rating()}>
-          <ReviewRow
-            label="Declared rating"
-            value={props.release.rating() === "adult" ? "18+" : "General"}
           />
         </Show>
       </div>

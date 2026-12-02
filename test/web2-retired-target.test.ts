@@ -4,8 +4,9 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkRetiredWeb2Target } from "../deploy/linux/web2-installation-reselection.ts";
-import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
+import { checkRetiredWeb2Target, checkWeb2CutoverHost } from "../deploy/linux/web2-installation-reselection.ts";
+import type { createLocalController } from "../deploy/linux/local-target-controller.ts";
+import { canonicalDigest, evidenceId, signRecord } from "../deploy/linux/installed-records.ts";
 import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
@@ -178,6 +179,45 @@ test("retirement uses the exact prior signed policy and inspects both generation
   await assert.rejects(verify);
   current.target.containers = structuredClone(original.target.containers);
   await verify();
+  // Reselection and the first signed binding can be different service
+  // sessions. Repeat the filesystem checks with a partially retained intent
+  // and later with a recorded container that has never started its process.
+  const intentFile = path("configuration/web2-binding-intent.json");
+  const startFile = path("configuration/web2-start-intent.json");
+  const marker = path(evidenceId("application") + ".json");
+  const id = "b".repeat(64);
+  let container: { Id: string; State: {Status: string; Running: boolean} } | null = null;
+  let labelled = "";
+  const controller = {
+    inspectHost: async () => ({ supported: true, fingerprint: "host",
+      resources: [{ spec: current.target.containers[0], actual: container }] }),
+    command: async () => ({ text: labelled }),
+  } as unknown as Awaited<ReturnType<typeof createLocalController>>;
+  const retry = (files: string[], created = false) =>
+    checkWeb2CutoverHost(controller, current, 13, trust, new Set(files), created);
+  await writeFile(intentFile, "retained successor", {mode: 0o600});
+  await assert.rejects(retry([]));
+  await retry([intentFile]);
+  for (const dir of ["database", "new-database"]) {
+    const restored = path(dir + "/restored");
+    await writeFile(restored, "historical fixture bytes");
+    await assert.rejects(retry([intentFile]));
+    await rm(restored);
+  }
+  await writeFile(startFile, "retained start");
+  await writeFile(marker, "recorded container identity");
+  container = { Id: id, State: {Status: "created", Running: false} };
+  labelled = id;
+  await retry([intentFile, startFile], true);
+  await writeFile(path("objects/restored"), "historical fixture bytes");
+  await assert.rejects(retry([intentFile, startFile], true));
+  await rm(path("objects/restored"));
+  labelled += "\n" + "c".repeat(64);
+  await assert.rejects(retry([intentFile, startFile], true));
+  labelled = id;
+  container.State.Status = "exited";
+  await assert.rejects(retry([intentFile, startFile], true));
+  await Promise.all([intentFile, startFile, marker].map(file => rm(file)));
   delete current.retiredBindingPolicyFile;
   await assert.rejects(verify);
 });

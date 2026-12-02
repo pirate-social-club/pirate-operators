@@ -283,6 +283,8 @@ const web2Corrections: Record<string,string> = {
   web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
   web2_managed_grant_admission_unavailable:"The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.",
   web2_browser_publisher_proof_refused:"The server publisher must sign through its configured custody binding. Browser publisher proofs cannot authorize a new gas allocation.",
+  web2_installation_status_required:"The host has yet to confirm the previous Install. Read installation status or retry the same reviewed installation.",
+  web2_installation_readback_unavailable:"The host could not confirm the current installation status. The last confirmed observation is retained.",
   web2_reselection_unavailable:"Reload the current installation. Re-selection requires a settled registration and the original reviewed plan.",
   web2_installation_retirement_required:"The host could not confirm retirement of the previous installation. Check its archive, services and active state before trying again.",
   web2_original_authorization_changed:"This runner already retains the accepted authorization. Reload and reconcile its original bytes.",
