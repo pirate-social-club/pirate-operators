@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -376,6 +377,13 @@ export async function createWeb2Installation(
     }
   }
   const service: Web2InstalledService = {
+    checkRegisteredApproval: (selection, commitment) =>
+      exclusive(async () => {
+        const { body } = await load(structuredClone(selection));
+        const { evidence } = await authorize(body.draft, body.planId, body.generation);
+        assert(evidence.schema === "pirate.linux-web2-enrollment-evidence/1", "registration_not_confirmed");
+        await checkRegisteredInstallApproval(chain, body.draft, summary(body), commitment, evidence);
+      }),
     prepare: (value) =>
       exclusive(async () => {
         const draft = linuxWeb2DraftFrom(value),

@@ -4,6 +4,8 @@ import {
   decodeEventLog,
   encodeFunctionData,
   keccak256,
+  fromRlp,
+  sliceHex,
   parseTransaction,
   recoverTransactionAddress,
   TransactionReceiptNotFoundError,
@@ -121,6 +123,18 @@ export interface OriginalWeb2DirectoryTransaction {
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
 }
+/** Viem omits a zero priority fee. Recover it only from the canonical empty
+ * integer in the fixed priority-fee slot of a signed type-2 envelope. */
+export function parseWeb2RegistrationTransaction(raw: Hex) {
+  const parsed = parseTransaction(raw);
+  if (parsed.type !== "eip1559" || parsed.maxPriorityFeePerGas !== undefined)
+    return parsed;
+  const fields = fromRlp(sliceHex(raw, 1), "hex");
+  insist(Array.isArray(fields) && fields.length === 12 && fields[2] === "0x",
+    "original_directory_transaction_mismatch");
+  return { ...parsed, maxPriorityFeePerGas: 0n };
+}
+
 export async function bindWeb2RegistrationTransaction(
   plan: Web2RegistrationPlan,
   rawTransaction: Hex,
@@ -160,7 +174,7 @@ export async function bindWeb2RegistrationTransaction(
       maxPriorityFeePerGas <= maxFeePerGas,
     "explicit_transaction_limits_required",
   );
-  const parsed = parseTransaction(rawTransaction);
+  const parsed = parseWeb2RegistrationTransaction(rawTransaction);
   insist(
     parsed.type === "eip1559" &&
       parsed.chainId === exact.profile.chainId &&

@@ -24,9 +24,7 @@ export async function chooseRelease(
   await page.locator("#song-track-title").fill(title);
   await page.locator("#song-lyrics").fill(lyrics);
   await page.getByRole("button", { name: "Next", exact: true }).click();
-  const consent = page.getByRole("checkbox");
-  await consent.press("Space");
-  await expect(consent).toBeChecked();
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
   const rating = page.getByRole("radio", { name: "General", exact: true });
   await rating.press("Space");
   await expect(rating).toBeChecked();

@@ -257,9 +257,7 @@ for (const width of [1440, 390])
         await page.locator("#song-track-title").fill("Fixture");
         await page.locator("#song-lyrics").fill("Fixture line.");
         await page.getByRole("button", { name: "Next", exact: true }).click();
-        const consent = page.getByRole("checkbox");
-        await consent.press("Space");
-        await expect(consent).toBeChecked();
+        await expect(page.getByRole("checkbox")).toHaveCount(0);
         const rating = page.getByRole("radio", {
           name: "General",
           exact: true,

@@ -167,7 +167,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   await expect(
     composer.getByRole("button", { name: "Next", exact: true }),
   ).toBeEnabled();
-  await expect(composer.getByRole("checkbox")).toBeChecked();
+  await expect(composer.getByRole("checkbox")).toHaveCount(0);
   await expect(
     composer.getByRole("radio", { name: "General", exact: true }),
   ).toBeChecked();

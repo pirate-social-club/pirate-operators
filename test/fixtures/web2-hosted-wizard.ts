@@ -1,3 +1,6 @@
+import { authenticateWeb2Enrollment } from "../../deploy/linux/web2-profile-authority.ts";
+import { authenticateReselection, checkRegisteredInstallApproval } from "../../deploy/linux/web2-installation-reselection.ts";
+import type { LinuxWeb2Installation } from "../../packages/community-setup/linux-web2-profile.ts";
 import { createWeb2Journal, web2Wire } from "../../apps/community-wizard/server/web2-journal.ts";
 import { prepareWeb2WizardRegistration } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { createHostedEnrollmentClient } from "../../packages/community-setup/hosted-enrollment-client.ts";
@@ -356,8 +359,12 @@ export async function hostedWizardFixture(
         runtime.now(),
       );
     const before = chain.effects.broadcasts;
+    let hostedCalls = 0, refuseHostedStatus = false;
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
+      hostedCalls++;
+      if (refuseHostedStatus && request.url.endsWith("/status"))
+        return Response.json({error:"origin_not_admitted"}, {status:403});
       if (request.url.endsWith("/status") && nextStatusGate) {
         const gate = nextStatusGate;
         nextStatusGate = undefined;
@@ -485,25 +492,47 @@ export async function hostedWizardFixture(
     // Explicit Wizard sequencing stand-in. It preserves the draft, selection and
     // running state for UI/server tests; it is not installer, container, ingress
     // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
-    const scripted=()=>{
+    let scriptedRetired = false, scriptedSuccessorDrift: "generation" | "digest" | "target" | null = null;
+    let fixtureNow: number | undefined;
+    const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
+      now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
+      deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},
+      registrar:policy.registrar, registrarRevision:1n };
+
+    const scripted=(): LinuxWeb2Installation =>{
       let plan:import("../../packages/community-setup/linux-web2-profile.ts").LinuxWeb2PlanSummary|null=null,
         running=false,
         applyFailed=!options.failFirstApply;
+      let retainedDraft: LinuxWeb2Draft | null = null;
+      let retiredPlanDigest: string | undefined;
       return {
+        async checkRegisteredApproval(selection, commitment) {
+          assert(retainedDraft && plan && selection.planId === plan.planId && selection.planDigest === plan.planDigest);
+          const evidence = await authenticateWeb2Enrollment(scriptedChain, retainedDraft);
+          await checkRegisteredInstallApproval(scriptedChain, retainedDraft, plan, commitment, evidence);
+        },
+        async checkReselection(draft, prior, commitment) {
+          if (!scriptedRetired) throw new CommunityError("web2_installation_retirement_required", 409);
+          await authenticateReselection(scriptedChain, draft, commitment);
+          assert.equal(prior.installationId, hostInstallationId);
+          retiredPlanDigest = prior.planDigest;
+          return {policyDigest: "e".repeat(64), binding: {...prior.binding, generation: 2}};
+        },
         async prepare(value:unknown) {
           const draft=linuxWeb2DraftFrom(value),
             registration=draft.enrollment.operations.find(op=>op.kind==="registration"&&op.state==="consumed");
+          retainedDraft = draft;
           plan={
             planId:"web2-"+draft.enrollment.enrollmentId.slice(2),
-            planDigest:hashText(canonical(draft)).slice(2),
+            planDigest:scriptedSuccessorDrift === "digest" ? retiredPlanDigest! : hashText(canonical(draft)).slice(2),
             installationId:hostInstallationId,
             binding:{
-              generation:1,
+              generation:scriptedRetired && scriptedSuccessorDrift !== "generation" ? 2 : 1,
               planId:"web2-" + draft.enrollment.enrollmentId.slice(2),
               durableScope:"a".repeat(64),
               releaseArtifactDigest:("0x" + "b".repeat(64)) as `0x${string}`,
               releaseSourceDigest:("0x" + "c".repeat(64)) as `0x${string}`,
-              targetDigest:"d".repeat(64),
+              targetDigest:(scriptedSuccessorDrift === "target" ? "f" : "d").repeat(64),
               hostFingerprint:"fixture-installation",
             },
             summary:{
@@ -587,7 +616,7 @@ export async function hostedWizardFixture(
         durableScope:"a".repeat(64),
         releaseArtifactDigest:("0x" + "b".repeat(64)) as Hex,
         releaseSourceDigest:("0x" + "c".repeat(64)) as Hex,
-        targetDigest:"d".repeat(64),
+        targetDigest:(scriptedSuccessorDrift === "target" ? "f" : "d").repeat(64),
         hostFingerprint:"fixture-installation",
       });
       const installationCommitment={schema:"pirate.web2-installation-plan-commitment/1",...unsigned,
@@ -863,6 +892,15 @@ export async function hostedWizardFixture(
       },
       directory,
       installationAttempts:()=>installationAttempts,
+      hostedCalls:()=>hostedCalls,
+      refuseHostedStatus:()=>{refuseHostedStatus=true;},
+      retireScriptedInstallation:()=>{scriptedRetired=true;},
+      changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
+      async advanceChainClock(timestamp: number) {
+        fixtureNow = timestamp;
+        await chain.rpc("evm_setNextBlockTimestamp", [timestamp]);
+        await chain.rpc("anvil_mine", ["0x40","0x0"]);
+      },
       nominatedOwner:web2Other.address.toLowerCase(),
       signingJournal:join(directory,"web2-signing-sidecar.json"),
       loseAttachmentReply:(outcome:"before"|"after"="after")=>signing!.loseAttachmentReply(outcome),

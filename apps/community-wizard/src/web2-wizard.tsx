@@ -45,7 +45,7 @@ export function Web2Wizard() {
   const [rolesReviewed, setRolesReviewed] = createSignal(false),
     [ownerReviewed, setOwnerReviewed] = createSignal(false),
     [accepted, setAccepted] = createSignal(false),
-    [reviewed, setReviewed] = createSignal(false),
+    [reviewedPlanDigest, setReviewedPlanDigest] = createSignal<string | null>(null),
     [waitingForInstallation, setWaitingForInstallation] = createSignal(false);
   // Navigation is pure browser state. The community name is a draft here until
   // dns-select persists it with the hostname; afterwards the server selection
@@ -136,6 +136,7 @@ export function Web2Wizard() {
     const installation =
       action === "installation-prepare" ||
       action === "install" ||
+      action === "installation-reselect" ||
       action === "installation-status";
     if (installation) setWaitingForInstallation(true);
     try {
@@ -562,6 +563,14 @@ export function Web2Wizard() {
                   >
                     Review Linux installation
                   </button>
+                  <Show when={view()!.installationReselectionAvailable}>
+                    <p>After the previous installation has been archived and stopped, you can
+                      review a new installation on this host using the existing registration.</p>
+                    <button disabled={locked()} onClick={() => void perform(async () => {
+                      const { planId, planDigest } = view()!.installPlan!;
+                      return send("installation-reselect", { planId, planDigest });
+                    })}>Select a new installation for this registration</button>
+                  </Show>
                   <Show when={view()!.installPlan}>
                     <p>
                       Install {view()!.installPlan!.summary.name} at{" "}
@@ -572,14 +581,14 @@ export function Web2Wizard() {
                     <label>
                       <input
                         type="checkbox"
-                        checked={reviewed()}
-                        onChange={(e) => setReviewed(e.currentTarget.checked)}
+                        checked={reviewedPlanDigest() === view()!.installPlan!.planDigest}
+                        onChange={(e) => setReviewedPlanDigest(e.currentTarget.checked ? view()!.installPlan!.planDigest : null)}
                         disabled={locked()}
                       />
                       I reviewed this installation on the selected host.
                     </label>
                     <button
-                      disabled={locked() || !reviewed()}
+                      disabled={locked() || reviewedPlanDigest() !== view()!.installPlan!.planDigest}
                       onClick={() =>
                         void perform(async () => {
                           const current = view()!;

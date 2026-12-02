@@ -1,10 +1,10 @@
 import { requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { keccak256, parseTransaction } from "viem";
+import { keccak256 } from "viem";
 import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
-import { bindWeb2RegistrationTransaction, observeWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
 import { authenticatedManagedRegistration, managedDigest, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
@@ -20,7 +20,7 @@ import type { Hex } from "viem";
  * code. An admission hash alone is never independent external evidence. */
 export async function readPinnedManagedCommunity(input: ManagedPublishingRegistration) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
-    plan = parsePlan(r.registrationOriginal.plan), tx = parseTransaction(r.registrationOriginal.rawTransaction),
+    plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
     client = megaethReadClient(undefined, d.rpcUrl);
   insist(plan.profile.chainId === 6343 && canonical({ ...plan.profile, deploymentBlock: String(plan.profile.deploymentBlock) }) === canonical(d.directoryProfile) &&
     hashJson(plan.config) === r.configurationSha256 && tx.type === "eip1559" && tx.nonce !== undefined && tx.gas !== undefined &&

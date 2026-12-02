@@ -43,6 +43,7 @@ import {
   type LinuxWeb2Draft,
   type LinuxWeb2Observation,
   type LinuxWeb2PlanSummary,
+  type LinuxWeb2Reselection,
 } from "../../../packages/community-setup/linux-web2-profile.ts";
 import { parseInstallationPlanCommitment } from "../../../packages/community/web2-installation-commitment.ts";
 import {
@@ -85,6 +86,7 @@ export interface Journal {
   installPlan: LinuxWeb2PlanSummary | null;
   installationCommitment: unknown | null;
   observation: LinuxWeb2Observation | null;
+  installationReselection: LinuxWeb2Reselection | null;
 }
 const MAX = 1_048_576;
 export const web2Wire = <T>(v: T): T =>
@@ -188,6 +190,7 @@ export async function createWeb2Journal(
     }
     if (!Object.hasOwn(legacy, "installationCommitment"))
       legacy.installationCommitment = null;
+    if (!Object.hasOwn(legacy, "installationReselection")) legacy.installationReselection = null;
     exact(object(journal), [
       "schema",
       "revision",
@@ -206,6 +209,7 @@ export async function createWeb2Journal(
       "installPlan",
       "installationCommitment",
       "observation",
+      "installationReselection",
     ]);
     insist(
       journal.schema === "pirate.web2-wizard-original/1" &&
@@ -339,6 +343,7 @@ export async function createWeb2Journal(
       }
     }
     if (journal.controllerSignature) signature(journal.controllerSignature);
+    if (journal.installationReselection !== null) checkReselection(journal.installationReselection);
     if (journal.installPlan)
       checkInstallationPlan(journal.installPlan, journal.installDraft);
     if (journal.installationCommitment !== null) {
@@ -398,7 +403,74 @@ export async function createWeb2Journal(
       installPlan: null,
       installationCommitment: null,
       observation: null,
+      installationReselection: null,
     };
+  }
+  function enrollmentDraft() {
+    insist(
+      journal.request &&
+        journal.prepared &&
+        journal.deployment &&
+        journal.plan &&
+        journal.controllerSignature,
+      "web2_controller_proof_required",
+      409,
+    );
+    const enrollment = journal.enrollment ?? {
+      schema: "pirate.hosted-enrollment-status/1" as const,
+      enrollmentId: journal.prepared.enrollmentId,
+      communityId: journal.plan.profile.communityId,
+      installationId: journal.plan.profile.installationId,
+      profile: journal.plan.profile,
+      configurationUri: journal.plan.uri,
+      operations: [],
+    };
+    return linuxWeb2DraftFrom({
+      schema: "pirate.linux-web2-draft/1",
+      name: journal.request.name,
+      origin: journal.request.origin,
+      deployment: journal.deployment,
+      enrollment,
+      configuration: journal.plan.config,
+      authorization: {
+        enrollment: journal.prepared.enrollment,
+        controllerSignature: journal.controllerSignature,
+      },
+    });
+  }
+  function checkReselection(value: LinuxWeb2Reselection) {
+    exact(object(value), ["previousPlanDigest", "previousGeneration", "registrationTransaction", "policyDigest", "binding"]);
+    insist(journal.prepared && journal.enrollment && /^[0-9a-f]{64}$/.test(value.previousPlanDigest) &&
+      /^[0-9a-f]{64}$/.test(value.policyDigest) && Number.isSafeInteger(value.previousGeneration) &&
+      value.previousGeneration > 0 && value.binding.generation > value.previousGeneration &&
+      journal.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed" &&
+        op.transactionHash !== null && op.transactionHash === value.registrationTransaction), "web2_original_changed", 409);
+    checkBinding(value.binding, "web2-" + journal.prepared.enrollmentId.slice(2));
+  }
+  function checkBinding(binding: LinuxWeb2PlanSummary["binding"], planId: string) {
+    exact(object(binding), [
+      "generation",
+      "planId",
+      "durableScope",
+      "releaseArtifactDigest",
+      "releaseSourceDigest",
+      "targetDigest",
+      "hostFingerprint",
+    ]);
+    insist(
+      Number.isSafeInteger(binding.generation) &&
+        binding.generation > 0 &&
+        binding.planId === planId &&
+        /^[0-9a-f]{64}$/.test(binding.durableScope) &&
+        /^0x[0-9a-f]{64}$/.test(binding.releaseArtifactDigest) &&
+        /^0x[0-9a-f]{64}$/.test(binding.releaseSourceDigest) &&
+        /^[0-9a-f]{64}$/.test(binding.targetDigest) &&
+        typeof binding.hostFingerprint === "string" &&
+        binding.hostFingerprint.length > 0 &&
+        binding.hostFingerprint.length <= 256,
+      "web2_installation_context_changed",
+      503,
+    );
   }
   function checkInstallationPlan(
     p: LinuxWeb2PlanSummary,
@@ -418,29 +490,13 @@ export async function createWeb2Journal(
       "web2_installation_context_changed",
       503,
     );
-    exact(object(p.binding), [
-      "generation",
-      "planId",
-      "durableScope",
-      "releaseArtifactDigest",
-      "releaseSourceDigest",
-      "targetDigest",
-      "hostFingerprint",
-    ]);
-    insist(
-      Number.isSafeInteger(p.binding.generation) &&
-        p.binding.generation > 0 &&
-        p.binding.planId === p.planId &&
-        /^[0-9a-f]{64}$/.test(p.binding.durableScope) &&
-        /^0x[0-9a-f]{64}$/.test(p.binding.releaseArtifactDigest) &&
-        /^0x[0-9a-f]{64}$/.test(p.binding.releaseSourceDigest) &&
-        /^[0-9a-f]{64}$/.test(p.binding.targetDigest) &&
-        typeof p.binding.hostFingerprint === "string" &&
-        p.binding.hostFingerprint.length > 0 &&
-        p.binding.hostFingerprint.length <= 256,
-      "web2_installation_context_changed",
-      503,
-    );
+    checkBinding(p.binding, p.planId);
+    if (journal.installationReselection) {
+      const fence = journal.installationReselection;
+      checkReselection(fence);
+      insist(canonical(p.binding) === canonical(fence.binding) && p.planDigest !== fence.previousPlanDigest &&
+        p.summary.registrationTransaction === fence.registrationTransaction, "web2_installation_context_changed", 409);
+    }
     exact(object(p.summary), [
       "communityId",
       "origin",
@@ -494,8 +550,8 @@ export async function createWeb2Journal(
       503,
     );
   }
-  async function save() {
-    const bytes = JSON.stringify(web2Wire(journal)) + "\n";
+  async function save(next: Journal = journal) {
+    const bytes = JSON.stringify(web2Wire(next)) + "\n";
     insist(Buffer.byteLength(bytes) <= MAX, "web2_original_full", 409);
     const temporary = join(directory, `.web2-${randomUUID()}.tmp`),
       handle = await open(temporary, "wx", 0o600);
@@ -523,5 +579,5 @@ export async function createWeb2Journal(
     }
   }
 
-  return { journal, save, checkInstallationPlan, checkObservation };
+  return { journal, save, checkInstallationPlan, checkObservation, checkReselection, enrollmentDraft };
 }

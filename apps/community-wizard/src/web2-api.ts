@@ -24,6 +24,7 @@ export type Web2Action =
   | "publishing-reconcile"
   | "installation-prepare"
   | "install"
+  | "installation-reselect"
   | "installation-status"
   | "storage-save"
   | "storage-check"
@@ -43,6 +44,7 @@ const actions: readonly string[] = [
   "publishing-reconcile",
   "installation-prepare",
   "install",
+  "installation-reselect",
   "installation-status",
   "storage-save",
   "storage-check",

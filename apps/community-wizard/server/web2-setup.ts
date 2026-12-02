@@ -1,3 +1,4 @@
+import { canReselectInstallation, reselectRegisteredPlan } from "./web2-installation-reselection.ts";
 import {
   createWeb2PublishingSetup,
   prepareWeb2WizardRegistration,
@@ -61,7 +62,6 @@ import {
   unsignedInstallationPlanCommitment,
 } from "../../../packages/community/web2-installation-commitment.ts";
 import {
-  linuxWeb2DraftFrom,
   type HostedEnrollmentStatus,
   type LinuxWeb2Installation,
   type LinuxWeb2Observation,
@@ -111,6 +111,7 @@ export interface Web2WizardView {
   fundingAuthorized: boolean;
   recipients: Array<{ address: Hex; value: string }>;
   installationAvailable: boolean;
+  installationReselectionAvailable?: boolean;
   installPlan: LinuxWeb2PlanSummary | null;
   installationApproved: boolean;
   installationChallenge: unknown | null;
@@ -200,13 +201,14 @@ export async function createWeb2Setup(
   ]);
   const notice = input.notice;
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
-  const { journal, save, checkInstallationPlan, checkObservation } =
+  const store =
     await createWeb2Journal(
       directoryInput,
       policy,
       input.hostInstallationId,
       clock,
     );
+  const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
   const client = createHostedEnrollmentClient(policy, input.transport, clock);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
@@ -246,6 +248,8 @@ export async function createWeb2Setup(
       unsignedCommitment(),
     );
   }
+  const canReselect = () => Boolean(input.installation?.checkReselection) &&
+    !publishing.snapshot()?.pending && canReselectInstallation(journal);
   function snapshot(): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
@@ -288,6 +292,7 @@ export async function createWeb2Setup(
             .map((r) => ({ address: r.address, value: String(r.value) }))
         : [],
       installationAvailable: Boolean(input.installation),
+      installationReselectionAvailable: canReselect(),
       installPlan: journal.installPlan,
       installationApproved: journal.installationCommitment !== null,
       installationChallenge: installationChallenge(),
@@ -301,37 +306,25 @@ export async function createWeb2Setup(
         : null,
     });
   }
-  function enrollmentDraft() {
-    insist(
-      journal.request &&
-        journal.prepared &&
-        journal.deployment &&
-        journal.plan &&
-        journal.controllerSignature,
-      "web2_controller_proof_required",
-      409,
-    );
-    const enrollment = journal.enrollment ?? {
-      schema: "pirate.hosted-enrollment-status/1" as const,
-      enrollmentId: journal.prepared.enrollmentId,
-      communityId: journal.plan.profile.communityId,
-      installationId: journal.plan.profile.installationId,
-      profile: journal.plan.profile,
-      configurationUri: journal.plan.uri,
-      operations: [],
-    };
-    return linuxWeb2DraftFrom({
-      schema: "pirate.linux-web2-draft/1",
-      name: journal.request.name,
-      origin: journal.request.origin,
-      deployment: journal.deployment,
-      enrollment,
-      configuration: journal.plan.config,
-      authorization: {
-        enrollment: journal.prepared.enrollment,
-        controllerSignature: journal.controllerSignature,
-      },
-    });
+  // This transition performs no remote write. Keep the selected original in memory and
+  // on disk until the host has checked the consumed transaction and retired target.
+  let reopenRequired = false;
+  async function reselectInstallation(value: unknown) {
+    const body = object(structuredClone(value));
+    exact(body, ["revision", "planId", "planDigest"]);
+    insist(!busy && body.revision === journal.revision, "web2_revision_changed", 409);
+    insist(canReselect() && input.installation?.checkReselection, "web2_reselection_unavailable", 409);
+    busy = true;
+    try {
+      const next = await reselectRegisteredPlan(store, input.installation.checkReselection.bind(input.installation), body);
+      // A sync failure can follow a successful rename. Reopen the durable journal
+      // before admitting any further writes in that case.
+      try { await save(next); } catch (error) { reopenRequired = true; throw error; }
+      Object.assign(journal, next);
+    } finally {
+      busy = false;
+    }
+    return snapshot();
   }
   async function run(action: string, value: unknown) {
     const body = object(structuredClone(value));
@@ -581,7 +574,8 @@ export async function createWeb2Setup(
         if (action === "topup")
           insist(journal.recipientProofs, "recipient_proofs_required", 409);
         journal.revision++;
-        journal.pending = action;
+        // A failed status read cannot settle or hide an earlier unknown effect.
+        if (action !== "reconcile" || !journal.pending) journal.pending = action;
         journal.phase = "pending";
         await save();
         const reconcileFirstRegistration =
@@ -656,6 +650,7 @@ export async function createWeb2Setup(
         if (!journal.installPlan) {
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
+            structuredClone(journal.installationReselection) ?? undefined,
           );
           checkInstallationPlan(proposed, journal.installDraft);
           journal.installPlan = proposed;
@@ -692,6 +687,12 @@ export async function createWeb2Setup(
               "web2_original_authorization_changed",
               409,
             );
+          // For the chain-first plan there will be no registrar redemption to
+          // verify this approval. Check it before retaining it or starting Linux.
+          if (p.summary.registrationTransaction !== null) {
+            insist(input.installation.checkRegisteredApproval, "web2_installation_approval_verification_unavailable", 503);
+            await input.installation.checkRegisteredApproval(selection, candidate);
+          }
           journal.installationCommitment = candidate;
           // The operator's approval is part of the pre-effect original. It must
           // be durable before Docker/launcher effects, so a restart during apply
@@ -809,9 +810,10 @@ export async function createWeb2Setup(
     snapshot,
     publishingAttachment: publishing.attachment,
     send(action: string, value: unknown) {
+      if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
       if (busy)
         return Promise.reject(new CommunityError("web2_revision_changed", 409));
-      const task = action.startsWith("storage-")
+      const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
         ? runStorage(action, value)
         : action.startsWith("dns-")
           ? runDns(action, value)

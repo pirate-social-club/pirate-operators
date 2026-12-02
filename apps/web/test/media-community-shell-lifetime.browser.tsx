@@ -420,14 +420,10 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       check(next(), "source Song Next missing");
       next()!.click();
       await settle();
-      const consent = root.querySelector<HTMLInputElement>(
-          'input[type="checkbox"]',
-        ),
-        rating = root.querySelector<HTMLInputElement>(
-          'input[type="radio"][value="general"]',
-        );
-      check(consent && rating, "source backend policy inputs missing");
-      consent.click();
+      const rating = root.querySelector<HTMLInputElement>(
+        'input[type="radio"][value="general"]',
+      );
+      check(rating, "source release rating missing");
       rating.click();
       await settle();
       check(next(), "source policy Next missing");

@@ -15,8 +15,7 @@ async function composerCase(root: HTMLElement, policy: string) {
   let prepareCalls = 0,
     posted = 0,
     finish!: (value: boolean) => void;
-  const [consent, setConsent] = createSignal(false),
-    [rating, setRating] = createSignal<"general" | "adult" | null>(null);
+  const [rating, setRating] = createSignal<"general" | "adult" | null>(null);
   const [allowsDerivatives, setAllowsDerivatives] = createSignal<
     boolean | null
   >(null);
@@ -39,16 +38,14 @@ async function composerCase(root: HTMLElement, policy: string) {
         release={{
           authorized: () => true,
           policy: () => policy,
-          consent,
-          onConsent: setConsent,
           rating,
           onRating: setRating,
           allowsDerivatives,
           onAllowsDerivatives: setAllowsDerivatives,
           language: () => "en",
           issue: () =>
-            !consent() || !rating() || (catalog && allowsDerivatives() === null)
-              ? "Consent, rating and a derivative choice are required"
+            !rating() || (catalog && allowsDerivatives() === null)
+              ? "Choose the required release settings"
               : "",
         }}
         songFlowRuntime={{
@@ -90,14 +87,14 @@ async function composerCase(root: HTMLElement, policy: string) {
     check(
       root.textContent?.includes("Release policy") &&
         Number(prepareCalls) === 0,
-      "uploaded before backend consent",
+      "uploaded before selecting release settings",
     );
     const checkbox = root.querySelector<HTMLInputElement>(
       'input[type="checkbox"]',
     );
-    check(checkbox, "actual policy checkbox absent");
-    checkbox.click();
-    await settle();
+    check(!checkbox, "unexpected release acknowledgement checkbox");
+    for (const path of ["/terms", "/privacy"])
+      check(root.querySelector(`a[href="${path}"]`), `missing ${path} link`);
     button("Next")!.click();
     await settle();
     check(Number(prepareCalls) === 0, "missing declared rating started upload");
@@ -159,7 +156,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     return {
       cases: [
         "source step composition",
-        "consent before prepare",
+        "release choices before prepare",
         "same-call duplicate guard",
         "failed prepare stays",
         "prepared review submits",

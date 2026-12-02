@@ -1,4 +1,7 @@
-import { canonical, hashJson } from "../../packages/community/common.ts";
+import { canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { authenticateReselection, checkRetiredWeb2Target } from "./web2-installation-reselection.ts";
+import type { LinuxWeb2PlanSummary, LinuxWeb2Reselection } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { Web2InstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { ownerOnly } from "../../packages/community/owner-policy.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { publishingAttachment } from "./web2-publishing-attachment.ts";
@@ -72,6 +75,9 @@ export interface Web2RuntimeBindingPolicy {
   publisherCustody?: { keyReference: string; generation: number; publisher: string };
   currentAdmissionFile: string;
   bindingDirectory: string;
+  /** Host-selected, issuer-signed predecessor policy retained during retirement. */
+  retiredBindingPolicyFile?: string;
+  retiredBindingPolicyDigest?: string;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -244,6 +250,22 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
   );
   const policyDigest = canonicalDigest(captured.policy),
     bootstrapDigest = canonicalDigest(captured.bootstrap);
+  const successorFor = (draft: LinuxWeb2Draft) => ({
+    policyDigest,
+    binding: {
+      generation: policy.generation, planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
+      durableScope: policy.graph.durableScope, releaseArtifactDigest: bootstrap.artifactDigest as `0x${string}`,
+      releaseSourceDigest: bootstrap.sourceDigest as `0x${string}`, targetDigest, hostFingerprint: policy.hostFingerprint,
+    },
+  });
+  function checkSuccessor(draft: LinuxWeb2Draft, reselection?: LinuxWeb2Reselection | null) {
+    if (!reselection) return;
+    const {policyDigest, binding} = reselection;
+    insist(binding.generation > reselection.previousGeneration &&
+      canonical({policyDigest, binding}) === canonical(successorFor(draft)) &&
+      draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed" &&
+        op.transactionHash === reselection.registrationTransaction), "web2_installation_context_changed", 409);
+  }
   function live() {
     assert(
       Number.isSafeInteger(now()) &&
@@ -463,15 +485,40 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     bootstrap: captured.bootstrap,
     trust: captured.trust,
     lease,
-    async retained() {
+    async checkReselection(draft: LinuxWeb2Draft, prior: LinuxWeb2PlanSummary, commitment: Web2InstallationPlanCommitment) {
+      live();
+      await lease.assertHeld();
+      await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
+      assert(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
+        "web2_original_installation_changed");
+      await authenticateReselection(chain, draft, commitment);
+      const controller = await createLocalController(policy.target, lease);
+      try {
+        const host = await controller.inspectHost(AbortSignal.timeout(45000));
+        insist(host.supported && host.fingerprint === policy.hostFingerprint &&
+          host.resources.every(row => row.actual === null), "web2_installation_retirement_required", 409);
+        const labelled = await controller.command(["container", "ls", "--all", "--quiet", "--filter",
+          "label=io.pirate.installation=" + policy.installationId], AbortSignal.timeout(45000));
+        insist(labelled.text.trim() === "", "web2_installation_retirement_required", 409);
+        await checkRetiredWeb2Target(policy, prior, captured.trust);
+      } finally {
+        await controller.dispose();
+      }
+      live();
+      await lease.assertHeld();
+      return successorFor(draft);
+    },
+    async retained(reselection?: LinuxWeb2Reselection | null) {
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
+      if (bound) checkSuccessor(bound.intent.draft, reselection);
       return bound ? hostInputs(bound) : null;
     },
-    async bind(value: unknown) {
+    async bind(value: unknown, reselection?: LinuxWeb2Reselection) {
       assert(!busy, "web2_binding_in_progress");
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
+        checkSuccessor(draft, reselection);
         const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {

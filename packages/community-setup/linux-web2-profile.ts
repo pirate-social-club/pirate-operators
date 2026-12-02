@@ -15,6 +15,7 @@ import {
   parseEnrollment,
   signature,
 } from "../community/hosted-enrollment.ts";
+import type { Web2InstallationPlanCommitment } from "../community/web2-installation-commitment.ts";
 import type { Web2InstallationReadbackBinding } from "../community/web2-installation-readback.ts";
 import {
   isWeb2Deployment,
@@ -82,8 +83,25 @@ export interface LinuxWeb2Observation extends LinuxWeb2PlanSelection {
   /** An unavailable observation is not a license to recreate resources. */
   reason?: string;
 }
+export interface LinuxWeb2Successor {
+  policyDigest: string;
+  binding: Web2InstallationReadbackBinding;
+}
+export interface LinuxWeb2Reselection extends LinuxWeb2Successor {
+  previousPlanDigest: string;
+  previousGeneration: number;
+  registrationTransaction: Hex;
+}
 export interface LinuxWeb2Installation {
-  prepare(value: unknown): Promise<LinuxWeb2PlanSummary>;
+  /** Only the bootstrap owner can inspect the unbound target after retirement. */
+  checkReselection?(
+    draft: LinuxWeb2Draft,
+    prior: LinuxWeb2PlanSummary,
+    commitment: Web2InstallationPlanCommitment,
+  ): Promise<LinuxWeb2Successor>;
+  /** Validate approval against the exact signed host plan before the Wizard retains it. */
+  checkRegisteredApproval?(selection: LinuxWeb2PlanSelection, commitment: Web2InstallationPlanCommitment): Promise<void>;
+  prepare(value: unknown, reselection?: LinuxWeb2Reselection): Promise<LinuxWeb2PlanSummary>;
   apply(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
   status(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
   close(): Promise<void>;

@@ -107,14 +107,11 @@ function CommunityHostView(
   const issue = () =>
     !capability().allowed
       ? capability().reason
-      : !r.consent()
-        ? "Accept the community release policy before uploading."
-        : requiresDeclaredRating(policy()) && !r.rating()
-          ? "Declare the release rating before uploading."
-          : policy() === CATALOG_RELEASE_POLICY &&
-              r.allowsDerivatives() === null
-            ? "Choose whether derivative use is allowed before uploading."
-            : "";
+      : requiresDeclaredRating(policy()) && !r.rating()
+        ? "Declare the release rating before uploading."
+        : policy() === CATALOG_RELEASE_POLICY && r.allowsDerivatives() === null
+          ? "Choose whether derivative use is allowed before uploading."
+          : "";
   const flow = {
     get prepared() {
       return (
@@ -154,7 +151,6 @@ function CommunityHostView(
           file: r.song().primaryAudioUpload!,
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
-          originalConsent: r.consent(),
           rating: r.rating(),
           allowsDerivatives: r.allowsDerivatives(),
         });
@@ -237,8 +233,6 @@ function CommunityHostView(
         release={{
           authorized: () => capability().allowed,
           policy,
-          consent: r.consent,
-          onConsent: r.setConsent,
           rating: r.rating,
           onRating: r.setRating,
           allowsDerivatives: r.allowsDerivatives,

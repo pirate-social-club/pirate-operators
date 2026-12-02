@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { realpath } from "node:fs/promises";
-import { relative, isAbsolute } from "node:path";
+import { relative, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   canonicalDigest,
@@ -17,6 +17,8 @@ import {
   installedExecutionPaths,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
+import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import {
   startPairedOperator,
@@ -39,6 +41,7 @@ import {
 } from "./web2-local-installation.ts";
 import {
   createWeb2RuntimeBinder,
+  optionalWeb2Record,
   type Web2RuntimeBindingInputs,
 } from "./web2-runtime-binding.ts";
 
@@ -66,10 +69,11 @@ export interface Web2BootstrapInputs {
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
-/** The public four-method port is available before enrollment exists. Only its
+/** The setup port is available before enrollment exists. Only its
  * prepare method may bind the real persisted enrollment to a strict runtime. */
 export async function createWeb2BootstrapInstallation(
   inputs: Web2RuntimeBindingInputs,
+  wizardDirectory: string,
   signal?: AbortSignal,
 ) {
   const binder = await createWeb2RuntimeBinder(inputs);
@@ -92,10 +96,20 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   const port: LinuxWeb2Installation = {
-    prepare: (value) =>
+    checkRegisteredApproval: (selection, commitment) =>
+      exclusive(async () => {
+        assert(installation?.checkRegisteredApproval && await binder.retained(), "original_web2_runtime_unavailable");
+        await installation.checkRegisteredApproval(selection, commitment);
+      }),
+    checkReselection: (draft, prior, commitment) =>
+      exclusive(async () => {
+        assert(!installation, "original_web2_runtime_still_attached");
+        return binder.checkReselection(draft, prior, commitment);
+      }),
+    prepare: (value, reselection) =>
       exclusive(async () => {
         const draft = linuxWeb2DraftFrom(value);
-        const host = await binder.bind(draft);
+        const host = await binder.bind(draft, reselection);
         installation ??= await createWeb2Installation(host, signal);
         return installation.prepare(draft);
       }),
@@ -120,9 +134,26 @@ export async function createWeb2BootstrapInstallation(
   return {
     port,
     async resumeOriginal() {
-      const host = await binder.retained();
+      const journal = await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
+      if (!journal)
+        assert(!await optionalWeb2Record(join(wizardDirectory, "web2-wizard-initialized.json")), "web2_original_missing");
+      const fence = journal?.installationReselection;
+      const host = await binder.retained(fence);
       if (host) {
         installation = await createWeb2Installation(host, signal);
+        if (fence) {
+          // A completed prepare or interrupted binding does not approve a start.
+          // If an intent exists the Wizard must retain approval for this exact successor.
+          const intent = await optionalWeb2Record<{planId: string; planDigest: string}>(join(host.planDirectory, "web2-start-intent.json"));
+          if (!intent) return;
+          const plan = journal.installPlan;
+          assert(plan && plan.planDigest !== fence.previousPlanDigest &&
+            canonicalDigest(plan.binding) === canonicalDigest(fence.binding) &&
+            plan.planId === intent.planId && plan.planDigest === intent.planDigest &&
+            installation.checkRegisteredApproval, "web2_installation_context_changed");
+          await installation.checkRegisteredApproval({planId: plan.planId, planDigest: plan.planDigest},
+            parseInstallationPlanCommitment(journal.installationCommitment));
+        }
         await installation.resumeOriginal();
       }
     },
@@ -218,6 +249,7 @@ export async function launchWeb2LocalInstallation(
   await verifyWeb2BootstrapRelease(config.release, config.trust);
   const installation = await createWeb2BootstrapInstallation(
       inputs.binding,
+      runtime.wizardDirectory,
       signal,
     ),
     secret = randomBytes(32);

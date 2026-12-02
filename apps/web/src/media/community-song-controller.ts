@@ -27,7 +27,6 @@ export interface SongReleaseInput {
   file: File;
   instrumental: File;
   vocals: File;
-  originalConsent: boolean;
   rating: "general" | "adult" | null;
   allowsDerivatives?: boolean | null;
 }
@@ -203,7 +202,6 @@ export class CommunitySongController {
       if (issue) throw new Error(issue);
     }
     if (
-      !input.originalConsent ||
       !input.title.trim() ||
       input.title.length > 200 ||
       input.lyrics.length > 32768 ||
@@ -211,7 +209,7 @@ export class CommunitySongController {
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
       input.lyrics.split(/\r?\n/).filter((line) => line.trim()).length > 2000
     )
-      throw new Error("Check title, lyrics, language and publication consent.");
+      throw new Error("Check the title, lyrics and language.");
     const policy = this.owner.current.capabilities.policyVersion;
     if (requiresDeclaredRating(policy) && !input.rating)
       throw new Error("Declare the release rating before reserving it.");

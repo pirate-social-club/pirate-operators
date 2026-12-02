@@ -3,8 +3,6 @@ import { Show } from "solid-js";
 import {
   Button,
   CardContent,
-  Checkbox,
-  CheckboxLabel,
   FormNote,
   RadioGroup,
   RadioGroupItem,
@@ -24,8 +22,6 @@ import {
 export interface CommunityReleaseUI {
   authorized(): boolean;
   policy(): string;
-  consent(): boolean;
-  onConsent(value: boolean): void;
   rating(): "general" | "adult" | null;
   onRating(value: "general" | "adult"): void;
   allowsDerivatives(): boolean | null;
@@ -43,7 +39,7 @@ interface Props {
   release: CommunityReleaseUI;
 }
 // StepCard and ReviewRow composition/classes copied from the owned 289 Song
-// rights/review source. Current backend accepts policy consent, not splits.
+// rights/review source.
 function StepCard(props: Props & { children: JSX.Element }) {
   return (
     <CardContent
@@ -87,15 +83,17 @@ export function SongRightsStep(props: Props) {
         disabled={props.runtime?.retained || props.runtime?.locked}
       >
         <Type as="p">{props.release.policy()}</Type>
-        <Checkbox
-          checked={props.release.consent()}
-          onChange={props.release.onConsent}
+        <nav
+          aria-label="Community documents"
+          class="flex gap-4 text-sm"
         >
-          <CheckboxLabel>
-            I have the rights needed to publish this recording and accept the
-            community release policy.
-          </CheckboxLabel>
-        </Checkbox>
+          <a href="/terms" target="_blank" rel="noopener" class="underline">
+            Terms
+          </a>
+          <a href="/privacy" target="_blank" rel="noopener" class="underline">
+            Privacy
+          </a>
+        </nav>
         <Show when={requiresDeclaredRating(props.release.policy())}>
           <RadioGroup
             aria-label="Declared release rating"
