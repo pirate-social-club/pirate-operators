@@ -75,6 +75,9 @@ export function DanceReviewPage(props: {
   let active = true,
     revision = 0,
     request: AbortController | undefined,
+    // A submit, cancel or private close in flight. Its outcome is unknown
+    // once sent, so only real loss of access may abort it.
+    write: AbortController | undefined,
     previewRequest: AbortController | undefined;
   let previewTimer: ReturnType<typeof setTimeout> | undefined,
     observationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -115,6 +118,7 @@ export function DanceReviewPage(props: {
   const clear = () => {
     revision++;
     request?.abort();
+    write = undefined;
     stopObservation();
     stopPreview();
     setConfirmCancel(false);
@@ -178,7 +182,8 @@ export function DanceReviewPage(props: {
     }, 2000);
   }
   async function load(recover = false) {
-    if (!active || phase() === "anonymous") return;
+    // A write in flight applies its own result; a read must not replace it.
+    if (!active || phase() === "anonymous" || write) return;
     stopObservation();
     request?.abort();
     const attempt = ++revision,
@@ -225,7 +230,7 @@ export function DanceReviewPage(props: {
   async function finishPrivate() {
     if(!privatePractice() || busy())return;
     stopObservation();stopPreview();journey.send({type:"REVIEW_WRITE"});
-    request?.abort();const pending=new AbortController(),attempt=++revision;request=pending;
+    request?.abort();const pending=new AbortController(),attempt=++revision;request=pending;write=pending;
     try {
       await controller.finishPrivate(pending.signal);
       if(current(attempt,pending.signal))provided.onBack();
@@ -234,6 +239,8 @@ export function DanceReviewPage(props: {
       if(privateAccessLost(error)){failure(error);return;}
       journey.send({type:"REVIEW_ERROR",error});
       setNotice("Your private recording is saved. It couldn’t be closed. Try Done again.");
+    } finally {
+      if(write===pending)write=undefined;
     }
   }
   async function act(operation: "submit" | "withdraw") {
@@ -247,6 +254,7 @@ export function DanceReviewPage(props: {
     const pending = new AbortController(),
       attempt = ++revision;
     request = pending;
+    write = pending;
     try {
       const next = await controller.act(
         view.result,
@@ -273,6 +281,8 @@ export function DanceReviewPage(props: {
               "Your submission needs confirmation. Resume to continue.",
           );
       }
+    } finally {
+      if (write === pending) write = undefined;
     }
   }
   async function play() {
@@ -336,7 +346,8 @@ export function DanceReviewPage(props: {
   }
   const visibility = () => {
     if (document.visibilityState === "hidden") {
-      request?.abort();
+      // Locking the phone must not cancel a submission already on its way.
+      if (!write) request?.abort();
       stopObservation();
       stopPreview();
     } else {

@@ -5,6 +5,9 @@
 // before the fixes they guard:
 // 1. The submit succeeds, the page says "Submitted", and it never asks for the
 //    verdict again until the dancer hides and shows the tab.
+// 2. The dancer taps Submit and locks the phone. Hiding the tab cancels the
+//    request in flight, and the page comes back asking them to resume a
+//    submission the service had already accepted.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
@@ -30,8 +33,16 @@ beforeEach(() => {
 afterEach(() => {
   disposers.splice(0).forEach((dispose) => dispose());
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(document, "visibilityState");
   document.body.replaceChildren();
 });
+function setVisibility(state: "hidden" | "visible") {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => state,
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
 
 async function mountUploadedRecording() {
   const fixture = simulatedSource();
@@ -88,6 +99,45 @@ test(
       interval: 100,
     });
     expect(host.textContent).not.toContain("needs confirmation");
+  },
+  15000,
+);
+
+test(
+  "hiding the tab during a submission lets the accepted submission finish",
+  async () => {
+    const { fixture, host, button } = await mountUploadedRecording();
+    let entered = false,
+      release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const submit = fixture.client.submit;
+    fixture.client.submit = async (...args: Parameters<typeof submit>) => {
+      entered = true;
+      await held;
+      return submit(...args);
+    };
+    await vi.waitFor(() =>
+      expect(button("Submit for review")?.disabled).toBe(false),
+    );
+    button("Submit for review")!.click();
+    await vi.waitFor(() => expect(entered).toBe(true));
+
+    // The dancer locks the phone while the request is in flight; the service
+    // accepts it while the page is hidden, and then the dancer comes back.
+    setVisibility("hidden");
+    release();
+    await vi.waitFor(() => expect(fixture.calls).toContain("submit"));
+    setVisibility("visible");
+
+    await vi.waitFor(() =>
+      expect(button("Cancel review")?.disabled).toBe(false),
+    );
+    expect(host.textContent).toContain("Submitted");
+    expect(host.textContent).not.toContain("needs confirmation");
+    expect(button("Resume submission")).toBeUndefined();
+    expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
   },
   15000,
 );
