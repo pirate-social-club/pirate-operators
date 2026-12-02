@@ -70,6 +70,16 @@ const reviewRequired = () =>
       next_action: "operator_review",
     },
   });
+/** The browser reports that a request never completed. Any answer from the
+ * service, including a refusal, is a different error. */
+const neverCompleted = (error: unknown) => error instanceof TypeError;
+/** Nothing was reserved by an answer and no audio was sent, so nothing is in
+ * doubt at the speech service. Not a status and not a provider outcome: the
+ * card stays as it was and the learner may try again. */
+const notSent = () =>
+  Object.assign(new Error("Your answer could not be saved. Try again."), {
+    code: "study_answer_not_sent",
+  });
 const refused = (message: string) =>
   Object.assign(new Error(message), {
     status: 409,
@@ -192,6 +202,8 @@ export function createOperatorStudyingClient(
   async function reconcile(
     attemptId: string | undefined,
     revision: number,
+    /** Set only when the request that reserves the attempt itself failed. */
+    reservationFailure?: unknown,
   ): Promise<StudyingAttemptResult> {
     let saved: StudyLesson;
     try {
@@ -204,6 +216,11 @@ export function createOperatorStudyingClient(
         (error as { code?: string }).code === "study_account_changed"
       )
         throw error;
+      // Offline from the first request: the reservation never completed, no
+      // audio left this device, and the read-back never completed either.
+      // An upload that was started is never excused this way.
+      if (neverCompleted(reservationFailure) && neverCompleted(error))
+        throw notSent();
       reconciliationRequired = true;
       throw reviewRequired();
     }
@@ -338,7 +355,11 @@ export function createOperatorStudyingClient(
             (error as { code?: string }).code === "study_account_changed"
           )
             throw error;
-          return reconcile(opened?.attemptId, revision);
+          return reconcile(
+            opened?.attemptId,
+            revision,
+            opened ? undefined : error,
+          );
         }
         ensureCurrent(revision);
         if (

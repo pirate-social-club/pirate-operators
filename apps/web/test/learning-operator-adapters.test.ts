@@ -455,3 +455,105 @@ test("a fresh adapter also holds an existing ready attempt across a full page re
   await assert.rejects(port.submitAttempt(input(value)));
   assert.equal(opens, 0);
 });
+
+// A reservation request that never left the browser sent no audio, so nothing
+// is in doubt at the speech service. Written before the adapter change.
+const offline = () => new TypeError("Failed to fetch");
+test("an offline reservation that sent no audio stays retryable and completes later", async () => {
+  const initial = lesson(),
+    graded = {
+      ...attempt(initial, "assessed"),
+      grade: {
+        correct: true,
+        matchKind: "exact" as const,
+        policyRevision: "script_aware_token_phonetic_v5" as const,
+      },
+    };
+  const completed: StudyLesson = {
+    ...initial,
+    status: "completed",
+    current: null,
+    completedAt: 200,
+    lastAttempt: graded,
+    progress: { ...initial.progress, resolved: 4, firstPassCorrect: 3 },
+  };
+  let online = false,
+    opens = 0,
+    uploads = 0;
+  const port = createOperatorStudyingClient({
+    ...client(initial),
+    open: async () => {
+      opens++;
+      if (!online) throw offline();
+      return { attempt: attempt(initial), lesson: initial };
+    },
+    submit: async () => {
+      uploads++;
+      return { lesson: completed, attempt: graded };
+    },
+    refresh: async () => {
+      if (!online) throw offline();
+      return initial;
+    },
+  });
+  await port.loadLesson("song");
+  const refused = await port.submitAttempt(input(initial)).then(
+    () => null,
+    (error: { details?: unknown; status?: number; message?: string }) => error,
+  );
+  assert.equal(refused?.details, undefined);
+  assert.equal(refused?.status, undefined);
+  assert.equal(refused?.message, "Your answer could not be saved. Try again.");
+  assert.deepEqual([opens, uploads], [1, 0]);
+  online = true;
+  const result = await port.submitAttempt(input(initial));
+  assert.equal(result.outcome, "correct");
+  assert.deepEqual([opens, uploads], [2, 1]);
+});
+test("an offline upload after a confirmed reservation is still held, never re-sent", async () => {
+  const initial = lesson();
+  let opens = 0,
+    uploads = 0;
+  const port = createOperatorStudyingClient({
+    ...client(initial),
+    open: async () => {
+      opens++;
+      return { attempt: attempt(initial), lesson: initial };
+    },
+    submit: async () => {
+      uploads++;
+      throw offline();
+    },
+    refresh: async () => {
+      throw offline();
+    },
+  });
+  await port.loadLesson("song");
+  await assert.rejects(port.submitAttempt(input(initial)), {
+    details: {
+      reason_code: "study_provider_outcome_unknown",
+      next_action: "operator_review",
+    },
+  });
+  await assert.rejects(port.submitAttempt(input(initial)));
+  assert.deepEqual([opens, uploads], [1, 1]);
+});
+test("a reservation the service refused is not treated as a lost connection", async () => {
+  const initial = lesson();
+  const port = createOperatorStudyingClient({
+    ...client(initial),
+    open: async () => {
+      throw new Error("This lesson is unavailable.");
+    },
+    refresh: async () => {
+      throw new Error("This lesson is unavailable.");
+    },
+  });
+  await port.loadLesson("song");
+  await assert.rejects(port.submitAttempt(input(initial)), {
+    details: {
+      reason_code: "study_provider_outcome_unknown",
+      next_action: "operator_review",
+    },
+  });
+});
