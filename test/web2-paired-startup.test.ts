@@ -111,18 +111,17 @@ test("Web2 validates the retained Wizard, resumes under lease, then starts the p
   }
 });
 
-test("a bound recovery target requires its Wizard selection even if both journal files are missing", async (t) => {
+test("a retirement policy requires both saved files before opening even an unbound target", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "web2-missing-selection-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const ordinary = { bindingDirectory: directory };
   const recovery = { ...ordinary, retiredBindingPolicyFile: "/retained/policy.json", retiredBindingPolicyDigest: "a".repeat(64) };
-  let resumeCalls = 0;
-  const resume = async () => { resumeCalls++; };
-  await resumeWithWeb2Journal(directory, recovery, resume);
-  assert.equal(resumeCalls, 0);
+  let calls = 0;
+  const resume = async () => { calls++; };
+  await assert.rejects(resumeWithWeb2Journal(directory, recovery, resume), { code: "ENOENT" });
   await writeFile(join(directory, "web2-bound-runtime.json"), "{}", { mode: 0o600 });
-  await assert.rejects(resumeWithWeb2Journal(directory, recovery, resume), /web2_installation_reselection_required/);
-  assert.equal(resumeCalls, 0);
+  await assert.rejects(resumeWithWeb2Journal(directory, recovery, resume), { code: "ENOENT" });
+  assert.equal(calls, 0);
   await resumeWithWeb2Journal(directory, ordinary, resume);
-  assert.equal(resumeCalls, 1);
+  assert.equal(calls, 1);
 });

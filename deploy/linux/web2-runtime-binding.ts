@@ -1,4 +1,5 @@
 import { canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { checkSavedWeb2RecoverySelection, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import { authenticateReselection, checkWeb2CutoverHost } from "./web2-installation-reselection.ts";
 import type { LinuxWeb2PlanSummary, LinuxWeb2Reselection } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2InstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
@@ -180,7 +181,7 @@ export const web2TargetDigest = (
   nativeRuntimeDirectory: string,
 ) => canonicalDigest({ target, ingress, nativeRuntimeDirectory });
 
-export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
+export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, wizardDirectory: string) {
   const {
     lease,
     now,
@@ -546,6 +547,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
+        if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
         checkSuccessor(draft, reselection);
         const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);

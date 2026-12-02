@@ -158,7 +158,8 @@ async function checkVacatedTarget(policy: Web2RuntimeBindingPolicy, retainedFile
 
   const roots = policy.graph.stateRoots;
   for (const role of new Set(["database", "objects", "jobs", "scheduler", "readiness",
-    ...policy.graph.actors.map(actor => actor.role), ...(roots.reconciliation ? ["reconciliation"] : [])])) {
+    ...policy.graph.actors.map(actor => actor.role), ...(roots.reconciliation ? ["reconciliation"] : []),
+    ...(Object.hasOwn(roots, "private-study") ? ["private-study"] : [])])) {
     const root = roots[role];
     insist(root, retired, 409);
     await privateDirectory(root);

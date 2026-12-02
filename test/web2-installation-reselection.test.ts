@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resumeWithWeb2Journal } from "../deploy/linux/web2-service.ts";
+import { checkSavedWeb2RecoverySelection } from "../deploy/linux/web2-recovery-journal.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
 for (const refused of [false, true]) {
@@ -131,3 +135,59 @@ for (const interruptedInstall of [false, true]) {
     }
   });
 }
+
+test("retirement requires the consumed original at startup and the exact saved choice and draft at binding", async (t) => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true, publishing: true });
+  t.after(() => f.close());
+  const bindingDirectory = await mkdtemp(join(tmpdir(), "web2-recovery-bind-"));
+  t.after(() => rm(bindingDirectory, { recursive: true, force: true }));
+  const policy = { bindingDirectory, retiredBindingPolicyFile: "/fixture/prior.json", retiredBindingPolicyDigest: "a".repeat(64) };
+  let resumes = 0;
+  const start = () => resumeWithWeb2Journal(f.directory, policy, async () => { resumes++; });
+  const prepared = await f.prepare();
+  await f.send("authorize", { signature: await f.sign(prepared.challenge) });
+  await assert.rejects(start());
+  await f.install();
+  await f.mine();
+  const view = await f.send("reconcile", {});
+  const marker = join(f.directory, "web2-wizard-initialized.json");
+  for (const path of [marker, f.journal]) {
+    await rename(path, path + ".held");
+    try { await assert.rejects(start(), { code: "ENOENT" }); }
+    finally { await rename(path + ".held", path); }
+  }
+  await start(); // The original is available for reselection. No successor is bound.
+  assert.equal(resumes, 0);
+  const boundPath = join(bindingDirectory, "web2-bound-runtime.json");
+  await writeFile(boundPath, "{}", { mode: 0o600 });
+  await assert.rejects(start(), /web2_installation_reselection_required/);
+  await rm(boundPath);
+  const savedOriginal = await readFile(f.journal, "utf8");
+  const before = JSON.parse(savedOriginal);
+  const changed = structuredClone(before);
+  changed.enrollment.operations[0].receipt.transactionHash = "0x" + "f".repeat(64);
+  await writeFile(f.journal, JSON.stringify(changed));
+  await assert.rejects(start(), /registration_not_confirmed/);
+  await writeFile(f.journal, savedOriginal);
+  f.retireScriptedInstallation();
+  await f.send("installation-reselect", { planId: view.installPlan!.planId, planDigest: view.installPlan!.planDigest });
+  await f.restart();
+  const selected = JSON.parse(await readFile(f.journal, "utf8"));
+  await assert.rejects(checkSavedWeb2RecoverySelection(f.directory, before.installDraft, selected.installationReselection),
+    /web2_installation_context_changed/); // The successor draft has not been saved yet.
+  await f.send("installation-prepare", {});
+  const saved = JSON.parse(await readFile(f.journal, "utf8"));
+  const check = () => checkSavedWeb2RecoverySelection(f.directory, saved.installDraft, saved.installationReselection);
+  await check();
+  await f.restart();
+  await start();
+  assert.equal(resumes, 1);
+  await check();
+  await assert.rejects(checkSavedWeb2RecoverySelection(f.directory, saved.installDraft, undefined), /web2_installation_reselection_required/);
+  await assert.rejects(checkSavedWeb2RecoverySelection(f.directory, saved.installDraft,
+    { ...saved.installationReselection, previousPlanDigest: "0".repeat(64) }), /web2_installation_context_changed/);
+  await assert.rejects(checkSavedWeb2RecoverySelection(f.directory, { ...saved.installDraft, name: "Changed" },
+    saved.installationReselection), /web2_installation_context_changed/);
+  await writeFile(f.journal, JSON.stringify(before));
+  await assert.rejects(check(), /web2_installation_context_changed/); // A caller's cached selection cannot replace disk.
+});

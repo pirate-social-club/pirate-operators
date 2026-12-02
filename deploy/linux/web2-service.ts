@@ -18,6 +18,7 @@ import {
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import {
@@ -70,7 +71,7 @@ export interface Web2BootstrapInputs {
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
-/** A clean successor can open the Wizard to select its predecessor. Once it
+/** A successor opens its consumed original to select the retired predecessor. Once it
  * has bound a runtime, require the saved selection before inspecting that
  * runtime: restoring a binding can itself materialize missing host records. */
 export async function resumeWithWeb2Journal(
@@ -78,11 +79,12 @@ export async function resumeWithWeb2Journal(
   policy: Pick<Web2RuntimeBindingPolicy, "bindingDirectory" | "retiredBindingPolicyFile" | "retiredBindingPolicyDigest">,
   resume: (journal: Journal | null) => Promise<void>,
 ) {
-  const journal = await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
+  const recovery = requiresWeb2RecoveryOriginal(policy);
+  const journal = recovery ? await readConsumedWeb2Original(wizardDirectory)
+    : await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
   if (!journal)
     assert(!await optionalWeb2Record(join(wizardDirectory, "web2-wizard-initialized.json")), "web2_original_missing");
-  if (!journal?.installationReselection &&
-      (policy.retiredBindingPolicyFile !== undefined || policy.retiredBindingPolicyDigest !== undefined)) {
+  if (recovery && !journal?.installationReselection) {
     assert(!await optionalWeb2Record(join(policy.bindingDirectory, "web2-bound-runtime.json")),
       "web2_installation_reselection_required");
     return;
@@ -98,7 +100,7 @@ export async function createWeb2BootstrapInstallation(
 ) {
   const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
   const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
-  const binder = await createWeb2RuntimeBinder(inputs);
+  const binder = await createWeb2RuntimeBinder(inputs, wizardDirectory);
   let installation: Web2InstalledService | undefined,
     closed = false,
     busy = false;

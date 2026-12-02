@@ -24,9 +24,10 @@ test("retirement uses the exact prior signed policy and inspects both generation
     "scheduler",
     "readiness",
     "configuration",
+    "private-study",
     "new-database",
   ];
-  for (const dir of directories) await mkdir(join(root, dir), { mode: 0o700 });
+  for (const dir of [...directories, "new-study"]) await mkdir(join(root, dir), { mode: 0o700 });
   const installationId = "installation-fixture",
     scope = "1".repeat(64);
   const digest = "a".repeat(64),
@@ -92,7 +93,10 @@ test("retirement uses the exact prior signed policy and inspects both generation
           roles: ["application"],
           network: digest,
           ports: [],
-          mounts: [{ source: root, target: "/state", readOnly: false }],
+          mounts: [
+            { source: root, target: "/state", readOnly: false },
+            { source: path("private-study"), target: "/state/private-study", readOnly: false },
+          ],
         },
       ],
     },
@@ -130,6 +134,7 @@ test("retirement uses the exact prior signed policy and inspects both generation
   current.retiredBindingPolicyFile = selected;
   current.retiredBindingPolicyDigest = canonicalDigest(signed);
   current.graph.stateRoots.database = path("new-database");
+  current.graph.stateRoots["private-study"] = path("new-study");
   const prior: LinuxWeb2PlanSummary = {
     installationId,
     planId: "plan",
@@ -158,7 +163,7 @@ test("retirement uses the exact prior signed policy and inspects both generation
   };
   const verify = () => checkRetiredWeb2Target(current, prior, trust);
   await verify();
-  for (const dir of ["database", "new-database"]) {
+  for (const dir of ["database", "new-database", "private-study", "new-study"]) {
     await writeFile(path(dir + "/remaining"), "occupied");
     await assert.rejects(verify);
     await rm(path(dir + "/remaining"));
@@ -198,7 +203,7 @@ test("retirement uses the exact prior signed policy and inspects both generation
   await writeFile(intentFile, "retained successor", {mode: 0o600});
   await assert.rejects(retry([]));
   await retry([intentFile]);
-  for (const dir of ["database", "new-database"]) {
+  for (const dir of ["database", "new-database", "private-study", "new-study"]) {
     const restored = path(dir + "/restored");
     await writeFile(restored, "historical fixture bytes");
     await assert.rejects(retry([intentFile]));
@@ -209,9 +214,13 @@ test("retirement uses the exact prior signed policy and inspects both generation
   container = { Id: id, State: {Status: "created", Running: false} };
   labelled = id;
   await retry([intentFile, startFile], true);
-  await writeFile(path("objects/restored"), "historical fixture bytes");
-  await assert.rejects(retry([intentFile, startFile], true));
-  await rm(path("objects/restored"));
+  for (const dir of ["objects", "private-study", "new-study"]) {
+    const restored = path(dir + "/restored");
+    await writeFile(restored, "historical fixture bytes");
+    await assert.rejects(retry([intentFile, startFile], true));
+    await rm(restored);
+  }
+  await retry([intentFile, startFile], true);
   labelled += "\n" + "c".repeat(64);
   await assert.rejects(retry([intentFile, startFile], true));
   labelled = id;
