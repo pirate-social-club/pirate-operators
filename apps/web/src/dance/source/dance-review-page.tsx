@@ -155,14 +155,15 @@ export function DanceReviewPage(props: {
     setPhase("ready");
     if (!danceReviewEditable(view.result)) stopPreview();
   }
-  function schedule() {
+  // Takes the fact that was just applied. Reading it back through `ready()` or
+  // `snapshot()` in the same tick returns the value from before the write, so
+  // a submit that had just succeeded never started observing its verdict.
+  function schedule(view: DanceReviewView) {
     stopObservation();
-    const view = ready();
     if (
       !active ||
-      !view ||
       !danceReviewPending(view.result) ||
-      snapshot().matches({ review: "error" }) ||
+      journey.getSnapshot().matches({ review: "error" }) ||
       document.visibilityState === "hidden"
     )
       return;
@@ -201,7 +202,7 @@ export function DanceReviewPage(props: {
         );
       } else {
         setNotice("");
-        schedule();
+        schedule(view);
       }
     } catch (error) {
       if (!current(attempt, pending.signal)) return;
@@ -254,7 +255,7 @@ export function DanceReviewPage(props: {
       );
       if (!current(attempt, pending.signal)) return;
       apply(next);
-      schedule();
+      schedule(next);
     } catch (error) {
       if (!current(attempt, pending.signal)) return;
       if (privateAccessLost(error)) failure(error);
