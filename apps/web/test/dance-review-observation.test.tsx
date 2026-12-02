@@ -18,8 +18,12 @@
 // 6. The opposite mistake: a submission whose answer never arrived must still
 //    offer "Resume submission" after a failed first read, and resuming must
 //    send the original request once.
+// 7. The page is unmounted while the recorder panel that owns the journey
+//    lives on, and the page tells that shared journey access was lost, which
+//    wipes the review and drops the dancer into "interrupted".
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { createDanceJourneyActor } from "../src/dance/source/dance-recorder-machine.ts";
 import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
 import {
   captureFixture,
@@ -76,13 +80,17 @@ async function uploadedRecording() {
   });
   return fixture;
 }
-function mount(fixture: Fixture) {
+function mount(
+  fixture: Fixture,
+  journey?: ReturnType<typeof createDanceJourneyActor>,
+) {
   const host = document.createElement("div");
   document.body.append(host);
   const dispose = render(
     () => (
       <DanceReviewPage
         source={{ ...fixture.ports, nowMs: Date.now }}
+        journey={journey}
         songLabel="Fixture song"
         onBack={() => {}}
         onAccessLost={() => {}}
@@ -285,3 +293,22 @@ test(
   },
   15000,
 );
+
+test("unmounting the page does not tell a shared journey that access was lost", async () => {
+  const fixture = await uploadedRecording();
+  const journey = createDanceJourneyActor({ initialReview: true }).start();
+  try {
+    const { button, unmount } = mount(fixture, journey);
+    await vi.waitFor(() =>
+      expect(button("Submit for review")?.disabled).toBe(false),
+    );
+    expect(journey.getSnapshot().context.review).not.toBeNull();
+
+    unmount();
+
+    expect(journey.getSnapshot().matches("recovery")).toBe(false);
+    expect(journey.getSnapshot().context.review).not.toBeNull();
+  } finally {
+    journey.stop();
+  }
+});

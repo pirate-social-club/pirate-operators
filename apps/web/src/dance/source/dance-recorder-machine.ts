@@ -22,6 +22,10 @@ interface JourneyContext {
   readonly stage: DanceRecorderStage;
   readonly elapsed: number;
   readonly observations: number;
+  /** Nothing has been recorded, has failed or is being recovered since the
+   * last view was loaded, so a return from the background simply prepares
+   * again. False from the first Record tap or the first entry to recovery. */
+  readonly fresh: boolean;
 }
 type JourneyEvent =
   | {
@@ -56,6 +60,9 @@ const session = (view: DanceRecorderView | null) =>
 const processing = (view: DanceRecorderView | null) =>
   view?.kind === "upload" &&
   (view.upload.kind === "processing" || view.upload.kind === "reconciling");
+/** Recovery found no reservation, recording or request to recover. */
+const nothingToRecover = (error: unknown) =>
+  error instanceof Error && error.message === "dance_legacy_original_missing";
 const authorityChanged = (error: unknown) =>
   privateAccessLost(error) ||
   (error instanceof Error &&
@@ -132,6 +139,7 @@ export function createDanceRecorderMachine(operations: Operations) {
       saveView: assign(({ event }) => ({
         view: "output" in event ? (event.output as DanceRecorderView) : null,
         error: null,
+        fresh: true,
       })),
       failure: assign(({ event }) => ({
         error:
@@ -156,6 +164,7 @@ export function createDanceRecorderMachine(operations: Operations) {
       stage: "preparing_audio",
       elapsed: 0,
       observations: 0,
+      fresh: true,
     },
     on: {
       BACKGROUND: { target: ".paused", actions: "pause" },
@@ -216,7 +225,7 @@ export function createDanceRecorderMachine(operations: Operations) {
       },
       camera: { on: { RECORD: "capturing" } },
       capturing: {
-        entry: assign({ elapsed: 0, stage: "preparing_audio" }),
+        entry: assign({ elapsed: 0, stage: "preparing_audio", fresh: false }),
         invoke: {
           src: "record",
           input: ({ self }) => ({ report: (event) => self.send(event) }),
@@ -277,6 +286,7 @@ export function createDanceRecorderMachine(operations: Operations) {
         },
       },
       recovery: {
+        entry: assign({ fresh: false }),
         on: {
           RETRY: "recovering",
           RESUME: "resuming",
@@ -287,7 +297,16 @@ export function createDanceRecorderMachine(operations: Operations) {
         invoke: {
           src: "recover",
           onDone: { actions: "saveView", target: "route" },
-          onError: { actions: "failure", target: "recovery" },
+          onError: [
+            // With nothing saved there is nothing to resume. Start again the
+            // way opening the recorder does; prepare never replays or
+            // replaces a request whose answer is unknown.
+            {
+              guard: ({ event }) => nothingToRecover(event.error),
+              target: "preparing",
+            },
+            { actions: "failure", target: "recovery" },
+          ],
         },
       },
       resuming: {
@@ -320,6 +339,9 @@ export function createDanceRecorderMachine(operations: Operations) {
                   ["review", "terminal"].includes(context.view.upload.kind)),
               target: "review",
             },
+            // Before a take there is nothing to interrupt: come back to the
+            // consent step or the camera, whichever prepare finds.
+            { guard: ({ context }) => context.fresh, target: "preparing" },
             { target: "recovery" },
           ],
         },
@@ -327,6 +349,10 @@ export function createDanceRecorderMachine(operations: Operations) {
       review: {
         initial: "loading",
         on: {
+          // The review page handles a hidden tab itself: it stops reads and
+          // previews and lets a submission in flight settle. Leaving this
+          // state would unmount it and cancel that submission.
+          BACKGROUND: { actions: "pause" },
           REVIEW_FACT: {
             actions: assign(({ event }) => ({
               review: event.view,

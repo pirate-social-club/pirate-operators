@@ -118,7 +118,7 @@ export function DanceReviewPage(props: {
     clearTimeout(observationTimer);
     observationTimer = undefined;
   };
-  const clear = () => {
+  const reset = () => {
     revision++;
     request?.abort();
     write = undefined;
@@ -127,8 +127,13 @@ export function DanceReviewPage(props: {
     setConfirmCancel(false);
     setNotice("");
     setFailedLocalPreview(undefined);
-    journey.send({ type: "ACCESS_LOST" });
     setPhase("loading");
+  };
+  // Only a real denial clears the journey. The recorder panel may own it and
+  // outlive this page, so unmounting must not report lost access.
+  const clear = () => {
+    reset();
+    journey.send({ type: "ACCESS_LOST" });
   };
   const current = (attempt: number, signal: AbortSignal) => {
     if (
@@ -419,7 +424,7 @@ export function DanceReviewPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    clear();
+    reset();
     controller.dispose();
     subscription.unsubscribe();
     if (!provided.journey) journey.stop();
