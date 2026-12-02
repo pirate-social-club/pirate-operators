@@ -3,6 +3,7 @@ import { checkRegisteredInstallApproval } from "./web2-installation-reselection.
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import {needsRegistrationWitness} from "./web2-plan-signing.ts";
 import type { Hex } from "viem";
 import {
   retainWeb2Record as retain,
@@ -80,6 +81,7 @@ export interface Web2InstallationHostInputs {
   signProfile(
     body: Web2InstallPlan,
     generation: number,
+    registrationWitness?: Hex,
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 export interface Web2InstalledService extends LinuxWeb2Installation {
@@ -229,7 +231,10 @@ export async function createWeb2Installation(
         ...(planId ? { planId } : {}),
       });
     await host();
-    const evidence = await authenticateWeb2InstallEnrollment(chain, draft);
+    let registrationWitness: Hex | undefined;
+    const evidence = await authenticateWeb2InstallEnrollment(chain, draft, raw => {
+      if (needsRegistrationWitness(draft)) registrationWitness = raw;
+    });
     const admission = await host();
     const actual = await controller.inspectHost(AbortSignal.timeout(45000));
     assert(
@@ -238,7 +243,7 @@ export async function createWeb2Installation(
     );
     await host();
     await open();
-    return { evidence, admission };
+    return { evidence, admission, registrationWitness };
   }
   async function load(selection: LinuxWeb2PlanSelection) {
     await open();
@@ -425,6 +430,7 @@ export async function createWeb2Installation(
         const signed = await signProfile(
           structuredClone(plan),
           plan.generation,
+          current.registrationWitness,
         );
         assert(
           canonicalDigest(verifyRecord(signed, selected.trust)) ===

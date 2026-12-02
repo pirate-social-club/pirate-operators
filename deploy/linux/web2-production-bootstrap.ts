@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, join } from "node:path";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { createPublicClient, http } from "viem";
+import { createPublicClient, http, type Hex } from "viem";
 import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -123,8 +123,8 @@ export async function createProductionWeb2BootstrapInputs(
     authentication.fill(0); authentication = undefined;
     await authFile.close(); authFile = undefined;
     const channel = key;
-    const signDynamic = async <T>(purpose: Web2SigningPurpose, body: T, generation: number): Promise<SignedRecord<T>> => {
-      const signed = await channel.signWeb2Record({ purpose, body: structuredClone(body), generation }) as SignedRecord<T>;
+    const signDynamic = async <T>(purpose: Web2SigningPurpose, body: T, generation: number, registrationWitness?: Hex): Promise<SignedRecord<T>> => {
+      const signed = await channel.signWeb2Record({ purpose, body: structuredClone(body), generation, ...(registrationWitness ? {registrationWitness} : {}) }) as SignedRecord<T>;
       assert.equal(canonical(verifyRecord(signed, cfg.trust)), canonical(body), "web2_dynamic_record_signer_changed_body");
       return signed;
     };
@@ -375,7 +375,7 @@ export async function createProductionWeb2BootstrapInputs(
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
         signApplicationRelease: (body) => signDynamic("application-release", body, cfg.bindingPolicy.body.generation),
         signAdmission: (body) => signDynamic("host-admission", body, body.generation),
-        signProfile: (body, generation) => signDynamic("install-plan", body, generation) },
+        signProfile: (body, generation, witness) => signDynamic("install-plan", body, generation, witness) },
       async createWizard(input) {
         await privateDirectory(input.directory);
         const dnsDirectory = join(input.directory, "dns-journal");

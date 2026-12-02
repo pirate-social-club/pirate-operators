@@ -150,6 +150,7 @@ export function ownWeb2ChainAuthority(
 export async function authenticateWeb2Enrollment(
   input: Web2ChainAuthority,
   value: unknown,
+  onRegistration?: (raw: Hex) => void,
 ): Promise<Web2EnrollmentEvidence> {
   const authority = ownWeb2ChainAuthority(input),
     draft = linuxWeb2DraftFrom(value);
@@ -280,6 +281,7 @@ export async function authenticateWeb2Enrollment(
     "install_authority_expired_during_read",
     503,
   );
+  onRegistration?.(raw);
   return {
     schema: "pirate.linux-web2-enrollment-evidence/1",
     transactionHash: expectedHash,
@@ -406,6 +408,7 @@ export async function authenticateWeb2InstallationAuthorization(
 export async function authenticateWeb2InstallEnrollment(
   input: Web2ChainAuthority,
   value: unknown,
+  onRegistration?: (raw: Hex) => void,
 ): Promise<Web2InstallEnrollment> {
   const draft = linuxWeb2DraftFrom(value);
   const original = draft.enrollment.operations.find(
@@ -417,7 +420,7 @@ export async function authenticateWeb2InstallEnrollment(
     original.transactionHash &&
     original.receipt !== null
   )
-    return authenticateWeb2Enrollment(input, draft);
+    return authenticateWeb2Enrollment(input, draft, onRegistration);
   // A Wizard can stop after registration lands but before its hosted receipt is
   // saved. The signed installation original must not be rewritten for that
   // recovery case. Rediscover the community's exact binding event through the
@@ -465,7 +468,7 @@ export async function authenticateWeb2InstallEnrollment(
           ],
         },
       });
-      return authenticateWeb2Enrollment(input, recovered);
+      return authenticateWeb2Enrollment(input, recovered, onRegistration);
     }
   }
   return authenticateWeb2InstallationAuthorization(input, draft);

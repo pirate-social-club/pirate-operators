@@ -253,3 +253,91 @@ test("setup pin lost reply reconciles original generation and never adds twice",
     await writeFile(join(process.env.R9_EVIDENCE_DIRECTORY, "setup-pin-proof.json"), JSON.stringify(artifact, null, 2), { mode: 0o600 });
   }
 });
+
+test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {
+  const { installationAuthorityFixture } = await import("./fixtures/linux-web2-installation.ts");
+  const { web2Controller } = await import("./fixtures/web2-first-song-chain.ts");
+  const { authenticateWeb2InstallEnrollment, authenticateWeb2InstallationAuthorization } = await import("../deploy/linux/web2-profile-authority.ts");
+  const { enrollmentDocument, enrollmentTypedData, parseEnrollment, planDocument } = await import("../packages/community/hosted-enrollment.ts");
+  const chain = await installationAuthorityFixture();
+  t.after(chain.close);
+  const base = chain.draft, original = chain.chain.original;
+  const authority = { registrar: original.plan.registrar, registrarRevision: String(original.plan.registrarRevision), maxSafeBlockAgeSeconds: "600" };
+  const fixed = { durableScope: "a".repeat(64), hostFingerprint: "fixture-host", targetDigest: "b".repeat(64),
+    releaseArtifactDigest: "0x" + "c".repeat(64), releaseSourceDigest: "0x" + "d".repeat(64) };
+  const custody = await custodyFixture({web2Signing: root => ({
+    directory: join(root, "handoff"), admissions: [{purpose: "install-plan", generation: 2, ...fixed, registeredPlan: {
+      registrationAuthority: authority, currentAdmissionFile: join(root, "host.json"), boundRuntimeFile: join(root, "bound.json"),
+    }}],
+  })});
+  t.after(custody.close);
+  const document = parseEnrollment({schema: "pirate.hosted-enrollment/1", id: base.enrollment.enrollmentId,
+    inviteId: null, allowanceId: null, expiresAt: Math.floor(Date.now()/1000) + 3600, policyHash: hashText("fixture policy"),
+    noticeSha256: hashText("fixture notice"), plan: planDocument(original.plan)});
+  const unsignedDraft = {...base, enrollment: {...base.enrollment, operations: []}, authorization: {
+    enrollment: enrollmentDocument(document), controllerSignature: await web2Controller.signTypedData(enrollmentTypedData(document)),
+  }};
+  const authorization = await authenticateWeb2InstallationAuthorization(chain.authority, unsignedDraft);
+  const plan = {schema: "pirate.linux-web2-install-plan/1" as const, planId: "web2-" + base.enrollment.enrollmentId.slice(2),
+    installationId: custody.installationId, generation: 2, ...fixed, registrationAuthority: authority};
+  const submit = (body: unknown, registrationWitness?: `0x${string}`) => custody.key.signWeb2Record({
+    purpose: "install-plan", body, generation: 2, ...(registrationWitness ? {registrationWitness} : {}),
+  });
+  async function accepted(body: unknown, witness?: `0x${string}`) {
+    assert.deepEqual(verifyRecord(await submit(body, witness) as SignedRecord<unknown>, custody.trust), body);
+  }
+  async function denied(body: unknown, witness?: `0x${string}`) {
+    const signed = async () => (await readdir(join(custody.root, "handoff"))).filter(name => name.startsWith("web2-signed-")).sort();
+    const before = await signed();
+    await assert.rejects(submit(body, witness), /key_channel_incomplete/);
+    assert.deepEqual(await signed(), before);
+  }
+  const authorize = async (draft: typeof base) => {
+    const now = Date.now();
+    const host = signRecord({schema:"pirate.linux-web2-host-admission/1", installationId: custody.installationId,
+      directoryInstallationId:draft.enrollment.installationId, communityId:draft.enrollment.communityId, generation:2,
+      issuedAt:now-10000, expiresAt:now+3600000, hostFingerprint:fixed.hostFingerprint, releaseArtifactDigest:fixed.releaseArtifactDigest,
+      targetDigest:fixed.targetDigest,draftDigest:canonicalDigest(draft),revokedPlanIds:[]},custody.trust,custody.issuer);
+    await writeFile(join(custody.root,"host.json"), JSON.stringify(host), {mode:0o600});
+  };
+  const release = signRecord({schema:"pirate.complete-linux-web2-release/1",artifactDigest:fixed.releaseArtifactDigest,
+    sourceDigest:fixed.releaseSourceDigest,graph:{installationId:custody.installationId,durableScope:fixed.durableScope,
+      directoryRuntimeBinding:JSON.stringify(base.deployment)}},custody.trust,custody.issuer);
+  await writeFile(join(custody.root,"bound.json"), JSON.stringify({schema:"pirate.web2-bound-runtime/1",applicationRelease:release}),{mode:0o600});
+  const prior = {...plan,draft:unsignedDraft,enrollment:authorization};
+  await accepted(prior);
+  await denied({...prior, enrollment:{...authorization, enrollmentId:hashText("crossed")}});
+  let witness: `0x${string}` | undefined;
+  const evidence = await authenticateWeb2InstallEnrollment(chain.authority, unsignedDraft, raw => {witness = raw;});
+  assert(evidence.schema === "pirate.linux-web2-enrollment-evidence/1" && witness === original.rawTransaction);
+  await authorize(unsignedDraft);
+  const discovered = {...plan,draft:unsignedDraft,enrollment:evidence};
+  await denied(discovered);
+  await denied(discovered, "0x0102");
+  await accepted(discovered, witness);
+
+  const receipt = {transactionHash:evidence.transactionHash,blockNumber:evidence.registrationBlock,blockHash:evidence.registrationBlockHash};
+  const consumed = {...base,enrollment:{...base.enrollment,operations:[{kind:"registration" as const,state:"consumed" as const,
+    transactionHash:evidence.transactionHash,receipt}]}};
+  await authorize(consumed);
+  const registered = {...plan,draft:consumed,enrollment:evidence};
+  await accepted(registered);
+  const crossed = hashText("other transaction");
+  await denied({...registered,planId:"web2-" + crossed.slice(2)});
+  await denied({...registered,enrollment:{...evidence, schema:"unknown"}});
+  await denied({...registered,enrollment:{...evidence, enrollmentId:consumed.enrollment.enrollmentId}});
+  await denied({...registered,enrollment:{...evidence, transactionHash:crossed}});
+  await denied({...registered,enrollment:{...evidence, registrationBlockHash:crossed}});
+  await denied({...registered,enrollment:{...evidence, configurationSha256:crossed.slice(2)}});
+  await denied({...registered,enrollment:{...evidence, safeBlock:"0"}});
+  await denied({...registered,registrationAuthority:{...authority,registrarRevision:"99"}});
+  await denied({...registered,publishingAttachmentDigest:crossed});
+  for(const id of [crossed, "0x"+"0".repeat(64), consumed.enrollment.enrollmentId+"\n"]){
+    const other = {...consumed,enrollment:{...consumed.enrollment,enrollmentId:id}};
+    await denied({...registered,draft:other,planId:"web2-"+id.slice(2)});
+  }
+  const wrongReceipt = {...receipt,transactionHash:crossed};
+  const other = {...consumed,enrollment:{...consumed.enrollment,operations:[{...consumed.enrollment.operations[0]!,receipt:wrongReceipt}]}};
+  await authorize(other);
+  await denied({...registered,draft:other});
+});

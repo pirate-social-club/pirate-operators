@@ -1,3 +1,4 @@
+import type { Hex } from "viem";
 import { canonical, hashJson, insist } from "../../packages/community/common.ts";
 import { checkSavedWeb2RecoverySelection, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import { authenticateReselection, checkWeb2CutoverHost } from "./web2-installation-reselection.ts";
@@ -103,6 +104,7 @@ export interface Web2RuntimeBindingInputs {
   signProfile(
     body: Web2InstallPlan,
     generation: number,
+    registrationWitness?: Hex,
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 interface BindingIntent {
@@ -513,12 +515,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           await checkCutover(reselection.previousGeneration, files, created);
         },
       } : {}),
-      signProfile: async (body,generation) => {
+      signProfile: async (body,generation,registrationWitness) => {
         if (bound.intent.publishingAttachment) {
           assert(publishing,"web2_publishing_authority_unavailable");
           assert(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
         }
-        return signProfile(body,generation);
+        return signProfile(body,generation,registrationWitness);
       },
     };
   }

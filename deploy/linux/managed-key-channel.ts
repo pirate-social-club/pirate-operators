@@ -1,3 +1,5 @@
+import {keccak256, type Hex} from "viem";
+import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-signing.ts";
 import assert from "node:assert/strict";
 import {createHmac, randomBytes, timingSafeEqual} from "node:crypto";
 import {connect, createServer, type Socket} from "node:net";
@@ -43,6 +45,7 @@ export interface Web2HostAdmissionSigningAdmission {
 }
 export interface Web2InstallPlanSigningAdmission {
   purpose:"install-plan";generation:number;durableScope:string;
+  registeredPlan?: RegisteredPlanPolicy;
   hostFingerprint:string;releaseArtifactDigest:string;releaseSourceDigest:string;targetDigest:string;
 }
 export interface Web2ActivationSigningAdmission {
@@ -52,13 +55,13 @@ export interface Web2ActivationSigningAdmission {
   installPlanFile:string;
 }
 export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission;
-const handoffName=(kind:"intent"|"signed",digest:string)=>{
+const handoffName=(kind:"intent"|"signed"|"transaction",digest:string)=>{
   assert(/^[a-f0-9]{64}$/.test(digest),"web2_signing_handoff_digest_invalid");
   return `web2-${kind}-${digest}.json`;
 };
-async function retainCanonical(directory:string,kind:"intent"|"signed",body:unknown) {
+async function retainCanonical(directory:string,kind:"intent"|"signed"|"transaction",body:unknown) {
   await privateDirectory(directory);
-  const digest=canonicalDigest(body),bytes=Buffer.from(canonicalProfile(body)+"\n");
+  const digest=kind==="transaction" ? keccak256(body as Hex).slice(2) : canonicalDigest(body),bytes=Buffer.from(canonicalProfile(body)+"\n");
   assert(bytes.length<=16*1024**2,"web2_signing_handoff_limit");
   const path=join(directory,handoffName(kind,digest));
   try {
@@ -130,8 +133,12 @@ export async function createManagedKeyClient(input:{socket:string; installationI
       return withSecret(ref,generation,async key=>{assert(key.length===32);return action(key);});
     },
     signProfile:(body:unknown,generation:number)=>call("sign-profile","profile",generation,body),
-    async signWeb2Record(inputBody:{purpose:Web2SigningPurpose;body:unknown;generation:number}) {
+    async signWeb2Record(inputBody:{purpose:Web2SigningPurpose;body:unknown;generation:number;registrationWitness?:Hex}) {
       assert(input.web2SigningDirectory,"web2_signing_handoff_unavailable");
+      if(inputBody.registrationWitness !== undefined) {
+        assert(inputBody.purpose === "install-plan" && inputBody.registrationWitness.length <= 65532);
+        await retainCanonical(input.web2SigningDirectory,"transaction",inputBody.registrationWitness);
+      }
       const intent=await retainCanonical(input.web2SigningDirectory,"intent",inputBody.body);
       const envelope={schema:"pirate.web2-signing-envelope/1" as const,purpose:inputBody.purpose,generation:inputBody.generation,
         candidateDigest:intent.digest,byteLength:intent.byteLength};
@@ -174,6 +181,12 @@ export async function startManagedKeyAgent(input:{
       } else if(admission.purpose==="install-plan"){
         assert(/^[a-f0-9]{64}$/.test(admission.durableScope)&&/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&
           /^0x[0-9a-f]{64}$/.test(admission.releaseSourceDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
+        if(admission.registeredPlan){
+          exactKeys({...admission.registeredPlan},["currentAdmissionFile","boundRuntimeFile","registrationAuthority"]);
+          exactKeys({...admission.registeredPlan.registrationAuthority},["registrar","registrarRevision","maxSafeBlockAgeSeconds"]);
+          const {currentAdmissionFile,boundRuntimeFile}=admission.registeredPlan;
+          assert(currentAdmissionFile.startsWith("/") && boundRuntimeFile.startsWith("/"),"web2_record_admission_invalid");
+        }
       } else {
         if(admission.purpose!=="publishing-activation")assert.fail("web2_record_admission_invalid");
         assert(admission.installPlanFile.startsWith("/"),"web2_record_admission_invalid");
@@ -240,9 +253,7 @@ export async function startManagedKeyAgent(input:{
           assert(body.durableScope===admission.durableScope && body.hostFingerprint===admission.hostFingerprint &&
             body.releaseArtifactDigest===admission.releaseArtifactDigest && body.releaseSourceDigest===admission.releaseSourceDigest &&
             body.targetDigest===admission.targetDigest,"web2_record_signing_denied");
-          const enrollment=body.enrollment as {enrollmentId?:unknown};
-          assert(typeof enrollment.enrollmentId==="string" && /^0x[0-9a-f]{64}$/.test(enrollment.enrollmentId) &&
-            body.planId==="web2-"+enrollment.enrollmentId.slice(2),"web2_record_signing_denied");
+          await verifyWeb2PlanForSigning(body,admission,input.trust,web2.directory);
         } else {
           if(envelope.purpose!=="publishing-activation" || admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
           assert(body.schema==="pirate.web2-publishing-activation/1","web2_record_signing_denied");
