@@ -485,7 +485,9 @@ export async function waitForCommunityIngress(
   installation?: CommunityIngressInstallationProbe,
   diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
-  const started = Date.now(), signal = AbortSignal.timeout(60000);
+  // The first installation must finish native initialization before it can
+  // answer a fresh publisher challenge. Registered starts use the shorter wait.
+  const started = Date.now(), signal = AbortSignal.timeout(installation ? 210_000 : 60_000);
   const observation: CommunityIngressWaitObservation = {
     schema: "pirate.community-ingress-wait-observation/1",
     attempts: 0,

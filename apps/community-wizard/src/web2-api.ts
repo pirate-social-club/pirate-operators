@@ -1,3 +1,4 @@
+import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
 import type {
   Web2ActionView,
   Web2WizardView,
@@ -72,10 +73,12 @@ export function createWeb2WizardClient(
     });
     if (new TextEncoder().encode(bytes).length > 196608)
       throw Error("This request exceeds the setup limit.");
+    const method = action ? "POST" : "GET";
+    const path = "/api/web2/" + (action ?? "state");
     let response: Response;
     try {
-      response = await transport("/api/web2/" + (action ?? "state"), {
-        method: action ? "POST" : "GET",
+      response = await transport(path, {
+        method,
         credentials: "same-origin",
         cache: "no-store",
         headers: action
@@ -85,13 +88,7 @@ export function createWeb2WizardClient(
             }
           : {},
         ...(action ? { body: bytes } : {}),
-        signal: AbortSignal.timeout(
-          action === "installation-prepare" ||
-            action === "install" ||
-            action === "installation-status"
-            ? 180_000
-            : 30_000,
-        ),
+        signal: AbortSignal.timeout(web2RequestTimeoutMs(method, path)),
       });
     } catch {
       throw Error(

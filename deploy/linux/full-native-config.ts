@@ -86,7 +86,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
       fixture?'(name="FIXTURE_ROUTES_JSON",text='+q(JSON.stringify(fixture.routes))+')':
         '(name="ALLOWED_ORIGINS",text='+q(JSON.stringify(g.allowedOrigins))+')',"",undefined,fixture?"fixture-peer":"internet"),
     ...(fixture?['(name="fixture-peer",network=(allow=['+q(fixture.peer+"/32")+']))']:[]),
-    '(name="internet",network=(allow=["public"]))',
+    '(name="internet",network=(allow=["public"],tlsOptions=(trustBrowserCas=true)))',
     worker("deny","deny.worker.mjs",""),
   ];
   for(const actor of g.actors){

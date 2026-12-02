@@ -1,3 +1,4 @@
+import {web2RequestTimeoutMs} from "../../packages/community-setup/web2-request-timeout.ts";
 import assert from "node:assert/strict";
 import {createServer,request as httpRequest,type IncomingMessage,type Server} from "node:http";
 import {randomBytes,createHash,timingSafeEqual} from "node:crypto";
@@ -92,8 +93,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
         "x-pirate-private-forwarder":internal.toString("hex")}},reply=>{
       res.writeHead(reply.statusCode!,reply.headers);reply.pipe(res);
     });
-    const nativeInstallation=req.method==="POST" && ["/api/web2/installation-prepare","/api/web2/install","/api/web2/installation-status"].includes(req.url??"");
-    forward.setTimeout(nativeInstallation?180000:30000,()=>forward.destroy(new Error("operator_forward_timeout")));
+    forward.setTimeout(web2RequestTimeoutMs(req.method??"",req.url??""),()=>forward.destroy(new Error("operator_forward_timeout")));
     forward.on("error",()=>res.destroy());req.on("error",()=>forward.destroy());req.pipe(forward);
   })().catch(()=>{if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');else res.destroy();});});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
