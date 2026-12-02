@@ -8,6 +8,16 @@
 // 2. The dancer taps Submit and locks the phone. Hiding the tab cancels the
 //    request in flight, and the page comes back asking them to resume a
 //    submission the service had already accepted.
+// 3. A read fails while a recording that was never submitted is showing. The
+//    page says a submission needs confirmation, offers "Resume submission" and
+//    disables "Submit for review".
+// 4. One read fails while the page waits for a verdict. The page stops asking
+//    and the verdict never appears unless the dancer presses a button.
+// 5. The first read fails for a dancer who submitted nothing, and the page
+//    offers "Resume submission" and says the same sentence twice.
+// 6. The opposite mistake: a submission whose answer never arrived must still
+//    offer "Resume submission" after a failed first read, and resuming must
+//    send the original request once.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
@@ -44,7 +54,12 @@ function setVisibility(state: "hidden" | "visible") {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
-async function mountUploadedRecording() {
+const offline = async (): Promise<never> => {
+  throw new TypeError("Failed to fetch");
+};
+type Fixture = ReturnType<typeof simulatedSource>;
+
+async function uploadedRecording() {
   const fixture = simulatedSource();
   Object.assign(fixture.c, captureFixture(Date.now()));
   fixture.setStatus(mediaFixture(fixture.c));
@@ -59,27 +74,39 @@ async function mountUploadedRecording() {
       status: null,
     },
   });
+  return fixture;
+}
+function mount(fixture: Fixture) {
   const host = document.createElement("div");
   document.body.append(host);
-  disposers.push(
-    render(
-      () => (
-        <DanceReviewPage
-          source={{ ...fixture.ports, nowMs: Date.now }}
-          songLabel="Fixture song"
-          onBack={() => {}}
-          onAccessLost={() => {}}
-        />
-      ),
-      host,
+  const dispose = render(
+    () => (
+      <DanceReviewPage
+        source={{ ...fixture.ports, nowMs: Date.now }}
+        songLabel="Fixture song"
+        onBack={() => {}}
+        onAccessLost={() => {}}
+      />
     ),
+    host,
   );
+  disposers.push(dispose);
   const button = (name: string) =>
     [...host.querySelectorAll("button")].find(
       (candidate) => candidate.textContent?.trim() === name,
     );
-  return { fixture, host, button };
+  const unmount = () => {
+    disposers.splice(disposers.indexOf(dispose), 1);
+    dispose();
+    host.remove();
+  };
+  return { fixture, host, button, unmount };
 }
+async function mountUploadedRecording() {
+  return mount(await uploadedRecording());
+}
+const occurrences = (text: string | null, part: string) =>
+  (text ?? "").split(part).length - 1;
 
 test(
   "a submitted recording shows its verdict without the dancer leaving the tab",
@@ -137,6 +164,123 @@ test(
     expect(host.textContent).toContain("Submitted");
     expect(host.textContent).not.toContain("needs confirmation");
     expect(button("Resume submission")).toBeUndefined();
+    expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
+  },
+  15000,
+);
+
+test("a failed read of a recording that was never submitted is only a failed read", async () => {
+  const { fixture, host, button } = await mountUploadedRecording();
+  await vi.waitFor(() =>
+    expect(button("Submit for review")?.disabled).toBe(false),
+  );
+  const status = fixture.ports.media.status;
+  fixture.ports.media.status = offline;
+  window.dispatchEvent(new Event("online"));
+
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Couldn’t check your recording"),
+  );
+  expect(host.textContent).not.toContain("needs confirmation");
+  expect(button("Resume submission")).toBeUndefined();
+  expect(button("Submit for review")?.disabled).toBe(false);
+
+  fixture.ports.media.status = status;
+  window.dispatchEvent(new Event("online"));
+  await vi.waitFor(() =>
+    expect(host.textContent).not.toContain("Couldn’t check your recording"),
+  );
+  expect(button("Submit for review")?.disabled).toBe(false);
+});
+
+test(
+  "one failed read while waiting for a verdict does not stop the page asking",
+  async () => {
+    const { fixture, host, button } = await mountUploadedRecording();
+    await vi.waitFor(() =>
+      expect(button("Submit for review")?.disabled).toBe(false),
+    );
+    button("Submit for review")!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Submitted"));
+
+    const observe = fixture.client.observe!;
+    let failed = 0;
+    fixture.client.observe = async () => {
+      failed++;
+      return offline();
+    };
+    await vi.waitFor(() => expect(failed).toBeGreaterThan(0), {
+      timeout: 6000,
+      interval: 100,
+    });
+    fixture.client.observe = observe;
+    fixture.setReview(simulatedCanonicalReview(fixture.c, "pass"));
+
+    await vi.waitFor(() => expect(host.textContent).toContain("Passed"), {
+      timeout: 6000,
+      interval: 100,
+    });
+    expect(host.textContent).not.toContain("needs confirmation");
+    expect(button("Resume submission")).toBeUndefined();
+  },
+  20000,
+);
+
+test("a failed first read with nothing submitted offers a check, not a resume", async () => {
+  const fixture = await uploadedRecording();
+  const status = fixture.ports.media.status;
+  fixture.ports.media.status = offline;
+  const { host, button } = mount(fixture);
+
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Couldn’t check your recording"),
+  );
+  expect(button("Check again")).toBeDefined();
+  expect(button("Resume submission")).toBeUndefined();
+  expect(occurrences(host.textContent, "Couldn’t check your recording")).toBe(1);
+
+  fixture.ports.media.status = status;
+  button("Check again")!.click();
+  await vi.waitFor(() =>
+    expect(button("Submit for review")?.disabled).toBe(false),
+  );
+});
+
+test(
+  "a submission whose answer never arrived can still be resumed after a failed first read",
+  async () => {
+    const fixture = await uploadedRecording();
+    const first = mount(fixture);
+    await vi.waitFor(() =>
+      expect(first.button("Submit for review")?.disabled).toBe(false),
+    );
+    const submit = fixture.client.submit,
+      observe = fixture.client.observe!;
+    fixture.client.submit = offline;
+    first.button("Submit for review")!.click();
+    await vi.waitFor(() =>
+      expect(first.button("Resume submission")).toBeDefined(),
+    );
+    expect(first.host.textContent).toContain("needs confirmation");
+    first.unmount();
+
+    // The dancer comes back later and the first read fails too.
+    fixture.client.observe = offline;
+    const second = mount(fixture);
+    await vi.waitFor(() =>
+      expect(second.host.textContent).toContain(
+        "Couldn’t check your recording",
+      ),
+    );
+    expect(second.button("Resume submission")).toBeDefined();
+
+    fixture.client.submit = submit;
+    fixture.client.observe = observe;
+    second.button("Resume submission")!.click();
+    await vi.waitFor(() =>
+      expect(second.host.textContent).toContain("Submitted"),
+    );
+    expect(second.host.textContent).not.toContain("needs confirmation");
     expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
   },
   15000,

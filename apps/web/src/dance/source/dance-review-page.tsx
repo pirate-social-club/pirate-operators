@@ -66,6 +66,9 @@ export function DanceReviewPage(props: {
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
   const [notice, setNotice] = createSignal("");
+  // True only when a failed first read found a request whose answer never
+  // arrived. Nothing else gives "Resume submission" anything to resume.
+  const [resumable, setResumable] = createSignal(false);
   const [expired, setExpired] = createSignal(false);
   const [preview, setPreview] = createSignal<string>();
   const [failedLocalPreview, setFailedLocalPreview] = createSignal<string>();
@@ -211,19 +214,50 @@ export function DanceReviewPage(props: {
       }
     } catch (error) {
       if (!current(attempt, pending.signal)) return;
-      if (privateAccessLost(error)) failure(error);
-      else if (ready()) {
-        journey.send({ type: "REVIEW_ERROR", error });
+      if (privateAccessLost(error)) {
+        failure(error);
+        return;
+      }
+      // A failed read is only a failed read. It becomes "needs confirmation"
+      // when a request really is waiting for its answer: another recording's
+      // original, or this one's submission.
+      let otherOriginal = !!originalHoldCopy(error),
+        held = otherOriginal;
+      if (!held)
+        try {
+          held = await controller.hasOutstanding(pending.signal);
+        } catch (inner) {
+          if (!current(attempt, pending.signal)) return;
+          if (privateAccessLost(inner)) {
+            failure(inner);
+            return;
+          }
+          otherOriginal = !!originalHoldCopy(inner);
+          // The dancer asked to resume and the journal can't be read: keep
+          // the resume offer rather than guess that nothing is waiting.
+          held = otherOriginal || recover;
+        }
+      if (!current(attempt, pending.signal)) return;
+      const view = ready();
+      if (held) {
+        if (view) journey.send({ type: "REVIEW_ERROR", error });
+        else {
+          setResumable(true);
+          setPhase("error");
+        }
         setNotice(
-          (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
-            "Your submission needs confirmation. Resume to continue.",
+          otherOriginal
+            ? "This recording needs confirmation. Resume to continue."
+            : "Your submission needs confirmation. Resume to continue.",
         );
+      } else if (view) {
+        // Keep what is showing, leave its actions alone and keep asking.
+        setNotice("Couldn’t check your recording");
+        schedule(view);
       } else {
+        setResumable(false);
         setPhase("error");
-        setNotice(
-          (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
-            "Couldn’t check your recording",
-        );
+        setNotice("");
       }
     }
   }
@@ -455,8 +489,8 @@ export function DanceReviewPage(props: {
         </Show>
         <Show when={phase() === "error"}>
           <div class="flex flex-col gap-4 px-4 py-12"><p role="alert">Couldn’t check your recording</p>
-            <Button variant="secondary" onClick={() => void load(false)}>Check again</Button>
-            <Button onClick={() => void load(true)}>Resume submission</Button>
+            <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
+            <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
             <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
           </div>
         </Show>
