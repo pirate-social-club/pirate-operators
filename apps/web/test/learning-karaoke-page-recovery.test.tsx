@@ -192,7 +192,16 @@ test("a late finished receipt recovers this take without another ticket or captu
 // finds the result published keeps the pending words; a failed check hides
 // the status it could not refresh; a published result the chain has not
 // confirmed yet reads as final, though the operator may still republish it.
-type Publication = { state: string; confirmed?: boolean } | null;
+// From the PR 122 review: "Check again" is offered for a private result the
+// operator never re-reads (kept private before anything was sent, no
+// `checkedAt`), and a result on chain awaiting confirmation is described as
+// not published.
+type Publication = {
+  state: string;
+  confirmed?: boolean;
+  reason?: string;
+  checkedAt?: number;
+} | null;
 const finishedWith = (publication: Publication): KaraokeAttemptView =>
   ({
     ...recovered,
@@ -244,15 +253,18 @@ test("a pending publication says so plainly, and Check again re-reads the same r
 test.each([
   [{ state: "published" }, "Your result is published.", false],
   [{ state: "published", confirmed: true }, "Your result is published.", false],
-  [{ state: "published", confirmed: false }, "Your result is saved but not published yet.", true],
+  [{ state: "published", confirmed: false }, "Publication is awaiting confirmation.", true],
   [{ state: "failed" }, "Your result is saved but could not be published.", false],
-  [{ state: "private" }, "Your result is saved but not published.", true],
+  // Kept private before anything was sent: the operator never reads it again.
+  [{ state: "private", revision: 1, reason: "authorization_withdrawn" }, "Your result is saved but not published.", false],
+  // Withheld after a transaction was allocated: re-read from chain, may publish.
+  [{ state: "private", revision: 1, reason: "authorization_withdrawn", checkedAt: 1_700_000_000 }, "Your result is saved but not published.", true],
 ] as const)("publication %j reads %j", async (publication, words, unresolved) => {
   const { host } = await resultsWith(publication);
   expect(host.textContent).toContain(words);
   expect(host.textContent).not.toContain("Publication status");
   expect(Boolean(checkAgain(host))).toBe(unresolved);
-  if (words === "Your result is saved but not published yet.")
+  if (words !== "Your result is published.")
     expect(host.textContent).not.toContain("Your result is published.");
 });
 test("recovery refuses another tab's ticket instead of replacing the charged identity", async () => {

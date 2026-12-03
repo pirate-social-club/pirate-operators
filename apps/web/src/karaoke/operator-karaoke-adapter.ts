@@ -19,8 +19,8 @@ export interface OpenKaraokeTake {
 export interface KaraokeRecord {
   consented: boolean;
   consent: unknown;
-  /** `confirmed` comes with a learning-results (V2) record only. */
-  publication: { state: string; confirmed?: boolean } | null;
+  /** `confirmed` and `checkedAt` come with a learning-results (V2) record only. */
+  publication: { state: string; confirmed?: boolean; checkedAt?: number } | null;
 }
 export type KaraokeAttemptView =
   | { state: "none" }

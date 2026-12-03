@@ -244,8 +244,8 @@ test("one enrollment sponsors repeated terminal publications and history export"
     // Results publication (workspace_owner answer, December 3): plain words,
     // "Check again" only while the status is unresolved, and no panel without
     // a publication record. The local operator publishes on its own tick, so
-    // right after the take the record may not exist yet, may be pending, or
-    // may already be published. Each sample is read in one pass so a status
+    // right after the take the record may not exist yet, may be pending, may
+    // be on chain awaiting confirmation, or may already be published. Each sample is read in one pass so a status
     // that changes between reads cannot pass half-checked.
     const publicationShown = () =>
       results.evaluate((region) => {
@@ -263,6 +263,12 @@ test("one enrollment sponsors repeated terminal publications and history export"
           check
         )
           return "pending";
+        if (
+          state === "confirming" &&
+          words === "Publication is awaiting confirmation." &&
+          check
+        )
+          return "confirming";
         if (state === "published" && words === "Your result is published." && !check)
           return "published";
         return `inconsistent: ${state} / ${words} / ${check}`;
@@ -270,7 +276,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
     let shown = "";
     await expect
       .poll(async () => (shown = await publicationShown()))
-      .toMatch(/^(none|pending|published)$/);
+      .toMatch(/^(none|pending|confirming|published)$/);
     test.info().annotations.push({
       type: "publication panel",
       description: `take ${run}: ${shown}`,
