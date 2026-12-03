@@ -943,6 +943,17 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   singingStatus={singingStatus()}
                   summary={finished()?.result.presentation ?? null}
                   startError={startError() ?? undefined}
+                  restarting={Boolean(finished()) && starting()}
+                  statusSlot={
+                    // The results stay on screen until the next take is
+                    // issued, so a failed "Sing again" is reported here; the
+                    // centred status is for a take in progress.
+                    finished() && notice() ? (
+                      <div role="alert" class="rounded-lg bg-card p-4 text-center">
+                        <p>{notice()}</p>
+                      </div>
+                    ) : undefined
+                  }
                   centeredStatus={
                     resultPhase() === "checking"
                       ? { title: "Checking your result…", loading: true }
