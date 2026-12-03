@@ -170,10 +170,16 @@ test("DropdownMenu opens from the keyboard, skips a disabled item, selects with 
   const items = () => [
     ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
   ];
-  const highlighted = () =>
-    document.activeElement?.getAttribute("role") === "menuitem"
-      ? document.activeElement.textContent?.trim()
+  // The current item, whether the menu moves DOM focus to it or keeps focus
+  // on itself and names it with aria-activedescendant.
+  const current = () => {
+    const active = document.activeElement;
+    const descendant = active?.getAttribute("aria-activedescendant");
+    const item = descendant ? document.getElementById(descendant) : active;
+    return item?.getAttribute("role") === "menuitem"
+      ? item.textContent?.trim()
       : undefined;
+  };
 
   trigger.focus();
   key(trigger, "ArrowDown");
@@ -192,7 +198,7 @@ test("DropdownMenu opens from the keyboard, skips a disabled item, selects with 
   expect(menu()!.contains(document.activeElement)).toBe(true);
 
   key(document.activeElement!, "ArrowDown");
-  await vi.waitFor(() => expect(highlighted()).toBe("Leave"));
+  await vi.waitFor(() => expect(current()).toBe("Leave"));
   key(document.activeElement!, "Enter");
   await vi.waitFor(() => expect(menu()).toBeNull());
   expect(selected).toEqual(["Leave"]);
@@ -219,16 +225,22 @@ test("Switch is a named switch whose state follows its checked prop and reports 
       }}
     />
   ));
-  const control = host.querySelector<HTMLInputElement>('[role="switch"]')!;
+  // The switch role may sit on a native checkbox or on a button (with a
+  // separate hidden input for forms), so the state read is the accessible
+  // one: aria-checked, or a native checkbox's own checked state without it.
+  const control = host.querySelector<HTMLElement>('[role="switch"]')!;
   expect(control, "switch").not.toBeNull();
   expect(control.getAttribute("aria-label")).toBe("Record this livestream");
-  expect(control.checked).toBe(false);
+  const on = () =>
+    control.getAttribute("aria-checked") ??
+    (control instanceof HTMLInputElement ? String(control.checked) : null);
+  expect(on()).toBe("false");
 
   control.click();
-  await vi.waitFor(() => expect(control.checked).toBe(true));
+  await vi.waitFor(() => expect(on()).toBe("true"));
   expect(changes).toEqual([true]);
 
   setChecked(false);
-  await vi.waitFor(() => expect(control.checked).toBe(false));
+  await vi.waitFor(() => expect(on()).toBe("false"));
   expect(changes).toEqual([true]);
 });
