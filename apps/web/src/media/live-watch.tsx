@@ -101,11 +101,12 @@ export function LiveWatchPage(props: {
         enableWorker: true,
         lowLatencyMode: true,
         backBufferLength: 90,
-        // The public feed advances several segments at a time, so starting two segments from the
-        // live edge stalled on every update and the lost time was never recovered. Start four
-        // segments back, play slightly faster when behind, and jump forward past eight.
-        liveSyncDurationCount: 4,
-        liveMaxLatencyDurationCount: 8,
+        // The playlist comes from the Swarm feed, whose edge moves only once per feed write
+        // (about 6 s on the public network), several segments at a time. Holding fewer than six
+        // segments ran dry between writes and stalled about four times a minute. Start six
+        // segments back, play slightly faster when behind, and jump forward past ten.
+        liveSyncDurationCount: 6,
+        liveMaxLatencyDurationCount: 10,
         maxLiveSyncPlaybackRate: 1.2,
       });
       hls = player;

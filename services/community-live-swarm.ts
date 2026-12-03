@@ -62,7 +62,7 @@ interface Runtime {
   pumpPromise?: Promise<void>;
   rewakeAfterPump?: boolean;
 }
-const PARALLEL_MEDIA_UPLOADS = 4;
+const PARALLEL_MEDIA_UPLOADS = 8;
 const RETRIES = 3;
 const LEASE_MS = 90_000;
 const UNCLAIMED_RECOVERY_DELAY_MS = 5_000;
