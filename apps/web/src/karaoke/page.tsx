@@ -824,7 +824,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             ? value.result.body.ticketId
             : null;
       if (expected && actual !== expected) {
-        if (finished()) setResultError("Couldn't check publication.");
+        if (finished()) setResultError("Couldn't check right now.");
         else setResultPhase("unavailable");
         return;
       }
@@ -842,7 +842,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } catch (error) {
       if (isCurrentOwner()) {
         if (isLearningAuthorityLoss(error)) loseAuthority(error);
-        else if (finished()) setResultError("Couldn't check publication.");
+        else if (finished()) setResultError("Couldn't check right now.");
         else setResultPhase("unavailable");
       }
     }
@@ -933,7 +933,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   rewardSlot={
                     <>
                       <KaraokeCompletionStatus
-                        state={finished()?.record.publication?.state ?? null}
+                        publication={finished()?.record.publication ?? null}
                         error={finished() ? resultError() : null}
                         onCheck={() => void checkResult()}
                       />
