@@ -1,4 +1,5 @@
 import { hashText, insist, object } from "../community/common.ts";
+import { atStage } from "./failure-stage.ts";
 
 export interface ProviderResponse {
   status: number;
@@ -14,43 +15,83 @@ export const providerFetch: ProviderTransport = {
   request: (request) => fetch(request),
 };
 
+/** Deadline clock. Production uses the platform timer; tests advance a fake one. */
+export interface ProviderDeadlineTimer {
+  set(expire: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+}
+export const providerDeadlineTimer: ProviderDeadlineTimer = {
+  set: (expire, ms) => setTimeout(expire, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+/** A bounded send. `before` runs the caller's final authorization and
+ * freshness checks against the already prepared request; nothing else is
+ * awaited between them and dispatch. The deadline starts immediately before
+ * dispatch and stays armed until the whole response body has been read.
+ * Caller cancellation (signal) aborts the same send. */
+export interface ProviderDispatch {
+  deadlineMs: number;
+  before?: () => Promise<void>;
+  signal?: AbortSignal;
+  timer?: ProviderDeadlineTimer;
+}
+
 /** One send only. The caller durably marks running before entry and retains
- * the response before interpreting it. Unknown sends are never auto-retried. */
+ * the response before interpreting it. Unknown sends are never auto-retried.
+ * Failures are marked with the stage they left: dispatch, response_body or
+ * receipt_persistence. */
 export async function providerRequest(
   request: Request,
   transport: ProviderTransport,
   received: (response: ProviderResponse) => Promise<void>,
   maxBytes = 1024 * 1024,
+  dispatch?: ProviderDispatch,
 ): Promise<ProviderResponse> {
-  const response = await transport.request(request);
-  const reader = response.body?.getReader(),
-    chunks: Uint8Array[] = [];
-  let length = 0;
-  if (reader)
+  let response: Response, body: string;
+  if (!dispatch) {
+    response = await atStage("dispatch", () => transport.request(request));
+    body = await atStage("response_body", () => readBody(response, maxBytes));
+  } else {
+    if (dispatch.before) await dispatch.before();
+    dispatch.signal?.throwIfAborted();
+    const deadline = new AbortController(),
+      timer = dispatch.timer ?? providerDeadlineTimer,
+      signal = AbortSignal.any([
+        deadline.signal,
+        ...(request.signal ? [request.signal] : []),
+        ...(dispatch.signal ? [dispatch.signal] : []),
+      ]);
+    const handle = timer.set(
+      () =>
+        deadline.abort(
+          new DOMException("provider deadline exceeded", "TimeoutError"),
+        ),
+      dispatch.deadlineMs,
+    );
     try {
-      for (;;) {
-        const part = await reader.read();
-        if (part.done) break;
-        length += part.value.length;
-        if (length > maxBytes) {
-          await reader.cancel();
-          insist(false, "provider_response_too_large", 503);
-        }
-        chunks.push(part.value);
+      let sending: Promise<Response>;
+      try {
+        sending = transport.request(new Request(request, { signal }));
+      } catch (error) {
+        sending = Promise.reject(error);
       }
+      // A response that arrives after the deadline is never read.
+      sending.then(
+        (late) => {
+          if (signal.aborted) void late.body?.cancel().catch(() => {});
+        },
+        () => {},
+      );
+      response = await atStage("dispatch", () =>
+        untilAborted(sending, signal),
+      );
+      body = await atStage("response_body", () =>
+        readBody(response, maxBytes, signal),
+      );
     } finally {
-      reader.releaseLock();
+      timer.clear(handle);
     }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
   }
-  const body = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true,
-  }).decode(bytes);
   const receipt = {
     status: response.status,
     contentType: response.headers.get("content-type") ?? "",
@@ -58,8 +99,75 @@ export async function providerRequest(
     body,
     bodySha256: hashText(body),
   };
-  await received(receipt);
+  await atStage("receipt_persistence", () => received(receipt));
   return receipt;
+}
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+async function readBody(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const reader = response.body?.getReader(),
+    chunks: Uint8Array[] = [];
+  let length = 0;
+  if (reader) {
+    // Cancelling settles a pending read as done; the abort check after each
+    // read keeps a cut-off body from being treated as complete.
+    const cancel = () => void reader.cancel(signal?.reason).catch(() => {});
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      signal?.throwIfAborted();
+      for (;;) {
+        let part: ReadableStreamReadResult<Uint8Array>;
+        try {
+          part = await reader.read();
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw error;
+        }
+        signal?.throwIfAborted();
+        if (part.done) break;
+        length += part.value.length;
+        if (length > maxBytes) {
+          // Report at once; a cancellation that never settles cannot hold
+          // the send open past its deadline.
+          void reader.cancel().catch(() => {});
+          insist(false, "provider_response_too_large", 503);
+        }
+        chunks.push(part.value);
+      }
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(bytes);
 }
 export function providerJson(response: ProviderResponse) {
   insist(
