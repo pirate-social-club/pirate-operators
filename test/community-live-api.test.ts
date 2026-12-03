@@ -449,6 +449,7 @@ interface SwarmFixtureControls {
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
   setFailSoc(value: boolean): void;
   holdSoc(value: boolean): void;
+  releaseHeldSoc(): void;
   holdBzz(value: boolean): void;
   releaseBzz(count: number): void;
   loseBzzAck(name: string): void;
@@ -557,6 +558,10 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     feeds,
     setFailSoc(value) { failSoc = value; },
     holdSoc(value) { holdSoc = value; },
+    releaseHeldSoc() {
+      holdSoc = false;
+      while (held.length) held.shift()!();
+    },
     holdBzz(value) {
       holdBzzUploads = value;
       if (!value) while (heldBzz.length) heldBzz.shift()!();
@@ -1535,6 +1540,50 @@ test("a stale playlist revision cannot replace a newer confirmed revision", asyn
     assert.equal((await rows()).length, rowsBefore, "an older capture revision must not create a journal row");
     const end = await harness.end(broadcast);
     assert.equal(end!.status, 200);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a slow feed write publishes the newest queued playlist and skips the versions it superseded", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-coalesced-feed");
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const playlist = (segments: number, closing = false) => '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n' +
+      Array.from({ length: segments }, (_, index) => `#EXTINF:2.0,\nsegment-${index + 1}.m4s\n`).join("") +
+      (closing ? "#EXT-X-ENDLIST\n" : "");
+    fixture.holdSoc(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await harness.upload(broadcast, "live.m3u8", playlist(1));
+    await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "first playlist write did not reach SOC");
+    for (const segment of [2, 3, 4]) {
+      await harness.upload(broadcast, `segment-${segment}.m4s`, `fixture-segment-${segment}`);
+      await harness.upload(broadcast, "live.m3u8", playlist(segment));
+    }
+    await waitFor(async () => (await rows()).filter((row) => row.path === "segment-4.m4s").at(-1)?.status === "confirmed",
+      "segment 4 was not confirmed");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    fixture.releaseHeldSoc();
+    await waitFor(async () => {
+      const playlists = (await rows()).filter((row) => row.path === "live.m3u8");
+      return playlists.at(-1)?.status === "confirmed" && playlists.every((row) => row.status === "confirmed" || row.status === "skipped");
+    }, "the newest playlist was not published");
+    const statuses = (await rows()).filter((row) => row.path === "live.m3u8").map((row) => row.status);
+    assert.deepEqual(statuses, ["confirmed", "skipped", "skipped", "confirmed"]);
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 2,
+      "only the held write and the newest playlist reach the feed");
+    await harness.upload(broadcast, "live.m3u8", playlist(4, true));
+    const end = await harness.end(broadcast);
+    assert.equal(end!.status, 200);
+    const finalStatuses = (await rows()).filter((row) => row.path === "live.m3u8").map((row) => row.status);
+    assert.equal(finalStatuses.at(-1), "confirmed", "the closing playlist is never skipped");
   } finally {
     harness.closeTransport();
     await harness.community.dispose();

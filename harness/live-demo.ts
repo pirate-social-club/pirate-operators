@@ -175,7 +175,7 @@ async function swarmApiFixture() {
   const handle = (request: IncomingMessage, response: ServerResponse, independentGateway: boolean) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-    request.on("end", () => {
+    request.on("end", async () => {
       const url = new URL(request.url ?? "/", "http://swarm.fixture"), body = Buffer.concat(chunks);
       response.setHeader("access-control-allow-origin", "*");
       if (request.method === "POST" && url.pathname === "/bzz") {
@@ -195,6 +195,9 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
+        // The 2026-12-03 public trial took about 6 s per feed write; this reproduces it locally.
+        const feedWriteDelay = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_FEED_WRITE_DELAY_MS ?? 0);
+        if (feedWriteDelay > 0) await new Promise(resolve => setTimeout(resolve, feedWriteDelay));
         const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
           signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
         const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;

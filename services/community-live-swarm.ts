@@ -371,7 +371,17 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     for (;;) {
       if (!(await hasLease(broadcast, runtime))) return;
       let current = await event(broadcast, row.sequence);
-      if (!current || current.status === "confirmed" || current.status === "failed") return;
+      if (!current || current.status === "confirmed" || current.status === "failed" || current.status === "skipped") return;
+      // Each feed write takes seconds on the public network while a new playlist version arrives
+      // every segment. Publishing every queued version in order let the live feed fall further
+      // behind for the whole broadcast (2026-12-03 public trial), so a version that has not started
+      // yet gives way to a newer queued one. A write that has started or saved a feed intent is
+      // still reconciled at its own index.
+      const sequence = current.sequence;
+      if (current.status === "pending" && !current.feedIndex && [...runtime.feedQueued].some((queued) => queued > sequence)) {
+        await finishEvent(broadcast, runtime, sequence, { status: "skipped" });
+        return;
+      }
       if (current.status === "uploading") {
         await db.prepare(
           `UPDATE live_swarm_publication_events SET attempts=0 WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'`,

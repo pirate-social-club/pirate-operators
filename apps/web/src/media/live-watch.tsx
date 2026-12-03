@@ -101,7 +101,12 @@ export function LiveWatchPage(props: {
         enableWorker: true,
         lowLatencyMode: true,
         backBufferLength: 90,
-        liveSyncDurationCount: 2,
+        // The public feed advances several segments at a time, so starting two segments from the
+        // live edge stalled on every update and the lost time was never recovered. Start four
+        // segments back, play slightly faster when behind, and jump forward past eight.
+        liveSyncDurationCount: 4,
+        liveMaxLatencyDurationCount: 8,
+        maxLiveSyncPlaybackRate: 1.2,
       });
       hls = player;
       player.on(Hls.Events.ERROR, (_event, data) => {
