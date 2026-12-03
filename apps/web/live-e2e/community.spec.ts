@@ -73,6 +73,36 @@ test("phone Live uses the full composer viewport", async ({ page }) => {
   });
 });
 
+test("a publisher who is not the designated host sees no Live", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await serve(page, true, false, true, "strict-origin", { membership: false, liveHost: false });
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Live", exact: true })).toHaveCount(0);
+});
+
+test("a designated host who is not the publisher gets a Live-only post form with no payment step", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 16;
+      canvas.height = 16;
+      canvas.getContext("2d")?.fillRect(0, 0, 16, 16);
+      return canvas.captureStream(1);
+    };
+  });
+  await serve(page, true, false, false, "strict-origin", { membership: false, liveHost: true });
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator("[data-live-broadcast]")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeDisabled();
+  await page.getByLabel("Live title").fill("Host only live");
+  await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeEnabled();
+  await expect(page.getByText(/payment|xBZZ/i)).toHaveCount(0);
+});
+
 test("owner broadcasts, signed-out viewer watches live, and the same post becomes the replay", async ({ page, browser }) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -88,7 +118,6 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   const host = page.locator("[data-live-broadcast]");
   await expect(host).toBeVisible();
   await page.getByLabel("Live title").fill("Browser integration live");
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await page.getByRole("button", { name: "Go live", exact: true }).click();
   await expect(page.locator("[data-live-broadcasting]")).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => {

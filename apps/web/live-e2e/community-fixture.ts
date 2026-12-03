@@ -107,15 +107,7 @@ function liveSetupView(setup: LiveFixtureSetup) {
     communityId: setup.communityId,
     accountId: setup.accountId,
     title: setup.title,
-    phase: "ready",
-    confirmations: 3,
-    requiredConfirmations: 3,
-    amountDisplay: "1.11 xBZZ",
-    network: "Gnosis",
-    paymentAddress: "0x0000000000000000000000000000000000000001",
-    fundedUntilMs: setup.createdAtMs + 72 * 60 * 60 * 1000,
     replayHours: 72,
-    fundingMode: "local-fixture",
     createdAtMs: setup.createdAtMs,
     updatedAtMs: Date.now(),
   };
@@ -155,6 +147,8 @@ export async function serveCommunity(
     joined?: boolean;
     membership?: boolean;
     liveStore?: LiveFixtureStore;
+    /** Designated live host; defaults to the publisher. */
+    liveHost?: boolean;
   } = {},
 ) {
   const liveStore = options.liveStore ?? createLiveFixtureStore();
@@ -320,6 +314,7 @@ export async function serveCommunity(
             creator: null,
             pendingConnection: null,
             publisher: releasing,
+            liveHost: options.liveHost ?? releasing,
             publicResults: "unavailable",
           })
         : json({ error: "session_required" }, 401);

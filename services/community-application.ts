@@ -68,7 +68,8 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
-import { communityLiveApi, findLiveBroadcastBySlug, liveFeedPosts } from "./community-live.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { createSwarmLiveTransport, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -148,6 +149,8 @@ import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** The community's designated live host wallet; unset disables Live. */
+  LIVE_HOST_WALLET?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -613,7 +616,7 @@ async function communityFetchBusiness(
       let assetRequest = request;
       const livePage = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(url.pathname);
       if (livePage) {
-        const broadcast = await findLiveBroadcastBySlug(env.MEDIA, context.communityId, livePage[1]!);
+        const broadcast = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, livePage[1]!);
         if (broadcast) assetRequest = new Request(url.origin + "/", request);
       }
       const asset = await env.ASSETS.fetch(assetRequest),
@@ -678,6 +681,7 @@ async function communityFetchBusiness(
               () => "pending" as const,
             ),
         publisher: await sessionPublisher(session.account_id, session.wallet),
+        liveHost: isLiveHost(env, session.wallet),
       };
       return reply(view);
     }
@@ -867,7 +871,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
-        livePosts: await liveFeedPosts(env.MEDIA, config.communityId),
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId),
       };
       return reply(feed);
     }
@@ -1185,6 +1189,16 @@ async function communityFetchBusiness(
     );
   }
 }
+async function recoverLivePublications(env: CommunityEnv) {
+  const config = swarmConfiguration(env);
+  if (!config) return;
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
+  try {
+    await transport.recover();
+  } finally {
+    transport.close();
+  }
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -1195,6 +1209,7 @@ export async function communityScheduled(
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
     await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverLivePublications(env);
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -1224,6 +1239,11 @@ export async function communityScheduled(
   }
   try {
     await recoverCommunityJobs(env.DB, env.JOBS);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await recoverLivePublications(env);
   } catch (error) {
     failures.push(error);
   }

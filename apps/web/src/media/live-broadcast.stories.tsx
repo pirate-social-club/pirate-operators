@@ -1,55 +1,53 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, within } from "storybook/test";
+import { expect, userEvent, within } from "storybook/test";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
-import type { LiveBroadcastView, LiveFundingPhase, LiveSetupView } from "../../../../packages/community/live.ts";
+import type { LiveBroadcastView, LiveSetupView } from "../../../../packages/community/live.ts";
 
 const createdAt = Date.UTC(2026, 10, 28, 12, 0, 0);
-function setupFor(phase: LiveFundingPhase, confirmations = 0): LiveSetupView {
-  return {
-    schema: "pirate.community-live/1",
-    id: "11111111-1111-4111-8111-111111111111",
-    communityId: "catalog-community",
-    accountId: "owner-account",
-    title: "Saturday studio session",
-    phase,
-    confirmations,
-    requiredConfirmations: 3,
-    amountDisplay: "1.11 xBZZ",
-    network: "Gnosis",
-    paymentAddress: "0x0000000000000000000000000000000000000001",
-    fundedUntilMs: createdAt + 72 * 60 * 60 * 1000,
-    replayHours: 72,
-    fundingMode: "local-fixture",
-    createdAtMs: createdAt,
-    updatedAtMs: createdAt,
-  };
+const setup: LiveSetupView = {
+  schema: "pirate.community-live/1",
+  id: "11111111-1111-4111-8111-111111111111",
+  communityId: "catalog-community",
+  accountId: "host-account",
+  title: "Saturday studio session",
+  replayHours: 72,
+  createdAtMs: createdAt,
+  updatedAtMs: createdAt,
+};
+const broadcast: LiveBroadcastView = {
+  schema: "pirate.community-live-broadcast/1",
+  id: "22222222-2222-4222-8222-222222222222",
+  setupId: setup.id,
+  communityId: setup.communityId,
+  accountId: setup.accountId,
+  postId: `0x${"ab".repeat(32)}`,
+  slug: "saturday-studio-session-abababab",
+  postPath: "/posts/saturday-studio-session-abababab/",
+  title: setup.title,
+  state: "live",
+  startedAtMs: createdAt,
+  replayUntilMs: createdAt + 72 * 60 * 60 * 1000,
+  playlistPath: "live.m3u8",
+  createdAtMs: createdAt,
+  updatedAtMs: createdAt,
+};
+/** A painted canvas stands in for the camera, so no device is opened. */
+function fixtureStream() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 360;
+  const context = canvas.getContext("2d");
+  if (context) {
+    context.fillStyle = "dimgray";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  return canvas.captureStream(1);
 }
-function broadcastFor(setup: LiveSetupView): LiveBroadcastView {
+function ports(): LiveBroadcastPorts {
   return {
-    schema: "pirate.community-live-broadcast/1",
-    id: "22222222-2222-4222-8222-222222222222",
-    setupId: setup.id,
-    communityId: setup.communityId,
-    accountId: setup.accountId,
-    postId: `0x${"ab".repeat(32)}`,
-    slug: "saturday-studio-session-abababab",
-    postPath: "/posts/saturday-studio-session-abababab/",
-    title: setup.title,
-    state: "live",
-    startedAtMs: createdAt,
-    replayUntilMs: createdAt + 72 * 60 * 60 * 1000,
-    playlistPath: "live.m3u8",
-    createdAtMs: createdAt,
-    updatedAtMs: createdAt,
-  };
-}
-function ports(initial: LiveSetupView): LiveBroadcastPorts {
-  const broadcast = broadcastFor(initial);
-  return {
-    openPreview: async () => null,
-    createSetup: async () => setupFor("waiting"),
-    readSetup: async () => initial,
-    goLive: async () => ({ setup: { ...initial, phase: "ready", confirmations: 3 }, broadcast }),
+    openPreview: async () => fixtureStream(),
+    createSetup: async ({ title }) => ({ ...setup, title }),
+    goLive: async () => ({ setup, broadcast }),
     readBroadcast: async () => broadcast,
     endBroadcast: async () => ({ ...broadcast, state: "ended", endedAtMs: createdAt + 60_000 }),
     uploadFile: async () => undefined,
@@ -65,37 +63,32 @@ function ports(initial: LiveSetupView): LiveBroadcastPorts {
   };
 }
 
-function LiveBroadcastFixture(props: {
-  phase: "preview" | LiveFundingPhase;
-}) {
-  const initial = props.phase === "preview" ? undefined : setupFor(
-    props.phase,
-    props.phase === "confirming" ? 1 : props.phase === "waiting" ? 0 : 3,
-  );
+function LiveBroadcastFixture() {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
-      <LiveBroadcastFlow
-        initialSetup={initial}
-        onClose={() => undefined}
-        ports={ports(initial ?? setupFor("waiting"))}
-      />
+      <LiveBroadcastFlow onClose={() => undefined} ports={ports()} />
     </main>
   );
 }
+
+const goLive = async (canvasElement: HTMLElement) => {
+  const canvas = within(canvasElement);
+  await userEvent.type(await canvas.findByLabelText("Live title"), "Saturday studio session");
+  await userEvent.click(canvas.getByRole("button", { name: "Go live" }));
+  await canvas.findByText("You are live");
+  return canvas;
+};
 
 const meta = {
   title: "Live/Broadcast",
   tags: ["flow"],
   component: LiveBroadcastFixture,
-  args: {
-    phase: "preview",
-  },
   parameters: {
     layout: "fullscreen",
     docs: {
       description: {
         component:
-          "Renders the production LiveBroadcastFlow owner component through the pre-payment preview, external xBZZ payment progression, and funded-ready state. Story ports return deterministic local fixture setup data; no camera, clipboard, payment, chain or funded storage operation runs.",
+          "Renders the production LiveBroadcastFlow host component: camera preview with a title, Go live, live, and ended. Pirate pays for storage, so there is no payment step. Story ports return deterministic fixture data and a painted canvas instead of a camera; no device, clipboard, chain or storage operation runs.",
       },
     },
     viewport: {
@@ -109,56 +102,50 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const MobilePreviewBeforePayment: Story = {
-  name: "Mobile pre-payment preview",
-  globals: { viewport: { value: "livePhone" } },
-};
-export const DesktopPreviewBeforePayment: Story = {
-  name: "Desktop pre-payment preview",
-  globals: { viewport: { value: "liveDesktop" } },
-};
-export const MobilePaymentWaiting: Story = {
-  name: "Mobile payment waiting",
-  args: { phase: "waiting" },
-  globals: { viewport: { value: "livePhone" } },
-};
-export const DesktopPaymentWaiting: Story = {
-  name: "Desktop payment waiting",
-  args: { phase: "waiting" },
-  globals: { viewport: { value: "liveDesktop" } },
-};
-export const MobilePaymentConfirming: Story = {
-  name: "Mobile payment confirming",
-  args: { phase: "confirming" },
-  globals: { viewport: { value: "livePhone" } },
-};
-export const DesktopPaymentConfirming: Story = {
-  name: "Desktop payment confirming",
-  args: { phase: "confirming" },
-  globals: { viewport: { value: "liveDesktop" } },
-};
-export const MobilePreparingLive: Story = {
-  name: "Mobile preparing live",
-  args: { phase: "preparing" },
-  globals: { viewport: { value: "livePhone" } },
-};
-export const DesktopPreparingLive: Story = {
-  name: "Desktop preparing live",
-  args: { phase: "preparing" },
-  globals: { viewport: { value: "liveDesktop" } },
-};
-export const MobileReadyGoLive: Story = {
-  name: "Mobile funded ready",
-  args: { phase: "ready" },
+export const MobilePreview: Story = {
+  name: "Mobile preview",
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("button", { name: "Go live" })).toBeTruthy();
-    await expect(canvas.getByText(/This is public media/)).toBeTruthy();
+    const button = await canvas.findByRole("button", { name: "Go live" });
+    await expect(button).toBeDisabled();
+    await expect(canvas.queryByText(/payment|xBZZ|storage/i)).toBeNull();
   },
 };
-export const DesktopReadyGoLive: Story = {
-  name: "Desktop funded ready",
-  args: { phase: "ready" },
+export const DesktopPreview: Story = {
+  name: "Desktop preview",
   globals: { viewport: { value: "liveDesktop" } },
+};
+export const MobileLive: Story = {
+  name: "Mobile live",
+  globals: { viewport: { value: "livePhone" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await expect(canvas.getByRole("button", { name: "End live" })).toBeTruthy();
+  },
+};
+export const DesktopLive: Story = {
+  name: "Desktop live",
+  globals: { viewport: { value: "liveDesktop" } },
+  play: async ({ canvasElement }) => {
+    await goLive(canvasElement);
+  },
+};
+export const MobileEnded: Story = {
+  name: "Mobile ended",
+  globals: { viewport: { value: "livePhone" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "End live" }));
+    await canvas.findByText("Live ended");
+  },
+};
+export const DesktopEnded: Story = {
+  name: "Desktop ended",
+  globals: { viewport: { value: "liveDesktop" } },
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "End live" }));
+    await canvas.findByText("Live ended");
+  },
 };

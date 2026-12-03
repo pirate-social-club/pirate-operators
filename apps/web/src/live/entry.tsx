@@ -30,6 +30,8 @@ import { createLearningActionOwner } from "./learning-action-owner.ts";
 import { StudyLoading } from "../study/screen.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import { LiveWatchPage } from "../media/live-watch.tsx";
+import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
+import { browserLivePorts } from "../media/live-host-ports.ts";
 import { LiveRewardWallet } from "./rewards.tsx";
 import { LiveRewardOperator } from "./reward-operator.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -569,6 +571,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     setStatus("");
   });
+  let feedRefreshInFlight = false;
+  const feedRefreshTimer = setInterval(() => {
+    if (
+      walletPage || feedRefreshInFlight || document.visibilityState === "hidden" ||
+      !boot() || !feed() || (view() !== "home" && view() !== "songs")
+    ) return;
+    feedRefreshInFlight = true;
+    void get<CommunityFeed>("/api/feed").then((posts) => {
+      if (
+        posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId &&
+        JSON.stringify(posts) !== JSON.stringify(feed())
+      )
+        setFeed(posts);
+    }).catch(() => undefined).finally(() => {
+      feedRefreshInFlight = false;
+    });
+  }, 1_000);
+  onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
     communityId: () => boot()?.communityId ?? "",
     identity: () =>
@@ -870,7 +890,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       busy={busy() || settling()}
       canSignIn={capabilities()?.signIn === true && !liveWatchPostId()}
       accountSeed={session()?.mossAddress}
-      composing={view() === "publish" && !!session() && session()?.publisher === true}
+      composing={view() === "publish" && !!session() && (session()?.publisher === true || session()?.liveHost === true)}
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported()}><ChooseHandle
@@ -1046,6 +1066,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               error={error()}
               study={capabilities()?.study === true}
               publisher={session()?.publisher === true}
+              liveHost={session()?.liveHost === true}
               canSignIn={capabilities()?.signIn === true}
               rewards={capabilities()?.rewards === true}
               offers={rewardOffers()}
@@ -1100,13 +1121,27 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               )}
               pendingSongCount={composerRuntime.count()}
               composer={() => (
-                <CommunityComposerHost
-                  open={view() === "publish"}
-                  scope={composerRuntime}
-                  onOpenChange={(open) => {
-                    if (!open) location.assign("/#/");
-                  }}
-                />
+                <Show
+                  when={session()?.publisher === true}
+                  fallback={
+                    // The designated live host who is not the song publisher:
+                    // the post form holds only Live.
+                    <Show when={view() === "publish" && session()?.liveHost === true}>
+                      <LiveBroadcastFlow
+                        onClose={() => location.assign("/#/")}
+                        ports={browserLivePorts(() => session()!.csrf)}
+                      />
+                    </Show>
+                  }
+                >
+                  <CommunityComposerHost
+                    open={view() === "publish"}
+                    scope={composerRuntime}
+                    onOpenChange={(open) => {
+                      if (!open) location.assign("/#/");
+                    }}
+                  />
+                </Show>
               )}
             />
           )}

@@ -16,8 +16,8 @@ import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { ownerGrantDigest, type OwnerBudgetGrant } from "../packages/release/owner-grant.ts";
-import { communityFetch, type CommunityDependencies } from "../services/community-application.ts";
-import { swarmConfiguration } from "../services/community-live-swarm.ts";
+import { communityFetch, communityScheduled, type CommunityDependencies } from "../services/community-application.ts";
+import { configuredSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { verifyLoginOffline } from "./login-verifier.ts";
 import { communityRuntime } from "../test/community-runtime.ts";
 import { configuration as baselineConfiguration, publisher } from "../test/fixtures/release-admission.ts";
@@ -175,7 +175,7 @@ async function swarmApiFixture() {
   const handle = (request: IncomingMessage, response: ServerResponse, independentGateway: boolean) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-    request.on("end", () => {
+    request.on("end", async () => {
       const url = new URL(request.url ?? "/", "http://swarm.fixture"), body = Buffer.concat(chunks);
       response.setHeader("access-control-allow-origin", "*");
       if (request.method === "POST" && url.pathname === "/bzz") {
@@ -195,6 +195,9 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
+        // The 2026-12-03 public trial took about 6 s per feed write; this reproduces it locally.
+        const feedWriteDelay = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_FEED_WRITE_DELAY_MS ?? 0);
+        if (feedWriteDelay > 0) await new Promise(resolve => setTimeout(resolve, feedWriteDelay));
         const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
           signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
         const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
@@ -217,6 +220,11 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+        // Like the public gateway, which answers 404 for a feed path with a trailing slash.
+        if (url.pathname.endsWith("/")) {
+          response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
+          return;
+        }
         const owner = url.pathname.split("/")[2]!;
         const history = feedHistory.get(owner) ?? [];
         let feed = feeds.get(owner);
@@ -303,6 +311,8 @@ const env = {
   OWNER_AUTHORIZATION_JSON: JSON.stringify(ownerAuthorization),
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
   LIVE_SWARM_RECEIPT_DEBUG: "1",
+  // The signed-in demo wallet is this community's designated live host.
+  LIVE_HOST_WALLET: process.env.PIRATE_LIVE_HOST_WALLET ?? ownerWallet,
   ...(swarm ? {
     LIVE_SWARM_NODE_URL: swarm.nodeUrl,
     LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl,
@@ -310,6 +320,23 @@ const env = {
     LIVE_SWARM_FEED_PRIVATE_KEY: swarm.feedPrivateKey,
   } : {}),
 } as never;
+let schedulerRunning = false, schedulerErrorReported = false;
+const runScheduler = async () => {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  try {
+    await communityScheduled(env, dependencies);
+  } catch (error) {
+    if (!schedulerErrorReported) {
+      schedulerErrorReported = true;
+      console.error(`local scheduler failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } finally {
+    schedulerRunning = false;
+  }
+};
+const schedulerTimer = swarmFixture ? setInterval(() => void runScheduler(), 250) : undefined;
+schedulerTimer?.unref();
 server.on("request", (incoming, outgoing) => {
   void (async () => {
     const localUrl = new URL(incoming.url ?? "/", canonicalOrigin);
@@ -323,6 +350,21 @@ server.on("request", (incoming, outgoing) => {
     const headers = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) {
       if (typeof value === "string") headers.set(name, value);
+    }
+    if (swarmFixture && localUrl.pathname === "/api/local-live-debug/restart-live-transport" && incoming.method === "POST") {
+      const input = JSON.parse(body?.toString("utf8") || "{}") as { broadcastId?: string; leaseMs?: number };
+      if (typeof input.broadcastId !== "string" || typeof input.leaseMs !== "number" || !Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1 || input.leaseMs > 90_000) {
+        outgoing.writeHead(400, { "content-type": "application/json" });
+        outgoing.end(JSON.stringify({ error: "invalid_restart_fixture_input" }));
+        return;
+      }
+      await runtime.db.prepare(
+        `UPDATE live_swarm_publications SET lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+      ).bind(Date.now() + input.leaseMs, configuration.communityId, input.broadcastId).run();
+      configuredSwarmLiveTransport(env)?.close();
+      outgoing.writeHead(200, { "content-type": "application/json" });
+      outgoing.end(JSON.stringify({ restarted: true }));
+      return;
     }
     const response = await communityFetch(new Request(localUrl, { method: incoming.method, headers, body }), env, dependencies);
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
@@ -344,4 +386,4 @@ if (!process.env.PIRATE_LIVE_DEMO_CERT) {
   console.log(`chromium --user-data-dir="$(mktemp -d)" --ignore-certificate-errors-spki-list="${pin}" "${canonicalOrigin}/"`);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => server.close(async () => { swarmFixture?.fixture.close(); swarmFixture?.gateway.close(); await runtime.dispose(); process.exit(0); }));
+  process.once(signal, () => server.close(async () => { if (schedulerTimer) clearInterval(schedulerTimer); swarmFixture?.fixture.close(); swarmFixture?.gateway.close(); await runtime.dispose(); process.exit(0); }));

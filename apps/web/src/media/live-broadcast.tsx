@@ -3,8 +3,6 @@ import {
   Button,
   FormNote,
   IconArrowsClockwise,
-  IconCopy,
-  IconCheck,
   IconMicrophone,
   IconPlus,
   IconX,
@@ -25,7 +23,6 @@ export interface LivePreviewOptions {
 export interface LiveBroadcastPorts {
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
-  readonly readSetup: (id: string) => Promise<LiveSetupView>;
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
@@ -45,21 +42,14 @@ export interface LiveBroadcastFlowProps {
   readonly initialSetup?: LiveSetupView;
 }
 
-function dateTime(ms: number) {
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(new Date(ms));
-}
 function requestId() {
   return `live-${crypto.randomUUID()}`;
 }
 
-/** Production owner live setup surface. A phone uses the composer convention:
- * the camera is the flat full-screen surface and the controls float over it.
- * Desktop keeps the same funding journey inside the centered Paper dialog. */
+/** Production host live surface: camera preview with a title, then Go live,
+ * live, and ended. Pirate pays for storage, so there is no payment step. A
+ * phone uses the composer convention: the camera is the flat full-screen
+ * surface and the controls float over it. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const phone = createPhoneLayout();
   const [stream, setStream] = createSignal<MediaStream | null>(null);
@@ -75,8 +65,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
   let video: HTMLVideoElement | undefined;
-  let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
+  // One request id per flow, so a retried Go live reuses the same setup.
+  const setupRequestId = requestId();
 
   void (async () => {
     try {
@@ -99,18 +90,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       for (const track of current?.getAudioTracks() ?? []) track.enabled = microphone;
     },
   );
-  createEffect(setup, (current) => {
-    clearInterval(timer);
-    if (!current || current.phase === "ready") return;
-    timer = setInterval(() => {
-      void props.ports.readSetup(current.id).then((next) => {
-        if (!disposed) setSetup(next);
-      }).catch(() => undefined);
-    }, 1_000);
-  });
   onCleanup(() => {
     disposed = true;
-    clearInterval(timer);
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
@@ -118,9 +99,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const current = broadcast();
     if (current?.state === "live") return "broadcasting" as const;
     if (current?.state === "ended") return "ended" as const;
-    return setup()?.phase ?? "preview";
+    return "preview" as const;
   };
-  const paying = () => setup() !== null && !broadcast() && phase() !== "ready";
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = () => {
     if (broadcast()?.state === "live") {
@@ -128,27 +108,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       return;
     }
     props.onClose();
-  };
-  const continueToFunding = async () => {
-    if (busy() || !title().trim()) return;
-    setBusy(true);
-    setError("");
-    try {
-      setSetup(await props.ports.createSetup({ requestId: requestId(), title: title().trim() }));
-    } catch {
-      setError("The live setup could not be started safely.");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const copyAddress = async () => {
-    const current = setup();
-    if (!current) return;
-    const copiedValue = props.ports.copyAddress
-      ? await props.ports.copyAddress(current.paymentAddress)
-      : await navigator.clipboard.writeText(current.paymentAddress).then(() => true, () => false);
-    setCopied(copiedValue);
-    if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
   };
   const flipCamera = async () => {
     if (flipping()) return;
@@ -169,9 +128,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     }
   };
   const goLive = async () => {
-    const current = setup();
     const currentStream = stream();
-    if (!current || current.phase !== "ready" || busy()) return;
+    if (busy() || !title().trim()) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
@@ -179,6 +137,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setBusy(true);
     setError("");
     try {
+      const current = setup() ?? await props.ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+      setSetup(current);
       const started = await props.ports.goLive(current.id);
       let session: LiveCaptureSession;
       try {
@@ -293,83 +253,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       Add a cause
     </Button>
   );
-  const storageReady = (current: LiveSetupView) => (
-    <div class="grid gap-2 rounded-xl border border-border-soft bg-muted p-4">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <Type as="div" variant="body-strong">Storage ready</Type>
-        <Type as="div" variant="caption">
-          Funded until {current.fundedUntilMs ? dateTime(current.fundedUntilMs) : "storage preparation"}
-        </Type>
-      </div>
-      <Type as="p" variant="caption">
-        This is public media. Viewers can capture and keep what they watch. The replay is offered for about 72 hours after you end; ending stops publication, not copies already made.
-      </Type>
-    </div>
-  );
-  const paymentInstructions = (current: LiveSetupView, mobile: boolean) => (
-    <section aria-label="Pay for live" class={`grid gap-6 ${mobile ? "px-6" : ""}`}>
-      <div class={`${mobile ? "pt-44" : "pt-6"} text-center`}>
-        <Type as="h3" class="text-4xl font-semibold tracking-tight" variant="h2">{current.amountDisplay}</Type>
-        <Type as="p" class="mt-2" variant="caption">Gnosis</Type>
-      </div>
-      <div class="grid gap-3">
-        <Type as="div" variant="body-strong">Send to</Type>
-        <code class="break-all rounded-xl border border-border-soft bg-muted p-4 font-mono text-lg leading-7 text-foreground">
-          {current.paymentAddress}
-        </code>
-        <Button class="h-12 w-full rounded-xl" onClick={() => void copyAddress()} type="button">
-          <Show when={copied()} fallback={<IconCopy class="size-4" />}>
-            <IconCheck class="size-4" />
-          </Show>
-          {copied() ? "Copied" : "Copy address"}
-        </Button>
-      </div>
-      <div aria-live="polite" class="flex items-center justify-center gap-2 py-3 text-center">
-        <span class="size-4 animate-spin rounded-full border-2 border-border border-t-foreground" aria-hidden="true" />
-        <Type as="p" variant="caption">Waiting for payment</Type>
-      </div>
-    </section>
-  );
-  const paymentProgress = (current: LiveSetupView, mobile: boolean) => (
-    <section
-      aria-label="Payment"
-      class={`flex items-center justify-center ${mobile ? "h-full px-2 pb-14 pt-22" : "min-h-64"}`}
-    >
-      <div aria-live="polite" class="grid justify-items-center gap-5 text-center">
-        <span class="size-12 animate-spin rounded-full border-[3px] border-neutral-700 border-t-neutral-200" aria-hidden="true" />
-        <div class="grid justify-items-center gap-3">
-          <Type as="h3" class="text-2xl font-semibold tracking-tight" variant="h3">
-            {current.phase === "confirming" ? "Confirming payment" : "Preparing your live"}
-          </Type>
-          <Type as="p" class="text-center text-base text-muted-foreground" variant="body">
-            {current.phase === "confirming"
-              ? `${current.confirmations} of ${current.requiredConfirmations} confirmations`
-              : "Payment confirmed"}
-          </Type>
-        </div>
-      </div>
-    </section>
-  );
-  const payment = (current: LiveSetupView, mobile: boolean) =>
-    current.phase === "waiting"
-      ? paymentInstructions(current, mobile)
-      : paymentProgress(current, mobile);
-  const paymentTitle = () => phase() === "waiting" ? "Pay for live" : "Payment";
-  const continueAction = (mobile: boolean) => (
-    <Button
-      class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
-      disabled={busy() || !title().trim()}
-      loading={busy()}
-      onClick={() => void continueToFunding()}
-      type="button"
-    >
-      Continue
-    </Button>
-  );
   const goLiveAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
-      disabled={busy()}
+      // Waits for the camera preview: with no payment step, a host can type a
+      // title before the camera has opened.
+      disabled={busy() || !title().trim() || !stream()}
       loading={busy()}
       onClick={() => void goLive()}
       type="button"
@@ -435,26 +324,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
 
   const mobileSurface = () => (
     <section
-      aria-label={paying() ? paymentTitle() : phase() === "ready" ? "Ready to go live" : "Live"}
+      aria-label="Live"
       class="live-broadcast-surface relative h-dvh w-full overflow-hidden bg-black text-white"
       data-live-broadcast
       data-live-phase={phase()}
     >
-      <Show when={!paying()}>
-        <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
-        <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
-        <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
-      </Show>
+      <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
+      <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+      <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
         <div class="justify-self-start self-start">{closeButton(true)}</div>
-        <Show when={paying()}>
-          <Type as="h2" class="text-center" variant="h3">{paymentTitle()}</Type>
-        </Show>
+        <div />
         <div class="flex flex-col items-center gap-2 justify-self-end">
-          <Show when={!paying()}>
-            {flipButton()}
-            {micButton(true)}
-          </Show>
+          {flipButton()}
+          {micButton(true)}
         </div>
       </header>
       <Show when={error()}>
@@ -464,32 +347,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           </div>
         )}
       </Show>
-      <Show
-        when={setup() && paying() ? setup() : undefined}
-        fallback={
-          <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-            <Show when={!broadcast()} fallback={broadcastControls(true)}>
-              {titleField(true)}
-              <Show when={setup()?.phase === "ready" ? setup() : undefined}>
-                {(current) => storageReady(current())}
-              </Show>
-              {addCause()}
-              <Show
-                when={setup()?.phase === "ready"}
-                fallback={continueAction(true)}
-              >
-                {goLiveAction(true)}
-              </Show>
-            </Show>
-          </div>
-        }
-      >
-        {(current) => (
-          <div class={`absolute inset-0 z-10 ${current().phase === "waiting" ? "overflow-y-auto pt-[calc(env(safe-area-inset-top)+5rem)]" : ""}`}>
-            {payment(current(), true)}
-          </div>
-        )}
-      </Show>
+      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
+        <Show when={!broadcast()} fallback={broadcastControls(true)}>
+          {titleField(true)}
+          {addCause()}
+          {goLiveAction(true)}
+        </Show>
+      </div>
     </section>
   );
 
@@ -501,16 +365,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const desktopSurface = () => (
     <section
-      aria-label={phase() === "ready" ? "Ready to go live" : paying() ? paymentTitle() : "Live"}
+      aria-label="Live"
       class="live-broadcast-surface mx-auto grid w-full max-w-[544px] gap-5 rounded-2xl border border-border-soft bg-card p-5 shadow-lg md:p-6"
       data-live-broadcast
       data-live-phase={phase()}
     >
-      <header class={`items-center gap-3 ${paying() ? "grid grid-cols-[2.5rem_1fr_2.5rem]" : "flex"}`}>
+      <header class="flex items-center gap-3">
         {closeButton()}
-        <Type as="h2" class={paying() ? "text-center" : undefined} variant="h2">
-          {paying() ? paymentTitle() : phase() === "ready" ? "Ready to go live" : "Live"}
-        </Type>
+        <Type as="h2" variant="h2">Live</Type>
       </header>
       <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
       <Show
@@ -522,37 +384,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           </div>
         }
       >
-        <Show
-            when={setup()}
-            fallback={
-              <>
-                {desktopCamera()}
-                {titleField()}
-                {addCause()}
-                <div class="flex justify-end border-t border-border-soft pt-4">
-                  {continueAction(false)}
-                </div>
-              </>
-            }
-          >
-            {(current) => (
-              <Show
-                when={current().phase === "ready"}
-                fallback={payment(current(), false)}
-              >
-                <div class="grid gap-5">
-                  {desktopCamera()}
-                  {titleField()}
-                  {storageReady(current())}
-                  {addCause()}
-                  <div class="flex justify-end border-t border-border-soft pt-4">
-                    {goLiveAction(false)}
-                  </div>
-                </div>
-              </Show>
-            )}
-          </Show>
-        </Show>
+        {desktopCamera()}
+        {titleField()}
+        {addCause()}
+        <div class="flex justify-end border-t border-border-soft pt-4">
+          {goLiveAction(false)}
+        </div>
+      </Show>
     </section>
   );
 

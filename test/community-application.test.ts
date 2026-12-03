@@ -136,6 +136,12 @@ test("application signs in with real SIWE verification, host cookie and CSRF; pu
     assert.match(String(session.authorId), /^0x[0-9a-f]{64}$/);
     assert.equal(session.mossAddress, signer.address.toLowerCase());
     assert.ok(!("accountId" in session));
+    // Live is off until the operator designates the host wallet.
+    assert.equal(session.liveHost, false);
+    (f.env as { LIVE_HOST_WALLET?: string }).LIVE_HOST_WALLET = signer.address;
+    const hostSession = (await (await f.call("/api/session", { headers: auth })).json()) as Record<string, unknown>;
+    assert.equal(hostSession.liveHost, true);
+    delete (f.env as { LIVE_HOST_WALLET?: string }).LIVE_HOST_WALLET;
     assert.equal(
       (await f.post("/api/auth/verify", { id: challenge.id, signature }))
         .status,
