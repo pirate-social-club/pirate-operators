@@ -12,6 +12,7 @@ import type {
 } from "./dance-recorder.ts";
 import type { DanceReviewView } from "./dance-review-controller.ts";
 import { danceReviewPending } from "./dance-review-api.ts";
+import { VideoCaptureError } from "./platform/capture-failure.ts";
 import { privateAccessLost } from "../client.ts";
 
 type Recorder = ReturnType<typeof createDanceRecorder>;
@@ -145,6 +146,15 @@ export function createDanceRecorderMachine(operations: Operations) {
       incrementReads: assign(({ context }) => ({
         observations: context.observations + 1,
       })),
+      // The same reason the capture gives when the page hides during a take
+      // (platform/capture.ts, pageHidden).
+      leftDuringTake: assign({
+        error: () =>
+          new VideoCaptureError(
+            "interrupted",
+            "The recording stopped because you left the page. Record again.",
+          ),
+      }),
     },
   }).createMachine({
     id: "danceJourney",
@@ -224,6 +234,17 @@ export function createDanceRecorderMachine(operations: Operations) {
           onError: { actions: "failure", target: "recovery" },
         },
         on: {
+          // Leaving the page during a take stops it, but the panel hears the
+          // page hide before the capture does, so this journey has already
+          // left `capturing` when the take's own failure arrives and that
+          // failure is dropped. Keep its reason for the return. Once the take
+          // has finished (saving, uploading), leaving only pauses saving and
+          // Resume saves that take, so the shared handler applies.
+          BACKGROUND: {
+            guard: ({ context }) => context.stage === "recording",
+            target: "paused",
+            actions: ["pause", "leftDuringTake"],
+          },
           STAGE: { actions: assign(({ event }) => ({ stage: event.stage })) },
           PROGRESS: {
             actions: assign(({ event }) => ({ elapsed: event.elapsed })),
