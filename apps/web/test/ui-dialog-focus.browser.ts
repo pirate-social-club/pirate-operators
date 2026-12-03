@@ -29,22 +29,28 @@ for (const [name, width, height] of [
       });
     await expect.poll(focused).not.toBeNull();
 
-    // Tab and Shift+Tab move between the dialog's controls and never leave it.
+    // Tab and Shift+Tab each move between the dialog's controls and never
+    // leave it. Each direction keeps its own record, so a direction that
+    // leaves focus where it is fails even when the other one works.
     const stops = await dialog.evaluate(
       (surface) =>
         surface.querySelectorAll(
           'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
         ).length,
     );
-    const visited = new Set<string>();
-    for (const key of ["Tab", "Shift+Tab"])
+    for (const key of ["Tab", "Shift+Tab"]) {
+      const visited = new Set<string>();
       for (let press = 0; press < stops + 2; press++) {
         await page.keyboard.press(key);
         const at = await focused();
         expect(at, `${key} ${press + 1} left the dialog`).not.toBeNull();
         visited.add(at!);
       }
-    expect(visited.size).toBeGreaterThan(1);
+      expect(
+        visited.size,
+        `${key} only reached ${[...visited].join(", ")}`,
+      ).toBeGreaterThan(1);
+    }
 
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
