@@ -20,8 +20,9 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
       insist(read.audioSha256===p.audioSha256 && sha256(read.bytes)===read.sampleSha256,"recognition_sample_changed",409);
       return read;
     });
-    // Freshness, host authorization and the final freshness check keep their
-    // order; the provider deadline starts only after all three.
+    // The request is signed first. Freshness, host authorization and the final
+    // freshness check then run in order at the send boundary, and the provider
+    // deadline starts only after all three.
     await identifyMp3(sample.bytes,options.credentials,received,options.transport??providerFetch,undefined,{timer:options.timer,
       async before() {
         await atStage("freshness",beforeSend);

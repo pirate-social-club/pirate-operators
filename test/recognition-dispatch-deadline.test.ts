@@ -7,6 +7,9 @@ import { CommunityError } from "../packages/community/common.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
 import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
+import type { SharedRecognitionEnv } from "../services/shared-recognition-configuration.ts";
+import type { RecognitionWake } from "../services/shared-recognition-runtime.ts";
+import recognitionWorker from "../services/shared-recognition-worker.ts";
 import { journalFault } from "./recognition-journal-fault.ts";
 import { reservationFixture, type ReservationFixture } from "./recognition-reservation-fixture.ts";
 import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
@@ -228,4 +231,95 @@ test("the default diagnostic sink writes one allowlisted JSON line", async () =>
     assertAllowlisted(event);
     assert.equal(event.stage, "dispatch");
   } finally { logged.mock.restore(); await f.dispose(); }
+});
+
+for (const effect of ["original identification", "catalog verification"] as const) test(`authority revoked while the ${effect} request is being signed sends nothing`, async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, signings = 0;
+  const f = await reservationFixture({
+    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  // The first ACR request signature is the original identification; the second is the first catalog verification.
+  const target = effect === "original identification" ? 1 : 2, subtle = crypto.subtle, actual = subtle.sign.bind(subtle);
+  const signing = mock.method(subtle, "sign", (algorithm: AlgorithmIdentifier, key: CryptoKey, data: BufferSource) => {
+    const content = new TextDecoder().decode(data instanceof ArrayBuffer ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    // The community pairing disappears while this request signature is pending.
+    if (content.startsWith("POST\n/v1/identify\n") && ++signings === target) f.communities.clear();
+    return actual(algorithm, key, data);
+  });
+  try {
+    const song = await submit(f);
+    await drive(f, song.jobId, 0, effect === "original identification" ? 4 : 12);
+    assert.equal(signings >= target, true, "the targeted request was prepared");
+    assert.equal(sends, target - 1, "the revoked request is never dispatched");
+    const failure = queueFailures(failures).find(e => e.kind === (effect === "original identification" ? "reservation" : "recording"));
+    assert.ok(failure);
+    assertAllowlisted(failure);
+    if (effect === "original identification") {
+      const calls = await rows(f.db, "shared_recognition_original_calls");
+      assert.equal(calls[0]!.state, "unknown");
+      assert.deepEqual([failure.stage, failure.code, failure.operationId], ["freshness", "recognition_pairing_changed", calls[0]!.operation_id]);
+    } else {
+      assert.deepEqual([failure.stage, failure.code], ["preflight", "recognition_community_unconfigured"]);
+    }
+  } finally { signing.mock.restore(); await f.dispose(); }
+});
+
+test("an oversized provider body fails at once even when its cancellation never settles", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, cancelRequested = false;
+  const f = await reservationFixture({
+    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
+    wrapProvider: inner => ({
+      request(request) {
+        if (!identifies(request)) return inner.request(request);
+        sends++;
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(new Uint8Array(1024 * 1024 + 1)); },
+          cancel() { cancelRequested = true; return new Promise<void>(() => {}); },
+        }), { status: 200, headers: { "content-type": "application/json" } }));
+      },
+    }),
+  });
+  try {
+    const song = await submit(f);
+    await drive(f, song.jobId, 0, 4);
+    assert.equal(sends, 1);
+    assert.equal(cancelRequested, true);
+    assert.deepEqual(events, [`deadline_armed:${DEADLINE_MS}`, "deadline_cleared"], "the deadline is cleared without expiring");
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.equal(calls.length, 1);
+    assert.deepEqual([calls[0]!.state, calls[0]!.receipt_json], ["unknown", null]);
+    const [failure, ...rest] = queueFailures(failures);
+    assert.equal(rest.length, 0);
+    assertAllowlisted(failure!);
+    assert.deepEqual([failure!.stage, failure!.code], ["response_body", "provider_response_too_large"]);
+  } finally { await f.dispose(); }
+});
+
+test("a recognition Worker that cannot be constructed keeps its responses and logs one configuration event each", async () => {
+  const logged = mock.method(console, "error", () => {});
+  try {
+    const response = await recognitionWorker.fetch(
+      new Request("https://recognition.example/v1/reservations/status", { method: "POST", body: "{}" }) as Parameters<typeof recognitionWorker.fetch>[0],
+      {} as SharedRecognitionEnv);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { error: "recognition_configuration_unavailable" });
+    const wake = { body: { kind: "reservation", reservationId: `0x${"ab".repeat(32)}` }, ack() {}, retry() {} };
+    await assert.rejects(recognitionWorker.queue({ messages: [wake] } as unknown as MessageBatch<RecognitionWake>, {} as SharedRecognitionEnv),
+      { code: "recognition_configuration_unavailable" });
+    const lines = logged.mock.calls.map(c => c.arguments);
+    assert.equal(lines.length, 2);
+    assert.ok(lines.every(a => a.length === 1));
+    const [request, queue] = lines.map(a => JSON.parse(String(a[0])) as RecognitionFailureEvent);
+    for (const event of [request!, queue!]) assertAllowlisted(event);
+    assert.deepEqual({ ...request, elapsedMs: 0 }, {
+      event: "recognition_request_failure", action: "intent_status", stage: "configuration", elapsedMs: 0, code: "recognition_configuration_unavailable",
+    });
+    assert.deepEqual({ ...queue, elapsedMs: 0 }, {
+      event: "recognition_queue_failure", stage: "configuration", elapsedMs: 0, code: "recognition_configuration_unavailable",
+    });
+  } finally { logged.mock.restore(); }
 });

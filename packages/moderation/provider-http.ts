@@ -24,11 +24,14 @@ export const providerDeadlineTimer: ProviderDeadlineTimer = {
   set: (expire, ms) => setTimeout(expire, ms),
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
-/** A bounded send: the deadline starts immediately before dispatch and stays
- * armed until the whole response body has been read. Caller cancellation
- * (signal) aborts the same send. */
+/** A bounded send. `before` runs the caller's final authorization and
+ * freshness checks against the already prepared request; nothing else is
+ * awaited between them and dispatch. The deadline starts immediately before
+ * dispatch and stays armed until the whole response body has been read.
+ * Caller cancellation (signal) aborts the same send. */
 export interface ProviderDispatch {
   deadlineMs: number;
+  before?: () => Promise<void>;
   signal?: AbortSignal;
   timer?: ProviderDeadlineTimer;
 }
@@ -49,6 +52,7 @@ export async function providerRequest(
     response = await atStage("dispatch", () => transport.request(request));
     body = await atStage("response_body", () => readBody(response, maxBytes));
   } else {
+    if (dispatch.before) await dispatch.before();
     dispatch.signal?.throwIfAborted();
     const deadline = new AbortController(),
       timer = dispatch.timer ?? providerDeadlineTimer,
@@ -142,7 +146,9 @@ async function readBody(
         if (part.done) break;
         length += part.value.length;
         if (length > maxBytes) {
-          await reader.cancel();
+          // Report at once; a cancellation that never settles cannot hold
+          // the send open past its deadline.
+          void reader.cancel().catch(() => {});
           insist(false, "provider_response_too_large", 503);
         }
         chunks.push(part.value);

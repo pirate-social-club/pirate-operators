@@ -27,6 +27,13 @@ export interface SharedReservationPorts {
   /** Allowlisted failure events; defaults to one JSON line on console.error. */
   diagnostics?:RecognitionFailureSink;
 }
+export const reservationActions:ReadonlyMap<string,RecognitionAction>=new Map<string,RecognitionAction>([
+  ["/v1/reservations", "intent_reserve"],
+  ["/v1/reservations/status", "intent_status"],
+  ["/v1/reservations/bind", "intent_bind"],
+  ["/v1/reservations/commit", "intent_commit"],
+  ["/v1/reservations/cancel", "intent_cancel"],
+]);
 export function sharedReservationService(ports:SharedReservationPorts) {
   const profile=recognitionProfile(ports.profile), now=ports.now??Date.now,
     store=()=>new ReservationStore(ports.db,profile.namespace);
@@ -95,14 +102,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       let action:RecognitionAction|undefined,stage:RecognitionFailureStage='request_authorization',reservation:string|undefined;
       try {
         const url=new URL(request.url);
-        const actions = new Map<string, RecognitionAction>([
-          ["/v1/reservations", "intent_reserve"],
-          ["/v1/reservations/status", "intent_status"],
-          ["/v1/reservations/bind", "intent_bind"],
-          ["/v1/reservations/commit", "intent_commit"],
-          ["/v1/reservations/cancel", "intent_cancel"],
-        ]);
-        action = actions.get(url.pathname);
+        action = reservationActions.get(url.pathname);
         insist(url.origin===profile.origin&&!url.search&&request.method==='POST'&&action,"not_found",404);
         const wire=await jsonBody(request,64*1024), wireHash=hashJson(wire),s=store(),
           auth=await authorizeRecognitionRequest(ports.db.withSession('first-primary'),wire,action,profile.namespace,profile.sha256,profile.origin,ports.loadAuthority,()=>Math.floor(now()/1000)),

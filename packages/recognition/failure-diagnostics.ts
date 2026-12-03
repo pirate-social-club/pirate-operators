@@ -8,7 +8,7 @@ import type { RecognitionAction } from "./authorization.ts";
 
 export const recognitionFailureStages = [
   // Either entry point.
-  "installation",
+  "configuration", "installation",
   // Queue run of a reservation.
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
   "final_freshness", "dispatch", "response_body", "receipt_persistence",

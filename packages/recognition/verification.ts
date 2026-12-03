@@ -49,8 +49,9 @@ export function catalogVerification(
     );
     signal.throwIfAborted();
     let receipt: ProviderResponse | undefined;
-    // The claim, quota and authorization checks in beforeSend finish before
-    // the provider deadline starts; caller cancellation aborts the same send.
+    // beforeSend (claim, quota, authorization and source checks) runs after the
+    // request is signed, immediately before dispatch; the provider deadline
+    // starts after it, and caller cancellation aborts the same send.
     await identifyMp3(
       sample.bytes,
       options.credentials,

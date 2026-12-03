@@ -19,8 +19,9 @@ import {
 /** Covers one identify send from dispatch through the last response byte. */
 export const ACR_IDENTIFY_DEADLINE_MS = 30000;
 export interface IdentifyDispatch {
-  /** Freshness and authorization checks. They run in order before the request
-   * is signed, and the deadline starts only after they finish. */
+  /** Final freshness and authorization checks. They run after the request is
+   * signed, immediately before dispatch, and the deadline starts only after
+   * they finish. */
   before?: () => Promise<void>;
   /** Caller cancellation; it aborts the same send as the deadline. */
   signal?: AbortSignal;
@@ -65,8 +66,6 @@ export async function identifyMp3(
     "acrcloud_credentials_missing",
     503,
   );
-  await dispatch.before?.();
-  dispatch.signal?.throwIfAborted();
   const timestamp = String(
     integer(
       nowSeconds ?? Math.floor(Date.now() / 1000),
@@ -116,6 +115,7 @@ export async function identifyMp3(
   return parseAcrResponse(
     await providerRequest(request, transport, received, undefined, {
       deadlineMs: ACR_IDENTIFY_DEADLINE_MS,
+      before: dispatch.before,
       signal: dispatch.signal,
       timer: dispatch.timer,
     }),
