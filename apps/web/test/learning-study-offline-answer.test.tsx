@@ -6,6 +6,9 @@
 // never leaves the browser and no audio is sent, yet the screen says
 // "Couldn't get your result. This lesson can't continue. Start a new one."
 // and offers only "New lesson", which abandons the lesson.
+// A second way, from a review of #118: the reservation reaches the service,
+// its answer is lost on the way back, and the read-back succeeds and shows the
+// attempt reserved. No audio was sent, yet the card is held.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import type { StudyAttempt } from "../../../packages/study/contracts.ts";
@@ -179,6 +182,93 @@ test("an answer that could not be sent while offline leaves the card to try agai
   expect(uploads).toBe(0);
 
   online = true;
+  await press(host, "Record");
+  await press(host, "Stop");
+  await vi.waitFor(() => expect(uploads).toBe(1));
+  expect(opens).toBe(2);
+  expect(host.textContent).not.toContain("Couldn't get your result");
+  expect(studyAgain).not.toHaveBeenCalled();
+});
+
+test("an answer whose reservation reply was lost, with nothing sent, can be tried again", async () => {
+  const initial = lesson(),
+    attempt = reserved(initial),
+    held: StudyLesson = {
+      ...initial,
+      current: { ...initial.current!, attempt },
+    },
+    graded: StudyAttempt = {
+      ...attempt,
+      state: "assessed",
+      grade: {
+        correct: true,
+        matchKind: "exact",
+        policyRevision: "script_aware_token_phonetic_v5",
+      },
+    };
+  const completed: StudyLesson = {
+    ...initial,
+    status: "completed",
+    current: null,
+    completedAt: 200,
+    lastAttempt: graded,
+    progress: { ...initial.progress, resolved: 4, firstPassCorrect: 3 },
+  };
+  let opens = 0,
+    uploads = 0;
+  const service: StudyClient = {
+    load: async () => initial,
+    // The read-back works and shows the attempt the lost request reserved.
+    refresh: async () => held,
+    restart: async () => initial,
+    open: async () => {
+      if (opens++ === 0) throw new TypeError("Failed to fetch");
+      return { attempt, lesson: held };
+    },
+    submit: async () => {
+      uploads++;
+      return { lesson: completed, attempt: graded };
+    },
+  };
+  const microphone: StudyingRecorder = {
+    start: async () => {},
+    stop: async () => ({
+      audio: new Blob(["audio"], { type: "audio/webm" }),
+      contentType: "audio/webm",
+      durationMs: 1_000,
+    }),
+    cancel: async () => {},
+  };
+  const studyAgain = vi.fn();
+  const port = createOperatorStudyingClient(service);
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(
+    render(
+      () => (
+        <StudyingRouteView
+          postId="song"
+          client={port}
+          recorder={microphone}
+          onStudyAgain={studyAgain}
+        />
+      ),
+      host,
+    ),
+  );
+
+  await press(host, "Record");
+  await press(host, "Stop");
+  await vi.waitFor(() => expect(opens).toBe(1));
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain(
+      "Your answer could not be saved. Try again.",
+    ),
+  );
+  expect(host.textContent).not.toContain("Couldn't get your result");
+  expect(button(host, "New lesson")).toBeUndefined();
+  expect(uploads).toBe(0);
+
   await press(host, "Record");
   await press(host, "Stop");
   await vi.waitFor(() => expect(uploads).toBe(1));
