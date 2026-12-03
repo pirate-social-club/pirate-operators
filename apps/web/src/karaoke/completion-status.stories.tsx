@@ -48,7 +48,7 @@ export const KeptPrivate: Story = {
   play: offersCheck("Your result is saved but not published.", false),
 };
 export const PrivateBeingChecked: Story = {
-  args: { publication: { state: "private", checkedAt: 1764763200000 } },
+  args: { publication: { state: "private", checkedAt: 1764763200 } },
   play: offersCheck("Your result is saved but not published.", true),
 };
 export const CouldNotPublish: Story = {
