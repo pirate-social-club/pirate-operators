@@ -220,6 +220,11 @@ async function swarmApiFixture() {
         return;
       }
       if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+        // Like the public gateway, which answers 404 for a feed path with a trailing slash.
+        if (url.pathname.endsWith("/")) {
+          response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
+          return;
+        }
         const owner = url.pathname.split("/")[2]!;
         const history = feedHistory.get(owner) ?? [];
         let feed = feeds.get(owner);

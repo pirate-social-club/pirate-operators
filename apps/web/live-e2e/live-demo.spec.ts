@@ -464,7 +464,8 @@ test("owner broadcasts through the local community service and the public feed l
         let feedFetchError: string | null = null;
         try {
           feedResponse = await guest.request.get(
-            `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}/`,
+            // No trailing slash: the public gateway answers 404 for `/feeds/{owner}/{topic}/` (2026-12-03 rerun).
+            `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}`,
             { timeout: Math.min(10_000, Math.max(1, feedVerificationDeadlineAtMs - Date.now())) },
           );
         } catch (error) {
