@@ -600,7 +600,7 @@ async function measuredRatio(sample: HTMLElement) {
 }
 
 const meta = {
-  title: "Design/Parts/Semantic color comparison",
+  title: "Foundations/Color/Semantic color comparison",
   tags: ["part"],
   component: SemanticColorComparison,
   parameters: {
