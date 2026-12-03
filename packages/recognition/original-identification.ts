@@ -1,7 +1,8 @@
 import { sha256 } from "viem";
 import { hashJson, insist, object } from "../community/common.ts";
 import { identifyMp3, type AcrCredentials } from "../moderation/acrcloud.ts";
-import { providerFetch, providerJson, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
+import { atStage } from "../moderation/failure-stage.ts";
+import { providerFetch, providerJson, type ProviderDeadlineTimer, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
 import type { AcceptedIntent } from "./intent.ts";
 import type { RecognitionStore } from "./store.ts";
 /** Raw receipt is durably retained by identifyMp3's receipt callback before interpretation. */
@@ -9,17 +10,24 @@ export interface OriginalIdentification {
   identify(intent:AcceptedIntent,operationId:string,received:(receipt:ProviderResponse)=>Promise<void>,beforeSend:()=>Promise<void>):Promise<void>;
   recover(operationId:string):Promise<ProviderResponse|null>;
 }
-export function originalIdentification(options:{credentials:AcrCredentials;transport?:ProviderTransport;
+export function originalIdentification(options:{credentials:AcrCredentials;transport?:ProviderTransport;timer?:ProviderDeadlineTimer;
   sample(intent:AcceptedIntent):Promise<{bytes:Uint8Array;sampleSha256:string;audioSha256:string}>;
   authorize(intent:AcceptedIntent,operationId:string):Promise<void>;
   recover(operationId:string):Promise<ProviderResponse|null>}):OriginalIdentification {
   return {recover:options.recover, async identify(p,id,received,beforeSend) {
-    const sample=await options.sample(p);
-    insist(sample.audioSha256===p.audioSha256 && sha256(sample.bytes)===sample.sampleSha256,"recognition_sample_changed",409);
-    await identifyMp3(sample.bytes,options.credentials,received,{async request(request) {
-      await beforeSend();await options.authorize(p,id);await beforeSend();
-      return (options.transport??providerFetch).request(request);
-    }});
+    const sample=await atStage("sample_read",async()=>{
+      const read=await options.sample(p);
+      insist(read.audioSha256===p.audioSha256 && sha256(read.bytes)===read.sampleSha256,"recognition_sample_changed",409);
+      return read;
+    });
+    // Freshness, host authorization and the final freshness check keep their
+    // order; the provider deadline starts only after all three.
+    await identifyMp3(sample.bytes,options.credentials,received,options.transport??providerFetch,undefined,{timer:options.timer,
+      async before() {
+        await atStage("freshness",beforeSend);
+        await atStage("authorization",()=>options.authorize(p,id));
+        await atStage("final_freshness",beforeSend);
+      }});
   }};
 }
 /** No-match is acceptable only under the namespace gate and complete catalog.

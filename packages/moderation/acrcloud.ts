@@ -11,9 +11,21 @@ import {
   providerFetch,
   providerJson,
   providerRequest,
+  type ProviderDeadlineTimer,
   type ProviderResponse,
   type ProviderTransport,
 } from "./provider-http.ts";
+
+/** Covers one identify send from dispatch through the last response byte. */
+export const ACR_IDENTIFY_DEADLINE_MS = 30000;
+export interface IdentifyDispatch {
+  /** Freshness and authorization checks. They run in order before the request
+   * is signed, and the deadline starts only after they finish. */
+  before?: () => Promise<void>;
+  /** Caller cancellation; it aborts the same send as the deadline. */
+  signal?: AbortSignal;
+  timer?: ProviderDeadlineTimer;
+}
 
 const hosts = new Set([
   "identify-eu-west-1.acrcloud.com",
@@ -39,7 +51,8 @@ export async function identifyMp3(
   credentials: AcrCredentials,
   received: (response: ProviderResponse) => Promise<void>,
   transport = providerFetch,
-  nowSeconds = Math.floor(Date.now() / 1000),
+  nowSeconds?: number,
+  dispatch: IdentifyDispatch = {},
 ) {
   insist(
     sample.length > 0 && sample.length <= 4000000,
@@ -52,7 +65,15 @@ export async function identifyMp3(
     "acrcloud_credentials_missing",
     503,
   );
-  const timestamp = String(integer(nowSeconds, 1, Number.MAX_SAFE_INTEGER));
+  await dispatch.before?.();
+  dispatch.signal?.throwIfAborted();
+  const timestamp = String(
+    integer(
+      nowSeconds ?? Math.floor(Date.now() / 1000),
+      1,
+      Number.MAX_SAFE_INTEGER,
+    ),
+  );
   const content = [
     "POST",
     "/v1/identify",
@@ -91,9 +112,14 @@ export async function identifyMp3(
     method: "POST",
     body: form,
     redirect: "manual",
-    signal: AbortSignal.timeout(30000),
   });
-  return parseAcrResponse(await providerRequest(request, transport, received));
+  return parseAcrResponse(
+    await providerRequest(request, transport, received, undefined, {
+      deadlineMs: ACR_IDENTIFY_DEADLINE_MS,
+      signal: dispatch.signal,
+      timer: dispatch.timer,
+    }),
+  );
 }
 export function parseAcrResponse(response: ProviderResponse): AcrResult {
   const body = providerJson(response),

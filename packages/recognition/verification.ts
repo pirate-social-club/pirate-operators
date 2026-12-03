@@ -9,9 +9,11 @@ import {
   text,
 } from "../community/common.ts";
 import { identifyMp3, type AcrCredentials } from "../moderation/acrcloud.ts";
+import { atStage } from "../moderation/failure-stage.ts";
 import {
   providerFetch,
   providerJson,
+  type ProviderDeadlineTimer,
   type ProviderResponse,
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
@@ -30,6 +32,7 @@ export interface VerificationOptions {
   }>;
   received(recording: Recording, receipt: ProviderResponse): Promise<void>;
   transport?: ProviderTransport;
+  timer?: ProviderDeadlineTimer;
 }
 /** Reads all retained candidates from the persisted provider response, independent
  * of the V1 summary parser that intentionally exposes only its first candidate. */
@@ -46,6 +49,8 @@ export function catalogVerification(
     );
     signal.throwIfAborted();
     let receipt: ProviderResponse | undefined;
+    // The claim, quota and authorization checks in beforeSend finish before
+    // the provider deadline starts; caller cancellation aborts the same send.
     await identifyMp3(
       sample.bytes,
       options.credentials,
@@ -53,16 +58,12 @@ export function catalogVerification(
         await options.received(r, value);
         receipt = value;
       },
+      options.transport ?? providerFetch,
+      undefined,
       {
-        async request(request) {
-          await beforeSend();
-          signal.throwIfAborted();
-          return (options.transport ?? providerFetch).request(
-            new Request(request, {
-              signal: AbortSignal.any([request.signal, signal]),
-            }),
-          );
-        },
+        signal,
+        timer: options.timer,
+        before: () => atStage("preflight", beforeSend),
       },
     );
     insist(receipt, "recognition_verification_receipt_missing", 503);

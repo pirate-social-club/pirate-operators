@@ -1,0 +1,95 @@
+// Allowlisted failure events for recognition queue runs and reservation
+// requests. Every field is built from a fixed vocabulary or a validated
+// identifier, so request bodies, headers, provider identifiers, credentials
+// and raw exception text cannot reach the log.
+import { CommunityError } from "../community/common.ts";
+import { failedStage } from "../moderation/failure-stage.ts";
+import type { RecognitionAction } from "./authorization.ts";
+
+export const recognitionFailureStages = [
+  // Either entry point.
+  "installation",
+  // Queue run of a reservation.
+  "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
+  "final_freshness", "dispatch", "response_body", "receipt_persistence",
+  "journal_recovery", "disposition", "ready_refresh",
+  // Queue run of a recording.
+  "recording_run", "preflight",
+  // Reservation requests.
+  "request_authorization", "intent_read", "reservation_write", "reservation_read",
+  "posting_verify", "publication_verify", "cancellation_verify", "receipt_signing", "receipt_fence",
+  "unattributed",
+] as const;
+export type RecognitionFailureStage = (typeof recognitionFailureStages)[number];
+const stages = new Set<string>(recognitionFailureStages);
+const ID = /^0x[0-9a-f]{64}$/;
+const CODE = /^[a-z0-9_]{1,64}$/;
+const actions = new Set<string>(["intent_reserve", "intent_status", "intent_bind", "intent_commit", "intent_cancel"]);
+
+export interface RecognitionFailureEvent {
+  event: "recognition_queue_failure" | "recognition_request_failure";
+  kind?: "reservation" | "recording";
+  action?: RecognitionAction;
+  reservationId?: string;
+  operationId?: string;
+  recordingId?: string;
+  stage: RecognitionFailureStage;
+  elapsedMs: number;
+  code: string;
+}
+export type RecognitionFailureSink = (event: RecognitionFailureEvent) => void;
+
+interface FailureContext { stage?: RecognitionFailureStage; reservationId?: string; operationId?: string }
+const contexts = new WeakMap<object, FailureContext>();
+/** Attach the caller's coarse stage and identifiers to a thrown error without
+ * changing it. A stage marked deeper in the call (atStage) takes precedence. */
+export function noteRecognitionFailure(error: unknown, context: FailureContext) {
+  if (typeof error === "object" && error !== null && !contexts.has(error)) contexts.set(error, context);
+}
+
+/** Bounded code: a CommunityError code, a deadline or cancellation, or "unexpected". */
+export function recognitionFailureCode(error: unknown): string {
+  if (error instanceof CommunityError && CODE.test(error.code)) return error.code;
+  const name = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined;
+  if (name === "TimeoutError") return "deadline_exceeded";
+  if (name === "AbortError") return "aborted";
+  return "unexpected";
+}
+
+export function recognitionFailureEvent(
+  base: {
+    event: RecognitionFailureEvent["event"]; kind?: RecognitionFailureEvent["kind"]; action?: string;
+    reservationId?: string; operationId?: string; recordingId?: string; stage?: RecognitionFailureStage;
+  },
+  error: unknown,
+  elapsedMs: number,
+): RecognitionFailureEvent {
+  const context = typeof error === "object" && error !== null ? contexts.get(error) : undefined;
+  const marked = failedStage(error) ?? context?.stage ?? base.stage;
+  const event: RecognitionFailureEvent = {
+    event: base.event === "recognition_request_failure" ? "recognition_request_failure" : "recognition_queue_failure",
+    stage: marked && stages.has(marked) ? (marked as RecognitionFailureStage) : "unattributed",
+    elapsedMs: Number.isFinite(elapsedMs) ? Math.min(Math.max(Math.trunc(elapsedMs), 0), 86_400_000) : 0,
+    code: recognitionFailureCode(error),
+  };
+  if (base.kind === "reservation" || base.kind === "recording") event.kind = base.kind;
+  if (base.action && actions.has(base.action)) event.action = base.action as RecognitionAction;
+  const reservationId = context?.reservationId ?? base.reservationId, operationId = context?.operationId ?? base.operationId;
+  if (reservationId && ID.test(reservationId)) event.reservationId = reservationId;
+  if (operationId && ID.test(operationId)) event.operationId = operationId;
+  if (base.recordingId && ID.test(base.recordingId)) event.recordingId = base.recordingId;
+  return event;
+}
+
+/** Default sink: one JSON line on the Worker's error log. */
+export const logRecognitionFailure: RecognitionFailureSink = (event) => {
+  console.error(JSON.stringify(event));
+};
+/** Diagnostics never change the caller's response or queue outcome. */
+export function reportRecognitionFailure(sink: RecognitionFailureSink | undefined, event: () => RecognitionFailureEvent) {
+  try {
+    (sink ?? logRecognitionFailure)(event());
+  } catch {
+    // A failing sink must not turn a retry into a crash.
+  }
+}
