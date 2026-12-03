@@ -16,6 +16,9 @@
 //    journey that access was lost.
 // 5. The dancer taps Submit on that review screen and locks the phone. The
 //    panel unmounts the review, which cancels the request in flight.
+// 6. From a review of #118: the network comes back while the phone is still
+//    locked. The reconnect handler resumes the journey as if the dancer had
+//    returned, and preparation reopens the camera behind a hidden tab.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceRecorderPanel } from "../src/dance/source/dance-recorder-panel.tsx";
@@ -251,4 +254,26 @@ test("a submission sent from the panel's review survives locking the phone", asy
   expect(host.textContent).not.toContain("needs confirmation");
   expect(host.textContent).not.toContain("interrupted");
   expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
+});
+
+test("the network coming back while the tab is hidden does not reopen the camera", async () => {
+  const fixture = freshSource();
+  const { button, state, opened, leave } = mount(fixture);
+  await vi.waitFor(() => expect(button("Accept and continue")).toBeDefined());
+  button("Accept and continue")!.click();
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(opened).toHaveLength(1);
+  await leave();
+  const hidden = state();
+  expect(hidden).not.toBe("camera");
+
+  window.dispatchEvent(new Event("online"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(opened).toHaveLength(1);
+  expect(state()).toBe(hidden);
+  setVisibility("visible");
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(fixture.calls.filter((call) => call === "capture")).toHaveLength(1);
 });
