@@ -19,6 +19,7 @@ export function ProfileCompositionInput(props: {
     | "activity-error"
     | "signed-out"
     | "loading"
+    | "settings"
     | "settings-unavailable";
 }) {
   const [action, setAction] = createSignal("");
@@ -107,6 +108,7 @@ export function ProfileCompositionInput(props: {
   return (
     <div data-profile-fixture={props.scenario} data-last-action={action()}>
       {props.scenario === "logout-error" ||
+      props.scenario === "settings" ||
       props.scenario === "settings-unavailable" ? (
         <CommunityAccountSettings {...shared} />
       ) : (
