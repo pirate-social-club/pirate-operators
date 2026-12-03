@@ -25,12 +25,22 @@ export default {
     catch { return unavailable(); }
   },
   async queue(batch, env) {
-    for (const message of batch.messages) {
-      const body = object(message.body);
-      if (body.kind === "reservation") { exact(body, ["kind", "reservationId"]); if (typeof body.reservationId !== "string" || body.reservationId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.reservationId); }
-      else { exact(body, ["kind", "recordingId"]); if (body.kind !== "recording") throw new Error("invalid_recognition_wake"); if (typeof body.recordingId !== "string" || body.recordingId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.recordingId); }
-    }
     const started = Date.now();
+    try {
+      for (const message of batch.messages) {
+        const body = object(message.body);
+        if (body.kind === "reservation") { exact(body, ["kind", "reservationId"]); if (typeof body.reservationId !== "string" || body.reservationId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.reservationId); }
+        else { exact(body, ["kind", "recordingId"]); if (body.kind !== "recording") throw new Error("invalid_recognition_wake"); if (typeof body.recordingId !== "string" || body.recordingId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.recordingId); }
+      }
+    } catch (error) {
+      // One line for the whole batch, with no kind, ID or other body data:
+      // nothing in the batch is trusted yet. The batch is still rejected whole.
+      reportRecognitionFailure(undefined, () => {
+        const event = recognitionFailureEvent({ event: "recognition_queue_failure", stage: "wake_validation" }, error, Date.now() - started);
+        return event.code === "unexpected" ? { ...event, code: "invalid_recognition_wake" } : event;
+      });
+      throw error;
+    }
     let runtime: ReturnType<typeof configuredRecognitionRuntime>;
     try { runtime = configuredRecognitionRuntime(env); }
     catch (error) {

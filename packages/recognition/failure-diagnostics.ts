@@ -9,6 +9,8 @@ import type { RecognitionAction } from "./authorization.ts";
 export const recognitionFailureStages = [
   // Either entry point.
   "configuration", "installation",
+  // Queue batch validation, before any message is attributed.
+  "wake_validation",
   // Queue run of a reservation.
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
   "final_freshness", "dispatch", "response_body", "receipt_persistence",

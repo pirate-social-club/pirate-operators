@@ -323,3 +323,35 @@ test("a recognition Worker that cannot be constructed keeps its responses and lo
     });
   } finally { logged.mock.restore(); }
 });
+
+test("a queue batch with one invalid wake still rejects whole and logs one validation event without any body data", async () => {
+  const valid = `0x${"ab".repeat(32)}`, recording = `0x${"cd".repeat(32)}`, short = `0x${"ef".repeat(31)}`;
+  const cases: Array<{ bodies: unknown[]; rejects: (error: unknown) => boolean; code: string }> = [
+    // A valid reservation wake followed by one missing its ID.
+    { bodies: [{ kind: "reservation", reservationId: valid }, { kind: "reservation" }],
+      rejects: e => e instanceof CommunityError && e.code === "invalid_fields", code: "invalid_fields" },
+    // A plain-Error check: a recording ID of the wrong length.
+    { bodies: [{ kind: "recording", recordingId: recording }, { kind: "recording", recordingId: short }],
+      rejects: e => !(e instanceof CommunityError) && e instanceof Error && e.message === "invalid_recognition_wake", code: "invalid_recognition_wake" },
+    // A body that is not an object at all.
+    { bodies: [{ kind: "reservation", reservationId: valid }, "unvalidated wake body text"],
+      rejects: e => e instanceof CommunityError && e.code === "invalid_object", code: "invalid_object" },
+  ];
+  for (const { bodies, rejects, code } of cases) {
+    const logged = mock.method(console, "error", () => {});
+    let settled = 0;
+    try {
+      const messages = bodies.map(body => ({ body, ack() { settled++; }, retry() { settled++; } }));
+      // An empty environment: reading configuration would log a configuration event instead.
+      await assert.rejects(recognitionWorker.queue({ messages } as unknown as MessageBatch<RecognitionWake>, {} as SharedRecognitionEnv), rejects);
+      assert.equal(settled, 0, "the batch is neither acknowledged nor retried message by message");
+      const lines = logged.mock.calls.map(c => c.arguments);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0]!.length, 1);
+      const line = String(lines[0]![0]), event = JSON.parse(line) as RecognitionFailureEvent;
+      assertAllowlisted(event);
+      assert.deepEqual({ ...event, elapsedMs: 0 }, { event: "recognition_queue_failure", stage: "wake_validation", elapsedMs: 0, code });
+      for (const value of [valid, recording, short, "reservation", "recording", "unvalidated"]) assert.ok(!line.includes(value), `diagnostic carries ${value}`);
+    } finally { logged.mock.restore(); }
+  }
+});
