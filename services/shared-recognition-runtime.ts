@@ -4,7 +4,7 @@ import type { PrivateKeyAccount } from "viem/accounts";
 import { bytes32, canonical, hashJson, insist } from "../packages/community/common.ts";
 import { readMp3Probe, readMp3FrameWindow } from "../packages/moderation/mp3-windows.ts";
 import type { AcrCredentials } from "../packages/moderation/acrcloud.ts";
-import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
+import type { ProviderDeadlineTimer, ProviderTransport } from "../packages/moderation/provider-http.ts";
 import { acrCatalog } from "../packages/recognition/catalog-provider.ts";
 import { catalogVerification, verificationFromReceipt } from "../packages/recognition/verification.ts";
 import { originalIdentification } from "../packages/recognition/original-identification.ts";
@@ -16,6 +16,8 @@ import { canonicalCommunity, type CanonicalCommunity } from "../packages/recogni
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
+import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink } from "../packages/recognition/failure-diagnostics.ts";
+import { atStage } from "../packages/moderation/failure-stage.ts";
 
 export type RecognitionWake={kind:'reservation';reservationId:string}|{kind:'recording';recordingId:string};
 /** Managed composition. A private canonical registry and credentials are required;
@@ -29,6 +31,10 @@ export interface SharedRecognitionRuntimeInputs {
   cancellation(ports:CanonicalIntentPorts,intent:AcceptedIntent):Promise<string>;
   withdrawal(ports:CanonicalIntentPorts,publication:VerifiedPublication):Promise<string>;
   providerTransport?:ProviderTransport;
+  /** Identification deadline clock; tests substitute a fake one. */
+  providerTimer?:ProviderDeadlineTimer;
+  /** Allowlisted failure events; defaults to one JSON line on console.error. */
+  diagnostics?:RecognitionFailureSink;
   journal:{epoch:string;restoreAnchorSha256:string};
   now?:()=>number;
 }
@@ -69,7 +75,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
   };
   const catalog=acrCatalog({namespace:profile.namespace,origin:binding.catalogOrigin,bucketId:binding.bucketId,token:inputs.catalogToken,
     transport:inputs.providerTransport,received:(kind,r,receipt)=>store().receipt(r,kind,receipt)});
-  const verify=catalogVerification({credentials,transport:inputs.providerTransport,
+  const verify=catalogVerification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,
     sample,received:(r,receipt)=>store().receipt(r,'verify',receipt)});
   const wakeRecording=async(recordingId:string)=>{await inputs.queue.send({kind:'recording',recordingId});};
   const service=sharedRecognitionService({db:inputs.db,namespace:profile.namespace,profileSha256:profile.sha256,origin:profile.origin,
@@ -97,26 +103,43 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         if(effect==='verify') {const p=await store().source(r.recording_id);insist(p,'recognition_source_changed',409);
           await community(p.communityId).authorize(p,hashJson({recordingId:r.recording_id,attempt:r.attempt,purpose:'verify'}));}
       }},
-    reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,
+    reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,diagnostics:inputs.diagnostics,
       verifyIntent:async(a,jobId)=>(await community(a.communityId).read(jobId)).intent,
       verifyPosting:(a,p,posting)=>community(a.communityId).posting(p,posting),
       verifyPublication:(a,p,posting)=>community(a.communityId).publication(p,posting),
       verifyCancellation:(a,p)=>inputs.cancellation(localCommunity(a.communityId),p),
-      original:originalIdentification({credentials,transport:inputs.providerTransport,sample,
+      original:originalIdentification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,sample,
         authorize:(p,id)=>community(p.communityId).authorize(p,id),
         // The receipt callback is the canonical journal. A missing retained response is unresolved.
         recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,
       wake:async reservationId=>{await inputs.queue.send({kind:'reservation',reservationId});},wakeRecording},
   });
   return {
-    async fetch(request:Request) {await installation();return service.fetch(request);},
+    async fetch(request:Request) {
+      const started=now();
+      try {await atStage('installation',installation);}
+      catch(error) {
+        reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent({event:'recognition_request_failure'},error,now()-started));
+        throw error;
+      }
+      return service.fetch(request);
+    },
     async queue(batch:Pick<MessageBatch<RecognitionWake>,'messages'>) {
-      for(const message of batch.messages)try {
-        await installation();
-        if(message.body.kind==='reservation')await service.runReservation(message.body.reservationId);
-        else await service.run(message.body.recordingId);
-        message.ack();
-      } catch {message.retry({delaySeconds:60});}
+      for(const message of batch.messages) {
+        const started=now();
+        try {
+          await atStage('installation',installation);
+          if(message.body.kind==='reservation')await service.runReservation(message.body.reservationId);
+          else await service.run(message.body.recordingId);
+          message.ack();
+        } catch(error) {
+          const body=message.body;
+          reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent(body.kind==='reservation'
+            ?{event:'recognition_queue_failure',kind:'reservation',reservationId:body.reservationId}
+            :{event:'recognition_queue_failure',kind:'recording',recordingId:body.recordingId,stage:'recording_run'},error,now()-started));
+          message.retry({delaySeconds:60});
+        }
+      }
     },
     async scheduled() {await installation();return service.recover();},
   };
