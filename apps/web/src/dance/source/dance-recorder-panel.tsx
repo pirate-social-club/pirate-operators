@@ -28,6 +28,15 @@ import { VideoCaptureError } from "./platform/capture-failure.ts";
 import { DanceFundedObjectives } from "./dance-funded-objectives.tsx";
 import { DanceReviewPage } from "./dance-review-page.tsx";
 
+/** The browser ran out of space while saving the original. Reads the name off
+ * any object: a DOMException from another realm is not always an instance of
+ * this realm's Error. */
+const outOfSpace = (error: unknown) =>
+  typeof error === "object" &&
+  error !== null &&
+  "name" in error &&
+  error.name === "QuotaExceededError";
+
 export function DanceRecorderPanel(props: {
   readonly source: DanceSourcePorts;
   readonly songLabel?: string;
@@ -220,6 +229,21 @@ export function DanceRecorderPanel(props: {
       error.reason === "capability_unavailable"
     )
       return "This browser can’t record this dance. Try another browser.";
+    // A take that failed while recording: there is no take, and the cause is
+    // known. The capture layer's own messages are not shown, because some are
+    // written for a chosen file rather than a recording.
+    if (error instanceof VideoCaptureError && error.reason === "encoder_failed")
+      return "The recording stopped. Record again.";
+    if (error instanceof VideoCaptureError && error.reason === "orientation_lost")
+      return "The phone turned while recording. Hold it upright and record again.";
+    if (error instanceof VideoCaptureError && error.reason === "interrupted")
+      return "The recording stopped when you left the page. Record again.";
+    if (error instanceof VideoCaptureError && error.reason === "invalid_media")
+      return "The recording couldn’t be used. Record again.";
+    // Saving a finished take ran out of space. The recorder keeps the take, and
+    // "Resume recording" saves that same take again (dance-recorder.ts recover).
+    if (outOfSpace(error))
+      return "Your phone is out of space. Free up some space, then resume saving.";
     if (
       error instanceof Error &&
       error.message === "dance_recorder_funded_unavailable"
