@@ -97,7 +97,7 @@ export const selectedManagedResources = Effect.gen(function* () {
       name: prefix,
       main: "./worker/worker.mjs",
       bundle: false,
-      ...(fresh ? signingAssets : {}),
+      ...(fresh ? { ...signingAssets, rules: [] } : {}),
       compatibility: {
         date: fresh ? "2026-11-15" : "2026-11-04",
         flags: ["nodejs_compat", "global_fetch_strictly_public"],
@@ -126,7 +126,7 @@ export const selectedManagedResources = Effect.gen(function* () {
         // deployment binds only the registered grant and registration key.
         ...(fresh
           ? { MANAGED_PUBLISHING_PROFILE: "managed-web2",
-              MANAGED_PUBLISHING_CONFIGURATION_JSON: JSON.stringify(selectedPackage.publishing),
+              MANAGED_CONFIGURATION_DIGEST: selectedPackage.configurationDelivery.publishing,
               SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(selectedPackage.trust),
               ...(selectedPackage.operatorSigning ? { OPERATOR_SIGNING_PROFILE_JSON: JSON.stringify(selectedPackage.operatorSigning) } : {}) }
           : process.env.OWNER_GRANT_JSON
@@ -163,14 +163,13 @@ export const selectedManagedResources = Effect.gen(function* () {
       });
       const recognitionJOBS = yield* Cloudflare.Queues.Queue("RecognitionJobs", { name: `${prefix}-recognition-jobs` });
       const recognition = yield* Cloudflare.Worker("RecognitionApp", {
-        name: `${prefix}-recognition`, main: "./worker/recognition.mjs", bundle: false,
+        name: `${prefix}-recognition`, main: "./worker/recognition.mjs", bundle: false, rules: [],
         compatibility: { date: "2026-11-15", flags: ["nodejs_compat", "global_fetch_strictly_public"] },
         workersDev: { enabled: true, previewsEnabled: false }, crons: ["* * * * *"], limits: { cpuMs: 30000 },
         observability: { enabled: true, redactQueryString: true, logs: { enabled: true, invocationLogs: true },
           traces: { enabled: true, headSamplingRate: 0.1 } },
         env: { DB: recognitionDB, ADMISSION_DB: DB, JOBS: recognitionJOBS,
-          MANAGED_PUBLISHING_CONFIGURATION_JSON: JSON.stringify(selectedPackage.publishing),
-          RECOGNITION_CONFIGURATION_JSON: JSON.stringify(selectedPackage.recognition),
+          MANAGED_CONFIGURATION_DIGEST: selectedPackage.configurationDelivery.recognition,
           SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(selectedPackage.trust),
           RECOGNITION_SIGNER_PRIVATE_KEY: Config.Redacted("RECOGNITION_SIGNER_PRIVATE_KEY"),
           ACRCLOUD_HOST: process.env.ACRCLOUD_HOST!, ACRCLOUD_ACCESS_KEY: Config.Redacted("ACRCLOUD_ACCESS_KEY"),

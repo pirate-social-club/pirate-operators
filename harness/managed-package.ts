@@ -1,3 +1,4 @@
+import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
 import { ownedModuleGraph } from "./owned-module-graph.ts";
@@ -325,6 +326,8 @@ export async function managedWeb2ServicesPackage(input: {
     entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm", target: "es2024",
     external: ["node:*"], minify: true, metafile: true, logLevel: "silent", legalComments: "none",
   })));
+  const deliveryModules = bundles.map((bundle,index)=>preparedDeliveryModule(bundle.outputFiles![0]!.text,index===0?'publishing':'recognition',publishing,selected.recognition));
+  const deliveredBytes = deliveryModules.map(item=>new TextEncoder().encode(item.text));
   const helper = selected.operatorSigning ? await pinnedOperatorSigningAssets(selected.operatorSigning) : null;
   const sources = [...new Set([
     ...(await ownedModuleGraph("harness/managed-package.ts")),
@@ -342,13 +345,14 @@ export async function managedWeb2ServicesPackage(input: {
     admissionMigrationName: selected.admissionMigrationName, recognitionMigrationName: selected.recognitionMigrationName,
     migrations, sourceHashes, dependencies: { manifest: sourceHashes["apps/managed-moderation/package.json"],
       lock: sourceHashes["apps/managed-moderation/package-lock.json"], verifier: dependencyInput.provenance.kind, selection: dependencyInput.provenance },
-    bundles: bundles.map((b, i) => ({ path: i === 0 ? "worker/worker.mjs" : "worker/recognition.mjs",
-      sha256: hashText(b.outputFiles![0]!.text), bytes: b.outputFiles![0]!.contents.length })),
+    configurationDelivery:{schema:"pirate.embedded-managed-configuration/1",publishing:deliveryModules[0]!.digest,recognition:deliveryModules[1]!.digest},
+    bundles: deliveryModules.map((module, i) => ({ path: i===0?"worker/worker.mjs":"worker/recognition.mjs",
+      sha256:hashText(module.text),bytes:deliveredBytes[i]!.length})),
     compatibilityDate: "2026-11-15", provisioning: "separate explicit signed admission and journal provisioning required",
     recovery: "Retain exact D1 journals and encrypted Alchemy state; unknown provider sends never authorize a replacement.",
   };
-  return { dependencyInput, profile, profileHash: hashJson(profile), bytes: bundles[0]!.outputFiles![0]!.contents,
-    recognitionBytes: bundles[1]!.outputFiles![0]!.contents, signingAssets: helper?.files ?? [] };
+  return { dependencyInput, profile, profileHash: hashJson(profile), bytes: deliveredBytes[0]!,
+    recognitionBytes: deliveredBytes[1]!, signingAssets: helper?.files ?? [] };
 }
 export async function writeManagedWeb2ServicesPackage(directory: string, pkg: Awaited<ReturnType<typeof managedWeb2ServicesPackage>>,
   dependencies?: Parameters<typeof writeManagedPackage>[3]) {
