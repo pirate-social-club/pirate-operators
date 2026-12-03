@@ -241,12 +241,43 @@ test("one enrollment sponsors repeated terminal publications and history export"
         name: /^(Save your score|Publish score|Save result)$/,
       }),
     ).toHaveCount(0);
+    // Results publication (workspace_owner answer, December 3): plain words,
+    // "Check again" only while the status is unresolved, and no panel without
+    // a publication record. The local operator publishes on its own tick, so
+    // right after the take the record may not exist yet, may be pending, or
+    // may already be published. Each sample is read in one pass so a status
+    // that changes between reads cannot pass half-checked.
+    const publicationShown = () =>
+      results.evaluate((region) => {
+        const panel = region.querySelector("[data-karaoke-publication]");
+        if (!panel) return "none";
+        const state = panel.getAttribute("data-karaoke-publication");
+        const words = panel.querySelector('[role="status"]')?.textContent;
+        const check = [...panel.querySelectorAll("button")].some(
+          (button) =>
+            button.textContent?.trim() === "Check again" && !button.disabled,
+        );
+        if (
+          state === "pending" &&
+          words === "Your result is saved but not published yet." &&
+          check
+        )
+          return "pending";
+        if (state === "published" && words === "Your result is published." && !check)
+          return "published";
+        return `inconsistent: ${state} / ${words} / ${check}`;
+      });
+    let shown = "";
+    await expect
+      .poll(async () => (shown = await publicationShown()))
+      .toMatch(/^(none|pending|published)$/);
+    test.info().annotations.push({
+      type: "publication panel",
+      description: `take ${run}: ${shown}`,
+    });
     await expect(
-      results.getByRole("button", { name: "Check again", exact: true }),
-    ).toBeEnabled();
-    await expect(
-      results.getByRole("heading", { name: "Result publication", exact: true }),
-    ).toBeVisible();
+      results.getByText(/Publication status|Result publication/),
+    ).toHaveCount(0);
     if (run === 1) await capture("completion");
     await expect(
       page.getByRole("button", { name: "Sing again", exact: true }),
