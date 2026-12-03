@@ -8,8 +8,73 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const physicalDevices = process.env.PIRATE_LIVE_TEST_DEVICES === "physical";
 const realSwarm = !!process.env.PIRATE_LIVE_REAL_SWARM;
+// PIRATE_LIVE_REAL_SWARM=1 with PIRATE_LIVE_SWARM_FIXTURE=1 rehearses the public run's wall-clock
+// path against the local Swarm fixture. Such a receipt is fixture evidence, never network evidence.
+const fixtureSwarm = process.env.PIRATE_LIVE_SWARM_FIXTURE === "1" || !realSwarm;
 const fixtureUploadDelayMs = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS ?? 0);
 const replayVerificationWindowMs = Number(process.env.PIRATE_LIVE_REPLAY_VERIFICATION_WINDOW_MS ?? 60_000);
+const endResponseTimeoutMs = Number(process.env.PIRATE_LIVE_END_RESPONSE_TIMEOUT_MS ?? replayVerificationWindowMs);
+// Launch pass bar, 2026-12-03: the viewer stays no more than 60 s behind the host, including at End,
+// and the delay is not growing over the last minutes. "Not growing" is read here as a least-squares
+// slope of at most 1 s per minute over the final 180 s; the threshold is the Live pair's reading.
+const passBar = { maxDelayMs: 60_000, trendWindowMs: 180_000, maxTrendMsPerMinute: 1_000 };
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+const gitText = (args: string[]) => {
+  try { return execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim(); } catch (error) { return `unavailable: ${error instanceof Error ? error.message : String(error)}`; }
+};
+const sourceIdentity = () => {
+  const approvedBase = process.env.PIRATE_LIVE_APPROVED_BASE;
+  const productChanges = approvedBase
+    ? gitText(["diff", "--name-only", approvedBase, "--", ".", ":(exclude)apps/web/live-e2e"]).split("\n").filter(Boolean)
+    : undefined;
+  return {
+    productCommit: gitText(["rev-parse", "HEAD"]),
+    uncommittedPaths: gitText(["status", "--porcelain"]).split("\n").filter(Boolean),
+    ...(approvedBase ? { approvedBase, productChangesSinceApprovedBase: productChanges, productDiffEmpty: productChanges!.length === 0 } : {}),
+  };
+};
+type ViewerSample = { label?: string; atMs: number; playheadSeconds: number; displayedFrameAgeMs?: number };
+const summarizeDelay = (samples: ViewerSample[], endAtMs?: number) => {
+  const aged = samples.filter((sample): sample is ViewerSample & { displayedFrameAgeMs: number } => typeof sample.displayedFrameAgeMs === "number");
+  if (!aged.length) return { agedSamples: 0, passBar, passes: null };
+  const ages = aged.map(sample => sample.displayedFrameAgeMs).sort((a, b) => a - b);
+  const percentile = (portion: number) => ages[Math.min(ages.length - 1, Math.ceil(ages.length * portion) - 1)];
+  const endSample = [...aged].reverse().find(sample => sample.label === "end-click") ?? aged.at(-1)!;
+  const windowEnd = endAtMs ?? endSample.atMs;
+  const trendSamples = aged.filter(sample => sample.atMs >= windowEnd - passBar.trendWindowMs && sample.atMs <= windowEnd);
+  let trendMsPerMinute: number | null = null;
+  if (trendSamples.length >= 10) {
+    const meanX = trendSamples.reduce((sum, s) => sum + s.atMs, 0) / trendSamples.length;
+    const meanY = trendSamples.reduce((sum, s) => sum + s.displayedFrameAgeMs, 0) / trendSamples.length;
+    const covariance = trendSamples.reduce((sum, s) => sum + (s.atMs - meanX) * (s.displayedFrameAgeMs - meanY), 0);
+    const variance = trendSamples.reduce((sum, s) => sum + (s.atMs - meanX) ** 2, 0);
+    trendMsPerMinute = variance ? Math.round(covariance / variance * 60_000) : null;
+  }
+  const mean = (rows: typeof aged) => rows.length ? Math.round(rows.reduce((sum, s) => sum + s.displayedFrameAgeMs, 0) / rows.length) : null;
+  const maxDelayMs = ages.at(-1)!;
+  const delayAtEndMs = endSample.displayedFrameAgeMs;
+  const trendCovered = trendSamples.length ? trendSamples.at(-1)!.atMs - trendSamples[0]!.atMs : 0;
+  return {
+    agedSamples: aged.length,
+    medianDelayMs: percentile(0.5), observedP95DelayMs: percentile(0.95), maxDelayMs,
+    delayAtEndMs, delayAtEndSampleLabel: endSample.label ?? "interval", delayAtEndSampleAtMs: endSample.atMs,
+    trendWindowSamples: trendSamples.length, trendWindowCoveredMs: trendCovered, trendMsPerMinute,
+    meanDelayLast60sMs: mean(aged.filter(s => s.atMs > windowEnd - 60_000 && s.atMs <= windowEnd)),
+    meanDelay120to180sBeforeEndMs: mean(aged.filter(s => s.atMs > windowEnd - 180_000 && s.atMs <= windowEnd - 120_000)),
+    passBar,
+    passes: maxDelayMs <= passBar.maxDelayMs && delayAtEndMs <= passBar.maxDelayMs
+      && trendMsPerMinute !== null && trendCovered >= passBar.trendWindowMs * 0.9 && trendMsPerMinute <= passBar.maxTrendMsPerMinute,
+  };
+};
+const writeReceipt = async (path: string, receipt: Record<string, unknown>) => {
+  try {
+    await writeFile(path, JSON.stringify(receipt, null, 2));
+  } catch (error) {
+    // A receipt too large to serialize must still leave the measurements behind.
+    const { finalJournal: _journal, journalSamples: _samples, viewerRequests: _requests, ...rest } = receipt;
+    await writeFile(path, JSON.stringify({ ...rest, receiptTrimmed: true, receiptWriteError: error instanceof Error ? error.message : String(error) }));
+  }
+};
 test("owner broadcasts through the local community service and the public feed link becomes a seekable replay", async ({ playwright }) => {
   test.setTimeout(Number(process.env.PIRATE_LIVE_TEST_TIMEOUT_MS ?? 90_000));
   const publisher = privateKeyToAccount(generatePrivateKey());
@@ -67,20 +132,54 @@ test("owner broadcasts through the local community service and the public feed l
     Object.assign(artifact, { journalSamples, gatewayObservations, gatewayProbeAttempts, viewerSamples, stallIntervals });
     const observedGatewayReferences = new Set<string>(), gatewayInFlight = new Set<string>();
     const gatewayProbePromises: Promise<void>[] = [];
-    const fetchJournal = async (): Promise<Journal | null> => {
+    // The whole journal grows with the broadcast, so the sampler and the gateway probe share one
+    // request per second, and only a compact summary of each sample is kept in the receipt.
+    let journalFetch: { startedAtMs: number; settled: boolean; promise: Promise<Journal | null> } | null = null;
+    const journalFetchStats = { requests: 0, totalMs: 0, maxMs: 0, maxBytes: 0 };
+    Object.assign(artifact, { journalFetchStats });
+    const fetchJournal = async (maxAgeMs = 0): Promise<Journal | null> => {
       if (!broadcastId) return null;
-      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`).catch(() => null);
-      latestJournal = response?.ok() ? await response.json() as Journal : null;
-      return latestJournal;
+      if (maxAgeMs > 0 && journalFetch && (!journalFetch.settled || Date.now() - journalFetch.startedAtMs <= maxAgeMs)) return journalFetch.promise;
+      const startedAtMs = Date.now();
+      const current = { startedAtMs, settled: false, promise: Promise.resolve<Journal | null>(null) };
+      current.promise = (async () => {
+        try {
+          const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`).catch(() => null);
+          const body = response?.ok() ? await response.body() : null;
+          const elapsedMs = Date.now() - startedAtMs;
+          journalFetchStats.requests++;
+          journalFetchStats.totalMs += elapsedMs;
+          journalFetchStats.maxMs = Math.max(journalFetchStats.maxMs, elapsedMs);
+          journalFetchStats.maxBytes = Math.max(journalFetchStats.maxBytes, body?.byteLength ?? 0);
+          latestJournal = body ? JSON.parse(body.toString("utf8")) as Journal : null;
+          return latestJournal;
+        } finally {
+          current.settled = true;
+        }
+      })();
+      journalFetch = current;
+      return current.promise;
     };
-    const sampleJournal = async (label: string) => {
-      const journal = await fetchJournal();
+    const sampleJournal = async (label: string, maxAgeMs = 0) => {
+      const journal = await fetchJournal(maxAgeMs);
       if (!journal) return;
       const inventory = new Set(journal.events.filter(row => row.kind === "media" && row.path.startsWith("segment-") && ["pending", "uploading"].includes(row.status)).map(row => row.path)).size;
-      journalSamples.push({ label, atMs: Date.now(), pendingOrUploadingMediaSegments: inventory, journal });
+      const statusCounts: Record<string, number> = {};
+      let confirmedMediaBytes = 0, highestConfirmedPlayableSegment = 0, lastNodeAcknowledgedAtMs = 0;
+      for (const row of journal.events) {
+        statusCounts[`${row.kind}:${row.status}`] = (statusCounts[`${row.kind}:${row.status}`] ?? 0) + 1;
+        if (row.kind === "media" && row.status === "confirmed") confirmedMediaBytes += row.byteLength;
+        if (row.kind === "playlist" && row.status === "confirmed")
+          highestConfirmedPlayableSegment = Math.max(highestConfirmedPlayableSegment, row.playlist?.highestContiguousMediaSegment ?? 0);
+        lastNodeAcknowledgedAtMs = Math.max(lastNodeAcknowledgedAtMs, row.nodeAcknowledgedAtMs ?? 0);
+      }
+      journalSamples.push({
+        label, atMs: Date.now(), pendingOrUploadingMediaSegments: inventory, events: journal.events.length,
+        statusCounts, confirmedMediaBytes, highestConfirmedPlayableSegment, lastNodeAcknowledgedAtMs: lastNodeAcknowledgedAtMs || null,
+      });
     };
     const probeGatewayReferences = async () => {
-      const journal = await fetchJournal();
+      const journal = await fetchJournal(1_000);
       if (!journal) return;
       for (const row of journal.events) {
         if (row.kind !== "media" || row.status !== "confirmed" || !row.reference) continue;
@@ -114,7 +213,7 @@ test("owner broadcasts through the local community service and the public feed l
     };
     let latestJournal: Journal | null = null;
     let playbackStarted = false, lastViewerTime = 0, openStallStart = 0;
-    const sampleViewer = async () => {
+    const sampleViewer = async (label = "interval") => {
       const state = await video.evaluate((node: HTMLVideoElement) => ({
         currentTime: node.currentTime, paused: node.paused, readyState: node.readyState,
         frames: node.getVideoPlaybackQuality().totalVideoFrames,
@@ -161,7 +260,7 @@ test("owner broadcasts through the local community service and the public feed l
       }
       lastViewerTime = state.currentTime;
       viewerSamples.push({
-        atMs, playheadSeconds: state.currentTime, paused: state.paused, readyState: state.readyState, decodedFrames: state.frames,
+        label, atMs, playheadSeconds: state.currentTime, paused: state.paused, readyState: state.readyState, decodedFrames: state.frames,
         ...(displayedCaptureAtMs === undefined ? {} : {
           estimatedDisplayedFrameCaptureAtMs: Math.round(displayedCaptureAtMs),
           displayedFrameAgeMs: Math.round(atMs - displayedCaptureAtMs),
@@ -175,7 +274,7 @@ test("owner broadcasts through the local community service and the public feed l
     const challenge = await host.request.post(origin + "/api/auth/challenge", {
       headers: { origin }, data: { address: publisher.address },
     });
-    Object.assign(artifact, { challengeStatus: challenge.status(), productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim(), runConfiguration: { realSwarm, fixtureUploadDelayMs, physicalDevices, requestedLiveSeconds: Number(process.env.PIRATE_LIVE_MIN_LIVE_SECONDS ?? 3), replayVerificationWindowMs, captureSource: physicalDevices ? "physical camera and microphone" : "Chromium synthetic camera and microphone", encoding: { container: "HLS/CMAF", videoCodec: "H.264", audioCodec: "Opus", videoBitrate: 1_100_000, audioBitrate: 96_000, targetDurationSeconds: 2 }, sampling: { viewerMs: 1_000, journalMs: 1_000, gatewayProbeMs: 500 } } });
+    Object.assign(artifact, { challengeStatus: challenge.status(), ...sourceIdentity(), evidenceKind: realSwarm && !fixtureSwarm ? "public Swarm network" : "local Swarm API fixture", runConfiguration: { realSwarm, fixtureSwarm, wallClockLoop: realSwarm, endResponseTimeoutMs, passBar, fixtureUploadDelayMs, physicalDevices, requestedLiveSeconds: Number(process.env.PIRATE_LIVE_MIN_LIVE_SECONDS ?? 3), replayVerificationWindowMs, captureSource: physicalDevices ? "physical camera and microphone" : "Chromium synthetic camera and microphone", encoding: { container: "HLS/CMAF", videoCodec: "H.264", audioCodec: "Opus", videoBitrate: 1_100_000, audioBitrate: 96_000, targetDurationSeconds: 2 }, sampling: { viewerMs: 1_000, journalMs: 1_000, gatewayProbeMs: 500 } } });
     expect(challenge.ok()).toBe(true);
     const { id, message } = await challenge.json();
     const login = await host.request.post(origin + "/api/auth/verify", {
@@ -201,7 +300,7 @@ test("owner broadcasts through the local community service and the public feed l
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string } };
     broadcastId = goLiveBody.broadcast.id;
-    journalTimer = setInterval(() => void sampleJournal("interval"), 1_000);
+    journalTimer = setInterval(() => void sampleJournal("interval", 900), 1_000);
     probeTimer = setInterval(() => void probeGatewayReferences(), 500);
     await expect(page.locator("[data-live-broadcasting]")).toBeVisible();
     const goLiveAtMs = Date.now();
@@ -213,7 +312,7 @@ test("owner broadcasts through the local community service and the public feed l
     Object.assign(artifact, {
       origin, postUrl, capture, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
       funding: "local fixture",
-      storage: realSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
+      storage: realSwarm && !fixtureSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
       swarm: realSwarm ? {
         nodeUrl: process.env.LIVE_SWARM_NODE_URL,
         gatewayUrl: process.env.LIVE_SWARM_GATEWAY_URL,
@@ -224,7 +323,10 @@ test("owner broadcasts through the local community service and the public feed l
     });
     await viewer.goto(origin);
     const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
-    await expect(card).toBeVisible();
+    // Since private admission the post reaches the feed only after the first playable playlist
+    // confirms, which took about 15 s on the public network in November.
+    await expect(card).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_FEED_CARD_TIMEOUT_MS ?? (realSwarm ? 90_000 : 5_000)) });
+    Object.assign(artifact, { goLiveToPublicCardMs: Date.now() - goLiveAtMs });
     expect(new URL((await card.getAttribute("href"))!, origin).href).toBe(postUrl);
     await card.click();
     const viewerRequests: string[] = [];
@@ -285,11 +387,14 @@ test("owner broadcasts through the local community service and the public feed l
     if (viewerTimer) clearInterval(viewerTimer);
     const endResponsePromise = page.waitForResponse(
       response => response.url().includes("/end") && response.request().method() === "POST",
-      { timeout: replayVerificationWindowMs },
+      { timeout: endResponseTimeoutMs },
     );
+    // The delay at End is part of the launch pass bar, so the last viewer sample is taken at the click.
+    await sampleViewer("end-click");
     const endClickAtMs = Date.now();
-    Object.assign(artifact, { endResponseDeadlineAtMs: endClickAtMs + replayVerificationWindowMs });
+    Object.assign(artifact, { endClickAtMs, endResponseDeadlineAtMs: endClickAtMs + endResponseTimeoutMs, delaySummary: summarizeDelay(viewerSamples as ViewerSample[], endClickAtMs) });
     await page.getByRole("button", { name: "End live", exact: true }).click();
+    void sampleJournal("end-click");
     let endResponse;
     try {
       endResponse = await endResponsePromise;
@@ -578,11 +683,12 @@ test("owner broadcasts through the local community service and the public feed l
       observedP95DisplayedFrameAgeMs: percentile(0.95),
       maxStallMs: stallIntervals.length ? Math.max(...stallIntervals.map(row => row.durationMs)) : 0,
       playheadAtEndSeconds: timeBeforeEnd,
+      ...summarizeDelay(viewerSamples as ViewerSample[], endClickAtMs),
     };
     Object.assign(artifact, {
       origin, postUrl, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
       funding: "local fixture",
-      storage: realSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
+      storage: realSwarm && !fixtureSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
       swarm: realSwarm ? {
         nodeUrl: process.env.LIVE_SWARM_NODE_URL,
         gatewayUrl: process.env.LIVE_SWARM_GATEWAY_URL,
@@ -606,7 +712,7 @@ test("owner broadcasts through the local community service and the public feed l
       receiptOutcome: verificationFailures.length || (replayFailure && !verificationFailures.length) ? "failed" : "passed",
       replayOpenedWithoutFeed: replayFirstFrameAtMs !== null, finalState: post.state, serverErrors,
     });
-    await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify(artifact, null, 2));
+    await writeReceipt(test.info().outputPath("live-service-journey.json"), artifact);
     artifactWritten = true;
     await Promise.all([host.close(), guest.close()]);
     const failures = [
@@ -619,7 +725,7 @@ test("owner broadcasts through the local community service and the public feed l
     if (probeTimer) clearInterval(probeTimer);
     if (viewerTimer) clearInterval(viewerTimer);
     if (!artifactWritten && (Object.keys(artifact).length || serverErrors.length))
-      await writeFile(test.info().outputPath("live-service-journey.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+      await writeReceipt(test.info().outputPath("live-service-journey.json"), { ...artifact, incomplete: true, delaySummary: summarizeDelay(artifact.viewerSamples as ViewerSample[] ?? []), serverErrors });
     await browser?.close();
     server.kill("SIGTERM");
   }
