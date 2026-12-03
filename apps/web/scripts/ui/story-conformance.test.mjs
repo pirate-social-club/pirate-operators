@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseMeta, scanSources } from "./story-conformance.mjs";
+import * as conformance from "./story-conformance.mjs";
 
 test("parseMeta reads title, tier tag, play presence and page-rule disabling", () => {
   const meta = parseMeta(`const meta = {
@@ -77,4 +78,120 @@ test("missing or unknown tier tags are violations", () => {
   assert.equal(findings.length, 2);
   assert.match(findings[0], /missing a tier tag/);
   assert.match(findings[1], /unknown tier tag/);
+});
+
+// The title half of the check. Ways it could mislead, written down before the
+// code:
+// 1. it reads the first `title: "..."` in the file, which can be a fixture's
+//    title and not the meta's;
+// 2. a file whose meta has no readable title is skipped without a word;
+// 3. a title's tier disagrees with the tag and passes;
+// 4. a title outside the sidebar order passes and sinks below the design system;
+// 5. a shared design-system title is tagged as a screen or a flow and passes;
+// 6. the sidebar order cannot be read and the title rules quietly switch off.
+const sidebar = () =>
+  conformance.parseSidebar(`const preview = { parameters: { options: { storySort: {
+  order: [
+    "Studying", ["Screens", "Flows", "Parts"],
+    "Components", ["Feedback", "Data Display"],
+    "*",
+  ],
+} } } };
+export default preview;`);
+
+const play = "export const Ready = { play: async () => {} };";
+const story = (title, tag, extra = "") => `const fixture = { title: "A song name", tags: ["pop"] };
+const meta = { ${title === null ? "" : `title: "${title}", `}tags: ["${tag}"] } satisfies Meta<typeof Page>;
+export default meta;
+${extra}`;
+
+test("the sidebar order is read as names and what is listed under each", () => {
+  assert.deepEqual(sidebar(), {
+    Studying: ["Screens", "Flows", "Parts"],
+    Components: ["Feedback", "Data Display"],
+  });
+  assert.equal(conformance.parseSidebar("const preview = {}; export default preview;"), null);
+});
+
+test("the title and tag are the meta's, not the first ones in the file", () => {
+  const meta = parseMeta(story("Studying/Parts/Surface", "part"));
+  assert.equal(meta.title, "Studying/Parts/Surface");
+  assert.equal(meta.tag, "part");
+  const inline = parseMeta(`const fixture = { title: "A song name" };
+export default { title: 'Studying/Parts/Surface', tags: ["part"] } satisfies Meta;`);
+  assert.equal(inline.title, "Studying/Parts/Surface");
+});
+
+test("a story file whose meta has no readable title is a violation, not skipped", () => {
+  const findings = scanSources({ "a.stories.tsx": story(null, "part") }, sidebar());
+  assert.equal(findings.length, 1);
+  assert.match(findings[0], /title/);
+});
+
+test("a title whose tier disagrees with the tag is a violation", () => {
+  const findings = scanSources(
+    { "a.stories.tsx": story("Studying/Screens/Route", "flow", play) },
+    sidebar(),
+  );
+  assert.equal(findings.length, 1);
+  assert.match(findings[0], /"Screens".*"flow"/);
+});
+
+test("a title must read Feature/Tier/Name", () => {
+  const findings = scanSources({ "a.stories.tsx": story("Studying/Route", "part") }, sidebar());
+  assert.equal(findings.length, 1);
+  assert.match(findings[0], /Feature\/Tier\/Name/);
+});
+
+test("a feature or a tier missing from the sidebar order is a violation", () => {
+  const findings = scanSources(
+    {
+      "feature.stories.tsx": story("Telegram/Flows/Guest trial", "flow", play),
+      "tier.stories.tsx": story("Studying/Widgets/Meter", "part"),
+      "group.stories.tsx": story("Components/Gadgets/Meter", "part"),
+    },
+    sidebar(),
+  );
+  assert.equal(findings.length, 3);
+  assert.match(findings[0], /"Telegram".*sidebar order/);
+  assert.match(findings[1], /"Widgets".*"Studying"/);
+  assert.match(findings[2], /"Gadgets".*"Components"/);
+});
+
+test("a shared design-system title is a part in a listed group", () => {
+  assert.deepEqual(
+    scanSources({ "ok.stories.tsx": story("Components/Feedback/ErrorState", "part") }, sidebar()),
+    [],
+  );
+  const findings = scanSources(
+    { "page.stories.tsx": story("Components/Feedback/ErrorState", "screen") },
+    sidebar(),
+  );
+  assert.equal(findings.length, 1);
+  assert.match(findings[0], /must be tagged part/);
+});
+
+test("conforming titles in the sidebar order pass clean", () => {
+  assert.deepEqual(
+    scanSources(
+      {
+        "screen.stories.tsx": story("Studying/Screens/Route", "screen"),
+        "flow.stories.tsx": story("Studying/Flows/Lesson", "flow", play),
+        "deep.stories.tsx": story("Studying/Parts/Surface/Say it back", "part"),
+      },
+      sidebar(),
+    ),
+    [],
+  );
+});
+
+test("an unreadable sidebar order fails the check instead of switching the title rules off", () => {
+  const files = { "a.stories.tsx": story("Studying/Parts/Surface", "part") };
+  const findings = conformance.check(files, "const preview = {}; export default preview;");
+  assert.equal(findings.length, 1);
+  assert.match(findings[0], /storySort/);
+  assert.deepEqual(
+    conformance.check(files, `export default { parameters: { options: { storySort: { order: ["Studying", ["Parts"]] } } } };`),
+    [],
+  );
 });

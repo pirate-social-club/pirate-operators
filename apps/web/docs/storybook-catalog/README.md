@@ -18,8 +18,10 @@ The design system's shared tiers follow the features, since those are not tied t
 The sidebar position carries no discipline; the metadata does. Every story file declares exactly one tier tag, and `npm run check:ui:stories` fails the build on violations:
 
 - `screen`: a route-level view or a shell a router renders. A screen owns the page structure, so it must not disable the three page-level axe rules (`landmark-one-main`, `page-has-heading-one` and `region`); if it needs them off, it is a fragment and belongs to flow or part.
-- `flow`: a multi-step journey. A flow-tagged file must carry at least one interactive play through the happy path plus a failure state.
+- `flow`: a multi-step journey. A flow-tagged file carries an interactive play through the happy path plus a failure state. The script can only check that one exported story has a play function; whether both paths are covered is for review.
 - `part`: a feature-scoped component below screen level.
+
+The script also reads each file's title from its default export and holds it to the sidebar order in `.storybook/preview.tsx`. An app story reads Feature/Tier/Name, its tier (Screens, Flows or Parts) agrees with its tag, and its feature is listed in the order. A feature that is not listed sinks below the design system in the sidebar, so add it to the order with its first story. A shared story under Foundations, Components or Patterns sits in one of the groups listed there and is always tagged `part`. A file whose default export carries no string title fails, and so does a preview whose order the script cannot read.
 
 Pick the tier by asking what the story is, then name the feature, then the component: `Parts/Bookings/SlotPicker` becomes `Bookings/Parts/SlotPicker` in the sidebar. Keep `a11y: { test: "error" }`; violations are failures, not opt-outs.
 

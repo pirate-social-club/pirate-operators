@@ -5,6 +5,10 @@
 // - a screen-tagged meta must not disable the three page-level axe rules:
 //   a route-level view owns the page structure, so disabling them marks a
 //   fragment, which belongs to the flow or part tier
+// - the meta must carry a title the check can read, and the title must sit in
+//   the sidebar order of .storybook/preview.tsx: Feature/Tier/Name, where the
+//   tier (Screens, Flows, Parts) agrees with the tag; or a shared design-system
+//   group such as Components/Feedback/Name, which is always a part
 // Same script convention as scripts/storybook/check-production-imports.mjs.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -12,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 export const TIERS = ["screen", "flow", "part"];
+const TIER_OF_SEGMENT = { Screens: "screen", Flows: "flow", Parts: "part" };
 const PAGE_RULES = ["landmark-one-main", "page-has-heading-one", "region"];
 
 function propertyKey(name) {
@@ -41,8 +46,55 @@ function exportedStoryPlay(node, callableNames) {
   });
 }
 
-function parseEvidence(source) {
-  const ast = ts.createSourceFile("story.stories.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+function parse(source) {
+  return ts.createSourceFile("story.stories.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+}
+
+function unwrap(node) {
+  while (
+    node &&
+    (ts.isSatisfiesExpression(node) || ts.isAsExpression(node) || ts.isParenthesizedExpression(node))
+  ) node = node.expression;
+  return node;
+}
+
+function stringValue(node) {
+  return node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : null;
+}
+
+function property(object, key) {
+  const found = object.properties.find(
+    (candidate) => ts.isPropertyAssignment(candidate) && propertyKey(candidate.name) === key,
+  );
+  return found ? unwrap(found.initializer) : null;
+}
+
+// The meta is whatever the module exports by default. A file can hold other
+// objects with a `title`, fixtures above all, so the first `title:` in the
+// text is not evidence. Returns undefined when there is no default export
+// (a fragment, not a module) and null when the export is not an object.
+function metaObject(ast) {
+  const exported = ast.statements.find(
+    (statement) => ts.isExportAssignment(statement) && !statement.isExportEquals,
+  );
+  if (!exported) return undefined;
+  let value = unwrap(exported.expression);
+  if (value && ts.isIdentifier(value)) {
+    const name = value.text;
+    value = null;
+    for (const statement of ast.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+          value = unwrap(declaration.initializer);
+        }
+      }
+    }
+  }
+  return value && ts.isObjectLiteralExpression(value) ? value : null;
+}
+
+function parseEvidence(ast) {
   const callableNames = new Set();
   const disabledPageRules = new Set();
   const collectCallables = (node) => {
@@ -74,9 +126,22 @@ function parseEvidence(source) {
 }
 
 export function parseMeta(source) {
-  const title = /title: "([^"]+)"/.exec(source)?.[1] ?? null;
-  const tag = /tags: \["([a-z]+)"\]/.exec(source)?.[1] ?? null;
-  const evidence = parseEvidence(source);
+  const ast = parse(source);
+  const meta = metaObject(ast);
+  let title;
+  let tag;
+  if (meta === undefined) {
+    title = /title: "([^"]+)"/.exec(source)?.[1] ?? null;
+    tag = /tags: \["([a-z]+)"\]/.exec(source)?.[1] ?? null;
+  } else {
+    const tags = meta && property(meta, "tags");
+    title = (meta && stringValue(property(meta, "title"))) || null;
+    tag =
+      tags && ts.isArrayLiteralExpression(tags) && tags.elements.length === 1
+        ? stringValue(tags.elements[0])
+        : null;
+  }
+  const evidence = parseEvidence(ast);
   return {
     title,
     tag,
@@ -86,11 +151,64 @@ export function parseMeta(source) {
   };
 }
 
-export function scanSources(files) {
+// The sidebar order is the one list of places a story may live. Reads
+// storySort.order as { name: [what is listed under it] }, or null when the
+// preview source holds no such list.
+export function parseSidebar(source) {
+  let order = null;
+  const visit = (node) => {
+    if (ts.isPropertyAssignment(node) && propertyKey(node.name) === "storySort") {
+      const sort = unwrap(node.initializer);
+      const value = sort && ts.isObjectLiteralExpression(sort) ? property(sort, "order") : null;
+      if (value && ts.isArrayLiteralExpression(value)) order = value;
+    }
+    if (!order) ts.forEachChild(node, visit);
+  };
+  visit(parse(source));
+  if (!order) return null;
+  const sidebar = {};
+  let current = null;
+  for (const element of order.elements) {
+    const name = stringValue(element);
+    if (name !== null) {
+      current = name === "*" ? null : name;
+      if (current) sidebar[current] = [];
+    } else if (current && ts.isArrayLiteralExpression(element)) {
+      sidebar[current] = element.elements.map(stringValue).filter((child) => child !== null);
+    }
+  }
+  return Object.keys(sidebar).length ? sidebar : null;
+}
+
+function titleFindings(name, meta, sidebar) {
+  const [group, tier, ...rest] = meta.title.split("/");
+  if (!group || !tier || !rest.length) {
+    return [`${name}: title "${meta.title}" must read Feature/Tier/Name`];
+  }
+  if (tier in TIER_OF_SEGMENT && TIER_OF_SEGMENT[tier] !== meta.tag) {
+    return [`${name}: the title's tier "${tier}" disagrees with the "${meta.tag}" tag`];
+  }
+  if (!sidebar) return [];
+  if (!Object.hasOwn(sidebar, group)) {
+    return [`${name}: "${group}" is not in the sidebar order in .storybook/preview.tsx, so its stories sink below the design system`];
+  }
+  if (!sidebar[group].includes(tier)) {
+    return [`${name}: "${tier}" is not listed under "${group}" in the sidebar order in .storybook/preview.tsx`];
+  }
+  if (!(tier in TIER_OF_SEGMENT) && meta.tag !== "part") {
+    return [`${name}: a shared ${group} story is a fragment and must be tagged part`];
+  }
+  return [];
+}
+
+export function scanSources(files, sidebar = null) {
   const findings = [];
   for (const [name, source] of Object.entries(files)) {
     const meta = parseMeta(source);
-    if (meta.title === null) continue;
+    if (meta.title === null) {
+      findings.push(`${name}: the default export carries no string title, so the check cannot place it`);
+      continue;
+    }
     if (!meta.tag) {
       findings.push(`${name}: missing a tier tag (screen, flow or part)`);
       continue;
@@ -107,8 +225,19 @@ export function scanSources(files) {
         `${name}: a screen owns the page structure; disabling page-level axe rules marks a fragment, which belongs to flow or part`,
       );
     }
+    findings.push(...titleFindings(name, meta, sidebar));
   }
   return findings;
+}
+
+// A preview whose order cannot be read must fail the check: skipping the title
+// rules would report every title as conforming.
+export function check(files, previewSource) {
+  const sidebar = parseSidebar(previewSource);
+  if (!sidebar) {
+    return ["storySort.order could not be read from .storybook/preview.tsx, so no title can be checked"];
+  }
+  return scanSources(files, sidebar);
 }
 
 function walk(root, relative = "") {
@@ -126,9 +255,14 @@ function walk(root, relative = "") {
 
 export function main(argv) {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const root = argv[0] === "--root" && argv[1] ? path.resolve(argv[1]) : path.resolve(here, "../../src");
+  const option = (flag) => {
+    const at = argv.indexOf(flag);
+    return at >= 0 && argv[at + 1] ? path.resolve(argv[at + 1]) : null;
+  };
+  const root = option("--root") ?? path.resolve(here, "../../src");
+  const preview = option("--preview") ?? path.resolve(here, "../../.storybook/preview.tsx");
   const files = Object.fromEntries(walk(root).map((rel) => [rel, readFileSync(path.join(root, rel), "utf8")]));
-  const findings = scanSources(files);
+  const findings = check(files, readFileSync(preview, "utf8"));
   if (findings.length) {
     console.error(`story-conformance: ${findings.length} tier violation(s):`);
     for (const finding of findings) console.error(`  ${finding}`);

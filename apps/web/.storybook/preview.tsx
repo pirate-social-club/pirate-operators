@@ -129,7 +129,8 @@ const preview: Preview = {
       storySort: {
         // Feature-first: one place per feature, tiers ordered inside it.
         // The design system's shared tiers follow. Tier discipline lives
-        // in story tags enforced by scripts/ui/story-conformance.mjs.
+        // in story tags enforced by scripts/ui/story-conformance.mjs, which
+        // also reads this list: a title outside it fails the check.
         order: [
           "Studying", ["Screens", "Flows", "Parts"],
           "Karaoke", ["Screens", "Flows", "Parts"],
@@ -137,6 +138,7 @@ const preview: Preview = {
           "Shell", ["Screens", "Flows", "Parts"],
           "Community", ["Screens", "Flows", "Parts"],
           "Dance", ["Screens", "Flows", "Parts"],
+          "Telegram", ["Screens", "Flows", "Parts"],
           "Foundations",
           ["Color", "Typography", "Spacing & Sizing", "Radius & Elevation", "Icons", "Motion"],
           "Components",
