@@ -86,6 +86,13 @@ export const selectedManagedResources = Effect.gen(function* () {
     const JOBS = yield* Cloudflare.Queues.Queue("Jobs", {
       name: `${prefix}-jobs`,
     });
+    const filebase = Config.Redacted("FILEBASE_IPFS_TOKEN");
+    const filebaseBinding = fresh
+      ? Option.match(yield* Config.option(filebase), {
+          onNone: () => ({}),
+          onSome: (token) => ({ FILEBASE_IPFS_TOKEN: token }),
+        })
+      : { FILEBASE_IPFS_TOKEN: filebase };
     const app = yield* Cloudflare.Worker("App", {
       name: prefix,
       main: "./worker/worker.mjs",
@@ -130,7 +137,7 @@ export const selectedManagedResources = Effect.gen(function* () {
                 "REGISTRATION_OPERATOR_PRIVATE_KEY",
               ),
             }),
-        FILEBASE_IPFS_TOKEN: Config.Redacted("FILEBASE_IPFS_TOKEN"),
+        ...filebaseBinding,
         ACRCLOUD_ACCESS_KEY: Config.Redacted("ACRCLOUD_ACCESS_KEY"),
         ACRCLOUD_ACCESS_SECRET: Config.Redacted("ACRCLOUD_ACCESS_SECRET"),
         ...(fresh ? {} : { OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY") }),
