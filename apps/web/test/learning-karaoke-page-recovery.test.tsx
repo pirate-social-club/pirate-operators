@@ -350,6 +350,55 @@ test("a missing result can be checked again without another ticket or capture", 
   expect(capture.started).toHaveBeenCalledOnce();
 });
 
+// Audit finding 15. The page handed the lyric stage an uncached expression,
+// so every 50 ms clock tick re-sorted and re-mapped the whole song and the
+// stage recreated every word span. Ways this hurts, written down first: the
+// spans under the singer's eye are thrown away and rebuilt twenty times a
+// second; a word's fill animation restarts from scratch on every tick;
+// assistive state on the span is lost. The test watches one word's span while
+// the clock moves through it.
+test("the lyric stage keeps its word spans while the song plays", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({
+    state: "none",
+  } as KaraokeAttemptView);
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  const audio = await vi.waitFor(() => {
+    const value = host.querySelector("audio");
+    expect(value).not.toBeNull();
+    return value!;
+  });
+  Object.defineProperty(audio, "paused", { configurable: true, get: () => false });
+  const at = (seconds: number) =>
+    Object.defineProperty(audio, "currentTime", {
+      configurable: true,
+      get: () => seconds,
+      set: () => {},
+    });
+  const firstWord = () =>
+    host.querySelector<HTMLElement>(".karaoke-line-active .karaoke-token");
+  // The line moves from the cue slot to the active slot once, when it starts.
+  at(1.05);
+  const word = await vi.waitFor(() => {
+    const value = firstWord();
+    expect(value?.dataset.tokenState).toBe("active");
+    return value!;
+  });
+  // Then the clock runs through the line and past its end, where the stage
+  // holds the last line: several 50 ms ticks per step. The fixture line has no
+  // word timings, so its one token spans the whole line.
+  for (const seconds of [1.2, 2, 3, 4.2]) {
+    at(seconds);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  await vi.waitFor(() =>
+    expect(firstWord()?.dataset.tokenState).toBe("complete"),
+  );
+  expect(firstWord()).toBe(word);
+});
+
 test("an unknown Karaoke start checks itself and centers a safe retry when nothing opened", async () => {
   const service = port();
   vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
