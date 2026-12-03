@@ -8,10 +8,18 @@
 //    (NotReadableError, AbortError, anything else), is told the same;
 // 3. a real refusal (NotAllowedError, SecurityError) loses the instruction to
 //    allow access;
-// 4. the browser's own exception text reaches the screen.
+// 4. the browser's own exception text reaches the screen;
+// 5. the production capture path stops using the mapping (opening the camera
+//    reports every getUserMedia failure as camera_denied again), which the
+//    mapping table and the story fixture, both calling cameraFailure
+//    themselves, would not notice.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { cameraFailure } from "../src/dance/source/platform/capture-failure.ts";
+import {
+  cameraFailure,
+  VideoCaptureError,
+} from "../src/dance/source/platform/capture-failure.ts";
+import { openCameraPreview } from "../src/dance/source/platform/capture.ts";
 import { DanceStory, type DanceStoryMode } from "./dance-story-fixtures.tsx";
 
 const disposers: (() => void)[] = [];
@@ -54,6 +62,40 @@ test.each([
   expect(failure.reason).toBe(reason);
   expect(failure.message).not.toContain("browser text");
   expect(cameraFailure("not even an error").reason).toBe("camera_unavailable");
+});
+
+// Failure 5, through the real capture module: opening the camera preview runs
+// the recording capability check and then getUserMedia. Only the browser is
+// stood in for: a secure context, WebCodecs encoders that accept the recording
+// settings (jsdom has none), and a camera held by another app.
+test("a camera held by another app fails opening the preview as camera_unavailable", async () => {
+  class Encoder {
+    static async isConfigSupported(config: unknown) {
+      return { supported: true, config };
+    }
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("VideoEncoder", Encoder);
+  vi.stubGlobal("AudioEncoder", Encoder);
+  const getUserMedia = vi.fn(() =>
+    Promise.reject(new DOMException("browser text", "NotReadableError")),
+  );
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia },
+  });
+  disposers.push(() => {
+    delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+  });
+
+  const failure = await openCameraPreview().then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(getUserMedia).toHaveBeenCalledOnce();
+  expect(failure).toBeInstanceOf(VideoCaptureError);
+  expect((failure as VideoCaptureError).reason).toBe("camera_unavailable");
+  expect((failure as VideoCaptureError).message).not.toContain("browser text");
 });
 
 async function pressed(host: HTMLElement, label: string) {
