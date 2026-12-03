@@ -254,3 +254,48 @@ test("a story under a reference directory in src is checked like any other", asy
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// Review of #120: the pinned accessibility addon (10.6.8) skips a story
+// entirely when `parameters.a11y.disable` is true, when `parameters.a11y.test`
+// is "off", or when the story's `globals.a11y.manual` is true. The page-rule
+// check above never saw these, so a screen or flow could switch every axe rule
+// off and pass. A value the check cannot read as a literal counts as an
+// opt-out, because it cannot be ruled out.
+const optOuts = {
+  "meta disable": (tag) => `const meta = { title: "Studying/${tag === "flow" ? "Flows" : "Screens"}/Route", tags: ["${tag}"], parameters: { a11y: { disable: true } } } satisfies Meta;
+export default meta;
+${play}`,
+  "story test off": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+export const Quiet = { parameters: { a11y: { test: "off" } } };`),
+  "story manual": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+export const Manual = { globals: { a11y: { manual: true } } };`),
+  "unreadable disable": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+const quiet = true;
+export const Quiet = { parameters: { a11y: { disable: quiet } } };`),
+};
+test("a screen or flow that switches the accessibility addon off is a violation", () => {
+  for (const tag of ["screen", "flow"]) {
+    for (const [name, source] of Object.entries(optOuts)) {
+      const findings = scanSources({ "a.stories.tsx": source(tag) }, sidebar());
+      assert.equal(findings.length, 1, `${tag}: ${name}`);
+      assert.match(findings[0], /accessibility addon/, `${tag}: ${name}`);
+    }
+  }
+});
+test("a part may switch the addon off, and test levels other than off are not opt-outs", () => {
+  assert.deepEqual(
+    scanSources(
+      {
+        "part.stories.tsx": story("Studying/Parts/Surface", "part", 'export const Quiet = { parameters: { a11y: { disable: true } } };'),
+        "flow.stories.tsx": story("Studying/Flows/Lesson", "flow", `${play}
+export const Strict = { parameters: { a11y: { test: "error" } } };
+export const Todo = { parameters: { a11y: { test: "todo", disable: false } }, globals: { a11y: { manual: false } } };`),
+      },
+      sidebar(),
+    ),
+    [],
+  );
+});
