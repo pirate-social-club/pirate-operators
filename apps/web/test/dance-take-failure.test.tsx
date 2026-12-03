@@ -43,6 +43,12 @@ beforeEach(() => {
     configurable: true,
     value: () => ({ getTracks: () => [] }) as unknown as MediaStream,
   });
+  // A finished story take is the fixture MP4, fetched from a module URL that
+  // jsdom cannot load; the bytes are never decoded here.
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(new Blob(["take"], { type: "video/mp4" })),
+  );
 });
 afterEach(() => {
   delete (HTMLCanvasElement.prototype as { captureStream?: unknown })
@@ -78,7 +84,7 @@ test.each([
   ["take_turned", "The phone turned while recording. Hold it upright and record again."],
   ["take_left", "The recording stopped when you left the page. Record again."],
   ["take_unusable", "The recording couldn’t be used. Record again."],
-  ["storage_full", "Your phone is out of space. Free some up, then record again."],
+  ["storage_full", "Your phone is out of space. Free up some space, then resume saving."],
 ] as [TakeFailureMode, string][])(
   "a take that fails in %s mode says what happened and what to do",
   async (mode, shown) => {
@@ -96,6 +102,20 @@ test.each([
     expect(host.textContent).not.toContain("browser text");
     expect(host.textContent).not.toContain("Choose an MP4");
     expect(host.textContent).not.toContain("access is off");
+    // Like the real recorder, the story keeps a take that could not be saved,
+    // and resuming saves it rather than recording again.
+    if (mode === "storage_full") {
+      await pressed(host, "Resume recording");
+      await vi.waitFor(
+        () =>
+          expect(
+            [...host.querySelectorAll("button")].some(
+              (node) => node.textContent?.trim() === "Submit for review",
+            ),
+          ).toBe(true),
+        { timeout: 5000 },
+      );
+    }
   },
   20000,
 );

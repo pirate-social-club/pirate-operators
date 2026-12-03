@@ -126,6 +126,20 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         type: "video/mp4",
       });
     };
+    let kept: File | undefined;
+    const save = async (file: File) => {
+      await f.seed({
+        upload: {
+          requestId: "story_original_request",
+          recordingSha256: sha(16),
+          bytes: file.size,
+          mediaId: "media",
+          put: "acknowledged",
+          status: mediaFixture(f.c),
+        },
+      });
+      return view("processing");
+    };
     return {
       prepare: async () => {
         if (props.mode === "saved") {
@@ -165,21 +179,14 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       record: async (_signal, stage, progress, preview) => {
         stage("recording");
         progress(0);
-        if (takeFails(props.mode) && !refused) {
+        // As in the real recorder, a capture failure leaves no take, while a
+        // full disk fails saving a finished take, which is kept for "Resume
+        // recording" (dance-recorder.ts recover).
+        if (takeFails(props.mode) && props.mode !== "storage_full" && !refused) {
           refused = true;
           throw takeFailure(props.mode);
         }
         const file = await original();
-        await f.seed({
-          upload: {
-            requestId: "story_original_request",
-            recordingSha256: sha(16),
-            bytes: file.size,
-            mediaId: "media",
-            put: "acknowledged",
-            status: mediaFixture(f.c),
-          },
-        });
         preview?.(
           {
             sessionId: f.c.captureId,
@@ -190,7 +197,13 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
           f.c.expiresAtMs,
         );
         stop();
-        return view("processing");
+        if (props.mode === "storage_full" && !refused) {
+          refused = true;
+          kept = file;
+          stage("saving");
+          throw takeFailure(props.mode);
+        }
+        return save(file);
       },
       observe: async () => {
         observations++;
@@ -204,12 +217,19 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         blob: await original(),
         expiresAtMs: f.c.expiresAtMs,
       }),
-      recover: async () => ({
-        kind: "objectives",
-        session: null,
-        context: { consent: options.consent },
-        consentRequested: true,
-      }),
+      recover: async () => {
+        if (kept) {
+          const file = kept;
+          kept = undefined;
+          return save(file);
+        }
+        return {
+          kind: "objectives",
+          session: null,
+          context: { consent: options.consent },
+          consentRequested: true,
+        };
+      },
       resume: async () => {
         const file = await original();
         await f.seed({
