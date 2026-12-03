@@ -7,8 +7,11 @@
 //   structure, so disabling them marks a fragment, which belongs to the part
 //   tier
 // - a screen or flow must not switch the accessibility addon off: no
-//   `a11y.disable`, no `a11y.test: "off"`, no `globals.a11y.manual`, and no
-//   a11y value the check cannot read, because each skips every axe rule
+//   `a11y.disable`, no `a11y.test: "off"`, no `globals.a11y.manual`, because
+//   each skips every axe rule; and its `parameters`, `globals` and `a11y` are
+//   written in place as object literals, without spreads or non-string
+//   computed keys, because the check cannot rule an opt-out out of any other
+//   spelling. Settings imported from another module are not read.
 // - the meta must carry a title the check can read, and the title must sit in
 //   the sidebar order of .storybook/preview.tsx: Feature/Tier/Name, where the
 //   tier (Screens, Flows, Parts) agrees with the tag; or a shared design-system
@@ -25,6 +28,8 @@ const PAGE_RULES = ["landmark-one-main", "page-has-heading-one", "region"];
 
 function propertyKey(name) {
   if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+  // `["disable"]` names the same property as `disable`.
+  if (ts.isComputedPropertyName(name)) return stringValue(unwrap(name.expression));
   return null;
 }
 
@@ -111,20 +116,29 @@ function parseEvidence(ast) {
   collectCallables(ast);
   let hasPlay = false;
   // The accessibility addon skips a story when `a11y.disable` is true, when
-  // `a11y.test` is "off", or when the story's globals set `a11y.manual`. A
-  // value the check cannot read as a literal cannot be ruled out, so it counts.
+  // `a11y.test` is "off", or when the story's globals set `a11y.manual`. The
+  // check can only rule that out where `parameters`, `globals` and `a11y` are
+  // written in place as object literals, so any other spelling counts: a
+  // shorthand or a variable, a spread, or a computed key that is not a string.
   const addonOptOuts = new Set();
   const visit = (node) => {
     if (exportedStoryPlay(node, callableNames)) hasPlay = true;
-    if (ts.isPropertyAssignment(node) && propertyKey(node.name) === "a11y") {
-      const settings = unwrap(node.initializer);
-      if (!settings || !ts.isObjectLiteralExpression(settings)) addonOptOuts.add("an a11y value the check cannot read");
-      else {
+    const named =
+      ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) ? propertyKey(node.name) : null;
+    if (named === "parameters" || named === "globals" || named === "a11y") {
+      const settings = ts.isPropertyAssignment(node) ? unwrap(node.initializer) : null;
+      if (!settings || !ts.isObjectLiteralExpression(settings)) {
+        addonOptOuts.add(`a ${named} value the check cannot read`);
+      } else if (settings.properties.some((setting) => ts.isSpreadAssignment(setting))) {
+        addonOptOuts.add(`a spread into ${named}`);
+      } else if (
+        settings.properties.some(
+          (setting) => setting.name && ts.isComputedPropertyName(setting.name) && propertyKey(setting.name) === null,
+        )
+      ) {
+        addonOptOuts.add(`a computed key in ${named} the check cannot read`);
+      } else if (named === "a11y") {
         for (const setting of settings.properties) {
-          if (ts.isSpreadAssignment(setting)) {
-            addonOptOuts.add("a spread into a11y");
-            continue;
-          }
           const key = setting.name ? propertyKey(setting.name) : null;
           const value = ts.isPropertyAssignment(setting) ? unwrap(setting.initializer) : null;
           if (key === "disable" && value?.kind !== ts.SyntaxKind.FalseKeyword) addonOptOuts.add("a11y.disable");

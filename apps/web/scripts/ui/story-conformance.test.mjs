@@ -271,6 +271,21 @@ export const Quiet = { parameters: { a11y: { test: "off" } } };`),
   "story manual": (tag) =>
     story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
 export const Manual = { globals: { a11y: { manual: true } } };`),
+  // From the second review pass of #120: two spellings of the same opt-out.
+  "shorthand a11y": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+const a11y = { disable: true };
+export const Quiet = { parameters: { a11y } };`),
+  "computed disable key": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+export const Quiet = { parameters: { a11y: { ["disable"]: true } } };`),
+  "computed a11y key": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+export const Quiet = { parameters: { ["a11y"]: { test: "off" } } };`),
+  "computed key the check cannot read": (tag) =>
+    story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
+const key = "disable";
+export const Quiet = { parameters: { a11y: { [key]: true } } };`),
   "unreadable disable": (tag) =>
     story(`Studying/${tag === "flow" ? "Flows" : "Screens"}/Route`, tag, `${play}
 const quiet = true;
@@ -292,7 +307,10 @@ test("a part may switch the addon off, and test levels other than off are not op
         "part.stories.tsx": story("Studying/Parts/Surface", "part", 'export const Quiet = { parameters: { a11y: { disable: true } } };'),
         "flow.stories.tsx": story("Studying/Flows/Lesson", "flow", `${play}
 export const Strict = { parameters: { a11y: { test: "error" } } };
-export const Todo = { parameters: { a11y: { test: "todo", disable: false } }, globals: { a11y: { manual: false } } };`),
+export const Todo = { parameters: { a11y: { test: "todo", disable: false } }, globals: { a11y: { manual: false } } };
+export const Computed = { parameters: { a11y: { ["test"]: "error" } } };`),
+        "shorthand-part.stories.tsx": story("Studying/Parts/Meter", "part", `const a11y = { disable: true };
+export const Quiet = { parameters: { a11y } };`),
       },
       sidebar(),
     ),
