@@ -311,6 +311,8 @@ const env = {
   OWNER_AUTHORIZATION_JSON: JSON.stringify(ownerAuthorization),
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
   LIVE_SWARM_RECEIPT_DEBUG: "1",
+  // The signed-in demo wallet is this community's designated live host.
+  LIVE_HOST_WALLET: process.env.PIRATE_LIVE_HOST_WALLET ?? ownerWallet,
   ...(swarm ? {
     LIVE_SWARM_NODE_URL: swarm.nodeUrl,
     LIVE_SWARM_GATEWAY_URL: swarm.gatewayUrl,

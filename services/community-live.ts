@@ -13,15 +13,15 @@ import {
   type LiveSetupView,
   type PublicLiveBroadcastView,
 } from "../packages/community/live.ts";
-import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
-import { ownerOnly } from "../packages/community/owner-policy.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
 interface LiveEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
-  LIVE_FUNDING_ADDRESS?: string;
+  /** The one wallet allowed to go live in this community: the musician's own
+   * sign-up wallet, set by the operator at deployment. Unset disables Live. */
+  LIVE_HOST_WALLET?: string;
   LIVE_SWARM_RECEIPT_DEBUG?: string;
 }
 interface LiveAuthorityRuntime {
@@ -34,18 +34,10 @@ interface LiveAuthorityRuntime {
 }
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 
-interface StoredLiveSetup extends Omit<LiveSetupView, "phase" | "confirmations" | "updatedAtMs"> {
-  readonly updatedAtMs: number;
-}
+type StoredLiveSetup = LiveSetupView;
 type StoredLiveBroadcast = LiveBroadcastView & { authorId?: string };
 
-const REQUIRED_CONFIRMATIONS = 3;
 const REPLAY_HOURS = 72;
-const AMOUNT_DISPLAY = "1.11 xBZZ";
-const DEFAULT_FUNDING_ADDRESS = "0x0000000000000000000000000000000000000001";
-const CONFIRMING_AFTER_MS = 2_000;
-const PREPARING_AFTER_MS = 5_000;
-const READY_AFTER_MS = 8_000;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function key(communityId: string, id: string) {
@@ -70,29 +62,11 @@ async function writeJson(bucket: R2Bucket, objectKey: string, value: unknown) {
     httpMetadata: { contentType: "application/json" },
   });
 }
-function phaseAt(createdAtMs: number, nowMs: number) {
-  const elapsed = Math.max(0, nowMs - createdAtMs);
-  if (elapsed >= READY_AFTER_MS)
-    return { phase: "ready" as const, confirmations: REQUIRED_CONFIRMATIONS };
-  if (elapsed >= PREPARING_AFTER_MS)
-    return { phase: "preparing" as const, confirmations: REQUIRED_CONFIRMATIONS };
-  if (elapsed >= CONFIRMING_AFTER_MS) {
-    const count = Math.min(
-      REQUIRED_CONFIRMATIONS,
-      1 + Math.floor((elapsed - CONFIRMING_AFTER_MS) / 1_000),
-    );
-    return { phase: "confirming" as const, confirmations: count };
-  }
-  return { phase: "waiting" as const, confirmations: 0 };
-}
 function setupView(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
-  const progress = phaseAt(stored.createdAtMs, nowMs);
-  return {
-    ...stored,
-    phase: progress.phase,
-    confirmations: progress.confirmations,
-    updatedAtMs: nowMs,
-  };
+  // Built field by field: setups stored before 2026-12-03 also carry the old
+  // payment fields, which hosts no longer see.
+  const { schema, id, communityId, accountId, title, createdAtMs } = stored;
+  return { schema, id, communityId, accountId, title, replayHours: REPLAY_HOURS, createdAtMs, updatedAtMs: nowMs };
 }
 function validSetup(value: StoredLiveSetup | null): StoredLiveSetup | null {
   if (
@@ -102,8 +76,7 @@ function validSetup(value: StoredLiveSetup | null): StoredLiveSetup | null {
     typeof value.communityId !== "string" ||
     typeof value.accountId !== "string" ||
     typeof value.title !== "string" ||
-    typeof value.createdAtMs !== "number" ||
-    typeof value.paymentAddress !== "string"
+    typeof value.createdAtMs !== "number"
   )
     return null;
   return value;
@@ -275,28 +248,20 @@ function liveSlug(title: string, postId: string) {
 function livePostPath(slug: string) {
   return `/posts/${slug}/`;
 }
-async function requireLiveOwner(
-  authority: LiveAuthority,
-  session: AccountSession,
-) {
-  const runtime = await authority();
-  insist(
-    ownerOnly(runtime.config.policies.admission),
-    "live_unavailable",
-    403,
-  );
-  insist(
-    runtime.ports.ownerAuthorization !== undefined,
-    "owner_authorization_unavailable",
-    503,
-  );
-  await requireAuthorizedOwner(
-    runtime.ports.ownerAuthorization,
-    runtime.config,
-    session.wallet,
-    undefined,
-    runtime.ports.ownerVerification,
-  );
+/** The designated host wallet, lowercased, or null when Live is off. */
+export function liveHostWallet(env: { LIVE_HOST_WALLET?: string }) {
+  const value = env.LIVE_HOST_WALLET?.trim().toLowerCase();
+  return value && /^0x[0-9a-f]{40}$/.test(value) ? value : null;
+}
+export function isLiveHost(env: { LIVE_HOST_WALLET?: string }, wallet: string | undefined) {
+  const host = liveHostWallet(env);
+  return !!host && !!wallet && wallet.toLowerCase() === host;
+}
+/** Only the designated host may start a live. No member, moderator, owner or
+ * operator account gets Live from its role. */
+function requireLiveHost(env: LiveEnv, session: AccountSession) {
+  insist(liveHostWallet(env), "live_unavailable", 403);
+  insist(isLiveHost(env, session.wallet), "live_host_only", 403);
 }
 function contentType(path: string) {
   if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
@@ -368,9 +333,9 @@ export async function liveFeedPosts(db: D1Database, bucket: R2Bucket, communityI
   }));
 }
 
-/** Local live setup and broadcast publication. The funding progression remains
- * an explicit fixture and never checks or moves real funds. Publication files
- * are local service objects in this slice, not a funded Swarm purchase. */
+/** Live setup and broadcast publication for the community's designated host.
+ * Pirate pays for storage centrally, so there is no host payment step; media
+ * go to Swarm when a transport is configured, otherwise to service objects. */
 export async function communityLiveApi(
   request: Request,
   env: LiveEnv,
@@ -441,7 +406,7 @@ export async function communityLiveApi(
   if (url.pathname === "/api/live/setup") {
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
-    await requireLiveOwner(authority, session);
+    requireLiveHost(env, session);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -462,13 +427,7 @@ export async function communityLiveApi(
       communityId: context.communityId,
       accountId: session.account_id,
       title,
-      requiredConfirmations: REQUIRED_CONFIRMATIONS,
-      amountDisplay: AMOUNT_DISPLAY,
-      network: "Gnosis",
-      paymentAddress: env.LIVE_FUNDING_ADDRESS ?? DEFAULT_FUNDING_ADDRESS,
-      fundedUntilMs: nowMs + REPLAY_HOURS * 60 * 60 * 1000,
       replayHours: REPLAY_HOURS,
-      fundingMode: "local-fixture",
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
@@ -494,9 +453,8 @@ export async function communityLiveApi(
       return reply({ setup: setupView(stored, nowMs) });
     }
     insist(request.method === "POST", "method_not_allowed", 405);
-    await requireLiveOwner(authority, session);
+    requireLiveHost(env, session);
     const current = setupView(stored, nowMs);
-    insist(current.phase === "ready", "live_setup_not_ready", 409);
     const authorityTable = await liveBroadcastTableExists(env.DB);
     if (authorityTable) {
       const existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);

@@ -295,7 +295,6 @@ test("owner broadcasts through the local community service and the public feed l
       return { width, height, frameRate, sampleRate, channelCount };
     });
     await page.getByLabel("Live title").fill(title);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string } };
@@ -785,7 +784,6 @@ test("publisher lease recovery admits one watchable post while browsers stay idl
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill(title);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
@@ -922,7 +920,6 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill("Recovered host upload");
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
@@ -1042,7 +1039,6 @@ test("a second End click after an outage re-uploads the closing playlist and fin
     await page.getByRole("button", { name: "Post", exact: true }).click();
     await page.getByRole("button", { name: "Live", exact: true }).click();
     await page.getByLabel("Live title").fill("Recovered end broadcast");
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
     const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };

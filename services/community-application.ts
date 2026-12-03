@@ -68,7 +68,7 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
-import { communityLiveApi, findLiveBroadcastBySlug, liveFeedPosts } from "./community-live.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
 import { createSwarmLiveTransport, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
@@ -149,6 +149,8 @@ import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** The community's designated live host wallet; unset disables Live. */
+  LIVE_HOST_WALLET?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -679,6 +681,7 @@ async function communityFetchBusiness(
               () => "pending" as const,
             ),
         publisher: await sessionPublisher(session.account_id, session.wallet),
+        liveHost: isLiveHost(env, session.wallet),
       };
       return reply(view);
     }

@@ -35,6 +35,8 @@ export interface CommunityPagesProps {
   error: boolean;
   study: boolean;
   publisher: boolean;
+  /** Designated live host: may open the post form for Live only. */
+  liveHost?: boolean;
   canSignIn: boolean;
   rewards: boolean;
   offers: RewardAvailableOffers | null;
@@ -81,6 +83,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     !props.settling &&
     props.session !== null &&
     (props.publisher ||
+      props.liveHost === true ||
       (props.integrations?.publicPosting === "allowed" &&
         props.integrations.publicComposer !== undefined));
   const profile = () => {

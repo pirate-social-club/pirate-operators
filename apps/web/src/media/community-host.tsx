@@ -14,9 +14,8 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
-import { liveClient } from "./live-client.ts";
 import { LiveBroadcastFlow } from "./live-broadcast.tsx";
-import { startLiveCapture } from "./live-capture.ts";
+import { browserLivePorts } from "./live-host-ports.ts";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
@@ -268,23 +267,13 @@ function CommunityHostView(
     ),
   };
   const [liveOpen, setLiveOpen] = createSignal(false);
-  const livePorts = () => ({
-    openPreview: (options?: { facingMode?: "user" | "environment" }) =>
-      navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: options?.facingMode ?? "user",
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 30, max: 30 },
-        },
-        audio: true,
-      }),
-    ...liveClient(() => {
+  const livePorts = () =>
+    browserLivePorts(() => {
       owner.assert();
       return owner.current.session.csrf;
-    }),
-    startCapture: startLiveCapture,
-  });
+    });
+  // Only the community's designated host sees Live; the service enforces it.
+  const liveHost = () => r.active() && owner.current.session.liveHost === true;
   const close = (open: boolean) => {
     const current = lease.active();
     if (!open) lease.close();
@@ -296,16 +285,17 @@ function CommunityHostView(
         when={liveOpen()}
         fallback={
           <>
-            <div class="mb-4 flex justify-end">
-              <Button
-                disabled={!capability().allowed}
-                onClick={() => setLiveOpen(true)}
-                type="button"
-                variant="outline"
-              >
-                Live
-              </Button>
-            </div>
+            <Show when={liveHost()}>
+              <div class="mb-4 flex justify-end">
+                <Button
+                  onClick={() => setLiveOpen(true)}
+                  type="button"
+                  variant="outline"
+                >
+                  Live
+                </Button>
+              </div>
+            </Show>
       <CommunityPostComposer
         open={props.open}
         onOpenChange={close}

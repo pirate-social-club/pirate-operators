@@ -28,7 +28,7 @@ import { ownerController } from "./fixtures/owner-song-job.ts";
 
 const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
-test("live publication requires the authorized community owner and the post URL reads live then replay anonymously", async () => {
+test("live publication requires the designated host wallet and the post URL reads live then replay anonymously", async () => {
   const community = await communityRuntime();
   try {
     const configuration = validateConfig({
@@ -86,6 +86,7 @@ test("live publication requires the authorized community owner and the post URL 
       config: configuration,
       ports: { ownerAuthorization },
     });
+    let hostWallet: string | undefined = publisher.address;
     const call = async (
       path: string,
       method = "GET",
@@ -95,7 +96,7 @@ test("live publication requires the authorized community owner and the post URL 
       try {
         return await communityLiveApi(
           new Request(context.origin + path, { method, headers, body }),
-          { DB: community.db, MEDIA: community.media },
+          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: hostWallet },
           context,
           (value, status = 200) => Response.json(value, { status }),
           authority,
@@ -123,7 +124,18 @@ test("live publication requires the authorized community owner and the post URL 
       jsonHeaders(learnerHeaders),
     );
     assert.equal(learnerResponse!.status, 403);
-    assert.deepEqual(await learnerResponse!.json(), { error: "owner_publication_only" });
+    assert.deepEqual(await learnerResponse!.json(), { error: "live_host_only" });
+    // With no designated host, Live is off for everyone, the owner included.
+    hostWallet = undefined;
+    const unconfigured = await call("/api/live/setup", "POST", createBody, jsonHeaders(ownerHeaders));
+    assert.equal(unconfigured!.status, 403);
+    assert.deepEqual(await unconfigured!.json(), { error: "live_unavailable" });
+    // The host is the designated wallet, not the community owner's role.
+    hostWallet = learner.address.toUpperCase().replace("0X", "0x");
+    const ownerNotHost = await call("/api/live/setup", "POST", createBody, jsonHeaders(ownerHeaders));
+    assert.equal(ownerNotHost!.status, 403);
+    assert.deepEqual(await ownerNotHost!.json(), { error: "live_host_only" });
+    hostWallet = publisher.address;
     const created = await call(
       "/api/live/setup",
       "POST",
@@ -131,15 +143,10 @@ test("live publication requires the authorized community owner and the post URL 
       jsonHeaders(ownerHeaders),
     );
     assert.equal(created!.status, 201);
-    const createdBody = await created!.json() as { setup: { id: string; phase: string } };
-    assert.equal(createdBody.setup.phase, "waiting");
-
-    const setupKey = `live/${configuration.communityId}/setup/${createdBody.setup.id}.json`,
-      storedObject = await community.media.get(setupKey);
-    assert.ok(storedObject);
-    const stored = JSON.parse(await storedObject.text()) as { createdAtMs: number };
-    stored.createdAtMs -= 9_000;
-    await community.media.put(setupKey, JSON.stringify(stored));
+    const createdBody = await created!.json() as { setup: Record<string, unknown> & { id: string } };
+    // Pirate pays for storage: the setup carries no payment state and is ready at once.
+    assert.deepEqual(Object.keys(createdBody.setup).sort(),
+      ["accountId", "communityId", "createdAtMs", "id", "replayHours", "schema", "title", "updatedAtMs"]);
 
     const started = await call(
       `/api/live/setup/${createdBody.setup.id}/go-live`,
@@ -221,10 +228,6 @@ test("live publication requires the authorized community owner and the post URL 
     );
     assert.equal(failedCreate!.status, 201);
     const failedSetup = (await failedCreate!.json() as { setup: { id: string } }).setup;
-    const failedSetupKey = `live/${configuration.communityId}/setup/${failedSetup.id}.json`;
-    const failedSetupObject = JSON.parse(await (await community.media.get(failedSetupKey))!.text()) as { createdAtMs: number };
-    failedSetupObject.createdAtMs -= 9_000;
-    await community.media.put(failedSetupKey, JSON.stringify(failedSetupObject));
     const failedStart = await call(`/api/live/setup/${failedSetup.id}/go-live`, "POST", undefined, ownerHeaders);
     assert.equal(failedStart!.status, 201);
     const failedBroadcast = (await failedStart!.json() as { broadcast: { id: string; postId: string } }).broadcast;
@@ -360,7 +363,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       try {
         return await communityLiveApi(
           new Request(context.origin + path, { method, headers, body }),
-          { DB: community.db, MEDIA: community.media }, context,
+          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address }, context,
           (value, status = 200) => Response.json(value, { status }), authority,
         );
       } catch (error) {
@@ -372,11 +375,6 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
     const created = await call("/api/live/setup", "POST", JSON.stringify({ requestId: "fixture-live-swarm-1", title: "Swarm ordered live" }), jsonHeaders);
     assert.equal(created!.status, 201);
     const setup = (await created!.json() as { setup: { id: string } }).setup;
-    const setupKey = `live/${configuration.communityId}/setup/${setup.id}.json`;
-    const storedObject = await community.media.get(setupKey);
-    const storedSetup = JSON.parse(await storedObject!.text()) as { createdAtMs: number };
-    storedSetup.createdAtMs -= 9_000;
-    await community.media.put(setupKey, JSON.stringify(storedSetup));
     const started = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
     assert.equal(started!.status, 201);
     const broadcast = (await started!.json() as { broadcast: { id: string; postId: string } }).broadcast;
@@ -642,7 +640,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     try {
       return await communityLiveApi(
         new Request(context.origin + path, { method, headers, body }),
-        { DB: community.db, MEDIA: community.media }, context,
+        { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
     } catch (error) {
@@ -655,11 +653,6 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     const created = await call("/api/live/setup", "POST", JSON.stringify({ requestId, title: "Swarm recovery live" }), jsonHeaders);
     assert.equal(created!.status, 201);
     const setup = (await created!.json() as { setup: { id: string } }).setup;
-    const setupKey = `live/${configuration.communityId}/setup/${setup.id}.json`;
-    const storedObject = await community.media.get(setupKey);
-    const storedSetup = JSON.parse(await storedObject!.text()) as { createdAtMs: number };
-    storedSetup.createdAtMs -= 9_000;
-    await community.media.put(setupKey, JSON.stringify(storedSetup));
     return setup;
   };
   const startBroadcast = async (requestId: string) => {

@@ -31,6 +31,9 @@ export interface CommunitySessionView {
   /** Whether this account sees release controls. Display only: the release
    * API enforces the owner authorization on every write. */
   publisher: boolean;
+  /** Whether this account is the community's designated live host. Display
+   * only: the Live API refuses every other account. */
+  liveHost?: boolean;
 }
 export interface CommunityCapabilities {
   /** Explicit false disables membership and naming in the first-song profile.
