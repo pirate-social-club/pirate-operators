@@ -195,3 +195,27 @@ test("an unreadable sidebar order fails the check instead of switching the title
     [],
   );
 });
+
+// A routed page tagged flow used to have the page-level rules switched off by
+// the preview, because only screens owned the document. Every flow in the
+// catalog renders a route-level view or a journey through one and passes
+// those rules, so a flow owns the page too and may not disable them.
+test("a flow disabling any page-level rule is a violation", () => {
+  for (const rule of ["landmark-one-main", "page-has-heading-one", "region"]) {
+    const findings = scanSources({
+      "a.stories.tsx": `title: "X/Flows/Y", tags: ["flow"], rules: [{ id: "${rule}", enabled: false }]
+export const Ready = { play: async () => {} }`,
+    });
+    assert.equal(findings.length, 1, rule);
+    assert.match(findings[0], /fragment/);
+  }
+});
+
+test("only the parts tier may disable page-level rules", () => {
+  assert.deepEqual(
+    scanSources({
+      "part.stories.tsx": 'title: "X/Parts/Y", tags: ["part"], rules: [{ id: "region", enabled: false }]',
+    }),
+    [],
+  );
+});

@@ -2,9 +2,10 @@
 // so the tier discipline lives in story metadata, enforced here.
 // - tags must be exactly one of: screen, flow, part
 // - a flow-tagged story file must contain at least one play function
-// - a screen-tagged meta must not disable the three page-level axe rules:
-//   a route-level view owns the page structure, so disabling them marks a
-//   fragment, which belongs to the flow or part tier
+// - a screen- or flow-tagged meta must not disable the three page-level axe
+//   rules: a route-level view, or a journey through one, owns the page
+//   structure, so disabling them marks a fragment, which belongs to the part
+//   tier
 // - the meta must carry a title the check can read, and the title must sit in
 //   the sidebar order of .storybook/preview.tsx: Feature/Tier/Name, where the
 //   tier (Screens, Flows, Parts) agrees with the tag; or a shared design-system
@@ -220,9 +221,9 @@ export function scanSources(files, sidebar = null) {
     if (meta.tag === "flow" && !meta.hasPlay) {
       findings.push(`${name}: a flow-tagged story file must carry at least one play function`);
     }
-    if (meta.tag === "screen" && meta.disablesPageRules) {
+    if ((meta.tag === "screen" || meta.tag === "flow") && meta.disablesPageRules) {
       findings.push(
-        `${name}: a screen owns the page structure; disabling page-level axe rules marks a fragment, which belongs to flow or part`,
+        `${name}: a ${meta.tag} owns the page structure; disabling page-level axe rules marks a fragment, which belongs to part`,
       );
     }
     findings.push(...titleFindings(name, meta, sidebar));
