@@ -1,0 +1,101 @@
+// Audit finding 12, the take itself. The real recorder panel, driven through
+// the Dance story fixture, with a take that fails the way production fails:
+// the capture layer's own VideoCaptureError, or the browser's
+// QuotaExceededError from the IndexedDB write of the original. Ways the panel
+// misleads a dancer, written down before the fix:
+// 1. every failed take reads "Your recording was interrupted. Resume to
+//    continue with the saved recording, if one exists.", although nothing was
+//    saved and the cause is known;
+// 2. a full disk is not named, so recording again fails the same way;
+// 3. the capture layer's file-picker wording ("Choose an MP4 or MOV") reaches
+//    a dancer who recorded with the camera;
+// 4. the browser's own exception text reaches the screen.
+import { render } from "@solidjs/web";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { DanceStory, type TakeFailureMode } from "./dance-story-fixtures.tsx";
+
+const disposers: (() => void)[] = [];
+beforeEach(() => {
+  vi.stubGlobal(
+    "matchMedia",
+    (query: string) =>
+      ({
+        matches: false,
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        onchange: null,
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  );
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  // The story's camera paints a canvas and captures it; jsdom has neither a
+  // 2D context nor captureStream, so the camera would fail before Record.
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    fillStyle: "",
+    fillRect() {},
+  } as unknown as CanvasRenderingContext2D);
+  Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", {
+    configurable: true,
+    value: () => ({ getTracks: () => [] }) as unknown as MediaStream,
+  });
+});
+afterEach(() => {
+  delete (HTMLCanvasElement.prototype as { captureStream?: unknown })
+    .captureStream;
+  disposers.splice(0).forEach((dispose) => dispose());
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
+});
+
+async function pressed(host: HTMLElement, label: string) {
+  const found = await vi.waitFor(
+    () => {
+      const buttons = [...host.querySelectorAll("button")];
+      const value = buttons.find(
+        (node) =>
+          node.getAttribute("aria-label") === label ||
+          node.textContent?.trim() === label,
+      );
+      const shown = buttons.map(
+        (node) => node.getAttribute("aria-label") ?? node.textContent?.trim(),
+      );
+      expect(value, `${label} among ${JSON.stringify(shown)}`).toBeDefined();
+      return value!;
+    },
+    { timeout: 5000 },
+  );
+  found.click();
+}
+
+test.each([
+  ["take_stopped", "The recording stopped. Record again."],
+  ["take_turned", "The phone turned while recording. Hold it upright and record again."],
+  ["take_left", "The recording stopped when you left the page. Record again."],
+  ["take_unusable", "The recording couldn’t be used. Record again."],
+  ["storage_full", "Your phone is out of space. Free some up, then record again."],
+] as [TakeFailureMode, string][])(
+  "a take that fails in %s mode says what happened and what to do",
+  async (mode, shown) => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(render(() => <DanceStory mode={mode} />, host));
+    await pressed(host, "Open Dance 1 · 8.013 s");
+    await pressed(host, "Do this dance");
+    await pressed(host, "Accept and continue");
+    await pressed(host, "Record");
+    await vi.waitFor(() => expect(host.textContent).toContain(shown), {
+      timeout: 5000,
+    });
+    expect(host.textContent).not.toContain("Your recording was interrupted");
+    expect(host.textContent).not.toContain("browser text");
+    expect(host.textContent).not.toContain("Choose an MP4");
+    expect(host.textContent).not.toContain("access is off");
+  },
+  20000,
+);

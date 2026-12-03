@@ -38,7 +38,38 @@ export type DanceStoryMode =
   | "loading"
   | "anonymous"
   | "error"
-  | "held";
+  | "held"
+  | TakeFailureMode;
+/** A take that fails while recording or saving, the way production fails. */
+export type TakeFailureMode =
+  | "take_stopped"
+  | "take_turned"
+  | "take_left"
+  | "take_unusable"
+  | "storage_full";
+// The capture layer's own errors, with its messages (platform/capture.ts), and
+// the browser's error when an IndexedDB write runs out of space.
+const takeFailure = (mode: TakeFailureMode): Error =>
+  mode === "take_stopped"
+    ? new VideoCaptureError("encoder_failed", "Recording stopped. Try again.")
+    : mode === "take_turned"
+      ? new VideoCaptureError(
+          "orientation_lost",
+          "The phone rotated during capture. Retake in one orientation.",
+        )
+      : mode === "take_left"
+        ? new VideoCaptureError(
+            "interrupted",
+            "The recording stopped because you left the page. Record again.",
+          )
+        : mode === "take_unusable"
+          ? new VideoCaptureError(
+              "invalid_media",
+              "That video’s format isn’t supported. Choose an MP4 or MOV recorded on a phone.",
+            )
+          : new DOMException("browser text", "QuotaExceededError");
+const takeFails = (mode: DanceStoryMode): mode is TakeFailureMode =>
+  mode.startsWith("take_") || mode === "storage_full";
 const fixtureUrl = new URL(
   "./dance-fixtures/paper-neutral-avc-aac.mp4",
   import.meta.url,
@@ -134,6 +165,10 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       record: async (_signal, stage, progress, preview) => {
         stage("recording");
         progress(0);
+        if (takeFails(props.mode) && !refused) {
+          refused = true;
+          throw takeFailure(props.mode);
+        }
         const file = await original();
         await f.seed({
           upload: {
