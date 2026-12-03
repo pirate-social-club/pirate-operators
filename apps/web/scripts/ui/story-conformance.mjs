@@ -247,9 +247,10 @@ function walk(root, relative = "") {
     if (name.name === "node_modules" || name.name.startsWith(".")) continue;
     const rel = relative ? `${relative}/${name.name}` : name.name;
     if (name.isDirectory()) entries.push(...walk(root, rel));
-    else if (/\.stories\.tsx$/.test(name.name) && !rel.includes("reference/")) {
-      entries.push(rel);
-    }
+    // App-owned code copied from the reference client lives under
+    // `reference/` directories in src; its stories are app stories. The
+    // vendored catalog sits in test/ as `.reference` files, outside this walk.
+    else if (/\.stories\.tsx$/.test(name.name)) entries.push(rel);
   }
   return entries;
 }

@@ -219,3 +219,38 @@ test("only the parts tier may disable page-level rules", () => {
     [],
   );
 });
+
+// The walk skipped every path containing `reference/`. No vendored story under
+// `src` uses that suffix (the vendored catalog sits in test/ as `.reference`
+// files), but app-owned code copied from the reference client lives in
+// `src/shell/reference/`, so its stories went unchecked.
+test("a story under a reference directory in src is checked like any other", async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const root = await mkdtemp(path.join(tmpdir(), "story-conformance-"));
+  try {
+    await mkdir(path.join(root, "src/shell/reference"), { recursive: true });
+    await writeFile(
+      path.join(root, "src/shell/reference/page.stories.tsx"),
+      'export default { title: "Shell/Screens/Page", tags: ["flow"] };\n',
+    );
+    await writeFile(
+      path.join(root, "preview.tsx"),
+      'export default { parameters: { options: { storySort: { order: ["Shell", ["Screens", "Flows", "Parts"]] } } } };\n',
+    );
+    const errors = [];
+    const original = console.error;
+    console.error = (...line) => errors.push(line.join(" "));
+    let code;
+    try {
+      code = conformance.main(["--root", path.join(root, "src"), "--preview", path.join(root, "preview.tsx")]);
+    } finally {
+      console.error = original;
+    }
+    assert.equal(code, 1);
+    assert.match(errors.join("\n"), /shell\/reference\/page\.stories\.tsx/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
