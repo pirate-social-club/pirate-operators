@@ -68,6 +68,7 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, liveFeedPosts } from "./community-live.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -288,7 +289,7 @@ function dependencies(
     },
   };
 }
-function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
+function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> & { LIVE_SWARM_GATEWAY_URL?: string }) {
   // The learner's Karaoke socket connects to the operator's origin.
   let operatorSocket = "";
   try {
@@ -307,7 +308,7 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "x-frame-options": "DENY",
     "permissions-policy":
       'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")',
-    "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self' blob:; media-src 'self' blob: https://gateway.pinata.cloud${env.LIVE_SWARM_GATEWAY_URL ? " " + new URL(env.LIVE_SWARM_GATEWAY_URL).origin : ""}; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}${env.LIVE_SWARM_GATEWAY_URL ? " " + new URL(env.LIVE_SWARM_GATEWAY_URL).origin : ""}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
@@ -609,7 +610,13 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request),
+      let assetRequest = request;
+      const livePage = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(url.pathname);
+      if (livePage) {
+        const broadcast = await findLiveBroadcastBySlug(env.MEDIA, context.communityId, livePage[1]!);
+        if (broadcast) assetRequest = new Request(url.origin + "/", request);
+      }
+      const asset = await env.ASSETS.fetch(assetRequest),
         assetHeaders = new Headers(asset.headers);
       for (const [name, value] of security) assetHeaders.set(name, value);
       return new Response(asset.body, {
@@ -749,6 +756,14 @@ async function communityFetchBusiness(
         ),
       );
     }
+    const live = await communityLiveApi(request, env, context, reply, async () => {
+      const config = await configuration(true);
+      const runtime =
+        ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+      return { config, ports: runtime };
+    });
+    if (live) return live;
     const release = await communityReleaseApi(
       request,
       env,
@@ -852,6 +867,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
+        livePosts: await liveFeedPosts(env.MEDIA, config.communityId),
       };
       return reply(feed);
     }

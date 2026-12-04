@@ -77,10 +77,23 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
 }
+export interface PublicLivePostView {
+  readonly schema: "pirate.community-live-post/1";
+  readonly postId: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly authorId?: string;
+  readonly state: "live" | "ended";
+  readonly postUrl: string;
+  readonly startedAtMs: number;
+  readonly endedAtMs?: number;
+  readonly replayUntilMs: number;
+}
 export interface CommunityFeed {
   schema: "pirate.community-feed/1";
   communityId: string;
   posts: PublicSongView[];
+  livePosts?: PublicLivePostView[];
 }
 export interface CommunityUploadView {
   submissionId: string;

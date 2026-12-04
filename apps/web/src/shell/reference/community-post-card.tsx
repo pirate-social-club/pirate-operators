@@ -1,3 +1,4 @@
+import { livePostCard } from "../live-post-card.tsx";
 import { SongContentFrame } from "../player/song-content-frame.tsx";
 // Independently owned presentation from src/features/community/page-shell/page-shell.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
@@ -134,7 +135,9 @@ export function CommunityPostCard(props: {
               class="relative z-10 aspect-[9/16] w-[252px] max-w-full overflow-hidden rounded-xl bg-muted"
               data-community-video={video().id}
             >
-              {video().video}
+              <Show when={video().live} fallback={video().video}>
+                {(live) => livePostCard(live())}
+              </Show>
             </div>
           )}
         </Show>

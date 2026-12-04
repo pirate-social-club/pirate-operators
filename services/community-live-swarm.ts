@@ -1,0 +1,808 @@
+// Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
+// the cross-instance journal and lease; R2 stores versioned bytes. Immutable
+// media uploads use bounded parallelism while feed writes remain ordered.
+import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter } from "@ethersphere/bee-js";
+import { CommunityError } from "../packages/community/common.ts";
+import type { LiveBroadcastView, LivePublicationView } from "../packages/community/live.ts";
+import type { LiveMediaTransport, LivePublicationJournalEvent, LiveTransportUpload } from "./community-live-transport.ts";
+
+export interface SwarmLiveConfig {
+  readonly nodeUrl: string;
+  readonly gatewayUrl: string;
+  readonly postageBatchId: string;
+  readonly feedPrivateKey: string;
+}
+interface PublicationRow {
+  communityId: string;
+  broadcastId: string;
+  feedOwner: string;
+  feedTopic: string;
+  gatewayUrl: string;
+  nextSequence: number;
+  leaseOwner?: string;
+  leaseExpiresAtMs: number;
+  finalSequence?: number;
+  finalFeedIndex?: string;
+  finalPayloadSha256?: string;
+  finalConfirmedAtMs?: number;
+  finalError?: string;
+}
+interface EventRow {
+  communityId: string;
+  broadcastId: string;
+  sequence: number;
+  path: string;
+  kind: "media" | "playlist" | "master";
+  status: "pending" | "uploading" | "confirmed" | "failed" | "skipped";
+  byteLength: number;
+  receivedAtMs: number;
+  attempts: number;
+  reference?: string;
+  feedIndex?: string;
+  payloadSha256?: string;
+  confirmedAtMs?: number;
+  error?: string;
+}
+interface Runtime {
+  active: Map<number, Promise<void>>;
+  feedQueued: Set<number>;
+  feedChain: Promise<void>;
+  feedInFlight: number;
+  pumping: boolean;
+  leaseOwner?: string;
+  playablePlaylists: Set<number>;
+  captureCompletedAtMs: Map<number, number>;
+  ingestSha256: Map<number, string>;
+  playlistReceipts: Map<number, LivePublicationJournalEvent["playlist"]>;
+  workVersion: number;
+  wakePromise: Promise<void>;
+  wakeResolve: () => void;
+}
+const PARALLEL_MEDIA_UPLOADS = 2;
+const RETRIES = 3;
+const LEASE_MS = 90_000;
+const FINALIZE_TIMEOUT_MS = 20_000;
+const LEASE_LOST = "swarm_publication_lease_lost";
+const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
+const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
+
+function validHex(value: string, length: number, name: string) {
+  if (!new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value)) throw new Error(name);
+  return value.replace(/^0x/, "").toLowerCase();
+}
+function versionKey(communityId: string, broadcastId: string, event: Pick<EventRow, "sequence" | "path">) {
+  return `live/${communityId}/broadcast/${broadcastId}/swarm-version/${String(event.sequence).padStart(8, "0")}/${event.path}`;
+}
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+function kindOf(path: string): EventRow["kind"] {
+  if (path === "live.m3u8") return "playlist";
+  if (path.endsWith(".m3u8")) return "master";
+  return "media";
+}
+function referenceHex(value: unknown): string {
+  if (typeof value === "string") return validHex(value, 64, "invalid_swarm_reference");
+  const row = value as { toHex?: () => string; reference?: unknown };
+  if (typeof row?.toHex === "function") return validHex(row.toHex(), 64, "invalid_swarm_reference");
+  return referenceHex(row?.reference);
+}
+async function sha256Hex(bytes: Uint8Array) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as unknown as BufferSource);
+  return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+function optionalString(value: unknown) {
+  return typeof value === "string" && value ? value : undefined;
+}
+function publicationRow(row: Record<string, unknown>): PublicationRow {
+  return {
+    communityId: String(row.community_id),
+    broadcastId: String(row.broadcast_id),
+    feedOwner: String(row.feed_owner),
+    feedTopic: String(row.feed_topic),
+    gatewayUrl: String(row.gateway_url),
+    nextSequence: Number(row.next_sequence),
+    leaseOwner: optionalString(row.lease_owner),
+    leaseExpiresAtMs: Number(row.lease_expires_at_ms),
+    finalSequence: row.final_sequence == null ? undefined : Number(row.final_sequence),
+    finalFeedIndex: optionalString(row.final_feed_index),
+    finalPayloadSha256: optionalString(row.final_payload_sha256),
+    finalConfirmedAtMs: row.final_confirmed_at_ms == null ? undefined : Number(row.final_confirmed_at_ms),
+    finalError: optionalString(row.final_error),
+  };
+}
+function eventRow(row: Record<string, unknown>): EventRow {
+  return {
+    communityId: String(row.community_id),
+    broadcastId: String(row.broadcast_id),
+    sequence: Number(row.sequence),
+    path: String(row.path),
+    kind: String(row.kind) as EventRow["kind"],
+    status: String(row.status) as EventRow["status"],
+    byteLength: Number(row.byte_length),
+    receivedAtMs: Number(row.received_at_ms),
+    attempts: Number(row.attempts),
+    reference: optionalString(row.reference),
+    feedIndex: optionalString(row.feed_index),
+    payloadSha256: optionalString(row.payload_sha256),
+    confirmedAtMs: row.confirmed_at_ms == null ? undefined : Number(row.confirmed_at_ms),
+    error: optionalString(row.error),
+  };
+}
+function playlistMediaPaths(text: string) {
+  const paths: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const map = /^\s*#EXT-X-MAP:URI="([^"]+)"/.exec(line);
+    const path = map?.[1] ?? (line.trim() && !line.trimStart().startsWith("#") ? line.trim() : undefined);
+    if (path && !paths.includes(path)) paths.push(path);
+  }
+  return paths;
+}
+function rewritePlaylist(text: string, referenceFor: (path: string) => string | undefined, gatewayUrl: string) {
+  const gateway = gatewayUrl.replace(/\/+$/, "");
+  const referenceUrl = (path: string) => {
+    const reference = referenceFor(path);
+    return reference ? `${gateway}/bzz/${reference}/` : undefined;
+  };
+  return text.split(/(\r?\n)/).map((part) => {
+    if (part === "\n" || part === "\r\n" || !part.trim()) return part;
+    const map = /^(\s*#EXT-X-MAP:URI=")([^"]+)(".*)$/.exec(part);
+    if (map) {
+      const url = referenceUrl(map[2]!);
+      if (!url) throw new Error(`swarm_reference_missing:${map[2]}`);
+      return map[1] + url + map[3];
+    }
+    if (!part.trimStart().startsWith("#")) {
+      const name = part.trim();
+      const url = referenceUrl(name);
+      if (!url) throw new Error(`swarm_reference_missing:${name}`);
+      return part.slice(0, part.indexOf(name)) + url;
+    }
+    return part;
+  }).join("");
+}
+
+export interface SwarmConfigEnvironment {
+  LIVE_SWARM_NODE_URL?: string;
+  LIVE_SWARM_GATEWAY_URL?: string;
+  LIVE_SWARM_POSTAGE_BATCH_ID?: string;
+  LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+}
+export function swarmConfiguration(env: SwarmConfigEnvironment): SwarmLiveConfig | null {
+  const nodeUrl = env.LIVE_SWARM_NODE_URL, gatewayUrl = env.LIVE_SWARM_GATEWAY_URL,
+    postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID, feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY;
+  if (!nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey) return null;
+  if (!nodeUrl || !gatewayUrl || !postageBatchId || !feedPrivateKey)
+    throw new Error("live_swarm_configuration_incomplete");
+  new URL(nodeUrl); new URL(gatewayUrl);
+  validHex(postageBatchId, 64, "invalid_swarm_batch");
+  validHex(feedPrivateKey, 64, "invalid_swarm_feed_key");
+  return { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey };
+}
+
+export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, config: SwarmLiveConfig): LiveMediaTransport {
+  const bee = new Bee(config.nodeUrl, { timeout: 20_000 });
+  const key = new PrivateKey(config.feedPrivateKey.replace(/^0x/, ""));
+  const owner = key.publicKey().address().toHex();
+  const runtimes = new Map<string, Runtime>();
+  const runtimeFor = (broadcast: LiveBroadcastView) => {
+    const id = `${broadcast.communityId}/${broadcast.id}`;
+    let runtime = runtimes.get(id);
+    if (!runtime) {
+      let wakeResolve!: () => void;
+      const wakePromise = new Promise<void>((resolve) => { wakeResolve = resolve; });
+      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve };
+      runtimes.set(id, runtime);
+    }
+    return runtime;
+  };
+  async function topicFor(broadcast: LiveBroadcastView) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`pirate-live/${broadcast.communityId}/${broadcast.id}`));
+    return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  }
+  async function publication(broadcast: LiveBroadcastView): Promise<PublicationRow> {
+    const row = await db.prepare(
+      `SELECT * FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    if (!row) throw new Error("swarm_publication_missing");
+    return publicationRow(row);
+  }
+  async function ensurePublication(broadcast: LiveBroadcastView): Promise<PublicationRow> {
+    const now = Date.now(), topic = await topicFor(broadcast), gatewayUrl = config.gatewayUrl.replace(/\/+$/, "");
+    await db.prepare(
+      `INSERT OR IGNORE INTO live_swarm_publications
+       (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,lease_expires_at_ms,created_at_ms,updated_at_ms)
+       VALUES (?,?,?,?,?,?,0,?,?)`,
+    ).bind(broadcast.communityId, broadcast.id, owner, topic, gatewayUrl, 1, now, now).run();
+    const row = await publication(broadcast);
+    if (row.feedOwner !== owner || row.feedTopic !== topic || row.gatewayUrl !== gatewayUrl)
+      throw new Error("swarm_transport_configuration_changed");
+    return row;
+  }
+  async function event(broadcast: LiveBroadcastView, sequence: number): Promise<EventRow | null> {
+    const row = await db.prepare(
+      `SELECT * FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+    ).bind(broadcast.communityId, broadcast.id, sequence).first<Record<string, unknown>>();
+    return row ? eventRow(row) : null;
+  }
+  async function events(broadcast: LiveBroadcastView): Promise<EventRow[]> {
+    const rows = await db.prepare(
+      `SELECT * FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>();
+    return rows.results.map(eventRow);
+  }
+  async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime) {
+    await ensurePublication(broadcast);
+    runtime.leaseOwner ??= crypto.randomUUID();
+    const now = Date.now(), result = await db.prepare(
+      `UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND (lease_owner=? OR lease_expires_at_ms<?)`,
+    ).bind(runtime.leaseOwner, now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner, now).run();
+    return result.meta.changes === 1;
+  }
+  async function hasLease(broadcast: LiveBroadcastView, runtime: Runtime) {
+    if (!runtime.leaseOwner) return false;
+    const row = await publication(broadcast);
+    return row.leaseOwner === runtime.leaseOwner && row.leaseExpiresAtMs > Date.now();
+  }
+  async function touchLease(broadcast: LiveBroadcastView, runtime: Runtime) {
+    if (!runtime.leaseOwner) return;
+    const now = Date.now();
+    await db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=?, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+    ).bind(now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner).run();
+  }
+  async function allocateSequence(broadcast: LiveBroadcastView) {
+    await ensurePublication(broadcast);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = await publication(broadcast), next = current.nextSequence + 1;
+      const result = await db.prepare(
+        `UPDATE live_swarm_publications SET next_sequence=?, updated_at_ms=?
+         WHERE community_id=? AND broadcast_id=? AND next_sequence=?`,
+      ).bind(next, Date.now(), broadcast.communityId, broadcast.id, current.nextSequence).run();
+      if (result.meta.changes === 1) return current.nextSequence;
+    }
+    throw new Error("swarm_publication_sequence_unavailable");
+  }
+  async function markUploading(broadcast: LiveBroadcastView, row: EventRow) {
+    await db.prepare(
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1, error=NULL
+       WHERE community_id=? AND broadcast_id=? AND sequence=? AND status IN ('pending','uploading')`,
+    ).bind(broadcast.communityId, broadcast.id, row.sequence).run();
+  }
+  async function finishEvent(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number, patch: {
+    status: EventRow["status"]; reference?: string; feedIndex?: string; payloadSha256?: string; error?: string;
+  }) {
+    if (!(await hasLease(broadcast, runtime))) return false;
+    await db.prepare(
+      `UPDATE live_swarm_publication_events SET status=?, reference=COALESCE(?,reference), feed_index=COALESCE(?,feed_index),
+       payload_sha256=COALESCE(?,payload_sha256), confirmed_at_ms=?, error=?
+       WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+    ).bind(
+      patch.status, patch.reference ?? null, patch.feedIndex ?? null, patch.payloadSha256 ?? null,
+      patch.status === "confirmed" || patch.status === "skipped" ? Date.now() : null, patch.error ?? null,
+      broadcast.communityId, broadcast.id, sequence,
+    ).run();
+    await touchLease(broadcast, runtime);
+    return true;
+  }
+  async function setPlaylistIntent(broadcast: LiveBroadcastView, sequence: number, feedIndex: string, payloadSha256: string) {
+    await db.prepare(
+      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?
+       WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+    ).bind(feedIndex, payloadSha256, broadcast.communityId, broadcast.id, sequence).run();
+  }
+  function writerFor(row: PublicationRow) {
+    return bee.feed.makeWriter(new Topic(row.feedTopic), key);
+  }
+  async function nextFeedIndex(writer: FeedWriter) {
+    try {
+      const latest = await writer.downloadPayload();
+      return latest.feedIndexNext ?? latest.feedIndex.next();
+    } catch (error) {
+      if ((error as { status?: number }).status === 404) return FeedIndex.fromBigInt(0n);
+      throw new Error("swarm_feed_index_unconfirmed");
+    }
+  }
+  async function payloadState(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
+    if (!indexHex || !expectedSha256) return "absent" as const;
+    try {
+      const result = await writer.downloadPayload({ index: new FeedIndex(indexHex) });
+      return await sha256Hex(result.payload.toUint8Array()) === expectedSha256 ? "match" as const : "conflict" as const;
+    } catch (error) {
+      if ((error as { status?: number }).status === 404) return "absent" as const;
+      return "inconclusive" as const;
+    }
+  }
+  async function payloadMatches(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
+    return (await payloadState(writer, indexHex, expectedSha256)) === "match";
+  }
+  async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    for (;;) {
+      if (!(await hasLease(broadcast, runtime))) return;
+      let current = await event(broadcast, row.sequence);
+      if (!current || current.status === "confirmed" || current.status === "failed") return;
+      if (current.status === "uploading") {
+        await db.prepare(
+          `UPDATE live_swarm_publication_events SET attempts=0 WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'`,
+        ).bind(broadcast.communityId, broadcast.id, current.sequence).run();
+        current = { ...current, attempts: 0 };
+      } else if (current.attempts >= RETRIES) return;
+      await markUploading(broadcast, current);
+      try {
+        const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
+        if (!object) throw new Error("swarm_versioned_media_missing");
+        const bytes = new Uint8Array(await object.arrayBuffer());
+        const uploaded = await bee.file.upload(
+          config.postageBatchId, bytes, current.path,
+          { contentType: current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream" },
+        );
+        await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
+        return;
+      } catch (error) {
+        const message = errorMessage(error);
+        if (message === LEASE_LOST) return;
+        const latest = await event(broadcast, row.sequence);
+        const failed = (latest?.attempts ?? RETRIES) >= RETRIES;
+        await finishEvent(broadcast, runtime, current.sequence, { status: failed ? "failed" : "pending", error: message });
+        if (failed || !(await hasLease(broadcast, runtime))) return;
+        await sleep(250 * (latest?.attempts ?? 1));
+      }
+    }
+  }
+  async function publishPlaylist(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    for (;;) {
+      if (!(await hasLease(broadcast, runtime))) return;
+      let current = await event(broadcast, row.sequence);
+      if (!current || current.status === "confirmed" || current.status === "failed") return;
+      if (current.status === "uploading") {
+        await db.prepare(
+          `UPDATE live_swarm_publication_events SET attempts=0 WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'`,
+        ).bind(broadcast.communityId, broadcast.id, current.sequence).run();
+        current = { ...current, attempts: 0 };
+      } else if (current.attempts >= RETRIES) return;
+      await markUploading(broadcast, current);
+      try {
+        if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
+        const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
+        if (!object) throw new Error("swarm_versioned_playlist_missing");
+        const original = new TextDecoder().decode(await object.arrayBuffer());
+        const rows = await events(broadcast);
+        const state = await publication(broadcast);
+        const rewritten = rewritePlaylist(original, (path) => {
+          const candidates = rows.filter((candidate) =>
+            candidate.kind === "media" && candidate.path === path && candidate.sequence < current.sequence && candidate.reference);
+          return candidates.at(-1)?.reference;
+        }, state.gatewayUrl);
+        const rewrittenBytes = new TextEncoder().encode(rewritten);
+        let playlistReference: string | undefined, payload = rewritten;
+        if (rewrittenBytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
+          const uploadedPlaylist = await bee.file.upload(
+            config.postageBatchId, rewrittenBytes, `playlist-${current.sequence}.m3u8`,
+            { contentType: "application/vnd.apple.mpegurl" },
+          );
+          playlistReference = referenceHex(uploadedPlaylist.reference);
+          payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference: playlistReference });
+        }
+        const payloadHash = await sha256Hex(new TextEncoder().encode(payload));
+        const writer = writerFor(state);
+        const index = current.feedIndex ? new FeedIndex(current.feedIndex) : await nextFeedIndex(writer);
+        const indexHex = index.toHex();
+        await setPlaylistIntent(broadcast, current.sequence, indexHex, payloadHash);
+        if (current.feedIndex) {
+          const existing = await payloadState(writer, indexHex, payloadHash);
+          if (existing === "match") {
+            if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
+            await finishEvent(broadcast, runtime, current.sequence, {
+              status: "confirmed", reference: playlistReference, feedIndex: indexHex, payloadSha256: payloadHash,
+            });
+            return;
+          }
+          if (existing === "conflict") throw new Error("swarm_feed_payload_conflict");
+          if (existing === "inconclusive") throw new Error("swarm_feed_payload_unconfirmed");
+        }
+        let uploadReference: string | undefined;
+        try {
+          const uploaded = await writer.uploadPayload(config.postageBatchId, payload, { index });
+          uploadReference = referenceHex(uploaded.reference);
+        } catch (error) {
+          const uncertain = await payloadState(writer, indexHex, payloadHash);
+          if (uncertain !== "match") throw error;
+        }
+        if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
+        await finishEvent(broadcast, runtime, current.sequence, {
+          status: "confirmed", reference: playlistReference ?? uploadReference, feedIndex: indexHex, payloadSha256: payloadHash,
+        });
+        return;
+      } catch (error) {
+        const message = errorMessage(error);
+        if (message === LEASE_LOST) return;
+        const latest = await event(broadcast, row.sequence);
+        const failed = (latest?.attempts ?? RETRIES) >= RETRIES;
+        await finishEvent(broadcast, runtime, current.sequence, { status: failed ? "failed" : "pending", error: message });
+        if (failed || !(await hasLease(broadcast, runtime))) return;
+        await sleep(250 * (latest?.attempts ?? 1));
+      }
+    }
+  }
+  async function playlistPlayable(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow, rows?: EventRow[]) {
+    if (runtime.playablePlaylists.has(row.sequence)) return true;
+    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, row));
+    if (!object) return false;
+    const original = new TextDecoder().decode(await object.arrayBuffer());
+    const allRows = rows ?? await events(broadcast);
+    const ready = playlistMediaPaths(original).every((path) => {
+      const candidates = allRows.filter((candidate) =>
+        candidate.kind === "media" && candidate.path === path && candidate.sequence < row.sequence);
+      const media = candidates.at(-1);
+      return media?.status === "confirmed" && !!media.reference;
+    });
+    if (ready) runtime.playablePlaylists.add(row.sequence);
+    return ready;
+  }
+  async function newestPlayablePlaylist(broadcast: LiveBroadcastView, runtime: Runtime) {
+    const rows = await events(broadcast);
+    const playlists = rows.filter((row) =>
+      row.kind === "playlist" && (row.status === "pending" || row.status === "uploading" || row.status === "confirmed"));
+    for (const row of [...playlists].reverse()) {
+      if (row.status === "confirmed" || await playlistPlayable(broadcast, runtime, row, rows)) return row;
+    }
+    return null;
+  }
+  async function skipPlaylistsBefore(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number) {
+    const rows = await events(broadcast);
+    for (const row of rows) {
+      if (row.kind !== "playlist" || row.sequence >= sequence) continue;
+      if ((row.status === "pending" || row.status === "uploading") && !runtime.feedQueued.has(row.sequence))
+        await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
+    }
+  }
+  async function actionableEvents(broadcast: LiveBroadcastView, runtime: Runtime) {
+    const rows = await db.prepare(
+      `SELECT * FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')
+       ORDER BY sequence LIMIT 100`,
+    ).bind(broadcast.communityId, broadcast.id).all<Record<string, unknown>>();
+    return rows.results.map(eventRow).filter((row) => !runtime.active.has(row.sequence) && !runtime.feedQueued.has(row.sequence));
+  }
+  function startMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    const active = publishMedia(broadcast, runtime, row).finally(() => {
+      runtime.active.delete(row.sequence);
+      runtime.workVersion++;
+    });
+    runtime.active.set(row.sequence, active);
+  }
+  function startPlaylist(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
+    runtime.feedQueued.add(row.sequence);
+    runtime.feedInFlight++;
+    runtime.feedChain = runtime.feedChain.then(async () => {
+      try {
+        await publishPlaylist(broadcast, runtime, row);
+      } finally {
+        runtime.feedQueued.delete(row.sequence);
+        runtime.feedInFlight--;
+        runtime.workVersion++;
+      }
+    });
+  }
+  async function pump(broadcast: LiveBroadcastView, runtime: Runtime) {
+    if (runtime.pumping) return;
+    runtime.pumping = true;
+    try {
+      if (!(await acquireLease(broadcast, runtime))) return;
+      for (;;) {
+        if (!(await hasLease(broadcast, runtime))) return;
+        const rows = await actionableEvents(broadcast, runtime);
+        const observedWork = runtime.workVersion;
+        let startedMedia = false;
+        for (const row of rows) {
+          if (row.kind === "master") {
+            await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
+            continue;
+          }
+          if (row.kind === "media" && runtime.active.size < PARALLEL_MEDIA_UPLOADS) {
+            startMedia(broadcast, runtime, row);
+            startedMedia = true;
+          }
+        }
+        const playlist = await newestPlayablePlaylist(broadcast, runtime);
+        let startedPlaylist = false;
+        if (playlist) {
+          await skipPlaylistsBefore(broadcast, runtime, playlist.sequence);
+          if (playlist.status !== "confirmed" && !runtime.feedQueued.has(playlist.sequence)) {
+            startPlaylist(broadcast, runtime, playlist);
+            startedPlaylist = true;
+          }
+        }
+        if (startedMedia || startedPlaylist || observedWork !== runtime.workVersion) continue;
+        if (runtime.active.size || runtime.feedInFlight) {
+          const waiting = [...runtime.active.values(), runtime.wakePromise];
+          if (runtime.feedInFlight) waiting.push(runtime.feedChain);
+          await Promise.race(waiting);
+          continue;
+        }
+        return;
+      }
+    } finally {
+      runtime.pumping = false;
+    }
+  }
+  async function waitForRuntime(runtime: Runtime) {
+    while (runtime.pumping || runtime.active.size || runtime.feedInFlight) {
+      await Promise.race([...runtime.active.values(), sleep(25)]);
+    }
+    await runtime.feedChain;
+  }
+  function summarize(rows: EventRow[], runtime: Runtime, state?: PublicationRow): LivePublicationView {
+    const failed = rows.filter((row) => row.status === "failed");
+    const confirmed = rows.filter((row) => row.status === "confirmed");
+    return {
+      mode: "swarm",
+      playback: "direct-gateway",
+      pendingFiles: rows.filter((row) => row.kind === "media" && row.status === "pending").length,
+      activeUploads: runtime.active.size,
+      pendingPlaylistUpdates: rows.filter((row) => row.kind === "playlist" && (row.status === "pending" || row.status === "uploading")).length,
+      confirmedFiles: rows.filter((row) => row.kind === "media" && row.status === "confirmed").length,
+      confirmedPlaylistUpdates: rows.filter((row) => row.kind === "playlist" && row.status === "confirmed").length,
+      confirmedBytes: confirmed.reduce((sum, row) => sum + row.byteLength, 0),
+      failedFiles: failed.length,
+      ...(state ? {
+        feedOwner: state.feedOwner,
+        feedTopic: state.feedTopic,
+        ...(state.finalSequence !== undefined ? { finalSequence: state.finalSequence } : {}),
+        ...(state.finalFeedIndex ? { finalFeedIndex: state.finalFeedIndex } : {}),
+        ...(state.finalPayloadSha256 ? { finalPayloadSha256: state.finalPayloadSha256 } : {}),
+        ...(state.finalConfirmedAtMs !== undefined ? { finalConfirmedAtMs: state.finalConfirmedAtMs } : {}),
+      } : {}),
+      ...(failed.at(-1)?.error ? { lastError: failed.at(-1)!.error! } : {}),
+    };
+  }
+  function wake(broadcast: LiveBroadcastView, runtime: Runtime) {
+    const resolve = runtime.wakeResolve;
+    runtime.wakePromise = new Promise<void>((next) => { runtime.wakeResolve = next; });
+    resolve();
+    if (!runtime.pumping) void pump(broadcast, runtime).catch(() => undefined);
+  }
+  async function downloadPlaylist(broadcast: LiveBroadcastView) {
+    const state = await ensurePublication(broadcast);
+    try {
+      const reader = bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address());
+      const result = await reader.downloadPayload();
+      const payload = result.payload.toUint8Array();
+      try {
+        const decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
+        if (decoded.schema === PLAYLIST_REFERENCE_SCHEMA && decoded.reference) {
+          const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
+          const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`);
+          if (response.ok) return new Uint8Array(await response.arrayBuffer());
+        }
+      } catch {
+        // A short playlist is carried directly as the feed payload.
+      }
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+  async function expectedRewrittenPlaylist(broadcast: LiveBroadcastView, final: EventRow) {
+    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, final));
+    if (!object) throw new Error("swarm_versioned_playlist_missing");
+    const original = new TextDecoder().decode(await object.arrayBuffer());
+    if (!original.includes("#EXT-X-ENDLIST")) throw new CommunityError("live_closing_playlist_unconfirmed", 503);
+    const rows = await events(broadcast), state = await publication(broadcast);
+    return new TextEncoder().encode(rewritePlaylist(original, (path) => {
+      const candidates = rows.filter((candidate) =>
+        candidate.kind === "media" && candidate.path === path && candidate.sequence < final.sequence && candidate.reference);
+      return candidates.at(-1)?.reference;
+    }, state.gatewayUrl));
+  }
+  async function latestPlaylist(broadcast: LiveBroadcastView) {
+    const row = await db.prepare(
+      `SELECT * FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    return row ? eventRow(row) : null;
+  }
+  async function playlistReceipt(row: EventRow, runtime: Runtime): Promise<LivePublicationJournalEvent["playlist"]> {
+    const cached = runtime.playlistReceipts.get(row.sequence);
+    if (cached) return cached;
+    const object = await bucket.get(versionKey(row.communityId, row.broadcastId, row));
+    if (!object) return undefined;
+    const text = new TextDecoder().decode(await object.arrayBuffer());
+    const numbers = playlistMediaPaths(text)
+      .map((path) => /^segment-(\d+)\.m4s$/.exec(path)?.[1])
+      .filter((value): value is string => !!value)
+      .map(Number)
+      .sort((a, b) => a - b);
+    const segmentDurations: { segment: number; durationSeconds: number }[] = [];
+    let durationSeconds: number | undefined;
+    for (const line of text.split(/\r?\n/)) {
+      const duration = /^#EXTINF:([0-9.]+)/.exec(line.trim())?.[1];
+      if (duration !== undefined) durationSeconds = Number(duration);
+      const segment = /^segment-(\d+)\.m4s$/.exec(line.trim())?.[1];
+      if (segment && durationSeconds !== undefined && Number.isFinite(durationSeconds)) {
+        segmentDurations.push({ segment: Number(segment), durationSeconds });
+        durationSeconds = undefined;
+      }
+    }
+    let highest = 0;
+    for (const value of numbers) {
+      if (value !== highest + 1) break;
+      highest = value;
+    }
+    const receipt = {
+      mediaSegmentCount: numbers.length,
+      highestContiguousMediaSegment: highest,
+      closing: text.includes("#EXT-X-ENDLIST"),
+      segmentDurations,
+    };
+    runtime.playlistReceipts.set(row.sequence, receipt);
+    return receipt;
+  }
+  return {
+    mode: "swarm",
+    playback: "direct-gateway",
+    async accept(input) {
+      const runtime = runtimeFor(input.broadcast);
+      await ensurePublication(input.broadcast);
+      const sequence = await allocateSequence(input.broadcast);
+      const ingestSha256 = await sha256Hex(input.bytes);
+      if (input.captureCompletedAtMs) runtime.captureCompletedAtMs.set(sequence, input.captureCompletedAtMs);
+      runtime.ingestSha256.set(sequence, ingestSha256);
+      const row: EventRow = {
+        communityId: input.broadcast.communityId,
+        broadcastId: input.broadcast.id,
+        sequence,
+        path: input.path,
+        kind: kindOf(input.path),
+        status: "pending",
+        byteLength: input.bytes.byteLength,
+        receivedAtMs: Date.now(),
+        attempts: 0,
+      };
+      await bucket.put(versionKey(input.broadcast.communityId, input.broadcast.id, row), input.bytes, {
+        httpMetadata: { contentType: input.contentType },
+        customMetadata: {
+          ingestsha256: ingestSha256,
+          ...(input.captureCompletedAtMs ? { capturecompletedatms: String(input.captureCompletedAtMs) } : {}),
+        },
+      });
+      await db.prepare(
+        `INSERT INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts)
+         VALUES (?,?,?,?,?,?,?,?,0)`,
+      ).bind(row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status, row.byteLength, row.receivedAtMs).run();
+      wake(input.broadcast, runtime);
+    },
+    async readPlaylist(broadcast) {
+      return downloadPlaylist(broadcast);
+    },
+    async readMedia(broadcast, path) {
+      const rows = await events(broadcast);
+      const row = [...rows].reverse().find((event) => event.kind === "media" && event.path === path && event.reference);
+      if (!row?.reference) return null;
+      try {
+        const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`);
+        if (!response.ok) return null;
+        return new Uint8Array(await response.arrayBuffer());
+      } catch {
+        return null;
+      }
+    },
+    async status(broadcast) {
+      const runtime = runtimeFor(broadcast);
+      const state = await ensurePublication(broadcast);
+      return summarize(await events(broadcast), runtime, state);
+    },
+    async journal(broadcast) {
+      const runtime = runtimeFor(broadcast);
+      const state = await ensurePublication(broadcast);
+      const rows = await events(broadcast);
+      const storedMetadata = async (row: EventRow) => {
+        const memoryCapture = runtime.captureCompletedAtMs.get(row.sequence), memoryDigest = runtime.ingestSha256.get(row.sequence);
+        if (memoryCapture && memoryDigest) return { captureCompletedAtMs: memoryCapture, ingestSha256: memoryDigest };
+        const object = await bucket.head(versionKey(row.communityId, row.broadcastId, row)).catch(() => null);
+        const entries = Object.entries(object?.customMetadata ?? {}).map(([key, value]) => [key.toLowerCase(), value]);
+        const meta = Object.fromEntries(entries) as Record<string, string>;
+        const capture = Number(meta.capturecompletedatms);
+        return {
+          captureCompletedAtMs: memoryCapture ?? (Number.isSafeInteger(capture) && capture > 0 ? capture : undefined),
+          ingestSha256: memoryDigest ?? (meta.ingestsha256 || undefined),
+        };
+      };
+      return {
+        mode: "swarm" as const,
+        playback: "direct-gateway" as const,
+        gatewayUrl: state.gatewayUrl,
+        feedOwner: state.feedOwner,
+        feedTopic: state.feedTopic,
+        events: await Promise.all(rows.map(async (row) => ({
+          sequence: row.sequence,
+          path: row.path,
+          kind: row.kind,
+          status: row.status,
+          byteLength: row.byteLength,
+          ...await storedMetadata(row),
+          receivedAtMs: row.receivedAtMs,
+          serviceReceivedAtMs: row.receivedAtMs,
+          ...(row.confirmedAtMs ? { confirmedAtMs: row.confirmedAtMs, nodeAcknowledgedAtMs: row.confirmedAtMs } : {}),
+          attempts: row.attempts,
+          ...(row.reference ? { reference: row.reference } : {}),
+          ...(row.feedIndex ? { feedIndex: row.feedIndex } : {}),
+          ...(row.payloadSha256 ? { payloadSha256: row.payloadSha256 } : {}),
+          ...(row.error ? { error: row.error } : {}),
+          ...(row.kind === "playlist" ? { playlist: await playlistReceipt(row, runtime) } : {}),
+        }))),
+      };
+    },
+    async drain(broadcast) {
+      const runtime = runtimeFor(broadcast);
+      await pump(broadcast, runtime);
+      await waitForRuntime(runtime);
+    },
+    async finalize(broadcast) {
+      const runtime = runtimeFor(broadcast);
+      const deadline = Date.now() + FINALIZE_TIMEOUT_MS;
+      let retried = false;
+      for (;;) {
+        await pump(broadcast, runtime);
+        await waitForRuntime(runtime);
+        const final = await latestPlaylist(broadcast);
+        if (!final) throw new CommunityError("live_final_playlist_unconfirmed", 503);
+        const state = await publication(broadcast);
+        if (final.status === "confirmed") {
+          const writer = writerFor(state);
+          if (!(await payloadMatches(writer, final.feedIndex, final.payloadSha256)))
+            throw new CommunityError("live_final_playlist_unconfirmed", 503);
+          const actualPlaylist = await downloadPlaylist(broadcast);
+          const expectedPlaylist = await expectedRewrittenPlaylist(broadcast, final);
+          if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
+            throw new CommunityError("live_final_playlist_unconfirmed", 503);
+          await db.prepare(
+            `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?, final_confirmed_at_ms=?, final_error=NULL, updated_at_ms=?
+             WHERE community_id=? AND broadcast_id=?`,
+          ).bind(final.sequence, final.feedIndex ?? null, final.payloadSha256 ?? null, Date.now(), Date.now(), broadcast.communityId, broadcast.id).run();
+          return;
+        }
+        if (final.status === "failed") {
+          if (!retried) {
+            retried = true;
+            await db.prepare(
+              `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+               WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+            ).bind(broadcast.communityId, broadcast.id, final.sequence).run();
+          } else {
+            await db.prepare(
+              `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+            ).bind(final.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id).run();
+            throw new CommunityError("live_final_playlist_unconfirmed", 503);
+          }
+        }
+        if (Date.now() >= deadline) throw new CommunityError("live_final_playlist_unconfirmed", 503);
+        await sleep(250);
+      }
+    },
+  };
+}
+
+type SwarmEnvironment = SwarmConfigEnvironment & {
+  DB: D1Database;
+  MEDIA: R2Bucket;
+};
+const transports = new WeakMap<D1Database, { key: string; transport: LiveMediaTransport }>();
+/** Select the configured Swarm transport once per service isolate. Missing
+ * settings intentionally preserve the local service-object regression mode. */
+export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
+  const config = swarmConfiguration(env);
+  if (!config) return null;
+  const key = JSON.stringify(config);
+  const existing = transports.get(env.DB);
+  if (existing?.key === key) return existing.transport;
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config);
+  transports.set(env.DB, { key, transport });
+  return transport;
+}

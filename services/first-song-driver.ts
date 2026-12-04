@@ -59,6 +59,7 @@ export interface FirstSongDriverPorts {
   /** Controller-signed owner authorization; required under the unregistered owner policy. */
   ownerAuthorization?: unknown;
   ownerVerification?: OwnerVerification;
+  liveTransport?: import("./community-live-transport.ts").LiveMediaTransport;
   catalog?: CatalogPublicationPorts;
   clock?: import("../packages/community/publication.ts").PublicationClock;
 }

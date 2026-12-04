@@ -8,6 +8,7 @@
   },
   "scripts": {
     "acceptance": "node harness/acceptance.ts",
+    "demo:live": "npm run build:live --prefix apps/web && node harness/live-demo.ts",
     "test": "node --test --test-concurrency=2 test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test && forge test --offline && npm run acceptance",
@@ -25,6 +26,7 @@
     "@aws-sdk/lib-storage": "3.1148.0",
     "@aws-sdk/s3-presigned-post": "3.1148.0",
     "@aws-sdk/s3-request-presigner": "3.1148.0",
+    "@ethersphere/bee-js": "13.2.0",
     "@infisical/sdk": "5.0.2",
     "@mysten/sui": "2.39.0",
     "effect": "4.1.2",

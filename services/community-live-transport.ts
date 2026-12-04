@@ -1,0 +1,66 @@
+import type { LiveBroadcastView, LivePublicationView } from "../packages/community/live.ts";
+
+export interface LiveTransportUpload {
+  readonly broadcast: LiveBroadcastView;
+  readonly path: string;
+  readonly bytes: Uint8Array;
+  readonly contentType: string;
+  /** Browser clock time when this finished media object became available for upload. */
+  readonly captureCompletedAtMs?: number;
+}
+export interface LivePublicationJournalEvent {
+  readonly sequence: number;
+  readonly path: string;
+  readonly kind: "media" | "playlist" | "master";
+  readonly status: "pending" | "uploading" | "confirmed" | "failed" | "skipped";
+  readonly byteLength: number;
+  readonly captureCompletedAtMs?: number;
+  readonly ingestSha256?: string;
+  readonly receivedAtMs: number;
+  readonly serviceReceivedAtMs: number;
+  readonly confirmedAtMs?: number;
+  readonly nodeAcknowledgedAtMs?: number;
+  readonly attempts: number;
+  readonly reference?: string;
+  readonly feedIndex?: string;
+  readonly payloadSha256?: string;
+  readonly error?: string;
+  readonly playlist?: {
+    readonly mediaSegmentCount: number;
+    readonly highestContiguousMediaSegment: number;
+    readonly closing: boolean;
+    readonly segmentDurations: readonly { readonly segment: number; readonly durationSeconds: number }[];
+  };
+}
+export interface LivePublicationJournal {
+  readonly mode: "swarm";
+  readonly playback: "direct-gateway";
+  readonly gatewayUrl: string;
+  readonly feedOwner: string;
+  readonly feedTopic: string;
+  readonly events: readonly LivePublicationJournalEvent[];
+}
+export interface LiveMediaTransport {
+  readonly mode: "swarm";
+  readonly playback: "direct-gateway";
+  accept(input: LiveTransportUpload): Promise<void>;
+  readPlaylist(broadcast: LiveBroadcastView): Promise<Uint8Array | null>;
+  readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
+  status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
+  journal?(broadcast: LiveBroadcastView): Promise<LivePublicationJournal>;
+  drain(broadcast: LiveBroadcastView): Promise<void>;
+  finalize(broadcast: LiveBroadcastView): Promise<void>;
+}
+export function localPublication(): LivePublicationView {
+  return {
+    mode: "local-service",
+    playback: "service",
+    pendingFiles: 0,
+    activeUploads: 0,
+    pendingPlaylistUpdates: 0,
+    confirmedFiles: 0,
+    confirmedPlaylistUpdates: 0,
+    confirmedBytes: 0,
+    failedFiles: 0,
+  };
+}

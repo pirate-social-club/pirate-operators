@@ -1,4 +1,4 @@
-import { onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -14,6 +14,9 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
+import { liveClient } from "./live-client.ts";
+import { LiveBroadcastFlow } from "./live-broadcast.tsx";
+import { startLiveCapture } from "./live-capture.ts";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
@@ -264,6 +267,24 @@ function CommunityHostView(
       />
     ),
   };
+  const [liveOpen, setLiveOpen] = createSignal(false);
+  const livePorts = () => ({
+    openPreview: (options?: { facingMode?: "user" | "environment" }) =>
+      navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: options?.facingMode ?? "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
+        },
+        audio: true,
+      }),
+    ...liveClient(() => {
+      owner.assert();
+      return owner.current.session.csrf;
+    }),
+    startCapture: startLiveCapture,
+  });
   const close = (open: boolean) => {
     const current = lease.active();
     if (!open) lease.close();
@@ -271,6 +292,20 @@ function CommunityHostView(
   };
   return (
     <>
+      <Show
+        when={liveOpen()}
+        fallback={
+          <>
+            <div class="mb-4 flex justify-end">
+              <Button
+                disabled={!capability().allowed}
+                onClick={() => setLiveOpen(true)}
+                type="button"
+                variant="outline"
+              >
+                Live
+              </Button>
+            </div>
       <CommunityPostComposer
         open={props.open}
         onOpenChange={close}
@@ -291,43 +326,55 @@ function CommunityHostView(
           if (current) props.onOpenChange(false);
         }}
       />
-      <FormNote>
-        Text, images, collaborator splits and public video posting are
-        unavailable here.
-      </FormNote>
-      <Show
-        when={
-          r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
+          </>
         }
       >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            const id = r.record()?.submissionId;
-            if (id) void r.resume(id).catch(() => {});
-          }}
-        >
-          Check and resume
-        </Button>
+        <LiveBroadcastFlow
+          onClose={() => setLiveOpen(false)}
+          ports={livePorts()}
+        />
       </Show>
-      <Show
-        when={
-          r.record()?.job &&
-          ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-          !r.record()?.pending &&
-          capability().allowed
-        }
-      >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            void r.closeSaved().catch(() => {});
-          }}
-        >
-          Start another release
-        </Button>
+      <Show when={!liveOpen()}>
+        <>
+          <FormNote>
+            Text, images, collaborator splits and public video posting are
+            unavailable here.
+          </FormNote>
+          <Show
+            when={
+              r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                const id = r.record()?.submissionId;
+                if (id) void r.resume(id).catch(() => {});
+              }}
+            >
+              Check and resume
+            </Button>
+          </Show>
+          <Show
+            when={
+              r.record()?.job &&
+              ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
+              !r.record()?.pending &&
+              capability().allowed
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                void r.closeSaved().catch(() => {});
+              }}
+            >
+              Start another release
+            </Button>
+          </Show>
+        </>
       </Show>
     </>
   );

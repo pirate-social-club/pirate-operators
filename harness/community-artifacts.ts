@@ -149,7 +149,7 @@ export async function buildCommunityArtifacts(options: CommunityArtifactOptions)
     ...migrations.map((name) => `apps/community-wizard/infra/migrations/${name}`),
     "harness/community-artifacts.ts", "harness/package-migrations.ts",
     "package.json", "package-lock.json",
-  ].filter((name) => !name.includes("node_modules/"));
+  ].filter((name) => !name.includes("node_modules/") && !name.startsWith("(disabled):"));
   const sourcePaths = [...new Set(inputs.map((name) =>
     inside(root, resolve(root, name))))].sort();
   const sourceHashes = Object.fromEntries(await Promise.all(sourcePaths.map(

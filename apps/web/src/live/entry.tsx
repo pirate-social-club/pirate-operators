@@ -29,6 +29,7 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionOwner } from "./learning-action-owner.ts";
 import { StudyLoading } from "../study/screen.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
+import { LiveWatchPage } from "../media/live-watch.tsx";
 import { LiveRewardWallet } from "./rewards.tsx";
 import { LiveRewardOperator } from "./reward-operator.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -83,6 +84,12 @@ const mossWallet: KaraokeWallet = {
   },
 };
 export function App(props: { integrations?: ShellIntegrations } = {}) {
+  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
+  if (slug) return <LiveWatchPage slug={slug} onBack={() => location.assign("/#/")} />;
+  return <CommunityPage integrations={props.integrations} />;
+}
+
+function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const walletPage = ["/wallet", "/verify/very", "/operator/rewards"].includes(
     location.pathname,
   );
@@ -119,6 +126,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     initialPractice.kind !== "none" && initialDance.kind === "none",
   );
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
+  const [liveWatchPostId, setLiveWatchPostId] = createSignal<string | undefined>();
   const [historyGeneration, setHistoryGeneration] = createSignal(0);
   // True while sign-in is settling its permission. The wallet pages and the
   // practice buttons wait, so nothing mounts with the first of two sessions.
@@ -147,6 +155,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     },
   );
   onCleanup(() => { sessionRead++; danceAuthority.dispose(); });
+  createEffect(
+    () => ({ hash: fragment(), currentFeed: feed() }),
+    ({ hash, currentFeed }) => {
+      const postId = hash.startsWith("#song-") ? hash.slice(6) : "";
+      if (
+        /^0x[0-9a-f]{64}$/.test(postId) &&
+        currentFeed &&
+        !currentFeed.posts.some((post) => post.manifest.postId === postId)
+      ) {
+        setLiveWatchPostId(postId);
+        return;
+      }
+      setLiveWatchPostId(undefined);
+    },
+  );
   const learningRoute = createMemo(() => {
     const study = studying(),
       sing = singing();
@@ -845,7 +868,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       signedIn={!!session()}
       ready={!!boot()}
       busy={busy() || settling()}
-      canSignIn={capabilities()?.signIn === true}
+      canSignIn={capabilities()?.signIn === true && !liveWatchPostId()}
       accountSeed={session()?.mossAddress}
       composing={view() === "publish" && !!session() && session()?.publisher === true}
       onSignIn={() => void run(signIn)}
@@ -1088,6 +1111,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             />
           )}
         </MountedCommunityProfiles>
+      </Show>
+      <Show when={liveWatchPostId()}>
+        {(postId) => (
+          <LiveWatchPage
+            postId={postId()}
+            onBack={() => location.assign("/#/")}
+          />
+        )}
       </Show>
     </CommunityAppShell>
   );

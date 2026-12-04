@@ -22,7 +22,20 @@ export function projectSongPosts(
   const profiles = new Map(rows.map((row) => [row.authorId, row]));
   // An ambiguous projection is not an authoritative public identity.
   const unambiguous = profiles.size === rows.length;
-  return feed.posts.map((song): CommunityPost => {
+  const livePosts = (feed.livePosts ?? []).map((live): CommunityPost => ({
+    id: live.postId,
+    kind: "video",
+    title: live.title,
+    body: live.title,
+    live,
+    technicalAuthorId: live.authorId,
+    authorHandle: "Community live",
+    publishedAt: new Date(live.startedAtMs).toISOString(),
+    readPlayback: async () => {
+      throw new Error("Live posts open their watch page");
+    },
+  }));
+  const songPosts = feed.posts.map((song): CommunityPost => {
     const profile = unambiguous
       ? profiles.get(song.manifest.authorId)
       : undefined;
@@ -43,6 +56,7 @@ export function projectSongPosts(
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
+  return [...livePosts, ...songPosts];
 }
 
 export function songLibrary(input: {

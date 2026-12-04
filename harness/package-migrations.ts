@@ -6,6 +6,7 @@ export const PUBLICATION_CONSENT_MIGRATION = "0020_publication_consent.sql";
 export const PUBLICATION_INSTALLED_MIGRATION =
   "0021_publication_installed_selection.sql";
 export const COMMUNITY_MEDIA_MIGRATION = "0015_community_media.sql";
+export const LIVE_SWARM_PUBLICATION_MIGRATION = "0023_live_swarm_publication.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
@@ -32,6 +33,8 @@ export function communityMigrations(
     dance?: boolean;
     /** Fresh private stores, independent of V4 login/public result authority. */
     privateDance?: boolean;
+    /** Service-side Swarm publication state; only profiles configuring that transport need it. */
+    liveSwarm?: boolean;
   },
 ) {
   insist(
@@ -81,6 +84,7 @@ export function communityMigrations(
         selected.privateDance,
     )
     .filter((p) => p !== DANCE_PRIVATE_MIGRATION || selected.privateDance)
+    .filter((p) => p !== LIVE_SWARM_PUBLICATION_MIGRATION || selected.liveSwarm)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,
