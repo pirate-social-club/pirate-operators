@@ -74,13 +74,22 @@ const verification = (): VerificationIntent => ({
   launch_url: "https://verify.example/fixture",
 });
 const data: RewardsData = {
-  wallet: async () => ({
-    ...view,
-    balanceAtomic: localStorage.getItem("fixture_paid")
-      ? "23204550198600016"
-      : view.balanceAtomic,
-    address: localStorage.getItem("fixture_account") ?? view.address,
-  }),
+  wallet: async () => {
+    // fixture_hold_wallet holds the next read open until releaseWalletRead().
+    if (localStorage.getItem("fixture_hold_wallet")) {
+      localStorage.removeItem("fixture_hold_wallet");
+      await new Promise<void>((resolve) =>
+        Object.assign(window, { releaseWalletRead: resolve }),
+      );
+    }
+    return {
+      ...view,
+      balanceAtomic: localStorage.getItem("fixture_paid")
+        ? "23204550198600016"
+        : view.balanceAtomic,
+      address: localStorage.getItem("fixture_account") ?? view.address,
+    };
+  },
   credits: async () => [credit()],
   claim: async () => {
     increment("fixture_claims");

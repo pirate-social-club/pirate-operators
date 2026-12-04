@@ -209,6 +209,79 @@ test("changed account closes old Receive and reloads before showing the next ide
   ).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+test("account change landing under an open Receive removes the old address and actions before the reload", async ({
+  page,
+}) => {
+  const errors = await fixture(page);
+  const oldAddress = "0x" + "11".repeat(20);
+  // The old document's last screen, recorded at pagehide and read back after
+  // the reload.
+  await page.evaluate(() => {
+    addEventListener(
+      "pagehide",
+      () =>
+        sessionStorage.setItem(
+          "wallet_at_pagehide",
+          JSON.stringify({
+            text: document.body.innerText,
+            buttons: [...document.querySelectorAll("button")].map(
+              (button) =>
+                button.getAttribute("aria-label") ??
+                button.textContent?.trim() ??
+                "",
+            ),
+          }),
+        ),
+      { once: true },
+    );
+    localStorage.setItem("fixture_hold_wallet", "true");
+    localStorage.setItem("fixture_account", "0x" + "22".repeat(20));
+  });
+  // Receive opens while the refresh is still reading the next account.
+  await page
+    .getByRole("button", { name: "Refresh balances", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Receive", exact: true }).click();
+  await expect(
+    page
+      .getByRole("dialog", { name: "Receive" })
+      .getByText(oldAddress, { exact: true }),
+  ).toBeVisible();
+  await page.evaluate(() =>
+    (window as unknown as { releaseWalletRead(): void }).releaseWalletRead(),
+  );
+  const read = () =>
+    page.evaluate(() => sessionStorage.getItem("wallet_at_pagehide"));
+  await expect.poll(() => read().catch(() => null)).not.toBeNull();
+  const unloaded = JSON.parse((await read())!) as {
+    text: string;
+    buttons: string[];
+  };
+  expect(unloaded.text).not.toContain(oldAddress);
+  for (const name of ["Receive", "Send", "Refresh balances"])
+    expect(unloaded.buttons).not.toContain(name);
+  expect(errors).toEqual([]);
+});
+test("same-account refresh updates the balance on the same hub", async ({
+  page,
+}) => {
+  const errors = await fixture(page);
+  const total = page.getByText("Total balance", { exact: true }).locator("..");
+  await expect(total).toContainText("$0.03");
+  const card = await total.elementHandle();
+  await page.evaluate(() => localStorage.setItem("fixture_paid", "true"));
+  await page
+    .getByRole("button", { name: "Refresh balances", exact: true })
+    .click();
+  // 23204550198600016 atomic units at 18 decimals.
+  await expect(total).toContainText("$0.023204550198600016");
+  // The figure changed inside the card shown before the refresh.
+  expect(await card!.evaluate((node) => node.isConnected)).toBe(true);
+  expect(await card!.evaluate((node) => node.textContent)).toContain(
+    "$0.023204550198600016",
+  );
+  expect(errors).toEqual([]);
+});
 test("late clipboard completion cannot mark another identity as copied", async ({
   page,
 }) => {
