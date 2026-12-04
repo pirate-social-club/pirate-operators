@@ -27,8 +27,36 @@ export interface PublicIpfsCache {
     maximum: number,
   ): Promise<Uint8Array<ArrayBuffer> | undefined>;
   write(uri: string, digest: Hex, bytes: Uint8Array): Promise<void>;
+  /** Names where a hit came from in returned evidence. */
+  readonly label?: string;
 }
 const transport: IpfsTransport = (request) => fetch(request);
+/** Public bytes held for the life of one warm isolate or process, keyed by the
+ * IPFS URI and expected digest, least recently used first out. Only bytes that
+ * fetchPublicIpfs verified are written, and it re-verifies length, digest and
+ * root CID on every hit. Nothing here stands in for a chain read. */
+export function memoryIpfsCache(bound: { entries: number; bytes: number }): PublicIpfsCache {
+  const entries = new Map<string, Uint8Array<ArrayBuffer>>();
+  let held = 0;
+  const key = (uri: string, digest: Hex) => `${uri}\n${digest}`;
+  const drop = (k: string) => { held -= entries.get(k)?.length ?? 0; entries.delete(k); };
+  return {
+    label: "memory:verified-public-content",
+    async read(uri, digest, maximum) {
+      const k = key(uri, digest), bytes = entries.get(k);
+      if (!bytes || bytes.length > maximum) return undefined;
+      entries.delete(k); entries.set(k, bytes);
+      return bytes.slice();
+    },
+    async write(uri, digest, bytes) {
+      const k = key(uri, digest);
+      drop(k);
+      if (bytes.length > bound.bytes) return;
+      entries.set(k, Uint8Array.from(bytes)); held += bytes.length;
+      while (entries.size > bound.entries || held > bound.bytes) drop(entries.keys().next().value!);
+    },
+  };
+}
 // Both paths returned the pinned configuration's exact public bytes. Gateway
 // availability depends on the caller's network; CID and digest checks apply to
 // every path. Final acceptance also checks retrieval through another provider.
@@ -121,7 +149,7 @@ export async function fetchPublicIpfs(
       const bytes = await cache.read(uri, expectedSha256, maximum);
       if (bytes) {
         await verify(bytes);
-        return { bytes, gateway: "r2:verified-public-content" };
+        return { bytes, gateway: cache.label ?? "r2:verified-public-content" };
       }
     } catch {
       // Corrupt, missing or unavailable cached content is never readiness proof.

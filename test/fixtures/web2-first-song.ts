@@ -987,6 +987,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
       application: { env, deployment, fetch: call, configuration: c.current, db: community.db },
+      /** The local chain and gateway behind the application. */
+      chain: c,
       close,
       login,
       publish,

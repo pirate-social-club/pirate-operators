@@ -68,6 +68,7 @@ import type {
   CommunitySessionView,
 } from "../packages/community/application-api.ts";
 import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
+import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { readCommunityDeploymentProfile, communityIpfsTransport, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { firstSong } from "./first-song-profile.ts";
 import { learningPolicyPage } from "./learning-policy-pages.ts";
@@ -227,6 +228,9 @@ export function communityPrivateDanceDefaults(env: CommunityEnv) {
 function deploymentProfile(env:CommunityEnv) {
   return env.COMMUNITY_DEPLOYMENT_PROFILE_JSON ? readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON) : firstSong;
 }
+/** Verified public configuration documents for this warm isolate only; chain
+ * reads and stored-row checks stay per request. */
+const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
@@ -244,8 +248,8 @@ function dependencies(
     if (isWeb2Deployment(deployment)) {
       const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
         policy={now: () => BigInt(Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds)};
-      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,origin:deployment.origin})
-        : await readWeb2Community(client,profile,policy,transport);
+      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,cache:configurationBytes,origin:deployment.origin})
+        : await readWeb2Community(client,profile,policy,transport,configurationBytes);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
       return [...read.history];
     }

@@ -7,6 +7,7 @@ import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
+import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { authenticatedManagedRegistration, managedDigest, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
@@ -15,6 +16,9 @@ import { canonicalCommunityClient } from "../packages/recognition/canonical-tran
 import { sharedRecognitionRuntime, type RecognitionWake } from "./shared-recognition-runtime.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import type { Hex } from "viem";
+
+/** Verified public configuration documents for this warm isolate only. */
+const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 
 /** Reads genuine original registration, current canonical config and pinned Posts
  * code. An admission hash alone is never independent external evidence. */
@@ -32,7 +36,7 @@ export async function readPinnedManagedCommunity(input: ManagedPublishingRegistr
   const observed = await observeWeb2Registration(client, original);
   insist(observed.status === "consumed", "managed_registration_not_safe", 503);
   const read = await readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-    maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d));
+    maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes);
   insist(read.eligibility.status === "available", "managed_canonical_unavailable", 503);
   const c = read.config, s = r.scope;
   insist(c.chainId === 6343 && c.installationId === s.installationId && c.communityId === s.communityId &&
