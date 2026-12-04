@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import { CommunityError } from "../packages/community/common.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
-import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
+import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recognition/canonical-intent.ts";
 import { canonicalCommunityClient, type CanonicalClientInputs } from "../packages/recognition/canonical-transport.ts";
 import { recognitionFailureEvent, type RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
 import type { SharedRecognitionEnv } from "../services/shared-recognition-configuration.ts";
@@ -45,7 +45,7 @@ function deadlineClock(events: string[]) {
 }
 const identifies = (request: Request) => new URL(request.url).hostname.startsWith("identify-");
 /** Runs around the community's actual owner-budget authorization port. */
-function aroundAuthorization(f: ReservationFixture, around: (operationId: string, actual: () => Promise<void>) => Promise<void>) {
+function aroundAuthorization(f: ReservationFixture, around: (operationId: string, actual: () => Promise<RecognitionWindow>) => Promise<RecognitionWindow>) {
   for (const [id, ports] of f.communities) {
     const actual = ports as CanonicalIntentPorts;
     f.communities.set(id, { ...actual, authorizeRecognition: (operationId, request) => around(operationId, () => actual.authorizeRecognition(operationId, request)) });
@@ -69,8 +69,9 @@ test("a host authorization longer than the deadline still sends the original ide
   try {
     aroundAuthorization(f, async (operationId, actual) => {
       events.push(`authorize:${operationId}`);
-      await actual();
+      const window = await actual();
       clock.advance(DEADLINE_MS + 1_000);
+      return window;
     });
     const song = await submit(f);
     assert.equal((await drive(f, song.jobId)).phase, "published");
@@ -110,7 +111,7 @@ test("a refused host authorization sends nothing, leaves the reservation queued,
     aroundAuthorization(f, async (_operationId, actual) => {
       if (!refused) { refused = true; throw new CommunityError("owner_budget_window_not_current", 409); }
       retried ??= await leftBehind(f, sends);
-      await actual();
+      return actual();
     });
     const song = await submit(f);
     assert.equal((await drive(f, song.jobId)).phase, "published");
@@ -155,8 +156,9 @@ test("a community read that fails at the final freshness check sends nothing, an
         },
         authorizeRecognition: async (operationId, request) => {
           if (failed) retried ??= await leftBehind(f, sends);
-          await actual.authorizeRecognition(operationId, request);
+          const window = await actual.authorizeRecognition(operationId, request);
           if (!failed) { failed = true; failNextRead = true; }
+          return window;
         },
       });
     }
@@ -296,6 +298,58 @@ test("a dispatch journal slower than the deadline does not spend it: the request
   } finally { await f.dispose(); }
 });
 
+test("an owner window that ends while the dispatch journal is written sends nothing, and a later wake outside it never journals", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, journals = 0, held = false, narrowed = true, cutoff: number | undefined;
+  const f = await reservationFixture({
+    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
+    // The first dispatch journal write is still pending, in real time, when the owner window ends.
+    serviceDatabase: db => holdBatches(db, DISPATCH_JOURNAL, async () => {
+      journals++;
+      if (held || cutoff === undefined) return;
+      held = true;
+      while (Date.now() < cutoff * 1000 + 50) await new Promise(resolve => setTimeout(resolve, 25));
+    }),
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    // The host's actual authorization runs; only the window it reports is shortened, as an owner window ending soon would be.
+    aroundAuthorization(f, async (_operationId, actual) => {
+      const window = await actual();
+      cutoff ??= Math.floor(Date.now() / 1000) + 4;
+      return narrowed ? { ...window, expiresAt: Math.min(window.expiresAt, cutoff) } : window;
+    });
+    const song = await submit(f);
+    await song.app.deliver(song.jobId);
+    const [reservation] = await rows(f.db, "shared_recognition_reservations");
+    const id = String(reservation!.reservation_id);
+    await f.runShared(id);
+    assert.equal(held, true, "the window ended during the journal write");
+    assert.deepEqual(await leftBehind(f, sends), LEFT_QUEUED, "nothing sent and the journal released");
+    assert.deepEqual(events, [], "no deadline armed");
+    // A later wake replays the owner reservation, which the host does not time-check; the service does.
+    const journaled = journals;
+    await f.runShared(id);
+    assert.equal(journals, journaled, "the expired window stops the run before the journal");
+    assert.deepEqual(await leftBehind(f, sends), LEFT_QUEUED);
+    const [atHandoff, beforeJournal, ...rest] = queueFailures(failures);
+    assert.equal(rest.length, 0);
+    for (const failure of [atHandoff!, beforeJournal!]) assertAllowlisted(failure);
+    const [charge] = await rows(f.db, "shared_recognition_quota_charges");
+    assert.deepEqual([atHandoff!.stage, atHandoff!.code, atHandoff!.operationId], ["handoff_window", "owner_authorization_outside_window", charge!.operation_id]);
+    assert.deepEqual([beforeJournal!.stage, beforeJournal!.code], ["authorization_window", "owner_authorization_outside_window"]);
+    // A renewed window sends exactly once under the same operation and charges.
+    narrowed = false;
+    const charges = (await rows(f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === charge!.operation_id);
+    assert.equal(charges.length, 2);
+    assert.equal((await drive(f, song.jobId)).phase, "published");
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.deepEqual(calls.map(c => [c.state, c.operation_id]), [["received", charge!.operation_id]]);
+    assert.equal(sends, 1 + (await rows(f.db, "shared_recognition_recordings")).length, "one original identification, then catalog verification");
+    assert.deepEqual((await rows(f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === charge!.operation_id), charges);
+  } finally { await f.dispose(); }
+});
+
 test("a journal release that fails keeps the call unknown and it is never sent", async () => {
   const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
   let sends = 0, broken = true;
@@ -326,7 +380,7 @@ test("a journal release that fails keeps the call unknown and it is never sent",
 
 test("two runs that both pass the final checks journal one call and send once", { timeout: 120_000 }, async () => {
   const failures: RecognitionFailureEvent[] = [];
-  let sends = 0, chain = Promise.resolve();
+  let sends = 0, chain: Promise<unknown> = Promise.resolve();
   const f = await reservationFixture({
     diagnostics: e => { failures.push(e); },
     // Each run's dispatch journal waits until the other run's arrives too.

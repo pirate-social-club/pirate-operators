@@ -226,7 +226,9 @@ export function ownerSongRuntime(
       authorizeRecognition:async(id,request)=>{requireOwnerGrantScope(grant!,await currentConfiguration());await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>{
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
         return {clause:"unixepoch()>=? AND unixepoch()<?",binds:[Math.max(owner.validFrom,grant!.validFrom),Math.min(owner.expiresAt,grant!.expiresAt)],code:"owner_authorization_outside_window"};
-      });await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);}};
+      });const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
+        // The service rechecks this window immediately before it sends, including for a replayed reservation.
+        return {validFrom:Math.max(owner.validFrom,grant!.validFrom),expiresAt:Math.min(owner.expiresAt,grant!.expiresAt)};}};
   }
   return runtime;
 }

@@ -27,6 +27,7 @@ import { requireOwnerIdentity } from "../community/owner-authorization.ts";
 import { recognitionRequestTypes } from "./authorization.ts";
 import type { ReleaseContext } from "../release/authority.ts";
 import { acceptedIntent, reservationId } from "./intent.ts";
+import { recognitionWindow } from "./canonical-intent.ts";
 import {
   verifyReservation,
   type ReservationReceipt,
@@ -285,7 +286,11 @@ export function canonicalCommunityClient(
       return bytes;
     },
     async authorize(p, operationId) {
-      await call("authorize", { ...sourceBody(p), operationId });
+      const response = await call("authorize", { ...sourceBody(p), operationId }),
+        data = object(response.data);
+      exact(data, ["authorized", "validFrom", "expiresAt"]);
+      insist(data.authorized === true, "canonical_response_invalid", 503);
+      return recognitionWindow(data);
     },
     async ready(p) {
       requireFirstSongRevision(p.publicationRevision);

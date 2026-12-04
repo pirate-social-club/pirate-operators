@@ -13,7 +13,7 @@ export const recognitionFailureStages = [
   "wake_validation",
   // Queue run of a reservation.
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
-  "final_freshness", "dispatch_prepare", "journal_dispatch", "journal_release", "dispatch", "response_body", "receipt_persistence",
+  "final_freshness", "authorization_window", "dispatch_prepare", "journal_dispatch", "handoff_window", "journal_release", "dispatch", "response_body", "receipt_persistence",
   "journal_recovery", "disposition", "ready_refresh",
   // Queue run of a recording.
   "recording_run", "preflight",
