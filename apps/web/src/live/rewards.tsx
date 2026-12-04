@@ -85,7 +85,21 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               </Show>
             </Show>
             <Show when={presentation()}>
-              {(current) => (
+              {(shown) => {
+                // An account change or lost authority clears the view, so
+                // presentation() turns null and this Show removes the hub.
+                // Solid 2 can run the hub's computations once more in that
+                // flush, before the removal, when the accessor has no value.
+                // Reading through it then threw, stopped the update and left
+                // the old account's hub on screen. Reads go through `current`,
+                // which keeps the last presentation this hub showed for that
+                // final run. A refresh of the same account gives presentation()
+                // a new value, so the figures update without rebuilding the hub.
+                const first = shown();
+                const current = createMemo<typeof first>(
+                  (last) => presentation() ?? last ?? first,
+                );
+                return (
                 <>
                   <WalletHub
                   variant="pilot"
@@ -132,7 +146,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                   navigate={verifyFromReturn}
                 />
                 </>
-              )}
+                );
+              }}
             </Show>
             <Show when={wallet.view() && wallet.notice()}>
               <Type role="status">{wallet.notice()}</Type>

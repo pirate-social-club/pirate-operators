@@ -33,10 +33,10 @@
     "@kobalte/core": "file:vendor/kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched-rc21.5.tgz",
     "@megaeth-labs/wallet-sdk": "1.0.8",
     "@pirate/web-solid-ui": "file:vendor/pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2-rc21.16.tgz",
-    "@solidjs/web": "2.0.0-rc.21",
+    "@solidjs/web": "2.0.3",
     "mediabunny": "1.55.5",
     "qrcode": "1.5.4",
-    "solid-js": "2.0.0-rc.21",
+    "solid-js": "2.0.3",
     "viem": "2.57.16",
     "xstate": "5.33.2"
   },
@@ -93,7 +93,7 @@
     "@solid-primitives/trigger": "3.0.0-next.2",
     "@solid-primitives/upload": "1.0.0-next.3",
     "@solid-primitives/utils": "7.0.0-next.4",
-    "@solidjs/signals": "2.0.0-rc.21",
+    "@solidjs/signals": "2.0.3",
     "@solidjs/vite-plugin": "$@solidjs/vite-plugin",
     "@swc/helpers": "0.5.23",
     "class-variance-authority": "0.7.1",
@@ -110,6 +110,6 @@
     "@storybook/builder-vite": "10.6.8",
     "solid-js": "$solid-js",
     "@solidjs/web": "$@solidjs/web",
-    "@solidjs/compiler": "2.0.0-rc.21"
+    "@solidjs/compiler": "2.0.2"
   }
 }

@@ -527,28 +527,34 @@ sizes, and no device load times were measured. Foldkit's explicit commands,
 cancellation, resource management and inspectable transitions are real
 strengths. The bundle cost and the existing Solid work decided it.
 
-The community client and setup wizard own their pinned Solid 2 runtime and
-compiler independently of the imported UI source. Their current cohort is:
+The community client and setup wizard each own their pinned Solid 2 runtime
+and compiler, independently of the imported UI source and of each other.
+Their current cohorts are:
 
-| Package | Version |
-|---|---|
-| `solid-js`, `@solidjs/web`, `@solidjs/signals` and `@solidjs/compiler` | 2.0.0-rc.21 |
-| `@solidjs/vite-plugin` | 3.0.0-next.57 |
-| `vite` | 8.3.6 |
-| `@kobalte/core` in the web client | 2.0.0-alpha.0 at a892187, retained patches plus the rc.21 layer-registration fix |
-| `tailwindcss` in the web client | 4.3.3 |
+| Package | Web client | Setup wizard |
+|---|---|---|
+| `solid-js`, `@solidjs/web` and `@solidjs/signals` | 2.0.3 | 2.0.0-rc.21 |
+| `@solidjs/compiler` | 2.0.2 | 2.0.0-rc.21 |
+| `@solidjs/vite-plugin` | 3.0.0-next.57 | 3.0.0-next.57 |
+| `vite` | 8.3.6 | 8.3.6 |
+| `@kobalte/core` | 2.0.0-alpha.0 at a892187, retained patches plus the rc.21 layer-registration fix | not used |
+| `tailwindcss` | 4.3.3 | not used |
 
 The web tooling also declares `vite-plugin-solid` as an npm alias for the same
 renamed plugin and version to satisfy its Storybook peer. The imported UI
 package carries a reproducible type-only patch for the newer native data
 attribute declarations. Kobalte retains its original patch series with a
-reproducible fix that registers dialog layers when their DOM refs arrive, so
-Escape dismissal and focus return work with rc.21.
+reproducible fix, written for rc.21, that registers dialog layers when their
+DOM refs arrive. The web client still needs it on 2.0.3: without it, Escape
+leaves Modal and Sheet open. With it, Escape dismissal and focus return work
+on 2.0.3.
 The package manifests, lockfiles and vendor provenance record the exact inputs.
 
-A runtime update must keep that cohort coherent and pass the client, component
-and browser checks. The wizard also runs its package and browser checks.
-Nothing follows a mutable npm distribution tag automatically.
+A runtime update must keep each cohort coherent and pass that app's checks:
+the client, component and browser checks for the web client, and the package
+and browser checks for the wizard. The wizard stays on rc.21 until it is
+qualified separately. Nothing follows a mutable npm distribution tag
+automatically.
 
 Boot, session, sign-in, ticket handshake and reward claim are written as plain
 TypeScript state machines, tested without the DOM, like the machines in
