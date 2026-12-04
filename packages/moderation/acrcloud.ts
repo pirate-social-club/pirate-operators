@@ -23,6 +23,11 @@ export interface IdentifyDispatch {
    * signed, immediately before dispatch, and the deadline starts only after
    * they finish. */
   before?: () => Promise<void>;
+  /** Journals the send after the checks, once the outbound request is built.
+   * The deadline is armed after it, immediately before the transport call. */
+  commit?: () => Promise<void>;
+  /** Undoes commit when arming the deadline failed, before any transport call. */
+  release?: () => Promise<void>;
   /** Caller cancellation; it aborts the same send as the deadline. */
   signal?: AbortSignal;
   timer?: ProviderDeadlineTimer;
@@ -116,6 +121,8 @@ export async function identifyMp3(
     await providerRequest(request, transport, received, undefined, {
       deadlineMs: ACR_IDENTIFY_DEADLINE_MS,
       before: dispatch.before,
+      commit: dispatch.commit,
+      release: dispatch.release,
       signal: dispatch.signal,
       timer: dispatch.timer,
     }),
