@@ -1,6 +1,6 @@
 import type { OwnerVerification } from "../community/owner-authorization-verifier.ts";
 import {
-  canonicalPath,
+  canonicalPath, communityPinSourcePath,
   signCanonicalRequest,
   readCanonicalBytes,
   verifyCanonicalResponse,
@@ -123,7 +123,8 @@ async function snapshot(
   };
 }
 export interface CanonicalClientInputs {
-  signer: PrivateKeyAccount;
+  source?: "community-pinner";
+  signer: Pick<PrivateKeyAccount, "address" | "signTypedData">;
   chain: CanonicalChainInputs;
   /** Independently selected registry/chain reader, never learned from a response. */
   currentConfiguration(): Promise<CommunityConfig>;
@@ -148,7 +149,7 @@ export function canonicalCommunityClient(
         ...(signal ? [signal] : []),
       ]);
     const response = await (inputs.transport ?? fetch)(
-      new Request(config.app.origin + canonicalPath, {
+      new Request(config.app.origin + (inputs.source ? communityPinSourcePath : canonicalPath), {
         method: "POST",
         redirect: "manual",
         signal: deadline,

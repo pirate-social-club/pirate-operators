@@ -1,10 +1,11 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityScheduled,
+  web2PublishingActivationEnvironment,
   type CommunityEnv,
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
-import { canonical, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, insist } from "../packages/community/common.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 
@@ -15,8 +16,11 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
   if(isWeb2Deployment(deployment)){
     const original=await web2ApplicationOriginal(env);
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
-    const digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
-    return {...env,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
+    const activated=await web2PublishingActivationEnvironment(env,original),
+      digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
+    if (activated.WEB2_PUBLISHING_ATTACHMENT_JSON)
+      insist(activated.COMMUNITY_PIN_SERVICE, "community_pin_service_unavailable", 503);
+    return {...activated,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
       const row=await env.DB.withSession("first-primary").prepare(`SELECT a.account_id
         FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
         JOIN application_identity i ON i.id=1 AND i.community_id=? AND i.community_origin=?
@@ -40,8 +44,13 @@ export default {
         status: 503, headers: { "cache-control": "no-store" },
       });
     }
-    const bound=await installedOriginal(env,deployment);
-    return await communityFetch(request, bound);
+    try {
+      const bound=await installedOriginal(env,deployment);
+      return await communityFetch(request, bound);
+    } catch(error) {
+      if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+      throw error;
+    }
   },
   async queue(batch, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);

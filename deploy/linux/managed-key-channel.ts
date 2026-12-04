@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import {createHmac, randomBytes, timingSafeEqual} from "node:crypto";
 import {connect, createServer, type Socket} from "node:net";
-import {lstat, chmod} from "node:fs/promises";
-import {privateFile, privateDirectory, createJSON, hash, type OperationLease} from "./backend-state.ts";
-import {canonicalDigest, signRecord, type TrustAnchor} from "./installed-records.ts";
+import {lstat, chmod, open, link, unlink} from "node:fs/promises";
+import {constants} from "node:fs";
+import {join} from "node:path";
+import {privateFile, privateDirectory, createJSON, hash, syncDirectory, type OperationLease} from "./backend-state.ts";
+import {canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord, type TrustAnchor} from "./installed-records.ts";
+import {canonicalProfile} from "./profile-canonical.ts";
+import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
+import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
+import {parseEnsIpnsAssignment} from "../../packages/community/ens-ipns.ts";
 
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
@@ -25,12 +31,86 @@ async function exchange(socket:Socket, request?:unknown):Promise<any> {
     if(request!==undefined)socket.once("connect",()=>socket.write(JSON.stringify(request)+"\n"));
   });
 }
-export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease}) {
+export type Web2SigningPurpose="full-release"|"application-release"|"host-admission"|"install-plan"|"publishing-activation"|"ens-ipns-assignment";
+export interface Web2ReleaseSigningAdmission {
+  purpose:"full-release"|"application-release";generation:number;
+  /** Owner-admitted signed bootstrap record whose artifact inventory is
+   * verified before signing; release digests are not trusted from the request. */
+  bootstrapFile:string;durableScope:string;
+}
+export interface Web2HostAdmissionSigningAdmission {
+  purpose:"host-admission";generation:number;
+  hostFingerprint:string;releaseArtifactDigest:string;targetDigest:string;
+}
+export interface Web2InstallPlanSigningAdmission {
+  purpose:"install-plan";generation:number;durableScope:string;
+  hostFingerprint:string;releaseArtifactDigest:string;releaseSourceDigest:string;targetDigest:string;
+}
+export interface Web2ActivationSigningAdmission {
+  purpose:"publishing-activation";generation:number;
+  /** Fixed owner-admitted signed install-plan original. The activation body is
+   * derived from that authenticated record rather than mutable caller scope. */
+  installPlanFile:string;
+}
+export interface Web2EnsAssignmentSigningAdmission {
+  purpose:"ens-ipns-assignment";generation:number;
+  /** One explicitly admitted assisted-pilot assignment. The exact timestamp is
+   * admission data so the channel cannot mint a fresh assignment at will. */
+  origin:string;ipnsName:string;issuedAt:number;
+}
+export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission|Web2EnsAssignmentSigningAdmission;
+const handoffName=(kind:"intent"|"signed",digest:string)=>{
+  assert(/^[a-f0-9]{64}$/.test(digest),"web2_signing_handoff_digest_invalid");
+  return `web2-${kind}-${digest}.json`;
+};
+async function retainCanonical(directory:string,kind:"intent"|"signed",body:unknown) {
+  await privateDirectory(directory);
+  const digest=canonicalDigest(body),bytes=Buffer.from(canonicalProfile(body)+"\n");
+  assert(bytes.length<=16*1024**2,"web2_signing_handoff_limit");
+  const path=join(directory,handoffName(kind,digest));
+  try {
+    const existing=await privateFile(path,16*1024**2);
+    try {assert((await existing.readFile()).equals(bytes),"web2_signing_handoff_changed");}
+    finally{await existing.close();}
+  } catch(error) {
+    if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
+    const temporary=join(directory,`.${kind}-${process.pid}-${randomBytes(12).toString("hex")}.tmp`);
+    const file=await open(temporary,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600);
+    try{await file.writeFile(bytes);await file.sync();}finally{await file.close();}
+    try {
+      await link(temporary,path);
+    } catch(linkError) {
+      try{await unlink(temporary);}catch{}
+      if((linkError as NodeJS.ErrnoException).code!=="EEXIST")throw linkError;
+      const existingAfter=await privateFile(path,16*1024**2);
+      try {assert((await existingAfter.readFile()).equals(bytes),"web2_signing_handoff_changed");}
+      finally{await existingAfter.close();}
+      return {digest,byteLength:bytes.length};
+    }
+    await unlink(temporary);
+    await syncDirectory(directory);
+  }
+  return {digest,byteLength:bytes.length};
+}
+async function readCanonical(directory:string,kind:"intent"|"signed",digest:string,byteLength:number) {
+  const file=await privateFile(join(directory,handoffName(kind,digest)),16*1024**2);
+  try {
+    const bytes=await file.readFile();
+    assert(bytes.length===byteLength && bytes.length<=16*1024**2,"web2_signing_handoff_changed");
+    const body=JSON.parse(bytes.toString("utf8"));
+    assert(canonicalDigest(body)===digest && Buffer.from(canonicalProfile(body)+"\n").equals(bytes),"web2_signing_handoff_changed");
+    return body;
+  } finally{await file.close();}
+}
+function exactKeys(value:Record<string,unknown>,keys:string[]) {
+  assert.deepEqual(Object.keys(value).sort(),[...keys].sort(),"web2_record_signing_denied");
+}
+export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease;web2SigningDirectory?:string}) {
   assert(input.authenticationKey.byteLength===32);
   const key=Buffer.from(input.authenticationKey);const expected=await lstat(input.socket);
   assert(expected.isSocket() && expected.uid===process.getuid!() && !(expected.mode&0o077));
   let disposed=false;
-  async function call(action:"key"|"sign-profile",ref:string,generation:number,body?:unknown) {
+  async function call(action:"key"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     assert(!disposed);await input.lease.assertHeld();
     const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
@@ -57,6 +137,19 @@ export async function createManagedKeyClient(input:{socket:string; installationI
       return withSecret(ref,generation,async key=>{assert(key.length===32);return action(key);});
     },
     signProfile:(body:unknown,generation:number)=>call("sign-profile","profile",generation,body),
+    async signWeb2Record(inputBody:{purpose:Web2SigningPurpose;body:unknown;generation:number}) {
+      assert(input.web2SigningDirectory,"web2_signing_handoff_unavailable");
+      const intent=await retainCanonical(input.web2SigningDirectory,"intent",inputBody.body);
+      const envelope={schema:"pirate.web2-signing-envelope/1" as const,purpose:inputBody.purpose,generation:inputBody.generation,
+        candidateDigest:intent.digest,byteLength:intent.byteLength};
+      const value=await call("sign-web2-record","host-issuer",inputBody.generation,envelope) as Record<string,unknown>;
+      assert(value.schema==="pirate.web2-signed-envelope/1" && value.purpose===inputBody.purpose &&
+        value.generation===inputBody.generation && value.candidateDigest===intent.digest &&
+        typeof value.recordDigest==="string" && typeof value.recordByteLength==="number","web2_signed_handoff_changed");
+      const signed=await readCanonical(input.web2SigningDirectory,"signed",value.recordDigest,value.recordByteLength);
+      assert(canonicalDigest((signed as {body?:unknown}).body)===intent.digest,"web2_signed_handoff_changed");
+      return signed;
+    },
     dispose(){if(!disposed){disposed=true;key.fill(0);}}
   };
 }
@@ -66,10 +159,38 @@ export async function startManagedKeyAgent(input:{
   socket:string;directory:string;installationId:string;authenticationKey:Uint8Array;lease:OperationLease;
   keys:ReadonlyArray<{ref:string;generation:number;path:string;bytes:number}>;signingKeyFile:string;trust:TrustAnchor;
   permittedProfileDigests:ReadonlySet<string>;
+  /** Independent installed admission for Web2 issuer records. Absent refuses
+   * every Web2 record; admission never lives in mutable backend JSON. */
+  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[]};
   capturedRoots:string[];
 }) {
   await privateDirectory(input.directory);assert(input.socket.startsWith(input.directory+"/") && input.authenticationKey.byteLength===32);
   for(const path of [input.directory,input.signingKeyFile,...input.keys.map(x=>x.path)])assert(input.capturedRoots.every(r=>path!==r && !path.startsWith(r+"/") && !r.startsWith(path+"/")),"managed_key_material_inside_cohort");
+  const web2=input.web2Signing;
+  if(web2){
+    await privateDirectory(web2.directory);
+    assert(web2.directory!==input.directory && !web2.directory.startsWith(input.directory+"/") && !input.directory.startsWith(web2.directory+"/"),"web2_signing_handoff_location_invalid");
+    const seen=new Set<string>();
+    for(const admission of web2.admissions){
+      assert(Number.isSafeInteger(admission.generation)&&admission.generation>0,"web2_record_admission_invalid");
+      const key=admission.purpose+":"+admission.generation;assert(!seen.has(key),"web2_record_admission_duplicate");seen.add(key);
+      if(admission.purpose==="full-release"||admission.purpose==="application-release"){
+        assert(admission.bootstrapFile.startsWith("/")&&/^[a-f0-9]{64}$/.test(admission.durableScope),"web2_record_admission_invalid");
+      } else if(admission.purpose==="host-admission"){
+        assert(/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
+      } else if(admission.purpose==="install-plan"){
+        assert(/^[a-f0-9]{64}$/.test(admission.durableScope)&&/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&
+          /^0x[0-9a-f]{64}$/.test(admission.releaseSourceDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
+      } else if(admission.purpose==="ens-ipns-assignment"){
+        exactKeys(admission as unknown as Record<string,unknown>,["purpose","generation","origin","ipnsName","issuedAt"]);
+        parseEnsIpnsAssignment({schema:"pirate.web2-ens-ipns-assignment/1",installationId:input.installationId,
+          generation:admission.generation,origin:admission.origin,ipnsName:admission.ipnsName,issuedAt:admission.issuedAt});
+      } else {
+        if(admission.purpose!=="publishing-activation")assert.fail("web2_record_admission_invalid");
+        assert(admission.installPlanFile.startsWith("/"),"web2_record_admission_invalid");
+      }
+    }
+  }
   const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
   const server=createServer(socket=>{void(async()=>{
     const packet=await exchange(socket);await input.lease.assertHeld();const r=packet.request;
@@ -85,11 +206,75 @@ export async function startManagedKeyAgent(input:{
       const file=await privateFile(selected.path,8192);
       const bytes=await file.readFile();await file.close();
       try {assert(bytes.length===selected.bytes);value=bytes.toString("base64url");} finally {bytes.fill(0);}
-    } else {
-      assert(r.action==="sign-profile" && r.ref==="profile" && r.body.installationId===input.installationId &&
+    } else if(r.action==="sign-profile") {
+      assert(r.ref==="profile" && r.body.installationId===input.installationId &&
         r.body.generation===r.generation && input.permittedProfileDigests.has(canonicalDigest(r.body.profile)),"profile_signing_denied");
       const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       try {value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
+    } else {
+      assert(r.action==="sign-web2-record" && r.ref==="host-issuer" && web2,"web2_record_signing_denied");
+      const envelope=r.body as Record<string,unknown>;
+      exactKeys(envelope,["schema","purpose","generation","candidateDigest","byteLength"]);
+      assert(envelope.schema==="pirate.web2-signing-envelope/1" && envelope.generation===r.generation &&
+        typeof envelope.purpose==="string" && typeof envelope.candidateDigest==="string" && typeof envelope.byteLength==="number","web2_record_signing_denied");
+      const matches=web2.admissions.filter(x=>x.purpose===envelope.purpose && x.generation===envelope.generation);
+      assert(matches.length===1,"web2_record_signing_denied");
+      const admission=matches[0]!;
+      const body=await readCanonical(web2.directory,"intent",envelope.candidateDigest,envelope.byteLength) as Record<string,unknown>;
+      const graph=body.graph as Record<string,unknown>|undefined;
+      const generated=body.generation===envelope.generation;
+      if(envelope.purpose==="full-release"||envelope.purpose==="application-release"){
+        assert(admission.purpose===envelope.purpose && body.schema==="pirate.complete-linux-web2-release/1" &&
+          graph?.installationId===input.installationId && graph.durableScope===admission.durableScope,"web2_record_signing_denied");
+        const bootstrapRecord=await readPrivateJSON<SignedRecord<any>>(admission.bootstrapFile,16*1024**2),
+          bootstrap=await verifyWeb2BootstrapRelease(bootstrapRecord,input.trust);
+        if(envelope.purpose==="full-release"){
+          exactKeys(body,["schema","sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","requiredRoles","graph","artifactDigest","sourceDigest","imageId"]);
+          for(const key of ["sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","artifactDigest","sourceDigest","imageId"] as const)
+            assert(canonicalDigest(body[key])===canonicalDigest(bootstrap[key]),"web2_record_signing_denied");
+          assert(canonicalDigest(body.requiredRoles)===canonicalDigest((graph as {requiredRoles?:unknown}).requiredRoles),"web2_record_signing_denied");
+        } else {
+          exactKeys(body,["schema","artifactDigest","sourceDigest","graph",...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[])]);
+          exactKeys(graph!,["installationId","durableScope","directoryRuntimeBinding"]);
+          assert(body.artifactDigest===bootstrap.artifactDigest && body.sourceDigest===bootstrap.sourceDigest,"web2_record_signing_denied");
+        }
+      } else {
+        assert(generated && body.installationId===input.installationId,"web2_record_signing_denied");
+        if(envelope.purpose==="host-admission") {
+          assert(admission.purpose==="host-admission" && body.schema==="pirate.linux-web2-host-admission/1","web2_record_signing_denied");
+          exactKeys(body,["schema","installationId","directoryInstallationId","communityId","generation","issuedAt","expiresAt","hostFingerprint","releaseArtifactDigest","targetDigest","draftDigest","revokedPlanIds"]);
+          assert(body.hostFingerprint===admission.hostFingerprint && body.releaseArtifactDigest===admission.releaseArtifactDigest &&
+            body.targetDigest===admission.targetDigest,"web2_record_signing_denied");
+        } else if(envelope.purpose==="install-plan") {
+          assert(admission.purpose==="install-plan" && body.schema==="pirate.linux-web2-install-plan/1","web2_record_signing_denied");
+          exactKeys(body,["schema","planId","installationId","durableScope","generation","draft","releaseArtifactDigest","releaseSourceDigest","targetDigest","hostFingerprint","enrollment","registrationAuthority",...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[])]);
+          assert(body.durableScope===admission.durableScope && body.hostFingerprint===admission.hostFingerprint &&
+            body.releaseArtifactDigest===admission.releaseArtifactDigest && body.releaseSourceDigest===admission.releaseSourceDigest &&
+            body.targetDigest===admission.targetDigest,"web2_record_signing_denied");
+          const enrollment=body.enrollment as {enrollmentId?:unknown};
+          assert(typeof enrollment.enrollmentId==="string" && /^0x[0-9a-f]{64}$/.test(enrollment.enrollmentId) &&
+            body.planId==="web2-"+enrollment.enrollmentId.slice(2),"web2_record_signing_denied");
+        } else if(envelope.purpose==="ens-ipns-assignment") {
+          assert(admission.purpose==="ens-ipns-assignment" && body.schema==="pirate.web2-ens-ipns-assignment/1","web2_record_signing_denied");
+          exactKeys(body,["schema","installationId","generation","origin","ipnsName","issuedAt"]);
+          parseEnsIpnsAssignment(body);
+          assert(body.origin===admission.origin && body.ipnsName===admission.ipnsName && body.issuedAt===admission.issuedAt,
+            "web2_record_signing_denied");
+        } else {
+          if(envelope.purpose!=="publishing-activation" || admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
+          assert(body.schema==="pirate.web2-publishing-activation/1","web2_record_signing_denied");
+          exactKeys(body,["schema","installationId","generation","planId","draftDigest","attachmentDigest","attachment"]);
+          const planRecord=await readPrivateJSON<SignedRecord<any>>(admission.installPlanFile,16*1024**2),
+            plan=verifyRecord(planRecord,input.trust);
+          web2PublishingActivationBody(body as Parameters<typeof web2PublishingActivationBody>[0],plan);
+        }
+      }
+      const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
+      let signed:unknown;
+      try {signed=signRecord(body,input.trust,bytes);} finally {bytes.fill(0);}
+      const retained=await retainCanonical(web2.directory,"signed",signed);
+      value={schema:"pirate.web2-signed-envelope/1",purpose:envelope.purpose,generation:envelope.generation,
+        candidateDigest:envelope.candidateDigest,recordDigest:retained.digest,recordByteLength:retained.byteLength};
     }
     const response={requestNonce:r.nonce,installationId:input.installationId,expiresAt:r.expiresAt,value};
     socket.end(JSON.stringify({...response,mac:mac(key,response)})+"\n");
@@ -103,4 +288,3 @@ export async function startManagedKeyAgent(input:{
     // Socket retention and operation custody remain for the independent owner.
   }};
 }
-

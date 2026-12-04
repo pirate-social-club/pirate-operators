@@ -28,9 +28,9 @@ import {
   authorizeServiceRequest,
   type ManagedPairing,
 } from "../moderation/pairing.ts";
-import type { IpfsTransport } from "../community/ipfs.ts";
+import type { IpfsTransport, PinIntent } from "../community/ipfs.ts";
 import type { AdmittedRelease, ReleaseContext } from "./authority.ts";
-import { fundedPin } from "./pin-operations.ts";
+import { fundedPin, type PinGrant, type PinStatus } from "./pin-operations.ts";
 import {
   pinOperationId,
   releaseArtifact,
@@ -269,12 +269,13 @@ export async function establishOwnerRelease(
   };
 }
 
-export interface OwnerReleaseService {
+export type LocalPinDispatch = (id: string, grant: PinGrant, intent: PinIntent, bytes: Uint8Array, mode: "execute" | "reconcile", beforeAdd: () => Promise<void>) => Promise<PinStatus>;
+
+export type OwnerReleaseService = ({ filebaseCredential: string; localPin?: never; beforeLocalPurchase?: never } | { localPin: LocalPinDispatch; beforeLocalPurchase: () => Promise<void>; filebaseCredential?: never }) & {
   origin: string;
   ownerGrant: unknown;
   pairings: ManagedPairing[];
   currentConfiguration(pairing: ManagedPairing): Promise<CommunityConfig>;
-  filebaseCredential: string;
   acrEndpoint: string;
   pinTransport?: IpfsTransport;
   catalog?: CatalogOwnerReleaseInputs;
@@ -296,7 +297,7 @@ const reply = (body: unknown, status = 200) =>
 export async function ownerReleaseFetch(
   request: Request,
   db: D1Database,
-  media: AdmissionMedia,
+  media: Pick<AdmissionMedia, "get"> | null,
   service: OwnerReleaseService,
 ) {
   try {
@@ -357,6 +358,7 @@ export async function ownerReleaseFetch(
         insist(dispatchOriginal,"managed_admission_original_unavailable",503);
         await service.admissionGate.beforeDispatch(grant,dispatchOriginal);
       }
+      await service.beforeLocalPurchase?.();
       const now = Math.floor(Date.now() / 1000);
       insist(
         grant.expiresAt > now && authorization.expiresAt > now,
@@ -394,6 +396,7 @@ export async function ownerReleaseFetch(
       const source=canonicalCommunity(await service.catalog!.canonical(current.communityId)),bytes=await source.audio(release.catalog!.intent);
       return {async arrayBuffer(){return bytes.slice().buffer as ArrayBuffer;}};
     }} : media;
+    insist(artifactMedia, "release_media_unavailable", 503);
     const artifact = await releaseArtifact(db, artifactMedia, release, role);
     const operationId = pinOperationId(release.grant.sha256, role),
       reservation = hashJson({ operationId, intent: artifact.intent });
@@ -420,20 +423,14 @@ export async function ownerReleaseFetch(
         service.admissionGate ? ()=>service.admissionGate!.reservationCondition(grant,{operationId:`${operationId}:bytes`,requestHash:reservation,asset:"pin_bytes",requested:String(artifact.bytes.length)}) : undefined,
       );
     }
-    const result = await fundedPin(
-      db,
-      operationId,
-      {
-        sha256: release.grant.sha256,
-        period: ownerBudgetKey(grant, "songs").period,
-        maximumAdds: 5,
-      },
-      artifact.intent,
-      artifact.bytes,
-      service.filebaseCredential,
-      pinTransport,
-      route.mode,
-    );
+    const pinGrant = {
+      sha256: release.grant.sha256,
+      period: ownerBudgetKey(grant, "songs").period,
+      maximumAdds: 5,
+    };
+    const result = service.localPin
+      ? await service.localPin(operationId, pinGrant, artifact.intent, artifact.bytes, route.mode, authorizePurchase)
+      : await fundedPin(db, operationId, pinGrant, artifact.intent, artifact.bytes, service.filebaseCredential, pinTransport, route.mode);
     if (result.state === "confirmed") {
       // Settlement needs only the reservation, so it also works after expiry.
       const settled = await db

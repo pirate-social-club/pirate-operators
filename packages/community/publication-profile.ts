@@ -27,6 +27,7 @@ export type PublicationExecutionProfile =
       schema: "pirate.publication-execution-profile/2";
       configurationSha256: string;
       serviceOrigin: string;
+      pinOrigin?: string;
       ownerScope: string;
       ownerWindow: string;
       posting: ExecutionPosting;
@@ -42,6 +43,7 @@ interface ExecutionPorts {
     grantHash: string;
     registrationOperator?: string;
     ownerGrant?: OwnerBudgetGrant;
+    communityStorage?: true;
     client: { origin: string; configuration: CommunityConfig };
   };
   posting: {
@@ -55,7 +57,10 @@ export function publicationExecutionProfile(
 ): PublicationExecutionProfile {
   const configurationSha256 = hashJson(ports.managed.configuration);
   insist(
-    ports.release.client.origin === ports.managed.origin &&
+    (ports.release.communityStorage
+      ? ports.release.ownerGrant && ports.managed.configuration.schema === "pirate.community-config/4" &&
+        ports.release.client.origin === ports.managed.configuration.app.origin
+      : ports.release.client.origin === ports.managed.origin) &&
       hashJson(ports.release.client.configuration) === configurationSha256 &&
       hashJson(ports.posting.config) === configurationSha256 &&
       ports.posting.profile.address ===
@@ -75,6 +80,7 @@ export function publicationExecutionProfile(
       configurationSha256,
       schema: "pirate.publication-execution-profile/2",
       serviceOrigin: ports.managed.origin,
+      ...(ports.release.communityStorage ? {pinOrigin: ports.release.client.origin} : {}),
       ownerScope: key.scope,
       ownerWindow: key.period,
       posting,

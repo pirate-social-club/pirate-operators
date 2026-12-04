@@ -25,6 +25,19 @@ export interface ShellCommunityMembership {
   join(): void;
   chooseName(): void;
 }
+/** Resolved public author projection. Delivered through a stable accessor so
+ * author resolution never replaces the mounted shell. */
+export type ShellPostAuthors = {
+  readonly communityId: string;
+  readonly rows: readonly {
+    readonly authorId: string;
+    readonly publicHandle?: string;
+    readonly displayName?: string;
+    readonly avatarRef?: string;
+    readonly profileHref?: string;
+  }[];
+};
+
 export interface ShellIntegrations {
   version: 1;
   communityMembership?: ShellCommunityMembership;
@@ -37,16 +50,7 @@ export interface ShellIntegrations {
   accountSettings?: (context: ShellFeatureContext) => JSX.Element;
   /** Public identities projected by a real community producer. Opaque author
    * commitments remain lookup keys and never become names or handles. */
-  postAuthors?: {
-    readonly communityId: string;
-    readonly rows: readonly {
-      readonly authorId: string;
-      readonly publicHandle?: string;
-      readonly displayName?: string;
-      readonly avatarRef?: string;
-      readonly profileHref?: string;
-    }[];
-  };
+  postAuthors?: () => ShellPostAuthors | undefined;
   /** Optional authoritative projections. The shell never derives profile or
    * streak facts from a wallet balance, an offer or a recently opened song. */
   profile?: {

@@ -33,6 +33,27 @@ export async function availablePort() {
   );
   return address.port;
 }
+export async function availablePortInRange(min: number, max: number, exclude: ReadonlySet<number> = new Set()) {
+  assert(Number.isInteger(min) && Number.isInteger(max) && min >= 1 && min <= max && max <= 65535);
+  for (let port = min; port <= max; port++) {
+    if (exclude.has(port)) continue;
+    const server = tcpServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.once("listening", resolve);
+        server.listen(port, "127.0.0.1");
+      });
+      await new Promise<void>((resolve, reject) =>
+        server.close((e) => (e ? reject(e) : resolve())),
+      );
+      return port;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    }
+  }
+  throw Error("no_port_available_in_range");
+}
 export async function ingressFixture() {
   const parent = process.env.TMPDIR,
     executableInput = process.env.PIRATE_CADDY_BINARY,
@@ -81,9 +102,11 @@ export async function ingressFixture() {
   const trusted = await certificate("trusted"),
     untrusted = await certificate("untrusted");
   let requests = 0;
+  let applicationHandler: ((req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>) | undefined;
   let communityResponse: { status: number; communityId?: string } | undefined;
   const upstream = createServer(trusted, (req, res) => {
     requests++;
+    if (applicationHandler) return applicationHandler(req, res);
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/public/community" && communityResponse) {
       res.writeHead(communityResponse.status).end(JSON.stringify({ communityId: communityResponse.communityId }));
@@ -131,7 +154,7 @@ export async function ingressFixture() {
     );
     async function call(path = "/", overrides: RequestOptions = {}) {
       const ca = await readFile(rootCertificate);
-      return await new Promise<{ status: number; body: string }>(
+      return await new Promise<{ status: number; body: string; headers: import("node:http").IncomingHttpHeaders }>(
         (resolve, reject) => {
           const req = request(
             {
@@ -154,7 +177,7 @@ export async function ingressFixture() {
                   req.destroy(Error("fixture_response_limit"));
               });
               res.once("error", reject);
-              res.once("end", () => resolve({ status: res.statusCode!, body }));
+              res.once("end", () => resolve({ status: res.statusCode!, body, headers: res.headers }));
             },
           );
           req.once("error", reject);
@@ -196,6 +219,9 @@ export async function ingressFixture() {
       requests: () => requests,
       setCommunityResponse(status: number, communityId?: string) {
         communityResponse = { status, communityId };
+      },
+      setApplicationHandler(handler?: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>) {
+        applicationHandler = handler;
       },
       async preflight() {
         const args = [
