@@ -4,7 +4,9 @@
 // clock and named database acknowledgements are simulated.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hashJson } from "../packages/community/common.ts";
+import { hashJson, publicId } from "../packages/community/common.ts";
+import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
+import { RecognitionStore } from "../packages/recognition/store.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
 import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
@@ -44,6 +46,8 @@ function intercept(database: D1Database, onBatch: (sql: string, values: unknown[
 
 interface Harness {
   f: ReservationFixture;
+  /** The first community's job, whose reservation enrolled the recording. */
+  jobId: string;
   id: string;
   communityId: string;
   failures: RecognitionFailureEvent[];
@@ -87,7 +91,7 @@ async function harness(): Promise<Harness> {
   const communityDb = f.apps.find(app => app.f.configuration.communityId === communityId)!.f.community.db;
   const base = { ...f.counts };
   return {
-    f, id, communityId, failures, offset, timer, batch,
+    f, jobId: song.jobId, id, communityId, failures, offset, timer, batch,
     sends: () => ({ uploads: f.counts.uploads - base.uploads, identifies: f.counts.identifies - base.identifies, lookups: f.counts.lookups - base.lookups }),
     run: () => f.runRecording(id),
     recording: async () => (await rows(f.db, "shared_recognition_recordings")).find(r => r.recording_id === id)!,
@@ -384,3 +388,87 @@ test("verify: a known inconclusive verification is followed by a fresh, separate
     assert.deepEqual((await h.ownerReservations()).slice(reservedBefore), journals.map(j => j.operationId));
   } finally { await h.f.dispose(); }
 });
+
+/** A signed reservation cancellation from a community's own publisher. */
+async function cancel(f: ReservationFixture, index: number, jobId: string) {
+  const app = f.apps[index]!, config = await app.f.current(), now = Math.floor(Date.now() / 1000);
+  const signed = await signRecognitionRequest(app.f.ports.managed.publisher, { namespace: f.profile.namespace as `0x${string}`,
+    profileSha256: f.profile.sha256 as `0x${string}`, communityId: config.communityId, communityOrigin: config.app.origin,
+    serviceOrigin: f.profile.origin, configurationRevision: config.configurationRevision, action: "intent_cancel", nonce: publicId(),
+    issuedAt: now, expiresAt: now + 120 }, { jobId });
+  const response = await f.fetch(new Request(f.profile.origin + "/v1/reservations/cancel", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify(signed) }));
+  assert.equal(response.status, 202, await response.clone().text());
+}
+/**
+ * Two communities' reservations on one shared recording. A enrolled it
+ * through the actual flow. B submits the same audio through its own actual
+ * community; the one seeded step links B's real reservation to the recording,
+ * because the namespace gate keeps a second original identification waiting
+ * while the recording is pending.
+ */
+async function twoCommunities() {
+  const h = await harness(), b = await submit(h.f, 1);
+  await b.app.deliver(b.jobId);
+  const rowB = (await rows(h.f.db, "shared_recognition_reservations")).find(r => r.community_id !== h.communityId)!;
+  const intentB = JSON.parse(String(rowB.intent_json)) as { audioSha256: string };
+  assert.equal(intentB.audioSha256, (await h.recording()).audio_sha256, "the same audio, so the same recording");
+  await h.f.db.prepare("UPDATE shared_recognition_reservations SET state='enrollment_pending',recording_id=? WHERE reservation_id=?")
+    .bind(h.id, rowB.reservation_id).run();
+  const store = new RecognitionStore(h.f.db, h.f.profile.namespace), communityB = String(rowB.community_id);
+  const scopes = async (op: string) => (await rows(h.f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === op).map(c => String(c.scope)).sort();
+  const expected = (community: string) => [`recognition:${h.f.profile.namespace}:${community}:effects`, `recognition:${h.f.profile.namespace}:effects`].sort();
+  return { h, communityB, store, scopes, expected, sourceCommunity: async () => (await store.source(h.id))?.communityId };
+}
+
+test("a paid upload and verification are charged to their source's community, not another association, across a retry", async () => {
+  const { h, communityB, scopes, expected, sourceCommunity } = await twoCommunities();
+  try {
+    // A is cancelled; B is the only eligible source, while A's reservation row stays first.
+    await cancel(h.f, 0, h.jobId);
+    assert.equal(await sourceCommunity(), communityB);
+    for (const effect of ["upload", "verify"] as const) {
+      h.timer.failNextArm = true;
+      await h.run();
+      assert.equal((await h.recording()).state, STATES[effect].prior, "released before the retry");
+      h.f.restart();
+      await h.run();
+      assert.equal(sent(h, effect), 1);
+      const journals = (await h.events(STATES[effect].unknown)).map(evidence);
+      assert.equal(journals.length, 2);
+      assert.equal(journals[0]!.operationId, journals[1]!.operationId);
+      assert.deepEqual(await scopes(journals[0]!.operationId), expected(communityB), `${effect}: the service and B only`);
+    }
+    assert.equal((await h.recording()).state, "ready");
+  } finally { await h.f.dispose(); }
+});
+
+for (const effect of ["upload", "verify"] as const) {
+  test(`${effect}: a source withdrawn after preflight and before the journal sends nothing, even with another eligible association`, async () => {
+    const { h, communityB, scopes, expected, sourceCommunity } = await twoCommunities();
+    try {
+      if (effect === "verify") await toVerify(h);
+      assert.equal(await sourceCommunity(), h.communityId, "A is the checked source");
+      // After every check passed for A, and before the journal batch runs, A is cancelled. B stays eligible.
+      let done = false;
+      h.batch.hook = async (sql, values, run) => {
+        if (!done && isJournal(effect)(sql, values)) { done = true; await cancel(h.f, 0, h.jobId); }
+        return run();
+      };
+      await h.run();
+      h.batch.hook = undefined;
+      assert.equal(done, true);
+      assert.equal(sent(h, effect), 0);
+      assert.equal((await h.recording()).state, STATES[effect].prior, "nothing journaled");
+      assert.deepEqual(await h.events(STATES[effect].unknown), []);
+      assert.deepEqual(recordingFailures(h), [["journal_dispatch", "recognition_claim_or_association_changed"]]);
+      // A later wake reselects B and authorizes afresh.
+      assert.equal(await sourceCommunity(), communityB);
+      h.f.restart();
+      await h.run();
+      assert.equal(sent(h, effect), 1);
+      const [journal] = (await h.events(STATES[effect].unknown)).map(evidence);
+      assert.deepEqual(await scopes(journal!.operationId), expected(communityB));
+    } finally { await h.f.dispose(); }
+  });
+}

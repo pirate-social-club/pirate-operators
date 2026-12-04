@@ -1,4 +1,4 @@
-import { acceptedIntent, type AcceptedIntent } from "./intent.ts";
+import { acceptedIntent, reservationId, type AcceptedIntent } from "./intent.ts";
 import {
   bytes32,
   canonical,
@@ -355,6 +355,9 @@ export class RecognitionStore {
     state: RecordingState,
     evidence: unknown,
     file?: CatalogFile,
+    /** For a paid send: the exact source it was authorized for must still be
+     * eligible when the journal commits, not merely some association. */
+    source?: VerifiedPublication | AcceptedIntent,
   ) {
     if (file) {
       insist(
@@ -388,20 +391,35 @@ export class RecognitionStore {
       WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.state='active') AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations q
       WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.state IN ('enrollment_pending','ready','committing'))`
           : "";
+    const exact = !source
+      ? { sql: "", binds: [] as unknown[] }
+      : "schema" in source
+        ? {
+            sql: ` AND EXISTS(SELECT 1 FROM shared_recognition_reservations q
+      WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.namespace=? AND q.reservation_id=? AND q.intent_json=?
+      AND q.state IN ('enrollment_pending','ready','committing'))`,
+            binds: [this.namespace, reservationId(source), canonical(source)],
+          }
+        : {
+            sql: ` AND EXISTS(SELECT 1 FROM shared_recognition_publications p
+      WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.namespace=? AND p.association_id=? AND p.publication_json=?
+      AND p.state='active')`,
+            binds: [this.namespace, associationId(source), canonical(source)],
+          };
     const results = await this.db.batch<Recording>([
       this.db
         .prepare(
           `INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
-        SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE ${condition}${active}`,
+        SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE ${condition}${active}${exact.sql}`,
         )
-        .bind(state, canonical(evidence), now, ...binds),
+        .bind(state, canonical(evidence), now, ...binds, ...exact.binds),
       this.db
         .prepare(
           `UPDATE shared_recognition_recordings SET state=?,
         provider_file_id=COALESCE(?,provider_file_id),provider_match_id=COALESCE(?,provider_match_id)
-        WHERE ${condition}${active} RETURNING *`,
+        WHERE ${condition}${active}${exact.sql} RETURNING *`,
         )
-        .bind(state, file?.fileId ?? null, file?.matchId ?? null, ...binds),
+        .bind(state, file?.fileId ?? null, file?.matchId ?? null, ...binds, ...exact.binds),
     ]);
     insist(
       results[1]!.results.length === 1,

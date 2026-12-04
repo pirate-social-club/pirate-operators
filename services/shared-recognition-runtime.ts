@@ -110,7 +110,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     enrollment:{catalog,readAudio,verify,authorizeSource:async p=>{await source(p);},
       authorizeUpload:async p=>inside(await ownerAndGrant(p)),
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
-      authorizeEffect:async(effect,r,operationId,p)=>{await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r,operationId);
+      authorizeEffect:async(effect,r,operationId,p)=>{await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r,operationId,p?.communityId);
         if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
           // Host authorization is reserved under the spending identity, so a
           // retried verification replays it; the window is checked at the send.

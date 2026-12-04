@@ -117,11 +117,13 @@ export async function advanceEnrollment(
         }),
       commit: () =>
         atStage("journal_dispatch", async () => {
+          // Commits only while the exact source checked above is still
+          // eligible; otherwise nothing is journaled and nothing is sent.
           r = await store.transition(r!, effect === "upload" ? "upload_unknown" : "verification_unknown", {
             reason: effect === "upload" ? "upload_intent" : "verification_intent",
             attempt: r!.attempt,
             operationId: operation,
-          });
+          }, undefined, source);
         }),
       handoff: () =>
         atStageSync("handoff_window", () => {
