@@ -4,6 +4,7 @@ import {
   providerFetch,
   providerJson,
   providerRequest,
+  type ProviderDeadlineTimer,
   type ProviderResponse,
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
@@ -20,6 +21,8 @@ export interface CatalogProviderOptions {
   bucketId: string;
   token: string;
   transport?: ProviderTransport;
+  /** Upload deadline clock; tests substitute a fake one. */
+  timer?: ProviderDeadlineTimer;
   received(
     kind: "lookup" | "upload" | "delete",
     recording: Recording,
@@ -141,7 +144,8 @@ export function acrCatalog(
       if (exact.length !== 1) return { outcome: "ambiguous" };
       return { outcome: "exact", file: decode(r, exact[0]) };
     },
-    async upload(r, audio, signal, beforeSend) {
+    async upload(r, audio, signal, dispatch) {
+      insist(r.namespace === namespace, "recognition_namespace_mismatch", 403);
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
         "recognition_audio_changed",
@@ -163,15 +167,24 @@ export function acrCatalog(
         new Blob([new Uint8Array(audio)], { type: "audio/mpeg" }),
         "recording.mp3",
       );
-      // Any exception after durable intent, including a lost receipt, stays unknown.
-      const response = await send(
-        "upload",
-        r,
-        base,
-        "POST",
-        signal,
-        beforeSend,
-        body,
+      // The checks, the journal and the deadline run through dispatch: the
+      // 30-second deadline is armed after the journal, immediately before the
+      // transport call. Any exception from the transport call on, including
+      // a lost receipt, stays unknown.
+      const response = await providerRequest(
+        new Request(base, {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            accept: "application/json",
+            authorization: `Bearer ${options.token}`,
+          },
+          body,
+        }),
+        options.transport ?? providerFetch,
+        (receipt) => options.received("upload", r, receipt),
+        undefined,
+        { deadlineMs: 30000, ...dispatch, signal, timer: options.timer },
       );
       if (
         response.status >= 400 &&

@@ -79,9 +79,25 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       publisher:config.publisher,configurationRevision:config.configurationRevision,enabled:true};
   };
   const catalog=acrCatalog({namespace:profile.namespace,origin:binding.catalogOrigin,bucketId:binding.bucketId,token:inputs.catalogToken,
-    transport:inputs.providerTransport,received:(kind,r,receipt)=>store().receipt(r,kind,receipt)});
+    transport:inputs.providerTransport,timer:inputs.providerTimer,received:(kind,r,receipt)=>store().receipt(r,kind,receipt)});
   const verify=catalogVerification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,
     sample,received:(r,receipt)=>store().receipt(r,'verify',receipt)});
+  // The verified owner record of this source's intent, read in this wake,
+  // narrowed by the service's own grant. Never learned from a community reply.
+  const ownerAndGrant=async(p:AcceptedIntent|VerifiedPublication):Promise<RecognitionWindow>=>{
+    const ports=community(p.communityId),accepted=await ports.source(p),snapshot=await ports.read(accepted.jobId);
+    // The trusted canonical read verifies the current controller signature,
+    // scope, account and original intent through the pinned local/HTTP reader.
+    insist(canonical(snapshot.intent)===canonical(accepted),"recognition_source_changed",409);
+    const {authorization}=ownerAuthorizationRecord(snapshot.ownerAuthorization);
+    insist(hashJson(authorization)===accepted.ownerAuthorizationSha256,"recognition_owner_authority_changed",403);
+    const grant=inputs.grants.get(p.communityId);insist(grant,"recognition_grant_window_unavailable",503);
+    return {validFrom:Math.max(snapshot.ownerWindow.validFrom,grant.validFrom),expiresAt:Math.min(snapshot.ownerWindow.expiresAt,grant.expiresAt)};
+  };
+  const inside=(window:RecognitionWindow)=>()=>{
+    const at=Math.floor(now()/1000);
+    insist(at>=window.validFrom&&at<window.expiresAt,"owner_authorization_outside_window",403);
+  };
   const wakeRecording=async(recordingId:string)=>{await inputs.queue.send({kind:'recording',recordingId});};
   const service=sharedRecognitionService({db:inputs.db,namespace:profile.namespace,profileSha256:profile.sha256,origin:profile.origin,
     statusSigner:inputs.signer,now,loadAuthority,
@@ -92,21 +108,14 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     async resolveEnrollment(){throw new Error('recognition_reservation_required');},
     wake:wakeRecording,
     enrollment:{catalog,readAudio,verify,authorizeSource:async p=>{await source(p);},
-      authorizeUpload:async p=>{
-        const ports=community(p.communityId),accepted=await ports.source(p),snapshot=await ports.read(accepted.jobId);
-        // The trusted canonical read verifies the current controller signature,
-        // scope, account and original intent through the pinned local/HTTP reader.
-        insist(canonical(snapshot.intent)===canonical(accepted),"recognition_source_changed",409);
-        const {authorization}=ownerAuthorizationRecord(snapshot.ownerAuthorization);
-        insist(hashJson(authorization)===accepted.ownerAuthorizationSha256,"recognition_owner_authority_changed",403);
-        return ()=>{
-          const at=Math.floor(now()/1000);
-          insist(at>=authorization.validFrom&&at<authorization.expiresAt,"owner_authorization_outside_window",403);
-        };
-      },recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
-      authorizeEffect:async(effect,r)=>{await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r);
-        if(effect==='verify') {const p=await store().source(r.recording_id);insist(p,'recognition_source_changed',409);
-          await community(p.communityId).authorize(p,hashJson({recordingId:r.recording_id,attempt:r.attempt,purpose:'verify'}));}
+      authorizeUpload:async p=>inside(await ownerAndGrant(p)),
+      recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
+      authorizeEffect:async(effect,r,operationId,p)=>{await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r,operationId);
+        if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
+          // Host authorization is reserved under the spending identity, so a
+          // retried verification replays it; the window is checked at the send.
+          const host=await community(p.communityId).authorize(p,operationId),own=await ownerAndGrant(p);
+          return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
       }},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,diagnostics:inputs.diagnostics,
       verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);

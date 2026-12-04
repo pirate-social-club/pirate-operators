@@ -36,8 +36,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   // Explicit fresh installation identity, not a ready recording/publication seed.
   await db.prepare('INSERT INTO shared_recognition_installation VALUES(?,?,?,?)').bind(namespace,profile.sha256,journal.epoch,journal.restoreAnchorSha256).run();
   const communities=new Map<string,CanonicalIntentPorts>(),wakes:RecognitionWake[]=[],files=new Map<string,Record<string,unknown>>(),
-    flags={outage:false,indexing:false,lostIdentify:false,lostUpload:false,lostDelete:false,ambiguous:false,loseReserveAck:false,loseBindAck:false,loseCommitAck:false,unknownBeforeUpload:false,loseReserveBeforeService:false},
-    counts={identifies:0,uploads:0,deletes:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>(),
+    flags={outage:false,indexing:false,lostIdentify:false,lostUpload:false,lostDelete:false,ambiguous:false,loseReserveAck:false,loseBindAck:false,loseCommitAck:false,unknownBeforeUpload:false,loseReserveBeforeService:false,inconclusive:false},
+    counts={identifies:0,uploads:0,deletes:0,lookups:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>(),
     responses:Array<{path:string;status:number;body:string}>=[];
   let runtime:ReturnType<typeof sharedRecognitionRuntime>;
   const transport=async(request:Request)=>{
@@ -66,6 +66,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
       if(flags.outage)return new Response(null,{status:503});
       if(flags.lostIdentify)throw Error('simulated unknown identify effect');
       const first=[...files.values()][0];
+      if(flags.inconclusive)return Response.json({status:{code:1001}});
       return first&&!flags.indexing?Response.json({status:{code:0},metadata:{custom_files:[{acrid:first.acr_id},...(flags.ambiguous?[{acrid:'conflict'}]:[])]}}):Response.json({status:{code:1001}});
     }
     if(flags.outage)return new Response(null,{status:503});
@@ -81,6 +82,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
       counts.deletes++;for(const [key,row]of files)if(String(row.id)===url.pathname.split('/').at(-1))files.delete(key);
       if(flags.lostDelete)throw Error('simulated lost delete receipt');return new Response(null,{status:204});
     }
+    counts.lookups++;
     return Response.json({data:[...files.values()].filter(r=>r.title===url.searchParams.get('search')).map(r=>flags.indexing?{...r,state:0}:r),next_page_url:null});
   }};
   let nextSign:(()=>Promise<void>)|null=null;
@@ -121,6 +123,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */
     runShared:(reservationId:string)=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
+    /** One queue run of a recording through the actual queue entrypoint; a failure is logged, not thrown. */
+    runRecording:(recordingId:string)=>runtime.queue({messages:[{body:{kind:'recording',recordingId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},
     dispose:async()=>{await a.dispose();await b.dispose();await mf.dispose();}};
 }

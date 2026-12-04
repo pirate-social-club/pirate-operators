@@ -1,6 +1,7 @@
 import type { AcceptedIntent } from "./intent.ts";
 import { sha256 } from "viem";
 import { canonical, insist } from "../community/common.ts";
+import { atStage, atStageSync } from "../moderation/failure-stage.ts";
 import {
   exactCatalogFile,
   type CatalogFile,
@@ -14,31 +15,50 @@ export type RecognitionEffect = "lookup" | "upload" | "verify" | "delete";
 export type Verification =
   | { outcome: "match"; matchId: string; evidenceSha256: string }
   | { outcome: "waiting" | "rejected" };
+/** One paid upload or verification send. before runs every eligibility
+ * check, commit journals the send as unknown, handoff synchronously rechecks
+ * the caller signal, the window and the claim lease immediately before the
+ * deadline is armed and the transport is called, and release undoes the
+ * journal only when the request provably never reached the transport. */
+export interface EffectDispatch {
+  before(): Promise<void>;
+  commit(): Promise<void>;
+  handoff(): void;
+  release(): Promise<void>;
+}
 export interface EnrollmentDependencies {
   catalog: RecognitionCatalog;
   /** Required for accepted-intent sources; fresh owner/private-media authority. */
   authorizeSource?(source:VerifiedPublication | AcceptedIntent):Promise<void>;
-  /** Authenticate current owner eligibility and return its synchronous final
-   * window check. Reads/status never invoke this NEW-upload capability. */
+  /** Authenticate current owner eligibility for this source and return its
+   * synchronous final window check (verified owner record and the service's
+   * own grant). Reads/status never invoke this NEW-upload capability. */
   authorizeUpload?(source:VerifiedPublication | AcceptedIntent):Promise<() => void>;
   /** Bounded server-owned object capability; no caller-selected URL. */
   readAudio(
     publication: VerifiedPublication | AcceptedIntent,
     signal: AbortSignal,
   ): Promise<Uint8Array>;
-  /** Implementations call beforeSend immediately before each actual provider request. */
+  /** Implementations run dispatch around the one provider request. */
   verify(
     recording: Recording,
     publication: VerifiedPublication | AcceptedIntent,
     signal: AbortSignal,
-    beforeSend: () => Promise<void>,
+    dispatch: EffectDispatch,
   ): Promise<Verification>;
   recoverVerification(recording: Recording): Promise<Verification | null>;
-  /** Reserve/check service and community quotas without resetting prior allowances. */
+  /** Reserve/check service and community quotas without resetting prior
+   * allowances. Lookups and deletes are charged per claim attempt. An upload
+   * or verification is charged under operationId, its spending identity for
+   * this source, so a retry after a proven pre-send failure replays the same
+   * charges. A verification also reserves host authorization under it and
+   * returns its synchronous final window check. */
   authorizeEffect(
     effect: RecognitionEffect,
     recording: Recording,
-  ): Promise<void>;
+    operationId?: string,
+    source?: VerifiedPublication | AcceptedIntent,
+  ): Promise<(() => void) | void>;
 }
 export type EnrollmentResult =
   | "idle"
@@ -57,30 +77,63 @@ export async function advanceEnrollment(
 ): Promise<EnrollmentResult> {
   let r = await store.claim(id);
   if (!r) return "idle";
-  const beforeSend = (effect: RecognitionEffect) => async () => {
+  const beforeSend = (effect: "lookup" | "delete") => async () => {
     signal.throwIfAborted();
     await deps.authorizeEffect(effect, r!);
     signal.throwIfAborted();
     await store.requireClaim(r!);
-    let liveUpload:(() => void)|undefined;
-    // A final withdrawal after an asynchronous quota/media read cannot authorize upload.
-    if (effect === "upload" || effect === "verify") {
-      const source=await store.source(id);
-      insist(source,"recognition_association_withdrawn",409);
-      if('schema' in source) insist(deps.authorizeSource,"recognition_intent_verifier_unconfigured",503);
-      await deps.authorizeSource?.(source);
-      if(effect==="upload") {
-        if('schema' in source)insist(deps.authorizeUpload,"recognition_upload_authorization_unconfigured",503);
-        liveUpload=await deps.authorizeUpload?.(source);
-        if('schema' in source)insist(liveUpload,"recognition_upload_authorization_unconfigured",503);
-      }
-      insist(canonical(await store.source(id))===canonical(source),"recognition_source_changed",409);
-    }
-    await store.requireClaim(r!);
     signal.throwIfAborted();
-    // The adapter prepares its request before invoking this callback. Sample
-    // expiry after every quota/source/authority/lease await, before its POST.
-    liveUpload?.();
+  };
+  const dispatchFor = (
+    effect: "upload" | "verify",
+    source: VerifiedPublication | AcceptedIntent,
+  ): EffectDispatch => {
+    let operation: string | undefined, inside: (() => void) | undefined;
+    return {
+      before: () =>
+        atStage("preflight", async () => {
+          signal.throwIfAborted();
+          await store.requireClaim(r!);
+          // The source charged, authorized and sent is the one whose audio was read.
+          const current = await store.source(id);
+          insist(current, "recognition_association_withdrawn", 409);
+          insist(canonical(current) === canonical(source), "recognition_source_changed", 409);
+          operation = await store.effectOperation(r!, effect, source);
+          const verifyWindow = await deps.authorizeEffect(effect, r!, operation, source);
+          signal.throwIfAborted();
+          await store.requireClaim(r!);
+          if ("schema" in source) insist(deps.authorizeSource, "recognition_intent_verifier_unconfigured", 503);
+          await deps.authorizeSource?.(source);
+          if (effect === "upload") {
+            if ("schema" in source) insist(deps.authorizeUpload, "recognition_upload_authorization_unconfigured", 503);
+            inside = await deps.authorizeUpload?.(source);
+          } else inside = verifyWindow || undefined;
+          if ("schema" in source) insist(inside, `recognition_${effect}_authorization_unconfigured`, 503);
+          // A final withdrawal after an asynchronous quota/media read cannot authorize the send.
+          insist(canonical(await store.source(id)) === canonical(source), "recognition_source_changed", 409);
+          await store.requireClaim(r!);
+          signal.throwIfAborted();
+          inside?.();
+        }),
+      commit: () =>
+        atStage("journal_dispatch", async () => {
+          r = await store.transition(r!, effect === "upload" ? "upload_unknown" : "verification_unknown", {
+            reason: effect === "upload" ? "upload_intent" : "verification_intent",
+            attempt: r!.attempt,
+            operationId: operation,
+          });
+        }),
+      handoff: () =>
+        atStageSync("handoff_window", () => {
+          signal.throwIfAborted();
+          inside?.();
+          insist(store.leaseLive(r!), "recognition_claim_lost", 409);
+        }),
+      release: () =>
+        atStage("journal_release", async () => {
+          r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : "processing", effect, operation!);
+        }),
+    };
   };
   const accept = async (file: CatalogFile) => {
     insist(
@@ -147,16 +200,14 @@ export async function advanceEnrollment(
         "recognition_audio_changed",
         409,
       );
-      // Persist intent BEFORE the request. Death before the send can leave a
-      // conservative unknown, but death after a send cannot authorize a duplicate.
-      r = await store.transition(r, "upload_unknown", {
-        reason: "upload_intent",
-      });
+      // The upload is journaled as unknown after every check, immediately
+      // before the request. A proven pre-send failure releases it; death or
+      // any failure after the journal cannot authorize a duplicate.
       const result = await deps.catalog.upload(
         r,
         audio,
         signal,
-        beforeSend("upload"),
+        dispatchFor("upload", publication),
       );
       if (result.outcome === "unknown") return "waiting";
       if (result.outcome === "rejected") {
@@ -212,11 +263,8 @@ export async function advanceEnrollment(
       });
       return "failed";
     }
-    r = await store.transition(r, "verification_unknown", {
-      reason: "verification_intent",
-    });
     return await finishVerification(
-      await deps.verify(r, publication, signal, beforeSend("verify")),
+      await deps.verify(r, publication, signal, dispatchFor("verify", publication)),
     );
   } finally {
     await store.release(r);
