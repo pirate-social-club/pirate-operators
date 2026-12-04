@@ -70,6 +70,16 @@ const reviewRequired = () =>
       next_action: "operator_review",
     },
   });
+/** The browser reports that a request never completed. Any answer from the
+ * service, including a refusal, is a different error. */
+const neverCompleted = (error: unknown) => error instanceof TypeError;
+/** Nothing was reserved by an answer and no audio was sent, so nothing is in
+ * doubt at the speech service. Not a status and not a provider outcome: the
+ * card stays as it was and the learner may try again. */
+const notSent = () =>
+  Object.assign(new Error("Your answer could not be saved. Try again."), {
+    code: "study_answer_not_sent",
+  });
 const refused = (message: string) =>
   Object.assign(new Error(message), {
     status: 409,
@@ -152,6 +162,18 @@ export function createOperatorStudyingClient(
         input: Parameters<StudyingClient["submitAttempt"]>[0];
       }
     | undefined;
+  /** A ready attempt the service reserved for this adapter's request whose
+   * answer never arrived, before any audio was sent. Only this adapter knows
+   * no upload was started, so only it may open that attempt again; a fresh
+   * adapter still holds any ready attempt it finds. */
+  let reservedUnanswered: { lessonId: string; attemptId: string } | undefined;
+  const ownReservation = (value: StudyLesson) =>
+    !!reservedUnanswered &&
+    !unresolvedUpload &&
+    value.status === "active" &&
+    value.lessonId === reservedUnanswered.lessonId &&
+    value.current?.attempt?.state === "ready" &&
+    value.current.attempt.attemptId === reservedUnanswered.attemptId;
   const ensureCurrent = (revision = generation) => {
     if (!active || options.isActive?.() === false || revision !== generation)
       throw Object.assign(new Error("This Study was closed or replaced."), {
@@ -175,9 +197,11 @@ export function createOperatorStudyingClient(
       )
         unresolvedUpload = undefined;
     }
+    if (!ownReservation(value)) reservedUnanswered = undefined;
     onLesson?.(value);
     ensureCurrent(revision);
     const payload = operatorStudyPayload(value);
+    if (ownReservation(value)) payload.spoken_submission = null;
     // Retain the original audio/attempt marker across reloads. Never enable
     // replacement audio merely because this read still says ready or omits it.
     if (unresolvedUpload && payload.exercises[0] && value.status === "active")
@@ -192,6 +216,9 @@ export function createOperatorStudyingClient(
   async function reconcile(
     attemptId: string | undefined,
     revision: number,
+    /** Set only when the request that reserves the attempt itself failed:
+     * its error, and the card it tried to reserve. */
+    reservation?: { error: unknown; card: StudyLesson },
   ): Promise<StudyingAttemptResult> {
     let saved: StudyLesson;
     try {
@@ -204,8 +231,40 @@ export function createOperatorStudyingClient(
         (error as { code?: string }).code === "study_account_changed"
       )
         throw error;
+      // Offline from the first request: the reservation never completed, no
+      // audio left this device, and the read-back never completed either.
+      // An upload that was started is never excused this way.
+      if (neverCompleted(reservation?.error) && neverCompleted(error))
+        throw notSent();
       reconciliationRequired = true;
       throw reviewRequired();
+    }
+    ensureCurrent(revision);
+    // The reservation's answer was lost, but the read-back shows the same card
+    // with no attempt or with a ready one: the service may have reserved, and
+    // no audio left this adapter. The learner may try again; the service
+    // returns the same attempt for the same card and take. An attempt the
+    // service is assessing, or has assessed, keeps the existing hold.
+    const card = reservation?.card.current;
+    const found = saved.current;
+    if (
+      reservation &&
+      neverCompleted(reservation.error) &&
+      !unresolvedUpload &&
+      card &&
+      found &&
+      saved.status === "active" &&
+      saved.lessonId === reservation.card.lessonId &&
+      found.line.lineId === card.line.lineId &&
+      found.presentationNumber === card.presentationNumber &&
+      found.takeNumber === card.takeNumber &&
+      (!found.attempt || found.attempt.state === "ready")
+    ) {
+      reservedUnanswered = found.attempt
+        ? { lessonId: saved.lessonId, attemptId: found.attempt.attemptId }
+        : undefined;
+      remember(saved, revision);
+      throw notSent();
     }
     remember(saved, revision);
     const prior =
@@ -228,6 +287,7 @@ export function createOperatorStudyingClient(
       generation += 1;
       lesson = undefined;
       unresolvedUpload = undefined;
+      reservedUnanswered = undefined;
       pendingInput = undefined;
     },
     async loadLesson() {
@@ -302,7 +362,8 @@ export function createOperatorStudyingClient(
           ),
         );
       if (
-        current.current.attempt?.state === "ready" ||
+        (current.current.attempt?.state === "ready" &&
+          !ownReservation(current)) ||
         current.current.attempt?.state === "assessing" ||
         current.current.attempt?.state === "uncertain" ||
         current.current.takeNumber > STUDY_MAX_TAKES
@@ -319,6 +380,7 @@ export function createOperatorStudyingClient(
             throw reviewRequired();
           if (opened.state === "assessed")
             return reconcile(opened.attemptId, revision);
+          reservedUnanswered = undefined;
           unresolvedUpload = {
             lessonId: current.lessonId,
             attemptId: opened.attemptId,
@@ -338,7 +400,11 @@ export function createOperatorStudyingClient(
             (error as { code?: string }).code === "study_account_changed"
           )
             throw error;
-          return reconcile(opened?.attemptId, revision);
+          return reconcile(
+            opened?.attemptId,
+            revision,
+            opened ? undefined : { error, card: current },
+          );
         }
         ensureCurrent(revision);
         if (

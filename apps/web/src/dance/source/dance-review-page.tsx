@@ -66,6 +66,9 @@ export function DanceReviewPage(props: {
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
   const [notice, setNotice] = createSignal("");
+  // True only when a failed first read found a request whose answer never
+  // arrived. Nothing else gives "Resume submission" anything to resume.
+  const [resumable, setResumable] = createSignal(false);
   const [expired, setExpired] = createSignal(false);
   const [preview, setPreview] = createSignal<string>();
   const [failedLocalPreview, setFailedLocalPreview] = createSignal<string>();
@@ -75,6 +78,9 @@ export function DanceReviewPage(props: {
   let active = true,
     revision = 0,
     request: AbortController | undefined,
+    // A submit, cancel or private close in flight. Its outcome is unknown
+    // once sent, so only real loss of access may abort it.
+    write: AbortController | undefined,
     previewRequest: AbortController | undefined;
   let previewTimer: ReturnType<typeof setTimeout> | undefined,
     observationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -112,16 +118,22 @@ export function DanceReviewPage(props: {
     clearTimeout(observationTimer);
     observationTimer = undefined;
   };
-  const clear = () => {
+  const reset = () => {
     revision++;
     request?.abort();
+    write = undefined;
     stopObservation();
     stopPreview();
     setConfirmCancel(false);
     setNotice("");
     setFailedLocalPreview(undefined);
-    journey.send({ type: "ACCESS_LOST" });
     setPhase("loading");
+  };
+  // Only a real denial clears the journey. The recorder panel may own it and
+  // outlive this page, so unmounting must not report lost access.
+  const clear = () => {
+    reset();
+    journey.send({ type: "ACCESS_LOST" });
   };
   const current = (attempt: number, signal: AbortSignal) => {
     if (
@@ -155,14 +167,15 @@ export function DanceReviewPage(props: {
     setPhase("ready");
     if (!danceReviewEditable(view.result)) stopPreview();
   }
-  function schedule() {
+  // Takes the fact that was just applied. Reading it back through `ready()` or
+  // `snapshot()` in the same tick returns the value from before the write, so
+  // a submit that had just succeeded never started observing its verdict.
+  function schedule(view: DanceReviewView) {
     stopObservation();
-    const view = ready();
     if (
       !active ||
-      !view ||
       !danceReviewPending(view.result) ||
-      snapshot().matches({ review: "error" }) ||
+      journey.getSnapshot().matches({ review: "error" }) ||
       document.visibilityState === "hidden"
     )
       return;
@@ -177,7 +190,8 @@ export function DanceReviewPage(props: {
     }, 2000);
   }
   async function load(recover = false) {
-    if (!active || phase() === "anonymous") return;
+    // A write in flight applies its own result; a read must not replace it.
+    if (!active || phase() === "anonymous" || write) return;
     stopObservation();
     request?.abort();
     const attempt = ++revision,
@@ -201,30 +215,61 @@ export function DanceReviewPage(props: {
         );
       } else {
         setNotice("");
-        schedule();
+        schedule(view);
       }
     } catch (error) {
       if (!current(attempt, pending.signal)) return;
-      if (privateAccessLost(error)) failure(error);
-      else if (ready()) {
-        journey.send({ type: "REVIEW_ERROR", error });
+      if (privateAccessLost(error)) {
+        failure(error);
+        return;
+      }
+      // A failed read is only a failed read. It becomes "needs confirmation"
+      // when a request really is waiting for its answer: another recording's
+      // original, or this one's submission.
+      let otherOriginal = !!originalHoldCopy(error),
+        held = otherOriginal;
+      if (!held)
+        try {
+          held = await controller.hasOutstanding(pending.signal);
+        } catch (inner) {
+          if (!current(attempt, pending.signal)) return;
+          if (privateAccessLost(inner)) {
+            failure(inner);
+            return;
+          }
+          otherOriginal = !!originalHoldCopy(inner);
+          // The dancer asked to resume and the journal can't be read: keep
+          // the resume offer rather than guess that nothing is waiting.
+          held = otherOriginal || recover;
+        }
+      if (!current(attempt, pending.signal)) return;
+      const view = ready();
+      if (held) {
+        if (view) journey.send({ type: "REVIEW_ERROR", error });
+        else {
+          setResumable(true);
+          setPhase("error");
+        }
         setNotice(
-          (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
-            "Your submission needs confirmation. Resume to continue.",
+          otherOriginal
+            ? "This recording needs confirmation. Resume to continue."
+            : "Your submission needs confirmation. Resume to continue.",
         );
+      } else if (view) {
+        // Keep what is showing, leave its actions alone and keep asking.
+        setNotice("Couldn’t check your recording");
+        schedule(view);
       } else {
+        setResumable(false);
         setPhase("error");
-        setNotice(
-          (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
-            "Couldn’t check your recording",
-        );
+        setNotice("");
       }
     }
   }
   async function finishPrivate() {
     if(!privatePractice() || busy())return;
     stopObservation();stopPreview();journey.send({type:"REVIEW_WRITE"});
-    request?.abort();const pending=new AbortController(),attempt=++revision;request=pending;
+    request?.abort();const pending=new AbortController(),attempt=++revision;request=pending;write=pending;
     try {
       await controller.finishPrivate(pending.signal);
       if(current(attempt,pending.signal))provided.onBack();
@@ -233,6 +278,8 @@ export function DanceReviewPage(props: {
       if(privateAccessLost(error)){failure(error);return;}
       journey.send({type:"REVIEW_ERROR",error});
       setNotice("Your private recording is saved. It couldn’t be closed. Try Done again.");
+    } finally {
+      if(write===pending)write=undefined;
     }
   }
   async function act(operation: "submit" | "withdraw") {
@@ -246,6 +293,7 @@ export function DanceReviewPage(props: {
     const pending = new AbortController(),
       attempt = ++revision;
     request = pending;
+    write = pending;
     try {
       const next = await controller.act(
         view.result,
@@ -254,7 +302,7 @@ export function DanceReviewPage(props: {
       );
       if (!current(attempt, pending.signal)) return;
       apply(next);
-      schedule();
+      schedule(next);
     } catch (error) {
       if (!current(attempt, pending.signal)) return;
       if (privateAccessLost(error)) failure(error);
@@ -272,6 +320,8 @@ export function DanceReviewPage(props: {
               "Your submission needs confirmation. Resume to continue.",
           );
       }
+    } finally {
+      if (write === pending) write = undefined;
     }
   }
   async function play() {
@@ -335,7 +385,8 @@ export function DanceReviewPage(props: {
   }
   const visibility = () => {
     if (document.visibilityState === "hidden") {
-      request?.abort();
+      // Locking the phone must not cancel a submission already on its way.
+      if (!write) request?.abort();
       stopObservation();
       stopPreview();
     } else {
@@ -373,7 +424,7 @@ export function DanceReviewPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    clear();
+    reset();
     controller.dispose();
     subscription.unsubscribe();
     if (!provided.journey) journey.stop();
@@ -443,8 +494,8 @@ export function DanceReviewPage(props: {
         </Show>
         <Show when={phase() === "error"}>
           <div class="flex flex-col gap-4 px-4 py-12"><p role="alert">Couldn’t check your recording</p>
-            <Button variant="secondary" onClick={() => void load(false)}>Check again</Button>
-            <Button onClick={() => void load(true)}>Resume submission</Button>
+            <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
+            <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
             <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
           </div>
         </Show>
