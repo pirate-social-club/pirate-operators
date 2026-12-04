@@ -9,9 +9,11 @@ import {
 } from "./canonical-protocol.ts";
 import { sha256 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
+import { withUpstreamStatus } from "./failure-diagnostics.ts";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashJson,
   insist,
@@ -156,7 +158,14 @@ export function canonicalCommunityClient(
         body: canonical(wire),
       }),
     );
-    insist(response.ok, "canonical_community_unavailable", 503);
+    if (!response.ok) {
+      // Not awaited: a cancellation that never settles must not hold the error.
+      response.body?.cancel().catch(() => {});
+      throw withUpstreamStatus(
+        new CommunityError("canonical_community_unavailable", 503),
+        response.status,
+      );
+    }
     insist(
       response.headers.get("content-type") ===
         (action === "audio" ? "application/octet-stream" : "application/json"),

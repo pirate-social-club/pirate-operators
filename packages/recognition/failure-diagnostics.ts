@@ -13,7 +13,7 @@ export const recognitionFailureStages = [
   "wake_validation",
   // Queue run of a reservation.
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
-  "final_freshness", "dispatch", "response_body", "receipt_persistence",
+  "final_freshness", "dispatch_prepare", "journal_dispatch", "journal_release", "dispatch", "response_body", "receipt_persistence",
   "journal_recovery", "disposition", "ready_refresh",
   // Queue run of a recording.
   "recording_run", "preflight",
@@ -38,6 +38,8 @@ export interface RecognitionFailureEvent {
   stage: RecognitionFailureStage;
   elapsedMs: number;
   code: string;
+  /** HTTP status of a non-2xx reply from another service, when the error came from one. */
+  upstreamStatus?: number;
 }
 export type RecognitionFailureSink = (event: RecognitionFailureEvent) => void;
 
@@ -47,6 +49,14 @@ const contexts = new WeakMap<object, FailureContext>();
  * changing it. A stage marked deeper in the call (atStage) takes precedence. */
 export function noteRecognitionFailure(error: unknown, context: FailureContext) {
   if (typeof error === "object" && error !== null && !contexts.has(error)) contexts.set(error, context);
+}
+
+const upstreamStatuses = new WeakMap<object, number>();
+/** Attach the HTTP status of the non-2xx reply that caused this error, without
+ * changing the error. Only an integer status from 100 to 599 is kept. */
+export function withUpstreamStatus<T extends object>(error: T, status: number): T {
+  if (Number.isInteger(status) && status >= 100 && status <= 599 && !upstreamStatuses.has(error)) upstreamStatuses.set(error, status);
+  return error;
 }
 
 /** Bounded code: a CommunityError code, a deadline or cancellation, or "unexpected". */
@@ -80,6 +90,8 @@ export function recognitionFailureEvent(
   if (reservationId && ID.test(reservationId)) event.reservationId = reservationId;
   if (operationId && ID.test(operationId)) event.operationId = operationId;
   if (base.recordingId && ID.test(base.recordingId)) event.recordingId = base.recordingId;
+  const upstream = typeof error === "object" && error !== null ? upstreamStatuses.get(error) : undefined;
+  if (upstream !== undefined) event.upstreamStatus = upstream;
   return event;
 }
 

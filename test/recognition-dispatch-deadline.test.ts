@@ -6,16 +6,17 @@ import test, { mock } from "node:test";
 import { CommunityError } from "../packages/community/common.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
-import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
+import { canonicalCommunityClient, type CanonicalClientInputs } from "../packages/recognition/canonical-transport.ts";
+import { recognitionFailureEvent, type RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
 import type { SharedRecognitionEnv } from "../services/shared-recognition-configuration.ts";
 import type { RecognitionWake } from "../services/shared-recognition-runtime.ts";
 import recognitionWorker from "../services/shared-recognition-worker.ts";
 import { journalFault } from "./recognition-journal-fault.ts";
-import { reservationFixture, type ReservationFixture } from "./recognition-reservation-fixture.ts";
+import { reservationFixture, reservationSigner, type ReservationFixture } from "./recognition-reservation-fixture.ts";
 import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
 
 const DEADLINE_MS = 30_000;
-const FIELDS = new Set(["event", "kind", "action", "reservationId", "operationId", "recordingId", "stage", "elapsedMs", "code"]);
+const FIELDS = new Set(["event", "kind", "action", "reservationId", "operationId", "recordingId", "stage", "elapsedMs", "code", "upstreamStatus"]);
 const PRIVATE = ["fixture-key", "fixture-secret", "explicit-fixture-token", "simulated", "custom-", "acrcloud.com", "sample.mp3", "content-type"];
 
 /** Nothing expires unless the test advances this clock. */
@@ -86,9 +87,21 @@ test("a host authorization longer than the deadline still sends the original ide
   } finally { await f.dispose(); }
 });
 
-test("a refused host authorization sends nothing and logs the authorization stage", async () => {
+/** What a failed run left for the next one: no journaled call, the reservation
+ * still queued, the namespace fence and both charges kept, and nothing sent. */
+async function leftBehind(f: ReservationFixture, sends: number) {
+  const [reservation] = await rows(f.db, "shared_recognition_reservations"), [gate] = await rows(f.db, "shared_recognition_original_gate");
+  return {
+    calls: (await rows(f.db, "shared_recognition_original_calls")).length, reservation: reservation!.state,
+    fenceHeld: gate!.reservation_id === reservation!.reservation_id,
+    charges: (await rows(f.db, "shared_recognition_quota_charges")).length, sends,
+  };
+}
+const LEFT_QUEUED = { calls: 0, reservation: "queued", fenceHeld: true, charges: 2, sends: 0 };
+
+test("a refused host authorization sends nothing, leaves the reservation queued, and the next run sends exactly once", async () => {
   const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
-  let sends = 0, refused = false;
+  let sends = 0, refused = false, retried: Awaited<ReturnType<typeof leftBehind>> | undefined;
   const f = await reservationFixture({
     providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
     wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
@@ -96,15 +109,18 @@ test("a refused host authorization sends nothing and logs the authorization stag
   try {
     aroundAuthorization(f, async (_operationId, actual) => {
       if (!refused) { refused = true; throw new CommunityError("owner_budget_window_not_current", 409); }
+      retried ??= await leftBehind(f, sends);
       await actual();
     });
     const song = await submit(f);
-    await drive(f, song.jobId, 0, 6);
+    assert.equal((await drive(f, song.jobId)).phase, "published");
+    assert.deepEqual(retried, LEFT_QUEUED);
     const calls = await rows(f.db, "shared_recognition_original_calls");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0]!.state, "unknown");
-    assert.equal(sends, 0);
-    assert.deepEqual(events, [], "no deadline is armed for a send that never happens");
+    assert.equal(calls[0]!.state, "received");
+    assert.equal(sends, 1 + (await rows(f.db, "shared_recognition_recordings")).length, "one original identification, then catalog verification");
+    assert.equal((await rows(f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === calls[0]!.operation_id).length, 2,
+      "the retry reuses both charges of the one operation");
     const [failure, ...rest] = queueFailures(failures);
     assert.equal(rest.length, 0);
     assertAllowlisted(failure!);
@@ -112,6 +128,257 @@ test("a refused host authorization sends nothing and logs the authorization stag
       event: "recognition_queue_failure", kind: "reservation", reservationId: calls[0]!.reservation_id,
       operationId: calls[0]!.operation_id, stage: "authorization", elapsedMs: 0, code: "owner_budget_window_not_current",
     });
+  } finally { await f.dispose(); }
+});
+
+// Rehearsal run 2 on 2026-12-04: the canonical community read failed at the
+// final freshness check, after host authorization and before the send.
+test("a community read that fails at the final freshness check sends nothing, and the next run sends exactly once", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, failNextRead = false, failed = false, retried: Awaited<ReturnType<typeof leftBehind>> | undefined;
+  const f = await reservationFixture({
+    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    for (const [id, ports] of f.communities) {
+      const actual = ports as CanonicalIntentPorts;
+      f.communities.set(id, {
+        ...actual,
+        // Armed after the budget step; fires on the next read made by the
+        // service's authority check, which is the final freshness check. The
+        // community's own re-read at the end of authorization is let through.
+        currentConfiguration: () => {
+          if (!failNextRead || !new Error().stack?.includes("loadAuthority")) return actual.currentConfiguration();
+          failNextRead = false;
+          return Promise.reject(new CommunityError("canonical_community_unavailable", 503));
+        },
+        authorizeRecognition: async (operationId, request) => {
+          if (failed) retried ??= await leftBehind(f, sends);
+          await actual.authorizeRecognition(operationId, request);
+          if (!failed) { failed = true; failNextRead = true; }
+        },
+      });
+    }
+    const song = await submit(f);
+    assert.equal((await drive(f, song.jobId)).phase, "published");
+    assert.equal(failNextRead, false, "the failure was consumed");
+    assert.deepEqual(retried, LEFT_QUEUED);
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.state, "received");
+    assert.equal(sends, 1 + (await rows(f.db, "shared_recognition_recordings")).length, "one original identification, then catalog verification");
+    const [failure, ...rest] = queueFailures(failures);
+    assert.equal(rest.length, 0);
+    assertAllowlisted(failure!);
+    assert.deepEqual({ ...failure, elapsedMs: 0 }, {
+      event: "recognition_queue_failure", kind: "reservation", reservationId: calls[0]!.reservation_id,
+      operationId: calls[0]!.operation_id, stage: "final_freshness", elapsedMs: 0, code: "canonical_community_unavailable",
+    });
+  } finally { await f.dispose(); }
+});
+
+test("a deadline timer that fails to arm sends nothing, leaves the reservation queued, and the next run sends exactly once", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, broken = true, afterWake: Awaited<ReturnType<typeof leftBehind>> | undefined;
+  // One-shot local failure after the final checks and before the transport call.
+  const timer: ProviderDeadlineTimer = {
+    set(expire, ms) { if (broken) { broken = false; throw Error("simulated timer setup failure"); } return clock.timer.set(expire, ms); },
+    clear: handle => clock.timer.clear(handle),
+  };
+  const f = await reservationFixture({
+    providerTimer: timer, diagnostics: e => { failures.push(e); },
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    const song = await submit(f);
+    await song.app.deliver(song.jobId);
+    const [reservation] = await rows(f.db, "shared_recognition_reservations");
+    await f.runShared(String(reservation!.reservation_id));
+    assert.equal(broken, false, "the timer failure fired on that wake");
+    afterWake = await leftBehind(f, sends);
+    assert.deepEqual(afterWake, LEFT_QUEUED);
+    const [failure, ...rest] = queueFailures(failures);
+    assert.equal(rest.length, 0);
+    assertAllowlisted(failure!);
+    const [charge] = await rows(f.db, "shared_recognition_quota_charges");
+    assert.deepEqual({ ...failure, elapsedMs: 0 }, {
+      event: "recognition_queue_failure", kind: "reservation", reservationId: reservation!.reservation_id,
+      operationId: charge!.operation_id, stage: "dispatch_prepare", elapsedMs: 0, code: "unexpected",
+    });
+    const charges = await rows(f.db, "shared_recognition_quota_charges");
+    assert.equal((await drive(f, song.jobId)).phase, "published");
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.state, "received");
+    assert.equal(calls[0]!.operation_id, charge!.operation_id);
+    assert.equal(sends, 1 + (await rows(f.db, "shared_recognition_recordings")).length, "one original identification, then catalog verification");
+    assert.deepEqual((await rows(f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === calls[0]!.operation_id), charges,
+      "recovery keeps the same two charges");
+    assert.equal(clock.pending(), 0);
+  } finally { await f.dispose(); }
+});
+
+/** Runs `hold` before each batch whose SQL matches, then sends the batch to the
+ * actual D1 storage unchanged. Nothing is seeded, skipped or rewritten. */
+function holdBatches(database: D1Database, pattern: RegExp, hold: () => Promise<void>) {
+  const queries = new WeakMap<object, string>(), originals = new WeakMap<object, D1PreparedStatement>();
+  const statement = (actual: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const proxy = new Proxy(actual, { get(target, key) {
+      if (key === "bind") return (...values: unknown[]) => statement(target.bind(...values), sql);
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    originals.set(proxy, actual); queries.set(proxy, sql);
+    return proxy;
+  };
+  const wrap = <T extends D1Database | D1DatabaseSession>(actual: T): T => new Proxy(actual, { get(target, key) {
+    if (key === "withSession" && "withSession" in target)
+      return (...args: Parameters<D1Database["withSession"]>) => wrap(target.withSession(...args));
+    if (key === "prepare") return (sql: string) => statement(target.prepare(sql), sql);
+    if (key === "batch") return async (statements: D1PreparedStatement[]) => {
+      if (statements.some(s => pattern.test(queries.get(s) ?? ""))) await hold();
+      return target.batch(statements.map(s => originals.get(s) ?? s));
+    };
+    const value: unknown = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  return wrap(database);
+}
+/** Holds the first `count` matching batches until all of them are waiting. */
+function batchBarrier(database: D1Database, pattern: RegExp, count: number) {
+  let waiting = 0, open!: () => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  return holdBatches(database, pattern, async () => {
+    if (waiting >= count) return;
+    if (++waiting === count) open();
+    await opened;
+  });
+}
+const DISPATCH_JOURNAL = /INSERT INTO shared_recognition_original_calls/;
+
+test("a dispatch journal slower than the deadline does not spend it: the request leaves unaborted with a full deadline from handoff", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, sent: Request | undefined, abortedAtHandoff: boolean | undefined, journalHeld = false, stalled!: () => void;
+  const waiting = new Promise<void>(resolve => { stalled = resolve; });
+  const f = await reservationFixture({
+    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
+    // While the journal write is pending, more than a whole deadline passes.
+    serviceDatabase: db => holdBatches(db, DISPATCH_JOURNAL, async () => {
+      journalHeld = true; events.push("journal_pending"); clock.advance(DEADLINE_MS + 1_000); events.push("journal_written");
+    }),
+    wrapProvider: inner => ({
+      request(request) {
+        if (!identifies(request)) return inner.request(request);
+        sends++; sent = request; abortedAtHandoff = request.signal.aborted; events.push("send");
+        stalled();
+        return new Promise<Response>(() => {});
+      },
+    }),
+  });
+  try {
+    const song = await submit(f);
+    const driving = drive(f, song.jobId, 0, 4);
+    await waiting;
+    assert.equal(journalHeld, true);
+    assert.equal(abortedAtHandoff, false, "the request is handed over live");
+    assert.deepEqual(events, ["journal_pending", "journal_written", `deadline_armed:${DEADLINE_MS}`, "send"]);
+    clock.advance(DEADLINE_MS - 1);
+    assert.equal(sent!.signal.aborted, false, "the whole deadline runs from handoff");
+    clock.advance(1);
+    await driving;
+    assert.equal((sent!.signal.reason as Error).name, "TimeoutError");
+    assert.equal(sends, 1);
+    // A send that reached the transport stays unknown, as before.
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.deepEqual(calls.map(c => c.state), ["unknown"]);
+    assert.deepEqual(queueFailures(failures).map(e => [e.stage, e.code]), [["dispatch", "deadline_exceeded"]]);
+  } finally { await f.dispose(); }
+});
+
+test("a journal release that fails keeps the call unknown and it is never sent", async () => {
+  const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+  let sends = 0, broken = true;
+  const timer: ProviderDeadlineTimer = {
+    set(expire, ms) { if (broken) { broken = false; throw Error("simulated timer setup failure"); } return clock.timer.set(expire, ms); },
+    clear: handle => clock.timer.clear(handle),
+  };
+  const f = await reservationFixture({
+    providerTimer: timer, diagnostics: e => { failures.push(e); },
+    serviceDatabase: db => journalFault(db, /DELETE FROM shared_recognition_original_calls/, "before").database,
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    const song = await submit(f);
+    await drive(f, song.jobId, 0, 6);
+    f.restart();
+    await drive(f, song.jobId, 0, 6);
+    assert.equal(broken, false);
+    assert.equal(sends, 0);
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.deepEqual(calls.map(c => c.state), ["unknown"]);
+    assert.equal((await rows(f.db, "shared_recognition_reservations"))[0]!.state, "identification_unknown");
+    const [failure] = queueFailures(failures);
+    assertAllowlisted(failure!);
+    assert.deepEqual([failure!.stage, failure!.code, failure!.operationId], ["journal_release", "unexpected", calls[0]!.operation_id]);
+  } finally { await f.dispose(); }
+});
+
+test("two runs that both pass the final checks journal one call and send once", { timeout: 120_000 }, async () => {
+  const failures: RecognitionFailureEvent[] = [];
+  let sends = 0, chain = Promise.resolve();
+  const f = await reservationFixture({
+    diagnostics: e => { failures.push(e); },
+    // Each run's dispatch journal waits until the other run's arrives too.
+    serviceDatabase: db => batchBarrier(db, DISPATCH_JOURNAL, 2),
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    // Host authorization runs one at a time, as two queue runs would reach the community.
+    aroundAuthorization(f, (_operationId, actual) => { const run = chain.then(actual); chain = run.catch(() => {}); return run; });
+    const song = await submit(f);
+    await song.app.deliver(song.jobId);
+    const [reservation] = await rows(f.db, "shared_recognition_reservations");
+    assert.equal(reservation!.state, "queued");
+    const id = String(reservation!.reservation_id);
+    await Promise.all([f.runShared(id), f.runShared(id)]);
+    assert.equal(sends, 1);
+    const calls = await rows(f.db, "shared_recognition_original_calls");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.state, "received");
+    const [failure, ...rest] = queueFailures(failures);
+    assert.equal(rest.length, 0);
+    assertAllowlisted(failure!);
+    assert.deepEqual({ ...failure, elapsedMs: 0 }, {
+      event: "recognition_queue_failure", kind: "reservation", reservationId: id, operationId: calls[0]!.operation_id,
+      stage: "journal_dispatch", elapsedMs: 0, code: "recognition_original_journal_changed",
+    });
+    assert.equal((await drive(f, song.jobId)).phase, "published");
+    assert.deepEqual(await rows(f.db, "shared_recognition_original_calls"), calls);
+  } finally { await f.dispose(); }
+});
+
+test("a non-2xx canonical community reply is logged with its HTTP status", async () => {
+  const f = await reservationFixture();
+  try {
+    const config = f.apps[0]!.f.configuration;
+    for (const status of [301, 404, 429, 502]) {
+      const client = canonicalCommunityClient({
+        signer: reservationSigner, chain: {} as CanonicalClientInputs["chain"], currentConfiguration: async () => config,
+        transport: async () => new Response("simulated community reply body", { status, headers: { location: "https://elsewhere.example/" } }),
+      });
+      const error = await client.read(`publication:${crypto.randomUUID()}`).then(() => null, (e: unknown) => e);
+      assert.ok(error instanceof CommunityError);
+      assert.equal(error.code, "canonical_community_unavailable");
+      const event = recognitionFailureEvent({ event: "recognition_request_failure", action: "intent_status", stage: "freshness" }, error, 5);
+      assertAllowlisted(event);
+      assert.deepEqual(event, {
+        event: "recognition_request_failure", action: "intent_status", stage: "freshness", elapsedMs: 5,
+        code: "canonical_community_unavailable", upstreamStatus: status,
+      });
+    }
+    const plain = recognitionFailureEvent({ event: "recognition_queue_failure" }, new CommunityError("canonical_community_unavailable", 503), 0);
+    assert.equal("upstreamStatus" in plain, false, "no status is invented for an error without a reply");
   } finally { await f.dispose(); }
 });
 
@@ -257,9 +524,11 @@ for (const effect of ["original identification", "catalog verification"] as cons
     assert.ok(failure);
     assertAllowlisted(failure);
     if (effect === "original identification") {
-      const calls = await rows(f.db, "shared_recognition_original_calls");
-      assert.equal(calls[0]!.state, "unknown");
-      assert.deepEqual([failure.stage, failure.code, failure.operationId], ["freshness", "recognition_pairing_changed", calls[0]!.operation_id]);
+      // Nothing was sent, so nothing is journaled: the reservation stays queued under its charged operation.
+      assert.equal((await rows(f.db, "shared_recognition_original_calls")).length, 0);
+      assert.equal((await rows(f.db, "shared_recognition_reservations"))[0]!.state, "queued");
+      const [charge] = await rows(f.db, "shared_recognition_quota_charges");
+      assert.deepEqual([failure.stage, failure.code, failure.operationId], ["freshness", "recognition_pairing_changed", charge!.operation_id]);
     } else {
       assert.deepEqual([failure.stage, failure.code], ["preflight", "recognition_community_unconfigured"]);
     }

@@ -115,6 +115,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   return {db,profile,binding,communities,apps,wakes,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
+    /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */
+    runShared:(reservationId:string)=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},
     dispose:async()=>{await a.dispose();await b.dispose();await mf.dispose();}};
 }

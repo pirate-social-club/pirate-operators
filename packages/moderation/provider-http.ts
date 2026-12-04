@@ -25,13 +25,21 @@ export const providerDeadlineTimer: ProviderDeadlineTimer = {
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 /** A bounded send. `before` runs the caller's final authorization and
- * freshness checks against the already prepared request; nothing else is
- * awaited between them and dispatch. The deadline starts immediately before
- * dispatch and stays armed until the whole response body has been read.
- * Caller cancellation (signal) aborts the same send. */
+ * freshness checks against the already prepared request, and the outbound
+ * request is built. `commit` then journals the send. The deadline is armed
+ * immediately before the request is handed to the transport, with nothing
+ * awaited between them, so neither the checks nor the journal spend it. It
+ * stays armed until the whole response body has been read. Caller
+ * cancellation (signal) aborts the same send. */
 export interface ProviderDispatch {
   deadlineMs: number;
   before?: () => Promise<void>;
+  /** Journals the send. A failure before or inside commit sent nothing. */
+  commit?: () => Promise<void>;
+  /** Undoes a successful commit when arming the deadline failed, which is
+   * before the transport is called. Never called once the transport has been
+   * called. If it fails, the send stays journaled. */
+  release?: () => Promise<void>;
   signal?: AbortSignal;
   timer?: ProviderDeadlineTimer;
 }
@@ -54,24 +62,41 @@ export async function providerRequest(
   } else {
     if (dispatch.before) await dispatch.before();
     dispatch.signal?.throwIfAborted();
-    const deadline = new AbortController(),
-      timer = dispatch.timer ?? providerDeadlineTimer,
-      signal = AbortSignal.any([
-        deadline.signal,
-        ...(request.signal ? [request.signal] : []),
-        ...(dispatch.signal ? [dispatch.signal] : []),
-      ]);
-    const handle = timer.set(
-      () =>
-        deadline.abort(
-          new DOMException("provider deadline exceeded", "TimeoutError"),
-        ),
-      dispatch.deadlineMs,
+    const timer = dispatch.timer ?? providerDeadlineTimer;
+    const { deadline, signal, outbound } = await atStage(
+      "dispatch_prepare",
+      async () => {
+        const deadline = new AbortController(),
+          signal = AbortSignal.any([
+            deadline.signal,
+            ...(request.signal ? [request.signal] : []),
+            ...(dispatch.signal ? [dispatch.signal] : []),
+          ]);
+        return { deadline, signal, outbound: new Request(request, { signal }) };
+      },
     );
+    if (dispatch.commit) await dispatch.commit();
+    let handle: unknown;
+    try {
+      handle = timer.set(
+        () =>
+          deadline.abort(
+            new DOMException("provider deadline exceeded", "TimeoutError"),
+          ),
+        dispatch.deadlineMs,
+      );
+    } catch (error) {
+      // The transport was not called. The innermost stage wins, so a failed
+      // release reports itself and the send stays journaled.
+      await atStage("dispatch_prepare", async () => {
+        if (dispatch.release) await dispatch.release();
+        throw error;
+      });
+    }
     try {
       let sending: Promise<Response>;
       try {
-        sending = transport.request(new Request(request, { signal }));
+        sending = transport.request(outbound);
       } catch (error) {
         sending = Promise.reject(error);
       }

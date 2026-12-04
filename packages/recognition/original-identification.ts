@@ -7,14 +7,18 @@ import type { AcceptedIntent } from "./intent.ts";
 import type { RecognitionStore } from "./store.ts";
 /** Raw receipt is durably retained by identifyMp3's receipt callback before interpretation. */
 export interface OriginalIdentification {
-  identify(intent:AcceptedIntent,operationId:string,received:(receipt:ProviderResponse)=>Promise<void>,beforeSend:()=>Promise<void>):Promise<void>;
+  /** beforeSend runs as the freshness and final freshness checks. journal
+   * records the call just before the provider request, and release undoes it
+   * only when the request provably never reached the transport. */
+  identify(intent:AcceptedIntent,operationId:string,received:(receipt:ProviderResponse)=>Promise<void>,beforeSend:()=>Promise<void>,
+    journal:{dispatching:()=>Promise<void>;release:()=>Promise<void>}):Promise<void>;
   recover(operationId:string):Promise<ProviderResponse|null>;
 }
 export function originalIdentification(options:{credentials:AcrCredentials;transport?:ProviderTransport;timer?:ProviderDeadlineTimer;
   sample(intent:AcceptedIntent):Promise<{bytes:Uint8Array;sampleSha256:string;audioSha256:string}>;
   authorize(intent:AcceptedIntent,operationId:string):Promise<void>;
   recover(operationId:string):Promise<ProviderResponse|null>}):OriginalIdentification {
-  return {recover:options.recover, async identify(p,id,received,beforeSend) {
+  return {recover:options.recover, async identify(p,id,received,beforeSend,journal) {
     const sample=await atStage("sample_read",async()=>{
       const read=await options.sample(p);
       insist(read.audioSha256===p.audioSha256 && sha256(read.bytes)===read.sampleSha256,"recognition_sample_changed",409);
@@ -22,13 +26,17 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
     });
     // The request is signed first. Freshness, host authorization and the final
     // freshness check then run in order at the send boundary, and the provider
-    // deadline starts only after all three.
+    // deadline starts only after all three. The call is journaled after the
+    // outbound request is built; the deadline is armed after the journal,
+    // immediately before the transport call.
     await identifyMp3(sample.bytes,options.credentials,received,options.transport??providerFetch,undefined,{timer:options.timer,
       async before() {
         await atStage("freshness",beforeSend);
         await atStage("authorization",()=>options.authorize(p,id));
         await atStage("final_freshness",beforeSend);
-      }});
+      },
+      commit:()=>atStage("journal_dispatch",journal.dispatching),
+      release:()=>atStage("journal_release",journal.release)});
   }};
 }
 /** No-match is acceptable only under the namespace gate and complete catalog.
