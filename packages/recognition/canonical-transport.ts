@@ -123,6 +123,7 @@ async function snapshot(
     title: text(v.title, 200),
     lyrics: text(v.lyrics, 256 * 1024),
     ownerAuthorization: v.ownerAuthorization,
+    ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
   };
 }
 export interface CanonicalClientInputs {

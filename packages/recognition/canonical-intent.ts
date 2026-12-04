@@ -67,7 +67,7 @@ export async function readCanonicalIntent(ports:CanonicalIntentPorts,jobId:strin
   await ports.currentAccount(input.row.account_id,input.row.captured_wallet,input.row.author_id);
   const after=await snapshot();
   insist(canonical(after)===canonical(before),"recognition_intent_changed",409);
-  return {intent:acceptedIntent(intent),input,config};
+  return {intent:acceptedIntent(intent),input,config,owner:finalOwner};
 }
 export async function canonicalPosting(ports:CanonicalIntentPorts,p:AcceptedIntent,claimed:unknown):Promise<PostingBinding> {
   const current=await readCanonicalIntent(ports,p.jobId);

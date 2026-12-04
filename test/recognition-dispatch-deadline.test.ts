@@ -350,6 +350,52 @@ test("an owner window that ends while the dispatch journal is written sends noth
   } finally { await f.dispose(); }
 });
 
+for (const bound of ["service grant", "owner record"] as const) {
+  test(`a community reply wider than the ${bound} cannot send once the ${bound} ends during the dispatch journal`, async () => {
+    const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
+    let sends = 0, journals = 0, offset = 0, ownerExpires: number | undefined;
+    const serviceNow = () => Date.now() + offset;
+    const f = await reservationFixture({
+      providerTimer: clock.timer, serviceNow, diagnostics: e => { failures.push(e); },
+      // The service clock passes the bound while the first dispatch journal write is pending.
+      serviceDatabase: db => holdBatches(db, DISPATCH_JOURNAL, async () => {
+        journals++;
+        if (journals === 1) offset += (bound === "owner record" ? ownerExpires! * 1000 - Date.now() : 200_000) + 1_000;
+      }),
+      wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+    });
+    try {
+      const song = await submit(f);
+      await song.app.deliver(song.jobId);
+      const [reservation] = await rows(f.db, "shared_recognition_reservations");
+      const id = String(reservation!.reservation_id), communityId = String(reservation!.community_id);
+      // The community's actual authorization runs and then reports a far wider window than its records allow.
+      aroundAuthorization(f, async (_operationId, actual) => { await actual(); return { validFrom: 0, expiresAt: 4_000_000_000 }; });
+      const seconds = Math.floor(Date.now() / 1000);
+      f.grants.set(communityId as `0x${string}`, bound === "service grant"
+        ? { validFrom: seconds - 60, expiresAt: seconds + 200 }
+        : { validFrom: seconds - 60, expiresAt: 4_000_000_000 });
+      if (bound === "owner record") {
+        // The clock jumps just past the intent's actual owner record.
+        const owner = (await f.communities.get(communityId as `0x${string}`)!.ownerAuthorization()) as { authorization: { expiresAt: number } };
+        ownerExpires = owner.authorization.expiresAt;
+      }
+      await f.runShared(id);
+      assert.equal(journals, 1, "the journal was written once");
+      assert.deepEqual(await leftBehind(f, sends), LEFT_QUEUED, "nothing sent and the journal released");
+      assert.deepEqual(events, [], "no deadline armed");
+      await f.runShared(id);
+      assert.equal(journals, 1, "a later wake past the bound never journals");
+      assert.deepEqual(await leftBehind(f, sends), LEFT_QUEUED);
+      const [atHandoff, later, ...rest] = queueFailures(failures);
+      assert.equal(rest.length, 0);
+      for (const failure of [atHandoff!, later!]) assertAllowlisted(failure);
+      assert.deepEqual([atHandoff!.stage, atHandoff!.code], ["handoff_window", "owner_authorization_outside_window"]);
+      assert.deepEqual([later!.stage, later!.code], ["authorization_window", "owner_authorization_outside_window"]);
+    } finally { await f.dispose(); }
+  });
+}
+
 test("a journal release that fails keeps the call unknown and it is never sent", async () => {
   const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
   let sends = 0, broken = true;
