@@ -7,7 +7,10 @@ import {
   bytes32,
 } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
-import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import {
+  localCanonicalCommunity,
+  type CanonicalSnapshot,
+} from "../packages/recognition/canonical-community.ts";
 import {
   acceptedIntent,
   type AcceptedIntent,
@@ -26,6 +29,11 @@ import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 
 /** Reverse service protocol. Only the current pinned managed signers may call
  * it. Browser cookies and owner signatures are not service authority. */
+/** The reader derives the owner window from the owner record it verifies
+ * itself, so the snapshot leaves without the host's copy of it. */
+function wireSnapshot({ ownerWindow: _ownerWindow, ...snapshot }: CanonicalSnapshot) {
+  return snapshot;
+}
 export async function communityCanonicalFetch(
   request: Request,
   ports: CatalogPublicationPorts,
@@ -98,12 +106,12 @@ export async function communityCanonicalFetch(
   switch (wire.payload.action) {
     case "read":
       exact(body, ["jobId"]);
-      result = await source.read(text(body.jobId, 128));
+      result = wireSnapshot(await source.read(text(body.jobId, 128)));
       break;
     case "source":
       exact(body, ["source"]);
-      result = await source.read(
-        (await source.source(publicationSource())).jobId,
+      result = wireSnapshot(
+        await source.read((await source.source(publicationSource())).jobId),
       );
       break;
     case "posting":

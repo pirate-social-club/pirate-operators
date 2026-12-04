@@ -11,7 +11,7 @@ import { originalIdentification } from "../packages/recognition/original-identif
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { recognitionEffectBudget } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile, type AcceptedIntent, type RecognitionProfile } from "../packages/recognition/intent.ts";
-import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
+import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recognition/canonical-intent.ts";
 import { canonicalCommunity, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
@@ -26,6 +26,10 @@ export interface SharedRecognitionRuntimeInputs {
   db:D1Database; profile:RecognitionProfile; signer:PrivateKeyAccount;
   binding:ManagedCatalogBinding; credentials:AcrCredentials; catalogToken:string;
   communities:ReadonlyMap<string,CanonicalIntentPorts | CanonicalCommunity>;
+  /** The service's own verified owner grant window for each community (its
+   * registration), never learned from a community reply. A community without
+   * one cannot authorize a recognition request. */
+  grants:ReadonlyMap<string,RecognitionWindow>;
   quotas:{service:number;community:number};
   queue:{send(message:RecognitionWake):Promise<unknown>};
   cancellation(ports:CanonicalIntentPorts,intent:AcceptedIntent):Promise<string>;
@@ -44,6 +48,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
   const profile=recognitionProfile(inputs.profile),binding=validateProviderBinding(inputs.binding,profile,credentials),
     now=inputs.now??Date.now,store=()=>new RecognitionStore(inputs.db,profile.namespace,now),
     community=(id:string)=>{const ports=inputs.communities.get(id);insist(ports,'recognition_community_unconfigured',503);return canonicalCommunity(ports);};
+  const ownerWindows=new Map<string,RecognitionWindow>();
   const localCommunity=(id:string)=>{const ports=inputs.communities.get(id);
     insist(ports && "db" in ports,'recognition_remote_withdrawal_or_cancellation_unconfigured',503);return ports;};
   const installation=async()=>{
@@ -104,12 +109,19 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
           await community(p.communityId).authorize(p,hashJson({recordingId:r.recording_id,attempt:r.attempt,purpose:'verify'}));}
       }},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,diagnostics:inputs.diagnostics,
-      verifyIntent:async(a,jobId)=>(await community(a.communityId).read(jobId)).intent,
+      verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);
+        // Keyed by the owner record's content hash, so the dates cannot differ between reads.
+        ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);return s.intent;},
       verifyPosting:(a,p,posting)=>community(a.communityId).posting(p,posting),
       verifyPublication:(a,p,posting)=>community(a.communityId).publication(p,posting),
       verifyCancellation:(a,p)=>inputs.cancellation(localCommunity(a.communityId),p),
       original:originalIdentification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,now,sample,
-        authorize:(p,id)=>community(p.communityId).authorize(p,id),
+        // The send window is the community's reply narrowed by the service's own
+        // grant and the verified owner record of this intent, read at freshness.
+        authorize:async(p,id)=>{const host=await community(p.communityId).authorize(p,id),
+          grant=inputs.grants.get(p.communityId),owner=ownerWindows.get(p.ownerAuthorizationSha256);
+          insist(grant,"recognition_grant_window_unavailable",503);insist(owner,"recognition_owner_window_unavailable",503);
+          return {validFrom:Math.max(host.validFrom,grant.validFrom,owner.validFrom),expiresAt:Math.min(host.expiresAt,grant.expiresAt,owner.expiresAt)};},
         // The receipt callback is the canonical journal. A missing retained response is unresolved.
         recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,
       wake:async reservationId=>{await inputs.queue.send({kind:'reservation',reservationId});},wakeRecording},

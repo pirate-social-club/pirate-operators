@@ -21,7 +21,9 @@ export const recognitionOwner=privateKeyToAccount(`0x${"51".repeat(32)}`),otherO
   reservationSigner=privateKeyToAccount(`0x${"73".repeat(32)}`);
 /** providerTimer and wrapProvider are explicit simulations of the deadline clock and provider network. */
 export async function reservationFixture(options:{secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
-  providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport}={}) {
+  providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
+  /** The recognition service's clock in milliseconds; the communities keep real time. */
+  serviceNow?:()=>number}={}) {
   const mf=new Miniflare({modules:true,script:"export default {fetch(){throw Error('unused')}}",compatibilityDate:"2026-08-06",d1Databases:['DB']});
   const db=await mf.getD1Database('DB');
   const sql=await readFile(new URL('../packages/recognition/schema.sql',import.meta.url),'utf8');
@@ -55,6 +57,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
       publisherAccount:privateKeyToAccount(`0x${"62".repeat(32)}`),
       community:{communityId:communityId(6343,registry),registry,directory:a.configuration.directory,origin:'https://second-community.example'}});
   communities.set(a.configuration.communityId,a.canonicalPorts);communities.set(b.configuration.communityId,b.canonicalPorts);
+  // The service's own registration grant for each community; tests may narrow an entry.
+  const grants=new Map([a,b].map(f=>[f.configuration.communityId,{validFrom:f.grant.validFrom,expiresAt:f.grant.expiresAt}]));
   const provider={async request(request:Request) {
     const url=new URL(request.url);
     if(url.hostname.startsWith('identify-')) {
@@ -81,7 +85,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   }};
   let nextSign:(()=>Promise<void>)|null=null;
   const signer:PrivateKeyAccount={...reservationSigner,async signTypedData(parameters) {const hook=nextSign;nextSign=null;await hook?.();return reservationSigner.signTypedData(parameters);}};
-  const build=()=>sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities,
+  const build=()=>sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities,grants,now:options.serviceNow,
     quotas:{service:100,community:60},journal,queue:{send:async message=>{wakes.push(message);}},providerTransport:options.wrapProvider?.(provider)??provider,
     providerTimer:options.providerTimer,diagnostics:options.diagnostics,
     cancellation:async(ports,p)=>{
@@ -112,7 +116,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     return {f,env,ports,call,signIn,queue,async deliver(id:string){let outcome='';await communityQueue({messages:[{body:{jobId:id},ack:()=>{outcome='ack';},retry:()=>{outcome='retry';}} as unknown as Message<{jobId:string}>]},env,ports);return outcome;},
       recover:()=>communityScheduled(env,ports)};
   });
-  return {db,profile,binding,communities,apps,wakes,flags,counts,requests,responses,files,
+  return {db,profile,binding,communities,grants,apps,wakes,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */

@@ -566,6 +566,12 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         catalogToken: "explicit-fixture-token",
         signer,
         communities,
+        grants: new Map([
+          [
+            c.profile.communityId,
+            { validFrom: grant.validFrom, expiresAt: grant.expiresAt },
+          ],
+        ]),
         quotas: { service: 100, community: 60 },
         journal,
         queue: {

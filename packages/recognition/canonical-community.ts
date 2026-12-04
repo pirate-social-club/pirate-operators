@@ -20,6 +20,8 @@ export interface CanonicalSnapshot {
   title: string;
   lyrics: string;
   ownerAuthorization: unknown;
+  /** Window of the verified owner authorization bound to intent.ownerAuthorizationSha256. */
+  ownerWindow: RecognitionWindow;
 }
 export type CanonicalSource = AcceptedIntent | VerifiedPublication;
 export function requireSameCanonicalSource(
@@ -79,7 +81,10 @@ export function localCanonicalCommunity(
   ports: CanonicalIntentPorts,
 ): CanonicalCommunity {
   const read = async (jobId: string): Promise<CanonicalSnapshot> => {
-    const { intent, config, input } = await readCanonicalIntent(ports, jobId);
+    const { intent, config, input, owner } = await readCanonicalIntent(
+      ports,
+      jobId,
+    );
     return {
       intent,
       config,
@@ -87,6 +92,7 @@ export function localCanonicalCommunity(
       title: input.metadata.title,
       lyrics: input.metadata.lyrics.sourceText,
       ownerAuthorization: await ports.ownerAuthorization(),
+      ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
     };
   };
   const source = async (p: CanonicalSource) => {
