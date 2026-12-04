@@ -110,8 +110,8 @@ const phases = [
   "failed",
 ];
 
-/** Same decentralized protocol as live/upload.tsx, draft.ts and stem-upload.tsx;
- * no legacy form runtime, creator provider or synthesized receipt. */
+/** Decentralized song publication protocol; no legacy form runtime, creator
+ * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
   private busy = false;
