@@ -36,9 +36,12 @@ export interface ProviderDispatch {
   before?: () => Promise<void>;
   /** Journals the send. A failure before or inside commit sent nothing. */
   commit?: () => Promise<void>;
-  /** Undoes a successful commit when arming the deadline failed, which is
-   * before the transport is called. Never called once the transport has been
-   * called. If it fails, the send stays journaled. */
+  /** A synchronous final check after commit, immediately before the deadline
+   * is armed and the transport is called. A throw is a proven pre-send failure. */
+  handoff?: () => void;
+  /** Undoes a successful commit when the handoff check or arming the deadline
+   * failed, which is before the transport is called. Never called once the
+   * transport has been called. If it fails, the send stays journaled. */
   release?: () => Promise<void>;
   signal?: AbortSignal;
   timer?: ProviderDeadlineTimer;
@@ -78,6 +81,7 @@ export async function providerRequest(
     if (dispatch.commit) await dispatch.commit();
     let handle: unknown;
     try {
+      dispatch.handoff?.();
       handle = timer.set(
         () =>
           deadline.abort(
@@ -87,7 +91,8 @@ export async function providerRequest(
       );
     } catch (error) {
       // The transport was not called. The innermost stage wins, so a failed
-      // release reports itself and the send stays journaled.
+      // release reports itself and the send stays journaled, and a handoff
+      // check keeps its own stage.
       await atStage("dispatch_prepare", async () => {
         if (dispatch.release) await dispatch.release();
         throw error;

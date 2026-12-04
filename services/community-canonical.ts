@@ -149,8 +149,13 @@ export async function communityCanonicalFetch(
       break;
     case "authorize":
       exact(body, ["source", "operationId"]);
-      await source.authorize(publicationSource(), bytes32(body.operationId));
-      result = { authorized: true };
+      result = {
+        authorized: true,
+        ...(await source.authorize(
+          publicationSource(),
+          bytes32(body.operationId),
+        )),
+      };
       break;
     case "ready":
       exact(body, ["intent"]);

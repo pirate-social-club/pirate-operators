@@ -26,7 +26,10 @@ export interface IdentifyDispatch {
   /** Journals the send after the checks, once the outbound request is built.
    * The deadline is armed after it, immediately before the transport call. */
   commit?: () => Promise<void>;
-  /** Undoes commit when arming the deadline failed, before any transport call. */
+  /** Synchronous final check after commit, just before the transport call. */
+  handoff?: () => void;
+  /** Undoes commit when the handoff check or arming the deadline failed,
+   * before any transport call. */
   release?: () => Promise<void>;
   /** Caller cancellation; it aborts the same send as the deadline. */
   signal?: AbortSignal;
@@ -122,6 +125,7 @@ export async function identifyMp3(
       deadlineMs: ACR_IDENTIFY_DEADLINE_MS,
       before: dispatch.before,
       commit: dispatch.commit,
+      handoff: dispatch.handoff,
       release: dispatch.release,
       signal: dispatch.signal,
       timer: dispatch.timer,

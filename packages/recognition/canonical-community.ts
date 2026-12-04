@@ -6,7 +6,9 @@ import {
   canonicalPosting,
   canonicalPublication,
   readCanonicalIntent,
+  recognitionWindow,
   type CanonicalIntentPorts,
+  type RecognitionWindow,
 } from "./canonical-intent.ts";
 import type { AcceptedIntent, PostingBinding } from "./intent.ts";
 import type { VerifiedPublication } from "./model.ts";
@@ -68,7 +70,10 @@ export interface CanonicalCommunity {
     publication: CanonicalSource,
     signal?: AbortSignal,
   ): Promise<Uint8Array<ArrayBuffer>>;
-  authorize(source: CanonicalSource, operationId: string): Promise<void>;
+  authorize(
+    source: CanonicalSource,
+    operationId: string,
+  ): Promise<RecognitionWindow>;
 }
 export function localCanonicalCommunity(
   ports: CanonicalIntentPorts,
@@ -145,8 +150,11 @@ export function localCanonicalCommunity(
     },
     async authorize(p, id) {
       await source(p);
-      await ports.authorizeRecognition(id, hashJson(p));
+      const window = recognitionWindow(
+        await ports.authorizeRecognition(id, hashJson(p)),
+      );
       await source(p);
+      return window;
     },
   };
 }

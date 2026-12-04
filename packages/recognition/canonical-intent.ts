@@ -23,8 +23,17 @@ export interface CanonicalIntentPorts {
   posting:PostingPorts;
   /** Existing linked-account fence, mandatory in connected authority compositions. */
   currentAccount(accountId:string,wallet:string,authorId:string):Promise<void>;
-  /** Existing owner recognition allowance; same operation never replenishes it. */
-  authorizeRecognition(operationId:string,requestHash:string):Promise<void>;
+  /** Existing owner recognition allowance; same operation never replenishes it.
+   * Returns the owner's effective spending window, checked again at the send. */
+  authorizeRecognition(operationId:string,requestHash:string):Promise<RecognitionWindow>;
+}
+/** Unix seconds: new paid recognition requests may be sent only while validFrom <= now < expiresAt. */
+export interface RecognitionWindow { validFrom:number; expiresAt:number }
+export function recognitionWindow(value:unknown):RecognitionWindow {
+  const o=object(value),validFrom=o.validFrom,expiresAt=o.expiresAt;
+  insist(Number.isSafeInteger(validFrom)&&Number.isSafeInteger(expiresAt)&&(validFrom as number)>=0&&(validFrom as number)<(expiresAt as number),
+    "recognition_window_invalid",503);
+  return {validFrom:validFrom as number,expiresAt:expiresAt as number};
 }
 export async function readCanonicalIntent(ports:CanonicalIntentPorts,jobId:string) {
   const snapshot=()=>ports.db.withSession('first-primary').prepare(`SELECT j.input_hash,j.authority_json,j.created_at,s.*,

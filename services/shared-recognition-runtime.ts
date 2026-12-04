@@ -108,7 +108,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       verifyPosting:(a,p,posting)=>community(a.communityId).posting(p,posting),
       verifyPublication:(a,p,posting)=>community(a.communityId).publication(p,posting),
       verifyCancellation:(a,p)=>inputs.cancellation(localCommunity(a.communityId),p),
-      original:originalIdentification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,sample,
+      original:originalIdentification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,now,sample,
         authorize:(p,id)=>community(p.communityId).authorize(p,id),
         // The receipt callback is the canonical journal. A missing retained response is unresolved.
         recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,
