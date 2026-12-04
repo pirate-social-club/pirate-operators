@@ -14,10 +14,14 @@ import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
 import type { RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
+import type { ProviderDeadlineTimer, ProviderTransport } from "../packages/moderation/provider-http.ts";
+import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
 
 export const recognitionOwner=privateKeyToAccount(`0x${"51".repeat(32)}`),otherOwner=privateKeyToAccount(`0x${"52".repeat(32)}`),
   reservationSigner=privateKeyToAccount(`0x${"73".repeat(32)}`);
-export async function reservationFixture(options:{secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database}={}) {
+/** providerTimer and wrapProvider are explicit simulations of the deadline clock and provider network. */
+export async function reservationFixture(options:{secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
+  providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport}={}) {
   const mf=new Miniflare({modules:true,script:"export default {fetch(){throw Error('unused')}}",compatibilityDate:"2026-08-06",d1Databases:['DB']});
   const db=await mf.getD1Database('DB');
   const sql=await readFile(new URL('../packages/recognition/schema.sql',import.meta.url),'utf8');
@@ -31,7 +35,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   await db.prepare('INSERT INTO shared_recognition_installation VALUES(?,?,?,?)').bind(namespace,profile.sha256,journal.epoch,journal.restoreAnchorSha256).run();
   const communities=new Map<string,CanonicalIntentPorts>(),wakes:RecognitionWake[]=[],files=new Map<string,Record<string,unknown>>(),
     flags={outage:false,indexing:false,lostIdentify:false,lostUpload:false,lostDelete:false,ambiguous:false,loseReserveAck:false,loseBindAck:false,loseCommitAck:false,unknownBeforeUpload:false,loseReserveBeforeService:false},
-    counts={identifies:0,uploads:0,deletes:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>();
+    counts={identifies:0,uploads:0,deletes:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>(),
+    responses:Array<{path:string;status:number;body:string}>=[];
   let runtime:ReturnType<typeof sharedRecognitionRuntime>;
   const transport=async(request:Request)=>{
     requests.push(request.clone());const path=new URL(request.url).pathname;
@@ -39,6 +44,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
       flags.loseReserveBeforeService=false;throw Error('simulated transport loss before central received the original');
     }
     const response=await runtime.fetch(request);
+    responses.push({path,status:response.status,body:await response.clone().text()});
     if((path==='/v1/reservations'&&flags.loseReserveAck)||(path.endsWith('/bind')&&flags.loseBindAck)||(path.endsWith('/commit')&&flags.loseCommitAck)) {
       flags.loseReserveAck=flags.loseBindAck=flags.loseCommitAck=false;throw Error('simulated lost central acknowledgement');
     }
@@ -76,7 +82,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   let nextSign:(()=>Promise<void>)|null=null;
   const signer:PrivateKeyAccount={...reservationSigner,async signTypedData(parameters) {const hook=nextSign;nextSign=null;await hook?.();return reservationSigner.signTypedData(parameters);}};
   const build=()=>sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities,
-    quotas:{service:100,community:60},journal,queue:{send:async message=>{wakes.push(message);}},providerTransport:provider,
+    quotas:{service:100,community:60},journal,queue:{send:async message=>{wakes.push(message);}},providerTransport:options.wrapProvider?.(provider)??provider,
+    providerTimer:options.providerTimer,diagnostics:options.diagnostics,
     cancellation:async(ports,p)=>{
       const operation=await ports.db.withSession('first-primary').prepare("SELECT operation_id FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL").bind(p.jobId).first();
       assert.equal(operation,null,'no signed posting may remain cancellable');return hashJson({cancelled:p.jobId,input:p.inputHash});
@@ -105,7 +112,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     return {f,env,ports,call,signIn,queue,async deliver(id:string){let outcome='';await communityQueue({messages:[{body:{jobId:id},ack:()=>{outcome='ack';},retry:()=>{outcome='retry';}} as unknown as Message<{jobId:string}>]},env,ports);return outcome;},
       recover:()=>communityScheduled(env,ports)};
   });
-  return {db,profile,binding,communities,apps,wakes,flags,counts,requests,files,
+  return {db,profile,binding,communities,apps,wakes,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},

@@ -217,6 +217,10 @@ export function DanceRecorderPanel(props: {
     if (held) return "This recording needs confirmation. Resume to continue.";
     if (error instanceof VideoCaptureError && error.reason === "camera_denied")
       return "Camera or microphone access is off. Allow access in your browser, then retry.";
+    if (error instanceof VideoCaptureError && error.reason === "camera_missing")
+      return "No camera or microphone found.";
+    if (error instanceof VideoCaptureError && error.reason === "camera_unavailable")
+      return "Couldn’t start the camera. Close other apps using it, then retry.";
     if (
       error instanceof VideoCaptureError &&
       error.reason === "capability_unavailable"

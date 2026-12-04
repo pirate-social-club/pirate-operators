@@ -181,7 +181,91 @@ test("a late finished receipt recovers this take without another ticket or captu
   await vi.waitFor(() => expect(host.textContent).toContain("Great work!"));
   expect(service.ticket).not.toHaveBeenCalled();
   expect(capture.started).not.toHaveBeenCalled();
-  expect(host.textContent).toContain("Publication status: pending.");
+  expect(host.textContent).toContain("Your result is saved but not published yet.");
+});
+// Results publication panel, workspace_owner answer of December 3: show it
+// only when there is a publication status to tell, in plain words, keep
+// "Check again" for an unresolved status, and hide it when there is no
+// publication record. Ways it can go wrong, written down first: the raw state
+// leaks ("Publication status: pending."); a result with no publication record
+// still shows a panel; "Check again" shows for a final status; a check that
+// finds the result published keeps the pending words; a failed check hides
+// the status it could not refresh; a published result the chain has not
+// confirmed yet reads as final, though the operator may still republish it.
+// From the PR 122 review: "Check again" is offered for a private result the
+// operator never re-reads (kept private before anything was sent, no
+// `checkedAt`), and a result on chain awaiting confirmation is described as
+// not published.
+type Publication = {
+  state: string;
+  confirmed?: boolean;
+  reason?: string;
+  checkedAt?: number;
+} | null;
+const finishedWith = (publication: Publication): KaraokeAttemptView =>
+  ({
+    ...recovered,
+    record: { ...(recovered as { record: object }).record, publication },
+  }) as KaraokeAttemptView;
+async function resultsWith(publication: Publication) {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(opened)
+    .mockResolvedValue(finishedWith(publication));
+  const { host } = mount(service);
+  await start(host);
+  await vi.waitFor(() => expect(host.textContent).toContain("Great work!"));
+  return { host, service };
+}
+const checkAgain = (host: HTMLElement) =>
+  [...host.querySelectorAll("button")].find(
+    (node) => node.textContent?.trim() === "Check again",
+  );
+test("a result with no publication record shows no publication panel", async () => {
+  const { host } = await resultsWith(null);
+  expect(host.querySelector("[data-karaoke-publication]")).toBeNull();
+  expect(host.textContent).not.toContain("Publication");
+  expect(host.textContent).not.toContain("Your result is");
+  expect(checkAgain(host)).toBeUndefined();
+});
+test("a pending publication says so plainly, and Check again re-reads the same result", async () => {
+  const { host, service } = await resultsWith({ state: "pending" });
+  expect(host.textContent).toContain("Your result is saved but not published yet.");
+  expect(host.textContent).not.toContain("Publication status");
+  expect(host.textContent).not.toContain("Result publication");
+  const reads = vi.mocked(service.attempt).mock.calls.length;
+  vi.mocked(service.attempt).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  checkAgain(host)!.click();
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Couldn't check right now."),
+  );
+  expect(host.textContent).toContain("Your result is saved but not published yet.");
+  vi.mocked(service.attempt).mockResolvedValue(finishedWith({ state: "published" }));
+  checkAgain(host)!.click();
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Your result is published."),
+  );
+  expect(vi.mocked(service.attempt).mock.calls.length).toBe(reads + 2);
+  expect(service.ticket).not.toHaveBeenCalled();
+  expect(host.textContent).not.toContain("Couldn't check right now.");
+  expect(checkAgain(host)).toBeUndefined();
+});
+test.each([
+  [{ state: "published" }, "Your result is published.", false],
+  [{ state: "published", confirmed: true }, "Your result is published.", false],
+  [{ state: "published", confirmed: false }, "Publication is awaiting confirmation.", true],
+  [{ state: "failed" }, "Your result is saved but could not be published.", false],
+  // Kept private before anything was sent: the operator never reads it again.
+  [{ state: "private", revision: 1, reason: "authorization_withdrawn" }, "Your result is saved but not published.", false],
+  // Withheld after a transaction was allocated: re-read from chain, may publish.
+  [{ state: "private", revision: 1, reason: "authorization_withdrawn", checkedAt: 1_700_000_000 }, "Your result is saved but not published.", true],
+] as const)("publication %j reads %j", async (publication, words, unresolved) => {
+  const { host } = await resultsWith(publication);
+  expect(host.textContent).toContain(words);
+  expect(host.textContent).not.toContain("Publication status");
+  expect(Boolean(checkAgain(host))).toBe(unresolved);
+  if (words !== "Your result is published.")
+    expect(host.textContent).not.toContain("Your result is published.");
 });
 test("recovery refuses another tab's ticket instead of replacing the charged identity", async () => {
   const service = port();
@@ -264,6 +348,55 @@ test("a missing result can be checked again without another ticket or capture", 
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(service.ticket).not.toHaveBeenCalled();
   expect(capture.started).toHaveBeenCalledOnce();
+});
+
+// Audit finding 15. The page handed the lyric stage an uncached expression,
+// so every 50 ms clock tick re-sorted and re-mapped the whole song and the
+// stage recreated every word span. Ways this hurts, written down first: the
+// spans under the singer's eye are thrown away and rebuilt twenty times a
+// second; a word's fill animation restarts from scratch on every tick;
+// assistive state on the span is lost. The test watches one word's span while
+// the clock moves through it.
+test("the lyric stage keeps its word spans while the song plays", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({
+    state: "none",
+  } as KaraokeAttemptView);
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  const audio = await vi.waitFor(() => {
+    const value = host.querySelector("audio");
+    expect(value).not.toBeNull();
+    return value!;
+  });
+  Object.defineProperty(audio, "paused", { configurable: true, get: () => false });
+  const at = (seconds: number) =>
+    Object.defineProperty(audio, "currentTime", {
+      configurable: true,
+      get: () => seconds,
+      set: () => {},
+    });
+  const firstWord = () =>
+    host.querySelector<HTMLElement>(".karaoke-line-active .karaoke-token");
+  // The line moves from the cue slot to the active slot once, when it starts.
+  at(1.05);
+  const word = await vi.waitFor(() => {
+    const value = firstWord();
+    expect(value?.dataset.tokenState).toBe("active");
+    return value!;
+  });
+  // Then the clock runs through the line and past its end, where the stage
+  // holds the last line: several 50 ms ticks per step. The fixture line has no
+  // word timings, so its one token spans the whole line.
+  for (const seconds of [1.2, 2, 3, 4.2]) {
+    at(seconds);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  await vi.waitFor(() =>
+    expect(firstWord()?.dataset.tokenState).toBe("complete"),
+  );
+  expect(firstWord()).toBe(word);
 });
 
 test("an unknown Karaoke start checks itself and centers a safe retry when nothing opened", async () => {
