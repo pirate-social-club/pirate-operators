@@ -1,0 +1,343 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { openSqliteD1 } from "./d1-sqlite.ts";
+import { privateDirectory, type OperationLease } from "./backend-state.ts";
+import {
+  fundedPin,
+  type PinGrant,
+  type PinStatus,
+} from "../../packages/release/pin-operations.ts";
+import {
+  checkPinListAccess,
+  type PinIntent,
+  type IpfsTransport,
+} from "../../packages/community/ipfs.ts";
+import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import {
+  ownerReleaseFetch,
+  type OwnerReleaseService,
+} from "../../packages/release/owner-release.ts";
+import { insist } from "../../packages/community/common.ts";
+
+/** VPS-local pin execution for community-owned publication. The component
+ * accepts authorized pin work — an immutable operation identity, the grant
+ * scope it spends against, the exact content intent and the approved bytes —
+ * and executes it through the shared funded-pin journal with the credential
+ * resolved from the community media vault. The operation is journaled before
+ * any provider submission; a lost provider reply leaves the operation
+ * uncertain and reconciliation resumes that same operation by its expected
+ * root, never a second non-idempotent add. Confirmation requires both the
+ * retained pin and independent public retrieval of the exact bytes.
+ *
+ * The token plaintext exists only inside the vault's useToken callback scope.
+ * Nothing here writes it to the journal, a log or an evidence record, and the
+ * journal file itself is harmless to retain: it holds operation state,
+ * content digests and provider receipts, never secrets. */
+export interface CommunityPinExecutorInputs {
+  /** Private state root the installation owns; the journal database lives in
+   * a dedicated child created mode 0700. */
+  stateRoot: string;
+  vault: CommunityMediaStorage;
+  lease: OperationLease;
+  installationId: string;
+  send?: IpfsTransport;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS pin_credentials (
+  operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
+);
+CREATE TABLE IF NOT EXISTS pin_installation (
+  id INTEGER PRIMARY KEY CHECK(id=1), installation_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS moderation_request_nonces (
+  community_id TEXT NOT NULL, nonce TEXT NOT NULL, wire_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL, PRIMARY KEY(community_id,nonce)
+);
+CREATE TABLE IF NOT EXISTS owner_budget_windows (
+  scope TEXT PRIMARY KEY, valid_from INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  limits_sha256 TEXT NOT NULL, CHECK(valid_from<expires_at)
+);
+CREATE TABLE IF NOT EXISTS owner_releases (
+  job_id TEXT PRIMARY KEY, release_key TEXT NOT NULL UNIQUE, owner_scope TEXT NOT NULL,
+  request_hash TEXT NOT NULL, context_json TEXT NOT NULL, admission_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS funded_pins (
+  operation_id TEXT PRIMARY KEY,
+  request_hash TEXT NOT NULL,
+  grant_hash TEXT NOT NULL,
+  intent_json TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('prepared','running','uncertain','confirmed')),
+  provider_receipt_json TEXT,
+  result_json TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spending_budgets (
+  scope TEXT NOT NULL,
+  period TEXT NOT NULL,
+  asset TEXT NOT NULL,
+  ceiling TEXT NOT NULL,
+  reserved TEXT NOT NULL DEFAULT '0',
+  spent TEXT NOT NULL DEFAULT '0',
+  version INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(scope,period,asset)
+);
+CREATE TABLE IF NOT EXISTS spending_reservations (
+  reservation_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  period TEXT NOT NULL,
+  asset TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  amount TEXT NOT NULL,
+  actual TEXT,
+  status TEXT NOT NULL CHECK(status IN ('reserved','settled')),
+  PRIMARY KEY(reservation_id,scope,period,asset),
+  FOREIGN KEY(scope,period,asset) REFERENCES spending_budgets(scope,period,asset)
+);
+CREATE TABLE IF NOT EXISTS transaction_guards (
+  guard_id TEXT PRIMARY KEY,
+  valid INTEGER NOT NULL CHECK(valid=1)
+);
+`;
+
+export interface CommunityPinJournalView {
+  operationId: string;
+  state: "prepared" | "running" | "uncertain" | "confirmed";
+  grantHash: string;
+  requestHash: string;
+  intent: unknown;
+  result: unknown;
+  providerReceipt: unknown;
+}
+
+export interface CommunityPinExecutor {
+  /** Execute or reconcile one immutable pin operation. Execute mode journals
+   * and submits; reconcile mode never submits and reports absent for an
+   * unknown operation. Both modes confirm through the same retention and
+   * independent retrieval proof. */
+  pin(
+    operationId: string,
+    grant: PinGrant,
+    intent: PinIntent,
+    bytes: Uint8Array,
+    mode: "execute" | "reconcile",
+    beforeAdd?: () => Promise<void>,
+  ): Promise<PinStatus>;
+  release(
+    request: Request,
+    authority: Pick<
+      OwnerReleaseService,
+      "origin" | "ownerGrant" | "pairings" | "currentConfiguration"
+    > & { catalog: NonNullable<OwnerReleaseService["catalog"]> },
+    beforePurchase: () => Promise<void>,
+  ): Promise<Response>;
+  /** Non-secret journal observation for evidence and service readback. */
+  journal(operationId: string): Promise<CommunityPinJournalView | null>;
+  close(): Promise<void>;
+}
+
+export async function openCommunityPinExecutor(
+  input: CommunityPinExecutorInputs,
+): Promise<CommunityPinExecutor> {
+  await input.lease.assertHeld();
+  assert.equal(input.installationId, input.lease.installationId);
+  const root = resolve(input.stateRoot);
+  await privateDirectory(root);
+  const directory = resolve(root, "community-pin-journal");
+  await mkdir(directory, { mode: 0o700, recursive: false }).catch(
+    (error: { code?: string }) => {
+      if (error?.code !== "EEXIST") throw error;
+    },
+  );
+  await privateDirectory(directory);
+  const file = join(directory, "pin-journal.sqlite");
+  const db = openSqliteD1(file);
+  try {
+    for (const statement of SCHEMA.split(";")
+      .map((part) => part.trim())
+      .filter(Boolean))
+      await db.exec(statement);
+    await db
+      .prepare(
+        "INSERT INTO pin_installation VALUES(1,?) ON CONFLICT DO NOTHING",
+      )
+      .bind(input.installationId)
+      .run();
+    assert.equal(
+      await db
+        .prepare("SELECT installation_id FROM pin_installation WHERE id=1")
+        .first("installation_id"),
+      input.installationId,
+    );
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const send = input.send ?? ((request: Request) => fetch(request));
+  let closed = false;
+  const executor: CommunityPinExecutor = {
+    async release(request, authority, beforePurchase) {
+      await input.lease.assertHeld();
+      // Catalog releases read the sealed audio from the authenticated community source.
+      return ownerReleaseFetch(request, db as unknown as D1Database, null, {
+        ...authority,
+        acrEndpoint: "",
+        beforeLocalPurchase: beforePurchase,
+        localPin: executor.pin,
+      });
+    },
+    async pin(operationId, grant, intent, bytes, mode, beforeAdd) {
+      await input.lease.assertHeld();
+      assert(!closed, "community_pin_executor_closed");
+      assert(bytes.length > 0, "community_pin_bytes_required");
+      const generationForOperation = () =>
+        db
+          .prepare(
+            "SELECT generation FROM pin_credentials WHERE operation_id=?",
+          )
+          .bind(operationId)
+          .first<number>("generation");
+      const storedGeneration = await generationForOperation();
+      const prior = await db
+        .prepare("SELECT state FROM funded_pins WHERE operation_id=?")
+        .bind(operationId)
+        .first<{ state: string }>();
+      if (mode === "reconcile" && (!prior || prior.state === "prepared"))
+        return { state: "absent" };
+      const active = await input.vault.status();
+      if (storedGeneration === null && (!prior || prior.state === "prepared"))
+        insist(
+          active?.observation.outcome === "ok",
+          "community_storage_access_unconfirmed",
+          503,
+        );
+      // A dispatched operation from the older journal has no generation column.
+      // It can only be attributed if this vault has never rotated.
+      if (prior && prior.state !== "prepared" && storedGeneration === null)
+        insist(
+          active?.generation === 1,
+          "community_pin_generation_unknown",
+          409,
+        );
+      const generation =
+        prior?.state === "prepared"
+          ? active?.generation
+          : (storedGeneration ?? active?.generation);
+      insist(generation, "community_storage_access_unconfirmed", 503);
+      const capture = async () => {
+        await db
+          .prepare(
+            "INSERT INTO pin_credentials VALUES(?,?) ON CONFLICT DO NOTHING",
+          )
+          .bind(operationId, generation)
+          .run();
+        insist(
+          (await generationForOperation()) === generation,
+          "community_pin_generation_changed",
+          409,
+        );
+      };
+      if (prior && prior.state !== "prepared" && storedGeneration === null)
+        await capture();
+      return input.vault.useToken(async (token) => {
+        let refusal: { error: unknown } | undefined;
+        const result = await fundedPin(
+          db as unknown as D1Database,
+          operationId,
+          grant,
+          intent,
+          bytes,
+          token,
+          async (request) => {
+            if (new URL(request.url).pathname === "/api/v0/add") {
+              try {
+                await input.lease.assertHeld();
+                const live = await input.vault.status();
+                insist(
+                  live?.generation === generation &&
+                    live.observation.outcome === "ok",
+                  "community_storage_access_unconfirmed",
+                  503,
+                );
+                await beforeAdd?.();
+              } catch (error) {
+                refusal = { error };
+                throw error;
+              }
+            }
+            return send(request);
+          },
+          mode,
+          async () => {
+            const live = await input.vault.status();
+            insist(
+              live?.generation === generation &&
+                live.observation.outcome === "ok" &&
+                (await checkPinListAccess(token, send)).state === "ok",
+              "community_storage_access_unconfirmed",
+              503,
+            );
+            // Commit bucket selection and exclusive add ownership in one transaction.
+            const rows = await db.batch([
+              db
+                .prepare(
+                  `INSERT INTO pin_credentials(operation_id,generation)
+              SELECT ?,? WHERE EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared')
+              ON CONFLICT(operation_id) DO UPDATE SET generation=excluded.generation`,
+                )
+                .bind(operationId, generation, operationId),
+              db
+                .prepare(
+                  "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' RETURNING operation_id",
+                )
+                .bind(operationId),
+            ]);
+            insist(
+              (await generationForOperation()) === generation,
+              "community_pin_generation_changed",
+              409,
+            );
+            return rows[1]!.results.length === 1;
+          },
+        );
+        if (refusal) {
+          // This caller owned the claim and never invoked the provider transport.
+          await db
+            .prepare(
+              "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state='uncertain' AND provider_receipt_json IS NULL",
+            )
+            .bind(operationId)
+            .run();
+          throw refusal.error;
+        }
+        return result;
+      }, generation);
+    },
+    async journal(operationId) {
+      await input.lease.assertHeld();
+      const row = await db
+        .prepare("SELECT * FROM funded_pins WHERE operation_id=?")
+        .bind(operationId)
+        .first<Record<string, unknown>>();
+      if (!row) return null;
+      return {
+        operationId,
+        state: row.state as CommunityPinJournalView["state"],
+        grantHash: String(row.grant_hash),
+        requestHash: String(row.request_hash),
+        intent: row.intent_json ? JSON.parse(String(row.intent_json)) : null,
+        result: row.result_json ? JSON.parse(String(row.result_json)) : null,
+        providerReceipt: row.provider_receipt_json
+          ? JSON.parse(String(row.provider_receipt_json))
+          : null,
+      };
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      db.close();
+    },
+  };
+  return executor;
+}

@@ -682,15 +682,16 @@ test(
     await assert.rejects(
       initializeWeb2NativeOriginal(database.db, nativeCanonical(forged)),
     );
-    await assert.rejects(
-      application.fetch(
-        new Request(f.draft.origin + "/api/session", {
-          headers: { Cookie: cookie },
-        }),
-        { ...env, NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(changed) },
-      ),
-      /web2_native_original_changed/,
+    const changedOriginal = await application.fetch(
+      new Request(f.draft.origin + "/api/session", {
+        headers: { Cookie: cookie },
+      }),
+      { ...env, NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(changed) },
     );
+    assert.equal(changedOriginal.status, 503);
+    assert.deepEqual(await changedOriginal.json(), {
+      error: "web2_native_original_changed",
+    });
     await mkdir(".local/web2-owner-signing-implementation/native",{recursive:true});
     await writeFile(
       ".local/web2-owner-signing-implementation/native/original.json",

@@ -1,7 +1,10 @@
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
+import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
+import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
+import { exact, object } from "../packages/community/common.ts";
 import { nativeBusinessResponse } from "./application-native-readback.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
-import { canonicalPath } from "../packages/recognition/canonical-protocol.ts";
+import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { connectedPublicResultsAction } from "./learning-public-results.ts";
@@ -14,7 +17,12 @@ import {
   type AuthorityRecoveryPorts,
 } from "../packages/community-setup/authority-recovery.ts";
 import { privateKeyToAccount } from "viem/accounts";
-import type { Hex } from "viem";
+import { BaseError, ContractFunctionRevertedError, keccak256, type Hex } from "viem";
+import {
+  installationReadbackMessage,
+  installationReadbackTypedData,
+} from "../packages/community/web2-installation-readback.ts";
+import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
   accountSession,
   authenticatedWrite,
@@ -39,7 +47,7 @@ import { readAndCacheWeb2Configuration } from "./community-web2-configuration-ca
 import { communityPrivatePractice, requirePrivateStudy } from "./community-private-practice.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
-import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { readSignInMessageV4 } from "../packages/protocol/learning-results-v4.ts";
 import { directoryHistoryCache } from "../packages/community/configuration-index.ts";
 import { publicResultManifest } from "../packages/records/result-manifest.ts";
@@ -170,6 +178,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
+  WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
 }
 export interface CommunityDependencies {
@@ -310,22 +319,48 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
+type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
+export async function web2PublishingActivationEnvironment(
+  env: CommunityEnv,
+  original: Web2InstalledOriginal,
+): Promise<CommunityEnv> {
+  const activationText = env.WEB2_PUBLISHING_ACTIVATION_JSON;
+  if (!activationText) {
+    insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
+    return env;
+  }
+  const signed = object(JSON.parse(activationText));
+  exact(signed,["schema","keyId","body","signature"]);
+  await verifyNativeRecord(signed as unknown as import("../deploy/linux/installed-records.ts").SignedRecord<unknown>, original.trust, 503);
+  const activation = web2PublishingActivationBody(signed.body, original.record.body),
+    attachment = activation.attachment;
+  return { ...env,
+    OWNER_GRANT_JSON: JSON.stringify(attachment.selection.grant),
+    OWNER_AUTHORIZATION_JSON: JSON.stringify(attachment.authorization),
+    WEB2_PUBLISHING_ATTACHMENT_SHA256: attachment.digest,
+    WEB2_PUBLISHING_ATTACHMENT_JSON: JSON.stringify(attachment),
+    WEB2_PUBLISHING_SELECTION_SHA256: attachment.selection.selectionDigest,
+    OWNER_GRANT_ADMISSION_REFERENCE: attachment.selection.admissionReference,
+    // The signed plan-bound activation is the only authenticated post-registration
+    // channel; absent the field, any legacy static binding is preserved untouched.
+    ...(activation.managedProfileHash ? { MANAGED_PROFILE_HASH: activation.managedProfileHash } : {}),
+  };
+}
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
   try {
     const actual=provided??dependencies(env), deployment=actual.deployment??deploymentProfile(env);
+    let businessEnv = env;
+    if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON)
+      businessEnv = await web2PublishingActivationEnvironment(env, await web2ApplicationOriginal(env));
     if (isWeb2Deployment(deployment)) {
-      if(env.NATIVE_APPLICATION_ORIGINAL_JSON) {
-        const original=await web2ApplicationOriginal(env);
-        insist(original.record.body.publishingAttachmentDigest === env.WEB2_PUBLISHING_ATTACHMENT_SHA256,"web2_publishing_attachment_changed",503);
-      }
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
       const path=new URL(request.url).pathname;
       insist(!web2ExcludedPath(path) || privatePracticeAllows(communityPrivatePractice(env,deployment),path), "feature_unavailable", 404);
     }
-    return await nativeBusinessResponse({request,env,
+    return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,env,actual)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual)});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
@@ -392,12 +427,14 @@ async function communityFetchBusiness(
         config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
       return config;
     };
-    if (url.pathname === canonicalPath) {
+    if (url.pathname === canonicalPath || url.pathname === communityPinSourcePath) {
+      const local = url.pathname === communityPinSourcePath;
+      insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);
       insist(web2, "not_found", 404);
       const config = await configuration(true), runtime = ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, () => configuration(true), deployment);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog);
+      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed");
     }
     if (
       ports.privateDance &&
@@ -764,12 +801,145 @@ async function communityFetchBusiness(
       },
     );
     if (release) return release;
-    const config = await configuration();
+    const readbackConfiguration = async () => {
+      try {
+        return await configuration();
+      } catch (error) {
+        if (!web2 || !env.NATIVE_APPLICATION_ORIGINAL_JSON) throw error;
+        const client = ports.publicReads?.client;
+        insist(client, "community_authority_unavailable", 503);
+        const profile = parseWeb2ProfileDocument(deployment.directoryProfile);
+        insist(
+          (await client.getChainId()) === profile.chainId,
+          "wrong_application_chain",
+          503,
+        );
+        const safe = await client.getBlock({ blockTag: "safe" }),
+          now = BigInt(Math.floor(Date.now() / 1000));
+        insist(
+          typeof safe.number === "bigint" &&
+            typeof safe.hash === "string" &&
+            typeof safe.timestamp === "bigint" &&
+            safe.timestamp <= now &&
+            now - safe.timestamp <=
+              BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+          "community_authority_unavailable",
+          503,
+        );
+        const [code, unknown] = await Promise.all([
+          client.getCode({ address: profile.directory, blockNumber: safe.number! }),
+          client.readContract({
+            address: profile.directory,
+            abi: directoryV3Abi,
+            functionName: "getCommunity",
+            args: [profile.communityId],
+            blockNumber: safe.number!,
+          }).then(
+            () => false,
+            (cause: unknown) => {
+              const reverted = cause instanceof BaseError
+                ? cause.walk((part) => part instanceof ContractFunctionRevertedError)
+                : null;
+              if (
+                reverted instanceof ContractFunctionRevertedError &&
+                reverted.data?.errorName === "UnknownCommunity"
+              )
+                return true;
+              throw cause;
+            },
+          ),
+        ]);
+        const recheck = await client.getBlock({ blockNumber: safe.number! });
+        insist(
+          unknown === true &&
+            code !== undefined &&
+            keccak256(code) === profile.directoryCodeHash &&
+            recheck.hash === safe.hash,
+          "community_authority_unavailable",
+          503,
+        );
+        const original = await web2ApplicationOriginal(env),
+          plan = original.record.body;
+        insist(
+          plan.enrollment.schema ===
+            "pirate.linux-web2-installation-authorization/1" &&
+            plan.draft.enrollment.enrollmentId ===
+              url.searchParams.get("enrollmentId") &&
+            plan.draft.enrollment.operations.every(
+              (operation) =>
+                operation.kind !== "registration" ||
+                operation.state !== "consumed",
+            ),
+          "community_authority_unavailable",
+          503,
+        );
+        return plan.draft.configuration;
+      }
+    };
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-community.json"
-    )
-      return reply(config);
+    ) {
+      const config = await readbackConfiguration();
+      const nonce = url.searchParams.get("nonce");
+      if (!nonce) return reply(config);
+      insist(
+        config.schema === "pirate.community-config/4" &&
+          /^0x[0-9a-f]{64}$/.test(nonce) &&
+          url.searchParams.get("communityId") === config.communityId &&
+          url.searchParams.get("installationId") === config.installationId &&
+          /^0x[0-9a-f]{64}$/.test(url.searchParams.get("enrollmentId") ?? ""),
+        "installation_readback_unavailable",
+        404,
+      );
+      const web2Config = config as Web2CommunityConfig,
+        original = await web2ApplicationOriginal(env),
+        plan = original.record.body;
+      insist(
+        plan.draft.enrollment.enrollmentId ===
+          url.searchParams.get("enrollmentId"),
+        "installation_readback_unavailable",
+        404,
+      );
+      const message = installationReadbackMessage({
+        enrollmentId: url.searchParams.get("enrollmentId") as Hex,
+        config: web2Config,
+        nonce: nonce as Hex,
+        installation: {
+          generation: plan.generation,
+          planId: plan.planId,
+          durableScope: plan.durableScope,
+          releaseArtifactDigest: plan.releaseArtifactDigest as Hex,
+          releaseSourceDigest: plan.releaseSourceDigest as Hex,
+          targetDigest: plan.targetDigest,
+          hostFingerprint: plan.hostFingerprint,
+        },
+      });
+      let signature: Hex;
+      try {
+        signature = await privateKeyToAccount(
+          env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
+        ).signTypedData(installationReadbackTypedData(web2Config, message));
+      } catch {
+        throw new CommunityError("installation_readback_unavailable", 503);
+      }
+      insist(
+        privateKeyToAccount(env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex).address.toLowerCase() ===
+          web2Config.publisher,
+        "installation_readback_unavailable",
+        503,
+      );
+      return reply({
+        schema: "pirate.web2-installation-readback-response/1",
+        configuration: config,
+        proof: {
+          schema: "pirate.web2-installation-readback/1",
+          ...message,
+          signature,
+        },
+      });
+    }
+    const config = await configuration();
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"

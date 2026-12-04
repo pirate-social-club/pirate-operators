@@ -1,6 +1,7 @@
 /** Frozen service/browser boundaries. No credentials or request-selected RPCs. */
 import type { Address, Hex, TypedDataDefinition } from "viem";
 import type { PreparedHostedEnrollment } from "../../packages/community-setup/hosted-enrollment-client.ts";
+import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import type { SignedOwnerAuthorization } from "../../packages/community/owner-authorization.ts";
 
@@ -55,9 +56,9 @@ export interface GrantAttachmentObservation {
 /** Provided by authenticated Pirate configuration. Missing port is unavailable;
  * the validator's numeric ceilings never supply a grant or an issuer. */
 export interface ManagedOwnerGrantPort {
-  prepare(scope: OwnerGrantScope): Promise<ConfiguredGrantSelection>;
-  attach(selectionDigest: Hex): Promise<GrantAttachmentObservation>;
-  reconcile(selectionDigest: Hex): Promise<GrantAttachmentObservation>;
+  prepare(scope: OwnerGrantScope, draft?: LinuxWeb2Draft): Promise<ConfiguredGrantSelection>;
+  attach(selectionDigest: Hex, draft?: LinuxWeb2Draft): Promise<GrantAttachmentObservation>;
+  reconcile(selectionDigest: Hex, draft?: LinuxWeb2Draft): Promise<GrantAttachmentObservation>;
 }
 export interface Web2PublishingAttachment {
   schema: "pirate.web2-publishing-attachment/1";

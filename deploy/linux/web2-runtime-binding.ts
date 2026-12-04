@@ -38,7 +38,7 @@ import {
 } from "./local-target-controller.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
-  authenticateWeb2Enrollment,
+  authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
@@ -65,6 +65,11 @@ export interface Web2RuntimeBindingPolicy {
   graph: Omit<NativeGraph, "directoryRuntimeBinding">;
   target: InstalledTarget;
   ingress: PublicIngress;
+  /** Public, non-secret publisher custody selection fixed at signing time. The
+   * managed registration may appear only after the original registration
+   * transaction exists inside the Wizard, so the pre-enrollment publisher
+   * proof binding lives here rather than in a separate signing service. */
+  publisherCustody?: { keyReference: string; generation: number; publisher: string };
   currentAdmissionFile: string;
   bindingDirectory: string;
   nativeRuntimeDirectory: string;
@@ -228,6 +233,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
+  const publishingActivationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
   const targetDigest = web2TargetDigest(
     policy.target,
     ingress,
@@ -248,7 +257,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     await lease.assertHeld();
     await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
     assert(draft.origin === policy.origin, "web2_binding_origin_changed");
-    await authenticateWeb2Enrollment(chain, draft);
+    const enrollment = await authenticateWeb2InstallEnrollment(chain, draft);
     const controller = await createLocalController(policy.target, lease);
     try {
       const host = await controller.inspectHost(AbortSignal.timeout(45000));
@@ -261,6 +270,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     }
     live();
     await lease.assertHeld();
+    return enrollment;
   }
   function validateIntent(intent: BindingIntent, draft?: LinuxWeb2Draft) {
     assert(
@@ -300,7 +310,6 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     return owned;
   }
   function graphFor(draft: LinuxWeb2Draft, attachment?: Web2PublishingAttachment): NativeGraph {
-    if (ownerOnly(draft.configuration.policies.admission)) assert(attachment,"web2_publishing_attachment_required");
     if (attachment) {
       const a = publishingAttachment(attachment), scope = a.selection.scope, c = draft.configuration;
       assert(scope.enrollmentId === draft.enrollment.enrollmentId && scope.hostInstallationId === policy.installationId &&
@@ -315,6 +324,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
         ...structuredClone(policy.graph.applicationBindings),
         { name: "COMMUNITY_NAME", text: draft.name },
         { name: "PLAN_ID", text: draft.deployment.planId },
+        ...(ownerOnly(draft.configuration.policies.admission) && publishing ? [
+          {name:"WEB2_PUBLISHING_ACTIVATION_JSON",file:publishingActivationFile},
+        ] : []),
         ...(attachment ? [
           {name:"OWNER_GRANT_JSON",text:JSON.stringify(attachment.selection.grant)},
           {name:"OWNER_AUTHORIZATION_JSON",text:JSON.stringify(attachment.authorization)},
@@ -344,6 +356,21 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       draftDigest: canonicalDigest(draft),
       revokedPlanIds: [],
     };
+  }
+  async function ensurePublishingActivationFile() {
+    if (!publishing) return;
+    await privateDirectory(dirname(publishingActivationFile));
+    try {
+      const file = await open(
+        publishingActivationFile,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      await file.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    await syncDirectory(dirname(publishingActivationFile));
   }
   async function hostInputs(
     bound: BoundRuntime,
@@ -407,6 +434,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       hostFingerprint: policy.hostFingerprint,
       minimumGeneration: policy.generation,
     });
+    await ensurePublishingActivationFile();
     return {
       release: bound.release,
       applicationRelease: bound.applicationRelease,
@@ -444,7 +472,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
-        await authenticate(draft);
+        const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {
           validateIntent(bound.intent, draft);
@@ -453,8 +481,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
         let intent = await optionalWeb2Record<BindingIntent>(intentPath);
         if (intent) validateIntent(intent, draft);
         else {
-          const attachment = ownerOnly(draft.configuration.policies.admission)
-            ? (assert(publishing,"web2_publishing_authority_unavailable"), await publishing.attachment(draft)) : undefined;
+          let attachment: Web2PublishingAttachment | undefined;
+          if (
+            ownerOnly(draft.configuration.policies.admission) &&
+            publishing &&
+            enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+          )
+            attachment = await publishing.attachment(draft);
           const graph = graphFor(draft, attachment);
           intent = {
             schema: "pirate.web2-runtime-binding-intent/1",
@@ -476,6 +509,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
           "web2-binding-intent",
           intent,
         );
+        await ensurePublishingActivationFile();
         await authenticate(draft);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(

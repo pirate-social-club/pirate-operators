@@ -3,11 +3,19 @@ import { constants, readFileSync } from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, normalize, join } from "node:path";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { request } from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { exact, object } from "../../packages/community/common.ts";
+import { canonical, exact, hashText, object } from "../../packages/community/common.ts";
+import { recoverTypedDataAddress, type Hex } from "viem";
+import {
+  installationReadbackTypedData,
+  parseInstallationReadbackProof,
+  type Web2InstallationReadbackBinding,
+} from "../../packages/community/web2-installation-readback.ts";
+import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import {
   hash,
   privateDirectory,
@@ -50,7 +58,7 @@ export interface PublicIngress {
   httpPort: number;
   httpsPort: number;
   tls:
-    | { kind: "public-acme"; directory: string; email: string }
+    | { kind: "public-acme"; directory: string; email?: string }
     | { kind: "local-fixture-ca" };
 }
 const absolute = (value: unknown) => {
@@ -120,8 +128,10 @@ export function publicIngressFrom(value: unknown): PublicIngress {
   const t = object(row.tls);
   let tls: PublicIngress["tls"];
   if (t.kind === "public-acme") {
-    exact(t, ["kind", "directory", "email"]);
-    assert(typeof t.directory === "string" && typeof t.email === "string");
+    const hasEmail = Object.hasOwn(t, "email"),
+      email = t.email;
+    exact(t, hasEmail ? ["kind", "directory", "email"] : ["kind", "directory"]);
+    assert(typeof t.directory === "string");
     const issuer = new URL(t.directory);
     assert(
       issuer.protocol === "https:" &&
@@ -130,7 +140,8 @@ export function publicIngressFrom(value: unknown): PublicIngress {
         !issuer.hash &&
         !issuer.search &&
         !/[\s\\]/.test(t.directory) &&
-        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t.email),
+        (!hasEmail ||
+          (typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))),
       "explicit_acme_issuer_required",
     );
     assert(
@@ -138,7 +149,11 @@ export function publicIngressFrom(value: unknown): PublicIngress {
         !["localhost", "127.0.0.1", "[::1]"].includes(publicUrl.hostname),
       "public_dns_origin_required",
     );
-    tls = { kind: t.kind, directory: t.directory, email: t.email };
+    tls = {
+      kind: t.kind,
+      directory: t.directory,
+      ...(typeof email === "string" ? { email } : {}),
+    };
   } else {
     exact(t, ["kind"]);
     assert(t.kind === "local-fixture-ca", "explicit_tls_mode_required");
@@ -164,10 +179,11 @@ export function publicIngressFrom(value: unknown): PublicIngress {
 export function renderPublicIngress(value: unknown): string {
   const p = publicIngressFrom(value),
     q = JSON.stringify;
-  const issuer =
-    p.tls.kind === "public-acme"
-      ? `\n  acme_ca ${q(p.tls.directory)}\n  email ${q(p.tls.email)}`
-      : "";
+  let issuer = "";
+  if (p.tls.kind === "public-acme") {
+    issuer = `\n  acme_ca ${q(p.tls.directory)}`;
+    if (p.tls.email) issuer += `\n  email ${q(p.tls.email)}`;
+  }
   return `{
   admin off
   persist_config off
@@ -408,8 +424,57 @@ export async function startPublicIngress(
   };
 }
 
+export interface CommunityIngressInstallationProbe
+  extends Web2InstallationReadbackBinding {
+  enrollmentId: Hex;
+  configuration: Web2CommunityConfig;
+}
+
 /** A real application response over verified upstream TLS, not a readiness flag. */
 class ApplicationBootPending extends Error {}
+
+export interface CommunityIngressAttemptObservation {
+  tlsEstablished: boolean;
+  httpStatus: number | null;
+  socketTimeoutObserved: boolean;
+}
+
+export interface CommunityIngressWaitObservation {
+  schema: "pirate.community-ingress-wait-observation/1";
+  attempts: number;
+  elapsedMs: number;
+  outcome: "ready" | "deadline_exceeded" | "error";
+  retryable: {
+    connectionRefused: number;
+    connectionReset: number;
+    pipe: number;
+    applicationBootPending: number;
+    silentUpstream: number;
+  };
+  last?: {
+    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "silent_upstream" | "nonretryable";
+    errorName?: string;
+    errorCode?: string;
+    tlsEstablished: boolean;
+    httpStatus: number | null;
+    socketTimeoutObserved: boolean;
+  };
+}
+
+export interface CommunityIngressWaitDiagnostic {
+  observe?: (observation: CommunityIngressWaitObservation) => void;
+}
+
+function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObservation) {
+  const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
+  if (code === "ECONNREFUSED") return "connection_refused" as const;
+  if (code === "ECONNRESET") return "connection_reset" as const;
+  if (code === "EPIPE") return "pipe" as const;
+  if (attempt.socketTimeoutObserved && attempt.httpStatus === null) return "silent_upstream" as const;
+  if (error instanceof ApplicationBootPending) return "application_boot_pending" as const;
+  if (attempt.httpStatus === null && attempt.tlsEstablished) return "silent_upstream" as const;
+  return error === undefined ? "ready" as const : "nonretryable" as const;
+}
 
 /** Read-only startup wait. No create/start, journal replacement or TLS fallback.
  * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
@@ -417,24 +482,65 @@ export async function waitForCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
   assertCurrent: () => Promise<void>,
+  installation?: CommunityIngressInstallationProbe,
+  diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
-  const signal = AbortSignal.timeout(60000);
+  const started = Date.now(), signal = AbortSignal.timeout(60000);
+  const observation: CommunityIngressWaitObservation = {
+    schema: "pirate.community-ingress-wait-observation/1",
+    attempts: 0,
+    elapsedMs: 0,
+    outcome: "error",
+    retryable: { connectionRefused: 0, connectionReset: 0, pipe: 0, applicationBootPending: 0, silentUpstream: 0 },
+  };
+  let finished = false;
+  const finish = (outcome: CommunityIngressWaitObservation["outcome"]) => {
+    if (finished) return;
+    finished = true;
+    observation.outcome = outcome;
+    observation.elapsedMs = Date.now() - started;
+    diagnostic.observe?.(structuredClone(observation));
+  };
+  const aborted = () => {
+    try { signal.throwIfAborted(); return false; } catch { return true; }
+  };
   for (;;) {
-    signal.throwIfAborted();
-    await assertCurrent();
-    signal.throwIfAborted();
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    const attempt: CommunityIngressAttemptObservation = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false };
+    observation.attempts++;
     try {
-      await inspectCommunityIngress(ingress, expectedCommunityId, false, signal);
+      await inspectCommunityIngress(ingress, expectedCommunityId, false, signal, installation, attempt);
     } catch (error) {
+      const cls = ingressAttemptClass(error, attempt);
+      if (cls === "connection_refused") observation.retryable.connectionRefused++;
+      else if (cls === "connection_reset") observation.retryable.connectionReset++;
+      else if (cls === "pipe") observation.retryable.pipe++;
+      else if (cls === "application_boot_pending") observation.retryable.applicationBootPending++;
+      else if (cls === "silent_upstream") observation.retryable.silentUpstream++;
+      observation.last = {
+        class: cls,
+        errorName: error instanceof Error ? error.name : undefined,
+        errorCode: error instanceof Error && "code" in error ? String(error.code) : undefined,
+        tlsEstablished: attempt.tlsEstablished,
+        httpStatus: attempt.httpStatus,
+        socketTimeoutObserved: attempt.socketTimeoutObserved,
+      };
       const notListening = error instanceof Error && "code" in error &&
         ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
-      if (!(error instanceof ApplicationBootPending) && !notListening) throw error;
-      await delay(250, undefined, { signal });
+      if (!(error instanceof ApplicationBootPending) && !notListening) {
+        finish(aborted() ? "deadline_exceeded" : "error");
+        throw error;
+      }
+      try { await delay(250, undefined, { signal }); } catch (delayError) { finish("deadline_exceeded"); throw delayError; }
       continue;
     }
-    await assertCurrent();
-    signal.throwIfAborted();
-    return;
+    observation.last = { class: "ready", tlsEstablished: attempt.tlsEstablished, httpStatus: attempt.httpStatus, socketTimeoutObserved: attempt.socketTimeoutObserved };
+    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
+    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    finish("ready");
+    return observation;
   }
 }
 
@@ -443,7 +549,14 @@ export async function inspectCommunityIngress(
   expectedCommunityId: string,
   throughIngress = false,
   signal?: AbortSignal,
+  installation?: CommunityIngressInstallationProbe,
+  attemptObservation?: CommunityIngressAttemptObservation,
 ) {
+  if (attemptObservation) {
+    attemptObservation.tlsEstablished = false;
+    attemptObservation.httpStatus = null;
+    attemptObservation.socketTimeoutObserved = false;
+  }
   const bytes = throughIngress
     ? ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -457,7 +570,13 @@ export async function inspectCommunityIngress(
         )
       : undefined
     : await readFile(ingress.upstreamCaFile);
-  const url = new URL(ingress.upstream);
+  const url = new URL(ingress.upstream),
+    nonce = installation
+      ? (`0x${randomBytes(32).toString("hex")}` as Hex)
+      : null,
+    path = installation && nonce
+      ? `/.well-known/pirate-community.json?enrollmentId=${installation.enrollmentId}&communityId=${installation.configuration.communityId}&installationId=${installation.configuration.installationId}&nonce=${nonce}`
+      : "/api/public/community";
   return await new Promise<void>((resolve, reject) => {
     const req = request(
       {
@@ -468,12 +587,16 @@ export async function inspectCommunityIngress(
           : ingress.upstreamServerName,
         ca: bytes,
         method: "GET",
-        path: "/api/public/community",
+        path,
         headers: { Host: new URL(ingress.origin).host },
         timeout: 5000,
         signal,
       },
       (res) => {
+        if (attemptObservation) {
+          attemptObservation.tlsEstablished = true;
+          attemptObservation.httpStatus = res.statusCode ?? null;
+        }
         let body = "";
         res.on("data", (chunk) => {
           body += String(chunk);
@@ -482,28 +605,78 @@ export async function inspectCommunityIngress(
         });
         res.once("error", reject);
         res.once("end", () => {
-          try {
+          void (async () => {
             if (res.statusCode === 503) throw new ApplicationBootPending("application_boot_pending");
             assert(res.statusCode === 200, "application_readback_unavailable");
             const actual: unknown = JSON.parse(body);
+            if (!installation) {
+              assert(
+                actual &&
+                  typeof actual === "object" &&
+                  "communityId" in actual &&
+                  actual.communityId === expectedCommunityId,
+                "actual_application_community_changed",
+              );
+              return;
+            }
+            const row = object(actual);
+            exact(row, ["schema", "configuration", "proof"]);
             assert(
-              actual &&
-                typeof actual === "object" &&
-                "communityId" in actual &&
-                actual.communityId === expectedCommunityId,
+              row.schema === "pirate.web2-installation-readback-response/1" &&
+                canonical(row.configuration) ===
+                  canonical(installation.configuration),
               "actual_application_community_changed",
             );
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
+            const proof = parseInstallationReadbackProof(row.proof),
+              { schema: _schema, signature, ...message } = proof;
+            assert(
+              proof.enrollmentId === installation.enrollmentId &&
+                proof.communityId === expectedCommunityId &&
+                proof.installationId ===
+                  installation.configuration.installationId &&
+                proof.nonce === nonce &&
+                proof.generation === installation.generation &&
+                proof.planId === installation.planId &&
+                proof.durableScope === installation.durableScope &&
+                proof.releaseArtifactDigest ===
+                  installation.releaseArtifactDigest &&
+                proof.releaseSourceDigest ===
+                  installation.releaseSourceDigest &&
+                proof.targetDigest === installation.targetDigest &&
+                proof.hostFingerprint === installation.hostFingerprint &&
+                proof.originHash ===
+                  hashText(installation.configuration.app.origin) &&
+                proof.configurationDigest ===
+                  hashText(canonical(installation.configuration)) &&
+                proof.publisher === installation.configuration.publisher,
+              "actual_application_installation_changed",
+            );
+            const recovered = await recoverTypedDataAddress({
+              ...installationReadbackTypedData(
+                installation.configuration,
+                message,
+              ),
+              signature,
+            });
+            assert(
+              recovered.toLowerCase() ===
+                installation.configuration.publisher,
+              "actual_application_installation_changed",
+            );
+          })().then(resolve, reject);
         });
       },
     );
+    if (attemptObservation) {
+      req.once("socket", (socket) => {
+        socket.once("secureConnect", () => { attemptObservation.tlsEstablished = true; });
+      });
+    }
     req.once("error", reject);
-    req.once("timeout", () =>
-      req.destroy(new ApplicationBootPending("application_readback_timeout")),
-    );
+    req.once("timeout", () => {
+      if (attemptObservation) attemptObservation.socketTimeoutObserved = true;
+      req.destroy(new ApplicationBootPending("application_readback_timeout"));
+    });
     req.end();
   });
 }

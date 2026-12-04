@@ -1,7 +1,8 @@
+import { createSignal } from "solid-js";
 import type { CommunityFeed } from "../api-contract.ts";
 import type { LibrarySong } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
-import type { ShellIntegrations } from "./interfaces.ts";
+import type { ShellIntegrations, ShellPostAuthors } from "./interfaces.ts";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { activityUrl } from "./routing.ts";
 
@@ -12,21 +13,44 @@ const publicProfilePath = (value?: string) => {
     : undefined;
 };
 
-/** Preserve server ordering. No rating, time, engagement or profile is inferred. */
-export function projectSongPosts(
+type AuthorJoin = {
+  readonly handle?: string;
+  readonly avatarSrc?: string;
+  readonly href?: string;
+};
+const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
+  a.handle === b.handle && a.avatarSrc === b.avatarSrc && a.href === b.href;
+
+/** Shared pure author-join resolution for every projection flavor. An
+ * ambiguous authors projection is not an authoritative public identity, and
+ * no avatar or profile link is asserted without a public label. */
+function authorJoinResolver(
   feed: CommunityFeed,
-  authors?: ShellIntegrations["postAuthors"],
-): CommunityPost[] {
+  authors?: ShellPostAuthors,
+): (authorId: string) => AuthorJoin {
   const rows =
     authors && authors.communityId === feed.communityId ? authors.rows : [];
   const profiles = new Map(rows.map((row) => [row.authorId, row]));
-  // An ambiguous projection is not an authoritative public identity.
   const unambiguous = profiles.size === rows.length;
+  return (authorId) => {
+    const profile = unambiguous ? profiles.get(authorId) : undefined;
+    const label =
+      profile?.publicHandle?.trim() || profile?.displayName?.trim();
+    return {
+      handle: label || undefined,
+      avatarSrc: label ? publicProfilePath(profile?.avatarRef) : undefined,
+      href: label ? publicProfilePath(profile?.profileHref) : undefined,
+    };
+  };
+}
+/** Preserve server ordering. No rating, time, engagement or profile is inferred. */
+export function projectSongPosts(
+  feed: CommunityFeed,
+  authors?: ShellPostAuthors,
+): CommunityPost[] {
+  const joinOf = authorJoinResolver(feed, authors);
   return feed.posts.map((song): CommunityPost => {
-    const profile = unambiguous
-      ? profiles.get(song.manifest.authorId)
-      : undefined;
-    const label = profile?.publicHandle?.trim() || profile?.displayName?.trim();
+    const join = joinOf(song.manifest.authorId);
     return {
       id: song.manifest.postId,
       kind: "song",
@@ -34,15 +58,63 @@ export function projectSongPosts(
       mediaTitle: song.manifest.title,
       body: "",
       technicalAuthorId: song.manifest.authorId,
-      authorHandle: label || undefined,
-      // No avatar/profile link is asserted when no public identity was supplied.
-      authorAvatarSrc: label
-        ? publicProfilePath(profile?.avatarRef)
-        : undefined,
-      authorHref: label ? publicProfilePath(profile?.profileHref) : undefined,
+      authorHandle: join.handle,
+      authorAvatarSrc: join.avatarSrc,
+      authorHref: join.href,
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
+}
+
+/** Instance-scoped stable projector for one mounted shell. Referential
+ * memoization is keyed by the immutable feed post object: playback identity
+ * and the player reader survive author-only refreshes, while a genuinely
+ * changed post or playback source arrives as a new object and is projected
+ * fresh, so authority replacement is unchanged. State never escapes the
+ * owning instance; separate views cannot interfere, and unowned per-entry
+ * signals live only as long as their feed post object. */
+export function createPostProjector(): (
+  feed: CommunityFeed,
+  authors?: ShellPostAuthors,
+) => CommunityPost[] {
+  const projections = new WeakMap<
+    object,
+    { post: CommunityPost; setJoin: (join: AuthorJoin) => void }
+  >();
+  return (feed, authors) => {
+    const joinOf = authorJoinResolver(feed, authors);
+    return feed.posts.map((song): CommunityPost => {
+      const join = joinOf(song.manifest.authorId);
+      const cached = projections.get(song);
+      if (cached) {
+        cached.setJoin(join);
+        return cached.post;
+      }
+      const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
+        equals: sameJoin,
+      });
+      const post: CommunityPost = {
+        id: song.manifest.postId,
+        kind: "song",
+        title: song.manifest.title,
+        mediaTitle: song.manifest.title,
+        body: "",
+        technicalAuthorId: song.manifest.authorId,
+        get authorHandle() {
+          return joinValue().handle;
+        },
+        get authorAvatarSrc() {
+          return joinValue().avatarSrc;
+        },
+        get authorHref() {
+          return joinValue().href;
+        },
+        readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+      };
+      projections.set(song, { post, setJoin });
+      return post;
+    });
+  };
 }
 
 export function songLibrary(input: {

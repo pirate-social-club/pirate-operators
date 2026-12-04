@@ -7,14 +7,17 @@ import {profileDigest} from "./profile-canonical.ts";
 export interface SignedRecord<T> { schema: "pirate.local-signed-record/1"; keyId: string; body: T; signature: string }
 export interface TrustAnchor { keyId: string; spki: string }
 export const canonicalDigest = profileDigest;
-export async function readPrivateJSON<T>(path: string,maxBytes=2**20): Promise<T> {
+export async function readPrivateText(path: string,maxBytes=2**20): Promise<string> {
   assert(Number.isSafeInteger(maxBytes) && maxBytes>0 && maxBytes<=16*1024**2,"private_record_bound_invalid");
   const file = await privateFile(path,maxBytes);
   try {
     const a = await file.stat({bigint:true}), bytes = await file.readFile(), b = await file.stat({bigint:true});
     assert(a.dev===b.dev && a.ino===b.ino && a.size===b.size && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs, "record_changed");
-    return JSON.parse(bytes.toString("utf8")) as T;
+    return bytes.toString("utf8");
   } finally { await file.close(); }
+}
+export async function readPrivateJSON<T>(path: string,maxBytes=2**20): Promise<T> {
+  return JSON.parse(await readPrivateText(path,maxBytes)) as T;
 }
 export function verifyRecord<T>(record: SignedRecord<T>, trust: TrustAnchor): T {
   assert(record?.schema==="pirate.local-signed-record/1" && record.keyId===trust.keyId, "record_issuer_mismatch");

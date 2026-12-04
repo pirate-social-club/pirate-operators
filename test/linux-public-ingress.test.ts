@@ -8,11 +8,55 @@ import {
   type ProcessIdentity,
 } from "../deploy/linux/backend-state.ts";
 import {
+  renderPublicIngress,
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
+  type CommunityIngressWaitObservation,
 } from "../deploy/linux/public-ingress.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
+
+test("public ACME requires an explicit issuer and accepts an optional contact", () => {
+  const tls = {
+    kind: "public-acme",
+    directory: "https://acme-v02.api.letsencrypt.org/directory",
+  };
+  const input = {
+    schema: "pirate.linux-public-ingress/1",
+    origin: "https://community.example",
+    upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example",
+    upstreamCaFile: "/config/root.pem",
+    upstreamCaSha256: "0".repeat(64),
+    executable: "/tools/caddy",
+    executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile",
+    dataDirectory: "/state/caddy",
+    httpPort: 80,
+    httpsPort: 443,
+    tls,
+  };
+  const withoutContact = renderPublicIngress(input);
+  assert(withoutContact.includes(`\n  acme_ca "${tls.directory}"\n`));
+  assert.doesNotMatch(withoutContact, /\n  email /);
+  const contact = "operator@example.com";
+  const withContact = renderPublicIngress({
+    ...input,
+    tls: { ...tls, email: contact },
+  });
+  assert.equal(withContact, withoutContact.replace(
+    `acme_ca "${tls.directory}"`,
+    `acme_ca "${tls.directory}"\n  email "${contact}"`,
+  ));
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, email: "" } }),
+    /explicit_acme_issuer_required/,
+  );
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, directory: "http://acme.example" } }),
+    /explicit_acme_issuer_required/,
+  );
+});
 
 // The native launcher verifies and initializes real storage after Docker start.
 // Its TLS listener must become ready without repeating any installation action.
@@ -23,13 +67,26 @@ test("native startup waits for the exact HTTPS community and refuses changed aut
   try {
     f.setCommunityResponse(503);
     const ready = setTimeout(() => f.setCommunityResponse(200, communityId), 500);
-    try { await waitForCommunityIngress(f.ingress, communityId, current); }
+    let readyObs: CommunityIngressWaitObservation | undefined;
+    try { readyObs = await waitForCommunityIngress(f.ingress, communityId, current); }
     finally { clearTimeout(ready); }
+    assert(readyObs);
+    assert.equal(readyObs.outcome, "ready");
+    assert(readyObs.retryable.applicationBootPending >= 1);
+    assert.equal(readyObs.last?.class, "ready");
+    assert.equal(readyObs.last?.httpStatus, 200);
+    assert.equal(readyObs.last?.tlsEstablished, true);
     assert(f.requests() >= 2);
     assert(refreshes >= 3, "authority is checked during waiting and after success");
     const observedReadyRequests = f.requests();
     f.setCommunityResponse(200, "0x" + "43".repeat(32));
-    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current), /actual_application_community_changed/);
+    let mismatchObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current, undefined, { observe: (o) => { mismatchObs = o; } }), /actual_application_community_changed/);
+    assert(mismatchObs);
+    assert.equal(mismatchObs.outcome, "error");
+    assert.equal(mismatchObs.last?.class, "nonretryable");
+    assert.equal(mismatchObs.last?.httpStatus, 200);
+    assert.equal(mismatchObs.last?.tlsEstablished, true);
     assert.equal(f.requests(), observedReadyRequests + 1, "a different community is never retried");
     f.setCommunityResponse(403);
     const beforeDenied = f.requests();
@@ -46,10 +103,32 @@ test("native startup waits for the exact HTTPS community and refuses changed aut
     f.setCommunityResponse(200, communityId);
     f.replaceUpstreamTrust(false);
     const beforeBadTrust = f.requests();
-    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current));
+    let tlsObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current, undefined, { observe: (o) => { tlsObs = o; } }));
+    assert(tlsObs);
+    assert.equal(tlsObs.outcome, "error");
+    assert.equal(tlsObs.last?.class, "nonretryable");
+    assert.equal(tlsObs.last?.httpStatus, null);
+    assert.equal(tlsObs.last?.tlsEstablished, false);
     assert.equal(f.requests(), beforeBadTrust, "an untrusted TLS peer never reaches the application");
+    f.replaceUpstreamTrust(true);
+    f.setApplicationHandler(() => {});
+    let silentObs: CommunityIngressWaitObservation | undefined;
+    let silentChecks = 0;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, async () => {
+      await current();
+      if (++silentChecks === 2) throw Error("silent_upstream_probe_complete");
+    }, undefined, { observe: (o) => { silentObs = o; } }), /silent_upstream_probe_complete/);
+    assert(silentObs);
+    assert.equal(silentObs.outcome, "error");
+    assert.equal(silentObs.retryable.silentUpstream, 1);
+    assert.equal(silentObs.last?.class, "silent_upstream");
+    assert.equal(silentObs.last?.socketTimeoutObserved, true);
+    assert.equal(silentObs.last?.tlsEstablished, true);
+    assert.equal(silentObs.last?.httpStatus, null);
+    assert(silentObs.elapsedMs >= 5000 && silentObs.elapsedMs < 10000);
     await mkdir(".local/linux-web2-installation", { recursive: true });
-    await writeFile(".local/linux-web2-installation/startup-readiness.json", JSON.stringify({ realTLS: true, observedReadyRequests, identityMismatchRefused: true, authorizationRefused: true, revokedWhileWaiting: true, untrustedTLSRefused: true, installationActionsRepeated: 0, scope: "HTTPS protocol fixture, not installed journey acceptance" }) + "\n");
+    await writeFile(".local/linux-web2-installation/startup-readiness.json", JSON.stringify({ realTLS: true, observedReadyRequests, identityMismatchRefused: true, authorizationRefused: true, revokedWhileWaiting: true, untrustedTLSRefused: true, silentUpstreamClassified: true, ingressWaitDiagnostic: { ready: readyObs, identityMismatch: mismatchObs, untrustedTLS: tlsObs, silentUpstream: silentObs }, installationActionsRepeated: 0, scope: "HTTPS protocol fixture, not installed journey acceptance" }) + "\n");
   } finally { await f.close(); }
 });
 
