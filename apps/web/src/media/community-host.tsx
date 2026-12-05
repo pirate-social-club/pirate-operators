@@ -49,12 +49,29 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
       <Show
         when={scope.runtime()}
         keyed
-        fallback={<FormNote>{scope.status()}</FormNote>}
+        fallback={
+          <Show
+            when={scope.loading()}
+            fallback={
+              <div class="px-5 py-8" role="alert">
+                <FormNote tone="warning">{scope.status()}</FormNote>
+              </div>
+            }
+          >
+            <div class="px-5 py-8" role="status">
+              <FormNote>{scope.status()}</FormNote>
+            </div>
+          </Show>
+        }
       >
         {(runtime) => (
           <Show
             when={!runtime.fault()}
-            fallback={<FormNote>{runtime.fault()}</FormNote>}
+            fallback={
+              <div class="px-5 py-8" role="alert">
+                <FormNote tone="warning">{runtime.fault()}</FormNote>
+              </div>
+            }
           >
             <CommunityHostView {...props} runtime={runtime} />
           </Show>

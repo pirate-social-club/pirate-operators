@@ -639,6 +639,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   // One application Solid owner. No route/renderer/getter constructs a scope.
   const composerRuntime = createCommunityComposerScope({
     current: composerContext,
+    loading: () =>
+      settling() ||
+      !boot() ||
+      !capabilities() ||
+      !feed() ||
+      (session() !== null && profileIntegration.state().view.kind === "loading"),
     refreshFeed: async () => {
       const owner = composerRuntime.runtime();
       if (!owner) return;

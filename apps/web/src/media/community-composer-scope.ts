@@ -13,8 +13,16 @@ import {
   type CommunityRuntimeOptions,
 } from "./community-composer-runtime.ts";
 
+export interface CommunityComposerScopeOptions
+  extends CommunityRuntimeOptions {
+  /** True while the host is still resolving boot, session, or profile state. */
+  loading?: () => boolean;
+}
+
 /** Application construction only; never call from a prop getter or renderer. */
-export function createCommunityComposerScope(options: CommunityRuntimeOptions) {
+export function createCommunityComposerScope(
+  options: CommunityComposerScopeOptions,
+) {
   if (!getOwner())
     throw new Error(
       "Construct the composer scope under the application Solid owner.",
@@ -25,6 +33,9 @@ export function createCommunityComposerScope(options: CommunityRuntimeOptions) {
       null,
       { ownedWrite: true },
     );
+    const [blockedKey, setBlockedKey] = createSignal<string | null>(null, {
+      ownedWrite: true,
+    });
     let disposed = false,
       blockedAuthority: string | null = null;
     let currentRuntime: CommunityComposerRuntime | null = null;
@@ -35,6 +46,7 @@ export function createCommunityComposerScope(options: CommunityRuntimeOptions) {
     };
     const invalidate = () => {
       blockedAuthority = communityAuthorityKey(options.current());
+      setBlockedKey(blockedAuthority);
       currentRuntime?.invalidate();
     };
     createEffect(
@@ -46,6 +58,8 @@ export function createCommunityComposerScope(options: CommunityRuntimeOptions) {
         currentRuntime = null;
         setSaved(null);
         if (!disposed && key && key !== blockedAuthority) {
+          blockedAuthority = null;
+          setBlockedKey(null);
           // Solid 2 apply callbacks are not component construction scopes.
           const next = runWithOwner(applicationOwner, () =>
             createCommunityComposerRuntime(options),
@@ -67,13 +81,23 @@ export function createCommunityComposerScope(options: CommunityRuntimeOptions) {
       currentRuntime?.dispose();
       currentRuntime = null;
     });
+    const loading = () => {
+      if (disposed || runtime() || saved()?.fault()) return false;
+      const blocked = blockedKey();
+      const key = communityAuthorityKey(options.current());
+      if (blocked !== null && (key === null || key === blocked)) return false;
+      return Boolean(options.loading?.());
+    };
     return {
       runtime,
+      loading,
       status: () =>
         runtime()?.fault() ??
         (saved()?.active()
           ? null
-          : "Reconnect your private community profile before opening the composer."),
+          : loading()
+            ? "Loading composer…"
+            : "Reconnect your private community profile before opening the composer."),
       items: () => runtime()?.items() ?? [],
       count: () => runtime()?.items().length ?? 0,
       viewClosed: () => saved()?.viewClosed(),
