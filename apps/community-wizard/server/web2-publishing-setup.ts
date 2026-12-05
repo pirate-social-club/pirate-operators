@@ -354,12 +354,11 @@ export async function createWeb2PublishingSetup(
       ...original,
       digest: hashJson(original),
     });
-    if (!j.attachmentPending)
-      await journal.save({ ...j, attachmentPending: true });
-    const activationDigest = await input.publishing?.activate?.(attachment, draft);
-    // Retain the confirmed grant attachment before runtime restart so an
-    // admission or capability failure after attachment never drops it.
+    // Persist the confirmed managed grant attachment before fallible local
+    // activation signing/writing or runtime restart so grantAttached stays
+    // truthful if either local step fails.
     await journal.save({ ...j, attachmentPending: true, attachment });
+    const activationDigest = await input.publishing?.activate?.(attachment, draft);
     try {
       await input.activateRuntime?.(attachment, activationDigest ?? attachment.digest);
     } catch (error) {

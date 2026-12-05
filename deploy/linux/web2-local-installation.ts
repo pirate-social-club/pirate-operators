@@ -28,6 +28,7 @@ import {
 import {
   canonicalDigest,
   readPrivateJSON,
+  readPrivateText,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -70,6 +71,10 @@ import {
   web2ApplicationReleaseBody,
   type Web2NativeOriginal,
 } from "../../packages/community/web2-native-business-binding.ts";
+import {
+  web2PublishingActivationBody,
+  type Web2PublishingActivation,
+} from "../../packages/community/web2-publishing-activation.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
 
@@ -260,7 +265,87 @@ export async function createWeb2Installation(
       ingress,
       selected.nativeRuntimeDirectory,
     ),
-    originalPath = join(selected.planDirectory, "web2-original.json");
+    originalPath = join(selected.planDirectory, "web2-original.json"),
+    activationFile = join(
+      dirname(selected.currentAdmissionFile),
+      "web2-publishing-activation.json",
+    ),
+    restartIntentPath = join(
+      selected.planDirectory,
+      "web2-publishing-activation-restart.json",
+    ),
+    appliedReceiptPath = join(
+      selected.planDirectory,
+      "web2-publishing-activation-applied.json",
+    );
+  async function readSignedPublishingActivation(
+    body: Web2InstallPlan,
+  ): Promise<{ digest: string; body: Web2PublishingActivation } | null> {
+    let raw: string;
+    try {
+      raw = await readPrivateText(activationFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    if (raw.length === 0) return null;
+    try {
+      const verified = web2PublishingActivationBody(
+        verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, selected.trust),
+        body,
+      );
+      return { digest: canonicalDigest(verified), body: verified };
+    } catch (error) {
+      if (error instanceof CommunityError) throw error;
+      throw new CommunityError("web2_publishing_activation_changed", 409);
+    }
+  }
+  async function readStrictRestartIntent(
+    body: Web2InstallPlan,
+  ): Promise<PublishingActivationRestartIntent | null> {
+    let raw: string;
+    try {
+      raw = await readPrivateText(restartIntentPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new CommunityError("web2_publishing_activation_state_ambiguous", 409);
+    }
+    const row =
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    const planDigest = canonicalDigest(body);
+    insist(
+      row !== null &&
+        row.schema === "pirate.web2-publishing-activation-restart/1" &&
+        row.planId === body.planId &&
+        row.planDigest === planDigest &&
+        typeof row.activationDigest === "string" &&
+        row.activationDigest.length > 0 &&
+        row.activationDigest.length <= 256 &&
+        Array.isArray(row.containers) &&
+        row.containers.length > 0 &&
+        row.containers.every(
+          (c) =>
+            c !== null &&
+            typeof c === "object" &&
+            !Array.isArray(c) &&
+            typeof (c as Record<string, unknown>).key === "string" &&
+            typeof (c as Record<string, unknown>).id === "string" &&
+            typeof (c as Record<string, unknown>).running === "boolean" &&
+            typeof (c as Record<string, unknown>).startedAt === "string",
+        ),
+      "web2_publishing_activation_state_ambiguous",
+      409,
+    );
+    return parsed as PublishingActivationRestartIntent;
+  }
   const controller = await createLocalController(selected.target, lease);
   let closed = false,
     busy = false,
@@ -687,6 +772,13 @@ export async function createWeb2Installation(
           join(selected.planDirectory, "web2-start-intent.json"),
         );
         if (!startIntent) return observation(owned);
+        const signedActivation = await readSignedPublishingActivation(body);
+        insist(
+          signedActivation !== null &&
+            signedActivation.digest === activationDigest,
+          "web2_publishing_activation_changed",
+          409,
+        );
         const probe = installationProbe(body);
         const checkCurrent = async () =>
           (await authorize(body.draft, body.planId, body.generation)).admission;
@@ -708,32 +800,16 @@ export async function createWeb2Installation(
           );
         }
         const planDigest = canonicalDigest(body);
-        const intentPath = join(
-          selected.planDirectory,
-          "web2-publishing-activation-restart.json",
-        );
-        const appliedPath = join(
-          selected.planDirectory,
-          "web2-publishing-activation-applied.json",
-        );
-        const rawIntent =
-          await optionalRecord<PublishingActivationRestartIntent>(intentPath);
+        const rawIntent = await readStrictRestartIntent(body);
         const rawApplied =
-          await optionalRecord<PublishingActivationAppliedReceipt>(appliedPath);
-        const matchingIntent =
-          rawIntent &&
-          rawIntent.schema === "pirate.web2-publishing-activation-restart/1" &&
-          rawIntent.planId === body.planId &&
-          rawIntent.planDigest === planDigest &&
-          rawIntent.activationDigest === activationDigest
-            ? rawIntent
-            : null;
-        if (matchingIntent) {
+          await optionalRecord<PublishingActivationAppliedReceipt>(
+            appliedReceiptPath,
+          );
+        if (rawIntent) {
           insist(
-            Array.isArray(matchingIntent.containers) &&
-              matchingIntent.containers.length === before.resources.length &&
+            rawIntent.containers.length === before.resources.length &&
               before.resources.every((r) => {
-                const recorded = matchingIntent.containers.find(
+                const recorded = rawIntent.containers.find(
                   (c) => c.key === r.spec.key,
                 );
                 return recorded !== undefined && recorded.id === r.actual!.Id;
@@ -742,6 +818,10 @@ export async function createWeb2Installation(
             409,
           );
         }
+        const matchingIntent =
+          rawIntent && rawIntent.activationDigest === activationDigest
+            ? rawIntent
+            : null;
         // Only an exact verified receipt for this activationDigest and these
         // exact running container instances (id + StartedAt) proves the running
         // service already loaded this activation without needing a restart.
@@ -873,7 +953,7 @@ export async function createWeb2Installation(
               activationDigest,
               containers: intentContainers,
             };
-            await writeAtomicPrivateJson(intentPath, restartIntent);
+            await writeAtomicPrivateJson(restartIntentPath, restartIntent);
             await lease.record(
               "web2-publishing-activation-restart-intent",
               restartIntent,
@@ -899,6 +979,12 @@ export async function createWeb2Installation(
           ingress,
           current,
           PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+        );
+        const postSigned = await readSignedPublishingActivation(body);
+        insist(
+          postSigned !== null && postSigned.digest === activationDigest,
+          "web2_publishing_activation_changed",
+          409,
         );
         const after = await controller.inspect(
           AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
@@ -932,20 +1018,20 @@ export async function createWeb2Installation(
           schema: "pirate.web2-publishing-activation-applied/1",
           planId: body.planId,
           planDigest,
-          activationDigest,
+          activationDigest: postSigned.digest,
           containers: after.resources.map((r) => ({
             key: r.spec.key,
             id: String(r.actual!.Id),
             startedAt: String(r.actual!.State.StartedAt ?? ""),
           })),
         };
-        await writeAtomicPrivateJson(appliedPath, appliedReceipt);
-        await rm(intentPath, { force: true });
+        await writeAtomicPrivateJson(appliedReceiptPath, appliedReceipt);
+        await rm(restartIntentPath, { force: true });
         await syncDirectory(selected.planDirectory);
         await lease.record("web2-publishing-activation-verified", {
           planId: body.planId,
           planDigest,
-          activationDigest,
+          activationDigest: postSigned.digest,
           containers: appliedReceipt.containers,
         });
         return result;
@@ -971,22 +1057,43 @@ export async function createWeb2Installation(
         ))
       )
         return observation(selection);
-      const restartIntent =
-        await optionalRecord<PublishingActivationRestartIntent>(
-          join(selected.planDirectory, "web2-publishing-activation-restart.json"),
+      // A present malformed or wrong-plan restart intent must fail closed
+      // rather than falling through to generic apply().
+      const restartIntent = await readStrictRestartIntent(original);
+      if (restartIntent) {
+        const signedActivation = await readSignedPublishingActivation(original);
+        insist(
+          signedActivation !== null,
+          "web2_publishing_activation_changed",
+          409,
         );
-      if (
-        restartIntent &&
-        restartIntent.schema === "pirate.web2-publishing-activation-restart/1" &&
-        restartIntent.planId === original.planId &&
-        restartIntent.planDigest === canonicalDigest(original) &&
-        typeof restartIntent.activationDigest === "string" &&
-        restartIntent.activationDigest.length > 0
-      ) {
-        return service.activatePublishing!(
-          selection,
-          restartIntent.activationDigest,
-        );
+        if (signedActivation.digest === restartIntent.activationDigest) {
+          return service.activatePublishing!(selection, signedActivation.digest);
+        }
+        // Signed activation on disk superseded the pending restart intent (e.g.,
+        // crash after writing successor B before replacing A's intent). Never
+        // mutate containers or write a receipt justified by stale A, and never
+        // strand the operator out of the Wizard: preserve running ingress if
+        // already up and let explicit reconciliation apply verified B.
+        return exclusive(async () => {
+          const current = async () => {
+            await authorize(original.draft, original.planId, original.generation);
+          };
+          await current();
+          const state = await controller.inspect(
+            AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+          );
+          if (state.resources.every((r) => r.actual?.State.Running)) {
+            await ensurePublicIngress(current);
+          }
+          await lease.record("web2-publishing-activation-intent-superseded", {
+            planId: original.planId,
+            planDigest: canonicalDigest(original),
+            staleActivationDigest: restartIntent.activationDigest,
+            currentActivationDigest: signedActivation.digest,
+          });
+          return observation(selection);
+        });
       }
       return service.apply(selection);
     },

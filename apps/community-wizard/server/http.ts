@@ -281,8 +281,8 @@ export function createWizardServer(
 const web2Corrections: Record<string,string> = {
   publisher_custody_binding_unavailable:"The preprovisioned server publisher custody binding is unavailable. No new enrollment or gas allocation is authorized.",
   web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
-  web2_host_admission_buffer_insufficient:"Not enough host admission time remains to restart and verify publishing. Nothing was attached and the running service was left untouched.",
-  web2_publishing_attached_admission_insufficient:"Publishing grant attached and retained, but too little host admission time remained to restart the service. The running service was left untouched.",
+  web2_host_admission_buffer_insufficient:"Not enough host admission time remains to complete publishing activation. Nothing was attached and no restart was started.",
+  web2_publishing_attached_admission_insufficient:"Publishing grant attached and retained, but too little host admission time remained to complete service activation. Check installation status before reconciling.",
   web2_publishing_capabilities_inactive:"Publishing grant attached and retained, but /api/capabilities did not report upload and publication active. Reconcile before retrying.",
   web2_publishing_capabilities_invalid:"Publishing grant attached and retained, but /api/capabilities returned an invalid response. Reconcile before retrying.",
   web2_publishing_activation_state_ambiguous:"Container state changed during publishing activation. No second restart was issued; inspect the host before reconciling.",

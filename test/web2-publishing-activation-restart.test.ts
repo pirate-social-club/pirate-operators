@@ -23,7 +23,11 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { canonical, CommunityError, hashText } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
+import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
+import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
+import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import {
   acquireOperation,
   hash,
@@ -1208,6 +1212,10 @@ async function createInstallationHarness(t: TestContext) {
     return { service: svc, lease };
   };
 
+  const activationFile = join(
+    dirname(admissionFile),
+    "web2-publishing-activation.json",
+  );
   // Prepare the original install plan and seed web2-start-intent.json so the
   // container represents an already-installed running community service.
   const firstOpened = await openService();
@@ -1223,9 +1231,112 @@ async function createInstallationHarness(t: TestContext) {
     installationId,
   });
 
+  const planForActivation = {
+    installationId,
+    generation: 1,
+    planId: prepared.planId,
+    draft: auth.draft,
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cfg = auth.draft.configuration;
+  const ownerWallet = cfg.controller;
+  const grantDraft = {
+    schema: "pirate.owner-publishing-grant/1" as const,
+    sha256: ("0x" + "00".repeat(32)) as `0x${string}`,
+    communityId: cfg.communityId,
+    communityOrigin: auth.draft.origin,
+    ownerWallet,
+    policy: cfg.policies.admission,
+    destination: {
+      chainId: cfg.chainId,
+      postsContract: cfg.postsContract,
+      publisher: cfg.publisher,
+    },
+    validFrom: nowSec - 60,
+    expiresAt: nowSec + 3600,
+    limits: {
+      songs: 3,
+      pinAdds: 15,
+      pinBytes: String(64 * 1024 * 1024),
+      recognitionRequests: 12,
+      postFeeWei: "90000000000000",
+    },
+  };
+  const ownerGrant = validateOwnerGrant({
+    ...grantDraft,
+    sha256: ownerGrantDigest(grantDraft),
+  });
+  const grantScope = {
+    schema: "pirate.web2-owner-grant-scope/1" as const,
+    enrollmentId: auth.draft.enrollment.enrollmentId,
+    installationId: cfg.installationId,
+    hostInstallationId: installationId,
+    deploymentDigest: hashJson(auth.draft.deployment) as `0x${string}`,
+    communityId: cfg.communityId,
+    origin: auth.draft.origin,
+    controller: cfg.controller,
+    ownerWallet,
+    policy: cfg.policies.admission,
+    chainId: 6343 as const,
+    postsContract: cfg.postsContract,
+    publisher: cfg.publisher,
+  };
+  const selBody = {
+    schema: "pirate.web2-configured-owner-grant/1" as const,
+    scope: grantScope,
+    grant: ownerGrant,
+    admissionReference: "fixture-admission-ref",
+  };
+  const grantSelection = {
+    ...selBody,
+    selectionDigest: hashJson(selBody) as `0x${string}`,
+  };
+  const authBody = {
+    schema: "pirate.owner-publishing-authorization/2" as const,
+    communityId: cfg.communityId,
+    ownerWallet,
+    policy: cfg.policies.admission,
+    validFrom: ownerGrant.validFrom,
+    expiresAt: ownerGrant.expiresAt,
+  };
+  const ownerAuth = {
+    authorization: authBody,
+    signature: await web2Controller.signTypedData(
+      ownerAuthorizationTypedData(authBody, cfg),
+    ),
+  };
+  const attBody = {
+    schema: "pirate.web2-publishing-attachment/1" as const,
+    selection: grantSelection,
+    authorization: ownerAuth,
+    custodyBindingDigest: hashText("fixture-custody-binding") as `0x${string}`,
+  };
+  const baseAttachment = {
+    ...attBody,
+    digest: hashJson(attBody) as `0x${string}`,
+  };
+  const writeSignedActivation = async (managedProfileGeneration?: number) => {
+    const body = web2PublishingActivationBodyFor({
+      plan: planForActivation,
+      attachment: baseAttachment,
+      ...(managedProfileGeneration !== undefined
+        ? {
+            managedProfileHash: hashText(
+              `managed-profile-gen-${managedProfileGeneration}`,
+            ) as `0x${string}`,
+            managedProfileGeneration,
+          }
+        : {}),
+    });
+    const signed = signRecord(body, trust, privateKey);
+    await writeFile(activationFile, canonical(signed) + "\n", { mode: 0o600 });
+    return canonicalDigest(body);
+  };
+
   return {
     root,
     planDir,
+    activationFile,
     installationId,
     selection,
     docker,
@@ -1234,6 +1345,7 @@ async function createInstallationHarness(t: TestContext) {
     firstLease: firstOpened.lease,
     openService,
     writeAdmission,
+    writeSignedActivation,
     setNow: (ms: number) => {
       currentNowMs = ms;
     },
@@ -1268,7 +1380,7 @@ test(
       for (const s of services) await s.shutdownService().catch(() => {});
     });
 
-    const activationDigest = hashText("signed-publishing-activation-v1");
+    const activationDigest = await h.writeSignedActivation(1);
     const fullBuffer = publishingActivationAdmissionBufferMs(false);
     const startBuffer = publishingActivationStartAdmissionBufferMs(false);
     assert.equal(fullBuffer, 45_000 + 45_000 + 60_000 + 60_000 + 30_000);
@@ -1376,7 +1488,7 @@ test(
     //    digest v2 while /api/capabilities STILL returns true/true from v1):
     //    Even with a persisted v2 intent and unchanged StartedAt, true/true alone
     //    cannot skip the controlled restart!
-    const activationDigestV2 = hashText("signed-publishing-activation-v2");
+    const activationDigestV2 = await h.writeSignedActivation(2);
     await writeFile(
       join(h.planDir, "web2-publishing-activation-restart.json"),
       canonical({
@@ -1426,7 +1538,7 @@ test(
     //    after a crash between activation stop and start:
     //    (a) insufficient admission -> 0 starts, paired startup refuses;
     //    (b) adequate admission -> 1 start, 0 stops, readiness + capabilities verified.
-    const activationDigestV3 = hashText("signed-publishing-activation-v3");
+    const activationDigestV3 = await h.writeSignedActivation(3);
     const curState = await h.docker.readState();
     await writeFile(
       join(h.planDir, "web2-publishing-activation-restart.json"),
@@ -1527,36 +1639,172 @@ test(
       { code: "ENOENT" },
     );
 
-    // 7. Ambiguous container state (Restarting) fails closed with 0 stops / 0 starts.
-    await h.docker.writeState({ ...afterForegroundResume, restarting: true });
+    // 7. Foreground beforeListen/resumeOriginal with stale retained intent A
+    //    and successor signed activation file B on disk:
+    //    - Must NOT write an applied receipt for A
+    //    - Must NOT stop or start justified by stale A
+    //    - Must NOT strand the operator (startPairedOperator comes up cleanly)
+    //    - Must refuse stale A on direct activatePublishing(..., A)
+    //    - Must provide a valid path to activate verified B cleanly.
+    const digestA = activationDigestV3;
+    const digestB = await h.writeSignedActivation(4);
+    assert.notEqual(digestA, digestB);
+    await rm(join(h.planDir, "web2-publishing-activation-applied.json"), {
+      force: true,
+    });
+    const preMismatchState = await h.docker.readState();
+    await writeFile(
+      join(h.planDir, "web2-publishing-activation-restart.json"),
+      canonical({
+        schema: "pirate.web2-publishing-activation-restart/1",
+        planId: h.selection.planId,
+        planDigest: h.selection.planDigest,
+        activationDigest: digestA,
+        containers: [
+          {
+            key: "application",
+            id: preMismatchState.containerId,
+            running: true,
+            startedAt: preMismatchState.startedAt,
+          },
+        ],
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    await paired.close();
+    await resumeOk.service.shutdownService();
+
+    const resumeMismatch = await h.openService();
+    services.push(resumeMismatch.service);
+    const pairedMismatch = await openPairedWithResume(resumeMismatch);
+    t.after(() => pairedMismatch.close().catch(() => {}));
+    const afterMismatchResume = await h.docker.readState();
+    assert.equal(
+      afterMismatchResume.stopCount,
+      preMismatchState.stopCount,
+      "foreground recovery must not stop container justified by stale intent A",
+    );
+    assert.equal(
+      afterMismatchResume.startCount,
+      preMismatchState.startCount,
+      "foreground recovery must not start container justified by stale intent A",
+    );
     await assert.rejects(
-      resumeOk.service.activatePublishing!(
-        h.selection,
-        hashText("signed-publishing-activation-v4"),
+      lstat(join(h.planDir, "web2-publishing-activation-applied.json")),
+      { code: "ENOENT" },
+      "no applied receipt may be written for stale A",
+    );
+    // Calling activatePublishing with stale A fails closed against signed file B.
+    await assert.rejects(
+      resumeMismatch.service.activatePublishing!(h.selection, digestA),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_publishing_activation_changed",
+    );
+    assert.equal((await h.docker.readState()).stopCount, preMismatchState.stopCount);
+    // Valid path to B: explicit activation with verified digest B restarts once
+    // and writes an applied receipt bound to B.
+    const obsBReady = await resumeMismatch.service.activatePublishing!(
+      h.selection,
+      digestB,
+    );
+    assert.equal(obsBReady.state, "running");
+    const afterB = await h.docker.readState();
+    assert.equal(afterB.stopCount, preMismatchState.stopCount + 1);
+    assert.equal(afterB.startCount, preMismatchState.startCount + 1);
+    assert.notEqual(afterB.startedAt, preMismatchState.startedAt);
+    const appliedB = JSON.parse(
+      await readFile(
+        join(h.planDir, "web2-publishing-activation-applied.json"),
+        "utf8",
       ),
+    ) as { activationDigest: string; containers: Array<{ startedAt: string }> };
+    assert.equal(appliedB.activationDigest, digestB);
+    assert.equal(appliedB.containers[0]!.startedAt, afterB.startedAt);
+    await assert.rejects(
+      lstat(join(h.planDir, "web2-publishing-activation-restart.json")),
+      { code: "ENOENT" },
+    );
+
+    // 8. Present malformed or wrong-plan restart intent must fail closed on
+    //    resumeOriginal() rather than falling through to generic apply().
+    await pairedMismatch.close();
+    await resumeMismatch.service.shutdownService();
+    const stoppedForBadIntent = await h.docker.readState();
+    await h.docker.writeState({ ...stoppedForBadIntent, running: false, pid: 0 });
+    for (const badIntent of [
+      "{not-valid-json",
+      canonical({
+        schema: "pirate.web2-publishing-activation-restart/1",
+        planId: "wrong-plan-id",
+        planDigest: h.selection.planDigest,
+        activationDigest: digestB,
+        containers: [],
+      }),
+    ]) {
+      await writeFile(
+        join(h.planDir, "web2-publishing-activation-restart.json"),
+        badIntent + "\n",
+        { mode: 0o600 },
+      );
+      const badResume = await h.openService();
+      services.push(badResume.service);
+      await assert.rejects(
+        badResume.service.resumeOriginal(),
+        (err: unknown) =>
+          err instanceof CommunityError &&
+          err.code === "web2_publishing_activation_state_ambiguous",
+      );
+      assert.equal(
+        (await h.docker.readState()).startCount,
+        stoppedForBadIntent.startCount,
+        "malformed or wrong-plan restart intent must not fall through to apply()",
+      );
+      await badResume.service.shutdownService();
+    }
+    await rm(join(h.planDir, "web2-publishing-activation-restart.json"), {
+      force: true,
+    });
+    await h.docker.writeState({ ...stoppedForBadIntent, running: true, pid: process.pid });
+
+    // 9. Ambiguous container state (Restarting) fails closed with 0 stops / 0 starts.
+    const digestV5 = await h.writeSignedActivation(5);
+    const resumeFinal = await h.openService();
+    services.push(resumeFinal.service);
+    await h.docker.writeState({ ...stoppedForBadIntent, running: true, pid: process.pid, restarting: true });
+    await assert.rejects(
+      resumeFinal.service.activatePublishing!(h.selection, digestV5),
       (err: unknown) =>
         err instanceof CommunityError &&
         err.code === "web2_publishing_activation_state_ambiguous",
     );
     const finalState = await h.docker.readState();
-    assert.equal(finalState.stopCount, afterForegroundResume.stopCount);
-    assert.equal(finalState.startCount, afterForegroundResume.startCount);
+    assert.equal(finalState.stopCount, stoppedForBadIntent.stopCount);
+    assert.equal(finalState.startCount, stoppedForBadIntent.startCount);
 
-    // 8. Pre-install legitimate path (no web2-start-intent.json): checkPublishingActivation
-    //    and activatePublishing succeed without touching Docker.
+    // 10. Pre-install legitimate path (no web2-start-intent.json, no signed
+    //     activation file): checkPublishingActivation, activatePublishing, and
+    //     resumeOriginal succeed without touching Docker.
     await h.docker.writeState({ ...finalState, restarting: false });
     await rm(join(h.planDir, "web2-start-intent.json"));
-    await h.writeAdmission(h.getNow() + 30_000); // short admission doesn't block pre-install
-    await resumeOk.service.checkPublishingActivation!(h.selection);
+    await rm(h.activationFile, { force: true });
+    await h.writeAdmission(h.getNow() + 30_000);
+    await resumeFinal.service.checkPublishingActivation!(h.selection);
+    const preInstallObs = await resumeFinal.service.activatePublishing!(
+      h.selection,
+      digestV5,
+    );
+    assert.equal(preInstallObs.state, "unavailable");
     assert.equal((await h.docker.readState()).stopCount, finalState.stopCount);
   },
 );
 
 test(
-  "Wizard HTTP flow checks admission pre-attach, retains grant on post-attach short admission or capability failure, and lets reloaded tabs observe without a second restart",
+  "Wizard HTTP flow persists grantAttached before fallible file activation, checks admission pre-attach, reports phase-neutral buffer copy, and lets reloaded tabs observe without a second restart",
   { timeout: 120_000 },
   async () => {
     let preCheckShouldFail = true;
+    let fileActivateCalls = 0;
     let activateCalls = 0;
     let releaseLastCall: (() => void) | undefined;
     let enteredLastCall: (() => void) | undefined;
@@ -1570,6 +1818,13 @@ test(
     const f = await hostedWizardFixture({
       publishing: true,
       scriptedInstallation: true,
+      activation: async (attachment) => {
+        fileActivateCalls++;
+        if (fileActivateCalls === 1) {
+          throw new Error("simulated local activation file signing failure");
+        }
+        return attachment.digest;
+      },
       checkPublishingActivation: async () => {
         if (preCheckShouldFail) {
           throw new CommunityError("web2_host_admission_buffer_insufficient", 409);
@@ -1579,7 +1834,7 @@ test(
         assert.ok(digest.length > 0);
         activateCalls++;
         if (activateCalls === 1) {
-          // Time ran short AFTER managed grant attach succeeded.
+          // Time ran short AFTER managed grant attach succeeded (could be pre-stop or pre-start).
           throw new CommunityError("web2_host_admission_buffer_insufficient", 409);
         }
         if (activateCalls === 2) {
@@ -1632,24 +1887,45 @@ test(
         "must not instruct operator to run nonexistent admission renewal",
       );
       assert.equal(f.attachmentEffects(), 0, "no managed grant attach before admission check passes");
+      assert.equal(fileActivateCalls, 0);
       assert.equal(activateCalls, 0);
       const afterPreBlock = await f.state();
       assert.equal(afterPreBlock.publishing?.grantAttached, false);
       assert.equal(afterPreBlock.publishing?.attached, false);
       assert.equal(afterPreBlock.publishing?.pending, false);
 
-      // 2. Time runs short AFTER managed grant attach succeeded -> grant is retained
-      //    and accurate partial-completion code/copy is returned.
+      // 2. Local file activation fails AFTER managed grant attach succeeded ->
+      //    grantAttached is STILL persisted true, attached stays false, pending stays true.
       preCheckShouldFail = false;
-      const postShort = await f.post("publishing-attach", {});
+      const fileFailed = await f.post("publishing-attach", {});
+      assert.equal(fileFailed.status, 502);
+      assert.equal(f.attachmentEffects(), 1, "managed grant attached once");
+      assert.equal(fileActivateCalls, 1);
+      assert.equal(activateCalls, 0);
+      await f.restart();
+      const afterFileFail = await f.state();
+      assert.equal(afterFileFail.publishing?.grantAttached, true);
+      assert.equal(afterFileFail.publishing?.activationPending, true);
+      assert.equal(afterFileFail.publishing?.attached, false);
+      assert.equal(afterFileFail.publishing?.pending, true);
+
+      // 3. Reconcile succeeds on local file write without a second managed grant attach,
+      //    then hits post-attach admission shortfall -> phase-neutral truthful copy,
+      //    grant remains retained.
+      const postShort = await f.post("publishing-reconcile", {});
       assert.equal(postShort.status, 409);
       assert.equal(postShort.body.code, "web2_publishing_attached_admission_insufficient");
       assert.match(String(postShort.body.error), /attached and retained/i);
+      assert.doesNotMatch(
+        String(postShort.body.error),
+        /running service was left untouched/i,
+        "post-attach buffer error can occur at pre-start after stop; wording must be phase-neutral",
+      );
       assert.doesNotMatch(String(postShort.body.error), /renew host admission/i);
-      assert.equal(f.attachmentEffects(), 1, "managed grant attached once");
+      assert.equal(f.attachmentEffects(), 1, "reconcile must not issue another managed grant attach");
+      assert.equal(fileActivateCalls, 2);
       assert.equal(activateCalls, 1);
 
-      // Retained grant survives Wizard restart.
       await f.restart();
       const afterRestart = await f.state();
       assert.equal(afterRestart.publishing?.grantAttached, true);
@@ -1657,7 +1933,7 @@ test(
       assert.equal(afterRestart.publishing?.attached, false);
       assert.equal(afterRestart.publishing?.pending, true);
 
-      // 3. Reconcile hits capability failure -> grant stays retained, no second grant attach.
+      // 4. Reconcile hits capability failure -> grant stays retained, no second grant attach.
       const capFail = await f.post("publishing-reconcile", {});
       assert.equal(capFail.status, 503);
       assert.equal(capFail.body.code, "web2_publishing_capabilities_inactive");
@@ -1669,7 +1945,7 @@ test(
       assert.equal(afterCapFail.publishing?.attached, false);
       assert.equal(afterCapFail.publishing?.pending, true);
 
-      // 4. Reconcile enters slow restart + capability wait; reload observes without
+      // 5. Reconcile enters slow restart + capability wait; reload observes without
       //    a second restart and duplicate POST is rejected.
       const inFlight = f.post("publishing-reconcile", {});
       await lastEntered;
