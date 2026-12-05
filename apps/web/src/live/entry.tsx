@@ -1108,8 +1108,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                           retrying: busy(),
                           onRetry: () =>
                             void run(async () => {
-                              await refresh();
                               setStatus("");
+                              await refresh();
                             }),
                         }
                       : null

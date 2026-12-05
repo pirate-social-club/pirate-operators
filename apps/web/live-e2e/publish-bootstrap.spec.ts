@@ -33,7 +33,8 @@ function json(res: http.ServerResponse, status: number, body: unknown) {
 
 async function startFixture(state: {
   failFeed: boolean;
-  failProfile: boolean;
+  feedGate: Promise<void> | null;
+  profileStatus: 200 | 401 | 503;
   delayProfileMs: number;
 }) {
   let origin = "";
@@ -78,6 +79,7 @@ async function startFixture(state: {
       });
     }
     if (p === "/api/feed") {
+      if (state.feedGate) await state.feedGate;
       if (state.failFeed) return json(res, 503, { error: "feed_unavailable" });
       return json(res, 200, {
         schema: "pirate.community-feed/1",
@@ -89,7 +91,12 @@ async function startFixture(state: {
       if (state.delayProfileMs > 0) {
         await new Promise((r) => setTimeout(r, state.delayProfileMs));
       }
-      if (state.failProfile) return json(res, 503, { error: "profile_unavailable" });
+      if (state.profileStatus === 401) {
+        return json(res, 401, { error: "unauthorized" });
+      }
+      if (state.profileStatus === 503) {
+        return json(res, 503, { error: "profile_unavailable" });
+      }
       return json(res, 200, {
         schema: "pirate.community-profile-owner/1",
         communityId: COMMUNITY_ID,
@@ -136,11 +143,16 @@ async function startFixture(state: {
   return { origin, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
 
-test("publish route surfaces single actionable retry on failed first load, succeeds on retry with delayed profile, and keeps authority loss distinct", async ({
+test("publish route surfaces single actionable retry on failed first load, clears stale banner while retry is pending, and distinguishes unavailable profile from 401 authority loss", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const state = { failFeed: true, failProfile: false, delayProfileMs: 0 };
+  const state = {
+    failFeed: true,
+    feedGate: null as Promise<void> | null,
+    profileStatus: 200 as 200 | 401 | 503,
+    delayProfileMs: 0,
+  };
   const srv = await startFixture(state);
   try {
     // 1. Failed first load (GET /api/feed -> 503) with valid publisher session
@@ -155,22 +167,42 @@ test("publish route surfaces single actionable retry on failed first load, succe
       page.getByText("Reconnect your private community profile"),
     ).toHaveCount(0);
 
-    // 2. Retry succeeds with delayed owner profile -> shows Loading composer… then composer
+    // 2. Retry held pending on /api/feed -> ONLY Loading composer… (no stale error banner!)
+    let releaseFeed!: () => void;
     state.failFeed = false;
-    state.delayProfileMs = 600;
+    state.feedGate = new Promise<void>((r) => {
+      releaseFeed = r;
+    });
+    state.delayProfileMs = 400;
     await retry.click();
     await expect(page.getByText("Loading composer")).toBeVisible({ timeout: 3000 });
+    await expect(page.locator(".live-status")).toHaveCount(0);
+    await expect(page.getByText("temporarily unavailable")).toHaveCount(0);
     await expect(
       page.getByText("Reconnect your private community profile"),
     ).toHaveCount(0);
+
+    // Release /api/feed -> profile still delayed -> Loading composer… then composer mounts
+    releaseFeed();
+    state.feedGate = null;
     await expect(
       page.locator('input[type="file"][aria-label="Upload audio"]'),
     ).toBeAttached({ timeout: 5000 });
     await expect(page.getByText("Loading composer")).toHaveCount(0);
 
-    // 3. Distinct authority/profile loss when bootstrap succeeds but /api/profile/owner fails
+    // 3. Unavailable profile (HTTP 503 on /api/profile/owner after bootstrap succeeds)
     state.delayProfileMs = 0;
-    state.failProfile = true;
+    state.profileStatus = 503;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("alert")).toContainText(
+      "Reconnect your private community profile before opening the composer.",
+      { timeout: 5000 },
+    );
+    await expect(page.getByText("Loading composer")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+
+    // 4. Authority loss (HTTP 401 on /api/profile/owner) also refuses composer without Try again
+    state.profileStatus = 401;
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByRole("alert")).toContainText(
       "Reconnect your private community profile before opening the composer.",
