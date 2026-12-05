@@ -209,13 +209,13 @@ function CommunityHostView(
       };
     },
     mediaStatus: () => (
-      <>
-        <Show when={r.busy()}>
+      <Show when={r.busy()}>
+        <div class="flex justify-end px-4 pt-3 md:px-8">
           <Button variant="outline" onClick={r.stopUpload}>
             Stop upload
           </Button>
-        </Show>
-      </>
+        </div>
+      </Show>
     ),
   };
   const port: SongComposerPort = {
@@ -296,43 +296,55 @@ function CommunityHostView(
           if (current) props.onOpenChange(false);
         }}
       />
-      <FormNote>
-        Text, images, collaborator splits and public video posting are
-        unavailable here.
-      </FormNote>
       <Show
         when={
-          r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
+          (r.record()?.job?.phase === "uncertain" &&
+            r.record()?.job?.resumable) ||
+          (r.record()?.job &&
+            ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
+            !r.record()?.pending &&
+            capability().allowed)
         }
       >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            const id = r.record()?.submissionId;
-            if (id) void r.resume(id).catch(() => {});
-          }}
-        >
-          Check and resume
-        </Button>
-      </Show>
-      <Show
-        when={
-          r.record()?.job &&
-          ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-          !r.record()?.pending &&
-          capability().allowed
-        }
-      >
-        <Button
-          disabled={r.busy()}
-          variant="outline"
-          onClick={() => {
-            void r.closeSaved().catch(() => {});
-          }}
-        >
-          Start another release
-        </Button>
+        <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
+          <Show
+            when={
+              r.record()?.job?.phase === "uncertain" &&
+              r.record()?.job?.resumable
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                const id = r.record()?.submissionId;
+                if (id) void r.resume(id).catch(() => {});
+              }}
+            >
+              Check and resume
+            </Button>
+          </Show>
+          <Show
+            when={
+              r.record()?.job &&
+              ["held", "failed", "published"].includes(
+                r.record()!.job!.phase,
+              ) &&
+              !r.record()?.pending &&
+              capability().allowed
+            }
+          >
+            <Button
+              disabled={r.busy()}
+              variant="outline"
+              onClick={() => {
+                void r.closeSaved().catch(() => {});
+              }}
+            >
+              Start another release
+            </Button>
+          </Show>
+        </div>
       </Show>
     </>
   );

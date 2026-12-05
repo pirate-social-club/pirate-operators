@@ -93,6 +93,10 @@ async function composerCase(root: HTMLElement, policy: string) {
     for (const path of ["/terms", "/privacy"])
       check(root.querySelector(`a[href="${path}"]`), `missing ${path} link`);
     check(!root.querySelector('[aria-label="Declared release rating"]'), "unexpected age selector");
+    check(
+      !root.textContent?.includes("Collaborator credits and royalty splits are unavailable"),
+      "permanent unsupported-feature copy remained on Release policy step",
+    );
     if (catalog) {
       button("Next")!.click();
       await settle();

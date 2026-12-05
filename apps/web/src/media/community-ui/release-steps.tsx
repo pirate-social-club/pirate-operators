@@ -112,10 +112,6 @@ export function SongRightsStep(props: Props) {
           <FormNote>Your selection is saved with this release.</FormNote>
         </Show>
       </fieldset>
-      <FormNote>
-        Collaborator credits and royalty splits are unavailable in this release
-        protocol.
-      </FormNote>
       <Show when={props.release.issue()}>
         {(message) => <FormNote tone="warning">{message()}</FormNote>}
       </Show>
