@@ -12,11 +12,11 @@ import { RecognitionStore } from "../packages/recognition/store.ts";
 import { recognitionEffectBudget } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile, type AcceptedIntent, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recognition/canonical-intent.ts";
-import { canonicalCommunity, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import { canonicalCommunity, type CanonicalAttemptObserver, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
-import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink } from "../packages/recognition/failure-diagnostics.ts";
+import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import { atStage } from "../packages/moderation/failure-stage.ts";
 
 export type RecognitionWake={kind:'reservation';reservationId:string}|{kind:'recording';recordingId:string};
@@ -39,6 +39,10 @@ export interface SharedRecognitionRuntimeInputs {
   providerTimer?:ProviderDeadlineTimer;
   /** Allowlisted failure events; defaults to one JSON line on console.error. */
   diagnostics?:RecognitionFailureSink;
+  /** Allowlisted enrollment timing events; defaults to one JSON line on console.info. */
+  timingDiagnostics?:RecognitionTimingSink;
+  /** Optional enrollment claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
+  enrollmentLeaseMs?:number;
   journal:{epoch:string;restoreAnchorSha256:string};
   now?:()=>number;
 }
@@ -57,13 +61,20 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     insist(row?.profile_sha256===profile.sha256&&row.journal_epoch===journal.epoch&&row.restore_anchor_sha256===journal.restoreAnchorSha256,
       'recognition_restore_or_installation_unqualified',503);
   };
-  const source=(p:AcceptedIntent|VerifiedPublication)=>community(p.communityId).source(p);
-  const readAudio=(p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>community(p.communityId).audio(p,signal);
-  const sample=async(p:AcceptedIntent|VerifiedPublication,signal=new AbortController().signal)=>{
-    const bytes=await readAudio(p,signal),probe=await readMp3Probe(new Blob([bytes]).stream(),3600000,signal),
-      window=await readMp3FrameWindow(new Blob([bytes]).stream(),probe.durationMs,'primary',4000000,signal);
-    return {bytes:window.bytes,sampleSha256:sha256(window.bytes),audioSha256:p.audioSha256,canonicalAudioSha256:p.audioSha256};
+  const readAudioFrom=(ports:CanonicalCommunity,p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>ports.audio(p,signal);
+  const sampleFrom=(ports:CanonicalCommunity,onSample?:(durationMs:number)=>void)=>async(p:AcceptedIntent|VerifiedPublication,signal=new AbortController().signal)=>{
+    const started=now();
+    try {
+      const bytes=await readAudioFrom(ports,p,signal),probe=await readMp3Probe(new Blob([bytes]).stream(),3600000,signal),
+        window=await readMp3FrameWindow(new Blob([bytes]).stream(),probe.durationMs,'primary',4000000,signal);
+      return {bytes:window.bytes,sampleSha256:sha256(window.bytes),audioSha256:p.audioSha256,canonicalAudioSha256:p.audioSha256};
+    } finally {
+      onSample?.(Math.max(0,now()-started));
+    }
   };
+  const source=(p:AcceptedIntent|VerifiedPublication)=>community(p.communityId).source(p);
+  const readAudio=(p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>readAudioFrom(community(p.communityId),p,signal);
+  const sample=(p:AcceptedIntent|VerifiedPublication,signal=new AbortController().signal)=>sampleFrom(community(p.communityId))(p,signal);
   const quota=recognitionEffectBudget(inputs.db,profile.namespace,inputs.quotas,async(r:Recording)=>{
     const row=await inputs.db.withSession('first-primary').prepare(`SELECT community_id FROM shared_recognition_reservations WHERE recording_id=?
       UNION ALL SELECT community_id FROM shared_recognition_publications WHERE recording_id=? LIMIT 1`)
@@ -84,8 +95,8 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     sample,received:(r,receipt)=>store().receipt(r,'verify',receipt)});
   // The verified owner record of this source's intent, read in this wake,
   // narrowed by the service's own grant. Never learned from a community reply.
-  const ownerAndGrant=async(p:AcceptedIntent|VerifiedPublication):Promise<RecognitionWindow>=>{
-    const ports=community(p.communityId),accepted=await ports.source(p),snapshot=await ports.read(accepted.jobId);
+  const ownerAndGrantFrom=async(ports:CanonicalCommunity,p:AcceptedIntent|VerifiedPublication):Promise<RecognitionWindow>=>{
+    const accepted=await ports.source(p),snapshot=await ports.read(accepted.jobId);
     // The trusted canonical read verifies the current controller signature,
     // scope, account and original intent through the pinned local/HTTP reader.
     insist(canonical(snapshot.intent)===canonical(accepted),"recognition_source_changed",409);
@@ -94,9 +105,53 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     const grant=inputs.grants.get(p.communityId);insist(grant,"recognition_grant_window_unavailable",503);
     return {validFrom:Math.max(snapshot.ownerWindow.validFrom,grant.validFrom),expiresAt:Math.min(snapshot.ownerWindow.expiresAt,grant.expiresAt)};
   };
+  const ownerAndGrant=(p:AcceptedIntent|VerifiedPublication)=>ownerAndGrantFrom(community(p.communityId),p);
   const inside=(window:RecognitionWindow)=>()=>{
     const at=Math.floor(now()/1000);
     insist(at>=window.validFrom&&at<window.expiresAt,"owner_authorization_outside_window",403);
+  };
+  const authorizeEffectWith=(getPorts:(id:string)=>CanonicalCommunity)=>async(effect:"lookup"|"upload"|"verify"|"delete",r:Recording,operationId?:string,p?:AcceptedIntent|VerifiedPublication)=>{
+    await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r,operationId,p?.communityId);
+    if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
+      // Host authorization is reserved under the spending identity, so a
+      // retried verification replays it; the window is checked at the send.
+      const ports=getPorts(p.communityId),host=await ports.authorize(p,operationId),own=await ownerAndGrantFrom(ports,p);
+      return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
+  };
+  const beginEnrollmentAttempt=async(
+    publication:AcceptedIntent|VerifiedPublication,
+    observer:CanonicalAttemptObserver & { onSample?(durationMs:number):void },
+  )=>{
+    const openingEntry=inputs.communities.get(publication.communityId);
+    insist(openingEntry,'recognition_community_unconfigured',403);
+    const base=community(publication.communityId);
+    const attempt=base.beginAttempt?await base.beginAttempt(observer):null;
+    const portsFor=(id:string)=>{
+      const currentEntry=inputs.communities.get(id);
+      insist(currentEntry,'recognition_community_unconfigured',403);
+      return attempt&&id===publication.communityId&&currentEntry===openingEntry?attempt.community:community(id);
+    };
+    const attemptVerify=catalogVerification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,
+      sample:(p,signal)=>sampleFrom(portsFor(p.communityId),observer.onSample)(p,signal),
+      received:(r,receipt)=>store().receipt(r,'verify',receipt)});
+    return {
+      readAudio:(p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>readAudioFrom(portsFor(p.communityId),p,signal),
+      verify:attemptVerify,
+      authorizeSource:async(p:AcceptedIntent|VerifiedPublication)=>{await portsFor(p.communityId).source(p);},
+      authorizeUpload:async(p:AcceptedIntent|VerifiedPublication)=>inside(await ownerAndGrantFrom(portsFor(p.communityId),p)),
+      authorizeEffect:authorizeEffectWith(portsFor),
+      verifyFreshAuthority:async()=>{
+        const currentEntry=inputs.communities.get(publication.communityId);
+        insist(currentEntry,'recognition_community_unconfigured',403);
+        insist(currentEntry===openingEntry,'recognition_pairing_changed',403);
+        if(attempt) {
+          const fresh=await attempt.verifyFreshAuthority();
+          insist(fresh.communityId===publication.communityId&&canonical(fresh.policies.recognition)===canonical(profile),'recognition_profile_changed',403);
+        } else {
+          await loadAuthority(publication.communityId);
+        }
+      },
+    };
   };
   const wakeRecording=async(recordingId:string)=>{await inputs.queue.send({kind:'recording',recordingId});};
   const service=sharedRecognitionService({db:inputs.db,namespace:profile.namespace,profileSha256:profile.sha256,origin:profile.origin,
@@ -107,16 +162,12 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     verifyWithdrawal:(a,p)=>inputs.withdrawal(localCommunity(a.communityId),p),
     async resolveEnrollment(){throw new Error('recognition_reservation_required');},
     wake:wakeRecording,
-    enrollment:{catalog,readAudio,verify,authorizeSource:async p=>{await source(p);},
+    enrollment:{catalog,readAudio,verify,beginAttempt:beginEnrollmentAttempt,
+      timing:inputs.timingDiagnostics,leaseMs:inputs.enrollmentLeaseMs,
+      authorizeSource:async p=>{await source(p);},
       authorizeUpload:async p=>inside(await ownerAndGrant(p)),
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
-      authorizeEffect:async(effect,r,operationId,p)=>{await installation();validateProviderBinding(binding,profile,credentials);await quota(effect,r,operationId,p?.communityId);
-        if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
-          // Host authorization is reserved under the spending identity, so a
-          // retried verification replays it; the window is checked at the send.
-          const host=await community(p.communityId).authorize(p,operationId),own=await ownerAndGrant(p);
-          return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
-      }},
+      authorizeEffect:authorizeEffectWith(community)},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,diagnostics:inputs.diagnostics,
       verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);
         // Keyed by the owner record's content hash, so the dates cannot differ between reads.

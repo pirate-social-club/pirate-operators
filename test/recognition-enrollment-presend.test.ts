@@ -7,6 +7,7 @@ import test from "node:test";
 import { hashJson, publicId } from "../packages/community/common.ts";
 import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
+import { ENROLLMENT_CLAIM_LEASE_MS } from "../packages/recognition/worker.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import type { CanonicalIntentPorts } from "../packages/recognition/canonical-intent.ts";
 import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
@@ -302,7 +303,7 @@ for (const effect of ["upload", "verify"] as const) {
           const result = await run();
           if (!once && isJournal(effect)(sql, values)) {
             once = true;
-            h.offset.ms += 61_000;
+            h.offset.ms += ENROLLMENT_CLAIM_LEASE_MS + 1_000;
             if (successor) await h.run();
           }
           return result;

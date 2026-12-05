@@ -2,6 +2,13 @@ import type { AcceptedIntent } from "./intent.ts";
 import { sha256 } from "viem";
 import { canonical, insist } from "../community/common.ts";
 import { atStage, atStageSync } from "../moderation/failure-stage.ts";
+import type { CanonicalAttemptObserver } from "./canonical-community.ts";
+import {
+  recognitionEnrollmentTimingEvent,
+  reportRecognitionTiming,
+  type RecognitionEnrollmentTimingEvent,
+  type RecognitionTimingSink,
+} from "./failure-diagnostics.ts";
 import {
   exactCatalogFile,
   type CatalogFile,
@@ -10,6 +17,11 @@ import {
   type VerifiedPublication,
 } from "./model.ts";
 import { RecognitionStore } from "./store.ts";
+
+/** Claim lease for an enrollment advance (upload or verification). Sized within
+ * the store's 180-second ceiling for two uncached configuration reads, up to
+ * four host round trips, lookup/MP3 probing, and the 30-second provider call. */
+export const ENROLLMENT_CLAIM_LEASE_MS = 120_000;
 
 export type RecognitionEffect = "lookup" | "upload" | "verify" | "delete";
 export type Verification =
@@ -26,8 +38,27 @@ export interface EffectDispatch {
   handoff(): void;
   release(): Promise<void>;
 }
+export interface EnrollmentAttemptScope {
+  authorizeSource?: EnrollmentDependencies["authorizeSource"];
+  authorizeUpload?: EnrollmentDependencies["authorizeUpload"];
+  readAudio: EnrollmentDependencies["readAudio"];
+  verify: EnrollmentDependencies["verify"];
+  authorizeEffect: EnrollmentDependencies["authorizeEffect"];
+  verifyFreshAuthority(): Promise<void>;
+}
 export interface EnrollmentDependencies {
   catalog: RecognitionCatalog;
+  /** Optional attempt-scoped factory reusing one opening configuration read
+   * across intermediate host/signature checks and verifying fresh uncached
+   * authority before dispatch commit. */
+  beginAttempt?(
+    publication: VerifiedPublication | AcceptedIntent,
+    observer: CanonicalAttemptObserver & { onSample?(durationMs: number): void },
+  ): Promise<EnrollmentAttemptScope>;
+  /** Optional allowlisted timing telemetry sink for upload and verify attempts. */
+  timing?: RecognitionTimingSink;
+  /** Optional claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
+  leaseMs?: number;
   /** Required for accepted-intent sources; fresh owner/private-media authority. */
   authorizeSource?(source:VerifiedPublication | AcceptedIntent):Promise<void>;
   /** Authenticate current owner eligibility for this source and return its
@@ -75,8 +106,37 @@ export async function advanceEnrollment(
   deps: EnrollmentDependencies,
   signal = new AbortController().signal,
 ): Promise<EnrollmentResult> {
-  let r = await store.claim(id);
+  const leaseMs = deps.leaseMs ?? ENROLLMENT_CLAIM_LEASE_MS;
+  const attemptStarted = store.now();
+  let r = await store.claim(id, leaseMs);
   if (!r) return "idle";
+  let timedEffect: "upload" | "verify" | undefined;
+  let outcome: RecognitionEnrollmentTimingEvent["outcome"] = "error";
+  let failureError: unknown;
+  let configReads = 0,
+    configReadMs = 0,
+    hostCalls = 0,
+    hostCallMs = 0;
+  const stages = {
+    lookupMs: 0,
+    audioMs: 0,
+    preflightMs: 0,
+    freshAuthorityMs: 0,
+    providerMs: 0,
+  };
+  const observer: CanonicalAttemptObserver & { onSample?(durationMs: number): void } = {
+    onConfigurationRead(durationMs) {
+      configReads++;
+      configReadMs += Math.max(0, durationMs);
+    },
+    onHostCall(_action, durationMs) {
+      hostCalls++;
+      hostCallMs += Math.max(0, durationMs);
+    },
+    onSample(durationMs) {
+      stages.audioMs += Math.max(0, durationMs);
+    },
+  };
   const beforeSend = (effect: "lookup" | "delete") => async () => {
     signal.throwIfAborted();
     await deps.authorizeEffect(effect, r!);
@@ -87,33 +147,47 @@ export async function advanceEnrollment(
   const dispatchFor = (
     effect: "upload" | "verify",
     source: VerifiedPublication | AcceptedIntent,
+    scope: EnrollmentAttemptScope,
   ): EffectDispatch => {
-    let operation: string | undefined, inside: (() => void) | undefined;
+    let operation: string | undefined,
+      inside: (() => void) | undefined,
+      handoffAt: number | undefined;
     return {
       before: () =>
         atStage("preflight", async () => {
-          signal.throwIfAborted();
-          await store.requireClaim(r!);
-          // The source charged, authorized and sent is the one whose audio was read.
-          const current = await store.source(id);
-          insist(current, "recognition_association_withdrawn", 409);
-          insist(canonical(current) === canonical(source), "recognition_source_changed", 409);
-          operation = await store.effectOperation(r!, effect, source);
-          const verifyWindow = await deps.authorizeEffect(effect, r!, operation, source);
-          signal.throwIfAborted();
-          await store.requireClaim(r!);
-          if ("schema" in source) insist(deps.authorizeSource, "recognition_intent_verifier_unconfigured", 503);
-          await deps.authorizeSource?.(source);
-          if (effect === "upload") {
-            if ("schema" in source) insist(deps.authorizeUpload, "recognition_upload_authorization_unconfigured", 503);
-            inside = await deps.authorizeUpload?.(source);
-          } else inside = verifyWindow || undefined;
-          if ("schema" in source) insist(inside, `recognition_${effect}_authorization_unconfigured`, 503);
-          // A final withdrawal after an asynchronous quota/media read cannot authorize the send.
-          insist(canonical(await store.source(id)) === canonical(source), "recognition_source_changed", 409);
-          await store.requireClaim(r!);
-          signal.throwIfAborted();
-          inside?.();
+          const preflightStarted = store.now();
+          try {
+            signal.throwIfAborted();
+            await store.requireClaim(r!);
+            // The source charged, authorized and sent is the one whose audio was read.
+            const current = await store.source(id);
+            insist(current, "recognition_association_withdrawn", 409);
+            insist(canonical(current) === canonical(source), "recognition_source_changed", 409);
+            operation = await store.effectOperation(r!, effect, source);
+            const verifyWindow = await scope.authorizeEffect(effect, r!, operation, source);
+            signal.throwIfAborted();
+            await store.requireClaim(r!);
+            if ("schema" in source) insist(scope.authorizeSource, "recognition_intent_verifier_unconfigured", 503);
+            await scope.authorizeSource?.(source);
+            if (effect === "upload") {
+              if ("schema" in source) insist(scope.authorizeUpload, "recognition_upload_authorization_unconfigured", 503);
+              inside = await scope.authorizeUpload?.(source);
+            } else inside = verifyWindow || undefined;
+            if ("schema" in source) insist(inside, `recognition_${effect}_authorization_unconfigured`, 503);
+            const freshStarted = store.now();
+            try {
+              await scope.verifyFreshAuthority();
+            } finally {
+              stages.freshAuthorityMs += Math.max(0, store.now() - freshStarted);
+            }
+            // A final withdrawal after an asynchronous quota/media read cannot authorize the send.
+            insist(canonical(await store.source(id)) === canonical(source), "recognition_source_changed", 409);
+            await store.requireClaim(r!);
+            signal.throwIfAborted();
+            inside?.();
+          } finally {
+            stages.preflightMs += Math.max(0, store.now() - preflightStarted);
+          }
         }),
       commit: () =>
         atStage("journal_dispatch", async () => {
@@ -130,13 +204,29 @@ export async function advanceEnrollment(
           signal.throwIfAborted();
           inside?.();
           insist(store.leaseLive(r!), "recognition_claim_lost", 409);
+          handoffAt = store.now();
         }),
       release: () =>
         atStage("journal_release", async () => {
+          handoffAt = undefined;
           r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : "processing", effect, operation!);
         }),
     };
+    void handoffAt;
   };
+  const openScope = async (
+    publication: VerifiedPublication | AcceptedIntent,
+  ): Promise<EnrollmentAttemptScope> =>
+    deps.beginAttempt
+      ? await deps.beginAttempt(publication, observer)
+      : {
+          authorizeSource: deps.authorizeSource,
+          authorizeUpload: deps.authorizeUpload,
+          readAudio: deps.readAudio,
+          verify: deps.verify,
+          authorizeEffect: deps.authorizeEffect,
+          verifyFreshAuthority: async () => {},
+        };
   const accept = async (file: CatalogFile) => {
     insist(
       exactCatalogFile(r!, file),
@@ -183,7 +273,9 @@ export async function advanceEnrollment(
       return "deleted";
     }
     if (r.state === "pending" || r.state === "upload_unknown") {
+      const lookupStarted = store.now();
       const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
+      stages.lookupMs += Math.max(0, store.now() - lookupStarted);
       if (found.outcome === "exact") {
         await accept(found.file);
         return "progress";
@@ -196,7 +288,11 @@ export async function advanceEnrollment(
       }
       if (found.outcome === "retryable" || r.state === "upload_unknown")
         return "waiting";
-      const audio = await deps.readAudio(publication, signal);
+      timedEffect = "upload";
+      const scope = await openScope(publication);
+      const audioStarted = store.now();
+      const audio = await scope.readAudio(publication, signal);
+      stages.audioMs += Math.max(0, store.now() - audioStarted);
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
         "recognition_audio_changed",
@@ -205,20 +301,33 @@ export async function advanceEnrollment(
       // The upload is journaled as unknown after every check, immediately
       // before the request. A proven pre-send failure releases it; death or
       // any failure after the journal cannot authorize a duplicate.
-      const result = await deps.catalog.upload(
-        r,
-        audio,
-        signal,
-        dispatchFor("upload", publication),
-      );
-      if (result.outcome === "unknown") return "waiting";
+      const providerStarted = store.now();
+      const preflightBefore = stages.preflightMs;
+      let result;
+      try {
+        result = await deps.catalog.upload(
+          r,
+          audio,
+          signal,
+          dispatchFor("upload", publication, scope),
+        );
+      } finally {
+        const totalUploadMs = Math.max(0, store.now() - providerStarted);
+        stages.providerMs += Math.max(0, totalUploadMs - (stages.preflightMs - preflightBefore));
+      }
+      if (result.outcome === "unknown") {
+        outcome = "waiting";
+        return "waiting";
+      }
       if (result.outcome === "rejected") {
         r = await store.transition(r, "failed", {
           reason: "catalog_upload_rejected",
         });
+        outcome = "failed";
         return "failed";
       }
       await accept(result.file);
+      outcome = "progress";
       return "progress";
     }
     const finishVerification = async (verified: Verification) => {
@@ -226,12 +335,14 @@ export async function advanceEnrollment(
         r = await store.transition(r!, "processing", {
           reason: "known_inconclusive_verification",
         });
+        outcome = "waiting";
         return "waiting" as const;
       }
       if (verified.outcome !== "match") {
         r = await store.transition(r!, "failed", {
           reason: "catalog_verification_rejected",
         });
+        outcome = "failed";
         return "failed" as const;
       }
       insist(
@@ -241,6 +352,7 @@ export async function advanceEnrollment(
         409,
       );
       r = await store.transition(r!, "ready", verified);
+      outcome = "ready";
       return "ready" as const;
     };
     if (r.state === "verification_unknown") {
@@ -249,7 +361,9 @@ export async function advanceEnrollment(
       return "waiting";
     }
     if (r.state !== "processing") return "waiting";
+    const lookupStarted = store.now();
     const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
+    stages.lookupMs += Math.max(0, store.now() - lookupStarted);
     if (found.outcome !== "exact") return "waiting";
     insist(
       found.file.fileId === r.provider_file_id &&
@@ -265,10 +379,52 @@ export async function advanceEnrollment(
       });
       return "failed";
     }
-    return await finishVerification(
-      await deps.verify(r, publication, signal, dispatchFor("verify", publication)),
-    );
+    timedEffect = "verify";
+    const scope = await openScope(publication);
+    const verifyStarted = store.now();
+    const audioBefore = stages.audioMs;
+    const preflightBefore = stages.preflightMs;
+    let verified: Verification;
+    try {
+      verified = await scope.verify(
+        r,
+        publication,
+        signal,
+        dispatchFor("verify", publication, scope),
+      );
+    } finally {
+      const totalVerifyMs = Math.max(0, store.now() - verifyStarted);
+      stages.providerMs += Math.max(
+        0,
+        totalVerifyMs - (stages.audioMs - audioBefore) - (stages.preflightMs - preflightBefore),
+      );
+    }
+    return await finishVerification(verified);
+  } catch (error) {
+    failureError = error;
+    outcome = "error";
+    throw error;
   } finally {
+    if (timedEffect) {
+      const finishedAt = store.now();
+      reportRecognitionTiming(deps.timing, () =>
+        recognitionEnrollmentTimingEvent({
+          recordingId: r!.recording_id,
+          attempt: r!.attempt,
+          effect: timedEffect!,
+          outcome,
+          elapsedMs: finishedAt - attemptStarted,
+          leaseMs,
+          leaseHeadroomMs: r!.lease_until - finishedAt,
+          configReads,
+          configReadMs,
+          hostCalls,
+          hostCallMs,
+          stages,
+          ...(failureError !== undefined ? { error: failureError } : {}),
+        }),
+      );
+    }
     await store.release(r);
   }
 }
