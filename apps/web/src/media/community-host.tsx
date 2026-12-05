@@ -24,6 +24,12 @@ interface ViewProps {
   open: boolean;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
+  /** Route-level bootstrap failure when the community host has not loaded yet. */
+  unavailable?: () => {
+    message: string;
+    onRetry: () => void;
+    retrying: boolean;
+  } | null;
 }
 export type CommunityComposerHostProps = ViewProps &
   (
@@ -53,9 +59,27 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
           <Show
             when={scope.loading()}
             fallback={
-              <div class="px-5 py-8" role="alert">
-                <FormNote tone="warning">{scope.status()}</FormNote>
-              </div>
+              <Show
+                when={props.unavailable?.()}
+                fallback={
+                  <div class="px-5 py-8" role="alert">
+                    <FormNote tone="warning">{scope.status()}</FormNote>
+                  </div>
+                }
+              >
+                {(failure) => (
+                  <div class="flex flex-col items-start gap-4 px-5 py-8" role="alert">
+                    <FormNote tone="warning">{failure().message}</FormNote>
+                    <Button
+                      variant="outline"
+                      disabled={failure().retrying}
+                      onClick={failure().onRetry}
+                    >
+                      Try again
+                    </Button>
+                  </div>
+                )}
+              </Show>
             }
           >
             <div class="px-5 py-8" role="status">
