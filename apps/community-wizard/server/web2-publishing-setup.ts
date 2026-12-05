@@ -55,7 +55,10 @@ import { web2Wire } from "./web2-journal.ts";
 export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
-  activate?(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft): Promise<void>;
+  activate?(
+    attachment: Web2PublishingAttachment,
+    draft: LinuxWeb2Draft,
+  ): Promise<void | string>;
 }
 export type Web2PublishingView = ReturnType<
   Awaited<ReturnType<typeof createWeb2PublishingSetup>>["snapshot"]
@@ -67,6 +70,10 @@ export async function createWeb2PublishingSetup(
     hostInstallationId?: string;
     publisher?: PublisherProofSigner;
     publishing?: Web2PublishingInputs;
+    activateRuntime?(
+      attachment: Web2PublishingAttachment,
+      activationDigest: string,
+    ): Promise<void>;
     now(): number;
   },
 ) {
@@ -340,7 +347,10 @@ export async function createWeb2PublishingSetup(
       ...original,
       digest: hashJson(original),
     });
-    await input.publishing?.activate?.(attachment, draft);
+    if (!j.attachmentPending)
+      await journal.save({ ...j, attachmentPending: true });
+    const activationDigest = await input.publishing?.activate?.(attachment, draft);
+    await input.activateRuntime?.(attachment, activationDigest ?? attachment.digest);
     await journal.save({ ...j, attachmentPending: false, attachment });
   }
   return {

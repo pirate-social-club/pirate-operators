@@ -1,0 +1,1385 @@
+// Regressions for Wizard publishing-grant activation restart, pre-stop host
+// admission buffer checks, durable restart recovery, single-flight observation,
+// and loopback HTTPS /api/capabilities verification.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer as createHttpsServer } from "node:https";
+import { createServer as createNetServer } from "node:net";
+import { hostname, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { canonical, CommunityError, hashText } from "../packages/community/common.ts";
+import {
+  acquireOperation,
+  hash,
+  privateDirectory,
+  processIdentity,
+} from "../deploy/linux/backend-state.ts";
+import {
+  canonicalDigest,
+  evidenceId,
+  signRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type { FullRelease } from "../deploy/linux/installed-release.ts";
+import {
+  createLocalController,
+  type InstalledContainer,
+  type InstalledTarget,
+} from "../deploy/linux/local-target-controller.ts";
+import {
+  inspectCommunityCapabilities,
+  PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+  waitForPublishingCapabilities,
+  type PublicIngress,
+} from "../deploy/linux/public-ingress.ts";
+import {
+  createWeb2Installation,
+  publishingActivationAdmissionBufferMs,
+  publishingActivationStartAdmissionBufferMs,
+} from "../deploy/linux/web2-local-installation.ts";
+import {
+  retainWeb2Record,
+  web2TargetDigest,
+} from "../deploy/linux/web2-runtime-binding.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import {
+  availablePort,
+  installationAuthorityFixture,
+} from "./fixtures/linux-web2-installation.ts";
+import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
+
+const execute = promisify(execFile);
+
+async function makeSelfSignedCert(
+  dir: string,
+  name: string,
+  cn: string,
+) {
+  const keyPath = join(dir, `${name}.key`);
+  const certPath = join(dir, `${name}.pem`);
+  await execute(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:P-256",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${cn}`,
+      "-addext",
+      `subjectAltName=DNS:${cn}`,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10_000, maxBuffer: 65536 },
+  );
+  return {
+    keyPath,
+    certPath,
+    key: await readFile(keyPath),
+    cert: await readFile(certPath),
+  };
+}
+
+async function restoreWritable(root: string) {
+  async function walk(directory: string) {
+    await chmod(directory, 0o700).catch(() => {});
+    for (const entry of await readdir(directory, { withFileTypes: true }).catch(
+      () => [],
+    )) {
+      const target = join(directory, entry.name);
+      if (entry.isDirectory()) await walk(target);
+      else await chmod(target, 0o600).catch(() => {});
+    }
+  }
+  await walk(root);
+}
+
+interface DockerFixtureState {
+  containerId: string;
+  running: boolean;
+  pid: number;
+  startedAt: string;
+  exitCode: number;
+  paused?: boolean;
+  restarting?: boolean;
+  dead?: boolean;
+  stopDelayMs?: number;
+  startCount: number;
+  stopCount: number;
+  nextStartBootFailures?: number;
+}
+
+/** Executable local Docker stub pinned by SHA-256 for createLocalController /
+ * createWeb2Installation tests. Records every command and updates state on disk. */
+async function createDockerStub(
+  root: string,
+  spec: InstalledContainer,
+  installationId: string,
+  daemonId: string,
+  initial: DockerFixtureState,
+) {
+  const statePath = join(root, "docker-state.json");
+  const logPath = join(root, "docker-log.jsonl");
+  const configObj = {
+    Labels: {
+      "io.pirate.installation": installationId,
+      "io.pirate.resource": spec.key,
+    },
+    Image: spec.imageId,
+    Entrypoint: [spec.argv[0]],
+    Cmd: spec.argv.slice(1),
+  };
+  spec.configurationDigest = canonicalDigest(configObj);
+  await writeFile(statePath, JSON.stringify(initial, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  await writeFile(logPath, "", { mode: 0o600 });
+
+  const scriptPath = join(root, "fake-docker.mjs");
+  const script = `#!${process.execPath}
+import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { hostname } from "node:os";
+
+const STATE_PATH = ${JSON.stringify(statePath)};
+const LOG_PATH = ${JSON.stringify(logPath)};
+const SPEC = ${JSON.stringify({
+    name: spec.name,
+    imageId: spec.imageId,
+    mounts: spec.mounts,
+    configObj,
+    daemonId,
+    hostPid: process.pid,
+  })};
+
+// Strip --host <sock> --config <dir>
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
+const cmd = args.slice(i);
+appendFileSync(LOG_PATH, JSON.stringify({ cmd, at: Date.now() }) + "\\n");
+
+const load = () => JSON.parse(readFileSync(STATE_PATH, "utf8"));
+const save = (s) => writeFileSync(STATE_PATH, JSON.stringify(s, null, 2) + "\\n");
+
+if (cmd[0] === "info") {
+  process.stdout.write(JSON.stringify({
+    ID: SPEC.daemonId,
+    Name: hostname(),
+    OSType: "linux",
+    Architecture: "x86_64",
+    ServerVersion: "27.0.0-fixture",
+    KernelVersion: "6.8.0-fixture",
+    Driver: "overlay2",
+    CgroupVersion: "2",
+  }));
+} else if (cmd[0] === "container" && cmd[1] === "ls") {
+  const s = load();
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "inspect") {
+  const s = load();
+  const row = {
+    Id: s.containerId,
+    Name: "/" + SPEC.name,
+    Mounts: SPEC.mounts.map((m) => ({
+      Source: m.source,
+      Destination: m.target,
+      RW: !m.readOnly,
+    })),
+    Image: SPEC.imageId,
+    Config: SPEC.configObj,
+    HostConfig: {
+      Privileged: false,
+      ReadonlyRootfs: true,
+      PidMode: "",
+      RestartPolicy: { Name: "no" },
+      CapDrop: ["ALL"],
+    },
+    State: {
+      Status: s.running ? "running" : "exited",
+      Running: s.running,
+      Paused: Boolean(s.paused),
+      Restarting: Boolean(s.restarting),
+      Dead: Boolean(s.dead),
+      Pid: s.running ? s.pid : 0,
+      ExitCode: s.exitCode,
+      StartedAt: s.startedAt,
+    },
+  };
+  process.stdout.write(JSON.stringify(row) + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "stop") {
+  const s = load();
+  if (s.stopDelayMs && s.stopDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, s.stopDelayMs));
+  }
+  const latest = load();
+  latest.stopCount++;
+  latest.running = false;
+  latest.pid = 0;
+  latest.exitCode = 0;
+  save(latest);
+  process.stdout.write(latest.containerId + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "start") {
+  const s = load();
+  s.startCount++;
+  s.running = true;
+  s.pid = s.pid || ${process.pid};
+  s.startedAt = new Date(Date.now() + s.startCount * 1000).toISOString();
+  save(s);
+  process.stdout.write(s.containerId + "\\n");
+} else {
+  process.stderr.write("unsupported fake docker command: " + cmd.join(" ") + "\\n");
+  process.exit(1);
+}
+`;
+  await writeFile(scriptPath, script, { mode: 0o700 });
+  const resolved = await realpath(scriptPath);
+  const sha256 = hash(await readFile(resolved));
+  const readState = async () =>
+    JSON.parse(await readFile(statePath, "utf8")) as DockerFixtureState;
+  const writeState = async (next: DockerFixtureState) =>
+    writeFile(statePath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  const readLogs = async () =>
+    (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { cmd: string[]; at: number });
+  return {
+    docker: resolved,
+    dockerSha256: sha256,
+    statePath,
+    readState,
+    writeState,
+    readLogs,
+  };
+}
+
+/** Pinned executable local HTTPS reverse proxy for startPublicIngress tests. */
+async function createIngressProxyStub(
+  root: string,
+  ingressKeyPath: string,
+  ingressCertPath: string,
+  httpsPort: number,
+  upstreamPort: number,
+  upstreamCaPath: string,
+  expectedHost: string,
+) {
+  const scriptPath = join(root, "fake-caddy.mjs");
+  const script = `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request as httpsRequest } from "node:https";
+
+const key = readFileSync(${JSON.stringify(ingressKeyPath)});
+const cert = readFileSync(${JSON.stringify(ingressCertPath)});
+const ca = readFileSync(${JSON.stringify(upstreamCaPath)});
+
+const server = createServer({ key, cert }, (req, res) => {
+  if (req.headers.host !== ${JSON.stringify(expectedHost)}) {
+    res.writeHead(421).end("wrong host");
+    return;
+  }
+  const forward = httpsRequest(
+    {
+      hostname: "127.0.0.1",
+      port: ${upstreamPort},
+      servername: "upstream.test",
+      ca,
+      method: req.method,
+      path: req.url,
+      headers: { host: ${JSON.stringify(expectedHost)} },
+      timeout: 4000,
+    },
+    (up) => {
+      res.writeHead(up.statusCode ?? 502, up.headers);
+      up.pipe(res);
+    },
+  );
+  forward.on("error", () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end("upstream error");
+  });
+  req.pipe(forward);
+});
+server.listen(${httpsPort}, "127.0.0.1");
+const stop = () => {
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`;
+  await writeFile(scriptPath, script, { mode: 0o700 });
+  const resolved = await realpath(scriptPath);
+  return {
+    executable: resolved,
+    executableSha256: hash(await readFile(resolved)),
+  };
+}
+
+test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 boot, and strict boolean flags", async (t) => {
+  const baseTmp = await realpath(process.env.TMPDIR ?? tmpdir());
+  const root = await mkdtemp(join(baseTmp, "web2-caps-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const pkiDir = join(dataDir, "pki", "authorities", "local");
+  await mkdir(pkiDir, { recursive: true, mode: 0o700 });
+  const trusted = await makeSelfSignedCert(root, "ingress", "community.test");
+  const untrusted = await makeSelfSignedCert(root, "untrusted", "community.test");
+  await writeFile(join(pkiDir, "root.crt"), trusted.cert, { mode: 0o600 });
+
+  let mode:
+    | "slow_then_active"
+    | "upload_false"
+    | "publication_false"
+    | "string_true"
+    | "http_500" = "slow_then_active";
+  let seen = 0;
+  let observedHost = "";
+  let observedPath = "";
+  let observedSni = "";
+
+  const server = createHttpsServer(
+    { key: trusted.key, cert: trusted.cert },
+    (req, res) => {
+      seen++;
+      observedHost = String(req.headers.host ?? "");
+      observedPath = String(req.url ?? "");
+      observedSni = String(
+        (req.socket as { servername?: string }).servername ?? "",
+      );
+      if (mode === "slow_then_active") {
+        if (seen <= 2) {
+          res.writeHead(seen === 1 ? 503 : 502).end("booting");
+          return;
+        }
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ upload: true, publication: true }));
+        return;
+      }
+      if (mode === "upload_false") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ upload: false, publication: true }));
+        return;
+      }
+      if (mode === "publication_false") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ upload: true, publication: false }));
+        return;
+      }
+      if (mode === "string_true") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ upload: "true", publication: true }));
+        return;
+      }
+      res.writeHead(500).end("internal error");
+    },
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((e) => (e ? reject(e) : resolve()));
+      }),
+  );
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const ingress: PublicIngress = {
+    schema: "pirate.linux-public-ingress/1",
+    origin: `https://community.test:${addr.port}`,
+    upstream: `https://127.0.0.1:${await availablePort()}`,
+    upstreamServerName: "upstream.test",
+    upstreamCaFile: trusted.certPath,
+    upstreamCaSha256: hash(trusted.cert),
+    executable: process.execPath,
+    executableSha256: hash(await readFile(process.execPath)),
+    configurationFile: join(root, "Caddyfile"),
+    dataDirectory: dataDir,
+    httpPort: await availablePort(),
+    httpsPort: addr.port,
+    tls: { kind: "local-fixture-ca" },
+  };
+
+  let authorityChecks = 0;
+  const caps = await waitForPublishingCapabilities(
+    ingress,
+    async () => {
+      authorityChecks++;
+    },
+    5_000,
+  );
+  assert.deepEqual(caps, { upload: true, publication: true });
+  assert.equal(seen, 3, "retried transient 503 and 502 until HTTP 200");
+  assert.equal(observedPath, "/api/capabilities");
+  assert.equal(observedHost, `community.test:${addr.port}`);
+  assert.equal(observedSni, "community.test");
+  assert.ok(authorityChecks >= 4);
+
+  for (const bad of [
+    "upload_false",
+    "publication_false",
+    "string_true",
+    "http_500",
+  ] as const) {
+    mode = bad;
+    await assert.rejects(
+      waitForPublishingCapabilities(ingress, async () => {}, 2_000),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_publishing_capabilities_inactive",
+      `expected rejection for ${bad}`,
+    );
+  }
+
+  // Untrusted TLS certificate must be rejected.
+  server.closeAllConnections();
+  server.setSecureContext({ key: untrusted.key, cert: untrusted.cert });
+  await assert.rejects(
+    inspectCommunityCapabilities(ingress, AbortSignal.timeout(2_000)),
+  );
+});
+
+test("createLocalController.stopForRestart stops without entering permanent maintenance so start succeeds", async (t) => {
+  const baseTmp = await realpath(process.env.TMPDIR ?? tmpdir());
+  const root = await mkdtemp(join(baseTmp, "web2-ctrl-restart-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of [
+    "control",
+    "docker-config",
+    "resources",
+    "output",
+    "maintenance",
+  ]) {
+    await mkdir(join(root, name), { mode: 0o700 });
+  }
+  const socket = join(root, "docker.sock");
+  const sockServer = createNetServer();
+  sockServer.listen(socket);
+  await once(sockServer, "listening");
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) =>
+        sockServer.close((e) => (e ? reject(e) : resolve())),
+      ),
+  );
+  const holder = await processIdentity(process.pid);
+  assert(holder);
+  const installationId = "ctrl-restart-fixture";
+  const lease = await acquireOperation(
+    join(root, "control"),
+    "ctrl-restart",
+    installationId,
+    {},
+    holder.pidNamespace,
+  );
+  const containerId = hash("restart-container-id");
+  const spec: InstalledContainer = {
+    key: "application",
+    name: "fixture-web2-app",
+    imageId: "sha256:" + hash("image"),
+    configurationDigest: "",
+    ingress: false,
+    user: "1000:1000",
+    argv: ["node", "launch.mjs"],
+    roles: ["application"],
+    network: hash("network"),
+    ports: [],
+    mounts: [],
+  };
+  const docker = await createDockerStub(root, spec, installationId, "daemon-1", {
+    containerId,
+    running: true,
+    pid: process.pid,
+    startedAt: "2026-12-05T10:00:00.000Z",
+    exitCode: 0,
+    startCount: 0,
+    stopCount: 0,
+  });
+  await writeFile(
+    join(root, "resources", evidenceId(spec.key) + ".json"),
+    JSON.stringify({ id: containerId, key: spec.key }) + "\n",
+    { mode: 0o600 },
+  );
+  const target: InstalledTarget = {
+    installationId,
+    daemonId: "daemon-1",
+    docker: docker.docker,
+    dockerSha256: docker.dockerSha256,
+    socket,
+    dockerConfig: join(root, "docker-config"),
+    stateRoot: root,
+    maintenanceDirectory: join(root, "maintenance"),
+    resourceDirectory: join(root, "resources"),
+    outputDirectory: join(root, "output"),
+    cwd: root,
+    environment: { HOME: process.env.HOME },
+    hostWriters: [],
+    allowedReadOnlyRoots: [],
+    allowedWritableRoots: [],
+    containers: [spec],
+  };
+  const controller = await createLocalController(target, lease);
+  try {
+    await controller.stopForRestart(
+      AbortSignal.timeout(10_000),
+      async () => {},
+    );
+    const afterStop = await docker.readState();
+    assert.equal(afterStop.running, false);
+    assert.equal(afterStop.stopCount, 1);
+    await assert.rejects(
+      lstat(join(root, "maintenance", "maintenance-guard.json")),
+      { code: "ENOENT" },
+      "stopForRestart must not write permanent maintenance-guard.json",
+    );
+
+    await controller.start(AbortSignal.timeout(10_000), async () => {});
+    const afterStart = await docker.readState();
+    assert.equal(afterStart.running, true);
+    assert.equal(afterStart.startCount, 1);
+
+    // Ambiguous Restarting state fails closed without issuing stop.
+    await docker.writeState({ ...afterStart, restarting: true });
+    await assert.rejects(
+      controller.stopForRestart(AbortSignal.timeout(10_000), async () => {}),
+      /web2_publishing_activation_state_ambiguous/,
+    );
+    assert.equal((await docker.readState()).stopCount, 1);
+  } finally {
+    await controller.dispose();
+  }
+});
+
+async function hasAmbientCheckoutOrModules(dir: string) {
+  for (let cur = dir; ; cur = dirname(cur)) {
+    for (const name of [".git", "node_modules"]) {
+      try {
+        await lstat(join(cur, name));
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+    if (dirname(cur) === cur) return false;
+  }
+}
+
+async function releaseSafeTempRoot(preferred: string) {
+  const candidates = [preferred, "/media/t42/codedrive/tmp", "/tmp"];
+  for (const candidate of candidates) {
+    try {
+      const resolved = await realpath(candidate);
+      if (!(await hasAmbientCheckoutOrModules(resolved))) return resolved;
+    } catch {
+      /* Try next candidate. */
+    }
+  }
+  return preferred;
+}
+
+/** Full real createWeb2Installation harness (real chain authority, real signed
+ * release + host admission, real createLocalController + Docker stub, real
+ * startPublicIngress HTTPS reverse proxy + HTTPS upstream). */
+async function createInstallationHarness(t: TestContext) {
+  const auth = await installationAuthorityFixture();
+  t.after(auth.close);
+
+  const baseTmp = await releaseSafeTempRoot(
+    await realpath(process.env.TMPDIR ?? tmpdir()),
+  );
+  const root = await mkdtemp(join(baseTmp, "web2-act-inst-"));
+  t.after(async () => {
+    await restoreWritable(root);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const dirs = [
+    "control",
+    "docker-config",
+    "resources",
+    "output",
+    "maintenance",
+    "plan",
+    "runtime",
+    "ingress-data",
+    "ingress-config",
+    "certs",
+  ];
+  for (const name of dirs) await mkdir(join(root, name), { mode: 0o700 });
+  const planDir = join(root, "plan");
+  const runtimeDir = join(root, "runtime");
+  const ingressDataDir = join(root, "ingress-data");
+  await mkdir(join(ingressDataDir, "pki", "authorities", "local"), {
+    recursive: true,
+    mode: 0o700,
+  });
+
+  const upstreamCert = await makeSelfSignedCert(
+    join(root, "certs"),
+    "upstream",
+    "upstream.test",
+  );
+  const ingressCert = await makeSelfSignedCert(
+    join(root, "certs"),
+    "ingress",
+    "community.test",
+  );
+  await writeFile(
+    join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
+    ingressCert.cert,
+    { mode: 0o600 },
+  );
+
+  let capabilitiesPayload: Record<string, unknown> = {
+    upload: false,
+    publication: false,
+  };
+  let bootFailuresRemaining = 0;
+  let activateOnStart = true;
+
+  const upstreamServer = createHttpsServer(
+    { key: upstreamCert.key, cert: upstreamCert.cert },
+    (req, res) => {
+      if (req.url === "/api/public/community") {
+        if (bootFailuresRemaining > 0) {
+          bootFailuresRemaining--;
+          res.writeHead(503).end("booting");
+          return;
+        }
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              communityId: auth.draft.enrollment.communityId,
+            }),
+          );
+        return;
+      }
+      if (req.url === "/api/capabilities") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(capabilitiesPayload));
+        return;
+      }
+      res.writeHead(404).end();
+    },
+  );
+  upstreamServer.listen(0, "127.0.0.1");
+  await once(upstreamServer, "listening");
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        upstreamServer.closeAllConnections();
+        upstreamServer.close((e) => (e ? reject(e) : resolve()));
+      }),
+  );
+  const upAddr = upstreamServer.address();
+  assert(upAddr && typeof upAddr !== "string");
+
+  const httpsPort = await availablePort();
+  const httpPort = await availablePort();
+  const origin = `https://community.test:${httpsPort}`;
+  // Align draft origin to our loopback HTTPS test port.
+  const draft = structuredClone(auth.draft);
+  (draft as { origin: string }).origin = origin;
+  (draft.deployment as { origin: string }).origin = origin;
+  (draft.configuration.app as { origin: string }).origin = origin;
+  (draft.configuration.feed as { endpoint: string }).endpoint =
+    origin + "/api/feed";
+  // Override chain readback to return our origin-aligned draft config?
+  // Instead, keep auth.draft.origin and configure ingress.origin === auth.draft.origin!
+  const realOriginUrl = new URL(auth.draft.origin);
+  const realHost = realOriginUrl.host;
+  // Wait: generate ingress cert matching auth.draft.origin hostname!
+  const draftHostname = realOriginUrl.hostname;
+  const matchedIngressCert = await makeSelfSignedCert(
+    join(root, "certs"),
+    "matched-ingress",
+    draftHostname,
+  );
+  await writeFile(
+    join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
+    matchedIngressCert.cert,
+    { mode: 0o600 },
+  );
+
+  const proxyStub = await createIngressProxyStub(
+    root,
+    matchedIngressCert.keyPath,
+    matchedIngressCert.certPath,
+    httpsPort,
+    upAddr.port,
+    upstreamCert.certPath,
+    realHost,
+  );
+  const ingress: PublicIngress = {
+    schema: "pirate.linux-public-ingress/1",
+    origin: auth.draft.origin,
+    upstream: `https://127.0.0.1:${upAddr.port}`,
+    upstreamServerName: "upstream.test",
+    upstreamCaFile: upstreamCert.certPath,
+    upstreamCaSha256: hash(upstreamCert.cert),
+    executable: proxyStub.executable,
+    executableSha256: proxyStub.executableSha256,
+    configurationFile: join(root, "ingress-config", "Caddyfile"),
+    dataDirectory: ingressDataDir,
+    httpPort,
+    httpsPort,
+    tls: { kind: "local-fixture-ca" },
+  };
+
+  // Build minimal immutable FullRelease tree.
+  const keys = generateKeyPairSync("ed25519");
+  const privateKey = keys.privateKey.export({ format: "der", type: "pkcs8" });
+  const trust: TrustAnchor = {
+    keyId: "web2-activation-test-key",
+    spki: keys.publicKey
+      .export({ format: "der", type: "spki" })
+      .toString("base64"),
+  };
+  const releaseRoot = join(root, "release");
+  const files = new Map<string, Uint8Array>();
+  const put = (path: string, text: string) =>
+    files.set(path, new TextEncoder().encode(text));
+  put("toolchain/node", "node-fixture\n");
+  put("toolchain/node_modules/tsx/dist/loader.mjs", "export {}\n");
+  put(
+    "toolchain/node_modules/tsx/package.json",
+    JSON.stringify({ name: "tsx", version: "4.20.6" }),
+  );
+  put("source/package.json", JSON.stringify({ type: "module" }));
+  for (const path of [
+    "source/backend.ts",
+    "source/deploy/linux/local-install-main.ts",
+    "source/deploy/linux/local-installation.ts",
+    "source/deploy/linux/web2-local-installation.ts",
+    "source/deploy/linux/web2-launch.ts",
+    "source/deploy/linux/web2-service.ts",
+    "source/deploy/linux/web2-runtime-binding.ts",
+    "source/packages/community/web2-native-business-binding.ts",
+    "source/services/community-application.ts",
+    "source/services/linux-community.ts",
+  ]) {
+    put(path, "// fixture\n");
+  }
+  put("wizard/index.html", "<!doctype html>\n");
+  for (const path of [
+    "application.mjs",
+    "queue.mjs",
+    "maintenance.mjs",
+    "database.worker.js",
+    "bucket.worker.js",
+    "object-entry.worker.js",
+    "shared.worker.js",
+    "zod.worker.js",
+    "assets.worker.mjs",
+    "asset-index.json",
+    "egress-policy.worker.mjs",
+    "deny.worker.mjs",
+    "full-gateway.worker.mjs",
+    "full-startup.worker.mjs",
+    "selected-handler-observer.worker.mjs",
+    "maintenance.bootstrap.mjs",
+    "cold-reconcile.worker.mjs",
+    "workerd",
+    "workerd.capnp",
+    "full-launch.mjs",
+    "migration-plan.json",
+  ]) {
+    put(path, "// fixture module\n");
+  }
+  for (const [path, bytes] of files) {
+    const dest = join(releaseRoot, path);
+    await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+    await writeFile(dest, bytes, { mode: 0o600 });
+  }
+  const inventory: Record<string, string> = {};
+  const sourceHashes: Record<string, string> = {};
+  for (const [path, bytes] of files) {
+    const d = createHash("sha256").update(bytes).digest("hex");
+    inventory[path] = d;
+    if (path.startsWith("source/") && !path.split("/").includes("node_modules"))
+      sourceHashes[path.slice(7)] = d;
+  }
+  async function freeze(directory: string) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const target = join(directory, entry.name);
+      if (entry.isDirectory()) await freeze(target);
+    }
+    await chmod(directory, 0o555);
+  }
+  for (const path of files.keys()) await chmod(join(releaseRoot, path), 0o444);
+  await freeze(releaseRoot);
+
+  const installationId = "web2-activation-restart-fixture";
+  const imageId = "sha256:" + "c".repeat(64);
+  const fullReleaseBody: FullRelease = {
+    schema: "pirate.complete-linux-web2-release/1",
+    sourceHead: "a".repeat(40),
+    sourceTree: "b".repeat(40),
+    root: releaseRoot,
+    sourceRoot: join(releaseRoot, "source"),
+    execution: {
+      node: "toolchain/node",
+      nodeSha256: inventory["toolchain/node"]!,
+      nodeVersion: "v24.18.1",
+      loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+      tsxVersion: "4.20.6",
+      backend: "source/backend.ts",
+    },
+    files: Object.fromEntries(
+      [...files.keys()].sort().map((k) => [k, inventory[k]!]),
+    ),
+    sourceHashes,
+    requiredRoles: ["application"],
+    graph: {
+      installationId,
+      durableScope: "d".repeat(64),
+      releaseRoot,
+      schemaPath: join(releaseRoot, "workerd.capnp"),
+      socket: join(runtimeDir, "control.sock"),
+      applicationBindings: [],
+      actors: [],
+      requiredRoles: ["application"],
+      queueConfiguration: { scope: "d".repeat(64) },
+      maintenanceConfiguration: { scope: "d".repeat(64) },
+      directoryRuntimeBinding: canonical(auth.draft.deployment),
+      allowedOrigins: [auth.draft.origin],
+      secretBindings: [],
+      listenAddress: `127.0.0.1:${upAddr.port}`,
+      tls: {
+        keyFile: upstreamCert.keyPath,
+        certificateFile: upstreamCert.certPath,
+      },
+      migrationPlanFile: join(releaseRoot, "migration-plan.json"),
+      probePlanFile: join(planDir, "probe-plan.json"),
+      readbackKeyFile: join(planDir, "readback-key.json"),
+      stateRoots: {
+        configuration: planDir,
+        database: runtimeDir,
+        objects: runtimeDir,
+        jobs: runtimeDir,
+        scheduler: runtimeDir,
+        readiness: runtimeDir,
+      },
+    },
+    artifactDigest: "0x" + canonicalDigest(inventory),
+    sourceDigest: "0x" + canonicalDigest(sourceHashes),
+    imageId,
+  };
+  const release = signRecord(fullReleaseBody, trust, privateKey);
+  const applicationRelease = signRecord(
+    web2ApplicationReleaseBody(fullReleaseBody),
+    trust,
+    privateKey,
+  );
+
+  // Docker socket + fake docker executable.
+  const socket = join(root, "docker.sock");
+  const sockServer = createNetServer();
+  sockServer.listen(socket);
+  await once(sockServer, "listening");
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) =>
+        sockServer.close((e) => (e ? reject(e) : resolve())),
+      ),
+  );
+  const daemonId = "daemon-activation-1";
+  const containerId = hash("web2-app-container-id");
+  const spec: InstalledContainer = {
+    key: "application",
+    name: "web2-community-app",
+    imageId,
+    configurationDigest: "",
+    ingress: false,
+    user: "1000:1000",
+    argv: [
+      join(releaseRoot, "toolchain/node"),
+      join(releaseRoot, "full-launch.mjs"),
+      join(planDir, "web2-launch.json"),
+    ],
+    roles: ["application"],
+    network: hash("bridge-network"),
+    ports: [{ ip: "127.0.0.1", host: upAddr.port, container: 8787 }],
+    mounts: [],
+  };
+  const initialStartedAt = "2026-12-05T10:00:00.000Z";
+  const docker = await createDockerStub(root, spec, installationId, daemonId, {
+    containerId,
+    running: true,
+    pid: process.pid,
+    startedAt: initialStartedAt,
+    exitCode: 0,
+    startCount: 0,
+    stopCount: 0,
+  });
+  await writeFile(
+    join(root, "resources", evidenceId(spec.key) + ".json"),
+    JSON.stringify({ id: containerId, key: spec.key }) + "\n",
+    { mode: 0o600 },
+  );
+
+  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+  const hostFingerprint = canonicalDigest({
+    machineId,
+    daemonId,
+    installationId,
+    stateRoot: root,
+  });
+  const target: InstalledTarget = {
+    installationId,
+    daemonId,
+    docker: docker.docker,
+    dockerSha256: docker.dockerSha256,
+    socket,
+    dockerConfig: join(root, "docker-config"),
+    stateRoot: root,
+    maintenanceDirectory: join(root, "maintenance"),
+    resourceDirectory: join(root, "resources"),
+    outputDirectory: join(root, "output"),
+    cwd: root,
+    environment: { HOME: process.env.HOME },
+    hostWriters: [],
+    allowedReadOnlyRoots: [],
+    allowedWritableRoots: [runtimeDir],
+    containers: [spec],
+  };
+  const targetDigest = web2TargetDigest(target, ingress, runtimeDir);
+
+  let currentNowMs = Date.now();
+  let admissionExpiresAtMs = currentNowMs + 3_600_000;
+  const admissionFile = join(root, "host-admission.json");
+  const writeAdmission = async (expiresAtMs: number) => {
+    admissionExpiresAtMs = expiresAtMs;
+    const body = {
+      schema: "pirate.linux-web2-host-admission/1" as const,
+      installationId,
+      directoryInstallationId: auth.draft.enrollment.installationId,
+      communityId: auth.draft.enrollment.communityId,
+      generation: 1,
+      issuedAt: currentNowMs - 60_000,
+      expiresAt: expiresAtMs,
+      hostFingerprint,
+      releaseArtifactDigest: fullReleaseBody.artifactDigest,
+      targetDigest,
+      draftDigest: canonicalDigest(auth.draft),
+      revokedPlanIds: [] as string[],
+    };
+    await writeFile(
+      admissionFile,
+      canonical(signRecord(body, trust, privateKey)) + "\n",
+      { mode: 0o600 },
+    );
+  };
+  await writeAdmission(admissionExpiresAtMs);
+
+  // Hook fake-docker start -> optionally flip capabilitiesPayload to active!
+  // We observe startCount changes via a small poller or wrapper; even simpler:
+  // wrap upstreamServer handler to inspect docker-state.json's startCount!
+  upstreamServer.removeAllListeners("request");
+  upstreamServer.on("request", (req, res) => {
+    void (async () => {
+      const state = await docker.readState();
+      if (!state.running) {
+        req.socket.destroy();
+        return;
+      }
+      if (req.url === "/api/public/community") {
+        if (bootFailuresRemaining > 0) {
+          bootFailuresRemaining--;
+          res.writeHead(503).end("booting");
+          return;
+        }
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              communityId: auth.draft.enrollment.communityId,
+            }),
+          );
+        return;
+      }
+      if (req.url === "/api/capabilities") {
+        const active =
+          activateOnStart && state.startedAt !== initialStartedAt
+            ? { upload: true, publication: true }
+            : capabilitiesPayload;
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(active));
+        return;
+      }
+      res.writeHead(404).end();
+    })();
+  });
+
+  const holder = await processIdentity(process.pid);
+  assert(holder);
+  const openService = async () => {
+    const controlDir = await mkdtemp(join(root, "lease-"));
+    await privateDirectory(controlDir);
+    const lease = await acquireOperation(
+      controlDir,
+      "web2-act",
+      installationId,
+      {},
+      holder.pidNamespace,
+    );
+    return createWeb2Installation({
+      release,
+      applicationRelease,
+      trust,
+      lease,
+      target,
+      ingress,
+      chain: auth.authority,
+      currentAdmissionFile: admissionFile,
+      minimumGeneration: 1,
+      planDirectory: planDir,
+      hostFingerprint,
+      nativeRuntimeDirectory: runtimeDir,
+      now: () => currentNowMs,
+      signProfile: async (body) => signRecord(body, trust, privateKey),
+    });
+  };
+
+  // Prepare the original install plan and seed web2-start-intent.json so the
+  // container represents an already-installed running community service.
+  const firstService = await openService();
+  const prepared = await firstService.prepare(auth.draft);
+  const selection = {
+    planId: prepared.planId,
+    planDigest: prepared.planDigest,
+  };
+  await retainWeb2Record(planDir, "web2-start-intent", {
+    ...selection,
+    targetDigest,
+    installationId,
+  });
+
+  return {
+    root,
+    planDir,
+    selection,
+    docker,
+    initialStartedAt,
+    firstService,
+    openService,
+    writeAdmission,
+    setNow: (ms: number) => {
+      currentNowMs = ms;
+    },
+    setBootFailures: (n: number) => {
+      bootFailuresRemaining = n;
+    },
+    setActivateOnStart: (v: boolean) => {
+      activateOnStart = v;
+    },
+    setCapabilities: (payload: Record<string, unknown>) => {
+      capabilitiesPayload = payload;
+    },
+    getNow: () => currentNowMs,
+  };
+}
+
+test(
+  "createWeb2Installation.activatePublishing enforces buffer, single-flight, slow boot, capability check, and crash recovery",
+  { timeout: 120_000 },
+  async (t) => {
+    const h = await createInstallationHarness(t);
+    const services: Array<Awaited<ReturnType<typeof h.openService>>> = [
+      h.firstService,
+    ];
+    t.after(async () => {
+      for (const s of services) await s.shutdownService().catch(() => {});
+    });
+
+    const activationDigest = hashText("signed-publishing-activation-v1");
+    const fullBuffer = publishingActivationAdmissionBufferMs(false);
+    const startBuffer = publishingActivationStartAdmissionBufferMs(false);
+    assert.equal(fullBuffer, 45_000 + 45_000 + 60_000 + 15_000 + 30_000);
+    assert.equal(startBuffer, 45_000 + 60_000 + 15_000 + 30_000);
+    assert.equal(
+      publishingActivationAdmissionBufferMs(true),
+      45_000 + 45_000 + 210_000 + 15_000 + 30_000,
+    );
+
+    // 1. Insufficient host-admission buffer refuses BEFORE stopping container.
+    await h.writeAdmission(h.getNow() + fullBuffer - 5_000);
+    await assert.rejects(
+      h.firstService.activatePublishing!(h.selection, activationDigest),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_host_admission_buffer_insufficient",
+    );
+    assert.equal(
+      (await h.docker.readState()).stopCount,
+      0,
+      "running container must remain untouched when admission buffer is insufficient",
+    );
+    await assert.rejects(
+      lstat(join(h.planDir, "web2-publishing-activation-restart.json")),
+      { code: "ENOENT" },
+    );
+
+    // 2. Concurrent calls share one in-flight activation restart (1 stop, 1 start)
+    //    and wait through slow 503 startup before confirming /api/capabilities.
+    await h.writeAdmission(h.getNow() + 3_600_000);
+    h.setBootFailures(2);
+    const st = await h.docker.readState();
+    await h.docker.writeState({ ...st, stopDelayMs: 300 });
+    const [obsA, obsB] = await Promise.all([
+      h.firstService.activatePublishing!(h.selection, activationDigest),
+      h.firstService.activatePublishing!(h.selection, activationDigest),
+    ]);
+    assert.equal(obsA.state, "running");
+    assert.equal(obsB.state, "running");
+    const afterFirst = await h.docker.readState();
+    assert.equal(afterFirst.stopCount, 1, "concurrent calls issue exactly 1 stop");
+    assert.equal(afterFirst.startCount, 1, "concurrent calls issue exactly 1 start");
+    assert.notEqual(afterFirst.startedAt, h.initialStartedAt);
+    const intentStat = await lstat(
+      join(h.planDir, "web2-publishing-activation-restart.json"),
+    );
+    assert.equal(intentStat.mode & 0o777, 0o600);
+
+    // Shut down the first service process (stops fake-caddy) to simulate an
+    // interrupted Wizard process restart while container keeps running.
+    await h.firstService.shutdownService();
+
+    // 3. Interrupted process restart recovery — Case A: container already
+    //    advanced StartedAt -> fresh service observes readiness + capabilities
+    //    without issuing a second stop or start.
+    const resumedAfterAdvance = await h.openService();
+    services.push(resumedAfterAdvance);
+    const obsResumed = await resumedAfterAdvance.activatePublishing!(
+      h.selection,
+      activationDigest,
+    );
+    assert.equal(obsResumed.state, "running");
+    const afterResumeAdvance = await h.docker.readState();
+    assert.equal(afterResumeAdvance.stopCount, 1, "no second stop after advance");
+    assert.equal(afterResumeAdvance.startCount, 1, "no second start after advance");
+
+    // 4. Capabilities remain inactive on a new activation digest -> fails closed.
+    const activationDigestV2 = hashText("signed-publishing-activation-v2");
+    h.setActivateOnStart(false);
+    h.setCapabilities({ upload: true, publication: false });
+    await h.docker.writeState({ ...afterResumeAdvance, stopDelayMs: 0 });
+    await assert.rejects(
+      resumedAfterAdvance.activatePublishing!(h.selection, activationDigestV2),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_publishing_capabilities_inactive",
+    );
+    await resumedAfterAdvance.shutdownService();
+
+    // 5. Interrupted process restart recovery — Case B: container stopped mid-restart.
+    //    Refuses start if remaining admission < startBuffer; starts once without
+    //    a second stop once admission is sufficient.
+    const activationDigestV3 = hashText("signed-publishing-activation-v3");
+    const curState = await h.docker.readState();
+    await writeFile(
+      join(h.planDir, "web2-publishing-activation-restart.json"),
+      canonical({
+        schema: "pirate.web2-publishing-activation-restart/1",
+        planId: h.selection.planId,
+        planDigest: h.selection.planDigest,
+        activationDigest: activationDigestV3,
+        containers: [
+          {
+            key: "application",
+            id: curState.containerId,
+            running: true,
+            startedAt: curState.startedAt,
+          },
+        ],
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    await h.docker.writeState({ ...curState, running: false, pid: 0 });
+    const stopsBeforeStoppedRecovery = curState.stopCount;
+    const startsBeforeStoppedRecovery = curState.startCount;
+
+    const resumedStopped = await h.openService();
+    services.push(resumedStopped);
+    await h.writeAdmission(h.getNow() + startBuffer - 5_000);
+    await assert.rejects(
+      resumedStopped.activatePublishing!(h.selection, activationDigestV3),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_host_admission_buffer_insufficient",
+    );
+    assert.equal(
+      (await h.docker.readState()).startCount,
+      startsBeforeStoppedRecovery,
+      "refused start when start buffer insufficient",
+    );
+
+    await h.writeAdmission(h.getNow() + 3_600_000);
+    h.setActivateOnStart(true);
+    const obsRecovered = await resumedStopped.activatePublishing!(
+      h.selection,
+      activationDigestV3,
+    );
+    assert.equal(obsRecovered.state, "running");
+    const afterStoppedRecovery = await h.docker.readState();
+    assert.equal(
+      afterStoppedRecovery.stopCount,
+      stopsBeforeStoppedRecovery,
+      "no second stop when recovering stopped container",
+    );
+    assert.equal(
+      afterStoppedRecovery.startCount,
+      startsBeforeStoppedRecovery + 1,
+      "started stopped container once",
+    );
+
+    // 6. Ambiguous container state (Restarting or mismatched ID) fails closed
+    //    with zero additional stops or starts.
+    await h.docker.writeState({ ...afterStoppedRecovery, restarting: true });
+    await assert.rejects(
+      resumedStopped.activatePublishing!(
+        h.selection,
+        hashText("signed-publishing-activation-v4"),
+      ),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_publishing_activation_state_ambiguous",
+    );
+    const finalState = await h.docker.readState();
+    assert.equal(finalState.stopCount, afterStoppedRecovery.stopCount);
+    assert.equal(finalState.startCount, afterStoppedRecovery.startCount);
+  },
+);
+
+test(
+  "Wizard HTTP flow keeps attachment pending on capability failure and lets a reloaded tab observe in-flight activation without a second restart",
+  { timeout: 120_000 },
+  async () => {
+    let calls = 0;
+    let releaseSecondCall: (() => void) | undefined;
+    let enteredSecondCall: (() => void) | undefined;
+    const secondEntered = new Promise<void>((resolve) => {
+      enteredSecondCall = resolve;
+    });
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecondCall = resolve;
+    });
+
+    const f = await hostedWizardFixture({
+      publishing: true,
+      scriptedInstallation: true,
+      activatePublishing: async (selection, digest) => {
+        assert.ok(digest.length > 0);
+        calls++;
+        if (calls === 1) {
+          throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+        }
+        enteredSecondCall?.();
+        await secondGate;
+        return {
+          ...selection,
+          installationId: "wizard-host-fixture",
+          state: "running",
+        };
+      },
+    });
+    try {
+      let view = await f.send("prepare", f.prepareInput);
+      view = await f.send("authorize", {
+        signature: await f.sign(view.challenge!),
+      });
+      await f.install();
+      await f.mine();
+      view = await f.send("reconcile", {});
+      assert.equal(
+        view.enrollment?.operations.some(
+          (op) => op.kind === "registration" && op.state === "consumed",
+        ),
+        true,
+      );
+
+      view = await f.send("publishing-prepare", {
+        ownerWallet: f.prepareInput.controller,
+        rolesReviewed: true,
+      });
+      view = await f.send("publishing-authorize", {
+        signature: await f.sign(view.publishing!.typedData),
+        requestDigest: view.publishing!.requestDigest,
+        reviewed: true,
+      });
+      assert.equal(view.publishing?.authorized, true);
+      assert.equal(view.publishing?.attached, false);
+
+      // First attach writes activation, restarts, and fails capability check ->
+      // attachment stays unconfirmed (attached: false, pending: true).
+      const failed = await f.post("publishing-attach", {});
+      assert.equal(failed.status, 503);
+      assert.equal(failed.body.code, "web2_publishing_capabilities_inactive");
+      const afterFail = await f.state();
+      assert.equal(afterFail.publishing?.attached, false);
+      assert.equal(afterFail.publishing?.pending, true);
+      assert.equal(calls, 1);
+
+      // Reconcile enters slow restart + capability wait.
+      const inFlight = f.post("publishing-reconcile", {});
+      await secondEntered;
+
+      // Simulated browser reload while activation is in flight:
+      // GET /api/web2/state reports busy: true, publishing.pending: true, attached: false.
+      const reloaded = await f.state();
+      assert.equal(reloaded.busy, true);
+      assert.equal(reloaded.publishing?.pending, true);
+      assert.equal(reloaded.publishing?.attached, false);
+
+      // A duplicate POST while in flight is rejected without issuing a second restart.
+      const duplicate = await f.post("publishing-reconcile", {});
+      assert.equal(duplicate.status, 409);
+      assert.equal(duplicate.body.code, "web2_revision_changed");
+      assert.equal(calls, 2);
+
+      // Release in-flight restart -> finishes cleanly and state reports attached: true.
+      releaseSecondCall?.();
+      const finished = await inFlight;
+      assert.equal(finished.status, 200, JSON.stringify(finished.body));
+      const settled = await f.state();
+      assert.equal(settled.busy, false);
+      assert.equal(settled.publishing?.attached, true);
+      assert.equal(settled.publishing?.pending, false);
+      assert.equal(calls, 2);
+    } finally {
+      releaseSecondCall?.();
+      await f.close();
+    }
+  },
+);

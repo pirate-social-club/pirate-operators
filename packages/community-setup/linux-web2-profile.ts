@@ -103,6 +103,12 @@ export interface LinuxWeb2Installation {
   checkRegisteredApproval?(selection: LinuxWeb2PlanSelection, commitment: Web2InstallationPlanCommitment): Promise<void>;
   prepare(value: unknown, reselection?: LinuxWeb2Reselection): Promise<LinuxWeb2PlanSummary>;
   apply(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
+  /** Restart a running installed service so it loads a newly written publishing
+   * activation and verify /api/capabilities over the local HTTPS ingress. */
+  activatePublishing?(
+    selection: LinuxWeb2PlanSelection,
+    activationDigest: string,
+  ): Promise<LinuxWeb2Observation>;
   status(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
   close(): Promise<void>;
 }

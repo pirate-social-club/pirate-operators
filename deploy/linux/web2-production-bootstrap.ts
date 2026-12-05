@@ -308,7 +308,7 @@ export async function createProductionWeb2BootstrapInputs(
       if (current.length > 0) {
         const retained = web2PublishingActivationBody(
           verifyRecord(JSON.parse(current) as SignedRecord<unknown>, cfg.trust), plan);
-        if (canonical(retained) === canonical(body)) return;
+        if (canonical(retained) === canonical(body)) return canonicalDigest(retained);
         const { managedProfileHash: previousHash, managedProfileGeneration: previousGeneration, ...retainedScope } = retained;
         const { managedProfileHash: nextHash, managedProfileGeneration: nextGeneration, ...nextScope } = body;
         const previous = previousGeneration ?? (previousHash ? 1 : 0);
@@ -331,6 +331,7 @@ export async function createProductionWeb2BootstrapInputs(
         await rename(temporary, activationFile);
         await syncDirectory(dirname(activationFile));
       } finally { await rm(temporary, { force: true }); }
+      return canonicalDigest(body);
     }
     const publishing = { chain, grants, activate };
     const publishingReader = await createWeb2PublishingSetup(cfg.wizardDirectory, {

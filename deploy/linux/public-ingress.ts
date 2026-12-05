@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { request } from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { canonical, exact, hashText, object } from "../../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashText, object } from "../../packages/community/common.ts";
 import { recoverTypedDataAddress, type Hex } from "viem";
 import {
   installationReadbackTypedData,
@@ -476,6 +476,10 @@ function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObs
   return error === undefined ? "ready" as const : "nonretryable" as const;
 }
 
+export const REGISTERED_INGRESS_WAIT_MS = 60_000;
+export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
+export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 15_000;
+
 /** Read-only startup wait. No create/start, journal replacement or TLS fallback.
  * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
 export async function waitForCommunityIngress(
@@ -487,7 +491,10 @@ export async function waitForCommunityIngress(
 ) {
   // The first installation must finish native initialization before it can
   // answer a fresh publisher challenge. Registered starts use the shorter wait.
-  const started = Date.now(), signal = AbortSignal.timeout(installation ? 210_000 : 60_000);
+  const started = Date.now(),
+    signal = AbortSignal.timeout(
+      installation ? INSTALLATION_INGRESS_WAIT_MS : REGISTERED_INGRESS_WAIT_MS,
+    );
   const observation: CommunityIngressWaitObservation = {
     schema: "pirate.community-ingress-wait-observation/1",
     attempts: 0,
@@ -681,4 +688,121 @@ export async function inspectCommunityIngress(
     });
     req.end();
   });
+}
+
+export interface CommunityCapabilitiesObservation {
+  upload: boolean;
+  publication: boolean;
+}
+
+/** Read-only probe of /api/capabilities through the configured local HTTPS
+ * ingress (loopback, Host/SNI/TLS validated for ingress.origin). Requires HTTP
+ * 200 and strictly boolean upload/publication flags. */
+export async function inspectCommunityCapabilities(
+  ingress: PublicIngress,
+  signal?: AbortSignal,
+): Promise<CommunityCapabilitiesObservation> {
+  const bytes =
+    ingress.tls.kind === "local-fixture-ca"
+      ? await readFile(
+          join(
+            ingress.dataDirectory,
+            "pki",
+            "authorities",
+            "local",
+            "root.crt",
+          ),
+        )
+      : undefined;
+  const origin = new URL(ingress.origin);
+  return await new Promise<CommunityCapabilitiesObservation>((resolve, reject) => {
+    const req = request(
+      {
+        hostname: "127.0.0.1",
+        port: ingress.httpsPort,
+        servername: origin.hostname,
+        ca: bytes,
+        method: "GET",
+        path: "/api/capabilities",
+        headers: { Host: origin.host },
+        timeout: 5000,
+        signal,
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (chunk) => {
+          body += String(chunk);
+          if (body.length > 65536)
+            req.destroy(new Error("application_readback_limit"));
+        });
+        res.once("error", reject);
+        res.once("end", () => {
+          void (async () => {
+            if (res.statusCode === 502 || res.statusCode === 503)
+              throw new ApplicationBootPending("application_boot_pending");
+            if (res.statusCode !== 200)
+              throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(body);
+            } catch {
+              throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+              throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+            const record = parsed as Record<string, unknown>;
+            return {
+              upload: record.upload === true,
+              publication: record.publication === true,
+            };
+          })().then(resolve, reject);
+        });
+      },
+    );
+    req.once("error", reject);
+    req.once("timeout", () => {
+      req.destroy(new ApplicationBootPending("application_readback_timeout"));
+    });
+    req.end();
+  });
+}
+
+/** Verify /api/capabilities over the configured loopback HTTPS ingress until
+ * HTTP 200 returns upload === true && publication === true, or fail closed. */
+export async function waitForPublishingCapabilities(
+  ingress: PublicIngress,
+  assertCurrent: () => Promise<void>,
+  budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+): Promise<CommunityCapabilitiesObservation> {
+  const signal = AbortSignal.timeout(budgetMs);
+  for (;;) {
+    if (signal.aborted)
+      throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+    await assertCurrent();
+    if (signal.aborted)
+      throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+    try {
+      const capabilities = await inspectCommunityCapabilities(ingress, signal);
+      if (capabilities.upload !== true || capabilities.publication !== true)
+        throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+      await assertCurrent();
+      return capabilities;
+    } catch (error) {
+      if (error instanceof CommunityError) throw error;
+      const notListening =
+        error instanceof Error &&
+        "code" in error &&
+        ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
+      if (!(error instanceof ApplicationBootPending) && !notListening) {
+        if (signal.aborted)
+          throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+        throw error;
+      }
+      try {
+        await delay(250, undefined, { signal });
+      } catch {
+        throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+      }
+    }
+  }
 }

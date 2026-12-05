@@ -35,6 +35,7 @@ import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Installation,
+  type LinuxWeb2Observation,
 } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
   createWeb2Installation,
@@ -103,7 +104,10 @@ export async function createWeb2BootstrapInstallation(
   const binder = await createWeb2RuntimeBinder(inputs, wizardDirectory);
   let installation: Web2InstalledService | undefined,
     closed = false,
-    busy = false;
+    busy = false,
+    inFlightActivation:
+      | { key: string; promise: Promise<LinuxWeb2Observation> }
+      | undefined;
   let idle = Promise.resolve(),
     finish: () => void = () => {};
   async function exclusive<T>(action: () => Promise<T>) {
@@ -143,6 +147,20 @@ export async function createWeb2BootstrapInstallation(
         assert(await binder.retained(),"original_web2_runtime_unavailable");
         return installation.apply(selection);
       }),
+    activatePublishing: (selection, activationDigest) => {
+      const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
+      if (inFlightActivation && inFlightActivation.key === key)
+        return inFlightActivation.promise;
+      const run = exclusive(async () => {
+        assert(installation?.activatePublishing, "original_web2_runtime_unavailable");
+        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        return installation.activatePublishing(selection, activationDigest);
+      }).finally(() => {
+        if (inFlightActivation?.key === key) inFlightActivation = undefined;
+      });
+      inFlightActivation = { key, promise: run };
+      return run;
+    },
     status: (selection) =>
       exclusive(async () => {
         assert(installation, "original_web2_runtime_unavailable");

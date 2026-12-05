@@ -281,6 +281,9 @@ export function createWizardServer(
 const web2Corrections: Record<string,string> = {
   publisher_custody_binding_unavailable:"The preprovisioned server publisher custody binding is unavailable. No new enrollment or gas allocation is authorized.",
   web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
+  web2_host_admission_buffer_insufficient:"Too little time remains in the current host admission window to restart the community service and verify publishing capabilities safely. Keep the running service untouched, renew host admission, and reconcile the publishing attachment.",
+  web2_publishing_capabilities_inactive:"The community service restarted or responded, but /api/capabilities did not report both upload and publication active through the local HTTPS ingress. Reconcile the publishing attachment before retrying.",
+  web2_publishing_activation_state_ambiguous:"The installed community container is in an unexpected or changed state during publishing activation. Inspect the host before retrying; no second restart was issued.",
   web2_managed_grant_admission_unavailable:"The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.",
   web2_browser_publisher_proof_refused:"The server publisher must sign through its configured custody binding. Browser publisher proofs cannot authorize a new gas allocation.",
   web2_installation_status_required:"The host has yet to confirm the previous Install. Read installation status or retry the same reviewed installation.",

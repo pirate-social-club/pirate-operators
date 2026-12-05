@@ -1,4 +1,4 @@
-import { createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show, Switch, Match } from "solid-js";
 import { formatEther, type TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import {createWeb2MossWindow} from "./web2-moss-window.ts";
@@ -46,7 +46,8 @@ export function Web2Wizard() {
     [ownerReviewed, setOwnerReviewed] = createSignal(false),
     [accepted, setAccepted] = createSignal(false),
     [reviewedPlanDigest, setReviewedPlanDigest] = createSignal<string | null>(null),
-    [waitingForInstallation, setWaitingForInstallation] = createSignal(false);
+    [waitingForInstallation, setWaitingForInstallation] = createSignal(false),
+    [waitingForPublishing, setWaitingForPublishing] = createSignal(false);
   // Navigation is pure browser state. The community name is a draft here until
   // dns-select persists it with the hostname; afterwards the server selection
   // re-hydrates the display.
@@ -90,6 +91,26 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state());
   });
+  // When a reloaded tab attaches while a long-running host operation (such as
+  // container restart and /api/capabilities verification) is still in flight,
+  // poll read-only state without issuing a second action.
+  createEffect(
+    () => Boolean(view()?.busy && !busy()),
+    (shouldPoll) => {
+      if (!shouldPoll) return;
+      let cancelled = false;
+      const timer = window.setInterval(() => {
+        if (cancelled || busy()) return;
+        void api.state().then((next) => {
+          if (!cancelled) setSnapshot(next);
+        }).catch(() => {});
+      }, 1500);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    },
+  );
   // The first authoritative snapshot derives where an interrupted or restarted
   // session resumes: the earliest incomplete required step. Afterwards the
   // operator owns navigation; enrollment then pins content to the continuation.
@@ -138,11 +159,15 @@ export function Web2Wizard() {
       action === "install" ||
       action === "installation-reselect" ||
       action === "installation-status";
+    const publishingAction =
+      action === "publishing-attach" || action === "publishing-reconcile";
     if (installation) setWaitingForInstallation(true);
+    if (publishingAction) setWaitingForPublishing(true);
     try {
       return await api.send(action, input, snapshot()!);
     } finally {
       if (installation) setWaitingForInstallation(false);
+      if (publishingAction) setWaitingForPublishing(false);
     }
   };
   // Storage actions funnel through the same busy serialization and error
@@ -233,6 +258,13 @@ export function Web2Wizard() {
         <p role="status">
           Waiting for the Linux installation step to finish. If the connection
           is interrupted, reload this runner and reconcile the saved request.
+        </p>
+      </Show>
+      <Show when={waitingForPublishing() || Boolean(view()?.busy && view()?.publishing?.pending)}>
+        <p role="status">
+          Restarting the community service and verifying upload and publication
+          capabilities through the local HTTPS ingress. If you reload this
+          runner, it will resume observing without issuing another restart.
         </p>
       </Show>
       <Show

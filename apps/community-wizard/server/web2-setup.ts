@@ -215,6 +215,17 @@ export async function createWeb2Setup(
     publisher: input.publisherProof,
     publishing: input.publishing,
     now: clock,
+    activateRuntime: async (_attachment, activationDigest) => {
+      if (!journal.installPlan || !input.installation?.activatePublishing) return;
+      const p = journal.installPlan;
+      const observation = await input.installation.activatePublishing(
+        { planId: p.planId, planDigest: p.planDigest },
+        activationDigest,
+      );
+      checkObservation(observation, p);
+      journal.observation = observation;
+      if (observation.state === "running") journal.phase = "running";
+    },
   });
   const serverPublisher = input.publisherProof
     ? await input.publisherProof.selected()
