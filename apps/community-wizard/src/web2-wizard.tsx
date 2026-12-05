@@ -314,6 +314,33 @@ export function Web2Wizard() {
         </div>
       </header>
       <Show
+        when={
+          waitingForInstallation() ||
+          waitingForPublishing() ||
+          Boolean(view()?.busy && view()?.publishing?.pending)
+        }
+      >
+        <div class="w2-banner-bar">
+          <Show when={waitingForInstallation()}>
+            <p class="w2-status" role="status">
+              Waiting for the Linux installation step to finish. If the connection
+              is interrupted, reload this runner and reconcile the saved request.
+            </p>
+          </Show>
+          <Show
+            when={
+              waitingForPublishing() ||
+              Boolean(view()?.busy && view()?.publishing?.pending)
+            }
+          >
+            <p class="w2-status" role="status">
+              Activating publishing and verifying capabilities. Reloading will keep
+              observing without another restart.
+            </p>
+          </Show>
+        </div>
+      </Show>
+      <Show
         when={snapshot()}
         fallback={
           <div class="setup-layout">
@@ -327,18 +354,6 @@ export function Web2Wizard() {
         <div class="setup-layout">
           <main class="setup-content">
           {sectionError("top")}
-          <Show when={waitingForInstallation()}>
-            <p class="w2-status" role="status">
-              Waiting for the Linux installation step to finish. If the connection
-              is interrupted, reload this runner and reconcile the saved request.
-            </p>
-          </Show>
-          <Show when={waitingForPublishing() || Boolean(view()?.busy && view()?.publishing?.pending)}>
-            <p class="w2-status" role="status">
-              Activating publishing and verifying capabilities. Reloading will keep
-              observing without another restart.
-            </p>
-          </Show>
           <Switch>
             <Match when={!continuation() && activeScreen() === "name"}>
               <h1 tabindex="-1">Name your community</h1>

@@ -719,6 +719,14 @@ pre.command {
   font-size: 14px;
   line-height: 20px;
 }
+.web2-theme .w2-banner-bar {
+  width: min(100% - 64px, 1040px);
+  margin-inline: auto;
+  padding-top: 12px;
+  flex: none;
+  display: grid;
+  gap: 8px;
+}
 .web2-theme .w2-status {
   border: 1px solid var(--w2-border-soft);
   background: var(--w2-card);
@@ -896,6 +904,7 @@ pre.command {
   .web2-theme .setup-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100% - 32px, 704px); }
   .web2-theme .setup-rail { display: none; }
   .web2-brand-inner { width: min(100% - 32px, 704px); }
+  .web2-theme .w2-banner-bar { width: min(100% - 32px, 704px); }
   .web2-theme .setup-footer { padding-inline: 16px; gap: 8px; }
   .web2-theme .setup-footer button { min-height: 44px; }
 }

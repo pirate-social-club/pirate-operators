@@ -275,8 +275,44 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(page.getByRole("alert")).toHaveText("The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.");
     await page.reload();
     await page.getByRole("button",{name:"Reconcile original publishing attachment",exact:true}).click();
-    await page.getByRole("button",{name:"Attach reviewed publishing grant",exact:true}).click();
+    // At 390x844 mobile viewport, scroll down to Attach reviewed publishing grant
+    // and gate the POST so we verify the in-flight status stays in viewport
+    // while the button stays disabled, then releases cleanly to attached.
+    await page.setViewportSize({ width: 390, height: 844 });
+    let enteredAttach!: () => void;
+    let releaseAttach!: () => void;
+    const attachEntered = new Promise<void>((r) => {
+      enteredAttach = r;
+    });
+    const attachGate = new Promise<void>((r) => {
+      releaseAttach = r;
+    });
+    await page.route(
+      "**/api/web2/publishing-attach",
+      async (route) => {
+        enteredAttach();
+        await attachGate;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    const attachButton = page.getByRole("button", {
+      name: "Attach reviewed publishing grant",
+      exact: true,
+    });
+    await attachButton.scrollIntoViewIfNeeded();
+    await attachButton.click();
+    await attachEntered;
+    const publishingStatus = page.getByText(
+      "Activating publishing and verifying capabilities",
+      { exact: false },
+    );
+    await expect(publishingStatus).toBeInViewport();
+    await expect(attachButton).toBeDisabled();
+    releaseAttach();
     await expect(page.getByText("Publishing grant attached",{exact:true})).toBeVisible();
+    await expect(publishingStatus).toHaveCount(0);
+    await page.setViewportSize({ width: 1280, height: 720 });
     expect(JSON.parse(await readFile(f.signingJournal,"utf8")).accepted).toEqual(acceptedBefore);
     expect(f.attachmentEffects()).toBe(1);
     expect(signedTypes).toEqual(["HostedEnrollment","HostedEnrollment","HostedEnrollment","InstallationPlan","OwnerPublishingAuthorization"]);
