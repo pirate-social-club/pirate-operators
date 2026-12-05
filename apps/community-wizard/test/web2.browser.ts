@@ -239,9 +239,17 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(
       page.getByRole("heading", { name: "Set up your HTTPS community" }),
     ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Review Linux installation" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Install reviewed community" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Reconcile original enrollment" }),
+    ).toHaveCount(1);
     await page
       .getByRole("button", { name: "Reconcile original enrollment" })
-      .first()
       .click();
     await expect(
       page.getByRole("button", {
@@ -263,6 +271,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     expect(acceptedBefore).not.toBeNull();
     f.loseAttachmentReply("before");
     await page.getByRole("button", {name:"Attach reviewed publishing grant"}).click();
+    await expect(page.getByRole("alert")).toHaveCount(1);
     await expect(page.getByRole("alert")).toHaveText("The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.");
     await page.reload();
     await page.getByRole("button",{name:"Reconcile original publishing attachment",exact:true}).click();
