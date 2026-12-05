@@ -102,12 +102,12 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       : "A moderator will check this song.";
   };
 
-  const pausedDetail = () => {
+  const reconcilingDetail = () => {
     const current = view();
     return current.status === "reconciling" &&
       current.reasonCode === "catalog_pending"
-      ? "Song recognition has not finished yet. Automatic recovery keeps checking, or you can check and resume now."
-      : "A publishing step did not return a final result. Nothing was duplicated; automatic recovery keeps checking, or you can check and resume now.";
+      ? "Catalog confirmation is still pending. You can leave this page or check status now."
+      : "A publishing step has not confirmed yet. You can leave this page or check status now.";
   };
 
   const header = () => (
@@ -217,10 +217,10 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               class="size-10 text-muted-foreground"
             />
             <Type as="h3" variant="h3">
-              Processing paused
+              Waiting for confirmation
             </Type>
             <Type class="text-muted-foreground" variant="caption">
-              {pausedDetail()}
+              {reconcilingDetail()}
             </Type>
             <Show when={props.resumeError}>
               {(message) => (
@@ -257,7 +257,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               Processing your song
             </Type>
             <Type class="text-muted-foreground" variant="caption">
-              Automatic checks and recovery are running. You can leave this page.
+              You can leave this page.
             </Type>
             <Show when={props.item.slow}>
               <Type class="text-muted-foreground" variant="caption">

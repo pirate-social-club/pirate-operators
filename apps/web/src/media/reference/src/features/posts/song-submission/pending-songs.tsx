@@ -37,8 +37,7 @@ export function pendingSongStatusSelector(submissionId: string): string {
  * step count, made a wait of about a minute read like a procedure. The
  * progress bar still advances with the phases. Owner wording, 2026-10-08.
  */
-export const SONG_PROCESSING_TEXT =
-  "Processing your song. Automatic checks and recovery are running.";
+export const SONG_PROCESSING_TEXT = "Processing your song.";
 
 /** How many server phases the progress bar spans. */
 export const SONG_PROCESSING_PHASES = 4;
@@ -78,8 +77,8 @@ function attention(
         text:
           view.resumable === true
             ? view.reasonCode === "catalog_pending"
-              ? "Paused while song recognition finishes. Automatic recovery is checking, or open Status to resume."
-              : "Paused at an uncertain step. Automatic recovery is checking, or open Status to resume."
+              ? "Catalog confirmation is still pending."
+              : "Waiting for publishing confirmation."
             : "Confirming publication in the community feed.",
         tone: "status",
       };
