@@ -262,9 +262,8 @@ export function Web2Wizard() {
       </Show>
       <Show when={waitingForPublishing() || Boolean(view()?.busy && view()?.publishing?.pending)}>
         <p role="status">
-          Restarting the community service and verifying upload and publication
-          capabilities through the local HTTPS ingress. If you reload this
-          runner, it will resume observing without issuing another restart.
+          Activating publishing and verifying capabilities. Reloading will keep
+          observing without another restart.
         </p>
       </Show>
       <Show
@@ -799,6 +798,12 @@ export function Web2Wizard() {
                       view()!.publishing!.authorized && !view()!.publishing!.attached
                     }
                   >
+                    <Show when={view()!.publishing!.activationPending}>
+                      <p>
+                        Publishing grant attached and retained. Service
+                        activation is still pending.
+                      </p>
+                    </Show>
                     <button
                       disabled={locked() || (!view()!.publishing!.pending && !view()!.publishing!.live)}
                       onClick={() =>

@@ -4,10 +4,10 @@ export function web2RequestTimeoutMs(method: string, path: string) {
   if (method !== "POST") return 30_000;
   switch (path) {
     case "/api/web2/installation-prepare":
-      return 420_000;
-    case "/api/web2/install":
     case "/api/web2/publishing-attach":
     case "/api/web2/publishing-reconcile":
+      return 420_000;
+    case "/api/web2/install":
       return 360_000;
     case "/api/web2/installation-reselect":
     case "/api/web2/installation-status":

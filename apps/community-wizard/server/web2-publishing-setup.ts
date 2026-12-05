@@ -70,6 +70,7 @@ export async function createWeb2PublishingSetup(
     hostInstallationId?: string;
     publisher?: PublisherProofSigner;
     publishing?: Web2PublishingInputs;
+    checkActivationAdmission?(): Promise<void>;
     activateRuntime?(
       attachment: Web2PublishingAttachment,
       activationDigest: string,
@@ -104,7 +105,9 @@ export async function createWeb2PublishingSetup(
       requestDigest: hashJson(typedData),
       live:input.now()>=j.authorization.validFrom&&input.now()<j.authorization.expiresAt,
       authorized: Boolean(j.accepted),
-      attached: Boolean(j.attachment),
+      grantAttached: Boolean(j.attachment),
+      activationPending: Boolean(j.attachment) && j.attachmentPending,
+      attached: Boolean(j.attachment) && !j.attachmentPending,
       pending: j.attachmentPending,
     };
   }
@@ -305,6 +308,10 @@ export async function createWeb2PublishingSetup(
     );
     if (action === "publishing-attach" && observation.state === "absent") {
       await requireAuthorizedOwner(j.accepted,c.config,j.authorization.ownerWallet,undefined,c.verification);
+      // Before issuing a new managed grant attach on an already-installed
+      // community, check that enough host admission remains to restart and
+      // verify capabilities. Pre-install attachment has no running service.
+      await input.checkActivationAdmission?.();
       await journal.save({ ...j, attachmentPending: true });
       insist(
         input.now() >= j.authorization.validFrom &&
@@ -350,7 +357,23 @@ export async function createWeb2PublishingSetup(
     if (!j.attachmentPending)
       await journal.save({ ...j, attachmentPending: true });
     const activationDigest = await input.publishing?.activate?.(attachment, draft);
-    await input.activateRuntime?.(attachment, activationDigest ?? attachment.digest);
+    // Retain the confirmed grant attachment before runtime restart so an
+    // admission or capability failure after attachment never drops it.
+    await journal.save({ ...j, attachmentPending: true, attachment });
+    try {
+      await input.activateRuntime?.(attachment, activationDigest ?? attachment.digest);
+    } catch (error) {
+      if (
+        error instanceof CommunityError &&
+        error.code === "web2_host_admission_buffer_insufficient"
+      ) {
+        throw new CommunityError(
+          "web2_publishing_attached_admission_insufficient",
+          409,
+        );
+      }
+      throw error;
+    }
     await journal.save({ ...j, attachmentPending: false, attachment });
   }
   return {

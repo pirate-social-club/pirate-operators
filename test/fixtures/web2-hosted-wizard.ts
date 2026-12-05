@@ -105,6 +105,7 @@ export async function hostedWizardFixture(
     failFirstApply?: boolean;
     missingCustody?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
+    checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
     productionEntry?: {
       chain: Awaited<ReturnType<typeof web2SongChain>>;
@@ -569,6 +570,9 @@ export async function hostedWizardFixture(
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
           return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
         },
+        ...(options.checkPublishingActivation
+          ? { checkPublishingActivation: options.checkPublishingActivation }
+          : {}),
         ...(options.activatePublishing
           ? { activatePublishing: options.activatePublishing }
           : {}),

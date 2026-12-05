@@ -463,7 +463,8 @@ for (const effect of ["upload", "verify"] as const) {
       h.setOnHostReply((action) => {
         if (action === "read" && !revoked) {
           revoked = true;
-          h.setAdmitted(() => {
+          h.setAdmitted(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 25));
             throw new CommunityError("recognition_admission_unattached", 503);
           });
         }
@@ -480,14 +481,19 @@ for (const effect of ["upload", "verify"] as const) {
         (e) => e.kind === unknownKind,
       );
       assert.equal(journalRows.length, 0, "dispatch journal must remain uncommitted");
-      assert.equal(h.timings[0]!.code, "recognition_admission_unattached");
+      const timing = h.timings[0]!;
+    assertAllowlistedTiming(timing);
+    assert.equal(timing.configReads, 2, "rejected final config read must still be counted in finally");
+    assert.ok(timing.configReadMs >= 15, "rejected final config read duration must be timed in finally");
+    assert.ok(timing.stages.freshAuthorityMs >= 15);
+    assert.equal(timing.code, "recognition_admission_unattached");
     } finally {
       await h.f.dispose();
     }
   });
 }
 
-test("sized 120s lease completes slow upload (65s) and verify (70s) attempts, while exceeding 120s fails closed with recognition_claim_lost", async () => {
+test("provisional 120s lease completes simulated slow upload (65s) and verify (70s) attempts, while exceeding 120s fails closed with recognition_claim_lost", async () => {
   const h = await httpHarness();
   try {
     // Simulate 25s per configuration read and 5s per host call:
@@ -537,5 +543,109 @@ test("sized 120s lease completes slow upload (65s) and verify (70s) attempts, wh
     assert.ok(expired.timings[0]!.leaseHeadroomMs <= 0);
   } finally {
     await expired.f.dispose();
+  }
+});
+
+test("rejected opening configuration read is counted and timed in finally with zero paid sends (HTTP canonicalCommunityClient)", async () => {
+  const h = await httpHarness();
+  try {
+    h.resetCounters();
+    h.setOnConfigRead(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      throw new CommunityError("recognition_admission_unattached", 503);
+    });
+
+    await h.f.runRecording(h.recordingId);
+    assert.equal(h.configReads, 1);
+    assert.equal(h.sends().uploads, 0);
+    assert.equal(h.sends().identifies, 0);
+    const [rec] = await rows(h.f.db, "shared_recognition_recordings");
+    assert.equal(rec!.state, "pending");
+    const journalRows = (await rows(h.f.db, "shared_recognition_events")).filter(
+      (e) => e.kind === "upload_unknown",
+    );
+    assert.equal(journalRows.length, 0);
+    assert.equal(h.timings.length, 1);
+    const timing = h.timings[0]!;
+    assertAllowlistedTiming(timing);
+    assert.equal(timing.outcome, "error");
+    assert.equal(timing.code, "recognition_admission_unattached");
+    assert.equal(timing.configReads, 1);
+    assert.ok(timing.configReadMs >= 15, `expected timed rejected opening read, got ${timing.configReadMs}ms`);
+  } finally {
+    await h.f.dispose();
+  }
+});
+
+test("localCanonicalCommunity counts and times rejected opening and final configuration reads in finally with zero paid sends", async () => {
+  const timings: RecognitionEnrollmentTimingEvent[] = [];
+  const f = await reservationFixture({
+    timingDiagnostics: (e) => {
+      timings.push(e);
+    },
+  });
+  try {
+    const song = await submit(f);
+    await song.app.deliver(song.jobId);
+    const [reservation] = await rows(f.db, "shared_recognition_reservations");
+    await f.runShared(String(reservation!.reservation_id));
+    const [recording] = await rows(f.db, "shared_recognition_recordings");
+    assert.equal(recording?.state, "pending");
+    const recordingId = String(recording!.recording_id);
+    const baseUploads = f.counts.uploads;
+    const baseIdentifies = f.counts.identifies;
+    const communityId = song.app.f.configuration.communityId;
+    const originalPorts = f.communities.get(communityId)!;
+
+    // 1. Rejected opening configuration read on localCanonicalCommunity.
+    timings.length = 0;
+    f.communities.set(communityId, {
+      ...originalPorts,
+      currentConfiguration: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        throw new CommunityError("canonical_community_unavailable", 503);
+      },
+    });
+    await f.runRecording(recordingId);
+    assert.equal(f.counts.uploads, baseUploads);
+    assert.equal(f.counts.identifies, baseIdentifies);
+    assert.equal(timings.length, 1);
+    assertAllowlistedTiming(timings[0]!);
+    assert.equal(timings[0]!.outcome, "error");
+    assert.equal(timings[0]!.code, "canonical_community_unavailable");
+    assert.equal(timings[0]!.configReads, 1);
+    assert.ok(timings[0]!.configReadMs >= 15);
+
+    // 2. Rejected final verifyFreshAuthority() read on localCanonicalCommunity.
+    timings.length = 0;
+    let configCalls = 0;
+    f.communities.set(communityId, {
+      ...originalPorts,
+      currentConfiguration: async () => {
+        configCalls++;
+        if (configCalls === 2) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          throw new CommunityError("recognition_admission_unattached", 503);
+        }
+        return originalPorts.currentConfiguration();
+      },
+    });
+    await f.runRecording(recordingId);
+    assert.equal(configCalls, 2);
+    assert.equal(f.counts.uploads, baseUploads);
+    assert.equal(f.counts.identifies, baseIdentifies);
+    const journalRows = (await rows(f.db, "shared_recognition_events")).filter(
+      (e) => e.kind === "upload_unknown",
+    );
+    assert.equal(journalRows.length, 0);
+    assert.equal(timings.length, 1);
+    assertAllowlistedTiming(timings[0]!);
+    assert.equal(timings[0]!.outcome, "error");
+    assert.equal(timings[0]!.code, "recognition_admission_unattached");
+    assert.equal(timings[0]!.configReads, 2);
+    assert.ok(timings[0]!.configReadMs >= 15);
+    assert.ok(timings[0]!.stages.freshAuthorityMs >= 15);
+  } finally {
+    await f.dispose();
   }
 });

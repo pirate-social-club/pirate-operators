@@ -18,9 +18,9 @@ import {
 } from "./model.ts";
 import { RecognitionStore } from "./store.ts";
 
-/** Claim lease for an enrollment advance (upload or verification). Sized within
- * the store's 180-second ceiling for two uncached configuration reads, up to
- * four host round trips, lookup/MP3 probing, and the 30-second provider call. */
+/** Provisional claim lease for an enrollment advance (upload or verification),
+ * sized within the store's 180-second ceiling and validated locally with
+ * simulated delays; real headroom is measured separately during rehearsal. */
 export const ENROLLMENT_CLAIM_LEASE_MS = 120_000;
 
 export type RecognitionEffect = "lookup" | "upload" | "verify" | "delete";
@@ -150,8 +150,7 @@ export async function advanceEnrollment(
     scope: EnrollmentAttemptScope,
   ): EffectDispatch => {
     let operation: string | undefined,
-      inside: (() => void) | undefined,
-      handoffAt: number | undefined;
+      inside: (() => void) | undefined;
     return {
       before: () =>
         atStage("preflight", async () => {
@@ -204,15 +203,12 @@ export async function advanceEnrollment(
           signal.throwIfAborted();
           inside?.();
           insist(store.leaseLive(r!), "recognition_claim_lost", 409);
-          handoffAt = store.now();
         }),
       release: () =>
         atStage("journal_release", async () => {
-          handoffAt = undefined;
           r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : "processing", effect, operation!);
         }),
     };
-    void handoffAt;
   };
   const openScope = async (
     publication: VerifiedPublication | AcceptedIntent,

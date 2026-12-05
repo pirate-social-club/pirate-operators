@@ -478,7 +478,13 @@ function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObs
 
 export const REGISTERED_INGRESS_WAIT_MS = 60_000;
 export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
-export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 15_000;
+/** Per-request idle socket limit for /api/capabilities. Exceeds the managed
+ * /health call timeout (15s) so a slow successful capability check is never
+ * cut short by an overly aggressive client socket timeout. */
+export const CAPABILITY_REQUEST_TIMEOUT_MS = 25_000;
+/** Total bounded wait for /api/capabilities to report upload and publication
+ * active after a container restart, allowing multiple slow or warming checks. */
+export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 60_000;
 
 /** Read-only startup wait. No create/start, journal replacement or TLS fallback.
  * Only a not-yet-listening connection, timeout or explicit503 can be retried. */
@@ -697,10 +703,13 @@ export interface CommunityCapabilitiesObservation {
 
 /** Read-only probe of /api/capabilities through the configured local HTTPS
  * ingress (loopback, Host/SNI/TLS validated for ingress.origin). Requires HTTP
- * 200 and strictly boolean upload/publication flags. */
+ * 200 and strictly boolean upload/publication flags in the
+ * pirate.community-capabilities/1 schema. TLS/socket errors propagate natively;
+ * invalid JSON or schema mismatches throw web2_publishing_capabilities_invalid. */
 export async function inspectCommunityCapabilities(
   ingress: PublicIngress,
   signal?: AbortSignal,
+  requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
 ): Promise<CommunityCapabilitiesObservation> {
   const bytes =
     ingress.tls.kind === "local-fixture-ca"
@@ -725,7 +734,7 @@ export async function inspectCommunityCapabilities(
         method: "GET",
         path: "/api/capabilities",
         headers: { Host: origin.host },
-        timeout: 5000,
+        timeout: requestTimeoutMs,
         signal,
       },
       (res) => {
@@ -746,14 +755,21 @@ export async function inspectCommunityCapabilities(
             try {
               parsed = JSON.parse(body);
             } catch {
-              throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+              throw new CommunityError("web2_publishing_capabilities_invalid", 502);
             }
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-              throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+              throw new CommunityError("web2_publishing_capabilities_invalid", 502);
             const record = parsed as Record<string, unknown>;
+            if (
+              record.schema !== "pirate.community-capabilities/1" ||
+              typeof record.upload !== "boolean" ||
+              typeof record.publication !== "boolean"
+            ) {
+              throw new CommunityError("web2_publishing_capabilities_invalid", 502);
+            }
             return {
-              upload: record.upload === true,
-              publication: record.publication === true,
+              upload: record.upload,
+              publication: record.publication,
             };
           })().then(resolve, reject);
         });
@@ -768,12 +784,17 @@ export async function inspectCommunityCapabilities(
 }
 
 /** Verify /api/capabilities over the configured loopback HTTPS ingress until
- * HTTP 200 returns upload === true && publication === true, or fail closed. */
+ * HTTP 200 returns upload === true && publication === true, or fail closed.
+ * Retries transient connection errors, 502/503, per-request timeouts, and valid
+ * HTTP 200 responses with false booleans while dependencies warm; fails
+ * immediately on TLS errors or invalid capability schemas. */
 export async function waitForPublishingCapabilities(
   ingress: PublicIngress,
   assertCurrent: () => Promise<void>,
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+  requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
 ): Promise<CommunityCapabilitiesObservation> {
+  const deadlineAt = Date.now() + budgetMs;
   const signal = AbortSignal.timeout(budgetMs);
   for (;;) {
     if (signal.aborted)
@@ -781,12 +802,23 @@ export async function waitForPublishingCapabilities(
     await assertCurrent();
     if (signal.aborted)
       throw new CommunityError("web2_publishing_capabilities_inactive", 503);
+    const remainingMs = Math.max(1, deadlineAt - Date.now());
     try {
-      const capabilities = await inspectCommunityCapabilities(ingress, signal);
-      if (capabilities.upload !== true || capabilities.publication !== true)
+      const capabilities = await inspectCommunityCapabilities(
+        ingress,
+        signal,
+        Math.min(requestTimeoutMs, remainingMs),
+      );
+      if (capabilities.upload === true && capabilities.publication === true) {
+        await assertCurrent();
+        return capabilities;
+      }
+      // Valid HTTP 200 with false booleans can happen while dependencies warm.
+      try {
+        await delay(250, undefined, { signal });
+      } catch {
         throw new CommunityError("web2_publishing_capabilities_inactive", 503);
-      await assertCurrent();
-      return capabilities;
+      }
     } catch (error) {
       if (error instanceof CommunityError) throw error;
       const notListening =

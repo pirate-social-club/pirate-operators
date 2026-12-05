@@ -6,8 +6,8 @@ test("paired publishing and native planning have action-specific POST deadlines"
   const expected = {
     "publishing-prepare": 180_000,
     "publishing-authorize": 180_000,
-    "publishing-attach": 360_000,
-    "publishing-reconcile": 360_000,
+    "publishing-attach": 420_000,
+    "publishing-reconcile": 420_000,
     "installation-prepare": 420_000,
     "installation-status": 180_000,
     "installation-reselect": 180_000,

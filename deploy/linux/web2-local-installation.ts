@@ -57,7 +57,6 @@ import {
   IngressStartupFailure,
   PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   REGISTERED_INGRESS_WAIT_MS,
-  inspectCommunityCapabilities,
   inspectCommunityIngress,
   publicIngressFrom,
   retainPublicIngress,
@@ -114,6 +113,18 @@ interface PublishingActivationRestartIntent {
     key: string;
     id: string;
     running: boolean;
+    startedAt: string;
+  }>;
+}
+
+interface PublishingActivationAppliedReceipt {
+  schema: "pirate.web2-publishing-activation-applied/1";
+  planId: string;
+  planDigest: string;
+  activationDigest: string;
+  containers: Array<{
+    key: string;
+    id: string;
     startedAt: string;
   }>;
 }
@@ -614,6 +625,50 @@ export async function createWeb2Installation(
         await ensurePublicIngress(current);
         return observation(owned);
       }),
+    checkPublishingActivation: (selection) =>
+      exclusive(async () => {
+        const owned = structuredClone(selection),
+          { body } = await load(owned);
+        assert(!ingressFailure, "original_ingress_custody_unresolved");
+        const startIntent = await optionalRecord(
+          join(selected.planDirectory, "web2-start-intent.json"),
+        );
+        if (!startIntent) return;
+        const probe = installationProbe(body);
+        const { admission } = await authorize(
+          body.draft,
+          body.planId,
+          body.generation,
+        );
+        const before = await controller.inspect(
+          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+        );
+        for (const row of before.resources) {
+          insist(
+            row.actual !== null &&
+              !row.actual.State.Paused &&
+              !row.actual.State.Restarting &&
+              !row.actual.State.Dead,
+            "web2_publishing_activation_state_ambiguous",
+            409,
+          );
+        }
+        const containerCount = Math.max(1, before.resources.length);
+        const allStopped = before.resources.every(
+          (r) => !r.actual!.State.Running,
+        );
+        const requiredBufferMs = allStopped
+          ? publishingActivationStartAdmissionBufferMs(
+              Boolean(probe),
+              containerCount,
+            )
+          : publishingActivationAdmissionBufferMs(Boolean(probe), containerCount);
+        insist(
+          admission.expiresAt - now() >= requiredBufferMs,
+          "web2_host_admission_buffer_insufficient",
+          409,
+        );
+      }),
     activatePublishing(selection, activationDigest) {
       assert(
         typeof activationDigest === "string" &&
@@ -652,17 +707,24 @@ export async function createWeb2Installation(
             409,
           );
         }
+        const planDigest = canonicalDigest(body);
         const intentPath = join(
           selected.planDirectory,
           "web2-publishing-activation-restart.json",
         );
+        const appliedPath = join(
+          selected.planDirectory,
+          "web2-publishing-activation-applied.json",
+        );
         const rawIntent =
           await optionalRecord<PublishingActivationRestartIntent>(intentPath);
+        const rawApplied =
+          await optionalRecord<PublishingActivationAppliedReceipt>(appliedPath);
         const matchingIntent =
           rawIntent &&
           rawIntent.schema === "pirate.web2-publishing-activation-restart/1" &&
           rawIntent.planId === body.planId &&
-          rawIntent.planDigest === canonicalDigest(body) &&
+          rawIntent.planDigest === planDigest &&
           rawIntent.activationDigest === activationDigest
             ? rawIntent
             : null;
@@ -680,6 +742,33 @@ export async function createWeb2Installation(
             409,
           );
         }
+        // Only an exact verified receipt for this activationDigest and these
+        // exact running container instances (id + StartedAt) proves the running
+        // service already loaded this activation without needing a restart.
+        const matchingApplied =
+          rawApplied &&
+          rawApplied.schema === "pirate.web2-publishing-activation-applied/1" &&
+          rawApplied.planId === body.planId &&
+          rawApplied.planDigest === planDigest &&
+          rawApplied.activationDigest === activationDigest &&
+          (!rawIntent || rawIntent.activationDigest === activationDigest) &&
+          Array.isArray(rawApplied.containers) &&
+          rawApplied.containers.length === before.resources.length &&
+          before.resources.every((r) => {
+            const recorded = rawApplied.containers.find(
+              (c) => c.key === r.spec.key,
+            );
+            return (
+              recorded !== undefined &&
+              recorded.id === r.actual!.Id &&
+              r.actual!.State.Running &&
+              typeof r.actual!.State.StartedAt === "string" &&
+              r.actual!.State.StartedAt.length > 0 &&
+              r.actual!.State.StartedAt === recorded.startedAt
+            );
+          })
+            ? rawApplied
+            : null;
         const containerCount = Math.max(1, before.resources.length);
         const fullBufferMs = publishingActivationAdmissionBufferMs(
           Boolean(probe),
@@ -689,6 +778,22 @@ export async function createWeb2Installation(
           Boolean(probe),
           containerCount,
         );
+        const assertStopBuffer = async () => {
+          const latest = await checkCurrent();
+          insist(
+            latest.expiresAt - now() >= fullBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+        };
+        const assertStartBuffer = async () => {
+          const latest = await checkCurrent();
+          insist(
+            latest.expiresAt - now() >= startBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+        };
         const allStopped = before.resources.every(
           (r) => !r.actual!.State.Running,
         );
@@ -705,10 +810,20 @@ export async function createWeb2Installation(
               r.actual!.State.StartedAt !== recorded.startedAt
             );
           });
-        if (alreadyRestarted) {
+        let expectedPriorStartedAt: Map<string, string> | null = null;
+        if (matchingApplied) {
+          // Proven already-applied exact activation on this exact running
+          // container instance; skip stop/start and re-verify readiness.
+        } else if (alreadyRestarted) {
           // Container already advanced past the pre-restart StartedAt; observe
           // readiness and verify capabilities without issuing a second stop.
+          expectedPriorStartedAt = new Map(
+            matchingIntent!.containers.map((c) => [c.key, c.startedAt]),
+          );
         } else if (matchingIntent !== null && allStopped) {
+          expectedPriorStartedAt = new Map(
+            matchingIntent.containers.map((c) => [c.key, c.startedAt]),
+          );
           insist(
             admission.expiresAt - now() >= startBufferMs,
             "web2_host_admission_buffer_insufficient",
@@ -716,7 +831,7 @@ export async function createWeb2Installation(
           );
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
-            current,
+            assertStartBuffer,
           );
         } else {
           if (matchingIntent !== null) {
@@ -734,24 +849,6 @@ export async function createWeb2Installation(
               "web2_publishing_activation_state_ambiguous",
               409,
             );
-            if (edge) {
-              const actualEdge = await processIdentity(edge.identity.hostPid);
-              if (actualEdge && sameProcess(edge.identity, actualEdge)) {
-                try {
-                  const caps = await inspectCommunityCapabilities(
-                    ingress,
-                    AbortSignal.timeout(5000),
-                  );
-                  if (caps.upload === true && caps.publication === true) {
-                    await current();
-                    const ready = await observation(owned);
-                    if (ready.state === "running") return ready;
-                  }
-                } catch {
-                  /* Capabilities not yet active; proceed with controlled restart. */
-                }
-              }
-            }
           }
           const requiredBufferMs = allStopped ? startBufferMs : fullBufferMs;
           insist(
@@ -759,18 +856,22 @@ export async function createWeb2Installation(
             "web2_host_admission_buffer_insufficient",
             409,
           );
+          const intentContainers = before.resources.map((r) => ({
+            key: r.spec.key,
+            id: String(r.actual!.Id),
+            running: Boolean(r.actual!.State.Running),
+            startedAt: String(r.actual!.State.StartedAt ?? ""),
+          }));
+          expectedPriorStartedAt = new Map(
+            intentContainers.map((c) => [c.key, c.startedAt]),
+          );
           if (!matchingIntent) {
             const restartIntent: PublishingActivationRestartIntent = {
               schema: "pirate.web2-publishing-activation-restart/1",
               planId: body.planId,
-              planDigest: canonicalDigest(body),
+              planDigest,
               activationDigest,
-              containers: before.resources.map((r) => ({
-                key: r.spec.key,
-                id: String(r.actual!.Id),
-                running: Boolean(r.actual!.State.Running),
-                startedAt: String(r.actual!.State.StartedAt ?? ""),
-              })),
+              containers: intentContainers,
             };
             await writeAtomicPrivateJson(intentPath, restartIntent);
             await lease.record(
@@ -779,26 +880,16 @@ export async function createWeb2Installation(
             );
           }
           if (!allStopped) {
-            const preStopAdmission = await checkCurrent();
-            insist(
-              preStopAdmission.expiresAt - now() >= fullBufferMs,
-              "web2_host_admission_buffer_insufficient",
-              409,
-            );
+            await assertStopBuffer();
             await controller.stopForRestart(
               AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
-              current,
+              assertStopBuffer,
             );
           }
-          const preStartAdmission = await checkCurrent();
-          insist(
-            preStartAdmission.expiresAt - now() >= startBufferMs,
-            "web2_host_admission_buffer_insufficient",
-            409,
-          );
+          await assertStartBuffer();
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
-            current,
+            assertStartBuffer,
           );
         }
         await waitForUpstreamReadiness(body, current);
@@ -809,16 +900,53 @@ export async function createWeb2Installation(
           current,
           PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
         );
+        const after = await controller.inspect(
+          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+        );
+        for (const row of after.resources) {
+          insist(
+            row.actual !== null &&
+              row.actual.State.Running &&
+              typeof row.actual.State.StartedAt === "string" &&
+              row.actual.State.StartedAt.length > 0,
+            "web2_publishing_activation_state_ambiguous",
+            409,
+          );
+          if (expectedPriorStartedAt) {
+            const priorStartedAt = expectedPriorStartedAt.get(row.spec.key);
+            insist(
+              priorStartedAt !== undefined &&
+                row.actual.State.StartedAt !== priorStartedAt,
+              "web2_publishing_activation_state_ambiguous",
+              409,
+            );
+          }
+        }
         const result = await observation(owned);
         insist(
           result.state === "running",
           "web2_publishing_capabilities_inactive",
           503,
         );
+        const appliedReceipt: PublishingActivationAppliedReceipt = {
+          schema: "pirate.web2-publishing-activation-applied/1",
+          planId: body.planId,
+          planDigest,
+          activationDigest,
+          containers: after.resources.map((r) => ({
+            key: r.spec.key,
+            id: String(r.actual!.Id),
+            startedAt: String(r.actual!.State.StartedAt ?? ""),
+          })),
+        };
+        await writeAtomicPrivateJson(appliedPath, appliedReceipt);
+        await rm(intentPath, { force: true });
+        await syncDirectory(selected.planDirectory);
         await lease.record("web2-publishing-activation-verified", {
           planId: body.planId,
-          planDigest: canonicalDigest(body),
+          planDigest,
           activationDigest,
+          containers: appliedReceipt.containers,
         });
         return result;
       }).finally(() => {
@@ -843,6 +971,23 @@ export async function createWeb2Installation(
         ))
       )
         return observation(selection);
+      const restartIntent =
+        await optionalRecord<PublishingActivationRestartIntent>(
+          join(selected.planDirectory, "web2-publishing-activation-restart.json"),
+        );
+      if (
+        restartIntent &&
+        restartIntent.schema === "pirate.web2-publishing-activation-restart/1" &&
+        restartIntent.planId === original.planId &&
+        restartIntent.planDigest === canonicalDigest(original) &&
+        typeof restartIntent.activationDigest === "string" &&
+        restartIntent.activationDigest.length > 0
+      ) {
+        return service.activatePublishing!(
+          selection,
+          restartIntent.activationDigest,
+        );
+      }
       return service.apply(selection);
     },
     async close() {

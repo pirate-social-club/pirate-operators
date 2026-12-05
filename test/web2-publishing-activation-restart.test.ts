@@ -3,7 +3,7 @@
 // and loopback HTTPS /api/capabilities verification.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   chmod,
@@ -16,6 +16,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createNetServer } from "node:net";
 import { hostname, tmpdir } from "node:os";
@@ -29,6 +30,7 @@ import {
   privateDirectory,
   processIdentity,
 } from "../deploy/linux/backend-state.ts";
+import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
 import {
   canonicalDigest,
   evidenceId,
@@ -42,6 +44,7 @@ import {
   type InstalledTarget,
 } from "../deploy/linux/local-target-controller.ts";
 import {
+  CAPABILITY_REQUEST_TIMEOUT_MS,
   inspectCommunityCapabilities,
   PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   waitForPublishingCapabilities,
@@ -339,7 +342,13 @@ process.on("SIGINT", stop);
   };
 }
 
-test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 boot, and strict boolean flags", async (t) => {
+test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed true, persistent false, and distinct schema vs TLS failures", async (t) => {
+  assert.ok(
+    CAPABILITY_REQUEST_TIMEOUT_MS > 15_000,
+    "per-request capability socket timeout must exceed the 15s managed /health timeout",
+  );
+  assert.equal(PUBLISHING_CAPABILITY_PROBE_BUDGET_MS, 60_000);
+
   const baseTmp = await realpath(process.env.TMPDIR ?? tmpdir());
   const root = await mkdtemp(join(baseTmp, "web2-caps-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -350,12 +359,15 @@ test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 b
   const untrusted = await makeSelfSignedCert(root, "untrusted", "community.test");
   await writeFile(join(pkiDir, "root.crt"), trusted.cert, { mode: 0o600 });
 
-  let mode:
-    | "slow_then_active"
-    | "upload_false"
-    | "publication_false"
+  type ProbeMode =
+    | "boot_and_warmup"
+    | "delayed_true"
+    | "persistent_false"
     | "string_true"
-    | "http_500" = "slow_then_active";
+    | "wrong_schema"
+    | "bad_json"
+    | "http_500";
+  let mode: ProbeMode = "boot_and_warmup";
   let seen = 0;
   let observedHost = "";
   let observedPath = "";
@@ -370,32 +382,100 @@ test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 b
       observedSni = String(
         (req.socket as { servername?: string }).servername ?? "",
       );
-      if (mode === "slow_then_active") {
-        if (seen <= 2) {
-          res.writeHead(seen === 1 ? 503 : 502).end("booting");
+      if (mode === "boot_and_warmup") {
+        // 503 -> 502 -> HTTP 200 false/false (dependency warming) -> HTTP 200 true/false -> HTTP 200 true/true
+        if (seen === 1) {
+          res.writeHead(503).end("booting");
+          return;
+        }
+        if (seen === 2) {
+          res.writeHead(502).end("edge settling");
+          return;
+        }
+        if (seen === 3) {
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(
+              JSON.stringify({
+                schema: "pirate.community-capabilities/1",
+                upload: false,
+                publication: false,
+              }),
+            );
+          return;
+        }
+        if (seen === 4) {
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(
+              JSON.stringify({
+                schema: "pirate.community-capabilities/1",
+                upload: true,
+                publication: false,
+              }),
+            );
           return;
         }
         res
           .writeHead(200, { "content-type": "application/json" })
-          .end(JSON.stringify({ upload: true, publication: true }));
+          .end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: true,
+              publication: true,
+            }),
+          );
         return;
       }
-      if (mode === "upload_false") {
-        res
-          .writeHead(200, { "content-type": "application/json" })
-          .end(JSON.stringify({ upload: false, publication: true }));
+      if (mode === "delayed_true") {
+        // Delay 5.5s (> old 5s socket timeout) before returning HTTP 200 true/true.
+        const timer = setTimeout(() => {
+          if (res.writableEnded) return;
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(
+              JSON.stringify({
+                schema: "pirate.community-capabilities/1",
+                upload: true,
+                publication: true,
+              }),
+            );
+        }, 5_500);
+        res.once("close", () => clearTimeout(timer));
         return;
       }
-      if (mode === "publication_false") {
+      if (mode === "persistent_false") {
         res
           .writeHead(200, { "content-type": "application/json" })
-          .end(JSON.stringify({ upload: true, publication: false }));
+          .end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: false,
+              publication: false,
+            }),
+          );
         return;
       }
       if (mode === "string_true") {
         res
           .writeHead(200, { "content-type": "application/json" })
-          .end(JSON.stringify({ upload: "true", publication: true }));
+          .end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: "true",
+              publication: true,
+            }),
+          );
+        return;
+      }
+      if (mode === "wrong_schema") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ schema: "unexpected/1", upload: true, publication: true }));
+        return;
+      }
+      if (mode === "bad_json") {
+        res.writeHead(200, { "content-type": "application/json" }).end("{not-json");
         return;
       }
       res.writeHead(500).end("internal error");
@@ -428,6 +508,7 @@ test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 b
     tls: { kind: "local-fixture-ca" },
   };
 
+  // 1. False-to-true warmup + 503/502 retries succeed within budget.
   let authorityChecks = 0;
   const caps = await waitForPublishingCapabilities(
     ingress,
@@ -437,33 +518,64 @@ test("loopback HTTPS capability probe validates Host, SNI, TLS trust, slow 503 b
     5_000,
   );
   assert.deepEqual(caps, { upload: true, publication: true });
-  assert.equal(seen, 3, "retried transient 503 and 502 until HTTP 200");
+  assert.equal(seen, 5, "retried 503, 502, and warming false booleans until true/true");
   assert.equal(observedPath, "/api/capabilities");
   assert.equal(observedHost, `community.test:${addr.port}`);
   assert.equal(observedSni, "community.test");
-  assert.ok(authorityChecks >= 4);
+  assert.ok(authorityChecks >= 6);
 
-  for (const bad of [
-    "upload_false",
-    "publication_false",
-    "string_true",
-    "http_500",
-  ] as const) {
-    mode = bad;
+  // 2. Delayed true (>5s, matching slow managed /health) succeeds under default socket timeout.
+  mode = "delayed_true";
+  seen = 0;
+  const delayed = await waitForPublishingCapabilities(ingress, async () => {}, 10_000);
+  assert.deepEqual(delayed, { upload: true, publication: true });
+  assert.equal(seen, 1, "single slow successful capability call completed without socket timeout");
+
+  // 3. Persistent false booleans retry until budget expires, then fail closed as inactive.
+  mode = "persistent_false";
+  seen = 0;
+  await assert.rejects(
+    waitForPublishingCapabilities(ingress, async () => {}, 900),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_publishing_capabilities_inactive",
+  );
+  assert.ok(seen >= 2, `expected retries for persistent false booleans, saw ${seen}`);
+
+  // 4. Schema / JSON errors fail immediately with distinct web2_publishing_capabilities_invalid (not retried).
+  for (const invalidMode of ["string_true", "wrong_schema", "bad_json"] as const) {
+    mode = invalidMode;
+    seen = 0;
     await assert.rejects(
       waitForPublishingCapabilities(ingress, async () => {}, 2_000),
       (err: unknown) =>
         err instanceof CommunityError &&
-        err.code === "web2_publishing_capabilities_inactive",
-      `expected rejection for ${bad}`,
+        err.code === "web2_publishing_capabilities_invalid",
+      `expected distinct schema error for ${invalidMode}`,
     );
+    assert.equal(seen, 1, `schema error ${invalidMode} must not retry`);
   }
 
-  // Untrusted TLS certificate must be rejected.
+  // 5. Non-200 HTTP 500 fails immediately as inactive.
+  mode = "http_500";
+  seen = 0;
+  await assert.rejects(
+    waitForPublishingCapabilities(ingress, async () => {}, 2_000),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_publishing_capabilities_inactive",
+  );
+  assert.equal(seen, 1);
+
+  // 6. Untrusted TLS certificate fails immediately with native TLS error (distinct from schema/inactive).
   server.closeAllConnections();
   server.setSecureContext({ key: untrusted.key, cert: untrusted.cert });
   await assert.rejects(
-    inspectCommunityCapabilities(ingress, AbortSignal.timeout(2_000)),
+    waitForPublishingCapabilities(ingress, async () => {}, 2_000),
+    (err: unknown) =>
+      err instanceof Error &&
+      !(err instanceof CommunityError) &&
+      /self-signed|unable to verify|cert/i.test(err.message + " " + String((err as { code?: string }).code ?? "")),
   );
 });
 
@@ -659,10 +771,12 @@ async function createInstallationHarness(t: TestContext) {
   );
 
   let capabilitiesPayload: Record<string, unknown> = {
+    schema: "pirate.community-capabilities/1",
     upload: false,
     publication: false,
   };
   let bootFailuresRemaining = 0;
+  let capabilityWarmupFalseRemaining = 0;
   let activateOnStart = true;
 
   const upstreamServer = createHttpsServer(
@@ -1029,9 +1143,26 @@ async function createInstallationHarness(t: TestContext) {
         return;
       }
       if (req.url === "/api/capabilities") {
+        if (capabilityWarmupFalseRemaining > 0) {
+          capabilityWarmupFalseRemaining--;
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(
+              JSON.stringify({
+                schema: "pirate.community-capabilities/1",
+                upload: false,
+                publication: false,
+              }),
+            );
+          return;
+        }
         const active =
           activateOnStart && state.startedAt !== initialStartedAt
-            ? { upload: true, publication: true }
+            ? {
+                schema: "pirate.community-capabilities/1",
+                upload: true,
+                publication: true,
+              }
             : capabilitiesPayload;
         res
           .writeHead(200, { "content-type": "application/json" })
@@ -1044,6 +1175,7 @@ async function createInstallationHarness(t: TestContext) {
 
   const holder = await processIdentity(process.pid);
   assert(holder);
+  let onNowRead: (() => void) | undefined;
   const openService = async () => {
     const controlDir = await mkdtemp(join(root, "lease-"));
     await privateDirectory(controlDir);
@@ -1054,7 +1186,7 @@ async function createInstallationHarness(t: TestContext) {
       {},
       holder.pidNamespace,
     );
-    return createWeb2Installation({
+    const svc = await createWeb2Installation({
       release,
       applicationRelease,
       trust,
@@ -1067,14 +1199,19 @@ async function createInstallationHarness(t: TestContext) {
       planDirectory: planDir,
       hostFingerprint,
       nativeRuntimeDirectory: runtimeDir,
-      now: () => currentNowMs,
+      now: () => {
+        onNowRead?.();
+        return currentNowMs;
+      },
       signProfile: async (body) => signRecord(body, trust, privateKey),
     });
+    return { service: svc, lease };
   };
 
   // Prepare the original install plan and seed web2-start-intent.json so the
   // container represents an already-installed running community service.
-  const firstService = await openService();
+  const firstOpened = await openService();
+  const firstService = firstOpened.service;
   const prepared = await firstService.prepare(auth.draft);
   const selection = {
     planId: prepared.planId,
@@ -1089,17 +1226,25 @@ async function createInstallationHarness(t: TestContext) {
   return {
     root,
     planDir,
+    installationId,
     selection,
     docker,
     initialStartedAt,
     firstService,
+    firstLease: firstOpened.lease,
     openService,
     writeAdmission,
     setNow: (ms: number) => {
       currentNowMs = ms;
     },
+    setOnNowRead: (fn?: () => void) => {
+      onNowRead = fn;
+    },
     setBootFailures: (n: number) => {
       bootFailuresRemaining = n;
+    },
+    setCapabilityWarmupFalse: (n: number) => {
+      capabilityWarmupFalseRemaining = n;
     },
     setActivateOnStart: (v: boolean) => {
       activateOnStart = v;
@@ -1112,11 +1257,11 @@ async function createInstallationHarness(t: TestContext) {
 }
 
 test(
-  "createWeb2Installation.activatePublishing enforces buffer, single-flight, slow boot, capability check, and crash recovery",
-  { timeout: 120_000 },
+  "createWeb2Installation enforces mutation-boundary buffer, exact activation reconciliation, single-flight, warmup, and real foreground beforeListen/resumeOriginal recovery",
+  { timeout: 180_000 },
   async (t) => {
     const h = await createInstallationHarness(t);
-    const services: Array<Awaited<ReturnType<typeof h.openService>>> = [
+    const services: Array<Awaited<ReturnType<typeof h.openService>>["service"]> = [
       h.firstService,
     ];
     t.after(async () => {
@@ -1126,15 +1271,26 @@ test(
     const activationDigest = hashText("signed-publishing-activation-v1");
     const fullBuffer = publishingActivationAdmissionBufferMs(false);
     const startBuffer = publishingActivationStartAdmissionBufferMs(false);
-    assert.equal(fullBuffer, 45_000 + 45_000 + 60_000 + 15_000 + 30_000);
-    assert.equal(startBuffer, 45_000 + 60_000 + 15_000 + 30_000);
+    assert.equal(fullBuffer, 45_000 + 45_000 + 60_000 + 60_000 + 30_000);
+    assert.equal(startBuffer, 45_000 + 60_000 + 60_000 + 30_000);
     assert.equal(
       publishingActivationAdmissionBufferMs(true),
-      45_000 + 45_000 + 210_000 + 15_000 + 30_000,
+      45_000 + 45_000 + 210_000 + 60_000 + 30_000,
+    );
+    assert.equal(
+      publishingActivationStartAdmissionBufferMs(true),
+      45_000 + 210_000 + 60_000 + 30_000,
     );
 
-    // 1. Insufficient host-admission buffer refuses BEFORE stopping container.
+    // 1. Pre-attach read-only checkPublishingActivation and activatePublishing both
+    //    refuse BEFORE stopping container or persisting intent when buffer is short.
     await h.writeAdmission(h.getNow() + fullBuffer - 5_000);
+    await assert.rejects(
+      h.firstService.checkPublishingActivation!(h.selection),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_host_admission_buffer_insufficient",
+    );
     await assert.rejects(
       h.firstService.activatePublishing!(h.selection, activationDigest),
       (err: unknown) =>
@@ -1151,10 +1307,37 @@ test(
       { code: "ENOENT" },
     );
 
-    // 2. Concurrent calls share one in-flight activation restart (1 stop, 1 start)
-    //    and wait through slow 503 startup before confirming /api/capabilities.
+    // 2. Mutation-boundary stop fence: admission starts adequate, then slips below
+    //    fullBuffer right before Docker container stop spawns -> 0 stops issued.
+    const boundaryExpiresAt = h.getNow() + fullBuffer + 10_000;
+    await h.writeAdmission(boundaryExpiresAt);
+    let nowReads = 0;
+    // Advance clock once the pre-intent check has passed so stopForRestart's
+    // mutation-boundary assertCurrent catches the shortfall before docker stop.
+    h.setOnNowRead(() => {
+      nowReads++;
+      if (nowReads === 8) {
+        h.setNow(boundaryExpiresAt - fullBuffer + 1_000);
+      }
+    });
+    await assert.rejects(
+      h.firstService.activatePublishing!(h.selection, activationDigest),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "web2_host_admission_buffer_insufficient",
+    );
+    h.setOnNowRead(undefined);
+    assert.equal(
+      (await h.docker.readState()).stopCount,
+      0,
+      "mutation-boundary fence must abort before docker container stop runs",
+    );
+
+    // 3. Concurrent calls share one in-flight activation restart (1 stop, 1 start)
+    //    and wait through slow 503 boot + false-to-true capability warmup.
     await h.writeAdmission(h.getNow() + 3_600_000);
     h.setBootFailures(2);
+    h.setCapabilityWarmupFalse(2);
     const st = await h.docker.readState();
     await h.docker.writeState({ ...st, stopDelayMs: 300 });
     const [obsA, obsB] = await Promise.all([
@@ -1167,45 +1350,82 @@ test(
     assert.equal(afterFirst.stopCount, 1, "concurrent calls issue exactly 1 stop");
     assert.equal(afterFirst.startCount, 1, "concurrent calls issue exactly 1 start");
     assert.notEqual(afterFirst.startedAt, h.initialStartedAt);
-    const intentStat = await lstat(
-      join(h.planDir, "web2-publishing-activation-restart.json"),
+    const appliedStat = await lstat(
+      join(h.planDir, "web2-publishing-activation-applied.json"),
     );
-    assert.equal(intentStat.mode & 0o777, 0o600);
+    assert.equal(appliedStat.mode & 0o777, 0o600);
+    await assert.rejects(
+      lstat(join(h.planDir, "web2-publishing-activation-restart.json")),
+      { code: "ENOENT" },
+      "completed restart intent is cleared after durable applied receipt",
+    );
 
-    // Shut down the first service process (stops fake-caddy) to simulate an
-    // interrupted Wizard process restart while container keeps running.
-    await h.firstService.shutdownService();
-
-    // 3. Interrupted process restart recovery — Case A: container already
-    //    advanced StartedAt -> fresh service observes readiness + capabilities
-    //    without issuing a second stop or start.
-    const resumedAfterAdvance = await h.openService();
-    services.push(resumedAfterAdvance);
-    const obsResumed = await resumedAfterAdvance.activatePublishing!(
+    // 4. Exact activation reconciliation — Case A (already-applied exact digest):
+    //    Re-activating the exact same activationDigest while the recorded
+    //    container (id + StartedAt) is still running issues 0 stops and 0 starts.
+    const obsRepeat = await h.firstService.activatePublishing!(
       h.selection,
       activationDigest,
     );
-    assert.equal(obsResumed.state, "running");
-    const afterResumeAdvance = await h.docker.readState();
-    assert.equal(afterResumeAdvance.stopCount, 1, "no second stop after advance");
-    assert.equal(afterResumeAdvance.startCount, 1, "no second start after advance");
+    assert.equal(obsRepeat.state, "running");
+    const afterRepeat = await h.docker.readState();
+    assert.equal(afterRepeat.stopCount, 1, "no unnecessary stop on already-applied exact activation");
+    assert.equal(afterRepeat.startCount, 1, "no unnecessary start on already-applied exact activation");
 
-    // 4. Capabilities remain inactive on a new activation digest -> fails closed.
+    // 5. Exact activation reconciliation — Case B (new managed-profile generation
+    //    digest v2 while /api/capabilities STILL returns true/true from v1):
+    //    Even with a persisted v2 intent and unchanged StartedAt, true/true alone
+    //    cannot skip the controlled restart!
     const activationDigestV2 = hashText("signed-publishing-activation-v2");
-    h.setActivateOnStart(false);
-    h.setCapabilities({ upload: true, publication: false });
-    await h.docker.writeState({ ...afterResumeAdvance, stopDelayMs: 0 });
-    await assert.rejects(
-      resumedAfterAdvance.activatePublishing!(h.selection, activationDigestV2),
-      (err: unknown) =>
-        err instanceof CommunityError &&
-        err.code === "web2_publishing_capabilities_inactive",
+    await writeFile(
+      join(h.planDir, "web2-publishing-activation-restart.json"),
+      canonical({
+        schema: "pirate.web2-publishing-activation-restart/1",
+        planId: h.selection.planId,
+        planDigest: h.selection.planDigest,
+        activationDigest: activationDigestV2,
+        containers: [
+          {
+            key: "application",
+            id: afterRepeat.containerId,
+            running: true,
+            startedAt: afterRepeat.startedAt,
+          },
+        ],
+      }) + "\n",
+      { mode: 0o600 },
     );
-    await resumedAfterAdvance.shutdownService();
+    await h.docker.writeState({ ...afterRepeat, stopDelayMs: 0 });
+    // Capabilities are ALREADY returning upload:true, publication:true from v1!
+    const obsV2 = await h.firstService.activatePublishing!(
+      h.selection,
+      activationDigestV2,
+    );
+    assert.equal(obsV2.state, "running");
+    const afterV2 = await h.docker.readState();
+    assert.equal(
+      afterV2.stopCount,
+      2,
+      "new activation digest with unchanged StartedAt must restart even when prior capabilities are true",
+    );
+    assert.equal(afterV2.startCount, 2);
+    assert.notEqual(afterV2.startedAt, afterRepeat.startedAt);
+    const appliedV2 = JSON.parse(
+      await readFile(
+        join(h.planDir, "web2-publishing-activation-applied.json"),
+        "utf8",
+      ),
+    ) as { activationDigest: string; containers: Array<{ startedAt: string }> };
+    assert.equal(appliedV2.activationDigest, activationDigestV2);
+    assert.equal(appliedV2.containers[0]!.startedAt, afterV2.startedAt);
 
-    // 5. Interrupted process restart recovery — Case B: container stopped mid-restart.
-    //    Refuses start if remaining admission < startBuffer; starts once without
-    //    a second stop once admission is sufficient.
+    // Shut down first service to test real foreground startup recovery.
+    await h.firstService.shutdownService();
+
+    // 6. Real foreground startPairedOperator(beforeListen: () => resumeOriginal())
+    //    after a crash between activation stop and start:
+    //    (a) insufficient admission -> 0 starts, paired startup refuses;
+    //    (b) adequate admission -> 1 start, 0 stops, readiness + capabilities verified.
     const activationDigestV3 = hashText("signed-publishing-activation-v3");
     const curState = await h.docker.readState();
     await writeFile(
@@ -1227,48 +1447,90 @@ test(
       { mode: 0o600 },
     );
     await h.docker.writeState({ ...curState, running: false, pid: 0 });
-    const stopsBeforeStoppedRecovery = curState.stopCount;
-    const startsBeforeStoppedRecovery = curState.startCount;
+    const stopsBeforeCrash = curState.stopCount;
+    const startsBeforeCrash = curState.startCount;
 
-    const resumedStopped = await h.openService();
-    services.push(resumedStopped);
+    const nonceDir = join(h.root, "pairing-nonces");
+    await mkdir(nonceDir, { recursive: true, mode: 0o700 });
+    const openPairedWithResume = async (
+      opened: Awaited<ReturnType<typeof h.openService>>,
+    ) =>
+      startPairedOperator({
+        installationId: h.installationId,
+        frontPort: await availablePort(),
+        innerPort: await availablePort(),
+        pairingSecret: randomBytes(32),
+        setup: "linux-web2",
+        pairingNonceDirectory: nonceDir,
+        assertHeld: () => opened.lease.assertHeld(),
+        beforeListen: async () => {
+          await opened.service.resumeOriginal();
+        },
+        createRuntime: async () => {
+          const server = createHttpServer((_req, res) => {
+            res.writeHead(200).end("ok");
+          });
+          return {
+            server,
+            async listen(port) {
+              server.listen(port, "127.0.0.1");
+              await once(server, "listening");
+            },
+            close: () =>
+              server.listening
+                ? new Promise<void>((resolve, reject) => {
+                    server.closeAllConnections();
+                    server.close((e) => (e ? reject(e) : resolve()));
+                  })
+                : Promise.resolve(),
+          };
+        },
+      });
+
+    // (a) Insufficient start-only admission buffer during foreground resumeOriginal().
+    const resumeShort = await h.openService();
+    services.push(resumeShort.service);
     await h.writeAdmission(h.getNow() + startBuffer - 5_000);
     await assert.rejects(
-      resumedStopped.activatePublishing!(h.selection, activationDigestV3),
+      openPairedWithResume(resumeShort),
       (err: unknown) =>
         err instanceof CommunityError &&
         err.code === "web2_host_admission_buffer_insufficient",
     );
     assert.equal(
       (await h.docker.readState()).startCount,
-      startsBeforeStoppedRecovery,
-      "refused start when start buffer insufficient",
+      startsBeforeCrash,
+      "foreground resumeOriginal must see 0 starts when start-only buffer is insufficient",
     );
+    await resumeShort.service.shutdownService();
 
+    // (b) Adequate start-only admission buffer -> starts once and verifies readiness.
+    const resumeOk = await h.openService();
+    services.push(resumeOk.service);
     await h.writeAdmission(h.getNow() + 3_600_000);
     h.setActivateOnStart(true);
-    const obsRecovered = await resumedStopped.activatePublishing!(
-      h.selection,
-      activationDigestV3,
-    );
-    assert.equal(obsRecovered.state, "running");
-    const afterStoppedRecovery = await h.docker.readState();
+    const paired = await openPairedWithResume(resumeOk);
+    t.after(() => paired.close().catch(() => {}));
+    const afterForegroundResume = await h.docker.readState();
     assert.equal(
-      afterStoppedRecovery.stopCount,
-      stopsBeforeStoppedRecovery,
-      "no second stop when recovering stopped container",
+      afterForegroundResume.stopCount,
+      stopsBeforeCrash,
+      "foreground resumeOriginal issues 0 stops for already-stopped container",
     );
     assert.equal(
-      afterStoppedRecovery.startCount,
-      startsBeforeStoppedRecovery + 1,
-      "started stopped container once",
+      afterForegroundResume.startCount,
+      startsBeforeCrash + 1,
+      "foreground resumeOriginal starts stopped container once",
+    );
+    await assert.rejects(
+      lstat(join(h.planDir, "web2-publishing-activation-restart.json")),
+      { code: "ENOENT" },
     );
 
-    // 6. Ambiguous container state (Restarting or mismatched ID) fails closed
-    //    with zero additional stops or starts.
-    await h.docker.writeState({ ...afterStoppedRecovery, restarting: true });
+    // 7. Ambiguous container state (Restarting) fails closed with 0 stops / 0 starts.
+    await h.docker.writeState({ ...afterForegroundResume, restarting: true });
     await assert.rejects(
-      resumedStopped.activatePublishing!(
+      resumeOk.service.activatePublishing!(
         h.selection,
         hashText("signed-publishing-activation-v4"),
       ),
@@ -1277,36 +1539,54 @@ test(
         err.code === "web2_publishing_activation_state_ambiguous",
     );
     const finalState = await h.docker.readState();
-    assert.equal(finalState.stopCount, afterStoppedRecovery.stopCount);
-    assert.equal(finalState.startCount, afterStoppedRecovery.startCount);
+    assert.equal(finalState.stopCount, afterForegroundResume.stopCount);
+    assert.equal(finalState.startCount, afterForegroundResume.startCount);
+
+    // 8. Pre-install legitimate path (no web2-start-intent.json): checkPublishingActivation
+    //    and activatePublishing succeed without touching Docker.
+    await h.docker.writeState({ ...finalState, restarting: false });
+    await rm(join(h.planDir, "web2-start-intent.json"));
+    await h.writeAdmission(h.getNow() + 30_000); // short admission doesn't block pre-install
+    await resumeOk.service.checkPublishingActivation!(h.selection);
+    assert.equal((await h.docker.readState()).stopCount, finalState.stopCount);
   },
 );
 
 test(
-  "Wizard HTTP flow keeps attachment pending on capability failure and lets a reloaded tab observe in-flight activation without a second restart",
+  "Wizard HTTP flow checks admission pre-attach, retains grant on post-attach short admission or capability failure, and lets reloaded tabs observe without a second restart",
   { timeout: 120_000 },
   async () => {
-    let calls = 0;
-    let releaseSecondCall: (() => void) | undefined;
-    let enteredSecondCall: (() => void) | undefined;
-    const secondEntered = new Promise<void>((resolve) => {
-      enteredSecondCall = resolve;
+    let preCheckShouldFail = true;
+    let activateCalls = 0;
+    let releaseLastCall: (() => void) | undefined;
+    let enteredLastCall: (() => void) | undefined;
+    const lastEntered = new Promise<void>((resolve) => {
+      enteredLastCall = resolve;
     });
-    const secondGate = new Promise<void>((resolve) => {
-      releaseSecondCall = resolve;
+    const lastGate = new Promise<void>((resolve) => {
+      releaseLastCall = resolve;
     });
 
     const f = await hostedWizardFixture({
       publishing: true,
       scriptedInstallation: true,
+      checkPublishingActivation: async () => {
+        if (preCheckShouldFail) {
+          throw new CommunityError("web2_host_admission_buffer_insufficient", 409);
+        }
+      },
       activatePublishing: async (selection, digest) => {
         assert.ok(digest.length > 0);
-        calls++;
-        if (calls === 1) {
+        activateCalls++;
+        if (activateCalls === 1) {
+          // Time ran short AFTER managed grant attach succeeded.
+          throw new CommunityError("web2_host_admission_buffer_insufficient", 409);
+        }
+        if (activateCalls === 2) {
           throw new CommunityError("web2_publishing_capabilities_inactive", 503);
         }
-        enteredSecondCall?.();
-        await secondGate;
+        enteredLastCall?.();
+        await lastGate;
         return {
           ...selection,
           installationId: "wizard-host-fixture",
@@ -1340,45 +1620,85 @@ test(
       });
       assert.equal(view.publishing?.authorized, true);
       assert.equal(view.publishing?.attached, false);
+      assert.equal(view.publishing?.grantAttached, false);
 
-      // First attach writes activation, restarts, and fails capability check ->
-      // attachment stays unconfirmed (attached: false, pending: true).
-      const failed = await f.post("publishing-attach", {});
-      assert.equal(failed.status, 503);
-      assert.equal(failed.body.code, "web2_publishing_capabilities_inactive");
-      const afterFail = await f.state();
-      assert.equal(afterFail.publishing?.attached, false);
-      assert.equal(afterFail.publishing?.pending, true);
-      assert.equal(calls, 1);
+      // 1. Pre-attach admission check refuses BEFORE calling managed grant attach.
+      const preBlocked = await f.post("publishing-attach", {});
+      assert.equal(preBlocked.status, 409);
+      assert.equal(preBlocked.body.code, "web2_host_admission_buffer_insufficient");
+      assert.doesNotMatch(
+        String(preBlocked.body.error),
+        /renew host admission/i,
+        "must not instruct operator to run nonexistent admission renewal",
+      );
+      assert.equal(f.attachmentEffects(), 0, "no managed grant attach before admission check passes");
+      assert.equal(activateCalls, 0);
+      const afterPreBlock = await f.state();
+      assert.equal(afterPreBlock.publishing?.grantAttached, false);
+      assert.equal(afterPreBlock.publishing?.attached, false);
+      assert.equal(afterPreBlock.publishing?.pending, false);
 
-      // Reconcile enters slow restart + capability wait.
+      // 2. Time runs short AFTER managed grant attach succeeded -> grant is retained
+      //    and accurate partial-completion code/copy is returned.
+      preCheckShouldFail = false;
+      const postShort = await f.post("publishing-attach", {});
+      assert.equal(postShort.status, 409);
+      assert.equal(postShort.body.code, "web2_publishing_attached_admission_insufficient");
+      assert.match(String(postShort.body.error), /attached and retained/i);
+      assert.doesNotMatch(String(postShort.body.error), /renew host admission/i);
+      assert.equal(f.attachmentEffects(), 1, "managed grant attached once");
+      assert.equal(activateCalls, 1);
+
+      // Retained grant survives Wizard restart.
+      await f.restart();
+      const afterRestart = await f.state();
+      assert.equal(afterRestart.publishing?.grantAttached, true);
+      assert.equal(afterRestart.publishing?.activationPending, true);
+      assert.equal(afterRestart.publishing?.attached, false);
+      assert.equal(afterRestart.publishing?.pending, true);
+
+      // 3. Reconcile hits capability failure -> grant stays retained, no second grant attach.
+      const capFail = await f.post("publishing-reconcile", {});
+      assert.equal(capFail.status, 503);
+      assert.equal(capFail.body.code, "web2_publishing_capabilities_inactive");
+      assert.equal(f.attachmentEffects(), 1);
+      assert.equal(activateCalls, 2);
+      const afterCapFail = await f.state();
+      assert.equal(afterCapFail.publishing?.grantAttached, true);
+      assert.equal(afterCapFail.publishing?.activationPending, true);
+      assert.equal(afterCapFail.publishing?.attached, false);
+      assert.equal(afterCapFail.publishing?.pending, true);
+
+      // 4. Reconcile enters slow restart + capability wait; reload observes without
+      //    a second restart and duplicate POST is rejected.
       const inFlight = f.post("publishing-reconcile", {});
-      await secondEntered;
+      await lastEntered;
 
-      // Simulated browser reload while activation is in flight:
-      // GET /api/web2/state reports busy: true, publishing.pending: true, attached: false.
       const reloaded = await f.state();
       assert.equal(reloaded.busy, true);
+      assert.equal(reloaded.publishing?.grantAttached, true);
+      assert.equal(reloaded.publishing?.activationPending, true);
       assert.equal(reloaded.publishing?.pending, true);
       assert.equal(reloaded.publishing?.attached, false);
 
-      // A duplicate POST while in flight is rejected without issuing a second restart.
       const duplicate = await f.post("publishing-reconcile", {});
       assert.equal(duplicate.status, 409);
       assert.equal(duplicate.body.code, "web2_revision_changed");
-      assert.equal(calls, 2);
+      assert.equal(activateCalls, 3);
 
-      // Release in-flight restart -> finishes cleanly and state reports attached: true.
-      releaseSecondCall?.();
+      releaseLastCall?.();
       const finished = await inFlight;
       assert.equal(finished.status, 200, JSON.stringify(finished.body));
       const settled = await f.state();
       assert.equal(settled.busy, false);
+      assert.equal(settled.publishing?.grantAttached, true);
+      assert.equal(settled.publishing?.activationPending, false);
       assert.equal(settled.publishing?.attached, true);
       assert.equal(settled.publishing?.pending, false);
-      assert.equal(calls, 2);
+      assert.equal(f.attachmentEffects(), 1, "managed grant attached exactly once total");
+      assert.equal(activateCalls, 3);
     } finally {
-      releaseSecondCall?.();
+      releaseLastCall?.();
       await f.close();
     }
   },

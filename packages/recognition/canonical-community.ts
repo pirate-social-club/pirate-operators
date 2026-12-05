@@ -73,8 +73,6 @@ export interface CanonicalCommunity {
    * across intermediate host/signature checks and exposes verifyFreshAuthority()
    * for the required uncached pre-send recheck. */
   beginAttempt?(observer?: CanonicalAttemptObserver): Promise<CanonicalAttempt>;
-  /** Wrap calls for read-only timing observation without altering read counts. */
-  observeCalls?(observer: CanonicalAttemptObserver): CanonicalCommunity;
   read(jobId: string): Promise<CanonicalSnapshot>;
   source(publication: CanonicalSource): Promise<AcceptedIntent>;
   posting(intent: AcceptedIntent, claimed: unknown): Promise<PostingBinding>;
@@ -157,21 +155,14 @@ export function localCanonicalCommunity(
     };
     const api: CanonicalCommunity = {
       currentConfiguration: readConfiguration,
-      observeCalls(nextObserver) {
-        const timedConfig = async () => {
-          const started = Date.now();
-          try {
-            return await ports.currentConfiguration();
-          } finally {
-            nextObserver.onConfigurationRead?.(Date.now() - started, true);
-          }
-        };
-        return build(timedConfig, nextObserver);
-      },
       async beginAttempt(nextObserver) {
         const started = Date.now();
-        const opening = await ports.currentConfiguration();
-        nextObserver?.onConfigurationRead?.(Date.now() - started, true);
+        let opening: CommunityConfig;
+        try {
+          opening = await ports.currentConfiguration();
+        } finally {
+          nextObserver?.onConfigurationRead?.(Date.now() - started, true);
+        }
         const attemptCommunity = build(
           async () => opening,
           nextObserver,
@@ -182,11 +173,15 @@ export function localCanonicalCommunity(
           community: attemptCommunity,
           async verifyFreshAuthority() {
             const recheckStarted = Date.now();
-            const fresh = await ports.currentConfiguration();
-            nextObserver?.onConfigurationRead?.(
-              Date.now() - recheckStarted,
-              true,
-            );
+            let fresh: CommunityConfig;
+            try {
+              fresh = await ports.currentConfiguration();
+            } finally {
+              nextObserver?.onConfigurationRead?.(
+                Date.now() - recheckStarted,
+                true,
+              );
+            }
             insist(
               canonical(fresh) === canonical(opening),
               "canonical_authority_changed",

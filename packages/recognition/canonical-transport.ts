@@ -248,13 +248,14 @@ export function canonicalCommunityClient(
     };
     return {
       currentConfiguration: currentConfig,
-      observeCalls(nextObserver) {
-        return buildClient({ observer: nextObserver });
-      },
       async beginAttempt(nextObserver) {
         const started = Date.now();
-        const opening = await inputs.currentConfiguration();
-        nextObserver?.onConfigurationRead?.(Date.now() - started, true);
+        let opening: CommunityConfig;
+        try {
+          opening = await inputs.currentConfiguration();
+        } finally {
+          nextObserver?.onConfigurationRead?.(Date.now() - started, true);
+        }
         const community = buildClient({
           openingConfig: opening,
           observer: nextObserver,
@@ -265,11 +266,15 @@ export function canonicalCommunityClient(
           community,
           async verifyFreshAuthority() {
             const recheckStarted = Date.now();
-            const fresh = await inputs.currentConfiguration();
-            nextObserver?.onConfigurationRead?.(
-              Date.now() - recheckStarted,
-              true,
-            );
+            let fresh: CommunityConfig;
+            try {
+              fresh = await inputs.currentConfiguration();
+            } finally {
+              nextObserver?.onConfigurationRead?.(
+                Date.now() - recheckStarted,
+                true,
+              );
+            }
             insist(
               canonical(fresh) === canonical(opening),
               "canonical_authority_changed",

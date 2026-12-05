@@ -147,6 +147,12 @@ export async function createWeb2BootstrapInstallation(
         assert(await binder.retained(),"original_web2_runtime_unavailable");
         return installation.apply(selection);
       }),
+    checkPublishingActivation: (selection) =>
+      exclusive(async () => {
+        assert(installation?.checkPublishingActivation, "original_web2_runtime_unavailable");
+        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        return installation.checkPublishingActivation(selection);
+      }),
     activatePublishing: (selection, activationDigest) => {
       const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
       if (inFlightActivation && inFlightActivation.key === key)
