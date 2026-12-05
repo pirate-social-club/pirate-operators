@@ -293,7 +293,8 @@ export async function catalogCommunityFixture(
     };
     const canonicalPorts = {
       db:community.db,media:community.media,currentConfiguration:current,ownerAuthorization:async()=>ownerAuthorization,posting:ports.posting,
-      authorizeRecognition:async(id:string,request:string)=>{requireOwnerGrantScope(grant,await current());await reserveOwnerBudget(community.db,grant,"recognition_requests",id,request,"1");},
+      authorizeRecognition:async(id:string,request:string)=>{requireOwnerGrantScope(grant,await current());await reserveOwnerBudget(community.db,grant,"recognition_requests",id,request,"1");
+        return {validFrom:grant.validFrom,expiresAt:grant.expiresAt};},
       currentAccount:async(account:string,wallet:string,author:string)=>{
         const row=await community.db.withSession("first-primary").prepare("SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.subject=? AND b.network=6343").bind(account,author,wallet).first();
         insist(row,"owner_account_fence_changed",403);

@@ -17,6 +17,17 @@ export async function atStage<T>(
   }
 }
 
+/** The synchronous form of atStage, for a check that must not yield. */
+export function atStageSync<T>(stage: string, work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (typeof error === "object" && error !== null && !stages.has(error))
+      stages.set(error, stage);
+    throw error;
+  }
+}
+
 export function failedStage(error: unknown): string | null {
   return typeof error === "object" && error !== null
     ? (stages.get(error) ?? null)
