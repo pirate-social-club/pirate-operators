@@ -529,7 +529,12 @@ export class CommunitySongController {
           post.manifest.authorId === draft.authorId,
       );
       if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return { status: "reconciling", submissionId: draft.submissionId };
+        return {
+          status: "reconciling",
+          submissionId: draft.submissionId,
+          resumable: false,
+          reasonCode: null,
+        };
       const proof = await this.http<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
@@ -552,7 +557,12 @@ export class CommunitySongController {
       };
     }
     if (job.phase === "uncertain")
-      return { status: "reconciling", submissionId: draft.submissionId };
+      return {
+        status: "reconciling",
+        submissionId: draft.submissionId,
+        resumable: job.resumable,
+        reasonCode: job.errorCode,
+      };
     if (["held", "failed"].includes(job.phase))
       return {
         status: "processing_failed",

@@ -1,6 +1,13 @@
 export type SongSubmissionView =
   | { readonly status: "editing" }
-  | { readonly status: "reconciling"; readonly submissionId?: string }
+  | {
+      readonly status: "reconciling";
+      readonly submissionId?: string;
+      /** True when the server job paused at an uncertain step and exposes explicit resume recovery. */
+      readonly resumable?: boolean;
+      /** Server-reported reason code when reconciling/paused, if any. */
+      readonly reasonCode?: string | null;
+    }
   | {
       readonly status: "uploading";
       readonly submissionId: string;

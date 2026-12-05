@@ -239,6 +239,11 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: r.publish,
+    resume: (id) => {
+      void r.resume(id).catch(() => {});
+    },
+    resuming: () => r.busy(),
+    resumeError: () => r.error(),
     render: (events) => (
       <CommunitySongComposer
         {...composer}
@@ -274,6 +279,23 @@ function CommunityHostView(
     if (!open) lease.close();
     if (current) props.onOpenChange(open);
   };
+  const showingPostedSong = () => {
+    const id = r.selectedId();
+    return Boolean(
+      id && r.items().some((item) => item.submissionId === id),
+    );
+  };
+  const showFallbackResume = () =>
+    !showingPostedSong() &&
+    r.record()?.job?.phase === "uncertain" &&
+    r.record()?.job?.resumable === true;
+  const showStartAnother = () =>
+    Boolean(
+      r.record()?.job &&
+        ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
+        !r.record()?.pending &&
+        capability().allowed,
+    );
   return (
     <>
       <CommunityPostComposer
@@ -296,23 +318,9 @@ function CommunityHostView(
           if (current) props.onOpenChange(false);
         }}
       />
-      <Show
-        when={
-          (r.record()?.job?.phase === "uncertain" &&
-            r.record()?.job?.resumable) ||
-          (r.record()?.job &&
-            ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-            !r.record()?.pending &&
-            capability().allowed)
-        }
-      >
+      <Show when={showFallbackResume() || showStartAnother()}>
         <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
-          <Show
-            when={
-              r.record()?.job?.phase === "uncertain" &&
-              r.record()?.job?.resumable
-            }
-          >
+          <Show when={showFallbackResume()}>
             <Button
               disabled={r.busy()}
               variant="outline"
@@ -324,16 +332,7 @@ function CommunityHostView(
               Check and resume
             </Button>
           </Show>
-          <Show
-            when={
-              r.record()?.job &&
-              ["held", "failed", "published"].includes(
-                r.record()!.job!.phase,
-              ) &&
-              !r.record()?.pending &&
-              capability().allowed
-            }
-          >
+          <Show when={showStartAnother()}>
             <Button
               disabled={r.busy()}
               variant="outline"
