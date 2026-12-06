@@ -33,18 +33,25 @@ export async function readPinnedManagedCommunity(input: ManagedPublishingRegistr
     nonce: tx.nonce, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
   insist(original.transactionHash === r.registrationOriginal.transactionHash, "managed_registration_original_changed", 409);
-  const observed = await observeWeb2Registration(client, original);
-  insist(observed.status === "consumed", "managed_registration_not_safe", 503);
-  const read = await readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-    maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes);
+  const [observedResult, readResult] = await Promise.allSettled([
+    observeWeb2Registration(client, original),
+    readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes),
+  ]);
+  if (observedResult.status === "rejected") throw observedResult.reason;
+  insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);
+  if (readResult.status === "rejected") throw readResult.reason;
+  const read = readResult.value;
   insist(read.eligibility.status === "available", "managed_canonical_unavailable", 503);
   const c = read.config, s = r.scope;
   insist(c.chainId === 6343 && c.installationId === s.installationId && c.communityId === s.communityId &&
     c.controller === s.controller && c.publisher === s.publisher && c.app.origin === s.origin &&
     c.postsContract === s.postsContract && canonical(c.policies.admission) === canonical(s.policy) &&
     hashJson(c) === r.configurationSha256, "managed_canonical_scope_changed", 409);
-  const code = await client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
-    safe = await client.getBlock({ blockNumber: read.blockNumber });
+  const [code, safe] = await Promise.all([
+    client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
+    client.getBlock({ blockNumber: read.blockNumber }),
+  ]);
   insist(code && keccak256(code) === d.posts.runtimeCodeHash && read.blockNumber >= BigInt(d.posts.deploymentBlock) &&
     safe.hash === read.blockHash && safe.timestamp <= BigInt(Math.floor(Date.now() / 1000)) &&
     BigInt(Math.floor(Date.now() / 1000)) - safe.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);

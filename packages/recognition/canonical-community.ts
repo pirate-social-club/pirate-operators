@@ -101,10 +101,9 @@ export function localCanonicalCommunity(
     observer?: CanonicalAttemptObserver,
     sourceCache?: Map<string, AcceptedIntent>,
   ): CanonicalCommunity => {
-    const wrappedPorts: CanonicalIntentPorts = {
-      ...ports,
-      currentConfiguration: readConfiguration,
-    };
+    const wrappedPorts: CanonicalIntentPorts = Object.create(ports, {
+      currentConfiguration: { value: readConfiguration, enumerable: true },
+    });
     const read = async (jobId: string): Promise<CanonicalSnapshot> => {
       const started = Date.now();
       try {
