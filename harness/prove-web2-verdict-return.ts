@@ -49,7 +49,6 @@ import {
   publicId,
 } from "../packages/community/common.ts";
 import { ensureCommunityIdentity } from "../packages/community/accounts.ts";
-import { catalogPhaseTransitionStatements } from "../packages/community/catalog-phase-transition.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -106,7 +105,13 @@ import {
   createDancePublishedSongProjection,
 } from "../services/dance-song-projection.ts";
 import { Miniflare } from "miniflare";
+import { fileURLToPath } from "node:url";
 import { communityMigrations } from "./package-migrations.ts";
+import {
+  initializeWeb2Schema,
+  selectWeb2PrivateDance,
+  type Web2SchemaPlan,
+} from "../deploy/linux/web2-initialization.ts";
 import {
   migrateOwnerDatabase,
   ownerMigrationLedger,
@@ -709,49 +714,95 @@ test(
     const routineSha256 = await sha256(routineBytes);
 
 
+    const repoRoot = fileURLToPath(new URL("../", import.meta.url));
     const migrationDir = "apps/community-wizard/infra/migrations";
     const availableMigrations = await readdir(
       new URL(`../${migrationDir}/`, import.meta.url),
     );
-    const installedMigrations = communityMigrations(availableMigrations, {
+    const installedProfile = {
       rewards: true,
-      ownerPublishing: false,
-      v4: false,
+      ownerPublishing: true,
+      v4: true,
+      rewardClosure: true,
+      media: true,
+      dance: true,
       privateDance: true,
-    });
+    } as const;
+    const installedMigrations = communityMigrations(
+      availableMigrations,
+      installedProfile,
+    );
     assert.ok(installedMigrations.includes("0022_dance_private_practice.sql"));
     assert.ok(
       installedMigrations.includes("0023_dance_private_verdict_release.sql"),
     );
-    const preOverlayMigrations = installedMigrations.filter(
-      (name) => Number(name.slice(0, 4)) <= 19,
+    const splitMigrations = await exec(
+      "/usr/bin/python3",
+      [
+        "-B",
+        join(repoRoot, "deploy/linux/split-migrations.py"),
+        join(repoRoot, migrationDir),
+        JSON.stringify(installedMigrations),
+      ],
+      { maxBuffer: 2 * 1024 ** 2 },
     );
-    await migrateOwnerDatabase(
-      runtime.db,
-      preOverlayMigrations.map((name) => `${migrationDir}/${name}`),
-    );
-    await runtime.db.batch(
-      catalogPhaseTransitionStatements(
-        runtime.db,
-        await readFile(new URL("../packages/community/catalog-phase-rebuild.sql", import.meta.url), "utf8"),
-      ),
-    );
-    const catalogObligationSql = await readFile(
-      new URL("../packages/community/catalog-obligation.sql", import.meta.url),
-      "utf8",
-    );
-    await runtime.db.batch(
-      catalogObligationSql
-        .replace(/^--.*$/gm, "")
-        .trim()
-        .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => runtime.db.prepare(s)),
-    );
+    const migrationPlan = JSON.parse(splitMigrations.stdout) as Array<{
+      name: string;
+      sha256: string;
+      sql: string;
+      statements: string[];
+    }>;
+    assert.equal(selectWeb2PrivateDance(migrationPlan), true);
     await migrateOwnerDatabase(
       runtime.db,
       installedMigrations.map((name) => `${migrationDir}/${name}`),
+    );
+    const web2OverlayNames = [
+      "packages/community/catalog-phase-rebuild.sql",
+      "packages/community/catalog-obligation.sql",
+      "packages/community/native-business.sql",
+    ];
+    const splitOverlays = await exec(
+      "/usr/bin/python3",
+      [
+        "-B",
+        join(repoRoot, "deploy/linux/split-migrations.py"),
+        repoRoot,
+        JSON.stringify(web2OverlayNames),
+        "web2-first-song/1",
+      ],
+      { maxBuffer: 2 * 1024 ** 2 },
+    );
+    const web2SchemaPlan: Web2SchemaPlan = {
+      schema: "pirate.linux-web2-schema/1",
+      overlays: JSON.parse(splitOverlays.stdout),
+    };
+    const releaseSha256 = createHash("sha256")
+      .update(
+        JSON.stringify({
+          migrations: migrationPlan.map(({ name, sha256 }) => ({ name, sha256 })),
+          overlays: web2SchemaPlan.overlays.map(({ name, sha256 }) => ({ name, sha256 })),
+        }),
+      )
+      .digest("hex");
+    const web2SchemaInit = await initializeWeb2Schema(
+      runtime.db,
+      web2SchemaPlan,
+      releaseSha256,
+      { privateDance: true },
+    );
+    assert.equal(web2SchemaInit.alreadyInitialized, false);
+    const web2SchemaRerun = await initializeWeb2Schema(
+      runtime.db,
+      web2SchemaPlan,
+      releaseSha256,
+      { privateDance: true },
+    );
+    assert.equal(web2SchemaRerun.alreadyInitialized, true);
+    assert.equal(web2SchemaRerun.manifestSha256, web2SchemaInit.manifestSha256);
+    assert.deepEqual(
+      (await runtime.db.prepare("PRAGMA foreign_key_check").all()).results,
+      [],
     );
     const migrationLedger = await ownerMigrationLedger(runtime.db);
     assert.equal(migrationLedger.length, installedMigrations.length);
@@ -1906,11 +1957,15 @@ test(
     const receiptPayload = {
       schema: "pirate.web2-verdict-return-proof/1",
       scope:
-        "local 390px verdict-and-return branch-integration proof on feat/dance-publication-journal-v2 using packaged privateDance migrations (through 0023_dance_private_verdict_release.sql); local-only simulated verdict publisher explicitly opted in; no live chain, funds, provider, or deployment",
+        "local 390px verdict-and-return branch-integration proof on feat/dance-publication-journal-v2 using the contiguous Linux Web2 privateDance migration plan (0001..0019, 0022, 0023) applied before all three Web2 overlays via initializeWeb2Schema; local-only simulated verdict publisher explicitly opted in; no live chain, funds, provider, or deployment",
       installedMigrations: {
-        profile: { rewards: true, ownerPublishing: false, v4: false, privateDance: true },
+        profile: installedProfile,
         migrations: installedMigrations,
+        web2Overlays: web2OverlayNames,
+        appliedBeforeOverlays: true,
         setupSchemaVersion: 23,
+        web2SchemaManifestSha256: web2SchemaInit.manifestSha256,
+        web2SchemaRerunVerified: web2SchemaRerun.alreadyInitialized,
         alchemyLedgerSha256: hashJson(migrationLedger),
       },
       acrWriterUsed: false,

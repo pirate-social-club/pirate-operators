@@ -10,7 +10,8 @@
 -- Apply catalog-obligation.sql only after this batch commits successfully.
 CREATE TABLE catalog_phase_schema_guard (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-  valid INTEGER NOT NULL CONSTRAINT catalog_phase_schema_refusal CHECK(valid = 1)
+  valid INTEGER NOT NULL CONSTRAINT catalog_phase_schema_refusal CHECK(valid = 1),
+  private_dance INTEGER NOT NULL DEFAULT 0 CHECK(private_dance IN (0,1))
 );
 -- catalog-phase-statement
 -- Attest the sole protected FK-free runtime object before FK introspection.
@@ -29,6 +30,8 @@ SELECT 1, CASE WHEN NOT EXISTS (
   SELECT type,name,tbl_name,sql FROM actual_runtime_metadata
   EXCEPT SELECT type,name,tbl_name,CAST(sql AS BLOB) FROM expected_runtime_metadata
 ) THEN 1 ELSE 0 END;
+-- catalog-phase-statement
+UPDATE catalog_phase_schema_guard SET private_dance=0 WHERE singleton=1;
 -- catalog-phase-statement
 -- Exact selected migration SQL bytes, including CHECK/default/collation text.
 -- BLOB equality deliberately refuses even a semantically equivalent rewrite.
@@ -190,6 +193,71 @@ expected_trigger(type, name, tbl_name, sql) AS (
  BEGIN INSERT INTO learning_authority_dirty(account_id,updated_at) VALUES(NEW.account_id,0)
  ON CONFLICT(account_id) DO UPDATE SET updated_at=0,version=version+1; END')
 ),
+expected_private_dance_trigger(type, name, tbl_name, sql) AS (
+  VALUES
+    ('trigger', 'dance_host_account_delete_generation', 'dance_host_accounts', 'CREATE TRIGGER dance_host_account_delete_generation AFTER DELETE ON dance_host_accounts
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=OLD.community_id; END'),
+    ('trigger', 'dance_host_account_insert_generation', 'dance_host_accounts', 'CREATE TRIGGER dance_host_account_insert_generation AFTER INSERT ON dance_host_accounts
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=NEW.community_id; END'),
+    ('trigger', 'dance_host_account_revision', 'dance_host_accounts', 'CREATE TRIGGER dance_host_account_revision BEFORE UPDATE ON dance_host_accounts
+ WHEN NEW.community_id IS NOT OLD.community_id OR NEW.account_id IS NOT OLD.account_id OR NEW.revision!=OLD.revision+1
+ BEGIN SELECT RAISE(ABORT,''dance_host_revision''); END'),
+    ('trigger', 'dance_host_account_update_generation', 'dance_host_accounts', 'CREATE TRIGGER dance_host_account_update_generation AFTER UPDATE ON dance_host_accounts
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=NEW.community_id; END'),
+    ('trigger', 'dance_host_context_no_delete', 'dance_host_context', 'CREATE TRIGGER dance_host_context_no_delete BEFORE DELETE ON dance_host_context
+ BEGIN SELECT RAISE(ABORT,''dance_host_context_retained''); END'),
+    ('trigger', 'dance_host_context_no_replace', 'dance_host_context', 'CREATE TRIGGER dance_host_context_no_replace BEFORE INSERT ON dance_host_context
+ WHEN EXISTS(SELECT 1 FROM dance_host_context WHERE community_id=NEW.community_id)
+ BEGIN SELECT RAISE(ABORT,''dance_host_context_retained''); END'),
+    ('trigger', 'dance_host_context_revision', 'dance_host_context', 'CREATE TRIGGER dance_host_context_revision BEFORE UPDATE ON dance_host_context
+ WHEN NEW.community_id IS NOT OLD.community_id OR NEW.revision!=OLD.revision+1
+ BEGIN SELECT RAISE(ABORT,''dance_host_revision''); END'),
+    ('trigger', 'dance_host_probe_immutable_delete', 'dance_host_audio_probes', 'CREATE TRIGGER dance_host_probe_immutable_delete BEFORE DELETE ON dance_host_audio_probes
+ BEGIN SELECT RAISE(ABORT,''dance_host_probe_immutable''); END'),
+    ('trigger', 'dance_host_probe_immutable_update', 'dance_host_audio_probes', 'CREATE TRIGGER dance_host_probe_immutable_update BEFORE UPDATE ON dance_host_audio_probes
+ BEGIN SELECT RAISE(ABORT,''dance_host_probe_immutable''); END'),
+    ('trigger', 'dance_host_probe_no_replace', 'dance_host_audio_probes', 'CREATE TRIGGER dance_host_probe_no_replace BEFORE INSERT ON dance_host_audio_probes
+ WHEN EXISTS(SELECT 1 FROM dance_host_audio_probes WHERE community_id=NEW.community_id
+   AND audio_sha256=NEW.audio_sha256 AND evidence_sha256=NEW.evidence_sha256)
+ BEGIN SELECT RAISE(ABORT,''dance_host_probe_immutable''); END'),
+    ('trigger', 'dance_host_selection_delete_generation', 'dance_host_selections', 'CREATE TRIGGER dance_host_selection_delete_generation AFTER DELETE ON dance_host_selections
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=OLD.community_id; END'),
+    ('trigger', 'dance_host_selection_insert_generation', 'dance_host_selections', 'CREATE TRIGGER dance_host_selection_insert_generation AFTER INSERT ON dance_host_selections
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=NEW.community_id; END'),
+    ('trigger', 'dance_host_selection_revision', 'dance_host_selections', 'CREATE TRIGGER dance_host_selection_revision BEFORE UPDATE ON dance_host_selections
+ WHEN NEW.community_id IS NOT OLD.community_id OR NEW.song_key IS NOT OLD.song_key
+ OR NEW.reference_id IS NOT OLD.reference_id OR NEW.offer_id IS NOT OLD.offer_id OR NEW.revision!=OLD.revision+1
+ BEGIN SELECT RAISE(ABORT,''dance_host_revision''); END'),
+    ('trigger', 'dance_host_selection_update_generation', 'dance_host_selections', 'CREATE TRIGGER dance_host_selection_update_generation AFTER UPDATE ON dance_host_selections
+ BEGIN UPDATE dance_host_context SET revision=revision+1 WHERE community_id=NEW.community_id; END'),
+    ('trigger', 'dance_host_song_key_immutable_delete', 'dance_host_song_keys', 'CREATE TRIGGER dance_host_song_key_immutable_delete BEFORE DELETE ON dance_host_song_keys
+ BEGIN SELECT RAISE(ABORT,''dance_host_song_key_immutable''); END'),
+    ('trigger', 'dance_host_song_key_immutable_update', 'dance_host_song_keys', 'CREATE TRIGGER dance_host_song_key_immutable_update BEFORE UPDATE ON dance_host_song_keys
+ BEGIN SELECT RAISE(ABORT,''dance_host_song_key_immutable''); END'),
+    ('trigger', 'dance_host_song_key_no_replace', 'dance_host_song_keys', 'CREATE TRIGGER dance_host_song_key_no_replace BEFORE INSERT ON dance_host_song_keys
+ WHEN EXISTS(SELECT 1 FROM dance_host_song_keys WHERE community_id=NEW.community_id
+   AND (song_key=NEW.song_key OR post_id=NEW.post_id))
+ BEGIN SELECT RAISE(ABORT,''dance_host_song_key_immutable''); END'),
+    ('trigger', 'dance_source3_request_no_delete', 'dance_source3_requests', 'CREATE TRIGGER dance_source3_request_no_delete BEFORE DELETE ON dance_source3_requests
+ BEGIN SELECT RAISE(ABORT,''dance_source3_original_retained''); END'),
+    ('trigger', 'dance_source3_request_no_replace', 'dance_source3_requests', 'CREATE TRIGGER dance_source3_request_no_replace BEFORE INSERT ON dance_source3_requests
+ WHEN EXISTS(SELECT 1 FROM dance_source3_requests WHERE
+ (community_id=NEW.community_id AND account_id=NEW.account_id AND request_id=NEW.request_id)
+ OR capture_id=NEW.capture_id)
+ BEGIN SELECT RAISE(ABORT,''dance_source3_original_retained''); END'),
+    ('trigger', 'dance_source3_request_no_update', 'dance_source3_requests', 'CREATE TRIGGER dance_source3_request_no_update BEFORE UPDATE ON dance_source3_requests
+ BEGIN SELECT RAISE(ABORT,''dance_source3_original_retained''); END')
+),
+selected_private_dance_trigger AS (
+  SELECT type, name, tbl_name, CAST(sql AS BLOB) AS sql
+  FROM expected_private_dance_trigger
+  WHERE (SELECT private_dance FROM catalog_phase_schema_guard WHERE singleton=1)=1
+),
+allowed_trigger AS (
+  SELECT type, name, tbl_name, CAST(sql AS BLOB) AS sql FROM expected_trigger
+  UNION ALL
+  SELECT type, name, tbl_name, sql FROM selected_private_dance_trigger
+),
 actual_executable AS (
   SELECT type, name, tbl_name, CAST(sql AS BLOB) AS sql
   FROM main.sqlite_schema WHERE type IN ('trigger', 'view')
@@ -224,7 +292,11 @@ SET valid = CASE WHEN
   )
   AND NOT EXISTS (
     SELECT type, name, tbl_name, sql FROM actual_executable
-    EXCEPT SELECT type, name, tbl_name, CAST(sql AS BLOB) FROM expected_trigger
+    EXCEPT SELECT type, name, tbl_name, sql FROM allowed_trigger
+  )
+  AND NOT EXISTS (
+    SELECT type, name, tbl_name, sql FROM selected_private_dance_trigger
+    EXCEPT SELECT type, name, tbl_name, sql FROM actual_executable
   )
   AND NOT EXISTS (
     SELECT * FROM actual_incoming EXCEPT SELECT * FROM expected_incoming

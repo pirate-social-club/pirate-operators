@@ -1,6 +1,6 @@
 import {initializeNativeOriginal} from "../../packages/community/native-business-binding.ts";
 import {initializeWeb2NativeOriginal} from "../../packages/community/web2-native-business-binding.ts";
-import {initializeWeb2Schema} from "./web2-initialization.ts";
+import {initializeWeb2Schema, selectWeb2PrivateDance} from "./web2-initialization.ts";
 /** Private one-shot bootstrap. No user-facing listener or caller-supplied SQL. */
 export default {
   async fetch(request, env) {
@@ -33,9 +33,11 @@ export default {
     }
     if (!env.NATIVE_APPLICATION_ORIGINAL_JSON) throw new Error('Native original binding missing');
     const web2 = JSON.parse(env.NATIVE_APPLICATION_ORIGINAL_JSON).schema === "pirate.web2-native-application-original/1";
+    const privateDance = selectWeb2PrivateDance(plan.migrations);
+    if (privateDance && !web2) throw new Error('Private Dance requires the native Web2 schema');
     if (web2) {
       if (!plan.web2Schema) throw new Error('Explicit fresh Web2 schema plan missing');
-      await initializeWeb2Schema(env.DB, plan.web2Schema, plan.releaseSha256);
+      await initializeWeb2Schema(env.DB, plan.web2Schema, plan.releaseSha256, { privateDance });
       await initializeWeb2NativeOriginal(env.DB, env.NATIVE_APPLICATION_ORIGINAL_JSON);
     } else {
       if (plan.web2Schema) throw new Error('Web2 schema cannot alter historical profile');
