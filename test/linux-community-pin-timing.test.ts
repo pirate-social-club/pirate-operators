@@ -815,4 +815,146 @@ test("pre-add and closing authority/grant/attachment fences refuse before any Fi
       e.code === "community_authority_changed",
   );
   assert.equal(h.getAdds(), 1, "reconcile closing drift never sends a second add");
+
+  // 6. Authority changes before closing fence on execute replay (200 without beforePurchase) -> 403 community_authority_changed
+  h.setOnPinnerConfigRead(undefined);
+  h.setActiveConfig(structuredClone(h.baseConfig));
+  h.reset();
+  h.setOnPinnerConfigRead((idx) => {
+    if (idx === 2) {
+      h.setActiveConfig({ ...h.baseConfig, configurationRevision: 2 });
+    }
+  });
+  await assert.rejects(
+    managedRequest(
+      h.client,
+      "/v1/owner-releases/pin",
+      "release_pin",
+      { context: h.input.context, role: "audio" },
+    ),
+    (e: unknown) =>
+      e instanceof CommunityError &&
+      e.status === 403 &&
+      e.code === "community_authority_changed",
+  );
+  assert.equal(h.getAdds(), 1, "execute replay closing drift never sends a second add");
+});
+
+test("N1 regression: 200 replay with multiple intermediate config reads still enforces closing authority fence via explicit beforePurchaseCompleted flag", { timeout: 60000 }, async (t) => {
+  const h = await communityPinHarness();
+  t.after(() => h.dispose());
+
+  let active = structuredClone(h.baseConfig);
+  let configReads = 0;
+  let driftOnRead = 0;
+  const replayTimings: CommunityPinTimingEvent[] = [];
+
+  const stubService = communityReleaseService({
+    installationId: h.attachment.selection.scope.hostInstallationId,
+    deployment: {
+      schema: "pirate.community-deployment/2",
+      name: "PinTiming",
+      origin: h.baseConfig.app.origin,
+      planId: "pin-timing-plan",
+      rpcUrl: "https://carrot.megaeth.com/rpc",
+      ipfsGateways: ["https://gateway.pinata.cloud", "https://ipfs.filebase.io"],
+      managedOrigin: "https://managed.example",
+      postingPeriod: "pin-timing",
+      freshness: { maxSafeBlockAgeSeconds: "180" },
+      posts: {
+        chainId: 6343,
+        address: h.baseConfig.postsContract,
+        runtimeCodeHash: hashText("posts"),
+        deploymentBlock: "1",
+      },
+      directoryProfile: {
+        schema: "pirate.web2-directory/3",
+        chainId: 6343,
+        directory: h.baseConfig.directory,
+        directoryCodeHash: hashText("code"),
+        directoryAbiSha256: hashText("abi"),
+        sourceCommit: "96d2658d173f38e777d8660e8b3bef4451368580",
+        deploymentBlock: "1",
+        communityKey: h.baseConfig.communityKey,
+        communityId: h.baseConfig.communityId,
+        installationId: h.baseConfig.installationId,
+      },
+    } as never,
+    currentAttachment: async () => h.attachment,
+    managedGrant: {
+      reconcile: async (d) => ({
+        selectionDigest: d,
+        grantDigest: h.attachment.selection.grant.sha256,
+        admissionReference: h.attachment.selection.admissionReference,
+        state: "attached",
+      }),
+    },
+    currentConfiguration: async () => {
+      configReads++;
+      if (driftOnRead > 0 && configReads === driftOnRead) {
+        active = { ...h.baseConfig, configurationRevision: 2 };
+      }
+      return structuredClone(active);
+    },
+    source: {
+      signer: h.client.publisher,
+      chain: {
+        client: {} as PublicClient,
+        posts: {
+          address: h.baseConfig.postsContract,
+          runtimeCodeHash: hashText("posts"),
+          deploymentBlock: 1n,
+        },
+        ipfs: async () => new Response("unused", { status: 404 }),
+      },
+    },
+    onTiming: (e) => replayTimings.push(e),
+    pins: {
+      pin: async () => ({ state: "absent" }),
+      journal: async () => null,
+      close: async () => {},
+      // Simulates a 200 replay that reads serviceCurrentConfiguration twice
+      // (bringing configReads to 2 before returning) WITHOUT invoking beforePurchase.
+      async release(_req, authority) {
+        const first = await authority.currentConfiguration(authority.pairings[0]!);
+        const second = await authority.currentConfiguration(authority.pairings[0]!);
+        assert.equal(first.communityId, second.communityId);
+        return Response.json({ state: "confirmed", replay: true }, { status: 200 });
+      },
+    },
+  });
+
+  // Case 1: Authority drifts on the 3rd (closing) read. The old configReads < 2
+  // proxy would have skipped the closing read and returned 200; the explicit
+  // beforePurchaseCompleted flag must run the closing read and reject 403.
+  configReads = 0;
+  driftOnRead = 3;
+  active = structuredClone(h.baseConfig);
+  const drifted = await stubService(
+    new Request(h.baseConfig.app.origin + "/v1/owner-releases/pin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+  );
+  assert.equal(drifted.status, 403);
+  assert.deepEqual(await drifted.json(), { error: "community_authority_changed" });
+  assert.equal(configReads, 3, "opening + intermediate + closing fence must all run on 200 replay");
+  assert.equal(replayTimings.at(-1)?.outcome, "error");
+  assert.equal(replayTimings.at(-1)?.code, "community_authority_changed");
+
+  // Case 2: Authority stays stable across opening, intermediate, and closing reads -> 200 OK.
+  configReads = 0;
+  driftOnRead = 0;
+  active = structuredClone(h.baseConfig);
+  const stable = await stubService(
+    new Request(h.baseConfig.app.origin + "/v1/owner-releases/pin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+  );
+  assert.equal(stable.status, 200);
+  assert.equal(configReads, 3);
+  assert.equal(replayTimings.at(-1)?.outcome, "ok");
 });

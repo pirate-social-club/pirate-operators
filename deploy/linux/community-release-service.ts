@@ -174,6 +174,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
             currentConfiguration: scopedConfiguration,
           }
         : undefined;
+      let beforePurchaseCompleted = false;
       const beforePurchase = async () => {
         const t0 = Date.now();
         try {
@@ -204,6 +205,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
             undefined,
             freshOwnerVerification,
           );
+          beforePurchaseCompleted = true;
         } finally {
           beforePurchaseMs += Date.now() - t0;
         }
@@ -262,12 +264,12 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
       );
       releaseMs = Date.now() - releaseStarted;
       // Bracket non-confirmed responses (absent reconcile or pending) and
-      // already-confirmed journal replies that did not run beforePurchase with a
-      // live closing authority check without hiding a freshly committed pin.
+      // already-confirmed journal replies that did not complete beforePurchase
+      // with a live closing authority check without hiding a freshly committed pin.
       if (
         response.status === 404 ||
         response.status === 202 ||
-        (response.status === 200 && configReads < 2)
+        (response.status === 200 && !beforePurchaseCompleted)
       ) {
         const closing = await readFreshConfiguration();
         insist(
