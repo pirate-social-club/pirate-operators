@@ -209,6 +209,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
     props.initialSelectedId,
   );
   let returnFocus: HTMLButtonElement | undefined;
+  let sheetFocusTarget: HTMLDivElement | undefined;
 
   createEffect(
     () => props.initialSelectedId,
@@ -429,7 +430,16 @@ export function YourSongsPage(props: YourSongsPageProps) {
         <ModalContent
           mobileSide="bottom"
           hideCloseButtonOnMobile
-          class="gap-0 border-border-soft bg-background px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:w-[min(100%-2rem,440px)] md:rounded-lg md:border-border-soft md:bg-card md:p-6"
+          class="gap-0 border-border-soft bg-background px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:w-[min(100%-2rem,440px)] md:rounded-xl md:border-border md:bg-background md:p-6"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            const target =
+              sheetFocusTarget ??
+              (event.currentTarget instanceof HTMLElement
+                ? event.currentTarget
+                : null);
+            target?.focus({ preventScroll: true });
+          }}
           onCloseAutoFocus={(event) => {
             if (returnFocus?.isConnected) {
               event.preventDefault();
@@ -448,7 +458,13 @@ export function YourSongsPage(props: YourSongsPageProps) {
                 song().weekDays?.length === 7 ? song().weekDays! : undefined;
               const activities = () => songActivities(song());
               return (
-                <div class="flex flex-col">
+                <div
+                  ref={(el: HTMLDivElement) => {
+                    sheetFocusTarget = el;
+                  }}
+                  tabindex={-1}
+                  class="flex flex-col outline-none"
+                >
                   <div
                     aria-hidden="true"
                     class="mx-auto mb-3 h-1.5 w-12 rounded-full bg-border md:hidden"

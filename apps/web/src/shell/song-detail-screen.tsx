@@ -262,6 +262,7 @@ function CommentComposerBar(props: {
  */
 export function SongDetailScreen(props: SongDetailScreenProps) {
   const [earnOpen, setEarnOpen] = createSignal(false);
+  let earnSheetFocusTarget: HTMLDivElement | undefined;
   const communityHref = () => props.communityHref ?? "/#/";
   const state = () =>
     props.loading
@@ -279,6 +280,13 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
   const hasFooterBar = () => Boolean(props.commentComposer);
   const hasDivider = () =>
     Boolean(props.comments?.length || props.commentComposer);
+  const headerMenuActions = () =>
+    props.post &&
+    !props.loading &&
+    !props.post.authorHandle?.trim() &&
+    props.menuActions?.length
+      ? props.menuActions
+      : undefined;
 
   return (
     <div class="w-full md:px-8">
@@ -299,6 +307,17 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           titleActionAriaLabel={`Open ${props.communityName}`}
           titleAvatarFallback={props.communityName}
           titleAvatarSeed={props.communityName}
+          trailingAction={
+            <Show when={headerMenuActions()}>
+              {(actions) => (
+                <ContentOverflowMenu
+                  inline
+                  label="Post options"
+                  actions={actions()}
+                />
+              )}
+            </Show>
+          }
         />
         <div
           class="hidden h-14 items-center gap-2 md:flex"
@@ -339,6 +358,17 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
               {props.communityName}
             </span>
           </a>
+          <Show when={headerMenuActions()}>
+            {(actions) => (
+              <div class="ml-auto flex shrink-0 items-center">
+                <ContentOverflowMenu
+                  inline
+                  label="Post options"
+                  actions={actions()}
+                />
+              </div>
+            )}
+          </Show>
         </div>
 
         <Show
@@ -414,20 +444,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     data-community-post={song().id}
                     lang={props.language}
                   >
-                    <Show
-                      when={authorHandle()}
-                      fallback={
-                        <Show when={props.menuActions?.length}>
-                          <div class="flex items-center justify-end">
-                            <ContentOverflowMenu
-                              inline
-                              label="Post options"
-                              actions={props.menuActions}
-                            />
-                          </div>
-                        </Show>
-                      }
-                    >
+                    <Show when={authorHandle()}>
                       {(handle) => (
                         <div class="flex items-center gap-2">
                           <CommunityAvatar
@@ -700,8 +717,23 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           mobileSide="bottom"
           hideCloseButtonOnMobile
           class="gap-0 border-border-soft bg-background px-5 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:w-[min(100%-2rem,544px)] md:rounded-xl md:border-border md:bg-background md:p-6"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            const target =
+              earnSheetFocusTarget ??
+              (event.currentTarget instanceof HTMLElement
+                ? event.currentTarget
+                : null);
+            target?.focus({ preventScroll: true });
+          }}
         >
-          <div class="flex flex-col">
+          <div
+            ref={(el: HTMLDivElement) => {
+              earnSheetFocusTarget = el;
+            }}
+            tabindex={-1}
+            class="flex flex-col outline-none"
+          >
             <div
               aria-hidden="true"
               class="mx-auto mb-3 h-1.5 w-12 rounded-full bg-border md:hidden"
