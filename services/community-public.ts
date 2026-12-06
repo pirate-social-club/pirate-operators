@@ -16,10 +16,14 @@ import {
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
 import type { PostsProfile } from "../packages/community/post-chain.ts";
+import { postsIndexProfile } from "./community-registration-block.ts";
 
 export interface PublicReadPorts {
   client: PublicClient;
   profile: PostsProfile;
+  /** Authenticated block where this community registered revision 1. Only
+   * queried when chain_scan_state has no persisted cursor yet. */
+  registrationBlock?: () => Promise<bigint | undefined>;
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
@@ -36,10 +40,25 @@ export async function publicSongs(
       ? await ports.configurationHistory()
       : [config]),
   ];
+  let indexProfile = ports.profile;
+  if (ports.registrationBlock) {
+    const existingCursor = await db
+      .prepare(
+        "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
+      )
+      .bind(6343, ports.profile.address)
+      .first<{ next_block: string }>();
+    if (!existingCursor) {
+      indexProfile = postsIndexProfile(
+        ports.profile,
+        await ports.registrationBlock(),
+      );
+    }
+  }
   const scan = await syncPublicPosts(
     db,
     ports.client,
-    ports.profile,
+    indexProfile,
     history,
     config,
     ports.transport,

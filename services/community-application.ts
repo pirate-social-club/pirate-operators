@@ -89,6 +89,7 @@ import {
   publicSongResource,
   type PublicReadPorts,
 } from "./community-public.ts";
+import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -244,6 +245,11 @@ function dependencies(
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
   // Each deployment version selects its own closed authenticated reader.
+  let web2Registration: {
+    profile: ReturnType<typeof parseWeb2ProfileDocument>;
+    through: bigint;
+    evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
+  } | undefined;
   const readHistory=async():Promise<CommunityConfig[]>=>{
     if (isWeb2Deployment(deployment)) {
       const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
@@ -251,6 +257,11 @@ function dependencies(
       const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,cache:configurationBytes,origin:deployment.origin})
         : await readWeb2Community(client,profile,policy,transport,configurationBytes);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
+      web2Registration = {
+        profile,
+        through: read.blockNumber,
+        evidence: read.configurationEvidence,
+      };
       return [...read.history];
     }
     const directory = {...deployment.directoryProfile, deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock)};
@@ -258,6 +269,25 @@ function dependencies(
   };
   let history:Promise<CommunityConfig[]>|undefined;
   const configurationHistory=()=>history??=timing.measure("configuration",readHistory);
+  let registrationBlockPromise: Promise<bigint> | undefined;
+  const registrationBlock = () =>
+    (registrationBlockPromise ??= timing.measure("registration_block", async () => {
+      await configurationHistory();
+      if (isWeb2Deployment(deployment)) {
+        insist(web2Registration, "community_authority_unavailable", 503);
+        return authenticatedRegistrationBlock({
+          client,
+          profile: web2Registration.profile,
+          through: web2Registration.through,
+          currentEvidence: web2Registration.evidence,
+        });
+      }
+      const directory = {
+        ...deployment.directoryProfile,
+        deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+      };
+      return authenticatedRegistrationBlock({ client, profile: directory });
+    }));
   return {
     deployment,
     freshConfiguration:async()=> (await readHistory()).at(-1)!,
@@ -269,6 +299,7 @@ function dependencies(
       client,
       transport,
       profile: publicPostsProfile(deployment),
+      registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
       manifestAvailable: async (hash) => !!(await publicResultManifest(hash)),
@@ -1521,37 +1552,42 @@ export async function communityQueue(
 ) {
   const deployment=provided?.deployment??deploymentProfile(env);
   const ports = provided ?? dependencies(env);
-  let config = await (isWeb2Deployment(deployment) ? freshAuthority(ports,deployment)() : ports.configuration());
-  insist(
-    config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin,
-    "community_configuration_changed",
-    503,
-  );
+  const web2 = isWeb2Deployment(deployment);
+  let config: CommunityConfig | undefined;
+  if (!web2) {
+    config = await ports.configuration();
+    insist(
+      config.communityId === deployment.directoryProfile.communityId &&
+        config.app.origin === deployment.origin,
+      "community_configuration_changed",
+      503,
+    );
+  }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
   for (const message of batch.messages) {
     try {
       const job = message.body;
-      if (isWeb2Deployment(deployment)) {
+      if (web2) {
         config = await freshAuthority(ports,deployment)();
         insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
           config.app.origin === deployment.origin, "community_configuration_changed", 503);
         publication = undefined;
       }
+      const activeConfig = config!;
       if (job.kind === "community-media/1") {
-        insist(!isWeb2Deployment(deployment), "feature_unavailable", 503);
-        privateDance ??= await ports.privateDance?.(config);
+        insist(!web2, "feature_unavailable", 503);
+        privateDance ??= await ports.privateDance?.(activeConfig);
         insist(
-          privateDance && privateDance.communityId === config.communityId,
+          privateDance && privateDance.communityId === activeConfig.communityId,
           "media_processor_unavailable",
           503,
         );
         await privateDance.process(job);
       } else {
         publication ??=
-          ports.releaseRuntime?.(config) ??
-          firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+          ports.releaseRuntime?.(activeConfig) ??
+          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
         await runCommunityJob(publication, env.JOBS, job.jobId);
       }
       message.ack();

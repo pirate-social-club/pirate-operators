@@ -803,7 +803,21 @@ export async function inspectCommunityIngress(
     );
     if (attemptObservation) {
       req.once("socket", (socket) => {
-        socket.once("secureConnect", () => { attemptObservation.tlsEstablished = true; });
+        const tlsSocket = socket as typeof socket & {
+          encrypted?: boolean;
+          authorized?: boolean;
+        };
+        if (tlsSocket.encrypted && tlsSocket.authorized && !socket.connecting) {
+          attemptObservation.tlsEstablished = true;
+          return;
+        }
+        const onSecureConnect = () => {
+          attemptObservation.tlsEstablished = true;
+        };
+        socket.once("secureConnect", onSecureConnect);
+        req.once("close", () => {
+          socket.removeListener("secureConnect", onSecureConnect);
+        });
       });
     }
     req.once("error", reject);

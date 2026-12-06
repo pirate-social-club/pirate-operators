@@ -18,6 +18,30 @@ export interface PublicationWakeQueue {
     options?: QueueSendOptions,
   ): Promise<unknown>;
 }
+
+/**
+ * Determine the follow-up queue wake delay (in seconds) after one job step:
+ * - Advancing to a new publication step hands off immediately (0s) instead of
+ *   idling 15s between consecutive completed phases.
+ * - Staying on the same step or waiting on expected async catalog progress
+ *   (`uncertain` + `catalog_pending`) re-polls on a bounded 15s interval so
+ *   jobs do not stall for the 60s maintenance cron.
+ * - Non-catalog uncertain failures and terminal phases return null.
+ */
+export function nextJobWakeDelay(
+  previousPhase: string,
+  nextPhase: string,
+  errorCode: string | null,
+): number | null {
+  if (isPublicationStep(nextPhase)) {
+    return nextPhase !== previousPhase ? 0 : 15;
+  }
+  if (nextPhase === "uncertain" && errorCode === "catalog_pending") {
+    return 15;
+  }
+  return null;
+}
+
 export async function runCommunityJob(
   ports: FirstSongDriverPorts,
   jobs: PublicationWakeQueue,
@@ -25,6 +49,7 @@ export async function runCommunityJob(
 ) {
   insist(/^[A-Za-z0-9:_-]{1,128}$/.test(id), "invalid_job_identity", 400);
   const saved = await loadJob(ports.db, id);
+  let activePhase = saved.phase;
   if (saved.phase === "uncertain") {
     const owner = await ports.db
       .prepare("SELECT account_id FROM media_submissions WHERE submission_id=?")
@@ -33,12 +58,27 @@ export async function runCommunityJob(
     insist(owner, "publication_owner_unavailable", 503);
     await resumeFirstSongAdmission(ports, id);
     await resumeUncertainJob(ports.db, id, owner.account_id);
+    activePhase = (await loadJob(ports.db, id)).phase;
   }
   const phase = await Effect.runPromise(
-    publicationStep(ports.db, id, firstSongDriver(ports),ports.clock),
+    publicationStep(ports.db, id, firstSongDriver(ports), ports.clock),
   );
-  if (isPublicationStep(phase))
-    await jobs.send({ jobId: id }, { delaySeconds: 15 });
+  let errorCode: string | null = null;
+  if (phase === "uncertain") {
+    const row = await ports.db
+      .withSession("first-primary")
+      .prepare("SELECT error_code FROM publication_jobs WHERE job_id=?")
+      .bind(id)
+      .first<{ error_code: string | null }>();
+    errorCode = row?.error_code ?? null;
+  }
+  const delaySeconds = nextJobWakeDelay(activePhase, phase, errorCode);
+  if (delaySeconds !== null) {
+    await jobs.send(
+      { jobId: id },
+      delaySeconds > 0 ? { delaySeconds } : undefined,
+    );
+  }
   return phase;
 }
 export async function recoverCommunityJobs(
