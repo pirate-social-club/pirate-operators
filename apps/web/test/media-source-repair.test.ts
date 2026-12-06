@@ -303,6 +303,7 @@ test(
         song: record.song,
         startSample: 48000,
         durationSamples: 480000,
+        publicConsent: false,
       }),
     );
     assert.deepEqual(order, ["POST", "DELETE"]);
@@ -435,6 +436,7 @@ for (const authStatus of [401, 403])
           song: record.song,
           startSample: 48000,
           durationSamples: 480000,
+          publicConsent: false,
         }),
       );
       assert.equal(attempt, 2);

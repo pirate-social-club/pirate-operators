@@ -37,6 +37,8 @@ export class MediaHttpError extends Error {
 }
 export function mediaErrorText(code: string) {
   const messages: Record<string, string> = {
+    derivative_video_blocked:
+      "This song’s owner doesn’t allow videos to be posted to it.",
     media_public_posting_not_permitted:
       "Public video posting is not enabled for this account.",
     media_processor_unavailable:
@@ -77,14 +79,18 @@ export function mediaClient(
   csrf: () => string,
   transport: typeof fetch = fetch,
 ): MediaClient {
-  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async function call<T>(
+    path: string,
+    init: RequestInit = {},
+    credentials: RequestCredentials = "same-origin",
+  ): Promise<T> {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
       headers.set("x-csrf-token", csrf());
     const response = await transport(path, {
       ...init,
       headers,
-      credentials: "same-origin",
+      credentials,
     });
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
@@ -128,6 +134,10 @@ export function mediaClient(
     feed: (cursor) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+        {},
+        // The feed is the public signed-out readback. Never spend or depend on
+        // the author's session to decide whether media is publicly posted.
+        "omit",
       ),
     capability: (songKey, songRevision) =>
       call(

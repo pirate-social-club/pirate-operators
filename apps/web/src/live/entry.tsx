@@ -22,6 +22,7 @@ import {
   CommunityPendingSongs,
   type CommunityHostContext,
 } from "../media/community-host.tsx";
+import { PublicVideoFeedSection } from "../media/public-video-feed-section.tsx";
 import { createCommunityComposerScope } from "../media/community-composer-scope.ts";
 import { LearningPageMount } from "./learning-pages.tsx";
 import { DancePageMount } from "./dance-pages.tsx";
@@ -98,6 +99,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
+    [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [composerInitialVideo, setComposerInitialVideo] = createSignal<{
+      readonly song: { readonly postId: string; readonly communityId: string };
+      readonly danceIntent: "new_choreography";
+    } | undefined>(),
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
     [busy, setBusy] = createSignal(false),
@@ -134,6 +140,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     subscribe: danceAuthority.subscribe,
   };
   function invalidateDance() {
+    setComposerInitialVideo(undefined);
     if (danceAuthority.clear()) setDanceRevision(value => value + 1);
   }
   // Signal writes commit after their setter returns. Publish from the settled
@@ -201,6 +208,24 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     setView(appView(location.hash)); setFragment(location.hash);
     setDancing(danceRoute(next));
+  }
+  function openNewDanceComposer(postId: string) {
+    const config = boot();
+    if (!config || !session() || settling() || walletPage || !capabilities()?.publicVideo) return;
+    setComposerInitialVideo({
+      song: { postId, communityId: config.communityId },
+      danceIntent: "new_choreography",
+    });
+    setDancing({ kind: "none" });
+    actionOwner.clear();
+    pauseFeed();
+    setStudying(null); setSinging(null); setStudyLesson(undefined); setOpening(false);
+    const next = withoutActivity(new URL(location.href));
+    next.hash = "#/publish";
+    history.pushState(null, "", next);
+    lastLocation = location.href;
+    setFragment(location.hash);
+    setView("publish");
   }
   function closeDance() {
     const marker = history.state?.pirateDance;
@@ -336,8 +361,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     const wasMemberRoute = fragment() === "#/join";
     memberClosing = false;
-    if (view() === "publish") composerRuntime.viewClosed();
-    setView(appView(location.hash));
+    const nextView = appView(location.hash);
+    if (view() === "publish" && nextView !== "publish") {
+      setComposerInitialVideo(undefined);
+      composerRuntime.viewClosed();
+    }
+    setView(nextView);
     setFragment(location.hash);
     actionOwner.clear();
     setStudying(null);
@@ -446,6 +475,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       document.title = `${community.name} · Pirate`;
       setCapabilities(caps);
       setFeed(posts);
+      if (caps.publicVideo) setVideoFeedVersion((value) => value + 1);
       if (!walletPage) syncActivity(posts, caps);
       // Reward offers are optional. Study must never wait for them.
       if (session() && caps.rewards && !walletPage) void loadRewardOffers();
@@ -862,7 +892,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       busy={busy() || settling()}
       canSignIn={capabilities()?.signIn === true}
       accountSeed={session()?.mossAddress}
-      composing={view() === "publish" && !!session() && session()?.publisher === true}
+      composing={
+        view() === "publish" &&
+        !!session() &&
+        (session()?.publisher === true || capabilities()?.publicVideo === true)
+      }
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported()}><ChooseHandle
@@ -904,6 +938,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         session={danceSession}
         capability={selectedDanceCapability(capabilities(), boot()?.communityId ?? "")}
         loading={!boot() || !capabilities()}
+        onCreateDance={capabilities()?.publicVideo ? openNewDanceComposer : undefined}
+        onOpenQueue={() => openDance({ kind: "queue" })}
         onBack={closeDance}
         onSignIn={() => void run(signIn)}
         onReview={review => openDance({ kind: "review", reviewId: review.reviewId })}
@@ -1051,6 +1087,23 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 communityMembership: shellMembership(),
+                ...(capabilities()?.publicVideo &&
+                props.integrations?.publicPosting === undefined
+                  ? {
+                      publicPosting: "allowed" as const,
+                      publicComposer: () => null,
+                    }
+                  : {}),
+                ...(capabilities()?.publicVideo &&
+                props.integrations?.publicFeed === undefined
+                  ? {
+                      publicFeed: () => (
+                        <PublicVideoFeedSection
+                          refreshKey={videoFeedVersion()}
+                        />
+                      ),
+                    }
+                  : {}),
               }}
               context={featureContext}
               onNavigate={(href) =>
@@ -1114,8 +1167,17 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                         }
                       : null
                   }
+                  videoEnabled={capabilities()?.publicVideo === true}
+                  initialVideo={composerInitialVideo()}
+                  onMediaPosted={() => {
+                    setComposerInitialVideo(undefined);
+                    setVideoFeedVersion((value) => value + 1);
+                  }}
                   onOpenChange={(open) => {
-                    if (!open) location.assign("/#/");
+                    if (!open) {
+                      setComposerInitialVideo(undefined);
+                      location.assign("/#/");
+                    }
                   }}
                 />
               )}

@@ -1,23 +1,21 @@
-import type { PublishedMediaSong } from "../../../../packages/community-media/contracts.ts";
-import { PUBLIC_POSTING_UNDECIDED } from "../../../../packages/community-media/contracts.ts";
+import type {
+  CanonicalVideoSongFacts,
+  PublishedMediaSong,
+} from "../../../../packages/community-media/contracts.ts";
 import type { MediaClient } from "./client.ts";
 import type { MediaAttemptStorage } from "./media-attempt.ts";
 import type { VideoComposerPorts } from "./video-flow.ts";
 import type { CommunityOwner } from "./community-contracts.ts";
 import { fileHash, SONG_BYTES } from "./community-contracts.ts";
-import type { CommunityHttp } from "./community-http.ts";
+import { CommunityPortError, jsonWrite, type CommunityHttp } from "./community-http.ts";
 import { ServiceRefusal } from "./reference/src/service-refusal.ts";
 import type { SongSourceReader } from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
-import type { SongIntervalPreflight } from "./reference/src/features/posts/video-submission/song-reference.ts";
+import type {
+  SongIntervalPreflight,
+  SongIntervalPreflightResponse,
+} from "./reference/src/features/posts/video-submission/song-reference.ts";
 
-/** Required missing producer contract, not an implemented endpoint or an
- * inferred relation between a Post revision and a song/audio revision. */
-export interface CanonicalVideoSongFacts extends PublishedMediaSong {
-  version: "pirate.community-video-song-facts/1";
-  postId: string;
-  postRevision: number;
-  audioRevision: number;
-}
+export type { CanonicalVideoSongFacts, PublishedMediaSong };
 interface Proof {
   schema: string;
   transactionHash: string;
@@ -75,10 +73,14 @@ export function createCommunityVideoPorts(options: {
     return { proof: result, audio: audio[0], song: post[0] };
   };
   const facts = async (postId: string, signal?: AbortSignal) => {
-    if (!options.canonicalFacts)
-      throw new Error("Server-probed canonical song timing is unavailable.");
     const published = await proof(postId, signal),
-      value = await options.canonicalFacts(postId, signal);
+      value = options.canonicalFacts
+        ? await options.canonicalFacts(postId, signal)
+        : await http<CanonicalVideoSongFacts>(
+            `/api/media/songs/${postId}`,
+            {},
+            signal,
+          );
     if (
       value.version !== "pirate.community-video-song-facts/1" ||
       value.communityId !== owner.communityId ||
@@ -132,10 +134,7 @@ export function createCommunityVideoPorts(options: {
       },
       songPreflight: async (request, signal) => {
         owner.assert();
-        if (
-          request.path.communityId !== owner.communityId ||
-          !PUBLIC_POSTING_UNDECIDED.allowed
-        )
+        if (request.path.communityId !== owner.communityId)
           throw new ServiceRefusal(
             403,
             "media_public_posting_not_permitted",
@@ -147,18 +146,32 @@ export function createCommunityVideoPorts(options: {
             song.songKey,
             song.songRevision,
           );
-        if (!capability.publicPosting.allowed)
+        if (!capability.publicPosting.allowed) {
+          const blocked =
+            capability.publicPosting.reason === "derivative_video_blocked";
           throw new ServiceRefusal(
             403,
-            "media_public_posting_not_permitted",
+            blocked
+              ? "derivative_video_blocked"
+              : "media_public_posting_not_permitted",
             false,
-            { reason_code: "capability_unavailable" },
+            {
+              reason_code: blocked
+                ? "derivative_video_blocked"
+                : "capability_unavailable",
+            },
           );
+        }
         const interval = request.body.interval;
+        const minSamples =
+          (request.body as { dance_intent?: unknown }).dance_intent ===
+          "new_choreography"
+            ? 6 * 48000
+            : 3 * 48000;
         if (
           interval &&
           (interval.clip_start_samples < 0 ||
-            interval.clip_duration_samples < 3 * 48000 ||
+            interval.clip_duration_samples < minSamples ||
             interval.clip_duration_samples > 15 * 48000 ||
             interval.clip_start_samples + interval.clip_duration_samples >
               song.durationSamples)
@@ -166,11 +179,29 @@ export function createCommunityVideoPorts(options: {
           throw new ServiceRefusal(400, "invalid_interval", false, {
             reason_code: "invalid_interval",
           });
-        if (!options.preflight)
-          throw new ServiceRefusal(503, "media_preflight_unavailable", false, {
-            reason_code: "capability_unavailable",
-          });
-        const answer = await options.preflight(request, signal);
+        let answer: SongIntervalPreflightResponse;
+        if (options.preflight) {
+          answer = await options.preflight(request, signal);
+        } else {
+          try {
+            answer = await http<SongIntervalPreflightResponse>(
+              `/api/media/songs/${request.body.song_post_id}/preflight`,
+              jsonWrite(request.body),
+              signal,
+            );
+          } catch (error) {
+            if (error instanceof CommunityPortError) {
+              if (error.code === "derivative_video_blocked")
+                throw new ServiceRefusal(403, "derivative_video_blocked", false, {
+                  reason_code: "derivative_video_blocked",
+                });
+              throw new ServiceRefusal(error.status, error.code, false, {
+                reason_code: "capability_unavailable",
+              });
+            }
+            throw error;
+          }
+        }
         if (
           answer.song_post_id !== song.postId ||
           (answer.state === "ready" &&

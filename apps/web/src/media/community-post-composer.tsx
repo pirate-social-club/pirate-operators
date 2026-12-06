@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type {
   MediaCapability,
+  MediaDanceIntent,
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 import type { MediaClient } from "./client.ts";
@@ -65,7 +66,11 @@ export interface CommunityPostComposerProps {
   readonly onMediaReady?: (media: ReadyMedia) => void;
   readonly onTextPublished?: (href: string) => void;
   readonly onCloseRefused?: () => void;
-  readonly initialMode?: "text" | "song";
+  readonly initialMode?: "text" | "song" | "video";
+  readonly initialVideo?: {
+    readonly song?: { readonly postId: string; readonly communityId?: string };
+    readonly danceIntent?: MediaDanceIntent;
+  };
   readonly initialSongSubmissionId?: string;
   readonly draftVersion?: number;
   /** Captured host generation, including changes before reactive cleanup. */
@@ -103,6 +108,8 @@ export function CommunityPostComposer(props: CommunityPostComposerProps) {
           props.accountId,
           props.community.id,
           props.draftVersion ?? 0,
+          props.initialMode ?? "text",
+          props.initialVideo ?? null,
         ])
       }
       keyed
@@ -301,6 +308,7 @@ function CommunityVideoSession(
     communityId: props.community.id,
     client: props.client,
     ports: props.video,
+    danceIntent: props.initialVideo?.danceIntent,
     onExit: props.onExit,
     onMediaReady: props.onMediaReady,
   });
@@ -311,6 +319,7 @@ function CommunityVideoSession(
       onExit={props.onExit}
       songReader={props.video.songReader}
       songPicker={props.video.songPicker}
+      initialSong={props.initialVideo?.song}
       createGuideAudio={props.video.device?.createGuideAudio}
     />
   );

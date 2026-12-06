@@ -1,6 +1,10 @@
 export type VideoCaptureFailure =
   | "capability_unavailable"
   | "camera_denied"
+  /** The device has no camera or microphone that meets the request. */
+  | "camera_missing"
+  /** The camera exists but would not start, often because another app holds it. */
+  | "camera_unavailable"
   | "orientation_lost"
   | "encoder_failed"
   | "invalid_media"
@@ -13,6 +17,22 @@ export class VideoCaptureError extends Error {
     this.reason = reason;
     this.name = "VideoCaptureError";
   }
+}
+
+/** Names a failed getUserMedia by what the dancer can do about it. Reads the
+ * name off any object: a DOMException from another realm is not always an
+ * instance of this realm's Error. The browser's own text is never kept as the
+ * message, because it differs per browser and is never translated. */
+export function cameraFailure(error: unknown): VideoCaptureError {
+  const name =
+    typeof error === "object" && error !== null && "name" in error
+      ? String(error.name)
+      : "";
+  if (name === "NotAllowedError" || name === "SecurityError")
+    return new VideoCaptureError("camera_denied", "Camera or microphone access is off.");
+  if (name === "NotFoundError" || name === "OverconstrainedError")
+    return new VideoCaptureError("camera_missing", "No camera or microphone found.");
+  return new VideoCaptureError("camera_unavailable", "The camera couldn’t start.");
 }
 
 /** What is wrong with a chosen or recorded video, in words a person can act

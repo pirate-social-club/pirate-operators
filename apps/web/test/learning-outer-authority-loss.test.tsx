@@ -623,7 +623,7 @@ function karaoke(api: ReturnType<typeof http>) {
       api.finished();
       await press(node, "Start karaoke");
       await vi.waitFor(() => expect(node.textContent).toContain("Great work!"));
-      expect(node.textContent).toContain("Publication status: pending.");
+      expect(node.textContent).toContain("Your result is saved but not published yet.");
       expect(actions).not.toBeNull();
     },
   };
@@ -634,7 +634,7 @@ function karaokeMasked(app: ReturnType<typeof karaoke>) {
   expect(app.node.textContent).not.toContain("Private scored line");
   expect(app.node.querySelector("audio")).toBeNull();
   expect(
-    app.node.querySelector('[aria-label="Result publication"]'),
+    app.node.querySelector("[data-karaoke-publication]"),
   ).toBeNull();
   expect(app.action()).toBeNull();
 }
@@ -736,7 +736,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   api.fail("attempt", json({ error: "temporary_outage" }, 503));
   await press(app.node, "Check again");
   await vi.waitFor(() =>
-    expect(app.node.textContent).toContain("Couldn't check publication."),
+    expect(app.node.textContent).toContain("Couldn't check right now."),
   );
   expect(app.node.textContent).toContain("Great work!");
   expect(app.action()).not.toBeNull();
@@ -744,7 +744,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   await press(app.node, "Check again");
   await vi.waitFor(() =>
     expect(app.node.textContent).not.toContain(
-      "Couldn't check publication.",
+      "Couldn't check right now.",
     ),
   );
   expect(app.node.textContent).toContain("Great work!");
@@ -876,7 +876,7 @@ for (const status of [401, 403])
       app = karaoke(api);
     await app.result();
     expect(app.node.textContent).toContain("Great work!");
-    expect(app.node.textContent).toContain("Publication status: pending.");
+    expect(app.node.textContent).toContain("Your result is saved but not published yet.");
     const oldAction = app.action();
     expect(oldAction).not.toBeNull();
     const queued = holdNextTicketPreflight();

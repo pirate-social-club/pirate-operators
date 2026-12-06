@@ -1,7 +1,6 @@
-import type { DanceCapture } from "./capture.ts";
+import type { AnyDanceReview, DanceCapture } from "./capture.ts";
 import type { JSX } from "@solidjs/web";
 import type { Component } from "solid-js";
-import type { DanceReview } from "../../../../packages/dance/contracts.ts";
 /** Coordinator verifies source3 repair3 exact bytes before supplying this port.
  * No source is copied/imported from a mutable peer worktree. */
 export const DANCE_SURFACE_PINS = Object.freeze({
@@ -59,8 +58,8 @@ export interface DanceMediaUiPort {
     capture: DanceCapture,
   ) => Promise<{ status: "ready"; take: DanceTake } | { status: "canceled" }>;
   takePreview: (take: DanceTake) => JSX.Element;
-  privatePreview: (review: DanceReview) => JSX.Element;
-  referencePreview: (review: DanceReview) => JSX.Element;
+  privatePreview: (review: AnyDanceReview) => JSX.Element;
+  referencePreview: (review: AnyDanceReview) => JSX.Element;
   clearPrivate: () => void;
 }
 export function assertDanceSurfaces(port: DanceMediaUiPort) {

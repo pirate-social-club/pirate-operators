@@ -6,6 +6,7 @@ export default defineConfig({
     "reward-wallet.browser.ts",
     "reward-wallet-owner-parity.browser.ts",
     "reward-wallet-verification.browser.ts",
+    "ui-dialog-focus.browser.ts",
   ],
   workers: 1,
   timeout: 30000,

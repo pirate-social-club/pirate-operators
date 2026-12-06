@@ -1,5 +1,9 @@
 import type {
-  CommunityCapabilities as BaseCommunityCapabilities,
+  CommunityCapabilities,
+  CommunityDanceCapability,
+  CommunityDanceCapabilityV1,
+  CommunityDanceCapabilityV2,
+  CommunityDanceMediaCapability,
   CommunityClientConfig,
   CommunityFeed,
   CommunitySessionView,
@@ -178,27 +182,12 @@ const messages: Record<string, string> = {
 
 /** Required same-origin server projection. Absence is unavailable, never ready.
  * Upstream owns policy/limit selection; no wallet/author implies private access. */
-interface CommunityDanceMediaCapability {
-  version: "pirate.community-media/1";
-  purpose: "private-review";
-  policyVersion: "pirate.dance-private/1";
-  maximumBytes: number;
-}
-export interface CommunityDanceCapabilityV1 {
-  version: "pirate.dance-capability/1";
-  communityId: string;
-  media: CommunityDanceMediaCapability;
-  captureProfile?: never;
-}
-export interface CommunityDanceCapabilityV2 {
-  version: "pirate.dance-capability/2";
-  communityId: string;
-  captureProfile: "private-v2";
-  media: CommunityDanceMediaCapability;
-}
-export type CommunityDanceCapability = CommunityDanceCapabilityV1 | CommunityDanceCapabilityV2;
-export type CommunityCapabilities = BaseCommunityCapabilities & {
-  dance?: CommunityDanceCapability;
+export type {
+  CommunityCapabilities,
+  CommunityDanceCapability,
+  CommunityDanceCapabilityV1,
+  CommunityDanceCapabilityV2,
+  CommunityDanceMediaCapability,
 };
 export function selectedDanceCapability(
   value: CommunityCapabilities | null,

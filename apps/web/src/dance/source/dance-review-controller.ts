@@ -37,7 +37,13 @@ export interface DanceReviewView {
   readonly result: DanceResult;
   readonly receipt: DanceReceipt | null;
 }
-export type DanceReviewIntent = { readonly operation: "submit" | "withdraw" };
+export type DanceReviewIntent =
+  | { readonly operation: "submit"; readonly showPubliclyIfPassed?: boolean }
+  | { readonly operation: "withdraw" }
+  | {
+      readonly operation: "visibility";
+      readonly showPubliclyIfPassed: boolean;
+    };
 export function createDanceReviewController(
   options: DanceSourcePorts & {
     readonly reviewId?: string;
@@ -366,10 +372,10 @@ export function createDanceReviewController(
             !entry.capture
           )
             throw Error("dance_review_closed");
-          if (
+          const isPrivateV2 =
             entry.capture.version === "pirate.dance/2" &&
-            entry.capture.publication.kind === "private"
-          )
+            entry.capture.publication.kind === "private";
+          if (isPrivateV2 && typeof intent.showPubliclyIfPassed !== "boolean")
             throw Error("dance_private_recording_not_public");
           const client = requireCommandPorts(options);
           // The retained/read/access awaits above may outlive the phone view.
@@ -380,6 +386,9 @@ export function createDanceReviewController(
             entry.capture.captureId,
             view.result.media.id,
             verdictDigest(entry.upload.recordingSha256),
+            isPrivateV2
+              ? { showPubliclyIfPassed: intent.showPubliclyIfPassed }
+              : undefined,
           );
           guard();
           assertCommandTarget(command, options);
@@ -426,6 +435,26 @@ export function createDanceReviewController(
           return { ...current, receipt };
         }
         if (view.result.kind !== "review") throw Error("dance_review_closed");
+        if (intent.operation === "visibility") {
+          if (
+            view.result.state !== "awaiting_review" ||
+            view.result.review.localDenied ||
+            !options.client.updateVisibility
+          )
+            throw Error("publication_choice_closed");
+          const receipt = await options.client.updateVisibility(
+            view.result.review.reviewId,
+            view.result.review.revision,
+            intent.showPubliclyIfPassed,
+            signal,
+          );
+          guard();
+          if (receipt.reviewId !== view.result.review.reviewId)
+            throw Error("dance_review_route_mismatch");
+          const updated = await read(signal);
+          guard();
+          return { ...updated, receipt };
+        }
         const receipt = await options.client.withdraw(
           view.result.review.reviewId,
           view.result.review.revision,

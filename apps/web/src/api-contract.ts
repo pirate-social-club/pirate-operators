@@ -32,10 +32,35 @@ export interface CommunitySessionView {
    * API enforces the owner authorization on every write. */
   publisher: boolean;
 }
+export interface CommunityDanceMediaCapability {
+  version: "pirate.community-media/1";
+  purpose: "private-review";
+  policyVersion: "pirate.dance-private/1";
+  maximumBytes: number;
+}
+export interface CommunityDanceCapabilityV1 {
+  version: "pirate.dance-capability/1";
+  communityId: string;
+  media: CommunityDanceMediaCapability;
+  captureProfile?: never;
+}
+export interface CommunityDanceCapabilityV2 {
+  version: "pirate.dance-capability/2";
+  communityId: string;
+  captureProfile: "private-v2";
+  media: CommunityDanceMediaCapability;
+}
+export type CommunityDanceCapability =
+  | CommunityDanceCapabilityV1
+  | CommunityDanceCapabilityV2;
 export interface CommunityCapabilities {
   /** Explicit false disables membership and naming in the first-song profile.
    * Absence retains the historical membership behavior. */
   membership?: boolean;
+  /** True when the community runtime has an admitted public-video posting policy. */
+  publicVideo?: boolean;
+  /** Present only when an admitted Dance runtime and its host context verify. */
+  dance?: CommunityDanceCapability;
   rewards?: boolean;
   study?: boolean;
   /** Explicit private practice; login supplies no public publication grant. */
