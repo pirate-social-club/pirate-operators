@@ -50,6 +50,7 @@ import {
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
 
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
@@ -69,6 +70,7 @@ export interface Web2BootstrapInputs {
     dist: string;
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
+    speechCredential?: CommunitySpeechCredential;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }

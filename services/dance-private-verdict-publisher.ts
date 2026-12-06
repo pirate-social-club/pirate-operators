@@ -61,6 +61,10 @@ import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import type { DancePrivateReview } from "./dance-private-review.ts";
 import type { RewardDanceV2Proofs } from "./reward-dance-v2-reader.ts";
 
+export {
+  createCanonicalChainVerdictPublisher,
+  type CanonicalChainVerdictPublisherInputs,
+} from "./dance-canonical-verdict-publisher.ts";
 export interface DancePrivateVerdictPublisher {
   readonly mode: "local-simulated-chain/1" | "canonical-chain/1";
   readonly source: DanceSourcePin;

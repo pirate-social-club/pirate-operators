@@ -103,6 +103,9 @@ export function privatePracticeAllows(
     (profile.activities.dance &&
       ["/api/dance", "/api/media"].some((p) => within(path, p))) ||
     (profile.activities.karaoke &&
-      ["/api/karaoke", "/karaoke"].some((p) => within(path, p)))
+      (/^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
+        ["/api/karaoke", "/karaoke", "/api/operator/song-alignment"].some((p) =>
+          within(path, p),
+        )))
   );
 }

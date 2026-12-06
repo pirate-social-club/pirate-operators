@@ -29,6 +29,9 @@ export type Web2Action =
   | "storage-save"
   | "storage-check"
   | "storage-reconcile"
+  | "speech-save"
+  | "speech-check"
+  | "speech-reconcile"
   | "dns-select"
   | "dns-check";
 const actions: readonly string[] = [
@@ -49,6 +52,9 @@ const actions: readonly string[] = [
   "storage-save",
   "storage-check",
   "storage-reconcile",
+  "speech-save",
+  "speech-check",
+  "speech-reconcile",
   "dns-select",
   "dns-check",
 ];
