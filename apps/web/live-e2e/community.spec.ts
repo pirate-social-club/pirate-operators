@@ -79,7 +79,9 @@ test("an existing session can sign out after a reload during a directory outage"
   );
   await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.locator(".live-status")).toHaveText("Signed out.");
+  await expect(
+    page.getByRole("status").filter({ hasText: "Signed out." }),
+  ).toHaveText("Signed out.");
   await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
 });
 
@@ -938,11 +940,11 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await expect(
     page.getByText("No posts in this community yet.", { exact: true }),
   ).toBeVisible();
-  // The 2026-11-21 owner ruling keeps the mobile banner to More only; the
-  // sign-in path runs through the footer profile tab to the account page.
+  // A signed-out visitor on a phone can find Sign in right on the first screen
+  // and also through the footer profile tab; no private composer mounts.
   await expect(
-    page.getByRole("button", { name: "Sign in", exact: true }),
-  ).toHaveCount(0);
+    page.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })
     .first()
@@ -1003,11 +1005,16 @@ for (const policy of ["same-origin", "strict-origin"]) {
       "data-referrer",
       policy === "same-origin" ? "" : origin + "/",
     );
-    if (policy === "strict-origin")
-      await expect(page.locator(".live-status")).toHaveText(
-        "MOSS sign-in was cancelled.",
-      );
-    else await expect(page.locator(".live-status")).toHaveText("Opening MOSS…");
+    if (policy === "strict-origin") {
+      await expect(
+        page.locator('[data-sign-in-state="failed"]'),
+      ).toContainText("Couldn’t sign in. Try again.");
+    } else {
+      await expect(
+        page.locator('[data-sign-in-state="waiting"]'),
+      ).toContainText("Finish in the new window, then come back here.");
+    }
+    await expect(page.locator(".live-status")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Connect creator wallet" }),
     ).toHaveCount(0);

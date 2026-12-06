@@ -16,6 +16,10 @@ import type {
 } from "../reference/src/features/posts/post-composer/types.ts";
 import type { ComposerSteps } from "../reference/src/features/posts/post-composer/composer-steps.ts";
 import { CATALOG_RELEASE_POLICY } from "../community-contracts.ts";
+import {
+  formatReleaseLanguage,
+  formatReleasePolicy,
+} from "../release-labels.ts";
 export interface CommunityReleaseUI {
   authorized(): boolean;
   policy(): string;
@@ -53,7 +57,7 @@ function ReviewRow(props: {
   onChange?: () => void;
 }) {
   return (
-    <div class="flex items-start justify-between gap-3 border-b border-border-soft py-3 last:border-b-0">
+    <div class="flex items-center justify-between gap-3 border-b border-border-soft py-3 last:border-b-0">
       <div class="min-w-0">
         <Type as="p" variant="caption" class="text-muted-foreground">
           {props.label}
@@ -63,7 +67,12 @@ function ReviewRow(props: {
         </div>
       </div>
       <Show when={props.onChange}>
-        <Button onClick={props.onChange} size="sm" variant="ghost">
+        <Button
+          class="text-primary-text"
+          onClick={props.onChange}
+          size="sm"
+          variant="ghost"
+        >
           Change
         </Button>
       </Show>
@@ -71,27 +80,37 @@ function ReviewRow(props: {
   );
 }
 export function SongRightsStep(props: Props) {
+  const catalog = () => props.release.policy() === CATALOG_RELEASE_POLICY;
+  const radioLabelClass =
+    "justify-start gap-3 border border-border-soft bg-card px-4 py-3.5 text-left font-normal text-foreground hover:border-primary/40 data-checked:border-primary data-checked:bg-primary-subtle data-checked:font-medium";
   return (
     <StepCard {...props}>
       <fieldset
-        class="space-y-8"
+        class="space-y-5"
         disabled={props.runtime?.retained || props.runtime?.locked}
       >
-        <Type as="p">{props.release.policy()}</Type>
-        <nav
-          aria-label="Community documents"
-          class="flex gap-4 text-sm"
+        <Show
+          when={catalog()}
+          fallback={
+            <div class="space-y-1.5">
+              <Type as="h3" variant="h3">
+                {formatReleasePolicy(props.release.policy())}
+              </Type>
+            </div>
+          }
         >
-          <a href="/terms" target="_blank" rel="noopener" class="underline">
-            Terms
-          </a>
-          <a href="/privacy" target="_blank" rel="noopener" class="underline">
-            Privacy
-          </a>
-        </nav>
-        <Show when={props.release.policy() === CATALOG_RELEASE_POLICY}>
+          <div class="space-y-1.5">
+            <Type as="h3" variant="h3">
+              Derivative use
+            </Type>
+            <Type as="p" variant="caption" class="text-muted-foreground">
+              Choose whether members can create derivative videos and dances
+              from this song.
+            </Type>
+          </div>
           <RadioGroup
             aria-label="Derivative use"
+            class="gap-2.5 bg-transparent p-0"
             value={
               props.release.allowsDerivatives() === null
                 ? ""
@@ -104,10 +123,30 @@ export function SongRightsStep(props: Props) {
                 props.release.onAllowsDerivatives(value === "allow");
             }}
           >
-            <RadioGroupItem value="deny">
-              Do not allow derivative use
+            <RadioGroupItem labelClass={radioLabelClass} value="deny">
+              <span
+                aria-hidden="true"
+                class={cn(
+                  "size-[18px] shrink-0 rounded-full",
+                  props.release.allowsDerivatives() === false
+                    ? "border-[5px] border-primary bg-primary-foreground"
+                    : "border-2 border-input bg-transparent",
+                )}
+              />
+              <span>Do not allow derivative use</span>
             </RadioGroupItem>
-            <RadioGroupItem value="allow">Allow derivative use</RadioGroupItem>
+            <RadioGroupItem labelClass={radioLabelClass} value="allow">
+              <span
+                aria-hidden="true"
+                class={cn(
+                  "size-[18px] shrink-0 rounded-full",
+                  props.release.allowsDerivatives() === true
+                    ? "border-[5px] border-primary bg-primary-foreground"
+                    : "border-2 border-input bg-transparent",
+                )}
+              />
+              <span>Allow derivative use</span>
+            </RadioGroupItem>
           </RadioGroup>
           <FormNote>Your selection is saved with this release.</FormNote>
         </Show>
@@ -139,10 +178,13 @@ export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
         />
         <ReviewRow
           label="Release policy"
-          value={props.release.policy()}
+          value={formatReleasePolicy(props.release.policy())}
           onChange={() => props.steps.set("rights")}
         />
-        <ReviewRow label="Language" value={props.release.language()} />
+        <ReviewRow
+          label="Language"
+          value={formatReleaseLanguage(props.release.language())}
+        />
         <Show when={props.release.policy() === CATALOG_RELEASE_POLICY}>
           <ReviewRow
             label="Derivative use"
@@ -156,11 +198,6 @@ export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
           />
         </Show>
       </div>
-      <FormNote>
-        Recordings and lyrics pass the community admission policy before
-        publication. Nothing is published until the canonical job and feed
-        confirm it.
-      </FormNote>
     </StepCard>
   );
 }

@@ -14,7 +14,9 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { Button } from "../design-system.ts";
+import { Button, ErrorState, toast } from "../design-system.ts";
+import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
   DeferredFeatureError,
@@ -148,8 +150,57 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   // True while sign-in is settling its permission. The wallet pages and the
   // practice buttons wait, so nothing mounts with the first of two sessions.
   const [settling, setSettling] = createSignal(false);
+  const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
+    null,
+  );
+  const [signInError, setSignInError] = createSignal<string | null>(null);
+  let signInAttempt = 0;
+  let cancelSignInWait: (() => void) | null = null;
+  class SignInCancelledByUser extends Error {
+    constructor() {
+      super("Sign-in was cancelled.");
+      this.name = "SignInCancelledByUser";
+    }
+  }
+  function cancelSignIn() {
+    if (signInSheet() === "working") return;
+    signInAttempt++;
+    const cancel = cancelSignInWait;
+    cancelSignInWait = null;
+    cancel?.();
+    setSignInSheet(null);
+    setSignInError(null);
+  }
+  function awaitWhileSignInActive<T>(
+    attempt: number,
+    task: Promise<T>,
+  ): Promise<T> {
+    if (attempt !== signInAttempt)
+      return Promise.reject(new SignInCancelledByUser());
+    return new Promise<T>((resolve, reject) => {
+      const onCancel = () => reject(new SignInCancelledByUser());
+      cancelSignInWait = onCancel;
+      task.then(
+        (value) => {
+          if (cancelSignInWait === onCancel) cancelSignInWait = null;
+          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
+          else resolve(value);
+        },
+        (err) => {
+          if (cancelSignInWait === onCancel) cancelSignInWait = null;
+          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
+          else reject(err);
+        },
+      );
+    });
+  }
   const actionOwner = createLearningActionOwner(setLearningActions);
-  onCleanup(actionOwner.clear);
+  onCleanup(() => {
+    signInAttempt++;
+    cancelSignInWait?.();
+    cancelSignInWait = null;
+    actionOwner.clear();
+  });
   let sessionRead = 0;
   let bootGeneration = 0;
   let committedGen = 0;
@@ -838,20 +889,31 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setBusy(false);
     }
   }
-  async function signInOnce(mega: Awaited<ReturnType<typeof moss>>) {
-    setStatus("Continue in MOSS to sign in.");
-    const account = await mega.connect();
-    if (!account?.address) throw new Error("MOSS sign-in was cancelled.");
+  async function signInOnce(
+    mega: Awaited<ReturnType<typeof moss>>,
+    attempt: number,
+  ) {
+    setSignInSheet("waiting");
+    const account = await awaitWhileSignInActive(attempt, mega.connect());
+    if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
-    const challenge = await post<{
-      id: string;
-      message: string;
-      kind?: "sign-in-v4";
-    }>("/api/auth/challenge", { address: account.address });
-    const signed = await mega.signMessage(challenge.message);
+    const challenge = await awaitWhileSignInActive(
+      attempt,
+      post<{
+        id: string;
+        message: string;
+        kind?: "sign-in-v4";
+      }>("/api/auth/challenge", { address: account.address }),
+    );
+    const signed = await awaitWhileSignInActive(
+      attempt,
+      mega.signMessage(challenge.message),
+    );
     if (signed.status !== "success" || !signed.signature)
-      throw new Error("The sign-in message was not signed.");
+      throw new Error("Couldn’t sign in. Try again.");
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    setSignInSheet("working");
     await post("/api/auth/verify", {
       id: challenge.id,
       signature: signed.signature,
@@ -861,22 +923,36 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     await refreshSession();
   }
   async function signIn() {
+    if (!boot() || capabilities()?.signIn !== true) {
+      setSignInError(null);
+      setSignInSheet("unavailable");
+      return;
+    }
+    const attempt = ++signInAttempt;
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
+    setSignInError(null);
+    setSignInSheet("waiting");
     setSettling(true);
     membership.sync();
     try {
-      await settleSignIn();
+      await settleSignIn(attempt);
+    } catch (failure) {
+      if (failure instanceof SignInCancelledByUser || attempt !== signInAttempt)
+        return;
+      setSignInError("Couldn’t sign in. Try again.");
+      setSignInSheet("failed");
     } finally {
-      setSettling(false);
-      membership.sync();
+      if (attempt === signInAttempt) {
+        setSettling(false);
+        membership.sync();
       }
+    }
   }
-  async function settleSignIn() {
-    setStatus("Opening MOSS…");
-    const mega = await moss();
-    await signInOnce(mega);
+  async function settleSignIn(attempt: number) {
+    const mega = await awaitWhileSignInActive(attempt, moss());
+    await signInOnce(mega, attempt);
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -893,10 +969,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         () => false,
       );
       // Declining this second prompt leaves the first sign-in in place.
-      if (cleared) await signInOnce(mega).catch(() => undefined);
+      if (cleared) await signInOnce(mega, attempt).catch(() => undefined);
     }
+    setSignInSheet("working");
     await refresh();
-    setStatus(session() ? "Signed in. Choose a song to study or sing." : "");
+    if (attempt !== signInAttempt) return;
+    setSignInSheet(null);
+    setSignInError(null);
+    if (session()) {
+      toast.success("Signed in. Choose a song to study or sing.");
+    }
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
@@ -1016,17 +1098,37 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   };
   const composerBootstrapFailed = () =>
     !bootPending() && error() && (!boot() || !feed());
-  const composerUnavailable = () => {
+  const composerUnavailable = (): ComposerUnavailableState | null => {
     if (composerBootstrapFailed()) {
       return {
-        message:
+        tone: "retryable",
+        title: "Couldn’t load this community",
+        description:
           status() ||
           "The community is temporarily unavailable. Please try again.",
-        retrying: publicRefreshing() || bootPending(),
-        onRetry: () => {
+        actionLabel: "Try again",
+        actionDisabled: publicRefreshing() || bootPending(),
+        onAction: () => {
           setStatus("");
           void refresh({ clearStatusOnSuccess: true });
         },
+      };
+    }
+    if (
+      !bootPending() &&
+      sessionReady() &&
+      capabilitiesReady() &&
+      boot() &&
+      !session()
+    ) {
+      return {
+        tone: "blocked",
+        title: "Sign in to post a song",
+        description: "Sign in to open the song composer.",
+        actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
+        actionDisabled: busy() || settling(),
+        onAction:
+          capabilities()?.signIn === true ? () => void run(signIn) : undefined,
       };
     }
     if (
@@ -1038,13 +1140,53 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       !canPublishSong()
     ) {
       return {
-        message: "Song publishing is currently unavailable in this community.",
-        retrying: publicRefreshing() || bootPending(),
-        onRetry: () => {
+        tone: "blocked",
+        title: "Publishing isn’t available",
+        description:
+          "Song publishing is currently unavailable in this community.",
+        actionLabel: "Try again",
+        actionDisabled: publicRefreshing() || bootPending(),
+        onAction: () => {
           setStatus("");
           void refresh({ clearStatusOnSuccess: true });
         },
       };
+    }
+    if (
+      !bootPending() &&
+      sessionReady() &&
+      capabilitiesReady() &&
+      boot() &&
+      session() &&
+      canPublishSong()
+    ) {
+      const profileView = profileIntegration.state().view;
+      if (profileView.kind === "unavailable") {
+        return {
+          tone: "retryable",
+          title: "Couldn’t load your profile",
+          description:
+            "Your community profile is temporarily unavailable. Try again.",
+          actionLabel: "Try again",
+          actionDisabled: false,
+          onAction: () => {
+            void profileIntegration.controller()?.load();
+          },
+        };
+      }
+      if (profileView.kind === "anonymous") {
+        return {
+          tone: "blocked",
+          title: "Sign in required",
+          description: "Sign in again to open the song composer.",
+          actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
+          actionDisabled: busy() || settling(),
+          onAction:
+            capabilities()?.signIn === true
+              ? () => void run(signIn)
+              : undefined,
+        };
+      }
     }
     return null;
   };
@@ -1282,7 +1424,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       actionOwner.clear();
-      setStatus("Signed out.");
+      toast.info("Signed out.");
     } finally {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
@@ -1665,7 +1807,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
-                  setStatus("Signed out.");
+                  toast.info("Signed out.");
                 })
               }
               onRefresh={() => void refresh({ clearStatusOnSuccess: true })}
@@ -1721,20 +1863,23 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                       }
                     >
                       {(failure) => (
-                        <div
-                          class="flex flex-col items-start gap-4 px-5 py-8"
-                          role="alert"
-                        >
-                          <p class="text-sm text-muted-foreground">
-                            {failure().message}
-                          </p>
-                          <Button
-                            variant="outline"
-                            disabled={failure().retrying}
-                            onClick={failure().onRetry}
-                          >
-                            Try again
-                          </Button>
+                        <div class="mx-auto max-w-xl px-5 py-8">
+                          <ErrorState
+                            error
+                            headingLevel="h1"
+                            tone={failure().tone}
+                            title={failure().title}
+                            description={failure().description}
+                            primaryAction={
+                              failure().actionLabel && failure().onAction
+                                ? {
+                                    label: failure().actionLabel!,
+                                    onClick: failure().onAction,
+                                    disabled: failure().actionDisabled,
+                                  }
+                                : undefined
+                            }
+                          />
                         </div>
                       )}
                     </Show>
@@ -1759,6 +1904,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           )}
         </MountedCommunityProfiles>
       </Show>
+      <SignInSheet
+        open={signInSheet() !== null}
+        state={signInSheet() ?? "choose"}
+        errorMessage={signInError()}
+        onContinue={() => void run(signIn)}
+        onCancel={cancelSignIn}
+        onOpenChange={(open) => {
+          if (!open) cancelSignIn();
+        }}
+      />
     </CommunityAppShell>
   );
 }

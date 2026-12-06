@@ -120,16 +120,19 @@ export class CommunitySongController {
   private readonly store: ScopedStorage<CommunitySongDraft>;
   private readonly http: CommunityHttp;
   private readonly changed: (record: CommunitySongDraft | null) => void;
+  private readonly progress: (percent: number | null) => void;
   constructor(ports: {
     owner: CommunityOwner;
     store: ScopedStorage<CommunitySongDraft>;
     http: CommunityHttp;
     onChange?: (record: CommunitySongDraft | null) => void;
+    onProgress?: (percent: number | null) => void;
   }) {
     this.owner = ports.owner;
     this.store = ports.store;
     this.http = ports.http;
     this.changed = ports.onChange ?? (() => {});
+    this.progress = ports.onProgress ?? (() => {});
   }
   get current() {
     return this.record;
@@ -140,6 +143,7 @@ export class CommunitySongController {
   pause() {
     this.generation++;
     this.uploadAbort?.abort();
+    this.progress(null);
   }
   private assertActive() {
     this.owner.assert();
@@ -329,9 +333,41 @@ export class CommunitySongController {
       return this.record;
     });
   }
+  private reportUploadProgress(
+    draft: CommunitySongDraft,
+    activeSlot?: "reserve" | "audio" | "instrumental" | "vocals" | "done",
+  ) {
+    if (!this.owner.active() || this.operationGeneration !== this.generation)
+      return;
+    if (activeSlot === "done") {
+      this.progress(100);
+      return;
+    }
+    const audioBytes = Math.max(1, draft.files.audio.size);
+    const instBytes = Math.max(1, draft.files.instrumental.size);
+    const vocalBytes = Math.max(1, draft.files.vocals.size);
+    const total = audioBytes + instBytes + vocalBytes;
+    const completed =
+      (draft.master ? audioBytes : 0) +
+      (draft.stems.instrumental ? instBytes : 0) +
+      (draft.stems.vocals ? vocalBytes : 0);
+    const activeWeight =
+      activeSlot === "audio"
+        ? audioBytes * 0.25
+        : activeSlot === "instrumental"
+          ? instBytes * 0.25
+          : activeSlot === "vocals"
+            ? vocalBytes * 0.25
+            : 0;
+    const raw = Math.round(10 + ((completed + activeWeight) / total) * 85);
+    this.progress(
+      activeSlot === "reserve" ? 5 : Math.max(10, Math.min(98, raw)),
+    );
+  }
   private async prepareSaved() {
     let draft = this.require();
-    if (!draft.submissionId)
+    if (!draft.submissionId) {
+      this.reportUploadProgress(draft, "reserve");
       await this.command(
         "reserve",
         () =>
@@ -349,9 +385,12 @@ export class CommunitySongController {
           };
         },
       );
+    }
     await this.recoverUploads();
     draft = this.require();
+    this.reportUploadProgress(draft);
     if (!draft.master) {
+      this.reportUploadProgress(draft, "audio");
       this.uploadAbort = new AbortController();
       try {
         await this.command(
@@ -375,10 +414,12 @@ export class CommunitySongController {
       } finally {
         this.uploadAbort = undefined;
       }
+      this.reportUploadProgress(this.require());
     }
     for (const slot of ["instrumental", "vocals"] as const) {
       draft = this.require();
       if (draft.stems[slot]) continue;
+      this.reportUploadProgress(draft, slot);
       await this.command(
         `${slot}-reserve`,
         () =>
@@ -432,39 +473,46 @@ export class CommunitySongController {
       } finally {
         this.uploadAbort = undefined;
       }
+      this.reportUploadProgress(this.require());
     }
+    this.reportUploadProgress(this.require(), "done");
   }
   prepare(input?: SongReleaseInput) {
     return this.exclusive(async () => {
-      if (!this.record) {
-        if (!input) throw new Error("Choose the recording and stems first.");
-        const captured = await this.capture(input);
-        this.assertActive();
-        await this.save({
-          version: "pirate.community-song-draft/1",
-          accountId: this.owner.accountId,
-          communityId: this.owner.communityId,
-          authorId: this.owner.authorId,
-          requestId: crypto.randomUUID(),
-          ...captured,
-          master: false,
-          stems: { instrumental: false, vocals: false },
-          pending: null,
-        });
-      } else if (input) {
-        const next = await this.capture(input, this.record.body.rating);
-        if (
-          next.bodyDigest !== this.record.bodyDigest ||
-          next.hashes.instrumental !== this.record.hashes.instrumental ||
-          next.hashes.vocals !== this.record.hashes.vocals
-        )
-          throw new Error(
-            "Finish the saved release before choosing another recording or policy.",
-          );
+      this.progress(5);
+      try {
+        if (!this.record) {
+          if (!input) throw new Error("Choose the recording and stems first.");
+          const captured = await this.capture(input);
+          this.assertActive();
+          await this.save({
+            version: "pirate.community-song-draft/1",
+            accountId: this.owner.accountId,
+            communityId: this.owner.communityId,
+            authorId: this.owner.authorId,
+            requestId: crypto.randomUUID(),
+            ...captured,
+            master: false,
+            stems: { instrumental: false, vocals: false },
+            pending: null,
+          });
+        } else if (input) {
+          const next = await this.capture(input, this.record.body.rating);
+          if (
+            next.bodyDigest !== this.record.bodyDigest ||
+            next.hashes.instrumental !== this.record.hashes.instrumental ||
+            next.hashes.vocals !== this.record.hashes.vocals
+          )
+            throw new Error(
+              "Finish the saved release before choosing another recording or policy.",
+            );
+        }
+        if (this.require().jobId) return this.require();
+        await this.prepareSaved();
+        return this.require();
+      } finally {
+        this.progress(null);
       }
-      if (this.require().jobId) return this.require();
-      await this.prepareSaved();
-      return this.require();
     });
   }
   publish() {

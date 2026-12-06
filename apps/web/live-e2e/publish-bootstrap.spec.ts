@@ -192,25 +192,40 @@ test("publish route surfaces single actionable retry on failed first load, clear
     await expect(page.getByText("Loading composer")).toHaveCount(0);
 
     // 3. Unavailable profile (HTTP 503 on /api/profile/owner after bootstrap succeeds)
+    // renders a retryable ErrorState whose Try again recovers once the endpoint returns 200.
     state.delayProfileMs = 0;
     state.profileStatus = 503;
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByRole("alert")).toContainText(
-      "Reconnect your private community profile before opening the composer.",
+      "Couldn’t load your profile",
       { timeout: 5000 },
     );
     await expect(page.getByText("Loading composer")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+    const retryProfile = page.getByRole("button", {
+      name: "Try again",
+      exact: true,
+    });
+    await expect(retryProfile).toBeVisible();
+    state.profileStatus = 200;
+    await retryProfile.click();
+    await expect(
+      page.locator('input[type="file"][aria-label="Upload audio"]'),
+    ).toBeAttached({ timeout: 5000 });
 
-    // 4. Authority loss (HTTP 401 on /api/profile/owner) also refuses composer without Try again
+    // 4. Authority loss (HTTP 401 on /api/profile/owner) renders a distinct Sign in required
+    // ErrorState with a Sign in action and no Try again button.
     state.profileStatus = 401;
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("alert")).toContainText(
-      "Reconnect your private community profile before opening the composer.",
-      { timeout: 5000 },
-    );
+    await expect(page.getByRole("alert")).toContainText("Sign in required", {
+      timeout: 5000,
+    });
     await expect(page.getByText("Loading composer")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Try again", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Sign in", exact: true }).first(),
+    ).toBeVisible();
   } finally {
     await srv.close();
   }

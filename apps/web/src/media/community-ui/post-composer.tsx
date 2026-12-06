@@ -4,6 +4,7 @@ import {
   Card,
   IconButton,
   IconX,
+  Spinner,
   Type,
   cn,
 } from "../../design-system.ts";
@@ -36,7 +37,15 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     () => props.initialSongStep,
   );
   const [requiredSheetOpen, setRequiredSheetOpen] = createSignal(false);
+  const [preparing, setPreparing] = createSignal(false);
   const isMultiStep = () => steps.list().length > 1;
+  const uploading = () =>
+    isMultiStep() && (preparing() || props.songFlowRuntime?.uploading === true);
+  const uploadProgress = () => {
+    const raw = props.songFlowRuntime?.uploadProgress;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+    return Math.max(0, Math.min(100, Math.round(raw)));
+  };
 
   const requestPost = () => {
     if (controller.requirements.requiresPostSheet) {
@@ -63,6 +72,33 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
             />
           </PostComposerWriteStep>
         </>
+      );
+    }
+    if (uploading()) {
+      return (
+        <div
+          aria-busy="true"
+          aria-live="polite"
+          class="flex min-h-80 flex-1 flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+          data-composer-uploading
+          role="status"
+        >
+          <Spinner class="size-14 text-primary" decorative size="lg" />
+          <div class="flex flex-col items-center gap-1">
+            <Type as="h3" variant="h3" class="text-center">
+              Uploading
+            </Type>
+            <Show when={uploadProgress() !== null}>
+              <Type
+                as="p"
+                variant="body"
+                class="text-center text-muted-foreground"
+              >
+                {uploadProgress()}%
+              </Type>
+            </Show>
+          </div>
+        </div>
       );
     }
     switch (steps.current()) {
@@ -106,6 +142,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       runtime={props.songFlowRuntime}
       release={props.release}
       steps={steps}
+      uploading={uploading()}
     />
   );
   const stepFooter = (placement: "fixed" | "inline" | undefined) => (
@@ -115,6 +152,8 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       runtime={props.songFlowRuntime}
       release={props.release}
       steps={steps}
+      uploading={uploading()}
+      onPreparingChange={setPreparing}
     />
   );
 

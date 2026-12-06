@@ -87,6 +87,11 @@ export function createCommunityComposerRuntime(
       boolean | null
     >(null, { ownedWrite: true });
     const [busy, setBusy] = createSignal(false, { ownedWrite: true });
+    const [uploading, setUploading] = createSignal(false, { ownedWrite: true });
+    const [uploadProgress, setUploadProgress] = createSignal<number | null>(
+      null,
+      { ownedWrite: true },
+    );
     const [error, setError] = createSignal<string | null>(null, {
       ownedWrite: true,
     });
@@ -118,6 +123,8 @@ export function createCommunityComposerRuntime(
       owner.dispose();
       observer.dispose();
       observer.clear();
+      setUploading(false);
+      setUploadProgress(null);
       setFault(reason);
     };
     const send: typeof fetch = async (input, init) => {
@@ -155,6 +162,9 @@ export function createCommunityComposerRuntime(
         store: storage,
         http,
         onChange: receive,
+        onProgress: (percent) => {
+          if (active()) setUploadProgress(percent);
+        },
       });
     } catch {
       setFault(
@@ -352,6 +362,8 @@ export function createCommunityComposerRuntime(
       lyrics,
       allowsDerivatives,
       busy,
+      uploading,
+      uploadProgress,
       error,
       selectedId,
       draftVersion,
@@ -373,7 +385,18 @@ export function createCommunityComposerRuntime(
         if (active()) setError(next);
       },
       prepare: (input: SongReleaseInput) =>
-        run(() => requireController().prepare(input)),
+        run(async () => {
+          setUploading(true);
+          setUploadProgress(5);
+          try {
+            return await requireController().prepare(input);
+          } finally {
+            if (active()) {
+              setUploading(false);
+              setUploadProgress(null);
+            }
+          }
+        }),
       publish: () =>
         run(async () => {
           const c = requireController(),
@@ -414,6 +437,8 @@ export function createCommunityComposerRuntime(
         }),
       stopUpload: () => {
         owner.assert();
+        setUploading(false);
+        setUploadProgress(null);
         controller?.pause();
       },
       reconcile,

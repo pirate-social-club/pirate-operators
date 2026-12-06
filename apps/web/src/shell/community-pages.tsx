@@ -217,22 +217,22 @@ export function CommunityPages(props: CommunityPagesProps) {
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
-            <div class="hidden items-center gap-2 md:flex">
-              <Show
-                when={props.session}
-                fallback={
-                  <Show when={props.canSignIn}>
-                    <Button
-                      class="md:hidden"
-                      size="sm"
-                      variant="ghost"
-                      onClick={props.onSignIn}
-                    >
-                      Sign in
-                    </Button>
-                  </Show>
-                }
-              >
+            <Show
+              when={props.session}
+              fallback={
+                <Show when={props.canSignIn}>
+                  <Button
+                    class="h-10 rounded-full bg-background/75 px-4 text-sm font-semibold text-foreground backdrop-blur-sm hover:bg-background/90 md:hidden"
+                    size="sm"
+                    variant="ghost"
+                    onClick={props.onSignIn}
+                  >
+                    Sign in
+                  </Button>
+                </Show>
+              }
+            >
+              <div class="hidden items-center gap-2 md:flex">
                 <IconButton
                   aria-label="Open profile"
                   class="size-10 rounded-full bg-background/75 p-0 text-foreground backdrop-blur-sm"
@@ -264,8 +264,8 @@ export function CommunityPages(props: CommunityPagesProps) {
                     />
                   </Show>
                 </IconButton>
-              </Show>
-            </div>
+              </div>
+            </Show>
           }
           composer={
             props.view === "publish" && props.session

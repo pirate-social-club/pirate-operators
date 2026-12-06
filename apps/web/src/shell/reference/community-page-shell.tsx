@@ -489,10 +489,13 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                   <Show
                     when={community().name.trim().length > 0}
                     fallback={
-                      <div
-                        aria-hidden="true"
-                        class="h-8 w-40 animate-pulse rounded-md bg-muted md:h-9 md:w-52"
-                      />
+                      <>
+                        <h1 class="sr-only">Loading community</h1>
+                        <div
+                          aria-hidden="true"
+                          class="h-8 w-40 animate-pulse rounded-md bg-muted md:h-9 md:w-52"
+                        />
+                      </>
                     }
                   >
                     <Type

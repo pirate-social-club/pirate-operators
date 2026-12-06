@@ -449,6 +449,9 @@ export interface SongFlowRuntime {
   };
   readonly retained: boolean;
   readonly locked: boolean;
+  readonly uploading?: boolean;
+  readonly uploadProgress?: number | null;
+  readonly onStopUpload?: () => void;
 }
 
 export interface PostComposerProps
