@@ -341,41 +341,73 @@ function dependencies(
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
   // Each deployment version selects its own closed authenticated reader.
-  let web2Registration: {
-    profile: ReturnType<typeof parseWeb2ProfileDocument>;
-    through: bigint;
-    evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
-  } | undefined;
-  const readHistory=async():Promise<CommunityConfig[]>=>{
+  interface HistoryRead {
+    history: CommunityConfig[];
+    web2Registration?: {
+      profile: ReturnType<typeof parseWeb2ProfileDocument>;
+      through: bigint;
+      evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
+    };
+  }
+  const readHistorySnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
-      const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
-        policy={now: () => BigInt(Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds)};
-      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,cache:configurationBytes,origin:deployment.origin})
-        : await readWeb2Community(client,profile,policy,transport,configurationBytes);
+      const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
+        policy = {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+        };
+      const read = privatePractice
+        ? await readAndCacheWeb2Configuration({
+            db: env.DB,
+            client,
+            profile,
+            policy,
+            transport,
+            cache: configurationBytes,
+            origin: deployment.origin,
+          })
+        : await readWeb2Community(client, profile, policy, transport, configurationBytes);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
-      web2Registration = {
-        profile,
-        through: read.blockNumber,
-        evidence: read.configurationEvidence,
+      return {
+        history: [...read.history],
+        web2Registration: {
+          profile,
+          through: read.blockNumber,
+          evidence: read.configurationEvidence,
+        },
       };
-      return [...read.history];
     }
-    const directory = {...deployment.directoryProfile, deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock)};
-    return readConfigurationHistory(client,directory,transport,directoryHistoryCache(env.DB,client,directory));
+    const directory = {
+      ...deployment.directoryProfile,
+      deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+    };
+    return {
+      history: await readConfigurationHistory(
+        client,
+        directory,
+        transport,
+        directoryHistoryCache(env.DB, client, directory),
+      ),
+    };
   };
-  let history:Promise<CommunityConfig[]>|undefined;
-  const configurationHistory=()=>history??=timing.measure("configuration",readHistory);
-  let registrationBlockPromise: Promise<bigint> | undefined;
+  const readHistory = async (): Promise<CommunityConfig[]> =>
+    (await readHistorySnapshot()).history;
+  let historySnapshot: Promise<HistoryRead> | undefined;
+  const loadHistorySnapshot = () =>
+    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+  const configurationHistory = async (): Promise<CommunityConfig[]> =>
+    (await loadHistorySnapshot()).history;
+  let registrationBlockPromise: Promise<bigint | undefined> | undefined;
   const registrationBlock = () =>
     (registrationBlockPromise ??= timing.measure("registration_block", async () => {
-      await configurationHistory();
+      const snapshot = await loadHistorySnapshot();
       if (isWeb2Deployment(deployment)) {
-        insist(web2Registration, "community_authority_unavailable", 503);
+        insist(snapshot.web2Registration, "community_authority_unavailable", 503);
         return authenticatedRegistrationBlock({
           client,
-          profile: web2Registration.profile,
-          through: web2Registration.through,
-          currentEvidence: web2Registration.evidence,
+          profile: snapshot.web2Registration.profile,
+          through: snapshot.web2Registration.through,
+          currentEvidence: snapshot.web2Registration.evidence,
         });
       }
       const directory = {
@@ -1686,7 +1718,7 @@ export async function communityScheduled(
     const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -1727,7 +1759,7 @@ export async function communityScheduled(
     failures.push(error);
   }
   try {
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
   } catch (error) {
     failures.push(error);
   }

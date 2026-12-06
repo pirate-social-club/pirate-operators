@@ -360,4 +360,106 @@ test("authenticatedRegistrationBlock uses revision-1 evidence with zero RPCs and
     }),
     /directory_code_changed/,
   );
+
+  // 4. Bounded page budget returns undefined instead of scanning unbounded history
+  let boundedLogCalls = 0;
+  const bounded = await authenticatedRegistrationBlock({
+    client: {
+      ...chainClient,
+      async getLogs({
+        fromBlock,
+        toBlock,
+      }: {
+        fromBlock: bigint;
+        toBlock: bigint;
+      }) {
+        if (toBlock - fromBlock > 9_999n) {
+          throw new Error("block range is too wide (limited to 10000 blocks)");
+        }
+        boundedLogCalls++;
+        return [];
+      },
+    } as unknown as PublicClient,
+    profile: { ...profile, deploymentBlock: 1_000_000n },
+    through: 36_855_000n,
+    maxPages: 2,
+  });
+  assert.equal(bounded, undefined);
+  assert.equal(boundedLogCalls, 2);
+});
+
+test("publicSongs falls back to unclamped profile on transient registrationBlock RPC error but fails closed on provenance refusal", async () => {
+  const { db, dispose } = await createIndexDb();
+  const communityId = ("0x" + "de".repeat(32)) as Hex;
+  const postsAddress = "0x6666666666666666666666666666666666666666" as const;
+  const postsCode = "0x6001600055" as Hex;
+  const profile: PostsProfile = {
+    address: postsAddress,
+    runtimeCodeHash: keccak256(postsCode),
+    deploymentBlock: 36_850_000n,
+  };
+  const config = fixtureConfig(communityId, postsAddress);
+  try {
+    const headBlock = 36_854_800n;
+    const scannedRanges: Array<{ fromBlock: bigint; toBlock: bigint }> = [];
+    const client = {
+      async getChainId() {
+        return 6343;
+      },
+      async getBlockNumber() {
+        return headBlock + 1n;
+      },
+      async getCode() {
+        return postsCode;
+      },
+      async readContract() {
+        return config.directory;
+      },
+      async getBlock({ blockNumber }: { blockNumber: bigint }) {
+        return {
+          number: blockNumber,
+          hash: ("0x" + blockNumber.toString(16).padStart(64, "0")) as Hex,
+        };
+      },
+      async getLogs({
+        fromBlock,
+        toBlock,
+      }: {
+        fromBlock: bigint;
+        toBlock: bigint;
+      }) {
+        scannedRanges.push({ fromBlock, toBlock });
+        return [];
+      },
+    } as unknown as PublicClient;
+
+    // Transient RPC failure falls back to unclamped Posts deployment block
+    const songs = await publicSongs(db, config, {
+      client,
+      profile,
+      registrationBlock: async () => {
+        throw new Error("rpc_timeout");
+      },
+    });
+    assert.deepEqual(songs, []);
+    assert.deepEqual(scannedRanges, [
+      { fromBlock: profile.deploymentBlock, toBlock: headBlock },
+    ]);
+
+    // Clear cursor and verify provenance refusal still fails closed
+    await db.prepare("DELETE FROM chain_scan_state").run();
+    const { CommunityError } = await import("../packages/community/common.ts");
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: async () => {
+          throw new CommunityError("directory_code_changed", 503);
+        },
+      }),
+      /directory_code_changed/,
+    );
+  } finally {
+    await dispose();
+  }
 });

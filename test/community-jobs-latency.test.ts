@@ -1,12 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
-import { runCommunityJob } from "../services/community-jobs.ts";
-import { communityQueue, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import {
+  recoverCommunityJobs,
+  runCommunityJob,
+} from "../services/community-jobs.ts";
+import {
+  communityQueue,
+  communityScheduled,
+  type CommunityDependencies,
+  type CommunityEnv,
+} from "../services/community-application.ts";
 import type { FirstSongDriverPorts } from "../services/first-song-driver.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
+import type { RecognitionProfile } from "../packages/recognition/intent.ts";
+import { catalogCommunityFixture } from "./fixtures/recognition-community.ts";
+import {
+  reserveOwnerSubmission,
+  sealSubmission,
+} from "../packages/community/submissions.ts";
+import { uploadAudio } from "../packages/community/uploads.ts";
+import { reserveStem, uploadStem } from "../packages/community/stems.ts";
+import { privateKeyToAccount } from "viem/accounts";
+import { sha256 } from "viem";
 
 test("communityQueue does not double-fetch freshAuthority on Web2 single-message wakes", async () => {
   const communityId = ("0x" + "11".repeat(32)) as `0x${string}`;
@@ -157,22 +176,183 @@ test("communityQueue does not double-fetch freshAuthority on Web2 single-message
 
 test("runCommunityJob schedules immediate handoff on phase advance and bounded 15s wake on catalog_pending", async () => {
   const { nextJobWakeDelay } = await import("../services/community-jobs.ts");
-  // Advancing from one publication step to the next should hand off immediately (0s delay)
-  assert.equal(nextJobWakeDelay("catalog_reserve", "pin_audio", null), 0);
-  assert.equal(nextJobWakeDelay("pin_audio", "pin_lyrics", null), 0);
-  assert.equal(nextJobWakeDelay("pin_lyrics", "pin_manifest", null), 0);
-  assert.equal(nextJobWakeDelay("pin_manifest", "publication", null), 0);
-  assert.equal(nextJobWakeDelay("publication", "catalog_confirm", null), 0);
-  // Staying in the same active step (e.g. concurrent lease held) keeps bounded 15s wait
-  assert.equal(nextJobWakeDelay("pin_audio", "pin_audio", null), 15);
+  // Advancing from one publication step to the next hands off immediately (0s delay)
+  assert.equal(nextJobWakeDelay("catalog_reserve", "pin_audio", null, true), 0);
+  assert.equal(nextJobWakeDelay("pin_audio", "pin_lyrics", null, true), 0);
+  assert.equal(nextJobWakeDelay("pin_lyrics", "pin_manifest", null, true), 0);
+  assert.equal(nextJobWakeDelay("pin_manifest", "publication", null, true), 0);
+  assert.equal(nextJobWakeDelay("publication", "catalog_confirm", null, true), 0);
+  // A losing wake that did not acquire a lease terminates immediately instead of multiplying chains
+  assert.equal(nextJobWakeDelay("pin_audio", "pin_audio", null, false), null);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", false), null);
   // Waiting on async catalog enrollment or safe-block confirmation polls every 15s
   // instead of idling for the 60s maintenance cron
-  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending"), 15);
-  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending"), 15);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 15);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 15);
   // Non-catalog uncertain failures do not tight-loop on the queue
-  assert.equal(nextJobWakeDelay("pin_audio", "uncertain", "external_result_uncertain"), null);
+  assert.equal(nextJobWakeDelay("pin_audio", "uncertain", "external_result_uncertain", true), null);
   // Terminal phases schedule nothing
-  assert.equal(nextJobWakeDelay("catalog_confirm", "published", null), null);
-  assert.equal(nextJobWakeDelay("catalog_reserve", "held", "recognition_match"), null);
-  assert.equal(nextJobWakeDelay("catalog_reserve", "failed", "rejected"), null);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "published", null, true), null);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "held", "recognition_match", true), null);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "failed", "rejected", true), null);
+});
+
+test("catalog_pending wake chains do not multiply across scheduled ticks and recover if a wake is lost", async () => {
+  const signer = privateKeyToAccount(`0x${"74".repeat(32)}`);
+  const namespace = hashText("wake-idempotence-catalog");
+  const publicProfile = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace,
+    origin: "https://recognition.example",
+    signer: signer.address.toLowerCase(),
+    providerBindingSha256: hashText("binding"),
+  };
+  const recognition: RecognitionProfile = {
+    ...publicProfile,
+    sha256: hashJson(publicProfile),
+  };
+  const f = await catalogCommunityFixture(
+    recognition,
+    async () => Response.json({ error: "catalog_pending" }, { status: 503 }),
+  );
+  try {
+    let now = Date.now() + 10_000;
+    const ports: FirstSongDriverPorts = {
+      ...f.ports,
+      clock: { now: () => now },
+    };
+    const row = await reserveOwnerSubmission(
+      f.community.db,
+      f.session,
+      f.profile,
+      f.authorization,
+      {
+        title: "Wake Idempotence Song",
+        language: "en",
+        lyrics: f.managed.lyrics,
+        original: true,
+        acceptedPolicy: CATALOG_OWNER_POLICY_VERSION,
+        rating: "general",
+        terms: { revision: 1, allowsDerivatives: false },
+        audioSha256: sha256(f.managed.audio),
+        audioBytes: f.managed.audio.length,
+      },
+      "wake-idempotence-key-1234",
+      now,
+    );
+    await uploadAudio(
+      f.community.db,
+      f.community.media,
+      f.session.account_id,
+      row.submission_id,
+      new Request(f.configuration.app.origin + "/api/uploads/audio", {
+        method: "PUT",
+        headers: { "content-type": "audio/mpeg" },
+        body: f.managed.audio,
+      }),
+    );
+    for (const slot of ["instrumental", "vocals"] as const) {
+      await reserveStem(
+        f.community.db,
+        f.session.account_id,
+        row.submission_id,
+        slot,
+        { sha256: sha256(f.managed.audio), byteLength: f.managed.audio.length },
+      );
+      await uploadStem(
+        f.community.db,
+        f.community.media,
+        f.session.account_id,
+        row.submission_id,
+        slot,
+        new Request(f.configuration.app.origin + "/fixture", {
+          method: "PUT",
+          headers: { "content-type": "audio/mpeg" },
+          body: f.managed.audio,
+        }),
+      );
+    }
+    const sealed = await sealSubmission(
+      f.community.db,
+      f.community.media,
+      f.session,
+      f.profile,
+      row.submission_id,
+      now,
+      f.authorization,
+    );
+
+    interface ScheduledWake {
+      jobId: string;
+      deliverAt: number;
+    }
+    const pending: ScheduledWake[] = [];
+    const jobs = {
+      async send(msg: { jobId: string }, options?: QueueSendOptions) {
+        pending.push({
+          jobId: msg.jobId,
+          deliverAt: now + (options?.delaySeconds ?? 0) * 1000,
+        });
+      },
+    };
+
+    // Initial run moves job into uncertain / catalog_pending with one 15s wake
+    const firstPhase = await runCommunityJob(ports, jobs, sealed.jobId);
+    assert.equal(firstPhase, "uncertain");
+    assert.equal(pending.length, 1, "initial catalog_pending park should enqueue 1 wake");
+
+    const drainDue = async () => {
+      while (true) {
+        const idx = pending.findIndex((item) => item.deliverAt <= now);
+        if (idx < 0) break;
+        const [item] = pending.splice(idx, 1);
+        await runCommunityJob(ports, jobs, item!.jobId);
+      }
+    };
+
+    // Simulate three 60-second maintenance cron ticks while the 15s wake chain is active
+    for (let tick = 1; tick <= 3; tick++) {
+      for (let step = 0; step < 4; step++) {
+        now += 15_000;
+        await drainDue();
+      }
+      await recoverCommunityJobs(f.community.db, jobs, now);
+      await drainDue();
+      assert.equal(
+        pending.length,
+        1,
+        `expected exactly 1 outstanding wake after cron tick ${tick}, got ${pending.length}`,
+      );
+    }
+
+    // A competing wake arriving while the job is actively leased dies without emitting a wake
+    const beforeLease = pending.length;
+    await f.community.db
+      .prepare("UPDATE publication_jobs SET phase='catalog_reserve', lease_token='held-by-other', lease_until=? WHERE job_id=?")
+      .bind(now + 180_000, sealed.jobId)
+      .run();
+    await runCommunityJob(ports, jobs, sealed.jobId);
+    assert.equal(
+      pending.length,
+      beforeLease,
+      "losing chain while lease is held must not enqueue a follow-up wake",
+    );
+
+    // Restore uncertain/catalog_pending with due_at in the past to simulate a lost queue message:
+    // the next scheduled tick must recover the job once.
+    pending.length = 0;
+    await f.community.db
+      .prepare("UPDATE publication_jobs SET phase='uncertain', error_code='catalog_pending', lease_token=NULL, lease_until=0, due_at=? WHERE job_id=?")
+      .bind(now + 45_000, sealed.jobId)
+      .run();
+    // Before grace window expires: cron emits nothing
+    await recoverCommunityJobs(f.community.db, jobs, now + 30_000);
+    assert.equal(pending.length, 0);
+    // Past grace window: cron recovers the dropped chain once
+    now += 60_000;
+    await recoverCommunityJobs(f.community.db, jobs, now);
+    assert.equal(pending.length, 1);
+  } finally {
+    await f.dispose();
+  }
 });

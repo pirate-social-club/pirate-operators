@@ -100,11 +100,11 @@ async function openPublishedKaraoke(page: Page) {
       // button, while desktop renders the sidebar link.
       if ((page.viewportSize()?.width ?? 1280) < 768)
         await page
-          .getByRole("button", { name: "Home", exact: true })
+          .getByRole("button", { name: "For You", exact: true })
           .first()
           .click();
       else
-        await page.getByRole("link", { name: "Home", exact: true }).click();
+        await page.getByRole("link", { name: "For You", exact: true }).click();
     }
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);

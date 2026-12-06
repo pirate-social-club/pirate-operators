@@ -16,7 +16,10 @@ import {
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
 import type { PostsProfile } from "../packages/community/post-chain.ts";
-import { postsIndexProfile } from "./community-registration-block.ts";
+import {
+  isRegistrationProvenanceError,
+  postsIndexProfile,
+} from "./community-registration-block.ts";
 
 export interface PublicReadPorts {
   client: PublicClient;
@@ -42,6 +45,8 @@ export async function publicSongs(
   ];
   let indexProfile = ports.profile;
   if (ports.registrationBlock) {
+    // Matches packages/community/post-index.ts scanKey ([6343, profile.address]);
+    // post-index.ts is kept untouched to preserve managed Worker bundle pins.
     const existingCursor = await db
       .prepare(
         "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
@@ -49,10 +54,15 @@ export async function publicSongs(
       .bind(6343, ports.profile.address)
       .first<{ next_block: string }>();
     if (!existingCursor) {
-      indexProfile = postsIndexProfile(
-        ports.profile,
-        await ports.registrationBlock(),
-      );
+      let anchor: bigint | undefined;
+      try {
+        anchor = await ports.registrationBlock();
+      } catch (error) {
+        // Provenance refusals always fail closed; transient anchor lookup errors
+        // fall back to scanning from the unclamped Posts deployment block.
+        if (isRegistrationProvenanceError(error)) throw error;
+      }
+      indexProfile = postsIndexProfile(ports.profile, anchor);
     }
   }
   const scan = await syncPublicPosts(
