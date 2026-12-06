@@ -1,5 +1,5 @@
 import { fragmentNavigationHref } from "./routing.ts";
-import { For, Show } from "solid-js";
+import { For, lazy, Loading, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -24,7 +24,11 @@ import {
 import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
-import { TelegramGuestTrialRoute } from "../telegram/guest-trial-route.tsx";
+
+const LazyTelegramGuestTrialRoute = lazy(
+  () => import("../telegram/guest-trial-route.tsx"),
+  { export: "TelegramGuestTrialRoute" },
+);
 
 export interface CommunityPagesProps {
   view: AppView;
@@ -160,7 +164,9 @@ export function CommunityPages(props: CommunityPagesProps) {
   return (
     <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
       <Show when={props.view === "telegram"}>
-        <TelegramGuestTrialRoute />
+        <Loading fallback={null}>
+          <LazyTelegramGuestTrialRoute />
+        </Loading>
       </Show>
       <Show when={props.view === "home" || props.view === "publish"}>
         <CommunityPageShell

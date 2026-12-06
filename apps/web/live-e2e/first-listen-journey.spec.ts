@@ -14,6 +14,7 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
   ".ttf": "font/ttf",
+  ".woff2": "font/woff2",
   ".mp3": "audio/mpeg",
   ".json": "application/json",
 };
@@ -968,6 +969,137 @@ test("generation-staged refresh handles both arrival orders across same-origin c
     await expect(
       page.getByRole("heading", { name: "Community A Restored", level: 1 }),
     ).toHaveCount(0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("anonymous first listen loads WOFF2 font and defers non-essential feature chunks", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: false });
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+
+  try {
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+
+    await page.getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true }).click();
+    const audio = page.getByLabel(`Audio for ${LONG_TITLE}`, { exact: true });
+    await expect
+      .poll(() =>
+        audio.evaluate((el: HTMLAudioElement) =>
+          !el.paused && el.currentTime > 0 ? el.currentTime : 0,
+        ),
+      )
+      .toBeGreaterThan(0);
+
+    await page.evaluate(() => document.fonts.ready);
+
+    // WOFF2 font was fetched (never legacy TTF)
+    expect(
+      srv.requests.some((p) => /^\/app\/assets\/InterVariable-.*\.woff2$/.test(p)),
+    ).toBe(true);
+    expect(srv.requests.some((p) => p.endsWith(".ttf"))).toBe(false);
+
+    // Deferred feature chunks must not be fetched during anonymous first listen
+    const deferredChunks = [
+      "composer-feature",
+      "output-",
+      "dance-pages",
+      "learning-pages",
+      "rewards-",
+      "reward-operator",
+      "guest-trial-route",
+      "choose-handle",
+    ];
+    for (const chunk of deferredChunks) {
+      expect(
+        srv.requests.filter((p) => p.includes(chunk)),
+        `anonymous first listen must not fetch ${chunk}`,
+      ).toEqual([]);
+    }
+    expect(errors).toEqual([]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("direct entry to deferred lazy routes loads and mounts each feature cleanly", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: true });
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+
+  try {
+    // Enable study, rewards, and dance capabilities for direct-entry routes
+    await page.route("**/api/capabilities", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.study = true;
+      body.rewards = true;
+      body.dance = {
+        communityId: COMMUNITY_ID,
+        serviceOrigin: srv.origin,
+      };
+      await route.fulfill({ response, json: body });
+    });
+
+    // 1. Direct /#/publish loads composer-feature and mounts upload controls
+    await page.goto(`${srv.origin}/#/publish`, { waitUntil: "domcontentloaded" });
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
+    expect(srv.requests.some((p) => p.includes("composer-feature"))).toBe(true);
+
+    // 2. Direct /#/telegram loads guest-trial-route and renders preview
+    await page.goto(`${srv.origin}/#/telegram`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByText("Telegram guest trial preview")).toBeAttached();
+    expect(srv.requests.some((p) => p.includes("guest-trial-route"))).toBe(true);
+
+    // 3. Direct /?study=<postId> loads learning-pages and mounts Study overlay
+    await page.goto(`${srv.origin}/?study=${POST_ID}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect.poll(() =>
+      srv.requests.some((p) => p.includes("learning-pages")),
+    ).toBe(true);
+    await expect(page.locator(".live-study-overlay")).toBeVisible();
+
+    // 4. Direct /?sing=<postId> loads learning-pages and mounts Sing overlay
+    await page.goto(`${srv.origin}/?sing=${POST_ID}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.locator(".live-study-overlay")).toBeVisible();
+
+    // 5. Direct /dance/<communityId>/posts/<postId> loads dance-pages and mounts
+    await page.goto(`${srv.origin}/dance/${COMMUNITY_ID}/posts/${POST_ID}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect.poll(() =>
+      srv.requests.some((p) => p.includes("dance-pages")),
+    ).toBe(true);
+    await expect(page.locator("main, [role='main'], [role='status'], h1").first()).toBeVisible();
+
+    // 6. Direct /wallet loads rewards chunk and mounts wallet page
+    await page.goto(`${srv.origin}/wallet`, { waitUntil: "domcontentloaded" });
+    await expect.poll(() =>
+      srv.requests.some((p) => p.includes("/app/assets/rewards-")),
+    ).toBe(true);
+    await expect(page.locator("main")).toBeVisible();
+
+    // 7. Direct /operator/rewards loads reward-operator chunk and mounts
+    await page.goto(`${srv.origin}/operator/rewards`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect.poll(() =>
+      srv.requests.some((p) => p.includes("reward-operator")),
+    ).toBe(true);
+    await expect(page.locator("main")).toBeVisible();
+
+    expect(errors).toEqual([]);
   } finally {
     await srv.close();
   }
