@@ -1104,3 +1104,224 @@ test("direct entry to deferred lazy routes loads and mounts each feature cleanly
     await srv.close();
   }
 });
+
+test("deferred routes recover from one-shot 503 on composer, lazy routes, shared dependency, and deferred stylesheet", async ({
+  browser,
+}) => {
+  const srv = await startFirstListenServer({ signedIn: true });
+
+  const runRecoveryCase = async (
+    routePath: string,
+    failPattern: string,
+    errorHeading: string,
+    verifyRecovered: (page: import("@playwright/test").Page) => Promise<void>,
+  ) => {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    let hits = 0;
+    try {
+      await page.route("**/api/capabilities", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.study = true;
+        body.rewards = true;
+        body.dance = {
+          communityId: COMMUNITY_ID,
+          serviceOrigin: srv.origin,
+        };
+        await route.fulfill({ response, json: body });
+      });
+      await page.route(failPattern, async (route) => {
+        hits++;
+        if (hits === 1) {
+          await route.fulfill({
+            status: 503,
+            contentType: "text/plain",
+            headers: { "cache-control": "no-store" },
+            body: "Temporary outage",
+          });
+        } else {
+          await route.continue();
+        }
+      });
+
+      await page.goto(`${srv.origin}${routePath}`, {
+        waitUntil: "domcontentloaded",
+      });
+      await expect(
+        page.getByRole("heading", { name: errorHeading }),
+      ).toBeVisible();
+
+      await page.getByRole("button", { name: "Reload page" }).click();
+      await expect.poll(() => hits).toBeGreaterThanOrEqual(2);
+      await expect(
+        page.getByRole("heading", { name: errorHeading }),
+      ).toHaveCount(0);
+      await verifyRecovered(page);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  };
+
+  try {
+    // 1. Composer chunk one-shot 503 -> Reload page preserves /#/publish and mounts upload controls
+    await runRecoveryCase(
+      "/#/publish",
+      "**/composer-feature-*.js",
+      "Song composer could not be loaded",
+      async (page) => {
+        await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
+        expect(new URL(page.url()).hash).toBe("#/publish");
+      },
+    );
+
+    // 2. Shared dependency (output-*.js) one-shot 503 on /#/publish -> Reload page recovers
+    await runRecoveryCase(
+      "/#/publish",
+      "**/output-*.js",
+      "Song composer could not be loaded",
+      async (page) => {
+        await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
+        expect(new URL(page.url()).hash).toBe("#/publish");
+      },
+    );
+
+    // 3. Telegram lazy route one-shot 503 -> visible recovery alert -> Reload page mounts preview
+    await runRecoveryCase(
+      "/#/telegram",
+      "**/guest-trial-route-*.js",
+      "Telegram preview could not be loaded",
+      async (page) => {
+        await expect(page.getByText("Telegram guest trial preview")).toBeAttached();
+        expect(new URL(page.url()).hash).toBe("#/telegram");
+      },
+    );
+
+    // 4. Wallet lazy route one-shot 503 -> visible recovery alert -> Reload page preserves /wallet
+    await runRecoveryCase(
+      "/wallet",
+      "**/rewards-*.js",
+      "Wallet could not be loaded",
+      async (page) => {
+        await expect(page.locator("main")).toBeVisible();
+        expect(new URL(page.url()).pathname).toBe("/wallet");
+      },
+    );
+
+    // 5. Dance lazy route shared dependency (output-*.js) one-shot 503 -> Reload page preserves /dance/...
+    await runRecoveryCase(
+      `/dance/${COMMUNITY_ID}/posts/${POST_ID}`,
+      "**/output-*.js",
+      "Dance could not be loaded",
+      async (page) => {
+        await expect(
+          page.locator("main, [role='main'], [role='status'], h1").first(),
+        ).toBeVisible();
+        expect(new URL(page.url()).pathname).toBe(
+          `/dance/${COMMUNITY_ID}/posts/${POST_ID}`,
+        );
+      },
+    );
+
+    // 6. Deferred stylesheet (learning-pages-*.css) one-shot 503 on /?study= -> Reload page recovers
+    await runRecoveryCase(
+      `/?study=${POST_ID}`,
+      "**/learning-pages-*.css",
+      "Study could not be loaded",
+      async (page) => {
+        await expect(page.locator(".live-study-overlay")).toBeVisible();
+        expect(new URL(page.url()).searchParams.get("study")).toBe(POST_ID);
+      },
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("persistent deferred chunk outage avoids reload loops and keeps ordinary community navigation playable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: true });
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+
+  try {
+    await page.route("**/api/capabilities", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.study = true;
+      await route.fulfill({ response, json: body });
+    });
+
+    let telegramHits = 0;
+    await page.route("**/guest-trial-route-*.js", async (route) => {
+      telegramHits++;
+      await route.fulfill({
+        status: 503,
+        contentType: "text/plain",
+        headers: { "cache-control": "no-store" },
+        body: "Persistent outage",
+      });
+    });
+
+    await page.goto(`${srv.origin}/#/telegram`, { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByRole("heading", { name: "Telegram preview could not be loaded" }),
+    ).toBeVisible();
+
+    // Wait briefly to prove there is no automatic reload loop
+    await page.waitForTimeout(400);
+    expect(telegramHits).toBe(1);
+
+    // Explicit Reload page retries once and lands back on the actionable state without looping
+    await page.getByRole("button", { name: "Reload page" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Telegram preview could not be loaded" }),
+    ).toBeVisible();
+    await page.waitForTimeout(400);
+    expect(telegramHits).toBe(2);
+
+    // Ordinary navigation back to community works and plays audio normally during the outage
+    await page.getByRole("button", { name: "Back to community" }).click();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page
+      .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
+      .click();
+    const audio = page.getByLabel(`Audio for ${LONG_TITLE}`, { exact: true });
+    await expect
+      .poll(() =>
+        audio.evaluate((el: HTMLAudioElement) =>
+          !el.paused && el.currentTime > 0 ? el.currentTime : 0,
+        ),
+      )
+      .toBeGreaterThan(0);
+
+    // Persistent deferred stylesheet outage on /?study= also exits cleanly back to community
+    await page.route("**/learning-pages-*.css", async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "text/plain",
+        headers: { "cache-control": "no-store" },
+        body: "Persistent CSS outage",
+      });
+    });
+    await page.goto(`${srv.origin}/?study=${POST_ID}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(
+      page.getByRole("heading", { name: "Study could not be loaded" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Back to community" }).click();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+
+    expect(errors).toEqual([]);
+  } finally {
+    await srv.close();
+  }
+});

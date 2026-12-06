@@ -10,12 +10,15 @@ import {
   createSignal,
   getOwner,
   lazy,
-  Loading,
   onCleanup,
   runWithOwner,
   Show,
 } from "solid-js";
 import { Button } from "../design-system.ts";
+import {
+  DeferredFeatureBoundary,
+  DeferredFeatureError,
+} from "../ui/deferred-feature-boundary.tsx";
 import {
   get,
   post,
@@ -1097,7 +1100,6 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       },
       () => {
         if (composerDisposed) return;
-        composerLoadStarted = false;
         setComposerLoadFailed(true);
       },
     );
@@ -1325,7 +1327,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
-        <Loading fallback={null}>
+        <DeferredFeatureBoundary
+          feature="Name picker"
+          loadingFallback={null}
+          exitLabel="Close"
+          onExit={() => {
+            setChooseHandleLoaded(false);
+            closeMemberRoute();
+          }}
+          class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
+        >
           <LazyChooseHandle
             communityName={name()}
             state={memberView()}
@@ -1350,15 +1361,30 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               void membership.reconcile();
             }}
           />
-        </Loading>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={walletPage && session() && !settling()}>
-        <Loading
-          fallback={
+        <DeferredFeatureBoundary
+          feature={
+            location.pathname === "/operator/rewards"
+              ? "Reward controls"
+              : "Wallet"
+          }
+          asMain
+          loadingFallback={
             <main class="live-main">
               <p role="status">Loading wallet…</p>
             </main>
           }
+          exitLabel={
+            location.pathname === "/operator/rewards"
+              ? "Back to wallet"
+              : "Back to community"
+          }
+          exitHref={
+            location.pathname === "/operator/rewards" ? "/wallet" : "/"
+          }
+          class="live-main"
         >
           <Show
             when={location.pathname === "/operator/rewards"}
@@ -1374,7 +1400,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               onExit={() => location.assign("/wallet")}
             />
           </Show>
-        </Loading>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={walletPage && (!session() || settling())}>
         <main class="live-main">
@@ -1383,7 +1409,13 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         </main>
       </Show>
       <Show when={dancing().kind !== "none"}>
-        <Loading fallback={null}>
+        <DeferredFeatureBoundary
+          feature="Dance"
+          asMain
+          loadingLabel="Loading Dance…"
+          exitLabel="Back to community"
+          onExit={closeDance}
+        >
           <LazyDancePageMount
             communityId={boot()?.communityId ?? ""}
             route={dancing()}
@@ -1401,11 +1433,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             onManage={(reviewId) => openDance({ kind: "review", reviewId })}
             onAccessLost={danceAccessLost}
           />
-        </Loading>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={learningRoute()}>
-        <Loading
-          fallback={
+        <DeferredFeatureBoundary
+          feature={learningRoute()?.kind === "sing" ? "Karaoke" : "Study"}
+          asMain
+          exitLabel="Back to community"
+          onExit={closeStudy}
+          class="live-study-overlay flex items-center justify-center px-5 py-8"
+          loadingFallback={
             <div class="live-study-overlay">
               <Show
                 when={learningRoute()?.kind === "sing"}
@@ -1460,7 +1497,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               setStudyLesson(lessonId);
             }}
           />
-        </Loading>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={opening() && !studying() && !singing()}>
         <div class="live-study-overlay">
@@ -1639,20 +1676,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                             </div>
                           }
                         >
-                          <div
-                            class="flex flex-col items-start gap-4 px-5 py-8"
-                            role="alert"
-                          >
-                            <p class="text-sm text-muted-foreground">
-                              The song composer could not be loaded. Please try again.
-                            </p>
-                            <Button
-                              variant="outline"
-                              onClick={() => ensureComposerLoaded()}
-                            >
-                              Try again
-                            </Button>
-                          </div>
+                          <DeferredFeatureError
+                            feature="Song composer"
+                            exitLabel="Back to community"
+                            onExit={() => navigateInApp("/#/")}
+                          />
                         </Show>
                       }
                     >

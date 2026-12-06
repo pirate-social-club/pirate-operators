@@ -1,6 +1,7 @@
 import { fragmentNavigationHref } from "./routing.ts";
-import { For, lazy, Loading, Show } from "solid-js";
+import { For, lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import {
@@ -164,9 +165,15 @@ export function CommunityPages(props: CommunityPagesProps) {
   return (
     <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
       <Show when={props.view === "telegram"}>
-        <Loading fallback={null}>
+        <DeferredFeatureBoundary
+          feature="Telegram preview"
+          asMain
+          loadingLabel="Loading preview…"
+          exitLabel="Back to community"
+          onExit={() => props.onNavigate("/#/")}
+        >
           <LazyTelegramGuestTrialRoute />
-        </Loading>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={props.view === "home" || props.view === "publish"}>
         <CommunityPageShell
