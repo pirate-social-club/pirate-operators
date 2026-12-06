@@ -278,7 +278,7 @@ test("authenticatedRegistrationBlock uses revision-1 evidence with zero RPCs and
     args: { communityId },
   });
   const data = encodeAbiParameters(
-    eventAbi.inputs.filter((i) => !i.indexed),
+    eventAbi.inputs.filter((i) => !("indexed" in i && i.indexed)),
     [
       rev1Args.revision,
       rev1Args.controller,
