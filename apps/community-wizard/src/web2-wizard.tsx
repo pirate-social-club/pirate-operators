@@ -105,8 +105,8 @@ export function Web2Wizard() {
       if (transient?.(e)) {
         try {
           setSnapshot(await api.state());
-        } catch {
-          setFailure({ kind: "connection-lost" });
+        } catch (lost) {
+          setFailure({ kind: (lost as { status?: number }).status === 401 ? "session-ended" : "connection-lost" });
         }
         return false;
       }
@@ -350,12 +350,20 @@ export function Web2Wizard() {
     const topups = v.enrollment?.operations.filter((op) => op.kind === "topup") ?? [];
     return topups.length >= v.recipients.length && topups.every((op) => op.state !== "planned" && op.state !== "signed");
   };
+  /** Sends a chain mutation. When the hosted acknowledgement was lost, the
+   * runner answers 200 with phase "unknown": read enrollment status once
+   * before any decision, so nothing is resent on a guess. */
+  async function sendChecked(action: "topup" | "redeem" | "reconcile") {
+    const next = await send(action);
+    return next.view.phase === "unknown" ? api.send("reconcile", {}, next) : next;
+  }
   /** Sends the funding mutation once. If its outcome is unknown or refused,
    * reads enrollment status first and never resends on its own: only a
    * dispatched result continues; otherwise setup stops for Try again. */
   async function fund() {
     try {
-      return await send("topup");
+      const next = await sendChecked("topup");
+      return next;
     } catch (refused) {
       const fresh = await api.state().catch(() => null);
       if (fresh && !fresh.view.busy) {
@@ -438,13 +446,13 @@ export function Web2Wizard() {
       return {
         page: "wait",
         kind: "registering",
-        auto: ["register", () => send("reconcile"), { unsettled: "Registration did not start." }],
+        auto: ["register", () => sendChecked("reconcile"), { unsettled: "Registration did not start." }],
       };
     if (unsent(registration))
       return {
         page: "wait",
         kind: "registering",
-        auto: ["register-send", () => send("redeem"), { unsettled: "Registration was not sent." }],
+        auto: ["register-send", () => sendChecked("redeem"), { unsettled: "Registration was not sent." }],
       };
     if (!registrationConsumed())
       return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };

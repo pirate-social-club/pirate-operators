@@ -158,6 +158,7 @@ export async function hostedWizardFixture(
   let origin = "",
     csrf = "",
     dropRedeem = false,
+    dropTopup = false,
     dropPrepare = false,
     changePrepare = false;
   const origins: string[] = [];
@@ -381,6 +382,10 @@ export async function hostedWizardFixture(
       if (request.url.endsWith("/redeem") && dropRedeem) {
         dropRedeem = false;
         throw Error("real handler completed; acknowledgement lost");
+      }
+      if (request.url.endsWith("/initial-topup") && dropTopup) {
+        dropTopup = false;
+        throw Error("real funding completed; acknowledgement lost");
       }
       if (request.url.endsWith("/prepare") && dropPrepare && response.ok) {
         dropPrepare = false;
@@ -937,6 +942,10 @@ export async function hostedWizardFixture(
       prepareResponse: () => post("prepare", prepareInput),
       dropRedeemReply: () => {
         dropRedeem = true;
+      },
+      /** The funding service runs for real; its acknowledgement to the runner is lost. */
+      dropTopupReply: () => {
+        dropTopup = true;
       },
       dropPrepareReply: () => {
         dropPrepare = true;

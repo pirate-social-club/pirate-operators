@@ -9,7 +9,7 @@ import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.t
 // server ends the session; a dropped read does not. Then each interrupted
 // shape (missing recipient, unsent or dispatched top-up, unsent registration,
 // zero recipients, refused or lost top-up reply, temporary observation
-// failures, reverted operation) is read by a reloaded page and handled as its
+// failures and their limit, a 401 after a temporary failure, reverted operation) is read by a reloaded page and handled as its
 // state needs.
 test("funded enrollment observes registration and top-up to completion without a reload", async ({
   page,
@@ -126,13 +126,24 @@ test("funded enrollment observes registration and top-up to completion without a
 
     // Confirmation without a reload: mining settles the registration, the
     // policy top-up runs exactly once, and its own confirmation is observed.
+    // The funding service really broadcasts but its acknowledgement to the
+    // runner is lost, so the runner answers 200 with phase "unknown": the page
+    // reads enrollment status, finds the sent top-ups and observes them,
+    // without stopping or resending.
     await page.reload();
     await expect(heading("Registering your community")).toBeVisible();
+    const topupReplies: string[] = [];
+    page.on("response", async (r) => {
+      if (r.url().endsWith("/api/web2/topup"))
+        topupReplies.push(`${r.status()} ${(await r.json().catch(() => ({})))?.view?.phase}`);
+    });
+    f.dropTopupReply();
     await f.mine();
     // One top-up request funds each recipient with its own transaction.
     const recipients = (await f.state()).recipients.length;
     expect(recipients).toBeGreaterThan(0);
     await expect.poll(() => posts("topup"), { timeout: 15000 }).toBe(1);
+    await expect.poll(() => topupReplies).toEqual(["200 unknown"]);
     // A refused top-up stops setup; report the server's reason if so.
     await expect
       .poll(async () => {
@@ -141,8 +152,10 @@ test("funded enrollment observes registration and top-up to completion without a
       })
       .toBe(before + 1 + recipients);
     await expect(heading("Registering your community")).toBeVisible();
+    await expect(heading("Setup stopped")).toHaveCount(0);
     await f.mine();
     await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
+    expect(posts("topup")).toBe(1);
     const ops = (await f.state()).enrollment!.operations.map((op) => [op.kind, op.state]);
     expect(ops).toEqual([["registration", "consumed"], ...Array(recipients).fill(["topup", "consumed"])]);
 
@@ -308,6 +321,47 @@ test("funded enrollment observes registration and top-up to completion without a
     await settled();
     expect(posts("reconcile")).toBe(statusChecks + 3);
     expect(posts("topup")).toBe(topupPosts);
+
+    // The tolerance is bounded: a sixth consecutive 503 stops setup, and the
+    // mutation is still never sent.
+    topupPosts = posts("topup");
+    statusChecks = posts("reconcile");
+    await rewriteNextState((ops) => ops.map((op, i) => (i === ops.length - 1 ? { ...op, state: "dispatched" } : op)), 99);
+    await page.route(
+      "**/api/web2/reconcile",
+      (route) => route.fulfill({ status: 503, json: { code: "hosted_request_refused", error: "not final" } }),
+      { times: 6 },
+    );
+    await page.reload();
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 30000 });
+    expect(posts("reconcile")).toBe(statusChecks + 6);
+    expect(posts("topup")).toBe(topupPosts);
+    await page.unroute("**/api/web2/state");
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await settled();
+
+    // A temporary observation failure followed by an ended pairing ends the
+    // session rather than reporting a lost connection.
+    let reads = 0;
+    await page.route("**/api/web2/state", async (route) => {
+      reads++;
+      if (reads > 1) return route.fulfill({ status: 401, json: { error: "pairing_required" } });
+      const reply = await route.fetch();
+      const body = await reply.json();
+      const ops = body.view.enrollment.operations as Op[];
+      body.view.enrollment.operations = ops.map((op, i) => (i === ops.length - 1 ? { ...op, state: "dispatched" } : op));
+      await route.fulfill({ response: reply, json: body });
+    });
+    await page.route(
+      "**/api/web2/reconcile",
+      (route) => route.fulfill({ status: 503, json: { code: "hosted_request_refused", error: "not final" } }),
+      { times: 1 },
+    );
+    await page.reload();
+    await expect(heading("Setup session ended")).toBeVisible();
+    await page.unroute("**/api/web2/state");
+    await page.reload();
+    await settled();
 
     // A reverted operation is final: no Try again and no further requests.
     await page.route("**/api/web2/state", async (route) => {
