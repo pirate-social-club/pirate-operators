@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {hostname,platform,arch} from "node:os";
 import {readFile,lstat,realpath,readdir,mkdir,mkdtemp,unlink} from "node:fs/promises";
 import {join} from "node:path";
@@ -232,7 +233,82 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await lease.record("controller-retire-stopped-completed",{installationId:config.installationId,retired});
       return {retired};
     },
-    async reconcileCreatedForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    async preflightSuccessorForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      await daemon(signal);
+      const verified:Array<{key:string;imageId:string;configurationDigest:string}>=[];
+      for(const spec of config.containers) {
+        await lease.assertHeld();assert(!signal.aborted,"native_effect_cancelled");
+        assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
+        assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
+        assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");
+        const network=JSON.parse((await command(["network","inspect",spec.network],signal)).text)[0];
+        assert(network.Id===spec.network && network.Driver==="bridge" && network.Scope==="local","actual_local_bridge_required");
+        for(const mount of spec.mounts){assert(mount.source.startsWith("/") && !mount.source.includes(",") && mount.target.startsWith("/") && !mount.target.includes(","));
+          assert(!["/proc","/sys","/dev"].some(x=>mount.target===x || mount.target.startsWith(x+"/")),"protected_system_mount_refused");
+          const allowed=mount.readOnly?config.allowedReadOnlyRoots:config.allowedWritableRoots;
+          assert(allowed.some(x=>mount.source===x || mount.source.startsWith(x+"/")),"unapproved_mount_root");
+          assert.equal(await realpath(mount.source),mount.source);
+        }
+        // Verify packaged successor image exists locally on the daemon before stopping gen-1.
+        const imgRows=JSON.parse((await command(["inspect","--type","image",spec.imageId],signal)).text);
+        assert(Array.isArray(imgRows) && imgRows.length===1 && imgRows[0].Id===spec.imageId,"successor_image_missing_on_daemon");
+        // Verify daemon-effective container Config matches the signed configurationDigest
+        // via a zero-mount, non-starting probe container removed immediately in finally.
+        const probeName=`${spec.name.slice(0,72)}-pf-${randomBytes(6).toString("hex")}`;
+        const args=["container","create","--pull=never","--name",probeName,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
+          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
+        for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
+        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        const probeId=(await command(args,signal,45,assertCurrent)).text.trim();
+        assert(/^[a-f0-9]{64}$/.test(probeId),"successor_preflight_probe_invalid");
+        try {
+          const probe=JSON.parse((await command(["inspect","--type","container",probeId],signal)).text)[0];
+          assert(probe && probe.Id===probeId && probe.Image===spec.imageId &&
+            canonicalDigest(probe.Config)===spec.configurationDigest,"successor_daemon_config_digest_mismatch");
+          verified.push({key:spec.key,imageId:spec.imageId,configurationDigest:spec.configurationDigest});
+        } finally {
+          await command(["container","rm",probeId],AbortSignal.timeout(45_000),45,assertCurrent).catch(()=>{});
+        }
+      }
+      await lease.record("controller-successor-preflight-verified",{installationId:config.installationId,verified});
+      return {verified};
+    },
+    async removeUnstartedOrStoppedForRollback(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const rows=await all(signal),removed:Array<{key:string;id:string}>=[];
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          // Only remove resource evidence if it actually belongs to THIS container name,
+          // never deleting a still-present predecessor container's resource file!
+          try {
+            const recorded=await readPrivateJSON<{name?:string;key?:string}>(resourcePath);
+            if(recorded.name===spec.name) {
+              await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+              await syncDirectory(config.resourceDirectory);
+            }
+          } catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          continue;
+        }
+        const row=found[0];
+        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+          row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+        assert(!row.State.Running && row.State.Pid===0,"rollback_successor_still_running");
+        await lease.record("container-rollback-remove-intent",{resourceKey:spec.key,name:spec.name,id:row.Id});
+        await command(["container","rm",row.Id],signal,45,assertCurrent);
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        removed.push({key:spec.key,id:row.Id});
+      }
+      return {removed};
+    },
+    async reconcileCreatedForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>,options?:{allowStopped?:boolean}) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       await assertStartAllowed(config.maintenanceDirectory);
@@ -241,34 +317,59 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
         assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
       }
-      let missing=0;
       for(const spec of config.containers) {
+        await lease.assertHeld();await assertStartAllowed(config.maintenanceDirectory);
         const found=rows.filter(x=>x.Name==="/"+spec.name);
         assert(found.length<=1,"ambiguous_container_name");
-        if(!found.length){missing++;continue;}
-        const row=found[0];
-        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
-          row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
-          canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
-        assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
-          row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
-        assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
-          [...spec.mounts].sort((a,b)=>a.target<b.target?-1:1),"container_state_mounts_changed");
-        assert(row.State.Status==="created" && !row.State.Running && !row.State.Paused && !row.State.Restarting && !row.State.Dead,
-          "reconcile_created_state_invalid");
-        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
-        let existing: {id:string;key:string} | null = null;
-        try { existing=await readPrivateJSON<{id:string;key:string}>(resourcePath); }
-        catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
-        if(existing) {
-          assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
-        } else {
-          await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
-            installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
+        if(found.length===1) {
+          const row=found[0];
+          assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+            row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
+            canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
+          assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
+            row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
+          assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
+            [...spec.mounts].sort((a,b)=>a.target<b.target?-1:1),"container_state_mounts_changed");
+          const validState=row.State.Status==="created" || (options?.allowStopped===true && (row.State.Status==="exited" || row.State.Running===true));
+          assert(validState && !row.State.Paused && !row.State.Restarting && !row.State.Dead,
+            "reconcile_created_state_invalid");
+          const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+          let existing: {id:string;key:string} | null = null;
+          try { existing=await readPrivateJSON<{id:string;key:string}>(resourcePath); }
+          catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          if(existing) {
+            assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
+          } else {
+            await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
+              installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
+          }
+          continue;
         }
+        // Create missing container spec one at a time so partial multi-container creates recover cleanly.
+        assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
+        assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
+        assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");
+        const network=JSON.parse((await command(["network","inspect",spec.network],signal)).text)[0];
+        assert(network.Id===spec.network && network.Driver==="bridge" && network.Scope==="local","actual_local_bridge_required");
+        for(const mount of spec.mounts){assert(mount.source.startsWith("/") && !mount.source.includes(",") && mount.target.startsWith("/") && !mount.target.includes(","));
+          assert(!["/proc","/sys","/dev"].some(x=>mount.target===x || mount.target.startsWith(x+"/")),"protected_system_mount_refused");
+          const allowed=mount.readOnly?config.allowedReadOnlyRoots:config.allowedWritableRoots;
+          assert(allowed.some(x=>mount.source===x || mount.source.startsWith(x+"/")),"unapproved_mount_root");
+          assert.equal(await realpath(mount.source),mount.source);
+        }
+        const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
+          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
+        for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
+        for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
+        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        await lease.record("container-create-intent",{resourceKey:spec.key,name:spec.name,configurationDigest:spec.configurationDigest});
+        const result=await command(args,signal,90,assertCurrent),id=result.text.trim();assert(/^[a-f0-9]{64}$/.test(id));
+        const actual=JSON.parse((await command(["inspect","--type","container",id],signal)).text)[0];
+        assert(actual.Id===id && actual.Image===spec.imageId && canonicalDigest(actual.Config)===spec.configurationDigest,"created_container_mismatch");
+        await createJSON(config.resourceDirectory,evidenceId(spec.key),{id,key:spec.key,name:spec.name,
+          installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
       }
-      if(missing===config.containers.length) return this.create(signal,assertCurrent);
-      assert(missing===0,"partial_upgrade_create_state_ambiguous");
       return inspect(signal);
     },
     async dispose(){closed=true;} // No resource deletion, signal, lease/fence release.

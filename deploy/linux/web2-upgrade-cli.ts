@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+/** Supported installed operator entrypoint for same-installation Linux Web2
+ * state-preserving upgrades and pre-retirement rollbacks. Uses normal service
+ * control lease, signed host/bootstrap policies, and the installed managed key
+ * agent over Unix socket (no embedded private keys or fixture callbacks). */
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createPublicClient, http, type Hex } from "viem";
+import { canonical, exact, object } from "../../packages/community/common.ts";
+import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
+import { memoryIpfsCache } from "../../packages/community/ipfs.ts";
+import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
+import { privateFile } from "./backend-state.ts";
+import {
+  readPrivateJSON,
+  verifyRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "./installed-records.ts";
+import type { Web2BootstrapRelease } from "./installed-release.ts";
+import {
+  createManagedKeyClient,
+  type Web2SigningPurpose,
+} from "./managed-key-channel.ts";
+import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
+import type { Web2InstallPlan } from "./web2-profile-authority.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
+import {
+  executeWeb2StatePreservingUpgrade,
+  rollbackStoppedWeb2Upgrade,
+  type Web2StatePreservingUpgradeOutcome,
+  type Web2UpgradeReadbackExpectation,
+} from "./web2-state-preserving-upgrade.ts";
+
+export interface Web2UpgradeOperationConfiguration {
+  schema: "pirate.linux-web2-upgrade-operation/1";
+  installationId: string;
+  controlDirectory: string;
+  trust: TrustAnchor;
+  priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  successorBootstrap?: SignedRecord<Web2BootstrapRelease>;
+  successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
+  controllerApproval?: unknown;
+  keyAuthenticationFile?: string;
+  keyAgent?: { socket: string; web2SigningDirectory: string };
+  rpcTransportUrl?: string;
+  policy?: unknown;
+  readback?: Web2UpgradeReadbackExpectation;
+}
+
+export type Web2UpgradeOperationAction = "upgrade" | "rollback";
+
+const configurationBytes = memoryIpfsCache({
+  entries: 64,
+  bytes: 1024 * 1024,
+});
+
+function screenConfiguration(cfg: Web2UpgradeOperationConfiguration) {
+  const screened = JSON.stringify(cfg, function (this: unknown, key, value: unknown) {
+    if (
+      this === cfg.successorBootstrap?.body &&
+      (key === "files" || key === "sourceHashes") &&
+      value !== null &&
+      typeof value === "object"
+    )
+      return Object.values(value);
+    return value;
+  });
+  assert(
+    !/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(screened),
+    "production_issuer_private_key_refused",
+  );
+}
+
+/** Run an installed state-preserving upgrade or pre-retirement rollback using
+ * the normal foreground control lease and installed managed key agent. */
+export async function runWeb2UpgradeOperation(
+  configurationFile: string,
+  action: Web2UpgradeOperationAction,
+  signal?: AbortSignal,
+): Promise<Web2StatePreservingUpgradeOutcome | { rolledBack: true; installationId: string; restoredGeneration: number }> {
+  assert(
+    action === "upgrade" || action === "rollback",
+    "web2_upgrade_cli_action_invalid",
+  );
+  const cfg = await readPrivateJSON<Web2UpgradeOperationConfiguration>(
+    configurationFile,
+    16 * 1024 ** 2,
+  );
+  const row = object(cfg);
+  exact(row, [
+    "schema",
+    "installationId",
+    "controlDirectory",
+    "trust",
+    "priorPolicy",
+    ...(Object.hasOwn(row, "successorBootstrap") ? ["successorBootstrap"] : []),
+    ...(Object.hasOwn(row, "successorPolicy") ? ["successorPolicy"] : []),
+    ...(Object.hasOwn(row, "controllerApproval") ? ["controllerApproval"] : []),
+    ...(Object.hasOwn(row, "keyAuthenticationFile")
+      ? ["keyAuthenticationFile"]
+      : []),
+    ...(Object.hasOwn(row, "keyAgent") ? ["keyAgent"] : []),
+    ...(Object.hasOwn(row, "rpcTransportUrl") ? ["rpcTransportUrl"] : []),
+    ...(Object.hasOwn(row, "policy") ? ["policy"] : []),
+    ...(Object.hasOwn(row, "readback") ? ["readback"] : []),
+  ]);
+  assert(
+    cfg.schema === "pirate.linux-web2-upgrade-operation/1" &&
+      typeof cfg.installationId === "string" &&
+      cfg.installationId.length > 0 &&
+      typeof cfg.controlDirectory === "string" &&
+      cfg.controlDirectory.startsWith("/"),
+    "web2_upgrade_cli_configuration_invalid",
+  );
+  screenConfiguration(cfg);
+
+  const priorPolicy = verifyRecord(cfg.priorPolicy, cfg.trust);
+  assert(
+    priorPolicy.installationId === cfg.installationId,
+    "web2_upgrade_cli_installation_mismatch",
+  );
+
+  const control = await acquireWeb2ServiceControl(
+    cfg.controlDirectory,
+    cfg.installationId,
+  );
+  const lease = control.lease;
+  let keyClient: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;
+  let authFile: Awaited<ReturnType<typeof privateFile>> | undefined;
+  let authentication: Buffer | undefined;
+
+  try {
+    if (action === "rollback") {
+      await rollbackStoppedWeb2Upgrade(
+        {
+          lease,
+          trust: cfg.trust,
+          priorPolicy: cfg.priorPolicy,
+          ...(cfg.successorPolicy
+            ? { successorPolicy: cfg.successorPolicy }
+            : {}),
+          now: Date.now,
+        },
+        signal,
+      );
+      return {
+        rolledBack: true,
+        installationId: cfg.installationId,
+        restoredGeneration: priorPolicy.generation,
+      };
+    }
+
+    assert(
+      cfg.successorBootstrap &&
+        cfg.successorPolicy &&
+        cfg.controllerApproval &&
+        typeof cfg.keyAuthenticationFile === "string" &&
+        cfg.keyAuthenticationFile.startsWith("/") &&
+        cfg.keyAgent &&
+        typeof cfg.keyAgent.socket === "string" &&
+        cfg.keyAgent.socket.startsWith("/") &&
+        typeof cfg.keyAgent.web2SigningDirectory === "string" &&
+        cfg.keyAgent.web2SigningDirectory.startsWith("/") &&
+        typeof cfg.rpcTransportUrl === "string" &&
+        cfg.rpcTransportUrl.length > 0 &&
+        cfg.policy !== undefined,
+      "web2_upgrade_cli_upgrade_inputs_required",
+    );
+
+    const parsedPolicy = parsePolicyDocument(cfg.policy);
+    assert(
+      parsedPolicy.deployment.chainId === 6343,
+      "production_wrong_application_chain",
+    );
+    const approval = parseInstallationPlanCommitment(cfg.controllerApproval);
+    const successorPolicy = verifyRecord(cfg.successorPolicy, cfg.trust);
+
+    authFile = await privateFile(cfg.keyAuthenticationFile, 32);
+    authentication = await authFile.readFile();
+    assert.equal(authentication.length, 32, "web2_upgrade_key_auth_invalid");
+    keyClient = await createManagedKeyClient({
+      socket: cfg.keyAgent.socket,
+      installationId: cfg.installationId,
+      authenticationKey: authentication,
+      lease,
+      web2SigningDirectory: cfg.keyAgent.web2SigningDirectory,
+    });
+    authentication.fill(0);
+    authentication = undefined;
+    await authFile.close();
+    authFile = undefined;
+
+    const channel = keyClient;
+    const signDynamic = async <T>(
+      purpose: Web2SigningPurpose,
+      body: T,
+      generation: number,
+      registrationWitness?: Hex,
+    ): Promise<SignedRecord<T>> => {
+      const signed = (await channel.signWeb2Record({
+        purpose,
+        body: structuredClone(body),
+        generation,
+        ...(registrationWitness ? { registrationWitness } : {}),
+      })) as SignedRecord<T>;
+      assert.equal(
+        canonical(verifyRecord(signed, cfg.trust)),
+        canonical(body),
+        "web2_dynamic_record_signer_changed_body",
+      );
+      return signed;
+    };
+
+    const signedOriginalPlan = await readPrivateJSON<
+      SignedRecord<Web2InstallPlan>
+    >(join(successorPolicy.bindingDirectory, "web2-original.json"));
+    const originalPlan = verifyRecord(signedOriginalPlan, cfg.trust);
+    const fixtureTransport = successorPolicy.graph.fixtureTransport;
+    const rawFetch: typeof fetch = (input, init) => {
+      const request = new Request(input, init);
+      if (!fixtureTransport) return fetch(request, { redirect: "manual" });
+      const url = new URL(request.url);
+      const route = fixtureTransport.routes.find(
+        (row) => row.origin === url.origin,
+      );
+      if (!route) return fetch(request, { redirect: "manual" });
+      assert(
+        successorPolicy.graph.allowedOrigins.includes(url.origin),
+        "unconfigured_native_fixture_origin",
+      );
+      return fetch(
+        new Request(route.upstream + url.pathname + url.search, request),
+        { redirect: "manual" },
+      );
+    };
+    const client = createPublicClient({
+      transport: http(cfg.rpcTransportUrl, {
+        retryCount: 0,
+        fetchFn: rawFetch,
+      }),
+      cacheTime: 0,
+    });
+    const send = communityIpfsTransport(
+      originalPlan.draft.deployment,
+      pinataFallbackTransport((request: Request) => rawFetch(request)),
+    );
+    const chain = {
+      client,
+      send,
+      cache: configurationBytes,
+      now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: BigInt(parsedPolicy.maxSafeBlockAgeSeconds),
+      deployment: policyDocument(parsedPolicy).deployment,
+      registrar: parsedPolicy.registrar,
+      registrarRevision: BigInt(parsedPolicy.registrarRevision),
+    };
+
+    return await executeWeb2StatePreservingUpgrade(
+      {
+        lease,
+        trust: cfg.trust,
+        chain,
+        now: Date.now,
+        priorPolicy: cfg.priorPolicy,
+        successorBootstrap: cfg.successorBootstrap,
+        successorPolicy: cfg.successorPolicy,
+        controllerApproval: approval,
+        ...(cfg.readback ? { readback: cfg.readback } : {}),
+        signRelease: (body) =>
+          signDynamic("full-release", body, successorPolicy.generation),
+        signApplicationRelease: (body) =>
+          signDynamic("application-release", body, successorPolicy.generation),
+        signAdmission: (body) =>
+          signDynamic("host-admission", body, successorPolicy.generation),
+        signProfile: (body, generation, registrationWitness) =>
+          signDynamic("install-plan", body, generation, registrationWitness),
+      },
+      signal,
+    );
+  } finally {
+    authentication?.fill(0);
+    if (authFile) await authFile.close().catch(() => {});
+    keyClient?.dispose();
+    await control.closeControl();
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const args = process.argv.slice(2);
+  assert(
+    args.length === 4 &&
+      args[0] === "--config" &&
+      args[1]?.startsWith("/") &&
+      args[2] === "--action" &&
+      (args[3] === "upgrade" || args[3] === "rollback"),
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback>",
+  );
+  const cancellation = new AbortController();
+  const abort = () =>
+    cancellation.abort(new Error("web2_upgrade_cli_cancelled"));
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+  try {
+    const result = await runWeb2UpgradeOperation(
+      args[1],
+      args[3],
+      cancellation.signal,
+    );
+    process.stdout.write(JSON.stringify(result) + "\n");
+  } finally {
+    process.removeListener("SIGINT", abort);
+    process.removeListener("SIGTERM", abort);
+  }
+}

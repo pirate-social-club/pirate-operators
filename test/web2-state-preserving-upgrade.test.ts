@@ -1,13 +1,20 @@
 // Offline populated-state qualification for same-installation Linux Web2 upgrades:
-// preserves immutable original, registration, publishing authority, account/session,
-// profile, catalog post and media across interrupted upgrade, retry, rollback, and restart.
+// wires the supported installed operator CLI (normal control lease + managed key
+// agent + signed inputs, zero fixture callbacks) against a real out-of-process
+// disposable TLS container with persisted D1/R2 across cold restart, interrupted
+// upgrade retries, completion-tail file-write boundaries, durable rollback, and
+// fail-closed negative controls.
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createServer as createNetServer } from "node:net";
+import {
+  connect as createNetConnection,
+  createServer as createNetServer,
+} from "node:net";
 import { once } from "node:events";
+import { request as httpsRequest } from "node:https";
 import {
   chmod,
   lstat,
@@ -20,12 +27,22 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { hostname, tmpdir } from "node:os";
-import { createWalletClient, encodeFunctionData, http, keccak256, type Address, type Hex } from "viem";
+import { tmpdir } from "node:os";
+import {
+  createWalletClient,
+  encodeFunctionData,
+  http,
+  type Address,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
-import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
-import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
+import {
+  acquireOperation,
+  hash,
+  processIdentity,
+} from "../deploy/linux/backend-state.ts";
+import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
   canonicalDigest,
   evidenceId,
@@ -34,12 +51,26 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
-import type { FullRelease, Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
-import type { InstalledContainer, InstalledTarget } from "../deploy/linux/local-target-controller.ts";
+import type {
+  FullRelease,
+  Web2BootstrapRelease,
+} from "../deploy/linux/installed-release.ts";
+import {
+  createLocalController,
+  type InstalledContainer,
+  type InstalledTarget,
+} from "../deploy/linux/local-target-controller.ts";
 import maintenanceBootstrap from "../deploy/linux/maintenance.bootstrap.mjs";
+import {
+  startManagedKeyAgent,
+  type Web2SigningAdmission,
+} from "../deploy/linux/managed-key-channel.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
-import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
-import { upgradeWeb2Schema } from "../deploy/linux/web2-initialization.ts";
+import {
+  upgradeWeb2Schema,
+  type Web2SchemaPlan,
+} from "../deploy/linux/web2-initialization.ts";
+import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import {
   authenticateWeb2Enrollment,
   type Web2ChainAuthority,
@@ -51,28 +82,36 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
-  executeWeb2StatePreservingUpgrade,
-  rollbackStoppedWeb2Upgrade,
-  type Web2StatePreservingUpgradeInputs,
+  type CompletedWeb2UpgradeReceipt,
+  type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeJournal,
 } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import type { Web2UpgradeOperationConfiguration } from "../deploy/linux/web2-upgrade-cli.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
-import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
+import {
+  enrollmentDocument,
+  policyDocument,
+} from "../packages/community/hosted-enrollment.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
+import { createLyrics } from "../packages/community/lyric-manifest.ts";
+import {
+  nativeCanonical,
+  nativeDigest,
+} from "../packages/community/native-business-binding.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
-import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
-import {
-  ownerGrantDigest,
-  validateOwnerGrant,
-} from "../packages/release/owner-grant.ts";
-import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
-import { createLyrics } from "../packages/community/lyric-manifest.ts";
-import { ABSENT_REGISTRATION, validatePost } from "../packages/community/post-manifest.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
-import { web2ProfileDocument, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
+import {
+  ABSENT_REGISTRATION,
+  validatePost,
+} from "../packages/community/post-manifest.ts";
+import {
+  parseWeb2ProfileDocument,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
 import {
   installationPlanCommitmentTypedData,
   unsignedInstallationPlanCommitment,
@@ -80,7 +119,6 @@ import {
 } from "../packages/community/web2-installation-commitment.ts";
 import {
   web2ApplicationReleaseBody,
-  web2NativeUpgrade,
   type Web2NativeOriginal,
   type Web2NativeUpgrade,
 } from "../packages/community/web2-native-business-binding.ts";
@@ -89,6 +127,10 @@ import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
 } from "../packages/community-setup/linux-web2-profile.ts";
+import {
+  ownerGrantDigest,
+  validateOwnerGrant,
+} from "../packages/release/owner-grant.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import linuxApplication from "../services/linux-community.ts";
 import { Miniflare } from "miniflare";
@@ -101,6 +143,14 @@ const QUALIFIED_MIRROR_CID =
   "bafybeihedtk2wlpexcezdcovuycdlachulx2wujedtwmchi3jinirp4wme";
 const GEN1_SOURCE_HEAD = "b427d02b4971551ca26bdee7b763e1c35834084e";
 const GEN2_SOURCE_HEAD = "95645cc478663d13a7cbda64ad3851746e5ab325";
+const DISPOSABLE_CONTAINER_SCRIPT = join(
+  process.cwd(),
+  "test/fixtures/disposable-web2-container.ts",
+);
+const OPERATOR_CLI_SCRIPT = join(
+  process.cwd(),
+  "deploy/linux/web2-upgrade-cli.ts",
+);
 
 const OVERLAY_PATHS = [
   "packages/community/catalog-phase-rebuild.sql",
@@ -108,8 +158,53 @@ const OVERLAY_PATHS = [
   "packages/community/native-business.sql",
 ];
 
+async function reserveLoopbackPort(): Promise<number> {
+  const srv = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = srv.address();
+  assert(address && typeof address === "object");
+  const port = address.port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function generateSelfSignedTls(
+  directory: string,
+  serverName: string,
+): Promise<{ keyFile: string; certificateFile: string; caSha256: string }> {
+  const keyFile = join(directory, "tls.key");
+  const certificateFile = join(directory, "tls.crt");
+  await execFileAsync("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    keyFile,
+    "-out",
+    certificateFile,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    `/CN=${serverName}`,
+    "-addext",
+    `subjectAltName=DNS:${serverName},IP:127.0.0.1`,
+  ]);
+  await chmod(keyFile, 0o600);
+  await chmod(certificateFile, 0o600);
+  const caSha256 = hash(await readFile(certificateFile));
+  return { keyFile, certificateFile, caSha256 };
+}
+
 async function loadMigrationAndSchemaPlan(releaseSha256: string) {
-  const migrationDir = join(process.cwd(), "apps/community-wizard/infra/migrations");
+  const migrationDir = join(
+    process.cwd(),
+    "apps/community-wizard/infra/migrations",
+  );
   const allFiles = (await readdir(migrationDir))
     .filter((name) => name.endsWith(".sql"))
     .sort();
@@ -124,7 +219,12 @@ async function loadMigrationAndSchemaPlan(releaseSha256: string) {
   const [{ stdout: migOut }, { stdout: overlayOut }] = await Promise.all([
     execFileAsync(
       "/usr/bin/python3",
-      ["-B", "deploy/linux/split-migrations.py", migrationDir, JSON.stringify(files)],
+      [
+        "-B",
+        "deploy/linux/split-migrations.py",
+        migrationDir,
+        JSON.stringify(files),
+      ],
       { maxBuffer: 4 * 1024 * 1024 },
     ),
     execFileAsync(
@@ -283,7 +383,11 @@ async function createImmutableReleaseTree(
     }
     await chmod(directory, 0o555);
   }
-  for (const path of files.keys()) await chmod(join(releaseRoot, path), 0o444);
+  for (const path of files.keys())
+    await chmod(
+      join(releaseRoot, path),
+      path === "toolchain/node" ? 0o555 : 0o444,
+    );
   await freeze(releaseRoot);
 
   const bootstrapBody: Web2BootstrapRelease = {
@@ -346,28 +450,59 @@ interface StubContainerRecord {
 interface UpgradeDockerState {
   daemonId: string;
   networkId: string;
+  containerScript: string;
+  logFile: string;
+  availableImages: string[];
   containers: StubContainerRecord[];
   counts: { create: number; start: number; stop: number; rm: number };
-  injectLostReply?: "stop" | "rm" | "create" | null;
+  injectLostReply?: "stop" | "rm" | "create" | "start" | null;
+  injectRefusalNoEffect?: "stop" | "rm" | "create" | "start" | null;
+  injectConfigDriftImage?: string | null;
+  injectStartFailure?: boolean;
 }
 
+/** Disposable Docker CLI stub that actually spawns and terminates out-of-process
+ * disposable-web2-container.ts OS processes on start/stop, reports real process
+ * liveness on inspect, and supports exact failure/lost-reply injection. */
 async function createUpgradeDockerStub(
   root: string,
   initial: UpgradeDockerState,
 ) {
   const statePath = join(root, "docker-upgrade-state.json");
-  await writeFile(statePath, JSON.stringify(initial, null, 2) + "\n", { mode: 0o600 });
+  await writeFile(statePath, JSON.stringify(initial, null, 2) + "\n", {
+    mode: 0o600,
+  });
   const scriptPath = join(root, "fake-docker-upgrade");
   const script = `#!${process.execPath}
 const fs = require("node:fs");
 const os = require("node:os");
 const crypto = require("node:crypto");
+const { spawn } = require("node:child_process");
 const statePath = ${JSON.stringify(statePath)};
 const read = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
 const write = (s) => fs.writeFileSync(statePath, JSON.stringify(s, null, 2) + "\\n");
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const isAlive = (pid) => {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const refreshLiveness = (state) => {
+  let dirty = false;
+  for (const row of state.containers) {
+    if (row.State.Running && !isAlive(row.State.Pid)) {
+      row.State.Running = false;
+      row.State.Status = "exited";
+      row.State.Pid = 0;
+      row.State.ExitCode = 1;
+      dirty = true;
+    }
+  }
+  if (dirty) write(state);
+};
 let args = process.argv.slice(2);
 while (args.length && (args[0] === "--host" || args[0] === "--config")) args = args.slice(2);
 const state = read();
+refreshLiveness(state);
 if (args[0] === "info") {
   process.stdout.write(JSON.stringify({
     ID: state.daemonId,
@@ -401,10 +536,23 @@ if (args[0] === "container" && args[1] === "ls") {
 }
 if (args[0] === "inspect") {
   const fmtIdx = args.indexOf("--format");
+  const typeIdx = args.indexOf("--type");
+  const inspectType = typeIdx >= 0 ? args[typeIdx + 1] : "container";
   const ids = [];
   for (let i = 1; i < args.length; i++) {
     if (args[i] === "--type" || args[i] === "--format") { i++; continue; }
     ids.push(args[i]);
+  }
+  if (inspectType === "image") {
+    const imgs = ids
+      .filter((id) => (state.availableImages || []).includes(id))
+      .map((id) => ({ Id: id, Config: {} }));
+    if (imgs.length !== ids.length) {
+      process.stderr.write("Error: No such image\\n");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify(imgs) + "\\n");
+    process.exit(0);
   }
   const rows = ids.map((id) => state.containers.find((c) => c.Id === id)).filter(Boolean);
   if (fmtIdx >= 0) {
@@ -436,22 +584,43 @@ if (args[0] === "container" && args[1] === "create") {
   }
   const image = args[i++];
   const cmd = args.slice(i);
+  const isPreflightProbe = name.includes("-pf-");
+  if (!isPreflightProbe && state.injectRefusalNoEffect === "create") {
+    state.injectRefusalNoEffect = null;
+    write(state);
+    process.stderr.write("simulated no-effect create refusal\\n");
+    process.exit(1);
+  }
+  if (!(state.availableImages || []).includes(image)) {
+    process.stderr.write("Error: No such image: " + image + "\\n");
+    process.exit(1);
+  }
   if (state.containers.some((c) => c.Name === "/" + name)) {
     process.stderr.write("conflict: container name already exists\\n");
     process.exit(1);
   }
-  const id = crypto.createHash("sha256").update(name + ":" + image + ":" + (state.counts.create + 1)).digest("hex");
-  state.counts.create++;
+  const nonce = isPreflightProbe ? name : String(state.counts.create + 1);
+  const id = crypto.createHash("sha256").update(name + ":" + image + ":" + nonce).digest("hex");
+  if (!isPreflightProbe) state.counts.create++;
+  const cfgObj = {
+    Image: image,
+    Entrypoint: [entrypoint],
+    Cmd: cmd,
+    User: user,
+    Hostname: hostname,
+    Labels: labels,
+    ...(state.injectConfigDriftImage === image ? { Env: ["DRIFTED_DAEMON_ENV=1"] } : {}),
+  };
   state.containers.push({
     Id: id,
     Name: "/" + name,
     Image: image,
-    Config: { Image: image, Entrypoint: [entrypoint], Cmd: cmd, User: user, Hostname: hostname, Labels: labels },
+    Config: cfgObj,
     HostConfig: { Privileged: false, ReadonlyRootfs: true, PidMode: "", RestartPolicy: { Name: "no" }, CapDrop: ["ALL"] },
     Mounts: mounts,
     State: { Status: "created", Running: false, Paused: false, Restarting: false, Dead: false, Pid: 0, ExitCode: 0, StartedAt: "" },
   });
-  const lost = state.injectLostReply === "create";
+  const lost = !isPreflightProbe && state.injectLostReply === "create";
   if (lost) state.injectLostReply = null;
   write(state);
   if (lost) { process.stderr.write("simulated lost create reply\\n"); process.exit(1); }
@@ -462,12 +631,20 @@ if (args[0] === "container" && args[1] === "stop") {
   const id = args[args.length - 1];
   const row = state.containers.find((c) => c.Id === id);
   if (!row) process.exit(1);
-  if (row.State.Pid > 0) {
-    try { process.kill(row.State.Pid, "SIGKILL"); } catch {}
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline) {
-      try { process.kill(row.State.Pid, 0); } catch { break; }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  if (state.injectRefusalNoEffect === "stop") {
+    state.injectRefusalNoEffect = null;
+    write(state);
+    process.stderr.write("simulated no-effect stop refusal\\n");
+    process.exit(1);
+  }
+  if (row.State.Pid > 0 && isAlive(row.State.Pid)) {
+    try { process.kill(row.State.Pid, "SIGTERM"); } catch {}
+    const softDeadline = Date.now() + 8000;
+    while (Date.now() < softDeadline && isAlive(row.State.Pid)) sleepMs(25);
+    if (isAlive(row.State.Pid)) {
+      try { process.kill(row.State.Pid, "SIGKILL"); } catch {}
+      const hardDeadline = Date.now() + 2000;
+      while (Date.now() < hardDeadline && isAlive(row.State.Pid)) sleepMs(20);
     }
   }
   state.counts.stop++;
@@ -486,9 +663,16 @@ if (args[0] === "container" && args[1] === "rm") {
   const id = args[args.length - 1];
   const idx = state.containers.findIndex((c) => c.Id === id);
   if (idx < 0) process.exit(1);
-  state.counts.rm++;
+  const isPreflightProbe = state.containers[idx].Name.includes("-pf-");
+  if (!isPreflightProbe && state.injectRefusalNoEffect === "rm") {
+    state.injectRefusalNoEffect = null;
+    write(state);
+    process.stderr.write("simulated no-effect rm refusal\\n");
+    process.exit(1);
+  }
+  if (!isPreflightProbe) state.counts.rm++;
   state.containers.splice(idx, 1);
-  const lost = state.injectLostReply === "rm";
+  const lost = !isPreflightProbe && state.injectLostReply === "rm";
   if (lost) state.injectLostReply = null;
   write(state);
   if (lost) { process.stderr.write("simulated lost rm reply\\n"); process.exit(1); }
@@ -499,13 +683,37 @@ if (args[0] === "container" && args[1] === "start") {
   const id = args[args.length - 1];
   const row = state.containers.find((c) => c.Id === id);
   if (!row) process.exit(1);
+  if (state.injectStartFailure || state.injectRefusalNoEffect === "start") {
+    state.injectStartFailure = false;
+    if (state.injectRefusalNoEffect === "start") state.injectRefusalNoEffect = null;
+    write(state);
+    process.stderr.write("simulated container start failure\\n");
+    process.exit(1);
+  }
+  const launchFile = row.Config.Cmd[row.Config.Cmd.length - 1];
+  const logFd = fs.openSync(state.logFile, "a");
+  const child = spawn(process.execPath, [state.containerScript, "--launch", launchFile], {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    env: process.env,
+  });
+  fs.closeSync(logFd);
+  child.unref();
+  sleepMs(100);
+  if (!isAlive(child.pid)) {
+    process.stderr.write("disposable container exited immediately on start\\n");
+    process.exit(1);
+  }
   state.counts.start++;
   row.State.Status = "running";
   row.State.Running = true;
-  row.State.Pid = process.pid;
+  row.State.Pid = child.pid;
   row.State.ExitCode = 0;
   row.State.StartedAt = new Date(Date.now() + state.counts.start * 1000).toISOString();
+  const lost = state.injectLostReply === "start";
+  if (lost) state.injectLostReply = null;
   write(state);
+  if (lost) { process.stderr.write("simulated lost start reply\\n"); process.exit(1); }
   process.stdout.write(id + "\\n");
   process.exit(0);
 }
@@ -520,7 +728,37 @@ process.exit(1);
     readState: async () =>
       JSON.parse(await readFile(statePath, "utf8")) as UpgradeDockerState,
     writeState: async (next: UpgradeDockerState) =>
-      writeFile(statePath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 }),
+      writeFile(statePath, JSON.stringify(next, null, 2) + "\n", {
+        mode: 0o600,
+      }),
+    async stopAllProcesses() {
+      try {
+        const s = JSON.parse(
+          await readFile(statePath, "utf8"),
+        ) as UpgradeDockerState;
+        for (const row of s.containers) {
+          if (row.State.Pid > 0) {
+            try {
+              process.kill(row.State.Pid, "SIGTERM");
+            } catch {}
+            const deadline = Date.now() + 3000;
+            while (Date.now() < deadline) {
+              try {
+                process.kill(row.State.Pid, 0);
+                await new Promise((r) => setTimeout(r, 25));
+              } catch {
+                break;
+              }
+            }
+            try {
+              process.kill(row.State.Pid, "SIGKILL");
+            } catch {}
+          }
+        }
+      } catch {
+        /* Ignore cleanup errors. */
+      }
+    },
   };
 }
 
@@ -533,6 +771,7 @@ function makeContainerSpec(
   stateRoots: Record<string, string>,
   runtimeDir: string,
   containerName: string,
+  upstreamPort: number,
 ): InstalledContainer {
   const argv = [
     join(releaseRoot, "toolchain/node"),
@@ -555,72 +794,239 @@ function makeContainerSpec(
     name: containerName,
     imageId,
     configurationDigest: canonicalDigest(config),
-    ingress: false,
+    ingress: true,
     user: "1000:1000",
     argv,
-    roles: ["application"],
+    roles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
     network: networkId,
-    ports: [{ ip: "127.0.0.1", host: 18443, container: 8443 }],
+    ports: [{ ip: "127.0.0.1", host: upstreamPort, container: 8443 }],
     mounts: [
-      { source: stateRoots.database!, target: "/var/lib/pirate/database", readOnly: false },
-      { source: stateRoots.objects!, target: "/var/lib/pirate/objects", readOnly: false },
-      { source: stateRoots.jobs!, target: "/var/lib/pirate/jobs", readOnly: false },
-      { source: stateRoots.scheduler!, target: "/var/lib/pirate/scheduler", readOnly: false },
-      { source: stateRoots.readiness!, target: "/var/lib/pirate/readiness", readOnly: false },
-      { source: runtimeDir, target: "/run/pirate-native", readOnly: false },
-      { source: planDir, target: "/etc/pirate/configuration", readOnly: true },
+      {
+        source: stateRoots.database!,
+        target: stateRoots.database!,
+        readOnly: false,
+      },
+      {
+        source: stateRoots.objects!,
+        target: stateRoots.objects!,
+        readOnly: false,
+      },
+      {
+        source: stateRoots.jobs!,
+        target: stateRoots.jobs!,
+        readOnly: false,
+      },
+      {
+        source: stateRoots.scheduler!,
+        target: stateRoots.scheduler!,
+        readOnly: false,
+      },
+      {
+        source: stateRoots.readiness!,
+        target: stateRoots.readiness!,
+        readOnly: false,
+      },
+      { source: runtimeDir, target: runtimeDir, readOnly: false },
+      { source: planDir, target: planDir, readOnly: true },
     ],
   };
 }
 
-async function createPopulatedGen1Fixture(t: TestContext) {
-  const baseTmp = await releaseSafeTempRoot();
-  const root = await mkdtemp(join(baseTmp, "web2-upgrade-fixture-"));
-  t.after(async () => {
-    await restoreWritable(root);
-    await rm(root, { recursive: true, force: true });
+async function httpsCall(input: {
+  port: number;
+  ca: Buffer;
+  serverName: string;
+  host: string;
+  path: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        hostname: "127.0.0.1",
+        port: input.port,
+        path: input.path,
+        method: input.method ?? "GET",
+        ca: input.ca,
+        servername: input.serverName,
+        rejectUnauthorized: true,
+        timeout: 15_000,
+        headers: {
+          host: input.host,
+          ...(input.headers ?? {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.once("error", reject);
+        res.once("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.once("error", reject);
+    req.once("timeout", () => req.destroy(new Error("https_call_timeout")));
+    if (input.body !== undefined) req.write(input.body);
+    req.end();
   });
+}
 
-  const dirs = [
-    "control",
-    "docker-config",
-    "resources",
-    "output",
-    "maintenance",
-    "plan",
-    "runtime",
-    "state/database",
-    "state/objects",
-    "state/jobs",
-    "state/scheduler",
-    "state/readiness",
-    "secrets",
-    "ingress-data",
-    "ingress-config",
-  ];
-  for (const dir of dirs)
-    await mkdir(join(root, dir), { recursive: true, mode: 0o700 });
+async function waitForUpstreamReady(
+  port: number,
+  ca: Buffer,
+  serverName: string,
+  host: string,
+  timeoutMs = 20_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const res = await httpsCall({
+        port,
+        ca,
+        serverName,
+        host,
+        path: "/.well-known/pirate-client.json",
+      });
+      if (res.status === 200) return res;
+      lastError = new Error(`unexpected_status:${res.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("upstream_never_ready");
+}
 
-  const planDir = join(root, "plan");
-  const runtimeDir = join(root, "runtime");
-  const stateRoots = {
-    configuration: planDir,
+function extractCookieHeader(
+  headers: Record<string, string | string[] | undefined>,
+): string {
+  const raw = headers["set-cookie"];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  assert(list.length > 0, "expected_set_cookie_header");
+  return list.map((item) => item.split(";")[0]!).join("; ");
+}
+
+async function runOperatorCli(
+  configPath: string,
+  action: "upgrade" | "rollback",
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}> {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [OPERATOR_CLI_SCRIPT, "--config", configPath, "--action", action],
+      {
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: 90_000,
+        env: process.env,
+      },
+    );
+    return { exitCode: 0, stdout, stderr };
+  } catch (error) {
+    const err = error as {
+      code?: number;
+      stdout?: string;
+      stderr?: string;
+      message?: string;
+    };
+    return {
+      exitCode: typeof err.code === "number" ? err.code : 1,
+      stdout: err.stdout ?? "",
+      stderr: err.stderr ?? err.message ?? "",
+    };
+  }
+}
+
+async function createDisposableInstallationFixture(t: TestContext) {
+  const baseTmp = await releaseSafeTempRoot();
+  const root = await mkdtemp(join(baseTmp, "pirate-web2-upgrade-"));
+  await chmod(root, 0o700);
+
+  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
+  // Align Anvil clock slightly behind real wall clock so verifyWeb2PlanForSigning
+  // (observedAt <= Date.now()/1000 && Date.now()/1000 - observedAt <= age) holds.
+  hosted.state.clock = Math.floor(Date.now() / 1000) - 5;
+
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const signingKey = privateKey.export({ format: "der", type: "pkcs8" });
+  const trust: TrustAnchor = {
+    keyId: "upgrade-fixture-host-issuer-v1",
+    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+
+  const installationId = "linux-web2-upgrade-disposable";
+  const durableScope = hash("durable-scope:" + installationId);
+  const origin = "https://upgrade-disposable.example";
+  const originHost = new URL(origin).host;
+  const upstreamPort = await reserveLoopbackPort();
+  const upstreamServerName = "pirate-app.internal";
+
+  const dirs = {
+    control: join(root, "control"),
+    keyLease: join(root, "key-lease"),
+    keyAgent: join(root, "key-agent"),
+    web2Signing: join(root, "web2-signing"),
+    secrets: join(root, "secrets"),
+    plan: join(root, "plan"),
+    admission: join(root, "admission"),
+    state: join(root, "state"),
     database: join(root, "state/database"),
     objects: join(root, "state/objects"),
     jobs: join(root, "state/jobs"),
     scheduler: join(root, "state/scheduler"),
     readiness: join(root, "state/readiness"),
+    runtime: join(root, "runtime"),
+    maintenance: join(root, "maintenance"),
+    resources: join(root, "resources"),
+    output: join(root, "output"),
+    dockerConfig: join(root, "docker-config"),
+    ingressConfig: join(root, "ingress-config"),
+    ingressData: join(root, "ingress-data"),
+    gen1Release: join(root, "release-gen1"),
+    gen2Release: join(root, "release-gen2"),
   };
-  await writeFile(join(root, "secrets/tls.key"), "fixture-tls-key\n", { mode: 0o600 });
-  await writeFile(join(root, "secrets/tls.crt"), "fixture-tls-crt\n", { mode: 0o600 });
-  await writeFile(join(root, "secrets/readback.key"), "a".repeat(64) + "\n", { mode: 0o600 });
-  await writeFile(join(planDir, "probe-plan.json"), "{}\n", { mode: 0o600 });
+  for (const dir of Object.values(dirs)) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
 
-  // Local EVM + Directory V3 + Posts + IPFS fixture.
-  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
-  t.after(() => hosted.close());
-  hosted.state.clock = Math.floor(Date.now() / 1000);
-  const origin = "https://upgrade-community.example";
+  const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
+  const upstreamCa = await readFile(tls.certificateFile);
+  const readbackKeyFile = join(dirs.secrets, "readback.key");
+  await writeFile(readbackKeyFile, randomBytes(32), { mode: 0o600 });
+  const publisherKeyFile = join(dirs.secrets, "publisher.key");
+  await writeFile(publisherKeyFile, "0x" + "5".padStart(64, "0") + "\n", {
+    mode: 0o600,
+  });
+  await writeFile(join(dirs.plan, "probe-plan.json"), "{}\n", { mode: 0o600 });
+  const caddyStubPath = join(dirs.secrets, "caddy-stub");
+  await writeFile(caddyStubPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+  // Write key agent private signing key and 32-byte HMAC auth key.
+  const signingKeyFile = join(dirs.keyAgent, "issuer.pkcs8");
+  await writeFile(signingKeyFile, signingKey, { mode: 0o600 });
+  const keyAuthBytes = randomBytes(32);
+  const keyAuthenticationFile = join(dirs.secrets, "key-auth.bin");
+  await writeFile(keyAuthenticationFile, keyAuthBytes, { mode: 0o600 });
+
+  // Prepare & register community on-chain (real Anvil + CommunityDirectoryV3).
   const recognitionSigner = privateKeyToAccount(`0x${"55".repeat(32)}`);
   const recognitionPublicProfile = {
     schema: "pirate.recognition-profile/1" as const,
@@ -649,13 +1055,15 @@ async function createPopulatedGen1Fixture(t: TestContext) {
   };
   input.config.policies.recognition = recognitionProfile;
   const configurationBytes = new TextEncoder().encode(canonical(input.config));
-  const configurationPin = await preparePin(configurationBytes, "application/json");
+  const configurationPin = await preparePin(
+    configurationBytes,
+    "application/json",
+  );
   hosted.pins.set(configurationPin.uri, configurationBytes);
   input.body.config = input.config;
   input.body.uri = configurationPin.uri;
   const prepared = await hosted.prepare(input);
 
-  // Redeem and mine the community registration on-chain.
   const redeemed = await hosted.post("/redeem", prepared.registrationAuth);
   assert.equal(redeemed.status, 200, JSON.stringify(redeemed));
   await hosted.mine();
@@ -666,14 +1074,16 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     (op) => op.kind === "registration",
   )?.transactionHash;
   assert(registrationTxHash, JSON.stringify(redeemed.body));
-  const regReceipt = await hosted.client.getTransactionReceipt({ hash: registrationTxHash });
+  const regReceipt = await hosted.client.getTransactionReceipt({
+    hash: registrationTxHash,
+  });
 
   const deployment = {
     schema: "pirate.community-deployment/2" as const,
     origin,
     name: input.config.app.label,
-    planId: hashText("web2-upgrade-plan").slice(2),
-    postingPeriod: "web2-upgrade-period",
+    planId: hashText("linux-web2-upgrade-plan").slice(2),
+    postingPeriod: "linux-web2-upgrade-period",
     rpcUrl: hosted.proxyUrl,
     ipfsGateways: [hosted.proxyUrl],
     managedOrigin: "https://managed.example",
@@ -723,66 +1133,53 @@ async function createPopulatedGen1Fixture(t: TestContext) {
   const chain: Web2ChainAuthority = {
     client: hosted.client,
     send: communityIpfsTransport(deployment),
-    now: () => BigInt(hosted.state.clock),
+    now: () => BigInt(Math.floor(Date.now() / 1000)),
     maxSafeBlockAgeSeconds: 600n,
     deployment: directoryDeployment,
     registrar: hosted.policy.registrar,
     registrarRevision: BigInt(hosted.policy.registrarRevision),
   };
 
-  // Signer trust anchor.
-  const keys = generateKeyPairSync("ed25519");
-  const trust: TrustAnchor = {
-    keyId: "web2-upgrade-issuer",
-    spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-  };
-  const privateKey = keys.privateKey.export({ format: "der", type: "pkcs8" });
+  // Build real gen-1 and gen-2 immutable release trees with identical schema overlays.
+  const gen1ReleaseSha256 = hash("release-tree:" + GEN1_SOURCE_HEAD);
+  const gen2ReleaseSha256 = hash("release-tree:" + GEN2_SOURCE_HEAD);
+  const gen1MigrationPlan = await loadMigrationAndSchemaPlan(gen1ReleaseSha256);
+  const gen2MigrationPlan = await loadMigrationAndSchemaPlan(gen2ReleaseSha256);
+  const gen1ImageId = "sha256:" + hash("image:gen1");
+  const gen2ImageId = "sha256:" + hash("image:gen2");
 
-  // Create immutable gen-1 and gen-2 release trees with real migration + Web2 schema plans.
-  const gen1ReleaseSha = hash("release-b427d02-gen1");
-  const gen2ReleaseSha = hash("release-95645cc-gen2");
-  const gen1MigrationPlan = await loadMigrationAndSchemaPlan(gen1ReleaseSha);
-  const gen2MigrationPlan = await loadMigrationAndSchemaPlan(gen2ReleaseSha);
-  const gen1ReleaseRoot = join(root, "release-gen1");
-  const gen2ReleaseRoot = join(root, "release-gen2");
-  const gen1ImageId = "sha256:" + hash("image-gen1-b427d02");
-  const gen2ImageId = "sha256:" + hash("image-gen2-95645cc");
   const gen1Bootstrap = await createImmutableReleaseTree(
-    gen1ReleaseRoot,
+    dirs.gen1Release,
     GEN1_SOURCE_HEAD,
     "1".repeat(40),
     gen1ImageId,
     gen1MigrationPlan,
     "gen1",
     trust,
-    privateKey,
+    signingKey,
   );
   const gen2Bootstrap = await createImmutableReleaseTree(
-    gen2ReleaseRoot,
+    dirs.gen2Release,
     GEN2_SOURCE_HEAD,
     "2".repeat(40),
     gen2ImageId,
     gen2MigrationPlan,
     "gen2",
     trust,
-    privateKey,
+    signingKey,
   );
 
-  // Docker socket + stateful local controller stub.
-  const socket = join(root, "docker.sock");
-  const sockServer = createNetServer();
-  sockServer.listen(socket);
-  await once(sockServer, "listening");
-  t.after(
-    () =>
-      new Promise<void>((resolve, reject) =>
-        sockServer.close((e) => (e ? reject(e) : resolve())),
-      ),
+  // Persist signed gen-2 bootstrap file for the managed key agent's admission.
+  const gen2BootstrapFile = join(dirs.secrets, "gen2-bootstrap.json");
+  await writeFile(
+    gen2BootstrapFile,
+    JSON.stringify(gen2Bootstrap, null, 2) + "\n",
+    { mode: 0o600 },
   );
-  const installationId = "pirate-upgrade-web2-6343-01";
-  const durableScope = hash("upgrade-durable-scope");
-  const daemonId = "daemon-upgrade-fixture-1";
-  const networkId = hash("upgrade-bridge-network");
+
+  // Set up real Docker stub backed by disposable-web2-container.ts.
+  const daemonId = "DAEMON-UPGRADE-DISPOSABLE-01";
+  const networkId = hash("network:" + installationId);
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   const hostFingerprint = canonicalDigest({
     machineId,
@@ -790,57 +1187,61 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     installationId,
     stateRoot: root,
   });
+  const containerLogFile = join(root, "container.log");
+  await writeFile(containerLogFile, "", { mode: 0o600 });
 
-  const gen1Spec = makeContainerSpec(
+  const stateRoots = {
+    configuration: dirs.plan,
+    database: dirs.database,
+    objects: dirs.objects,
+    jobs: dirs.jobs,
+    scheduler: dirs.scheduler,
+    readiness: dirs.readiness,
+  };
+  const gen1ContainerSpec = makeContainerSpec(
     installationId,
-    gen1ReleaseRoot,
+    dirs.gen1Release,
     gen1ImageId,
-    planDir,
+    dirs.plan,
     networkId,
     stateRoots,
-    runtimeDir,
-    "pirate-web2-app-gen1",
+    dirs.runtime,
+    "pirate-web2-gen1",
+    upstreamPort,
   );
-  const gen2Spec = makeContainerSpec(
+  const gen2ContainerSpec = makeContainerSpec(
     installationId,
-    gen2ReleaseRoot,
+    dirs.gen2Release,
     gen2ImageId,
-    planDir,
+    dirs.plan,
     networkId,
     stateRoots,
-    runtimeDir,
-    "pirate-web2-app-gen2",
+    dirs.runtime,
+    "pirate-web2-gen2",
+    upstreamPort,
   );
-  // Spawn a real disposable OS process to back the running gen-1 container so
-  // local-target-controller.stop() verifies genuine OS lifetime termination!
-  const gen1Process = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
-    stdio: "ignore",
-  });
-  await once(gen1Process, "spawn");
-  assert(gen1Process.pid);
-  t.after(() => {
-    try { gen1Process.kill("SIGKILL"); } catch {}
-  });
 
-  const gen1ContainerId = hash("gen1-running-container-id");
+  const gen1ContainerId = hash("initial-gen1-container:" + installationId);
   const docker = await createUpgradeDockerStub(root, {
     daemonId,
     networkId,
-    counts: { create: 0, start: 0, stop: 0, rm: 0 },
+    containerScript: DISPOSABLE_CONTAINER_SCRIPT,
+    logFile: containerLogFile,
+    availableImages: [gen1ImageId, gen2ImageId],
     containers: [
       {
         Id: gen1ContainerId,
-        Name: "/" + gen1Spec.name,
-        Image: gen1Spec.imageId,
+        Name: "/" + gen1ContainerSpec.name,
+        Image: gen1ImageId,
         Config: {
-          Image: gen1Spec.imageId,
-          Entrypoint: [gen1Spec.argv[0]!],
-          Cmd: gen1Spec.argv.slice(1),
-          User: gen1Spec.user,
-          Hostname: gen1Spec.name,
+          Image: gen1ImageId,
+          Entrypoint: [gen1ContainerSpec.argv[0]!],
+          Cmd: gen1ContainerSpec.argv.slice(1),
+          User: gen1ContainerSpec.user,
+          Hostname: gen1ContainerSpec.name,
           Labels: {
             "io.pirate.installation": installationId,
-            "io.pirate.resource": gen1Spec.key,
+            "io.pirate.resource": gen1ContainerSpec.key,
           },
         },
         HostConfig: {
@@ -850,156 +1251,166 @@ async function createPopulatedGen1Fixture(t: TestContext) {
           RestartPolicy: { Name: "no" },
           CapDrop: ["ALL"],
         },
-        Mounts: gen1Spec.mounts.map((m) => ({
+        Mounts: gen1ContainerSpec.mounts.map((m) => ({
           Source: m.source,
           Destination: m.target,
           RW: !m.readOnly,
         })),
         State: {
-          Status: "running",
-          Running: true,
+          Status: "created",
+          Running: false,
           Paused: false,
           Restarting: false,
           Dead: false,
-          Pid: gen1Process.pid,
+          Pid: 0,
           ExitCode: 0,
-          StartedAt: "2026-12-06T12:00:00.000Z",
+          StartedAt: "",
         },
       },
     ],
+    counts: { create: 0, start: 0, stop: 0, rm: 0 },
+    injectLostReply: null,
+    injectStartFailure: false,
   });
+
   await writeFile(
-    join(root, "resources", evidenceId(gen1Spec.key) + ".json"),
-    JSON.stringify({ id: gen1ContainerId, key: gen1Spec.key }) + "\n",
+    join(dirs.resources, evidenceId(gen1ContainerSpec.key) + ".json"),
+    JSON.stringify({
+      id: gen1ContainerId,
+      key: gen1ContainerSpec.key,
+    }) + "\n",
     { mode: 0o600 },
   );
 
-  const caPath = join(root, "secrets/tls.crt");
-  const caddyStubPath = join(root, "secrets/caddy-stub");
-  await writeFile(caddyStubPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const dockerSocket = join(root, "docker.sock");
+  const dummySocketServer = createNetServer();
+  dummySocketServer.listen(dockerSocket);
+  await once(dummySocketServer, "listening");
+  await chmod(dockerSocket, 0o600);
+
   const ingress: PublicIngress = {
     schema: "pirate.linux-public-ingress/1",
     origin,
-    upstream: "https://127.0.0.1:18443",
-    upstreamServerName: "127.0.0.1",
-    upstreamCaFile: caPath,
-    upstreamCaSha256: hash(await readFile(caPath)),
+    upstream: `https://127.0.0.1:${upstreamPort}`,
+    upstreamServerName,
+    upstreamCaFile: tls.certificateFile,
+    upstreamCaSha256: tls.caSha256,
     executable: caddyStubPath,
     executableSha256: hash(await readFile(caddyStubPath)),
-    configurationFile: join(root, "ingress-config/Caddyfile"),
-    dataDirectory: join(root, "ingress-data"),
+    configurationFile: join(dirs.ingressConfig, "Caddyfile"),
+    dataDirectory: dirs.ingressData,
     httpPort: 18080,
     httpsPort: 18444,
     tls: { kind: "local-fixture-ca" },
   };
 
-  const makeTarget = (spec: InstalledContainer): InstalledTarget => ({
+  const makeTarget = (container: InstalledContainer): InstalledTarget => ({
     installationId,
     daemonId,
     docker: docker.docker,
     dockerSha256: docker.dockerSha256,
-    socket,
-    dockerConfig: join(root, "docker-config"),
+    socket: dockerSocket,
+    dockerConfig: dirs.dockerConfig,
     stateRoot: root,
-    maintenanceDirectory: join(root, "maintenance"),
-    resourceDirectory: join(root, "resources"),
-    outputDirectory: join(root, "output"),
+    maintenanceDirectory: dirs.maintenance,
+    resourceDirectory: dirs.resources,
+    outputDirectory: dirs.output,
     cwd: root,
     environment: { HOME: process.env.HOME },
     hostWriters: [],
-    allowedReadOnlyRoots: [planDir],
-    allowedWritableRoots: [join(root, "state"), runtimeDir],
-    containers: [spec],
+    allowedReadOnlyRoots: [dirs.plan],
+    allowedWritableRoots: [dirs.state, dirs.runtime],
+    containers: [container],
   });
 
-  const gen1Target = makeTarget(gen1Spec);
-  const gen2Target = makeTarget(gen2Spec);
-  const currentAdmissionFile = join(root, "web2-host-admission.json");
-  const activationFile = join(root, "web2-publishing-activation.json");
-  const nowMs = Date.now();
-
-  const makeGraph = (
+  const makeBaseGraph = (
     releaseRoot: string,
-    extraBindings: NativeGraph["applicationBindings"],
+    extraBindings: NativeGraph["applicationBindings"] = [],
   ): Omit<NativeGraph, "directoryRuntimeBinding"> => ({
     installationId,
     durableScope,
     releaseRoot,
     schemaPath: join(releaseRoot, "workerd.capnp"),
     stateRoots,
-    socket: join(runtimeDir, "control.sock"),
-    applicationBindings: extraBindings,
+    socket: join(dirs.runtime, "control.sock"),
+    applicationBindings: [
+      {
+        name: "APPLICATION_PROFILE_HASH",
+        text: hashText("upgrade-app-profile"),
+      },
+      {
+        name: "RECOGNITION_PROFILE_JSON",
+        text: JSON.stringify(recognitionProfile),
+      },
+      ...extraBindings,
+    ],
     actors: [],
-    requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
+    requiredRoles: [
+      "application",
+      "database",
+      "objects",
+      "jobs",
+      "scheduler",
+      "assets",
+    ],
     queueConfiguration: { scope: durableScope },
     maintenanceConfiguration: { scope: durableScope },
     allowedOrigins: [origin, hosted.proxyUrl],
-    secretBindings: [],
-    listenAddress: "127.0.0.1:18443",
-    tls: {
-      keyFile: join(root, "secrets/tls.key"),
-      certificateFile: join(root, "secrets/tls.crt"),
-    },
+    secretBindings: [
+      { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: publisherKeyFile },
+    ],
+    listenAddress: `127.0.0.1:${upstreamPort}`,
+    tls: { keyFile: tls.keyFile, certificateFile: tls.certificateFile },
     migrationPlanFile: join(releaseRoot, "migration-plan.json"),
-    probePlanFile: join(planDir, "probe-plan.json"),
-    readbackKeyFile: join(root, "secrets/readback.key"),
+    probePlanFile: join(dirs.plan, "probe-plan.json"),
+    readbackKeyFile,
   });
 
-  const gen1PolicyBody: Web2RuntimeBindingPolicy = {
+  const gen1Target = makeTarget(gen1ContainerSpec);
+  const gen2Target = makeTarget(gen2ContainerSpec);
+  const nowMs = Date.now();
+  const currentAdmissionFile = join(dirs.admission, "web2-host-admission.json");
+  const activationFile = join(dirs.admission, "web2-publishing-activation.json");
+
+  const priorPolicyBody: Web2RuntimeBindingPolicy = {
     schema: "pirate.web2-runtime-binding-policy/1",
-    bootstrapArtifactDigest: gen1Bootstrap.body.artifactDigest,
-    bootstrapSourceDigest: gen1Bootstrap.body.sourceDigest,
     installationId,
     generation: 1,
     issuedAt: nowMs - 120_000,
-    expiresAt: nowMs + 3_600_000,
+    expiresAt: nowMs + 86_400_000,
     origin,
     hostFingerprint,
-    graph: makeGraph(gen1ReleaseRoot, []),
+    bootstrapArtifactDigest: gen1Bootstrap.body.artifactDigest,
+    bootstrapSourceDigest: gen1Bootstrap.body.sourceDigest,
+    bindingDirectory: dirs.plan,
+    currentAdmissionFile,
+    nativeRuntimeDirectory: dirs.runtime,
     target: gen1Target,
     ingress,
-    currentAdmissionFile,
-    bindingDirectory: planDir,
-    nativeRuntimeDirectory: runtimeDir,
+    graph: makeBaseGraph(dirs.gen1Release, []),
   };
-  const gen2PolicyBody: Web2RuntimeBindingPolicy = {
-    ...gen1PolicyBody,
+  const successorPolicyBody: Web2RuntimeBindingPolicy = {
+    ...priorPolicyBody,
+    generation: 2,
     bootstrapArtifactDigest: gen2Bootstrap.body.artifactDigest,
     bootstrapSourceDigest: gen2Bootstrap.body.sourceDigest,
-    generation: 2,
-    graph: makeGraph(gen2ReleaseRoot, [
-      { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([QUALIFIED_MIRROR_CID]) },
-    ]),
     target: gen2Target,
+    graph: makeBaseGraph(dirs.gen2Release, [
+      {
+        name: "COMMUNITY_MIRRORS_JSON",
+        text: JSON.stringify([QUALIFIED_MIRROR_CID]),
+      },
+    ]),
   };
-  const gen1Policy = signRecord(gen1PolicyBody, trust, privateKey);
-  const gen2Policy = signRecord(gen2PolicyBody, trust, privateKey);
+  const priorPolicy = signRecord(priorPolicyBody, trust, signingKey);
+  const successorPolicy = signRecord(successorPolicyBody, trust, signingKey);
 
-  // Build and persist gen-1 installation records (web2-original.json, web2-host-admission.json, web2-launch.json, web2-publishing-activation.json).
-  const gen1TargetDigest = web2TargetDigest(gen1Target, ingress, runtimeDir);
-  const gen2TargetDigest = web2TargetDigest(gen2Target, ingress, runtimeDir);
+  // Create immutable GEN-1 original plan, publishing activation, and launch files on disk.
   const gen1Evidence = await authenticateWeb2Enrollment(chain, draft);
-  const gen1FullRelease: FullRelease = {
-    ...gen1Bootstrap.body,
-    schema: "pirate.complete-linux-web2-release/1",
-    graph: {
-      ...gen1PolicyBody.graph,
-      directoryRuntimeBinding: JSON.stringify(deployment),
-      applicationBindings: [
-        { name: "COMMUNITY_NAME", text: draft.name },
-        { name: "PLAN_ID", text: draft.deployment.planId },
-        { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile },
-      ],
-    },
-    requiredRoles: gen1PolicyBody.graph.requiredRoles,
-  };
-  const signedGen1Release = signRecord(gen1FullRelease, trust, privateKey);
-  const signedGen1AppRelease = signRecord(
-    web2ApplicationReleaseBody(gen1FullRelease),
-    trust,
-    privateKey,
-  );
-  const gen1PlanBody: Web2InstallPlan = {
+  const gen1TargetDigest = web2TargetDigest(gen1Target, ingress, dirs.runtime);
+  const gen2TargetDigest = web2TargetDigest(gen2Target, ingress, dirs.runtime);
+
+  const gen1OriginalPlanBody: Web2InstallPlan = {
     schema: "pirate.linux-web2-install-plan/1",
     planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
     installationId,
@@ -1017,40 +1428,14 @@ async function createPopulatedGen1Fixture(t: TestContext) {
       maxSafeBlockAgeSeconds: deployment.freshness.maxSafeBlockAgeSeconds,
     },
   };
-  const signedGen1Plan = signRecord(gen1PlanBody, trust, privateKey);
-  const gen1AdmissionBody: Web2HostAdmission = {
-    schema: "pirate.linux-web2-host-admission/1",
-    installationId,
-    directoryInstallationId: draft.enrollment.installationId,
-    communityId: draft.enrollment.communityId,
-    generation: 1,
-    issuedAt: nowMs - 60_000,
-    expiresAt: nowMs + 3_600_000,
-    hostFingerprint,
-    releaseArtifactDigest: gen1Bootstrap.body.artifactDigest,
-    targetDigest: gen1TargetDigest,
-    draftDigest: canonicalDigest(draft),
-    revokedPlanIds: [],
-  };
-  const signedGen1Admission = signRecord(gen1AdmissionBody, trust, privateKey);
-  await writeFile(join(planDir, "web2-original.json"), JSON.stringify(signedGen1Plan) + "\n", {
-    mode: 0o600,
-  });
-  await writeFile(currentAdmissionFile, JSON.stringify(signedGen1Admission) + "\n", {
-    mode: 0o600,
-  });
+  const signedOriginalPlan = signRecord(
+    gen1OriginalPlanBody,
+    trust,
+    signingKey,
+  );
   await writeFile(
-    join(planDir, "web2-launch.json"),
-    JSON.stringify({
-      schema: "pirate.linux-web2-launch/1",
-      release: signedGen1Release,
-      applicationRelease: signedGen1AppRelease,
-      trust,
-      currentAdmissionFile,
-      minimumGeneration: 1,
-      privateRuntimeDirectory: runtimeDir,
-      maintenanceDirectory: join(root, "maintenance"),
-    }) + "\n",
+    join(dirs.plan, "web2-original.json"),
+    JSON.stringify(signedOriginalPlan, null, 2) + "\n",
     { mode: 0o600 },
   );
 
@@ -1113,7 +1498,10 @@ async function createPopulatedGen1Fixture(t: TestContext) {
   };
   const attBody = {
     schema: "pirate.web2-publishing-attachment/1" as const,
-    selection: { ...selBody, selectionDigest: hashJson(selBody) as `0x${string}` },
+    selection: {
+      ...selBody,
+      selectionDigest: hashJson(selBody) as `0x${string}`,
+    },
     authorization: {
       authorization: authBody,
       signature: await hosted.accounts.controller.signTypedData(
@@ -1123,162 +1511,190 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     custodyBindingDigest: hashText("upgrade-fixture-custody") as `0x${string}`,
   };
   const activationBody = web2PublishingActivationBodyFor({
-    plan: gen1PlanBody,
+    plan: gen1OriginalPlanBody,
     attachment: { ...attBody, digest: hashJson(attBody) as `0x${string}` },
-    managedProfileHash: hashText("upgrade-fixture-managed-profile") as `0x${string}`,
+    managedProfileHash: hashText(
+      "upgrade-fixture-managed-profile",
+    ) as `0x${string}`,
     managedProfileGeneration: 1,
   });
-  const signedActivation = signRecord(activationBody, trust, privateKey);
-  const activationJson = canonical(signedActivation) + "\n";
-  await writeFile(activationFile, activationJson, { mode: 0o600 });
-
-  // Initialize REAL empty SQLite D1 + R2 runtime using maintenance.bootstrap.mjs for gen 1!
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default {fetch(){return new Response('fixture')}}",
-    compatibilityDate: "2026-08-06",
-    d1Databases: ["DB"],
-    r2Buckets: ["MEDIA"],
+  const signedActivation = signRecord(activationBody, trust, signingKey);
+  await writeFile(activationFile, canonical(signedActivation) + "\n", {
+    mode: 0o600,
   });
-  t.after(() => mf.dispose());
-  const runtime = {
-    db: await mf.getD1Database("DB"),
-    media: (await mf.getR2Bucket("MEDIA")) as unknown as R2Bucket,
-    dispose: () => mf.dispose(),
+
+  // Write GEN-1 host admission & launch config.
+  const gen1AdmissionBody: Web2HostAdmission = {
+    schema: "pirate.linux-web2-host-admission/1",
+    installationId,
+    directoryInstallationId: draft.enrollment.installationId,
+    communityId: draft.enrollment.communityId,
+    generation: 1,
+    issuedAt: nowMs - 60_000,
+    expiresAt: nowMs + 86_400_000,
+    hostFingerprint,
+    releaseArtifactDigest: gen1Bootstrap.body.artifactDigest,
+    targetDigest: gen1TargetDigest,
+    draftDigest: canonicalDigest(draft),
+    revokedPlanIds: [],
   };
-  const originalObj: Web2NativeOriginal = {
+  const signedGen1Admission = signRecord(gen1AdmissionBody, trust, signingKey);
+  await writeFile(
+    currentAdmissionFile,
+    JSON.stringify(signedGen1Admission, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+
+  const gen1Graph: NativeGraph = {
+    ...structuredClone(priorPolicyBody.graph),
+    directoryRuntimeBinding: JSON.stringify(deployment),
+    applicationBindings: [
+      ...structuredClone(priorPolicyBody.graph.applicationBindings),
+      { name: "COMMUNITY_NAME", text: draft.name },
+      { name: "PLAN_ID", text: draft.deployment.planId },
+      { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile },
+    ],
+  };
+  const gen1FullReleaseBody: FullRelease = {
+    ...structuredClone(gen1Bootstrap.body),
+    schema: "pirate.complete-linux-web2-release/1",
+    graph: gen1Graph,
+    requiredRoles: gen1Graph.requiredRoles,
+  };
+  const signedGen1Release = signRecord(gen1FullReleaseBody, trust, signingKey);
+  const signedGen1AppRelease = signRecord(
+    web2ApplicationReleaseBody(gen1FullReleaseBody),
+    trust,
+    signingKey,
+  );
+  const gen1Launch: Web2LaunchConfiguration = {
+    schema: "pirate.linux-web2-launch/1",
+    release: signedGen1Release,
+    applicationRelease: signedGen1AppRelease,
+    trust,
+    currentAdmissionFile,
+    minimumGeneration: 1,
+    privateRuntimeDirectory: dirs.runtime,
+    maintenanceDirectory: dirs.maintenance,
+  };
+  await writeFile(
+    join(dirs.plan, "web2-launch.json"),
+    JSON.stringify(gen1Launch, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+
+  const gen1OriginalNative: Web2NativeOriginal = {
     schema: "pirate.web2-native-application-original/1",
-    record: signedGen1Plan,
+    record: signedOriginalPlan,
     release: signedGen1AppRelease,
     trust,
     durableScope,
   };
-  const originalJson = nativeCanonical(originalObj);
-  const gen1InitRes = await maintenanceBootstrap.fetch(
-    new Request("http://localhost/initialize", { method: "POST" }),
-    {
-      DB: runtime.db,
-      MEDIA: runtime.media,
-      MIGRATION_PLAN_JSON: JSON.stringify(gen1MigrationPlan),
-      NATIVE_APPLICATION_ORIGINAL_JSON: originalJson,
-    },
+
+  // Start the REAL gen-1 container OS process via fake-docker-upgrade!
+  // On boot it initializes persisted D1 via maintenance.bootstrap.mjs and opens TLS HTTPS.
+  await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);
+  await waitForUpstreamReady(
+    upstreamPort,
+    upstreamCa,
+    upstreamServerName,
+    originHost,
   );
-  assert.equal(gen1InitRes.status, 200, await gen1InitRes.clone().text());
 
-  // Populate gen-1 application state via the real linuxApplication.fetch entrypoint!
-  const pinServiceStub = {
-    fetch: async () => Response.json({ ok: true }),
-  };
-  const managedReleaseStub = {
-    fetch: async () =>
-      Response.json({
-        profileHash: activationBody.managedProfileHash,
-        ownerRelease: {
-          configured: true,
-          grantSha256: ownerGrant.sha256,
-          selectionDigest: attBody.selection.selectionDigest,
-          admissionReference: selBody.admissionReference,
-        },
-      }),
-  };
-  const makeAppEnv = (extra: Record<string, unknown> = {}) => ({
-    DB: runtime.db,
-    MEDIA: runtime.media,
-    JOBS: { send: async () => {} },
-    ASSETS: { fetch: async () => new Response("fixture assets") },
-    COMMUNITY_NAME: draft.name,
-    PLAN_ID: deployment.planId,
-    APPLICATION_PROFILE_HASH: hashText("upgrade-app-profile"),
-    COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + "5".padStart(64, "0"),
-    MANAGED_PROFILE_HASH: activationBody.managedProfileHash!,
-    RECOGNITION_PROFILE_JSON: JSON.stringify(recognitionProfile),
-    COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
-    NATIVE_APPLICATION_ORIGINAL_JSON: originalJson,
-    WEB2_PUBLISHING_ACTIVATION_JSON: activationJson,
-    COMMUNITY_PIN_SERVICE: pinServiceStub,
-    MANAGED_RELEASE_SERVICE: managedReleaseStub,
-    ...extra,
-  });
-
-  const gen1Env = makeAppEnv();
+  // 1) Authenticate over REAL HTTPS against gen-1 to create an account + session cookie + owner profile!
   const ownerAccount = hosted.accounts.controller;
-  const postGen1 = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-    linuxApplication.fetch(
-      new Request(origin + path, {
-        method: "POST",
-        headers: { origin, "content-type": "application/json", ...headers },
-        body: JSON.stringify(body),
-      }),
-      gen1Env as never,
-    );
-
-  // 1) Real MOSS login -> creates community_accounts, credential_bindings, community_sessions, native_business_bindings.
-  const chRes = await postGen1("/api/auth/challenge", { address: ownerAccount.address });
-  assert.equal(chRes.status, 200, await chRes.clone().text());
-  const ch = (await chRes.json()) as { id: string; message: string };
-  const verifyRes = await postGen1("/api/auth/verify", {
-    id: ch.id,
-    signature: await ownerAccount.signMessage({ message: ch.message }),
+  const challengeRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/auth/challenge",
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ address: ownerAccount.address }),
   });
-  assert.equal(verifyRes.status, 200, await verifyRes.clone().text());
-  const sessionCookie = verifyRes.headers.get("set-cookie")!.split(";")[0]!;
-  const verifyBody = (await verifyRes.json()) as {
-    authenticated: boolean;
-    csrf: string;
+  assert.equal(challengeRes.status, 200, challengeRes.body.toString("utf8"));
+  const challenge = JSON.parse(challengeRes.body.toString("utf8")) as {
+    id: string;
+    message: string;
   };
-  assert.equal(verifyBody.authenticated, true);
-  const authHeaders = {
-    cookie: sessionCookie,
-    "x-csrf-token": verifyBody.csrf,
-  };
-  const preSessionRes = await linuxApplication.fetch(
-    new Request(origin + "/api/session", { headers: { cookie: sessionCookie } }),
-    gen1Env as never,
-  );
-  assert.equal(preSessionRes.status, 200, await preSessionRes.clone().text());
-  const sessionView = (await preSessionRes.json()) as {
+  const loginSig = await ownerAccount.signMessage({
+    message: challenge.message,
+  });
+  const verifyRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/auth/verify",
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ id: challenge.id, signature: loginSig }),
+  });
+  assert.equal(verifyRes.status, 200, verifyRes.body.toString("utf8"));
+  const sessionCookie = extractCookieHeader(verifyRes.headers);
+
+  const gen1SessionRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/session",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(gen1SessionRes.status, 200);
+  const gen1Session = JSON.parse(gen1SessionRes.body.toString("utf8")) as {
     authenticated: boolean;
     authorId: Hex;
     mossAddress: string;
+    publisher: boolean;
     csrf: string;
   };
-  assert.equal(sessionView.authenticated, true);
-  assert(typeof sessionView.authorId === "string" && sessionView.authorId.startsWith("0x"));
-  const preOwnerRes = await linuxApplication.fetch(
-    new Request(origin + "/api/profile/owner", { headers: { cookie: sessionCookie } }),
-    gen1Env as never,
-  );
-  assert.equal(preOwnerRes.status, 200, await preOwnerRes.clone().text());
-  const preOwner = (await preOwnerRes.json()) as { accountId: string };
-  const sessionBody = {
-    accountId: preOwner.accountId,
-    authorId: sessionView.authorId,
-    mossAddress: sessionView.mossAddress,
-    csrf: sessionView.csrf,
-  };
-  assert(typeof sessionBody.accountId === "string" && sessionBody.accountId.length > 0);
+  assert.equal(gen1Session.authenticated, true);
 
-  // 2) Save a real owner profile (community_profiles).
-  const profilePut = await linuxApplication.fetch(
-    new Request(origin + "/api/profile/owner", {
-      method: "PUT",
-      headers: { origin, "content-type": "application/json", ...authHeaders },
-      body: JSON.stringify({
-        mutationId: "33333333-3333-4333-8333-333333333333",
-        expectedRevision: 0,
-        displayName: "Community Founder",
-        bio: "Original catalog song recorded before generation upgrade.",
-        avatarRef: null,
-        coverRef: null,
-      }),
+  const profilePut = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/profile/owner",
+    method: "PUT",
+    headers: {
+      origin,
+      cookie: sessionCookie,
+      "x-csrf-token": gen1Session.csrf,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      mutationId: "33333333-3333-4333-8333-333333333333",
+      expectedRevision: 0,
+      displayName: "Harbor Steward",
+      bio: "Preserved profile across offline Linux upgrade",
+      avatarRef: null,
+      coverRef: null,
     }),
-    gen1Env as never,
-  );
-  assert.equal(profilePut.status, 200, await profilePut.clone().text());
+  });
+  assert.equal(profilePut.status, 200, profilePut.body.toString("utf8"));
+  const gen1OwnerRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/profile/owner",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(gen1OwnerRes.status, 200);
+  const gen1Profile = JSON.parse(gen1OwnerRes.body.toString("utf8")) as {
+    accountId: string;
+    profile: { authorId: string; displayName: string; bio: string };
+  };
 
-  // 3) Publish a real pirate.community-post/4 song on-chain + pin MP3 audio/lyrics/manifest + populate D1 catalog obligations!
+  // 2) Publish a real pirate.community-post/4 song on-chain + pin audio/lyrics/manifest,
+  //    then cleanly stop gen-1 briefly to commit the D1 publication obligations & R2 audio
+  //    into the persisted stateRoots and restart gen-1 so gen-1 is live & populated!
   const audioBytes = new Uint8Array(4096);
-  for (let i = 0; i < audioBytes.length; i++) audioBytes[i] = (i * 31 + 17) & 0xff;
+  for (let i = 0; i < audioBytes.length; i++)
+    audioBytes[i] = (i * 31 + 17) & 0xff;
   const audioPin = await preparePin(audioBytes, "audio/mpeg");
   hosted.pins.set(audioPin.uri, audioBytes);
 
@@ -1314,7 +1730,7 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     postsContract: input.config.postsContract,
     communityId: input.config.communityId,
     postId,
-    authorId: sessionBody.authorId,
+    authorId: gen1Session.authorId,
     kind: "song" as const,
     revision: 1,
     configurationRevision: input.config.configurationRevision,
@@ -1359,10 +1775,12 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     },
   });
   const postManifestBytes = new TextEncoder().encode(canonical(postManifest));
-  const postManifestPin = await preparePin(postManifestBytes, "application/json");
+  const postManifestPin = await preparePin(
+    postManifestBytes,
+    "application/json",
+  );
   hosted.pins.set(postManifestPin.uri, postManifestBytes);
 
-  // Publish revision on the local Posts contract as the community publisher.
   const publishTxHash = await publisherWallet.sendTransaction({
     to: input.config.postsContract,
     data: encodeFunctionData({
@@ -1373,7 +1791,7 @@ async function createPopulatedGen1Fixture(t: TestContext) {
         postId,
         0n,
         BigInt(input.config.configurationRevision),
-        sessionBody.authorId,
+        gen1Session.authorId,
         0,
         postManifestPin.sha256,
         postManifestPin.uri,
@@ -1381,111 +1799,195 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     }),
   });
   await hosted.mine();
-  const publishReceipt = await hosted.client.getTransactionReceipt({ hash: publishTxHash });
+  const publishReceipt = await hosted.client.getTransactionReceipt({
+    hash: publishTxHash,
+  });
   assert.equal(publishReceipt.status, "success");
 
-  // Populate D1 media_submissions, publication_jobs, and publication_catalog_obligations (as real gen-1 publish does).
-  const submissionId = "11111111-1111-4111-8111-111111111111";
-  const jobId = "22222222-2222-4222-8222-222222222222";
-  const nowSec = hosted.state.clock;
-  await runtime.media.put(`submissions/${submissionId}/audio.mp3`, audioBytes, {
-    httpMetadata: { contentType: "audio/mpeg" },
-  });
-  await runtime.db.batch([
-    runtime.db
-      .prepare(
-        `INSERT INTO media_submissions(
-          submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-          metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-          object_key,upload_state,object_etag,created_at,sealed_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      )
-      .bind(
-        submissionId,
-        sessionBody.accountId,
-        sessionBody.authorId,
-        postId,
-        "idem-upgrade-fixture-1",
-        hashText("req-upgrade-fixture-1"),
-        JSON.stringify({
-          title: postManifest.title,
-          language: postManifest.language,
-          rating: postManifest.rating,
-          lyricsText: lyricsObj.sourceText,
-        }),
-        ownerWallet,
-        JSON.stringify({ mode: "owner_curated" }),
-        audioPin.sha256,
-        audioBytes.byteLength,
-        `submissions/${submissionId}/audio.mp3`,
-        "sealed",
-        "etag-upgrade-fixture-1",
-        nowSec,
-        nowSec,
-      ),
-    runtime.db
-      .prepare(
-        `INSERT INTO publication_jobs(
-          job_id,submission_id,input_hash,authority_json,phase,
-          progress_json,revision,due_at,created_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-      )
-      .bind(
-        jobId,
-        submissionId,
-        hashText("job-input-upgrade-fixture-1"),
-        JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
-        "publication",
-        JSON.stringify({ transactionHash: publishTxHash }),
-        1,
-        nowSec,
-        nowSec,
-        nowSec,
-      ),
-    runtime.db
-      .prepare(
-        `INSERT INTO publication_catalog_obligations(
-          job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
-        ) VALUES(?,?,?,?,?,?,?,?)`,
-      )
-      .bind(
-        jobId,
-        intentJson,
-        intentSha256,
-        reservationId,
-        "complete",
-        JSON.stringify({ postId, transactionHash: publishTxHash }),
-        JSON.stringify({ transactionHash: publishTxHash, status: "success" }),
-        JSON.stringify({ promoted: true, reservationId }),
-      ),
-    runtime.db
-      .prepare("UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?")
-      .bind(nowSec, jobId),
+  // Stop gen-1 cleanly, persist the published song obligations & R2 audio, and restart gen-1.
+  await execFileAsync(docker.docker, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen1ContainerId,
   ]);
+  const seedMf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('seed'); } }",
+    compatibilityDate: "2026-08-06",
+    d1Databases: { DB: `database-${durableScope}` },
+    r2Buckets: { MEDIA: `objects-${durableScope}` },
+    d1Persist: dirs.database,
+    r2Persist: dirs.objects,
+  });
+  try {
+    const db = await seedMf.getD1Database("DB");
+    const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+    const submissionId = "11111111-1111-4111-8111-111111111111";
+    const jobId = "22222222-2222-4222-8222-222222222222";
+    const nowSec = hosted.state.clock;
+    await media.put(`submissions/${submissionId}/audio.mp3`, audioBytes, {
+      httpMetadata: { contentType: "audio/mpeg" },
+    });
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO media_submissions(
+            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+            object_key,upload_state,object_etag,created_at,sealed_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          submissionId,
+          gen1Profile.accountId,
+          gen1Session.authorId,
+          postId,
+          "idem-upgrade-fixture-1",
+          hashText("req-upgrade-fixture-1"),
+          JSON.stringify({
+            title: postManifest.title,
+            language: postManifest.language,
+            rating: postManifest.rating,
+            lyricsText: lyricsObj.sourceText,
+          }),
+          ownerWallet,
+          JSON.stringify({ mode: "owner_curated" }),
+          audioPin.sha256,
+          audioBytes.byteLength,
+          `submissions/${submissionId}/audio.mp3`,
+          "sealed",
+          "etag-upgrade-fixture-1",
+          nowSec,
+          nowSec,
+        ),
+      db
+        .prepare(
+          `INSERT INTO publication_jobs(
+            job_id,submission_id,input_hash,authority_json,phase,
+            progress_json,revision,due_at,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          jobId,
+          submissionId,
+          hashText("job-input-upgrade-fixture-1"),
+          JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
+          "publication",
+          JSON.stringify({ transactionHash: publishTxHash }),
+          1,
+          nowSec,
+          nowSec,
+          nowSec,
+        ),
+      db
+        .prepare(
+          `INSERT INTO publication_catalog_obligations(
+            job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+          ) VALUES(?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          jobId,
+          intentJson,
+          intentSha256,
+          reservationId,
+          "complete",
+          JSON.stringify({ postId, transactionHash: publishTxHash }),
+          JSON.stringify({ transactionHash: publishTxHash, status: "success" }),
+          JSON.stringify({ promoted: true, reservationId }),
+        ),
+      db
+        .prepare(
+          "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
+        )
+        .bind(nowSec, jobId),
+    ]);
+  } finally {
+    await seedMf.dispose();
+  }
 
-  // Verify gen-1 serves the populated song, proof, audio range, session, and profile before upgrade.
-  const preFeed = await linuxApplication.fetch(new Request(origin + "/api/feed"), gen1Env as never);
-  assert.equal(preFeed.status, 200, await preFeed.clone().text());
-  const preFeedJson = (await preFeed.json()) as { posts: Array<{ manifest: { postId: string } }> };
-  assert.equal(preFeedJson.posts.length, 1);
-  assert.equal(preFeedJson.posts[0]!.manifest.postId, postId);
-
-  const holder = await processIdentity(process.pid);
-  assert(holder);
-  const lease = await acquireOperation(
-    join(root, "control"),
-    "upgrade-op",
-    installationId,
-    { fromGeneration: 1, toGeneration: 2 },
-    holder.pidNamespace,
+  // Restart gen-1 and reset Docker counters to 0 so test assertions measure upgrade mutations cleanly!
+  await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);
+  await waitForUpstreamReady(
+    upstreamPort,
+    upstreamCa,
+    upstreamServerName,
+    originHost,
   );
+  const resetState = await docker.readState();
+  resetState.counts = { create: 0, start: 0, stop: 0, rm: 0 };
+  await docker.writeState(resetState);
 
-  // Helper to sign a fresh controller approval over any generation/target/release binding.
+  // Start the REAL installed managed key agent over Unix socket with generation-2 admissions!
+  const selfProc = await processIdentity(process.pid);
+  assert(selfProc);
+  const keyLease = await acquireOperation(
+    dirs.keyLease,
+    "managed-key-server-lease",
+    installationId,
+    { kind: "managed-key-server" },
+    selfProc.pidNamespace,
+  );
+  const keySocket = join(dirs.keyAgent, "key-agent.sock");
+  const gen2Admissions: Web2SigningAdmission[] = [
+    {
+      purpose: "full-release",
+      generation: 2,
+      bootstrapFile: gen2BootstrapFile,
+      durableScope,
+    },
+    {
+      purpose: "application-release",
+      generation: 2,
+      bootstrapFile: gen2BootstrapFile,
+      durableScope,
+    },
+    {
+      purpose: "host-admission",
+      generation: 2,
+      hostFingerprint,
+      releaseArtifactDigest: gen2Bootstrap.body.artifactDigest,
+      targetDigest: gen2TargetDigest,
+    },
+    {
+      purpose: "install-plan",
+      generation: 2,
+      durableScope,
+      hostFingerprint,
+      releaseArtifactDigest: gen2Bootstrap.body.artifactDigest,
+      releaseSourceDigest: gen2Bootstrap.body.sourceDigest,
+      targetDigest: gen2TargetDigest,
+      registeredPlan: {
+        currentAdmissionFile: join(dirs.plan, "web2-upgrade-admission.json"),
+        boundRuntimeFile: join(dirs.plan, "web2-upgrade-bound-runtime.json"),
+        registrationAuthority: gen1OriginalPlanBody.registrationAuthority,
+      },
+    },
+  ];
+  const keyServer = await startManagedKeyAgent({
+    directory: dirs.keyAgent,
+    socket: keySocket,
+    installationId,
+    authenticationKey: keyAuthBytes,
+    lease: keyLease,
+    keys: [],
+    signingKeyFile,
+    trust,
+    permittedProfileDigests: new Set<string>(),
+    web2Signing: {
+      directory: dirs.web2Signing,
+      admissions: gen2Admissions,
+    },
+    capturedRoots: [dirs.plan, dirs.database, dirs.objects],
+  });
+
+  // Helper to build a controller-signed installation plan commitment.
   const signControllerApproval = async (
     generation: number,
     releaseArtifactDigest: Hex,
     releaseSourceDigest: Hex,
-    targetDigest: string,
+    targetDigestForPlan: string,
     signer = hosted.accounts.controller,
   ): Promise<Web2InstallationPlanCommitment> => {
     const unsigned = unsignedInstallationPlanCommitment({
@@ -1493,11 +1995,11 @@ async function createPopulatedGen1Fixture(t: TestContext) {
       installationId: draft.enrollment.installationId,
       communityId: draft.enrollment.communityId,
       generation,
-      planId: gen1PlanBody.planId,
+      planId: gen1OriginalPlanBody.planId,
       durableScope,
       releaseArtifactDigest,
       releaseSourceDigest,
-      targetDigest,
+      targetDigest: targetDigestForPlan,
       hostFingerprint,
     });
     const controllerSignature = await signer.signTypedData(
@@ -1513,608 +2015,2618 @@ async function createPopulatedGen1Fixture(t: TestContext) {
     };
   };
 
-  const gen1ControllerApproval = await signControllerApproval(
-    1,
-    gen1Bootstrap.body.artifactDigest as Hex,
-    gen1Bootstrap.body.sourceDigest as Hex,
-    gen1TargetDigest,
-  );
-  const gen2ControllerApproval = await signControllerApproval(
+  const gen2Approval = await signControllerApproval(
     2,
     gen2Bootstrap.body.artifactDigest as Hex,
     gen2Bootstrap.body.sourceDigest as Hex,
     gen2TargetDigest,
   );
 
-  const makeUpgradeInputs = (
-    overrides: Partial<Web2StatePreservingUpgradeInputs> = {},
-  ): Web2StatePreservingUpgradeInputs => ({
-    lease,
-    trust,
-    chain,
-    now: () => Date.now(),
-    priorPolicy: gen1Policy,
-    successorBootstrap: gen2Bootstrap,
-    successorPolicy: gen2Policy,
-    controllerApproval: gen2ControllerApproval,
-    signRelease: async (body) => signRecord(body, trust, privateKey),
-    signApplicationRelease: async (body) => signRecord(body, trust, privateKey),
-    signAdmission: async (body) => signRecord(body, trust, privateKey),
-    signProfile: async (body) => signRecord(body, trust, privateKey),
-    ...overrides,
+  const policyDoc = policyDocument(hosted.policy);
+
+  const cliConfigPath = join(root, "upgrade-operation.json");
+  const writeCliConfig = async (
+    overrides: Partial<Web2UpgradeOperationConfiguration> = {},
+    targetPath = cliConfigPath,
+  ) => {
+    const cfg: Web2UpgradeOperationConfiguration = {
+      schema: "pirate.linux-web2-upgrade-operation/1",
+      installationId,
+      controlDirectory: dirs.control,
+      trust,
+      priorPolicy,
+      successorBootstrap: gen2Bootstrap,
+      successorPolicy,
+      controllerApproval: gen2Approval,
+      keyAuthenticationFile,
+      keyAgent: {
+        socket: keySocket,
+        web2SigningDirectory: dirs.web2Signing,
+      },
+      rpcTransportUrl: hosted.proxyUrl,
+      policy: policyDoc,
+      readback: { expectedPostId: postId, timeoutMs: 25_000 },
+      ...overrides,
+    };
+    await writeFile(targetPath, JSON.stringify(cfg, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    return targetPath;
+  };
+  await writeCliConfig();
+
+  t.after(async () => {
+    await docker.stopAllProcesses();
+    await keyServer.close().catch(() => {});
+    await new Promise<void>((resolve) =>
+      dummySocketServer.close(() => resolve()),
+    );
+    await hosted.close();
+    await restoreWritable(dirs.gen1Release);
+    await restoreWritable(dirs.gen2Release);
+    await rm(root, { recursive: true, force: true });
   });
 
   return {
     root,
-    planDir,
-    runtimeDir,
-    currentAdmissionFile,
-    activationFile,
-    activationJson,
+    dirs,
+    hosted,
+    trust,
+    signingKey,
     installationId,
     durableScope,
-    hostFingerprint,
     origin,
-    trust,
-    privateKey,
-    hosted,
-    chain,
-    runtime,
-    draft,
-    deployment,
+    originHost,
+    upstreamPort,
+    upstreamServerName,
+    upstreamCa,
     docker,
-    lease,
+    gen1ContainerId,
+    priorPolicy,
+    successorPolicy,
     gen1Bootstrap,
     gen2Bootstrap,
-    gen1Policy,
-    gen2Policy,
-    gen1PolicyBody,
-    gen2PolicyBody,
-    gen1TargetDigest,
-    gen2TargetDigest,
     gen1MigrationPlan,
     gen2MigrationPlan,
-    gen1ReleaseSha,
-    gen2ReleaseSha,
-    gen1PlanBody,
-    originalJson,
-    gen1ControllerApproval,
-    gen2ControllerApproval,
+    gen1OriginalNative,
+    gen1OriginalPlanBody,
+    signedOriginalPlan,
+    gen1TargetDigest,
+    gen2TargetDigest,
+    gen2Approval,
     signControllerApproval,
-    makeUpgradeInputs,
-    makeAppEnv,
-    sessionCookie,
-    sessionBody,
-    authHeaders,
+    cliConfigPath,
+    writeCliConfig,
     postId,
     audioBytes,
+    sessionCookie,
+    gen1Session,
+    gen1Profile,
+    activationFile,
+    containerLogFile,
+    input,
   };
 }
 
-test(
-  "state-preserving upgrade (gen 1 -> gen 2) preserves immutable original, session, profile, post, media, publishing authority and serves exact mirror CID with public CORS",
-  { timeout: 120_000 },
-  async (t) => {
-    const f = await createPopulatedGen1Fixture(t);
+test("installed operator CLI executes state-preserving upgrade on disposable HTTPS installation, survives cold restart, and replays idempotently", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
 
-    const originalRowBefore = await f.runtime.db
-      .prepare(
-        "SELECT singleton, original_digest, original_json FROM native_application_original WHERE singleton=1",
-      )
-      .first<{ singleton: number; original_digest: string; original_json: string }>();
-    assert(originalRowBefore);
-    const originalFileBefore = await readFile(join(f.planDir, "web2-original.json"), "utf8");
-    const activationFileBefore = await readFile(f.activationFile, "utf8");
+  // Confirm gen-1 serves populated state with empty mirrors before upgrade.
+  const preClientRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/.well-known/pirate-client.json",
+  });
+  assert.equal(preClientRes.status, 200);
+  assert.deepEqual(
+    (JSON.parse(preClientRes.body.toString("utf8")) as { mirrors: string[] })
+      .mirrors,
+    [],
+  );
 
-    // Run full host-side state-preserving upgrade, running real maintenance.bootstrap.mjs in verifyAfterStart!
-    let bootstrapResult: Record<string, unknown> | undefined;
-    const outcome = await executeWeb2StatePreservingUpgrade(
-      f.makeUpgradeInputs({
-        verifyAfterStart: async ({ upgrade, release }) => {
-          // Verify rendered Workerd config embeds BOTH immutable original AND signed upgrade AND COMMUNITY_MIRRORS_JSON.
-          const capnp = renderFullNativeConfig(
-            release.body.graph,
-            "serve",
-            "1".repeat(64),
-            join(f.runtimeDir, "web2-original.json"),
-            release.body.graph.socket,
-            true,
-            join(f.runtimeDir, "web2-upgrade.json"),
-          );
-          assert(capnp.includes('name="NATIVE_APPLICATION_ORIGINAL_JSON"'));
-          assert(capnp.includes('name="NATIVE_APPLICATION_UPGRADE_JSON"'));
-          assert(
-            capnp.includes(
-              `(name="COMMUNITY_MIRRORS_JSON",text=${JSON.stringify(JSON.stringify([QUALIFIED_MIRROR_CID]))})`,
-            ),
-          );
+  const originalBefore = await readFile(
+    join(f.dirs.plan, "web2-original.json"),
+    "utf8",
+  );
+  const activationBefore = await readFile(f.activationFile, "utf8");
 
-          // Run real maintenance.bootstrap.mjs initialize phase against the preserved D1 + R2!
-          const initRes = await maintenanceBootstrap.fetch(
-            new Request("http://localhost/initialize", { method: "POST" }),
-            {
-              DB: f.runtime.db,
-              MEDIA: f.runtime.media,
-              MIGRATION_PLAN_JSON: JSON.stringify(f.gen2MigrationPlan),
-              NATIVE_APPLICATION_ORIGINAL_JSON: f.originalJson,
-              NATIVE_APPLICATION_UPGRADE_JSON: nativeCanonical(upgrade),
-            },
-          );
-          assert.equal(initRes.status, 200, await initRes.clone().text());
-          bootstrapResult = (await initRes.json()) as Record<string, unknown>;
-        },
-      }),
-    );
+  // Invoke the REAL supported installed operator CLI as an external process!
+  const firstRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(
+    firstRun.exitCode,
+    0,
+    `CLI upgrade failed: stderr=${firstRun.stderr} containerLog=${await readFile(f.containerLogFile, "utf8")}`,
+  );
+  const outcome = JSON.parse(
+    firstRun.stdout.trim(),
+  ) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(outcome.installationId, f.installationId);
+  assert.equal(outcome.previousGeneration, 1);
+  assert.equal(outcome.generation, 2);
+  assert.equal(outcome.originalDigest, nativeDigest(f.gen1OriginalNative));
+  assert.equal(
+    outcome.previousReleaseSha256,
+    f.gen1MigrationPlan.releaseSha256,
+  );
+  assert.equal(outcome.releaseSha256, f.gen2MigrationPlan.releaseSha256);
 
-    assert.equal(outcome.generation, 2);
-    assert.equal(outcome.previousGeneration, 1);
-    assert.equal(bootstrapResult?.initialized, true);
-    assert.equal(bootstrapResult?.upgraded, true);
+  // Foreground control lease MUST be released cleanly after CLI finishes.
+  await assert.rejects(
+    () => lstat(join(f.dirs.control, "active-web2-service.json")),
+    /ENOENT/,
+  );
 
-    // Confirm immutable gen-1 original on disk and in D1 is 100% unchanged,
-    // and existing native_business_bindings still reference the immutable original_digest!
-    assert.equal(
-      await readFile(join(f.planDir, "web2-original.json"), "utf8"),
-      originalFileBefore,
-    );
-    assert.equal(await readFile(f.activationFile, "utf8"), activationFileBefore);
-    const originalRowAfter = await f.runtime.db
-      .prepare(
-        "SELECT singleton, original_digest, original_json FROM native_application_original WHERE singleton=1",
-      )
-      .first<{ singleton: number; original_digest: string; original_json: string }>();
-    assert.deepEqual(originalRowAfter, originalRowBefore);
-    const sessionBindingAfter = await f.runtime.db
-      .prepare(
-        "SELECT kind, account_id, original_digest FROM native_business_bindings WHERE kind='session'",
-      )
-      .first<{ kind: string; account_id: string; original_digest: string }>();
-    assert.deepEqual(sessionBindingAfter, {
-      kind: "session",
-      account_id: f.sessionBody.accountId,
-      original_digest: originalRowBefore.original_digest,
+  // Immutable GEN-1 original and publishing activation MUST be untouched byte-for-byte.
+  assert.equal(
+    await readFile(join(f.dirs.plan, "web2-original.json"), "utf8"),
+    originalBefore,
+  );
+  assert.equal(await readFile(f.activationFile, "utf8"), activationBefore);
+
+  // Durable completion receipt, committed upgrade, and updated launch config exist;
+  // transient journal and staging files are removed.
+  const completedReceipt = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
+    join(f.dirs.plan, "web2-upgrade-completed.json"),
+  );
+  assert.equal(completedReceipt.upgradeDigest, outcome.upgradeDigest);
+  assert.equal(completedReceipt.generation, 2);
+  for (const gone of [
+    "web2-upgrade-journal.json",
+    "web2-upgrade-staged.json",
+    "web2-upgrade-bound-runtime.json",
+    "web2-upgrade-admission.json",
+  ]) {
+    await assert.rejects(() => lstat(join(f.dirs.plan, gone)), /ENOENT/);
+  }
+  const updatedLaunch = await readPrivateJSON<Web2LaunchConfiguration>(
+    join(f.dirs.plan, "web2-launch.json"),
+  );
+  assert.equal(updatedLaunch.minimumGeneration, 2);
+  assert.equal(updatedLaunch.upgradeDigest, outcome.upgradeDigest);
+
+  const dockerAfterUpgrade = await f.docker.readState();
+  assert.deepEqual(dockerAfterUpgrade.counts, {
+    create: 1,
+    start: 1,
+    stop: 1,
+    rm: 1,
+  });
+  assert.equal(dockerAfterUpgrade.containers.length, 1);
+  const gen2Container = dockerAfterUpgrade.containers[0]!;
+  assert.equal(gen2Container.Name, "/pirate-web2-gen2");
+  assert.equal(gen2Container.State.Running, true);
+  const firstGen2Pid = gen2Container.State.Pid;
+  assert(firstGen2Pid > 0);
+
+  // Retry AFTER clean completion via the operator CLI: MUST return the exact same
+  // verified outcome with ZERO container mutations!
+  const replayRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(replayRun.exitCode, 0, replayRun.stderr);
+  assert.deepEqual(
+    JSON.parse(replayRun.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
+    outcome,
+  );
+  const dockerAfterReplay = await f.docker.readState();
+  assert.deepEqual(dockerAfterReplay.counts, dockerAfterUpgrade.counts);
+
+  // Perform a REAL COLD RESTART of the gen-2 container OS process!
+  await execFileAsync(f.docker.docker, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen2Container.Id,
+  ]);
+  await assert.rejects(() =>
+    httpsCall({
+      port: f.upstreamPort,
+      ca: f.upstreamCa,
+      serverName: f.upstreamServerName,
+      host: f.originHost,
+      path: "/.well-known/pirate-client.json",
+    }),
+  );
+  await execFileAsync(f.docker.docker, [
+    "container",
+    "start",
+    gen2Container.Id,
+  ]);
+  await waitForUpstreamReady(
+    f.upstreamPort,
+    f.upstreamCa,
+    f.upstreamServerName,
+    f.originHost,
+  );
+  const dockerAfterRestart = await f.docker.readState();
+  const restartedPid = dockerAfterRestart.containers[0]!.State.Pid;
+  assert(restartedPid > 0 && restartedPid !== firstGen2Pid);
+
+  // Verify ALL required public and private reads over REAL HTTPS after cold restart!
+  const externalOrigin = "https://jazleeuw.eth.limo";
+
+  const clientRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/.well-known/pirate-client.json",
+    headers: { origin: externalOrigin },
+  });
+  assert.equal(clientRes.status, 200);
+  assert.equal(clientRes.headers["access-control-allow-origin"], "*");
+  assert.equal(
+    clientRes.headers["access-control-allow-credentials"],
+    undefined,
+  );
+  const clientBody = JSON.parse(clientRes.body.toString("utf8")) as {
+    canonicalOrigin: string;
+    communityId: string;
+    mirrors: string[];
+  };
+  assert.equal(clientBody.canonicalOrigin, f.origin);
+  assert.equal(clientBody.communityId, f.input.config.communityId);
+  assert.deepEqual(clientBody.mirrors, [QUALIFIED_MIRROR_CID]);
+
+  const communityRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/public/community",
+    headers: { origin: externalOrigin },
+  });
+  assert.equal(communityRes.status, 200);
+  assert.equal(communityRes.headers["access-control-allow-origin"], "*");
+
+  const feedRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/feed",
+    headers: { origin: externalOrigin },
+  });
+  assert.equal(feedRes.status, 200);
+  assert.equal(feedRes.headers["access-control-allow-origin"], "*");
+  const feedBody = JSON.parse(feedRes.body.toString("utf8")) as {
+    posts: Array<{ manifest: { postId: string; title: string } }>;
+  };
+  assert.equal(feedBody.posts.length, 1);
+  assert.equal(feedBody.posts[0]!.manifest.postId, f.postId);
+
+  const authorsRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: `/api/public/authors?ids=${f.gen1Session.authorId}`,
+    headers: { origin: externalOrigin },
+  });
+  assert.equal(authorsRes.status, 200);
+  assert.equal(authorsRes.headers["access-control-allow-origin"], "*");
+  const authorsBody = JSON.parse(authorsRes.body.toString("utf8")) as {
+    profiles: Array<{ displayName: string; bio: string }>;
+  };
+  assert.equal(authorsBody.profiles[0]?.displayName, "Harbor Steward");
+  assert.equal(
+    authorsBody.profiles[0]?.bio,
+    "Preserved profile across offline Linux upgrade",
+  );
+
+  const proofRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: `/api/public/posts/${f.postId}/proof`,
+    headers: { origin: externalOrigin },
+  });
+  assert.equal(proofRes.status, 200);
+  assert.equal(proofRes.headers["access-control-allow-origin"], "*");
+
+  // Cookie-free initial (0-1023) AND seek (1024-2047) HTTP 206 audio range reads!
+  for (const [start, end] of [
+    [0, 1023],
+    [1024, 2047],
+  ] as const) {
+    const audioRes = await httpsCall({
+      port: f.upstreamPort,
+      ca: f.upstreamCa,
+      serverName: f.upstreamServerName,
+      host: f.originHost,
+      path: `/api/public/posts/${f.postId}/audio`,
+      headers: {
+        origin: externalOrigin,
+        range: `bytes=${start}-${end}`,
+      },
     });
+    assert.equal(audioRes.status, 206);
+    assert.equal(audioRes.headers["access-control-allow-origin"], "*");
+    assert.equal(
+      audioRes.headers["access-control-allow-credentials"],
+      undefined,
+    );
+    assert.deepEqual(
+      new Uint8Array(audioRes.body),
+      f.audioBytes.subarray(start, end + 1),
+    );
+  }
 
-    // Confirm _pirate_web2_active_release binds original_digest -> gen 2 upgrade.
-    const activeRow = await f.runtime.db
-      .prepare(
-        "SELECT original_digest, generation, upgrade_digest, release_sha256 FROM _pirate_web2_active_release WHERE singleton=1",
+  // Private authenticated reads using the PRE-UPGRADE session cookie (NO CORS leak)!
+  const sessionRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/session",
+    headers: { cookie: f.sessionCookie, origin: externalOrigin },
+  });
+  assert.equal(sessionRes.status, 200);
+  assert.equal(sessionRes.headers["access-control-allow-origin"], undefined);
+  const sessionBody = JSON.parse(sessionRes.body.toString("utf8")) as {
+    authenticated: boolean;
+    authorId: string;
+    mossAddress: string;
+  };
+  assert.equal(sessionBody.authenticated, true);
+  assert.equal(sessionBody.authorId, f.gen1Session.authorId);
+  assert.equal(sessionBody.mossAddress, f.gen1Session.mossAddress);
+
+  const profileCrossOrigin = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/profile/owner",
+    headers: { cookie: f.sessionCookie, origin: externalOrigin },
+  });
+  assert.equal(profileCrossOrigin.status, 403);
+  assert.equal(
+    profileCrossOrigin.headers["access-control-allow-origin"],
+    undefined,
+  );
+
+  const profileRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/profile/owner",
+    headers: { cookie: f.sessionCookie },
+  });
+  assert.equal(profileRes.status, 200);
+  assert.equal(profileRes.headers["access-control-allow-origin"], undefined);
+  const profileBody = JSON.parse(profileRes.body.toString("utf8")) as {
+    accountId: string;
+    profile: { authorId: string; displayName: string; bio: string };
+  };
+  assert.equal(profileBody.accountId, f.gen1Profile.accountId);
+  assert.equal(profileBody.profile.displayName, "Harbor Steward");
+
+  const capabilitiesRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/capabilities",
+    headers: { cookie: f.sessionCookie, origin: externalOrigin },
+  });
+  assert.equal(capabilitiesRes.status, 200);
+  assert.equal(
+    capabilitiesRes.headers["access-control-allow-origin"],
+    undefined,
+  );
+  const capabilitiesBody = JSON.parse(
+    capabilitiesRes.body.toString("utf8"),
+  ) as { publication: boolean; upload: boolean };
+  assert.equal(capabilitiesBody.publication, true);
+  assert.equal(capabilitiesBody.upload, true);
+});
+
+test("operator CLI reconciles interrupted upgrades, completion-tail file-write boundaries, and durable rollback across failures", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+  const stagedPath = join(f.dirs.plan, "web2-upgrade-staged.json");
+  const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+
+  // --- Part A: Durable rollback across failed AND interrupted prior restart ---
+  const st0 = await f.docker.readState();
+  st0.injectLostReply = "stop";
+  await f.docker.writeState(st0);
+
+  const lostStopRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.notEqual(lostStopRun.exitCode, 0);
+  const journalAfterStop =
+    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
+  assert.equal(journalAfterStop.phase, "stopping");
+  assert.equal((await f.docker.readState()).counts.stop, 1);
+
+  // Inject a failed container start during rollback -> journal MUST stay on disk
+  // in phase "rolling_back", and forward --action upgrade MUST be refused!
+  const stFailRollback = await f.docker.readState();
+  stFailRollback.injectStartFailure = true;
+  await f.docker.writeState(stFailRollback);
+
+  const failedRollback = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.notEqual(failedRollback.exitCode, 0);
+  const journalAfterFailedRollback =
+    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
+  assert.equal(journalAfterFailedRollback.phase, "rolling_back");
+
+  const forwardDuringRollback = await runOperatorCli(
+    f.cliConfigPath,
+    "upgrade",
+  );
+  assert.notEqual(forwardDuringRollback.exitCode, 0);
+  assert.match(
+    forwardDuringRollback.stderr,
+    /web2_upgrade_rollback_in_progress/,
+  );
+
+  // Inject a LOST start reply during rollback retry -> gen-1 actually starts,
+  // reply is lost -> journal MUST STILL stay on disk in phase "rolling_back"!
+  const stLostRollbackStart = await f.docker.readState();
+  stLostRollbackStart.injectLostReply = "start";
+  await f.docker.writeState(stLostRollbackStart);
+
+  const interruptedRollback = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.notEqual(interruptedRollback.exitCode, 0);
+  const journalAfterInterruptedRollback =
+    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
+  assert.equal(journalAfterInterruptedRollback.phase, "rolling_back");
+  const startsAfterInterruptedRollback = (await f.docker.readState()).counts
+    .start;
+
+  // Retry --action rollback -> reconciles already-running gen-1 WITHOUT a duplicate
+  // container start, confirms running, and ONLY THEN deletes journal & staged files!
+  const completedRollback = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.equal(completedRollback.exitCode, 0, completedRollback.stderr);
+  assert.equal(
+    (await f.docker.readState()).counts.start,
+    startsAfterInterruptedRollback,
+  );
+  await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  await assert.rejects(() => lstat(stagedPath), /ENOENT/);
+  await waitForUpstreamReady(
+    f.upstreamPort,
+    f.upstreamCa,
+    f.upstreamServerName,
+    f.originHost,
+  );
+
+  // --- Part B: Interrupted upgrade recovery across lost stop, rm, create, start ---
+  const baseCounts = (await f.docker.readState()).counts;
+
+  // 1b. No-effect refusal on stop leaves gen-1 running and journal in "stopping";
+  //     retry then executes stop once cleanly!
+  const sNoEffectStop = await f.docker.readState();
+  sNoEffectStop.injectRefusalNoEffect = "stop";
+  await f.docker.writeState(sNoEffectStop);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal((await f.docker.readState()).counts.stop, baseCounts.stop);
+  assert.equal((await f.docker.readState()).containers[0]?.State.Running, true);
+
+  // 2. Lost stop reply -> retry reclaims stale maintenance guard without duplicate stop.
+  const s1 = await f.docker.readState();
+  s1.injectLostReply = "stop";
+  await f.docker.writeState(s1);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
+    "stopping",
+  );
+  assert.equal((await f.docker.readState()).counts.stop, baseCounts.stop + 1);
+
+  // 2b. Rollback with a mismatched priorPolicyDigest MUST refuse (bound to journal!).
+  const wrongPriorBody: Web2RuntimeBindingPolicy = {
+    ...structuredClone(f.priorPolicy.body),
+    issuedAt: f.priorPolicy.body.issuedAt + 1,
+  };
+  const wrongPriorCfg = join(f.root, "wrong-prior-rollback.json");
+  await f.writeCliConfig(
+    { priorPolicy: signRecord(wrongPriorBody, f.trust, f.signingKey) },
+    wrongPriorCfg,
+  );
+  const wrongPriorRollback = await runOperatorCli(wrongPriorCfg, "rollback");
+  assert.notEqual(wrongPriorRollback.exitCode, 0);
+  assert.match(wrongPriorRollback.stderr, /web2_upgrade_journal_conflict/);
+
+  // 3. Lost rm reply + no-effect create refusal -> test full pre-DB-transition rollback
+  //    AFTER prior retirement and Stage 4 commit! Restores backed-up gen-1 admission &
+  //    launch config, recreates and starts gen-1, and verifies gen-1 serves HTTPS again!
+  const sCreateFail = await f.docker.readState();
+  sCreateFail.injectRefusalNoEffect = "create";
+  await f.docker.writeState(sCreateFail);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
+    "creating",
+  );
+  assert.equal((await f.docker.readState()).containers.length, 0);
+  // Confirm Stage 4 already overwrote launch config to generation 2 while preserving backups!
+  assert.equal(
+    (
+      await readPrivateJSON<Web2LaunchConfiguration>(
+        join(f.dirs.plan, "web2-launch.json"),
       )
-      .first<{
-        original_digest: string;
-        generation: number;
-        upgrade_digest: string;
-        release_sha256: string;
-      }>();
-    assert.deepEqual(activeRow, {
-      original_digest: originalRowBefore.original_digest,
+    ).minimumGeneration,
+    2,
+  );
+  const postCommitRollback = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.equal(postCommitRollback.exitCode, 0, postCommitRollback.stderr);
+  await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  assert.equal(
+    (
+      await readPrivateJSON<Web2LaunchConfiguration>(
+        join(f.dirs.plan, "web2-launch.json"),
+      )
+    ).minimumGeneration,
+    1,
+  );
+  await waitForUpstreamReady(
+    f.upstreamPort,
+    f.upstreamCa,
+    f.upstreamServerName,
+    f.originHost,
+  );
+
+  // 4. Now drive a fresh upgrade through lost stop -> lost rm -> lost create -> lost start!
+  const postRollbackCounts = (await f.docker.readState()).counts;
+  const sStop2 = await f.docker.readState();
+  sStop2.injectLostReply = "stop";
+  await f.docker.writeState(sStop2);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.stop,
+    postRollbackCounts.stop + 1,
+  );
+
+  const sRm2 = await f.docker.readState();
+  sRm2.injectLostReply = "rm";
+  await f.docker.writeState(sRm2);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
+    "retiring_prior",
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.stop,
+    postRollbackCounts.stop + 1,
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.rm,
+    postRollbackCounts.rm + 1,
+  );
+
+  const s3 = await f.docker.readState();
+  s3.injectLostReply = "create";
+  await f.docker.writeState(s3);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
+    "creating",
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.rm,
+    postRollbackCounts.rm + 1,
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.create,
+    postRollbackCounts.create + 1,
+  );
+
+  const s4 = await f.docker.readState();
+  s4.injectLostReply = "start";
+  await f.docker.writeState(s4);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal(
+    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
+    "starting",
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.create,
+    postRollbackCounts.create + 1,
+  );
+  assert.equal(
+    (await f.docker.readState()).counts.start,
+    postRollbackCounts.start + 1,
+  );
+
+  // Wait for gen-2 to finish maintenance.bootstrap initialize (DB transitioned!) and confirm
+  // rollback is now REFUSED with web2_upgrade_rollback_past_db_transition!
+  await waitForUpstreamReady(
+    f.upstreamPort,
+    f.upstreamCa,
+    f.upstreamServerName,
+    f.originHost,
+  );
+  const rollbackAfterDb = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.notEqual(rollbackAfterDb.exitCode, 0);
+  assert.match(
+    rollbackAfterDb.stderr,
+    /web2_upgrade_rollback_past_db_transition/,
+  );
+
+  // 5. Final retry reconciles already-running gen-2 without duplicate start!
+  const finalRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(finalRun.exitCode, 0, finalRun.stderr);
+  const outcome = JSON.parse(
+    finalRun.stdout.trim(),
+  ) as Web2StatePreservingUpgradeOutcome;
+  const countsAtCompletion = (await f.docker.readState()).counts;
+  assert.deepEqual(countsAtCompletion, {
+    create: postRollbackCounts.create + 1,
+    start: postRollbackCounts.start + 1,
+    stop: postRollbackCounts.stop + 1,
+    rm: postRollbackCounts.rm + 1,
+  });
+
+  // --- Part C: Explicit file-write boundary tests on the completion tail (Probes B, C, D) ---
+  const savedCompletedReceipt = await readFile(completedPath, "utf8");
+  const parsedReceipt = JSON.parse(
+    savedCompletedReceipt,
+  ) as CompletedWeb2UpgradeReceipt;
+  const syntheticCompletedJournal: Web2UpgradeJournal = {
+    schema: "pirate.web2-state-preserving-upgrade-journal/1",
+    installationId: parsedReceipt.installationId,
+    durableScope: parsedReceipt.durableScope,
+    originalPlanDigest: parsedReceipt.originalPlanDigest,
+    originalNativeDigest: parsedReceipt.originalDigest,
+    previousGeneration: parsedReceipt.previousGeneration,
+    targetGeneration: parsedReceipt.generation,
+    previousReleaseSha256: parsedReceipt.previousReleaseSha256,
+    targetReleaseSha256: parsedReceipt.releaseSha256,
+    priorPolicyDigest: parsedReceipt.priorPolicyDigest,
+    successorPolicyDigest: parsedReceipt.successorPolicyDigest,
+    successorBootstrapDigest: parsedReceipt.successorBootstrapDigest,
+    controllerApprovalDigest: parsedReceipt.controllerApprovalDigest,
+    targetDigest: parsedReceipt.targetDigest,
+    phase: "completed",
+    upgradeDigest: parsedReceipt.upgradeDigest,
+  };
+
+  // Probe B: Crash between rm(staged) and rm(journal) with journal.phase="completed" and no completedPath.
+  // Must NOT re-sign, must NOT regress phase, must NOT leave maintenance-guard.json!
+  await rm(completedPath);
+  await writeFile(
+    journalPath,
+    JSON.stringify(syntheticCompletedJournal, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+  const boundary1Run = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(boundary1Run.exitCode, 0, boundary1Run.stderr);
+  assert.deepEqual(
+    JSON.parse(boundary1Run.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
+    outcome,
+  );
+  assert.equal(
+    (await readPrivateJSON<CompletedWeb2UpgradeReceipt>(completedPath))
+      .upgradeDigest,
+    outcome.upgradeDigest,
+  );
+  await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  await assert.rejects(
+    () => lstat(join(f.dirs.maintenance, "maintenance-guard.json")),
+    /ENOENT/,
+  );
+  assert.deepEqual((await f.docker.readState()).counts, countsAtCompletion);
+
+  // Probe D: Crash after advance("completed") with staged present and no completedPath.
+  await rm(completedPath);
+  await writeFile(
+    journalPath,
+    JSON.stringify(syntheticCompletedJournal, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    stagedPath,
+    JSON.stringify({ schema: "lingering-staging-file" }) + "\n",
+    { mode: 0o600 },
+  );
+  const probeDRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(probeDRun.exitCode, 0, probeDRun.stderr);
+  assert.deepEqual(
+    JSON.parse(probeDRun.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
+    outcome,
+  );
+  assert.equal(
+    (await readPrivateJSON<CompletedWeb2UpgradeReceipt>(completedPath))
+      .upgradeDigest,
+    outcome.upgradeDigest,
+  );
+  await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  await assert.rejects(() => lstat(stagedPath), /ENOENT/);
+  assert.deepEqual((await f.docker.readState()).counts, countsAtCompletion);
+
+  // Boundary 2: Crash AFTER web2-upgrade-completed.json written BEFORE transient journal/staging cleanup.
+  await writeFile(
+    journalPath,
+    JSON.stringify(syntheticCompletedJournal, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    stagedPath,
+    JSON.stringify({ schema: "lingering-staging-file" }) + "\n",
+    { mode: 0o600 },
+  );
+  const boundary2Run = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(boundary2Run.exitCode, 0, boundary2Run.stderr);
+  assert.deepEqual(
+    JSON.parse(boundary2Run.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
+    outcome,
+  );
+  await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  await assert.rejects(() => lstat(stagedPath), /ENOENT/);
+  assert.deepEqual((await f.docker.readState()).counts, countsAtCompletion);
+
+  // Probe C rerun: Lost success reply AFTER clean completion (only web2-upgrade-completed.json remains).
+  const boundary3Run = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(boundary3Run.exitCode, 0, boundary3Run.stderr);
+  assert.deepEqual(
+    JSON.parse(boundary3Run.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
+    outcome,
+  );
+  assert.deepEqual((await f.docker.readState()).counts, countsAtCompletion);
+});
+
+test("fail-closed negative controls: embedded keys, invalid authority/mirrors, schema drift, downgrade, and conflicting receipts", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const baselineStops = (await f.docker.readState()).counts.stop;
+
+  // 1. Embedded private key in CLI configuration is refused immediately.
+  const badKeyCfg = join(f.root, "bad-key-config.json");
+  await f.writeCliConfig(
+    {
+      trust: {
+        keyId: "bad-privateKey-embedded",
+        spki: f.trust.spki,
+      },
+    },
+    badKeyCfg,
+  );
+  const badKeyRun = await runOperatorCli(badKeyCfg, "upgrade");
+  assert.notEqual(badKeyRun.exitCode, 0);
+  assert.match(badKeyRun.stderr, /production_issuer_private_key_refused/);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+
+  // 2. Reused gen-1 approval signature refused with zero container stops.
+  const gen1Approval = await f.signControllerApproval(
+    1,
+    f.gen1Bootstrap.body.artifactDigest as Hex,
+    f.gen1Bootstrap.body.sourceDigest as Hex,
+    f.gen1TargetDigest,
+  );
+  const reusedApprovalCfg = join(f.root, "reused-approval.json");
+  await f.writeCliConfig(
+    { controllerApproval: gen1Approval },
+    reusedApprovalCfg,
+  );
+  const reusedRun = await runOperatorCli(reusedApprovalCfg, "upgrade");
+  assert.notEqual(reusedRun.exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+
+  // 3. Stranger controller signature refused with zero container stops.
+  const stranger = privateKeyToAccount(`0x${"77".repeat(32)}`);
+  const strangerApproval = await f.signControllerApproval(
+    2,
+    f.gen2Bootstrap.body.artifactDigest as Hex,
+    f.gen2Bootstrap.body.sourceDigest as Hex,
+    f.gen2TargetDigest,
+    stranger,
+  );
+  const strangerCfg = join(f.root, "stranger-approval.json");
+  await f.writeCliConfig({ controllerApproval: strangerApproval }, strangerCfg);
+  const strangerRun = await runOperatorCli(strangerCfg, "upgrade");
+  assert.notEqual(strangerRun.exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+
+  // 4. Malformed COMMUNITY_MIRRORS_JSON refused with zero container stops.
+  const badMirrorPolicyBody: Web2RuntimeBindingPolicy = {
+    ...structuredClone(f.successorPolicy.body),
+    graph: {
+      ...structuredClone(f.successorPolicy.body.graph),
+      applicationBindings: [
+        {
+          name: "COMMUNITY_MIRRORS_JSON",
+          text: JSON.stringify(["https://not-a-cid.example"]),
+        },
+      ],
+    },
+  };
+  const badMirrorCfg = join(f.root, "bad-mirror.json");
+  await f.writeCliConfig(
+    {
+      successorPolicy: signRecord(badMirrorPolicyBody, f.trust, f.signingKey),
+    },
+    badMirrorCfg,
+  );
+  const badMirrorRun = await runOperatorCli(badMirrorCfg, "upgrade");
+  assert.notEqual(badMirrorRun.exitCode, 0);
+  assert.match(badMirrorRun.stderr, /invalid_community_mirrors/);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+
+  // 4b. Pre-stop successor image missing on daemon refused with ZERO stops!
+  const missingImgState = await f.docker.readState();
+  const savedImages = [...missingImgState.availableImages];
+  missingImgState.availableImages = [f.gen1Bootstrap.body.imageId];
+  await f.docker.writeState(missingImgState);
+  const missingImgRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.notEqual(missingImgRun.exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+  assert.equal((await f.docker.readState()).containers[0]?.State.Running, true);
+
+  // 4c. Pre-stop daemon-effective Config digest mismatch refused with ZERO stops!
+  const driftState = await f.docker.readState();
+  driftState.availableImages = savedImages;
+  driftState.injectConfigDriftImage = f.gen2Bootstrap.body.imageId;
+  await f.docker.writeState(driftState);
+  const driftRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.notEqual(driftRun.exitCode, 0);
+  assert.match(driftRun.stderr, /successor_daemon_config_digest_mismatch/);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+  assert.equal((await f.docker.readState()).containers[0]?.State.Running, true);
+  // Restore clean image & clear preflight journal so subsequent negative controls start clean.
+  const cleanState = await f.docker.readState();
+  cleanState.injectConfigDriftImage = null;
+  await f.docker.writeState(cleanState);
+  await rm(join(f.dirs.plan, "web2-upgrade-journal.json"), { force: true });
+  await rm(join(f.dirs.plan, "web2-upgrade-staged.json"), { force: true });
+  await rm(join(f.dirs.plan, "web2-upgrade-bound-runtime.json"), { force: true });
+  await rm(join(f.dirs.plan, "web2-upgrade-admission.json"), { force: true });
+  await rm(join(f.dirs.plan, "web2-upgrade-prior-admission.json"), { force: true });
+  await rm(join(f.dirs.plan, "web2-upgrade-prior-launch.json"), { force: true });
+
+  // 4d. Target spec mismatch against local signed predecessor refused with ZERO stops!
+  const badMountPolicyBody: Web2RuntimeBindingPolicy = {
+    ...structuredClone(f.successorPolicy.body),
+    target: {
+      ...structuredClone(f.successorPolicy.body.target),
+      containers: f.successorPolicy.body.target.containers.map((c) => ({
+        ...c,
+        mounts: c.mounts.map((m) =>
+          m.source === f.dirs.database
+            ? { ...m, target: "/wrong/database/path" }
+            : m,
+        ),
+      })),
+    },
+  };
+  const badMountCfg = join(f.root, "bad-mount.json");
+  await f.writeCliConfig(
+    { successorPolicy: signRecord(badMountPolicyBody, f.trust, f.signingKey) },
+    badMountCfg,
+  );
+  const badMountRun = await runOperatorCli(badMountCfg, "upgrade");
+  assert.notEqual(badMountRun.exitCode, 0);
+  assert.match(badMountRun.stderr, /web2_upgrade_target_durable_mount_changed/);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+
+  // 5. Conflicting web2-upgrade-completed.json refused with zero container stops.
+  const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+  await writeFile(
+    completedPath,
+    JSON.stringify({
+      schema: "pirate.web2-state-preserving-upgrade-completed/1",
+      installationId: f.installationId,
+      durableScope: f.durableScope,
+      originalPlanDigest: "a".repeat(64),
+      originalDigest: "b".repeat(64),
+      previousGeneration: 1,
       generation: 2,
-      upgrade_digest: outcome.upgradeDigest,
-      release_sha256: f.gen2ReleaseSha,
-    });
+      previousReleaseSha256: "c".repeat(64),
+      releaseSha256: "d".repeat(64),
+      priorPolicyDigest: "e".repeat(64),
+      successorPolicyDigest: "f".repeat(64),
+      successorBootstrapDigest: "1".repeat(64),
+      controllerApprovalDigest: "2".repeat(64),
+      targetDigest: "3".repeat(64),
+      upgradeDigest: "4".repeat(64),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const conflictRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.notEqual(conflictRun.exitCode, 0);
+  assert.match(conflictRun.stderr, /web2_upgrade_completed_conflict/);
+  assert.equal((await f.docker.readState()).counts.stop, baselineStops);
+  await rm(completedPath);
 
-    // Confirm host launch config binds upgradeDigest and minimumGeneration 2.
-    const launchCfg = await readPrivateJSON<Record<string, unknown>>(
-      join(f.planDir, "web2-launch.json"),
-    );
-    assert.equal(launchCfg.minimumGeneration, 2);
-    assert.equal(launchCfg.upgradeDigest, outcome.upgradeDigest);
+  // 6. Execute valid upgrade so we can test direct D1 downgrade / schema-drift / uninitialized-upgrade refusals.
+  const okRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(okRun.exitCode, 0, okRun.stderr);
+  const upgradeRecord = await readPrivateJSON<Web2NativeUpgrade>(
+    join(f.dirs.plan, "web2-upgrade.json"),
+  );
+  const originalNative = await readPrivateJSON<Web2NativeOriginal>(
+    join(f.dirs.plan, "web2-original-native.json"),
+  );
 
-    // Simulate clean restart of gen-2: re-run maintenance.bootstrap.mjs idempotently!
-    const upgradeOnDisk = await readPrivateJSON<Web2NativeUpgrade>(
-      join(f.planDir, "web2-upgrade.json"),
-    );
-    const upgradeRaw = nativeCanonical(upgradeOnDisk);
-    const verifiedUpgrade = await web2NativeUpgrade(upgradeRaw, f.originalJson);
-    assert.equal(verifiedUpgrade.upgradeDigest, outcome.upgradeDigest);
+  // Stop gen-2 before directly inspecting/probing the persisted D1 database.
+  const gen2Id = (await f.docker.readState()).containers[0]!.Id;
+  await execFileAsync(f.docker.docker, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen2Id,
+  ]);
 
-    const restartInit = await maintenanceBootstrap.fetch(
-      new Request("http://localhost/initialize", { method: "POST" }),
-      {
-        DB: f.runtime.db,
-        MEDIA: f.runtime.media,
-        MIGRATION_PLAN_JSON: JSON.stringify(f.gen2MigrationPlan),
-        NATIVE_APPLICATION_ORIGINAL_JSON: f.originalJson,
-        NATIVE_APPLICATION_UPGRADE_JSON: upgradeRaw,
-      },
-    );
-    assert.equal(restartInit.status, 200, await restartInit.clone().text());
+  const probeMf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('probe'); } }",
+    compatibilityDate: "2026-08-06",
+    d1Databases: { DB: `database-${f.durableScope}` },
+    r2Buckets: { MEDIA: `objects-${f.durableScope}` },
+    d1Persist: f.dirs.database,
+    r2Persist: f.dirs.objects,
+  });
+  try {
+    const db = await probeMf.getD1Database("DB");
+    const media = (await probeMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
 
-    // Exercise restarted gen-2 application through services/linux-community.ts!
-    const gen2Env = f.makeAppEnv({
-      NATIVE_APPLICATION_UPGRADE_JSON: upgradeRaw,
-      COMMUNITY_MIRRORS_JSON: JSON.stringify([QUALIFIED_MIRROR_CID]),
-    });
-
-    // 1) Public client bootstrap advertises exact qualified mirror CID + public CORS without credentials.
-    const clientRes = await linuxApplication.fetch(
-      new Request(f.origin + "/.well-known/pirate-client.json", {
-        headers: { origin: "https://jazleeuw.eth.limo" },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(clientRes.status, 200, await clientRes.clone().text());
-    assert.equal(clientRes.headers.get("access-control-allow-origin"), "*");
-    assert.equal(clientRes.headers.get("access-control-allow-credentials"), null);
-    const clientJson = (await clientRes.json()) as { canonicalOrigin: string; mirrors: string[] };
-    assert.equal(clientJson.canonicalOrigin, f.origin);
-    assert.deepEqual(clientJson.mirrors, [QUALIFIED_MIRROR_CID]);
-
-    // 2) Public community, feed, authors, and post proof survive restart with public CORS.
-    const communityRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/public/community", {
-        headers: { origin: "https://jazleeuw.eth.limo" },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(communityRes.status, 200);
-    assert.equal(communityRes.headers.get("access-control-allow-origin"), "*");
-
-    const feedRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/feed", {
-        headers: { origin: "https://jazleeuw.eth.limo" },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(feedRes.status, 200, await feedRes.clone().text());
-    assert.equal(feedRes.headers.get("access-control-allow-origin"), "*");
-    const feedJson = (await feedRes.json()) as {
-      posts: Array<{ manifest: { postId: string; title: string; schema: string } }>;
-    };
-    assert.equal(feedJson.posts.length, 1);
-    assert.equal(feedJson.posts[0]!.manifest.postId, f.postId);
-    assert.equal(feedJson.posts[0]!.manifest.schema, "pirate.community-post/4");
-
-    const authorsRes = await linuxApplication.fetch(
-      new Request(f.origin + `/api/public/authors?ids=${f.sessionBody.authorId}`, {
-        headers: { origin: "https://jazleeuw.eth.limo" },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(authorsRes.status, 200, await authorsRes.clone().text());
-    assert.equal(authorsRes.headers.get("access-control-allow-origin"), "*");
-    const authorsJson = (await authorsRes.json()) as {
-      schema: string;
-      profiles: Array<{ authorId: string; displayName: string; bio: string }>;
-    };
-    assert.equal(authorsJson.schema, "pirate.community-profile-list/1");
-    assert.equal(authorsJson.profiles.length, 1);
-    assert.equal(authorsJson.profiles[0]!.authorId, f.sessionBody.authorId);
-    assert.equal(authorsJson.profiles[0]!.displayName, "Community Founder");
-
-    const proofRes = await linuxApplication.fetch(
-      new Request(f.origin + `/api/public/posts/${f.postId}/proof`, {
-        headers: { origin: "https://jazleeuw.eth.limo" },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(proofRes.status, 200, await proofRes.clone().text());
-    assert.equal(proofRes.headers.get("access-control-allow-origin"), "*");
-
-    // 3) Public audio serves exact HTTP 206 byte ranges (initial + mid-file seek) without cookies!
-    for (const [start, end] of [
-      [0, 1023],
-      [1024, 2047],
-    ] as const) {
-      const audioRes = await linuxApplication.fetch(
-        new Request(f.origin + `/api/public/posts/${f.postId}/audio`, {
-          headers: {
-            origin: "https://jazleeuw.eth.limo",
-            range: `bytes=${start}-${end}`,
-          },
-        }),
-        gen2Env as never,
-      );
-      assert.equal(audioRes.status, 206, `range ${start}-${end}`);
-      assert.equal(audioRes.headers.get("access-control-allow-origin"), "*");
-      assert.equal(audioRes.headers.get("access-control-allow-credentials"), null);
-      const slice = new Uint8Array(await audioRes.arrayBuffer());
-      assert.deepEqual(slice, f.audioBytes.subarray(start, end + 1));
-    }
-
-    // 4) Pre-upgrade session cookie and saved owner profile survive restart WITHOUT CORS!
-    const sessionRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/session", {
-        headers: { cookie: f.sessionCookie },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(sessionRes.status, 200, await sessionRes.clone().text());
-    assert.equal(sessionRes.headers.get("access-control-allow-origin"), null);
-    const resumedSession = (await sessionRes.json()) as {
-      authenticated: boolean;
-      authorId: string;
-      mossAddress: string;
-      publisher: boolean;
-    };
-    assert.equal(resumedSession.authenticated, true);
-    assert.equal(resumedSession.authorId, f.sessionBody.authorId);
-    assert.equal(resumedSession.mossAddress, f.sessionBody.mossAddress);
-    assert.equal(resumedSession.publisher, true);
-
-    const ownerProfileRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/profile/owner", {
-        headers: { cookie: f.sessionCookie },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(ownerProfileRes.status, 200, await ownerProfileRes.clone().text());
-    assert.equal(ownerProfileRes.headers.get("access-control-allow-origin"), null);
-    const ownerProfile = (await ownerProfileRes.json()) as {
-      accountId: string;
-      profile: { displayName: string; bio: string };
-    };
-    assert.equal(ownerProfile.accountId, f.sessionBody.accountId);
-    assert.equal(ownerProfile.profile.displayName, "Community Founder");
-    assert.equal(
-      ownerProfile.profile.bio,
-      "Original catalog song recorded before generation upgrade.",
-    );
-
-    // 5) Publishing binding (WEB2_PUBLISHING_ACTIVATION_JSON + CATALOG_ACCOUNT_FENCE) remains active after restart!
-    const capRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/capabilities", {
-        headers: { cookie: f.sessionCookie },
-      }),
-      gen2Env as never,
-    );
-    assert.equal(capRes.status, 200, await capRes.clone().text());
-    assert.equal(capRes.headers.get("access-control-allow-origin"), null);
-    const caps = (await capRes.json()) as { publication: boolean; upload: boolean };
-    assert.equal(caps.publication, true);
-    assert.equal(caps.upload, true);
-  },
-);
-
-test(
-  "interrupted upgrade recovers across lost stop, rollback-from-stopped, lost rm, lost create, conflicting journal refusal, and idempotent D1 restart",
-  { timeout: 120_000 },
-  async (t) => {
-    const f = await createPopulatedGen1Fixture(t);
-
-    // 1) Lost stop reply: Docker stops gen-1 container, then returns exit 1.
-    const s0 = await f.docker.readState();
-    await f.docker.writeState({ ...s0, injectLostReply: "stop" });
-    await assert.rejects(executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs()));
-    const afterLostStop = await f.docker.readState();
-    assert.equal(afterLostStop.counts.stop, 1);
-    assert.equal(afterLostStop.containers[0]!.State.Running, false);
-
-    // Journal is in "stopping" phase; conflicting target generation must refuse!
-    const wrongGenPolicy = signRecord(
-      { ...f.gen2PolicyBody, generation: 3 },
-      f.trust,
-      f.privateKey,
-    );
-    const wrongGenApproval = await f.signControllerApproval(
-      3,
-      f.gen2Bootstrap.body.artifactDigest as Hex,
-      f.gen2Bootstrap.body.sourceDigest as Hex,
-      f.gen2TargetDigest,
-    );
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(
-        f.makeUpgradeInputs({
-          successorPolicy: wrongGenPolicy,
-          controllerApproval: wrongGenApproval,
-        }),
-      ),
-      /web2_upgrade_journal_conflict/,
-    );
-
-    // 2) Retry reconciles the stopped container WITHOUT issuing a second stop, then inject lost rm reply!
-    const s1 = await f.docker.readState();
-    await f.docker.writeState({ ...s1, injectLostReply: "rm" });
-    // First test rollback from "stopped" by stopping right after barrier via a fresh fixture check below,
-    // here proceed through lost rm -> lost create -> completion.
-    await assert.rejects(executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs()));
-    const afterLostRm = await f.docker.readState();
-    assert.equal(afterLostRm.counts.stop, 1, "must not repeat stop when container already cleanly stopped");
-    assert.equal(afterLostRm.counts.rm, 1);
-    assert.equal(afterLostRm.containers.length, 0);
-
-    // Once prior container is retired, rollbackStoppedWeb2Upgrade MUST refuse (forward-only past point of no return).
-    await assert.rejects(
-      rollbackStoppedWeb2Upgrade({
-        lease: f.lease,
-        trust: f.trust,
-        priorPolicy: f.gen1Policy,
-        now: () => Date.now(),
-      }),
-      /web2_upgrade_rollback_past_point_of_no_return/,
-    );
-
-    // 3) Retry reconciles missing prior container without second rm, commits files, then hits lost create reply!
-    const s2 = await f.docker.readState();
-    await f.docker.writeState({ ...s2, injectLostReply: "create" });
-    await assert.rejects(executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs()));
-    const afterLostCreate = await f.docker.readState();
-    assert.equal(afterLostCreate.counts.rm, 1, "must not repeat rm when prior container already gone");
-    assert.equal(afterLostCreate.counts.create, 1);
-    assert.equal(afterLostCreate.containers.length, 1);
-    assert.equal(afterLostCreate.containers[0]!.State.Status, "created");
-
-    // 4) Final retry reconciles the already-created gen-2 container WITHOUT duplicate create and starts cleanly!
-    const completed = await executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs());
-    const finalDocker = await f.docker.readState();
-    assert.equal(finalDocker.counts.create, 1, "must not repeat create after lost create reply");
-    assert.equal(finalDocker.counts.start, 1);
-    assert.equal(finalDocker.containers.length, 1);
-    assert.equal(finalDocker.containers[0]!.State.Running, true);
-    assert.equal(completed.generation, 2);
-
-    // 5) Separate fixture check: safe rollback from "stopped" restores untouched gen-1 running.
-    const f2 = await createPopulatedGen1Fixture(t);
-    const f2s = await f2.docker.readState();
-    await f2.docker.writeState({ ...f2s, injectLostReply: "stop" });
-    await assert.rejects(executeWeb2StatePreservingUpgrade(f2.makeUpgradeInputs()));
-    // Reconcile stopped state into journal by failing right before retire via rollback from stopping/stopped:
-    await rollbackStoppedWeb2Upgrade({
-      lease: f2.lease,
-      trust: f2.trust,
-      priorPolicy: f2.gen1Policy,
-      now: () => Date.now(),
-    });
-    const rolledBack = await f2.docker.readState();
-    assert.equal(rolledBack.containers.length, 1);
-    assert.equal(rolledBack.containers[0]!.State.Running, true);
-    assert.equal(rolledBack.counts.rm, 0);
-    await assert.rejects(
-      readPrivateJSON<Web2UpgradeJournal>(join(f2.planDir, "web2-upgrade-journal.json")),
-      { code: "ENOENT" },
-    );
-  },
-);
-
-test(
-  "refuses invalid authority, foreign trust, malformed mirrors, schema drift, downgrade, and uninitialized upgrade without corrupting state",
-  { timeout: 120_000 },
-  async (t) => {
-    const f = await createPopulatedGen1Fixture(t);
-
-    // 1) Reused gen-1 controller signature refused with ZERO container stops.
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(
-        f.makeUpgradeInputs({ controllerApproval: f.gen1ControllerApproval }),
-      ),
-      /web2_installation_review_changed|controller_proof_invalid/,
-    );
-    assert.equal((await f.docker.readState()).counts.stop, 0);
-
-    // 2) Wrong signer (non-controller) signature over gen-2 binding refused with ZERO stops.
-    const stranger = privateKeyToAccount(`0x${"77".repeat(32)}`);
-    const forgedApproval = await f.signControllerApproval(
-      2,
-      f.gen2Bootstrap.body.artifactDigest as Hex,
-      f.gen2Bootstrap.body.sourceDigest as Hex,
-      f.gen2TargetDigest,
-      stranger,
-    );
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(
-        f.makeUpgradeInputs({ controllerApproval: forgedApproval }),
-      ),
-      /controller_proof_invalid/,
-    );
-    assert.equal((await f.docker.readState()).counts.stop, 0);
-
-    // 3) Foreign trust anchor refused with ZERO stops.
-    const foreignKeys = generateKeyPairSync("ed25519");
-    const foreignTrust: TrustAnchor = {
-      keyId: "foreign-issuer",
-      spki: foreignKeys.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-    };
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs({ trust: foreignTrust })),
-      /record_issuer_mismatch|web2_native_upgrade_foreign_trust/,
-    );
-    assert.equal((await f.docker.readState()).counts.stop, 0);
-
-    // 4) Non-increasing generation and malformed COMMUNITY_MIRRORS_JSON refused with ZERO stops.
-    const badMirrorPolicy = signRecord(
-      {
-        ...f.gen2PolicyBody,
-        graph: {
-          ...f.gen2PolicyBody.graph,
-          applicationBindings: [
-            { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(["https://not-a-cid.example"]) },
-          ],
-        },
-      },
-      f.trust,
-      f.privateKey,
-    );
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(
-        f.makeUpgradeInputs({ successorPolicy: badMirrorPolicy }),
-      ),
-      /invalid_community_mirrors/,
-    );
-    assert.equal((await f.docker.readState()).counts.stop, 0);
-
-    // 4b) Populated-state lineage precheck refusal fails closed with ZERO stops.
-    await assert.rejects(
-      executeWeb2StatePreservingUpgrade(
-        f.makeUpgradeInputs({
-          verifyPopulatedStateBeforeStop: async () => {
-            throw new Error("web2_upgrade_populated_lineage_mismatch");
-          },
-        }),
-      ),
-      /web2_upgrade_populated_lineage_mismatch/,
-    );
-    assert.equal((await f.docker.readState()).counts.stop, 0);
-
-    // 5) Passing gen-2 NATIVE_APPLICATION_UPGRADE_JSON to linuxApplication BEFORE D1 upgrade refuses!
-    const completed = await executeWeb2StatePreservingUpgrade(f.makeUpgradeInputs());
-    const upgradeOnDisk = await readPrivateJSON<Web2NativeUpgrade>(
-      join(f.planDir, "web2-upgrade.json"),
-    );
-    const upgradeRaw = nativeCanonical(upgradeOnDisk);
-    assert.equal(completed.generation, 2);
-
-    const uninitRes = await linuxApplication.fetch(
-      new Request(f.origin + "/.well-known/pirate-client.json"),
-      f.makeAppEnv({
-        NATIVE_APPLICATION_UPGRADE_JSON: upgradeRaw,
-        COMMUNITY_MIRRORS_JSON: JSON.stringify([QUALIFIED_MIRROR_CID]),
-      }) as never,
-    );
-    assert.equal(uninitRes.status, 503);
-    assert.deepEqual(await uninitRes.json(), {
-      error: "web2_native_upgrade_uninitialized",
-    });
-
-    // 6) Unauthorized DDL table added before D1 upgrade causes upgradeWeb2Schema to refuse cleanly!
-    await f.runtime.db.prepare("CREATE TABLE unauthorized_drift(id TEXT)").run();
-    await assert.rejects(
-      upgradeWeb2Schema(f.runtime.db, f.gen2MigrationPlan.web2Schema, {
-        previousReleaseSha256: f.gen1ReleaseSha,
-        releaseSha256: f.gen2ReleaseSha,
-        originalRaw: f.originalJson,
-        upgradeRaw,
-        migrations: f.gen2MigrationPlan.migrations,
-      }),
-      /web2_schema_refusal|CHECK constraint failed/,
-    );
-    await f.runtime.db.prepare("DROP TABLE unauthorized_drift").run();
-
-    // Now run genuine D1 upgrade via maintenance.bootstrap.mjs!
-    const okInit = await maintenanceBootstrap.fetch(
-      new Request("http://localhost/initialize", { method: "POST" }),
-      {
-        DB: f.runtime.db,
-        MEDIA: f.runtime.media,
-        MIGRATION_PLAN_JSON: JSON.stringify(f.gen2MigrationPlan),
-        NATIVE_APPLICATION_ORIGINAL_JSON: f.originalJson,
-        NATIVE_APPLICATION_UPGRADE_JSON: upgradeRaw,
-      },
-    );
-    assert.equal(okInit.status, 200, await okInit.clone().text());
-
-    // 7) Downgrade attempt (booting gen-1 without NATIVE_APPLICATION_UPGRADE_JSON) fails closed!
+    // 6a. Downgrade attempt via maintenance.bootstrap.mjs with gen-1 release plan refuses!
     await assert.rejects(
       maintenanceBootstrap.fetch(
-        new Request("http://localhost/initialize", { method: "POST" }),
+        new Request("http://maintenance.internal/initialize", { method: "POST" }),
         {
-          DB: f.runtime.db,
-          MEDIA: f.runtime.media,
+          DB: db,
+          MEDIA: media,
           MIGRATION_PLAN_JSON: JSON.stringify(f.gen1MigrationPlan),
-          NATIVE_APPLICATION_ORIGINAL_JSON: f.originalJson,
+          NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(originalNative),
         },
       ),
       /Migration ledger changed/,
     );
 
+    // 6b. Downgrade attempt at runtime (gen-1 env without NATIVE_APPLICATION_UPGRADE_JSON against upgraded DB) returns 503!
     const downgradeAppRes = await linuxApplication.fetch(
-      new Request(f.origin + "/api/session", {
-        headers: { cookie: f.sessionCookie },
-      }),
-      f.makeAppEnv() as never,
+      new Request(f.origin + "/.well-known/pirate-client.json"),
+      {
+        DB: db,
+        MEDIA: media,
+        JOBS: { send: async () => {} },
+        ASSETS: { fetch: async () => new Response("ok") },
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(
+          f.gen1OriginalPlanBody.draft.deployment,
+        ),
+        NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(originalNative),
+        COMMUNITY_NAME: f.gen1OriginalPlanBody.draft.name,
+        PLAN_ID: f.gen1OriginalPlanBody.draft.deployment.planId,
+      } as unknown as Parameters<typeof linuxApplication.fetch>[1],
     );
     assert.equal(downgradeAppRes.status, 503);
-    assert.deepEqual(await downgradeAppRes.json(), {
-      error: "web2_native_upgrade_required",
+    assert.equal(
+      ((await downgradeAppRes.json()) as { error: string }).error,
+      "web2_native_upgrade_required",
+    );
+
+    // 6c. Unauthorized schema overlay plan refuses with web2_schema_plan_invalid!
+    const driftedOverlay: Web2SchemaPlan = {
+      schema: "pirate.linux-web2-schema/1",
+      overlays: [
+        ...f.gen2MigrationPlan.web2Schema.overlays,
+        {
+          name: "unauthorized-drift.sql",
+          sha256: hash("CREATE TABLE unauthorized_drift(id INT);"),
+          sql: "CREATE TABLE unauthorized_drift(id INT);",
+          statements: ["CREATE TABLE unauthorized_drift(id INT);"],
+        },
+      ],
+    };
+    await assert.rejects(
+      () =>
+        upgradeWeb2Schema(
+          db,
+          driftedOverlay,
+          {
+            migrations: f.gen2MigrationPlan.migrations,
+            previousReleaseSha256: f.gen1MigrationPlan.releaseSha256,
+            releaseSha256: f.gen2MigrationPlan.releaseSha256,
+            originalRaw: nativeCanonical(originalNative),
+            upgradeRaw: nativeCanonical(upgradeRecord),
+          },
+        ),
+      /web2_schema_plan_invalid/,
+    );
+  } finally {
+    await probeMf.dispose();
+  }
+
+  // 6d. Uninitialized NATIVE_APPLICATION_UPGRADE_JSON + unauthorized DDL drift against a fresh gen-1-only DB refuse!
+  const uninitMf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('uninit'); } }",
+    compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"],
+  });
+  try {
+    const db = await uninitMf.getD1Database("DB");
+    const media = (await uninitMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+    const initGen1Only = await maintenanceBootstrap.fetch(
+      new Request("http://maintenance.internal/initialize", { method: "POST" }),
+      {
+        DB: db,
+        MEDIA: media,
+        MIGRATION_PLAN_JSON: JSON.stringify(f.gen1MigrationPlan),
+        NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(originalNative),
+      },
+    );
+    assert.equal(initGen1Only.status, 200);
+    const uninitRes = await linuxApplication.fetch(
+      new Request(f.origin + "/.well-known/pirate-client.json"),
+      {
+        DB: db,
+        MEDIA: media,
+        JOBS: { send: async () => {} },
+        ASSETS: { fetch: async () => new Response("ok") },
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(
+          f.gen1OriginalPlanBody.draft.deployment,
+        ),
+        NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(originalNative),
+        NATIVE_APPLICATION_UPGRADE_JSON: nativeCanonical(upgradeRecord),
+        COMMUNITY_NAME: f.gen1OriginalPlanBody.draft.name,
+        PLAN_ID: f.gen1OriginalPlanBody.draft.deployment.planId,
+      } as unknown as Parameters<typeof linuxApplication.fetch>[1],
+    );
+    assert.equal(uninitRes.status, 503);
+    assert.equal(
+      ((await uninitRes.json()) as { error: string }).error,
+      "web2_native_upgrade_uninitialized",
+    );
+    // Unauthorized table added to D1 refuses upgradeWeb2Schema with web2_schema_refusal!
+    await db.prepare("CREATE TABLE unauthorized_drift(id TEXT)").run();
+    await assert.rejects(
+      () =>
+        upgradeWeb2Schema(db, f.gen2MigrationPlan.web2Schema, {
+          migrations: f.gen2MigrationPlan.migrations,
+          previousReleaseSha256: f.gen1MigrationPlan.releaseSha256,
+          releaseSha256: f.gen2MigrationPlan.releaseSha256,
+          originalRaw: nativeCanonical(originalNative),
+          upgradeRaw: nativeCanonical(upgradeRecord),
+        }),
+      /web2_schema_refusal/,
+    );
+  } finally {
+    await uninitMf.dispose();
+  }
+});
+
+test("multi-container partial create reconciles existing container without recreation and creates remaining containers", async (t) => {
+  const baseTmp = await releaseSafeTempRoot();
+  const root = await mkdtemp(join(baseTmp, "pirate-web2-partial-create-"));
+  await chmod(root, 0o700);
+  const dirs = {
+    lease: join(root, "lease"),
+    dockerConfig: join(root, "docker-config"),
+    maintenance: join(root, "maintenance"),
+    resources: join(root, "resources"),
+    output: join(root, "output"),
+    state: join(root, "state"),
+    db: join(root, "state/db"),
+    aux: join(root, "state/aux"),
+    plan: join(root, "plan"),
+  };
+  for (const d of Object.values(dirs)) await mkdir(d, { recursive: true, mode: 0o700 });
+
+  const daemonId = "DAEMON-PARTIAL-CREATE-01";
+  const networkId = hash("network:partial-create");
+  const installationId = "linux-web2-partial-create";
+  const imgA = "sha256:" + hash("img:multi-a");
+  const imgB = "sha256:" + hash("img:multi-b");
+  const logFile = join(root, "container.log");
+  await writeFile(logFile, "", { mode: 0o600 });
+
+  const makeSpec = (key: string, name: string, imageId: string, stateDir: string): InstalledContainer => {
+    const argv = ["/opt/release/node", "/opt/release/run.mjs", key];
+    const cfg = {
+      Image: imageId,
+      Entrypoint: [argv[0]!],
+      Cmd: argv.slice(1),
+      User: "1000:1000",
+      Hostname: name,
+      Labels: { "io.pirate.installation": installationId, "io.pirate.resource": key },
+    };
+    return {
+      key,
+      name,
+      imageId,
+      configurationDigest: canonicalDigest(cfg),
+      ingress: false,
+      user: "1000:1000",
+      argv,
+      roles: [key],
+      network: networkId,
+      ports: [],
+      mounts: [
+        { source: stateDir, target: stateDir, readOnly: false },
+        { source: dirs.plan, target: dirs.plan, readOnly: true },
+      ],
+    };
+  };
+  const specA = makeSpec("application", "pirate-multi-a", imgA, dirs.db);
+  const specB = makeSpec("worker", "pirate-multi-b", imgB, dirs.aux);
+
+  const docker = await createUpgradeDockerStub(root, {
+    daemonId,
+    networkId,
+    containerScript: DISPOSABLE_CONTAINER_SCRIPT,
+    logFile,
+    availableImages: [imgA, imgB],
+    containers: [],
+    counts: { create: 0, start: 0, stop: 0, rm: 0 },
+    injectLostReply: "create", // Crash right after container A is created, BEFORE container B!
+  });
+  const sock = join(root, "docker.sock");
+  const srv = createNetServer();
+  srv.listen(sock);
+  await once(srv, "listening");
+  await chmod(sock, 0o600);
+
+  t.after(async () => {
+    await docker.stopAllProcesses();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const self = await processIdentity(process.pid);
+  assert(self);
+  const lease = await acquireOperation(
+    dirs.lease,
+    "partial-create-op",
+    installationId,
+    { test: "partial-create" },
+    self.pidNamespace,
+  );
+  const target: InstalledTarget = {
+    installationId,
+    daemonId,
+    docker: docker.docker,
+    dockerSha256: docker.dockerSha256,
+    socket: sock,
+    dockerConfig: dirs.dockerConfig,
+    stateRoot: root,
+    maintenanceDirectory: dirs.maintenance,
+    resourceDirectory: dirs.resources,
+    outputDirectory: dirs.output,
+    cwd: root,
+    environment: { HOME: process.env.HOME },
+    hostWriters: [],
+    allowedReadOnlyRoots: [dirs.plan],
+    allowedWritableRoots: [dirs.state],
+    containers: [specA, specB],
+  };
+
+  const controller = await createLocalController(target, lease);
+  try {
+    // First attempt creates container A and loses its reply (leaving partial state: 1 created, 1 missing!).
+    await assert.rejects(() =>
+      controller.reconcileCreatedForUpgrade(
+        AbortSignal.timeout(30_000),
+        async () => lease.assertHeld(),
+      ),
+    );
+    const mid = await docker.readState();
+    assert.equal(mid.counts.create, 1);
+    assert.equal(mid.containers.length, 1);
+    assert.equal(mid.containers[0]!.Name, "/pirate-multi-a");
+
+    // Retry MUST verify container A without recreating it and create ONLY container B!
+    const reconciled = await controller.reconcileCreatedForUpgrade(
+      AbortSignal.timeout(30_000),
+      async () => lease.assertHeld(),
+    );
+    const after = await docker.readState();
+    assert.equal(after.counts.create, 2);
+    assert.equal(after.containers.length, 2);
+    assert.equal(reconciled.resources.length, 2);
+    assert(reconciled.resources.every((r) => r.actual?.State.Status === "created"));
+  } finally {
+    await controller.dispose();
+  }
+});
+
+test("real local Docker daemon executes operator CLI upgrade with daemon-effective Config preflight, SIGTERM ExitCode 0, launcher initialize, and full cold restart", async (t) => {
+  const realDockerBin = "/usr/bin/docker";
+  const realDockerSock = "/run/docker.sock";
+  let realDaemonId = "";
+  let realImageId = "";
+  try {
+    realDaemonId = (
+      await execFileAsync(realDockerBin, ["info", "--format", "{{.ID}}"])
+    ).stdout.trim();
+    realImageId = (
+      await execFileAsync(realDockerBin, [
+        "inspect",
+        "--type",
+        "image",
+        "--format",
+        "{{.Id}}",
+        "node:24.18.1-bookworm",
+      ])
+    ).stdout.trim();
+  } catch {
+    t.skip("local Docker daemon or node:24.18.1-bookworm image unavailable");
+    return;
+  }
+  assert(realDaemonId.length > 0 && /^sha256:[a-f0-9]{64}$/.test(realImageId));
+  const realDockerSha256 = hash(await readFile(realDockerBin));
+
+  const baseTmp = await releaseSafeTempRoot();
+  const root = await mkdtemp(join(baseTmp, "pirate-web2-real-docker-"));
+  await chmod(root, 0o700);
+
+  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
+  t.after(() => hosted.close());
+  hosted.state.clock = Math.floor(Date.now() / 1000) - 5;
+
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const signingKey = privateKey.export({ format: "der", type: "pkcs8" });
+  const trust: TrustAnchor = {
+    keyId: "real-docker-host-issuer-v1",
+    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+
+  const suffix = randomBytes(4).toString("hex");
+  const installationId = `linux-web2-real-docker-${suffix}`;
+  const durableScope = hash("durable-scope:" + installationId);
+  const origin = "https://upgrade-real-docker.example";
+  const originHost = new URL(origin).host;
+  const upstreamPort = await reserveLoopbackPort();
+  const upstreamServerName = "pirate-app.internal";
+  const networkName = `pirate-upgrade-net-${suffix}`;
+  const gen1ContainerName = `pirate-real-gen1-${suffix}`;
+  const gen2ContainerName = `pirate-real-gen2-${suffix}`;
+  const octet2 = 200 + (parseInt(suffix.slice(0, 2), 16) % 50);
+  const octet3 = 10 + (parseInt(suffix.slice(2, 4), 16) % 230);
+  const bridgeSubnet = `10.${octet2}.${octet3}.0/24`;
+  const bridgeGateway = `10.${octet2}.${octet3}.1`;
+
+  // Create isolated disposable Docker bridge network with explicit private subnet
+  // and host TCP relay to hosted.proxyUrl.
+  await execFileAsync(realDockerBin, [
+    "network",
+    "create",
+    "--driver",
+    "bridge",
+    "--subnet",
+    bridgeSubnet,
+    "--gateway",
+    bridgeGateway,
+    networkName,
+  ]);
+  t.after(async () => {
+    for (const cname of [gen1ContainerName, gen2ContainerName]) {
+      await execFileAsync(realDockerBin, ["container", "rm", "-f", cname]).catch(
+        () => {},
+      );
+    }
+    await execFileAsync(realDockerBin, ["network", "rm", networkName]).catch(
+      () => {},
+    );
+  });
+  const netInfo = JSON.parse(
+    (
+      await execFileAsync(realDockerBin, ["network", "inspect", networkName])
+    ).stdout,
+  )[0] as { Id: string };
+  const networkId = netInfo.Id;
+  const hostedUrl = new URL(hosted.proxyUrl);
+  const hostedPort = Number(hostedUrl.port);
+  const bridgeRelayPort = await reserveLoopbackPort();
+  const bridgeRelay = createNetServer((client) => {
+    const upstream = createNetConnection(hostedPort, "127.0.0.1");
+    client.pipe(upstream);
+    upstream.pipe(client);
+    client.on("error", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+  });
+  await new Promise<void>((resolve, reject) => {
+    bridgeRelay.once("error", reject);
+    bridgeRelay.listen(bridgeRelayPort, bridgeGateway, () => resolve());
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        bridgeRelay.close(() => resolve());
+      }),
+  );
+
+  const dirs = {
+    control: join(root, "control"),
+    keyLease: join(root, "key-lease"),
+    keyAgent: join(root, "key-agent"),
+    web2Signing: join(root, "web2-signing"),
+    secrets: join(root, "secrets"),
+    plan: join(root, "plan"),
+    admission: join(root, "admission"),
+    state: join(root, "state"),
+    database: join(root, "state/database"),
+    objects: join(root, "state/objects"),
+    jobs: join(root, "state/jobs"),
+    scheduler: join(root, "state/scheduler"),
+    readiness: join(root, "state/readiness"),
+    containerTmp: join(root, "state/tmp"),
+    runtime: join(root, "runtime"),
+    maintenance: join(root, "maintenance"),
+    resources: join(root, "resources"),
+    output: join(root, "output"),
+    dockerConfig: join(root, "docker-config"),
+    ingressConfig: join(root, "ingress-config"),
+    ingressData: join(root, "ingress-data"),
+    gen1Release: join(root, "release-gen1"),
+    gen2Release: join(root, "release-gen2"),
+  };
+  for (const dir of Object.values(dirs)) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+
+  let keyServer: { close(): Promise<void> } | undefined;
+  t.after(async () => {
+    await keyServer?.close().catch(() => {});
+    await restoreWritable(dirs.gen1Release);
+    await restoreWritable(dirs.gen2Release);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
+  const upstreamCa = await readFile(tls.certificateFile);
+  const readbackKeyFile = join(dirs.secrets, "readback.key");
+  await writeFile(readbackKeyFile, randomBytes(32), { mode: 0o600 });
+  const publisherKeyFile = join(dirs.secrets, "publisher.key");
+  await writeFile(publisherKeyFile, "0x" + "5".padStart(64, "0") + "\n", {
+    mode: 0o600,
+  });
+  await writeFile(join(dirs.plan, "probe-plan.json"), "{}\n", { mode: 0o600 });
+  const caddyStubPath = join(dirs.secrets, "caddy-stub");
+  await writeFile(caddyStubPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const signingKeyFile = join(dirs.keyAgent, "issuer.pkcs8");
+  await writeFile(signingKeyFile, signingKey, { mode: 0o600 });
+  const keyAuthBytes = randomBytes(32);
+  const keyAuthenticationFile = join(dirs.secrets, "key-auth.bin");
+  await writeFile(keyAuthenticationFile, keyAuthBytes, { mode: 0o600 });
+
+  // Register community on local Anvil + Directory V3.
+  const recognitionSigner = privateKeyToAccount(`0x${"56".repeat(32)}`);
+  const recognitionPublicProfile = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: hashText("real-docker-recognition-namespace") as Hex,
+    origin: "https://recognition.real-docker.example",
+    signer: recognitionSigner.address.toLowerCase() as Address,
+    providerBindingSha256: hashText("real-docker-provider-binding") as Hex,
+  };
+  const recognitionProfile = {
+    ...recognitionPublicProfile,
+    sha256: hashJson(recognitionPublicProfile) as Hex,
+  };
+  const publisherWallet = createWalletClient({
+    account: hosted.accounts.publisher,
+    chain: { ...foundry, id: 6343 },
+    transport: http(hosted.proxyUrl, { retryCount: 0 }),
+  });
+  const input = await hosted.permissionless();
+  input.config.app.origin = origin;
+  input.config.feed.endpoint = origin + "/api/feed";
+  input.config.policies.admission = {
+    version: CATALOG_OWNER_POLICY_VERSION,
+    sha256: CATALOG_OWNER_POLICY_HASH,
+  };
+  input.config.policies.recognition = recognitionProfile;
+  const configurationBytes = new TextEncoder().encode(canonical(input.config));
+  const configurationPin = await preparePin(
+    configurationBytes,
+    "application/json",
+  );
+  hosted.pins.set(configurationPin.uri, configurationBytes);
+  input.body.config = input.config;
+  input.body.uri = configurationPin.uri;
+  const prepared = await hosted.prepare(input);
+  const redeemed = await hosted.post("/redeem", prepared.registrationAuth);
+  assert.equal(redeemed.status, 200);
+  await hosted.mine();
+  const registrationTxHash = (
+    redeemed.body as {
+      operations: Array<{ kind: string; transactionHash?: Hex }>;
+    }
+  ).operations.find((op) => op.kind === "registration")?.transactionHash;
+  assert(registrationTxHash);
+  const regReceipt = await hosted.client.getTransactionReceipt({
+    hash: registrationTxHash,
+  });
+
+  const deployment = {
+    schema: "pirate.community-deployment/2" as const,
+    origin,
+    name: input.config.app.label,
+    planId: hashText("real-docker-upgrade-plan").slice(2),
+    postingPeriod: "real-docker-upgrade-period",
+    rpcUrl: hosted.proxyUrl,
+    ipfsGateways: [hosted.proxyUrl],
+    managedOrigin: "https://managed.example",
+    directoryProfile: web2ProfileDocument(input.profile),
+    posts: hosted.posts,
+    freshness: { maxSafeBlockAgeSeconds: "600" },
+  };
+  const draft: LinuxWeb2Draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: deployment.name,
+    origin: deployment.origin,
+    deployment,
+    configuration: input.config,
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: prepared.e.id,
+      communityId: input.config.communityId,
+      installationId: input.config.installationId,
+      profile: deployment.directoryProfile,
+      configurationUri: input.body.uri,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: registrationTxHash,
+          receipt: {
+            transactionHash: regReceipt.transactionHash,
+            blockNumber: String(regReceipt.blockNumber),
+            blockHash: regReceipt.blockHash,
+            status: regReceipt.status,
+          },
+        },
+      ],
+    },
+    authorization: {
+      enrollment: enrollmentDocument(prepared.e),
+      controllerSignature: prepared.auth.controllerSignature,
+    },
+  });
+
+  // Build real immutable gen-1 and gen-2 release trees whose toolchain/node execs
+  // native /usr/local/bin/node and whose full-launch.mjs forwards local loopback RPC
+  // across the bridge gateway and runs disposable-web2-container.ts!
+  const gen1ReleaseSha256 = hash("real-docker-gen1:" + GEN1_SOURCE_HEAD);
+  const gen2ReleaseSha256 = hash("real-docker-gen2:" + GEN2_SOURCE_HEAD);
+  const gen1MigrationPlan = await loadMigrationAndSchemaPlan(gen1ReleaseSha256);
+  const gen2MigrationPlan = await loadMigrationAndSchemaPlan(gen2ReleaseSha256);
+
+  const buildDockerReleaseTree = async (
+    releaseRoot: string,
+    sourceHead: string,
+    sourceTree: string,
+    migrationPlan: Record<string, unknown>,
+    marker: string,
+  ) => {
+    const files = new Map<string, Uint8Array>();
+    const put = (path: string, content: string) =>
+      files.set(path, new TextEncoder().encode(content));
+    put("toolchain/node", "#!/bin/sh\nexec /usr/local/bin/node \"$@\"\n");
+    put("toolchain/node_modules/tsx/dist/loader.mjs", "export {}\n");
+    put(
+      "toolchain/node_modules/tsx/package.json",
+      JSON.stringify({ name: "tsx", version: "4.20.6" }),
+    );
+    put("source/package.json", JSON.stringify({ type: "module" }));
+    for (const path of [
+      "source/backend.ts",
+      "source/deploy/linux/local-install-main.ts",
+      "source/deploy/linux/local-installation.ts",
+      "source/deploy/linux/web2-local-installation.ts",
+      "source/deploy/linux/web2-launch.ts",
+      "source/deploy/linux/web2-service.ts",
+      "source/deploy/linux/web2-runtime-binding.ts",
+      "source/packages/community/web2-native-business-binding.ts",
+      "source/services/community-application.ts",
+      "source/services/linux-community.ts",
+    ]) {
+      put(path, `// docker fixture ${marker} ${path}\n`);
+    }
+    put("wizard/index.html", `<!doctype html><!-- ${marker} -->\n`);
+    for (const path of [
+      "application.mjs",
+      "queue.mjs",
+      "maintenance.mjs",
+      "database.worker.js",
+      "bucket.worker.js",
+      "object-entry.worker.js",
+      "shared.worker.js",
+      "zod.worker.js",
+      "assets.worker.mjs",
+      "asset-index.json",
+      "egress-policy.worker.mjs",
+      "deny.worker.mjs",
+      "full-gateway.worker.mjs",
+      "full-startup.worker.mjs",
+      "selected-handler-observer.worker.mjs",
+      "maintenance.bootstrap.mjs",
+      "cold-reconcile.worker.mjs",
+      "workerd",
+      "workerd.capnp",
+    ]) {
+      put(path, `// docker fixture ${marker} ${path}\n`);
+    }
+    put(
+      "full-launch.mjs",
+      `import { createServer, connect } from "node:net";
+const relay = createServer((client) => {
+  const up = connect(${bridgeRelayPort}, ${JSON.stringify(bridgeGateway)});
+  client.pipe(up);
+  up.pipe(client);
+  client.on("error", () => up.destroy());
+  up.on("error", () => client.destroy());
+});
+await new Promise((resolve, reject) => {
+  relay.once("error", reject);
+  relay.listen(${hostedPort}, "127.0.0.1", () => resolve());
+});
+process.once("SIGTERM", () => relay.close());
+await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
+`,
+    );
+    put("migration-plan.json", JSON.stringify(migrationPlan) + "\n");
+    for (const [path, bytes] of files) {
+      const dest = join(releaseRoot, path);
+      await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+      await writeFile(dest, bytes, { mode: 0o600 });
+    }
+    const inventory: Record<string, string> = {};
+    const sourceHashes: Record<string, string> = {};
+    for (const [path, bytes] of files) {
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      inventory[path] = digest;
+      if (path.startsWith("source/") && !path.split("/").includes("node_modules"))
+        sourceHashes[path.slice(7)] = digest;
+    }
+    async function freeze(directory: string) {
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const target = join(directory, entry.name);
+        if (entry.isDirectory()) await freeze(target);
+      }
+      await chmod(directory, 0o555);
+    }
+    for (const path of files.keys())
+      await chmod(
+        join(releaseRoot, path),
+        path === "toolchain/node" ? 0o555 : 0o444,
+      );
+    await freeze(releaseRoot);
+    return signRecord<Web2BootstrapRelease>(
+      {
+        schema: "pirate.linux-web2-bootstrap-release/1",
+        sourceHead,
+        sourceTree,
+        root: releaseRoot,
+        sourceRoot: join(releaseRoot, "source"),
+        execution: {
+          node: "toolchain/node",
+          nodeSha256: inventory["toolchain/node"]!,
+          nodeVersion: "v24.18.1",
+          loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+          tsxVersion: "4.20.6",
+          backend: "source/backend.ts",
+        },
+        files: Object.fromEntries(
+          [...files.keys()].sort().map((k) => [k, inventory[k]!]),
+        ),
+        sourceHashes,
+        artifactDigest: "0x" + canonicalDigest(inventory),
+        sourceDigest: "0x" + canonicalDigest(sourceHashes),
+        imageId: realImageId,
+      },
+      trust,
+      signingKey,
+    );
+  };
+
+  const gen1Bootstrap = await buildDockerReleaseTree(
+    dirs.gen1Release,
+    GEN1_SOURCE_HEAD,
+    "1".repeat(40),
+    gen1MigrationPlan,
+    "docker-gen1",
+  );
+  const gen2Bootstrap = await buildDockerReleaseTree(
+    dirs.gen2Release,
+    GEN2_SOURCE_HEAD,
+    "2".repeat(40),
+    gen2MigrationPlan,
+    "docker-gen2",
+  );
+  const gen2BootstrapFile = join(dirs.secrets, "gen2-bootstrap.json");
+  await writeFile(
+    gen2BootstrapFile,
+    JSON.stringify(gen2Bootstrap, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+
+  const worktreeRoot = await realpath(process.cwd());
+  const stateRoots = {
+    configuration: dirs.plan,
+    database: dirs.database,
+    objects: dirs.objects,
+    jobs: dirs.jobs,
+    scheduler: dirs.scheduler,
+    readiness: dirs.readiness,
+  };
+  const probeRealDockerConfigDigest = async (
+    name: string,
+    argv: string[],
+  ): Promise<string> => {
+    const probeName = `${name}-measure-${randomBytes(4).toString("hex")}`;
+    const probeId = (
+      await execFileAsync(realDockerBin, [
+        "container",
+        "create",
+        "--pull=never",
+        "--name",
+        probeName,
+        "--hostname",
+        name,
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--restart=no",
+        "--user",
+        "1000:1000",
+        "--network",
+        networkId,
+        "--label",
+        `io.pirate.installation=${installationId}`,
+        "--label",
+        "io.pirate.resource=application",
+        "--publish",
+        `127.0.0.1:${upstreamPort}:8443`,
+        "--entrypoint",
+        argv[0]!,
+        realImageId,
+        ...argv.slice(1),
+      ])
+    ).stdout.trim();
+    try {
+      const inspected = JSON.parse(
+        (
+          await execFileAsync(realDockerBin, [
+            "inspect",
+            "--type",
+            "container",
+            probeId,
+          ])
+        ).stdout,
+      )[0] as { Config: unknown };
+      return canonicalDigest(inspected.Config);
+    } finally {
+      await execFileAsync(realDockerBin, ["container", "rm", probeId]).catch(
+        () => {},
+      );
+    }
+  };
+
+  const makeRealDockerSpec = async (
+    releaseRoot: string,
+    containerName: string,
+  ): Promise<InstalledContainer> => {
+    const argv = [
+      join(releaseRoot, "toolchain/node"),
+      join(releaseRoot, "full-launch.mjs"),
+      join(dirs.plan, "web2-launch.json"),
+    ];
+    const configurationDigest = await probeRealDockerConfigDigest(
+      containerName,
+      argv,
+    );
+    return {
+      key: "application",
+      name: containerName,
+      imageId: realImageId,
+      configurationDigest,
+      ingress: true,
+      user: "1000:1000",
+      argv,
+      roles: [
+        "application",
+        "database",
+        "objects",
+        "jobs",
+        "scheduler",
+        "assets",
+      ],
+      network: networkId,
+      ports: [{ ip: "127.0.0.1", host: upstreamPort, container: 8443 }],
+      mounts: [
+        { source: releaseRoot, target: releaseRoot, readOnly: true },
+        { source: worktreeRoot, target: worktreeRoot, readOnly: true },
+        { source: dirs.plan, target: dirs.plan, readOnly: true },
+        { source: dirs.secrets, target: dirs.secrets, readOnly: true },
+        { source: dirs.admission, target: dirs.admission, readOnly: true },
+        { source: dirs.maintenance, target: dirs.maintenance, readOnly: true },
+        { source: dirs.database, target: dirs.database, readOnly: false },
+        { source: dirs.objects, target: dirs.objects, readOnly: false },
+        { source: dirs.jobs, target: dirs.jobs, readOnly: false },
+        { source: dirs.scheduler, target: dirs.scheduler, readOnly: false },
+        { source: dirs.readiness, target: dirs.readiness, readOnly: false },
+        { source: dirs.runtime, target: dirs.runtime, readOnly: false },
+        { source: dirs.containerTmp, target: "/tmp", readOnly: false },
+      ],
+    };
+  };
+
+  const gen1Spec = await makeRealDockerSpec(dirs.gen1Release, gen1ContainerName);
+  const gen2Spec = await makeRealDockerSpec(dirs.gen2Release, gen2ContainerName);
+
+  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+  const hostFingerprint = canonicalDigest({
+    machineId,
+    daemonId: realDaemonId,
+    installationId,
+    stateRoot: root,
+  });
+
+  const ingress: PublicIngress = {
+    schema: "pirate.linux-public-ingress/1",
+    origin,
+    upstream: `https://127.0.0.1:${upstreamPort}`,
+    upstreamServerName,
+    upstreamCaFile: tls.certificateFile,
+    upstreamCaSha256: tls.caSha256,
+    executable: caddyStubPath,
+    executableSha256: hash(await readFile(caddyStubPath)),
+    configurationFile: join(dirs.ingressConfig, "Caddyfile"),
+    dataDirectory: dirs.ingressData,
+    httpPort: 18080,
+    httpsPort: 18444,
+    tls: { kind: "local-fixture-ca" },
+  };
+
+  const makeTarget = (spec: InstalledContainer): InstalledTarget => ({
+    installationId,
+    daemonId: realDaemonId,
+    docker: realDockerBin,
+    dockerSha256: realDockerSha256,
+    socket: realDockerSock,
+    dockerConfig: dirs.dockerConfig,
+    stateRoot: root,
+    maintenanceDirectory: dirs.maintenance,
+    resourceDirectory: dirs.resources,
+    outputDirectory: dirs.output,
+    cwd: root,
+    environment: { HOME: process.env.HOME, PATH: "/usr/bin:/bin" },
+    hostWriters: [],
+    allowedReadOnlyRoots: [
+      dirs.gen1Release,
+      dirs.gen2Release,
+      worktreeRoot,
+      dirs.plan,
+      dirs.secrets,
+      dirs.admission,
+      dirs.maintenance,
+    ],
+    allowedWritableRoots: [dirs.state, dirs.runtime],
+    containers: [spec],
+  });
+
+  const makeGraph = (
+    releaseRoot: string,
+    extraBindings: NativeGraph["applicationBindings"] = [],
+  ): Omit<NativeGraph, "directoryRuntimeBinding"> => ({
+    installationId,
+    durableScope,
+    releaseRoot,
+    schemaPath: join(releaseRoot, "workerd.capnp"),
+    stateRoots,
+    socket: join(dirs.runtime, "control.sock"),
+    applicationBindings: [
+      { name: "APPLICATION_PROFILE_HASH", text: hashText("real-docker-app") },
+      {
+        name: "RECOGNITION_PROFILE_JSON",
+        text: JSON.stringify(recognitionProfile),
+      },
+      ...extraBindings,
+    ],
+    actors: [],
+    requiredRoles: [
+      "application",
+      "database",
+      "objects",
+      "jobs",
+      "scheduler",
+      "assets",
+    ],
+    queueConfiguration: { scope: durableScope },
+    maintenanceConfiguration: { scope: durableScope },
+    allowedOrigins: [origin, hosted.proxyUrl],
+    secretBindings: [
+      { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: publisherKeyFile },
+    ],
+    listenAddress: "0.0.0.0:8443",
+    tls: { keyFile: tls.keyFile, certificateFile: tls.certificateFile },
+    migrationPlanFile: join(releaseRoot, "migration-plan.json"),
+    probePlanFile: join(dirs.plan, "probe-plan.json"),
+    readbackKeyFile,
+  });
+
+  const gen1Target = makeTarget(gen1Spec);
+  const gen2Target = makeTarget(gen2Spec);
+  const nowMs = Date.now();
+  const currentAdmissionFile = join(dirs.admission, "web2-host-admission.json");
+  const activationFile = join(dirs.admission, "web2-publishing-activation.json");
+
+  const priorPolicyBody: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId,
+    generation: 1,
+    issuedAt: nowMs - 120_000,
+    expiresAt: nowMs + 86_400_000,
+    origin,
+    hostFingerprint,
+    bootstrapArtifactDigest: gen1Bootstrap.body.artifactDigest,
+    bootstrapSourceDigest: gen1Bootstrap.body.sourceDigest,
+    bindingDirectory: dirs.plan,
+    currentAdmissionFile,
+    nativeRuntimeDirectory: dirs.runtime,
+    target: gen1Target,
+    ingress,
+    graph: makeGraph(dirs.gen1Release, []),
+  };
+  const successorPolicyBody: Web2RuntimeBindingPolicy = {
+    ...priorPolicyBody,
+    generation: 2,
+    bootstrapArtifactDigest: gen2Bootstrap.body.artifactDigest,
+    bootstrapSourceDigest: gen2Bootstrap.body.sourceDigest,
+    target: gen2Target,
+    graph: makeGraph(dirs.gen2Release, [
+      {
+        name: "COMMUNITY_MIRRORS_JSON",
+        text: JSON.stringify([QUALIFIED_MIRROR_CID]),
+      },
+    ]),
+  };
+  const priorPolicy = signRecord(priorPolicyBody, trust, signingKey);
+  const successorPolicy = signRecord(successorPolicyBody, trust, signingKey);
+
+  const {
+    communityId: _c,
+    communityKey: _k,
+    installationId: _i,
+    ...directoryDeployment
+  } = draft.enrollment.profile;
+  const chain: Web2ChainAuthority = {
+    client: hosted.client,
+    send: communityIpfsTransport(deployment),
+    now: () => BigInt(Math.floor(Date.now() / 1000)),
+    maxSafeBlockAgeSeconds: 600n,
+    deployment: directoryDeployment,
+    registrar: hosted.policy.registrar,
+    registrarRevision: BigInt(hosted.policy.registrarRevision),
+  };
+
+  const gen1Evidence = await authenticateWeb2Enrollment(chain, draft);
+  const gen1TargetDigest = web2TargetDigest(gen1Target, ingress, dirs.runtime);
+  const gen2TargetDigest = web2TargetDigest(gen2Target, ingress, dirs.runtime);
+  const gen1OriginalPlanBody: Web2InstallPlan = {
+    schema: "pirate.linux-web2-install-plan/1",
+    planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
+    installationId,
+    durableScope,
+    generation: 1,
+    draft,
+    releaseArtifactDigest: gen1Bootstrap.body.artifactDigest,
+    releaseSourceDigest: gen1Bootstrap.body.sourceDigest,
+    targetDigest: gen1TargetDigest,
+    hostFingerprint,
+    enrollment: gen1Evidence,
+    registrationAuthority: {
+      registrar: hosted.policy.registrar,
+      registrarRevision: String(hosted.policy.registrarRevision),
+      maxSafeBlockAgeSeconds: deployment.freshness.maxSafeBlockAgeSeconds,
+    },
+  };
+  const signedOriginalPlan = signRecord(gen1OriginalPlanBody, trust, signingKey);
+  await writeFile(
+    join(dirs.plan, "web2-original.json"),
+    JSON.stringify(signedOriginalPlan, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Write gen-1 admission & launch files.
+  const signedGen1Admission = signRecord<Web2HostAdmission>(
+    {
+      schema: "pirate.linux-web2-host-admission/1",
+      installationId,
+      directoryInstallationId: draft.enrollment.installationId,
+      communityId: draft.enrollment.communityId,
+      generation: 1,
+      issuedAt: nowMs - 60_000,
+      expiresAt: nowMs + 86_400_000,
+      hostFingerprint,
+      releaseArtifactDigest: gen1Bootstrap.body.artifactDigest,
+      targetDigest: gen1TargetDigest,
+      draftDigest: canonicalDigest(draft),
+      revokedPlanIds: [],
+    },
+    trust,
+    signingKey,
+  );
+  await writeFile(
+    currentAdmissionFile,
+    JSON.stringify(signedGen1Admission, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+  const gen1Graph: NativeGraph = {
+    ...structuredClone(priorPolicyBody.graph),
+    directoryRuntimeBinding: JSON.stringify(deployment),
+    applicationBindings: [
+      ...structuredClone(priorPolicyBody.graph.applicationBindings),
+      { name: "COMMUNITY_NAME", text: draft.name },
+      { name: "PLAN_ID", text: draft.deployment.planId },
+    ],
+  };
+  const gen1FullRelease: FullRelease = {
+    ...structuredClone(gen1Bootstrap.body),
+    schema: "pirate.complete-linux-web2-release/1",
+    graph: gen1Graph,
+    requiredRoles: gen1Graph.requiredRoles,
+  };
+  const signedGen1Release = signRecord(gen1FullRelease, trust, signingKey);
+  const signedGen1AppRelease = signRecord(
+    web2ApplicationReleaseBody(gen1FullRelease),
+    trust,
+    signingKey,
+  );
+  await writeFile(
+    join(dirs.plan, "web2-launch.json"),
+    JSON.stringify(
+      {
+        schema: "pirate.linux-web2-launch/1",
+        release: signedGen1Release,
+        applicationRelease: signedGen1AppRelease,
+        trust,
+        currentAdmissionFile,
+        minimumGeneration: 1,
+        privateRuntimeDirectory: dirs.runtime,
+        maintenanceDirectory: dirs.maintenance,
+      } satisfies Web2LaunchConfiguration,
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Create and start the REAL gen-1 Docker container via createLocalController!
+  const selfProc = await processIdentity(process.pid);
+  assert(selfProc);
+  const bootLease = await acquireOperation(
+    dirs.keyLease,
+    "real-docker-key-and-boot",
+    installationId,
+    { kind: "real-docker-test" },
+    selfProc.pidNamespace,
+  );
+  const gen1Controller = await createLocalController(gen1Target, bootLease);
+  try {
+    await gen1Controller.create(AbortSignal.timeout(60_000), async () =>
+      bootLease.assertHeld(),
+    );
+    await gen1Controller.start(AbortSignal.timeout(60_000), async () =>
+      bootLease.assertHeld(),
+    );
+  } finally {
+    await gen1Controller.dispose();
+  }
+  await waitForUpstreamReady(
+    upstreamPort,
+    upstreamCa,
+    upstreamServerName,
+    originHost,
+    30_000,
+  );
+
+  // Populate gen-1 over REAL HTTPS through Docker port publish: MOSS login + owner profile!
+  const ownerAccount = hosted.accounts.controller;
+  const chRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/auth/challenge",
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ address: ownerAccount.address }),
+  });
+  assert.equal(chRes.status, 200);
+  const ch = JSON.parse(chRes.body.toString("utf8")) as {
+    id: string;
+    message: string;
+  };
+  const vRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/auth/verify",
+    method: "POST",
+    headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({
+      id: ch.id,
+      signature: await ownerAccount.signMessage({ message: ch.message }),
+    }),
+  });
+  assert.equal(vRes.status, 200);
+  const sessionCookie = extractCookieHeader(vRes.headers);
+  const gen1Sess = JSON.parse(
+    (
+      await httpsCall({
+        port: upstreamPort,
+        ca: upstreamCa,
+        serverName: upstreamServerName,
+        host: originHost,
+        path: "/api/session",
+        headers: { cookie: sessionCookie },
+      })
+    ).body.toString("utf8"),
+  ) as { authenticated: boolean; authorId: Hex; mossAddress: string; csrf: string };
+  assert.equal(gen1Sess.authenticated, true);
+
+  const pPut = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/profile/owner",
+    method: "PUT",
+    headers: {
+      origin,
+      cookie: sessionCookie,
+      "x-csrf-token": gen1Sess.csrf,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      mutationId: "44444444-4444-4444-8444-444444444444",
+      expectedRevision: 0,
+      displayName: "Docker Steward",
+      bio: "Verified on real local Docker daemon",
+      avatarRef: null,
+      coverRef: null,
+    }),
+  });
+  assert.equal(pPut.status, 200);
+  const gen1Owner = JSON.parse(
+    (
+      await httpsCall({
+        port: upstreamPort,
+        ca: upstreamCa,
+        serverName: upstreamServerName,
+        host: originHost,
+        path: "/api/profile/owner",
+        headers: { cookie: sessionCookie },
+      })
+    ).body.toString("utf8"),
+  ) as { accountId: string };
+
+  // Publish song on-chain + seed D1 obligations & R2 audio while gen-1 is stopped, then restart gen-1!
+  const audioBytes = new Uint8Array(4096);
+  for (let i = 0; i < audioBytes.length; i++)
+    audioBytes[i] = (i * 41 + 7) & 0xff;
+  const audioPin = await preparePin(audioBytes, "audio/mpeg");
+  hosted.pins.set(audioPin.uri, audioBytes);
+  const postId = hashText("real-docker-post-4") as Hex;
+  const lyricsObj = createLyrics(
+    {
+      chainId: 6343,
+      postsContract: input.config.postsContract,
+      communityId: input.config.communityId,
+      postId,
+    },
+    "Real Docker line one\nReal Docker line two",
+    "en",
+  );
+  const lyricsBytes = new TextEncoder().encode(canonical(lyricsObj));
+  const lyricsPin = await preparePin(lyricsBytes, "application/json");
+  hosted.pins.set(lyricsPin.uri, lyricsBytes);
+  const reservationId = hashText("real-docker-res") as Hex;
+  const recordingId = hashText("real-docker-rec") as Hex;
+  const intentJson = canonical({
+    communityId: input.config.communityId,
+    postId,
+    reservationId,
+    recordingId,
+  });
+  const intentSha256 = hashText(intentJson) as Hex;
+  const postManifest = validatePost({
+    schema: "pirate.community-post/4" as const,
+    chainId: 6343 as const,
+    postsContract: input.config.postsContract,
+    communityId: input.config.communityId,
+    postId,
+    authorId: gen1Sess.authorId,
+    kind: "song" as const,
+    revision: 1,
+    configurationRevision: input.config.configurationRevision,
+    publishedAt: hosted.state.clock,
+    title: "Real Docker Signal",
+    language: "en",
+    rating: "general" as const,
+    media: [
+      {
+        role: "audio" as const,
+        uri: audioPin.uri,
+        sha256: audioPin.sha256,
+        byteLength: audioBytes.byteLength,
+        mediaType: "audio/mpeg" as const,
+      },
+      {
+        role: "lyrics" as const,
+        uri: lyricsPin.uri,
+        sha256: lyricsPin.sha256,
+        byteLength: lyricsBytes.byteLength,
+        mediaType: "application/json" as const,
+      },
+    ],
+    admission: {
+      policyVersion: CATALOG_OWNER_POLICY_VERSION,
+      policySha256: CATALOG_OWNER_POLICY_HASH,
+      decision: "publish" as const,
+      rating: "general" as const,
+      coverDisplayed: false,
+      evidenceSha256: hashText("real-docker-ev") as Hex,
+      automatedContent: "deferred" as const,
+      declarationSource: "operator_declared" as const,
+    },
+    registration: ABSENT_REGISTRATION,
+    terms: { revision: 1, allowsDerivatives: false },
+    recognition: {
+      namespace: input.config.policies.recognition!.namespace,
+      profileSha256: input.config.policies.recognition!.sha256,
+      intentSha256,
+      reservationId,
+      recordingId,
+    },
+  });
+  const postManifestBytes = new TextEncoder().encode(canonical(postManifest));
+  const postManifestPin = await preparePin(
+    postManifestBytes,
+    "application/json",
+  );
+  hosted.pins.set(postManifestPin.uri, postManifestBytes);
+  const publishTxHash = await publisherWallet.sendTransaction({
+    to: input.config.postsContract,
+    data: encodeFunctionData({
+      abi: postsAbi,
+      functionName: "publishRevision",
+      args: [
+        input.config.communityId,
+        postId,
+        0n,
+        BigInt(input.config.configurationRevision),
+        gen1Sess.authorId,
+        0,
+        postManifestPin.sha256,
+        postManifestPin.uri,
+      ],
+    }),
+  });
+  await hosted.mine();
+
+  await execFileAsync(realDockerBin, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen1ContainerName,
+  ]);
+  const seedMf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('seed'); } }",
+    compatibilityDate: "2026-08-06",
+    d1Databases: { DB: `database-${durableScope}` },
+    r2Buckets: { MEDIA: `objects-${durableScope}` },
+    d1Persist: dirs.database,
+    r2Persist: dirs.objects,
+  });
+  try {
+    const db = await seedMf.getD1Database("DB");
+    const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+    const subId = "55555555-5555-4555-8555-555555555555";
+    const jobId = "66666666-6666-4666-8666-666666666666";
+    const nowSec = hosted.state.clock;
+    await media.put(`submissions/${subId}/audio.mp3`, audioBytes, {
+      httpMetadata: { contentType: "audio/mpeg" },
     });
-  },
-);
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO media_submissions(
+            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+            object_key,upload_state,object_etag,created_at,sealed_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          subId,
+          gen1Owner.accountId,
+          gen1Sess.authorId,
+          postId,
+          "idem-real-docker-1",
+          hashText("req-real-docker-1"),
+          JSON.stringify({
+            title: postManifest.title,
+            language: postManifest.language,
+            rating: postManifest.rating,
+            lyricsText: lyricsObj.sourceText,
+          }),
+          ownerAccount.address.toLowerCase(),
+          JSON.stringify({ mode: "owner_curated" }),
+          audioPin.sha256,
+          audioBytes.byteLength,
+          `submissions/${subId}/audio.mp3`,
+          "sealed",
+          "etag-real-docker-1",
+          nowSec,
+          nowSec,
+        ),
+      db
+        .prepare(
+          `INSERT INTO publication_jobs(
+            job_id,submission_id,input_hash,authority_json,phase,
+            progress_json,revision,due_at,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          jobId,
+          subId,
+          hashText("job-real-docker-1"),
+          JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
+          "publication",
+          JSON.stringify({ transactionHash: publishTxHash }),
+          1,
+          nowSec,
+          nowSec,
+          nowSec,
+        ),
+      db
+        .prepare(
+          `INSERT INTO publication_catalog_obligations(
+            job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+          ) VALUES(?,?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          jobId,
+          intentJson,
+          intentSha256,
+          reservationId,
+          "complete",
+          JSON.stringify({ postId, transactionHash: publishTxHash }),
+          JSON.stringify({ transactionHash: publishTxHash, status: "success" }),
+          JSON.stringify({ promoted: true, reservationId }),
+        ),
+      db
+        .prepare(
+          "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
+        )
+        .bind(nowSec, jobId),
+    ]);
+  } finally {
+    await seedMf.dispose();
+  }
+  await execFileAsync(realDockerBin, ["container", "start", gen1ContainerName]);
+  await waitForUpstreamReady(
+    upstreamPort,
+    upstreamCa,
+    upstreamServerName,
+    originHost,
+    30_000,
+  );
+
+  // Start real managed key agent & write operator CLI config.
+  const keySocket = join(dirs.keyAgent, "key-agent.sock");
+  keyServer = await startManagedKeyAgent({
+    directory: dirs.keyAgent,
+    socket: keySocket,
+    installationId,
+    authenticationKey: keyAuthBytes,
+    lease: bootLease,
+    keys: [],
+    signingKeyFile,
+    trust,
+    permittedProfileDigests: new Set<string>(),
+    web2Signing: {
+      directory: dirs.web2Signing,
+      admissions: [
+        {
+          purpose: "full-release",
+          generation: 2,
+          bootstrapFile: gen2BootstrapFile,
+          durableScope,
+        },
+        {
+          purpose: "application-release",
+          generation: 2,
+          bootstrapFile: gen2BootstrapFile,
+          durableScope,
+        },
+        {
+          purpose: "host-admission",
+          generation: 2,
+          hostFingerprint,
+          releaseArtifactDigest: gen2Bootstrap.body.artifactDigest,
+          targetDigest: gen2TargetDigest,
+        },
+        {
+          purpose: "install-plan",
+          generation: 2,
+          durableScope,
+          hostFingerprint,
+          releaseArtifactDigest: gen2Bootstrap.body.artifactDigest,
+          releaseSourceDigest: gen2Bootstrap.body.sourceDigest,
+          targetDigest: gen2TargetDigest,
+          registeredPlan: {
+            currentAdmissionFile: join(dirs.plan, "web2-upgrade-admission.json"),
+            boundRuntimeFile: join(dirs.plan, "web2-upgrade-bound-runtime.json"),
+            registrationAuthority: gen1OriginalPlanBody.registrationAuthority,
+          },
+        },
+      ],
+    },
+    capturedRoots: [dirs.plan, dirs.database, dirs.objects],
+  });
+
+  const unsignedApproval = unsignedInstallationPlanCommitment({
+    enrollmentId: draft.enrollment.enrollmentId,
+    installationId: draft.enrollment.installationId,
+    communityId: draft.enrollment.communityId,
+    generation: 2,
+    planId: gen1OriginalPlanBody.planId,
+    durableScope,
+    releaseArtifactDigest: gen2Bootstrap.body.artifactDigest as Hex,
+    releaseSourceDigest: gen2Bootstrap.body.sourceDigest as Hex,
+    targetDigest: gen2TargetDigest,
+    hostFingerprint,
+  });
+  const gen2Approval: Web2InstallationPlanCommitment = {
+    schema: "pirate.web2-installation-plan-commitment/1",
+    ...unsignedApproval,
+    controllerSignature: await hosted.accounts.controller.signTypedData(
+      installationPlanCommitmentTypedData(
+        parseWeb2ProfileDocument(draft.enrollment.profile),
+        unsignedApproval,
+      ),
+    ),
+  };
+
+  const cliConfigPath = join(root, "real-docker-upgrade-op.json");
+  await writeFile(
+    cliConfigPath,
+    JSON.stringify(
+      {
+        schema: "pirate.linux-web2-upgrade-operation/1",
+        installationId,
+        controlDirectory: dirs.control,
+        trust,
+        priorPolicy,
+        successorBootstrap: gen2Bootstrap,
+        successorPolicy,
+        controllerApproval: gen2Approval,
+        keyAuthenticationFile,
+        keyAgent: { socket: keySocket, web2SigningDirectory: dirs.web2Signing },
+        rpcTransportUrl: hosted.proxyUrl,
+        policy: policyDocument(hosted.policy),
+        readback: { expectedPostId: postId, timeoutMs: 40_000 },
+      } satisfies Web2UpgradeOperationConfiguration,
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Execute the REAL operator CLI against the REAL local Docker daemon!
+  const cliResult = await runOperatorCli(cliConfigPath, "upgrade");
+  if (cliResult.exitCode !== 0) {
+    const g1State = await execFileAsync(realDockerBin, [
+      "inspect",
+      "--type",
+      "container",
+      "--format",
+      "{{json .State}}",
+      gen1ContainerName,
+    ]).then((r) => r.stdout.trim(), () => "missing");
+    const g1Logs = await execFileAsync(realDockerBin, [
+      "logs",
+      gen1ContainerName,
+    ]).then((r) => r.stdout + r.stderr, () => "no-logs");
+    assert.fail(
+      `Real Docker CLI failed: ${cliResult.stderr}\ngen1State=${g1State}\ngen1Logs=${g1Logs}`,
+    );
+  }
+  const outcome = JSON.parse(
+    cliResult.stdout.trim(),
+  ) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(outcome.generation, 2);
+
+  // Verify initialize receipt on disk proves upgraded=true & exact upgradeDigest.
+  const initReceipt = await readPrivateJSON<{
+    upgradeDigest: string;
+    reply: { initialized: boolean; upgraded: boolean; upgradeDigest: string };
+  }>(join(dirs.readiness, "web2-initialize-receipt.json"));
+  assert.equal(initReceipt.upgradeDigest, outcome.upgradeDigest);
+  assert.equal(initReceipt.reply.upgraded, true);
+
+  // Verify gen-1 container is gone and gen-2 container is running on REAL Docker!
+  await assert.rejects(() =>
+    execFileAsync(realDockerBin, ["inspect", "--type", "container", gen1ContainerName]),
+  );
+  const gen2BeforeRestart = JSON.parse(
+    (
+      await execFileAsync(realDockerBin, [
+        "inspect",
+        "--type",
+        "container",
+        gen2ContainerName,
+      ])
+    ).stdout,
+  )[0] as { State: { Running: boolean; Pid: number; ExitCode: number } };
+  assert.equal(gen2BeforeRestart.State.Running, true);
+  assert(gen2BeforeRestart.State.Pid > 0);
+
+  // Execute REAL COLD RESTART on REAL Docker: stop (verify real SIGTERM ExitCode === 0!) + start!
+  await execFileAsync(realDockerBin, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen2ContainerName,
+  ]);
+  const gen2Stopped = JSON.parse(
+    (
+      await execFileAsync(realDockerBin, [
+        "inspect",
+        "--type",
+        "container",
+        gen2ContainerName,
+      ])
+    ).stdout,
+  )[0] as { State: { Running: boolean; Pid: number; ExitCode: number } };
+  assert.equal(gen2Stopped.State.Running, false);
+  assert.equal(gen2Stopped.State.ExitCode, 0);
+
+  await execFileAsync(realDockerBin, ["container", "start", gen2ContainerName]);
+  await waitForUpstreamReady(
+    upstreamPort,
+    upstreamCa,
+    upstreamServerName,
+    originHost,
+    30_000,
+  );
+  const gen2AfterRestart = JSON.parse(
+    (
+      await execFileAsync(realDockerBin, [
+        "inspect",
+        "--type",
+        "container",
+        gen2ContainerName,
+      ])
+    ).stdout,
+  )[0] as { State: { Running: boolean; Pid: number } };
+  assert.equal(gen2AfterRestart.State.Running, true);
+  assert(
+    gen2AfterRestart.State.Pid > 0 &&
+      gen2AfterRestart.State.Pid !== gen2BeforeRestart.State.Pid,
+  );
+
+  // Verify ALL populated-state reads over REAL HTTPS through REAL Docker port mapping after cold restart!
+  const ext = "https://jazleeuw.eth.limo";
+  const cRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/.well-known/pirate-client.json",
+    headers: { origin: ext },
+  });
+  assert.equal(cRes.status, 200);
+  assert.equal(cRes.headers["access-control-allow-origin"], "*");
+  assert.deepEqual(
+    (JSON.parse(cRes.body.toString("utf8")) as { mirrors: string[] }).mirrors,
+    [QUALIFIED_MIRROR_CID],
+  );
+
+  const feedRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/feed",
+    headers: { origin: ext },
+  });
+  assert.equal(feedRes.status, 200);
+  assert.equal(
+    (
+      JSON.parse(feedRes.body.toString("utf8")) as {
+        posts: Array<{ manifest: { postId: string } }>;
+      }
+    ).posts[0]?.manifest.postId,
+    postId,
+  );
+
+  const proofRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: `/api/public/posts/${postId}/proof`,
+    headers: { origin: ext },
+  });
+  assert.equal(proofRes.status, 200);
+  assert.equal(proofRes.headers["access-control-allow-origin"], "*");
+
+  for (const [start, end] of [
+    [0, 1023],
+    [1024, 2047],
+  ] as const) {
+    const aRes = await httpsCall({
+      port: upstreamPort,
+      ca: upstreamCa,
+      serverName: upstreamServerName,
+      host: originHost,
+      path: `/api/public/posts/${postId}/audio`,
+      headers: { origin: ext, range: `bytes=${start}-${end}` },
+    });
+    assert.equal(aRes.status, 206);
+    assert.equal(aRes.headers["access-control-allow-origin"], "*");
+    assert.deepEqual(
+      new Uint8Array(aRes.body),
+      audioBytes.subarray(start, end + 1),
+    );
+  }
+
+  const sessRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/session",
+    headers: { cookie: sessionCookie, origin: ext },
+  });
+  assert.equal(sessRes.status, 200);
+  assert.equal(sessRes.headers["access-control-allow-origin"], undefined);
+  assert.equal(
+    (JSON.parse(sessRes.body.toString("utf8")) as { authorId: string }).authorId,
+    gen1Sess.authorId,
+  );
+
+  const profRes = await httpsCall({
+    port: upstreamPort,
+    ca: upstreamCa,
+    serverName: upstreamServerName,
+    host: originHost,
+    path: "/api/profile/owner",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(profRes.status, 200);
+  assert.equal(
+    (
+      JSON.parse(profRes.body.toString("utf8")) as {
+        profile: { displayName: string };
+      }
+    ).profile.displayName,
+    "Docker Steward",
+  );
+});

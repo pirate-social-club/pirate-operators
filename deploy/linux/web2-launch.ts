@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { open, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { open, readFile, realpath, rename } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { request } from "node:http";
 import { randomBytes } from "node:crypto";
@@ -41,7 +41,7 @@ import {
   type Web2NativeOriginal,
   type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
-import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -429,6 +429,14 @@ export async function runWeb2Native(configPath: string) {
           (mode === "initialize" || reply.bootId === bootId),
         "actual_web2_startup_required",
       );
+      if (mode === "initialize" && config.upgradeDigest !== undefined) {
+        assert(
+          reply.upgraded === true &&
+            reply.upgradeDigest === config.upgradeDigest &&
+            reply.generation === activePlan.generation,
+          "web2_upgrade_initialize_receipt_mismatch",
+        );
+      }
       await current();
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
@@ -439,6 +447,32 @@ export async function runWeb2Native(configPath: string) {
           reply,
         }) + "\n",
       );
+      if (mode === "initialize" && graph.stateRoots.readiness) {
+        const receiptPath = join(
+          graph.stateRoots.readiness,
+          "web2-initialize-receipt.json",
+        );
+        const receiptTmp = join(
+          graph.stateRoots.readiness,
+          `.web2-init-${process.pid}-${randomBytes(8).toString("hex")}.tmp`,
+        );
+        const receiptBody =
+          JSON.stringify({
+            schema: "pirate.web2-initialize-receipt/1",
+            installationId: plan.installationId,
+            durableScope: graph.durableScope,
+            generation: activePlan.generation,
+            planDigest: canonicalDigest(activePlan),
+            artifactDigest: release.artifactDigest,
+            releaseSha256: reply.releaseSha256,
+            originalDigest: nativeDigest(original),
+            upgradeDigest: config.upgradeDigest ?? null,
+            reply,
+          }) + "\n";
+        await writeExclusive(receiptTmp, receiptBody);
+        await rename(receiptTmp, receiptPath);
+        await syncDirectory(dirname(receiptPath));
+      }
       await syncDirectory(scratch);
       if (mode === "serve") {
         const result = await terminal;
