@@ -132,8 +132,52 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   onCleanup(actionOwner.clear);
   let sessionRead = 0;
   let bootGeneration = 0;
+  let committedGen = 0;
   let capabilitiesRead = 0;
-  let hasInAppHistory = false;
+  let stagedCapabilities: {
+    gen: number;
+    caps: CommunityCapabilities | null;
+    ready: boolean;
+  } | null = null;
+  const navSession = crypto.randomUUID();
+  let navDepth = 0;
+  interface PirateNavState {
+    readonly version: 1;
+    readonly session: string;
+    readonly index: number;
+    readonly canBackInApp: boolean;
+  }
+  function readNavState(): PirateNavState | null {
+    const raw = history.state?.pirateNav;
+    if (
+      raw &&
+      typeof raw === "object" &&
+      raw.version === 1 &&
+      raw.session === navSession &&
+      typeof raw.index === "number" &&
+      typeof raw.canBackInApp === "boolean"
+    )
+      return raw as PirateNavState;
+    return null;
+  }
+  function stampNavState(index: number, canBackInApp: boolean) {
+    const base =
+      history.state && typeof history.state === "object" ? history.state : {};
+    history.replaceState(
+      {
+        ...base,
+        pirateNav: {
+          version: 1,
+          session: navSession,
+          index,
+          canBackInApp,
+        } satisfies PirateNavState,
+      },
+      "",
+      location.href,
+    );
+  }
+  stampNavState(0, false);
   const danceAuthority = createDanceSessionOwner();
   const [danceRevision, setDanceRevision] = createSignal(0);
   const danceSession = {
@@ -181,7 +225,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
-  const danceAvailable = () => Boolean(capabilities()?.dance);
+  const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
   const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
       new URL(location.href), boot()!.communityId, { kind: "post", postId },
@@ -341,7 +385,13 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
     if (lastLocation === location.href) return;
-    hasInAppHistory = true;
+    const existingNav = readNavState();
+    if (existingNav) {
+      navDepth = existingNav.index;
+    } else {
+      navDepth += 1;
+      stampNavState(navDepth, true);
+    }
     lastLocation = location.href;
     const wasMemberRoute = fragment() === "#/join";
     memberClosing = false;
@@ -405,11 +455,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   }
   function navigateInApp(href: string) {
     const target = fragmentNavigationHref(href, new URL(location.href));
-    if (target !== location.href) hasInAppHistory = true;
     location.assign(target);
   }
   function backToCommunity() {
-    if (hasInAppHistory && history.length > 1) {
+    if (readNavState()?.canBackInApp === true && history.length > 1) {
       history.back();
       return;
     }
@@ -452,45 +501,111 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setRewardOffers(null);
     }
   }
+  class IdentityValidationError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = "IdentityValidationError";
+    }
+  }
   interface PublicCommunityPayload {
     readonly communityId?: string;
-    readonly name: string;
+    readonly name?: string;
     readonly description?: string;
-    readonly posts?: CommunityFeed["posts"];
+    readonly posts?: unknown;
+  }
+  function isValidFeedPosts(value: unknown): value is CommunityFeed["posts"] {
+    return (
+      Array.isArray(value) &&
+      value.every(
+        (item) =>
+          !!item &&
+          typeof item === "object" &&
+          !!(item as { manifest?: unknown }).manifest &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest ===
+            "object" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .postId === "string" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .authorId === "string" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .title === "string" &&
+          typeof (item as { audioUrl?: unknown }).audioUrl === "string",
+      )
+    );
+  }
+  function clearScopedState(options: {
+    clearPublic: boolean;
+    clearCapabilities: boolean;
+  }) {
+    invalidateDance();
+    composerRuntime.invalidate();
+    actionOwner.clear();
+    joinIntent++;
+    membership.clear();
+    profileIntegration.controller()?.clear();
+    savedKaraokeHistory.clear();
+    offersRequest++;
+    setRewardOffers(null);
+    setHistoryGeneration((value) => value + 1);
+    if (options.clearCapabilities) {
+      setCapabilities(null);
+      setCapabilitiesReady(false);
+    }
+    if (options.clearPublic) {
+      committedGen = 0;
+      setBoot(null);
+      setFeed(null);
+      setName("");
+      setDescription("");
+      document.title = "Pirate";
+    }
+  }
+  function commitCapabilities(
+    gen: number,
+    caps: CommunityCapabilities | null,
+    currentPosts: CommunityFeed | null = feed(),
+  ) {
+    if (gen !== bootGeneration || committedGen !== gen) return;
+    setCapabilities(caps);
+    setCapabilitiesReady(true);
+    membership.sync();
+    if (!walletPage && currentPosts && sessionReady() && opening()) {
+      syncActivity(currentPosts, caps);
+      setOpening(false);
+    }
+    if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
+    else {
+      offersRequest++;
+      setRewardOffers(null);
+    }
   }
   async function refreshCapabilities(gen: number) {
     const request = ++capabilitiesRead;
+    let resolved: CommunityCapabilities | null = null;
     try {
       const caps = await get<CommunityCapabilities>("/api/capabilities");
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
-      if (caps.schema !== "pirate.community-capabilities/1") {
-        setCapabilities(null);
-        return;
-      }
-      setCapabilities(caps);
-      membership.sync();
-      if (session() && caps.rewards && !walletPage) void loadRewardOffers();
-      else {
-        offersRequest++;
-        setRewardOffers(null);
-      }
+      resolved =
+        caps &&
+        typeof caps === "object" &&
+        caps.schema === "pirate.community-capabilities/1"
+          ? caps
+          : null;
     } catch {
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       // Unknown or failed capabilities fail closed without blocking public reads.
+      resolved = null;
+    }
+    if (request !== capabilitiesRead || gen !== bootGeneration) return;
+    stagedCapabilities = { gen, caps: resolved, ready: true };
+    if (committedGen === gen) {
+      commitCapabilities(gen, resolved);
+    } else if (error()) {
       setCapabilities(null);
+      setCapabilitiesReady(true);
       offersRequest++;
       setRewardOffers(null);
-    } finally {
-      if (request === capabilitiesRead && gen === bootGeneration) {
-        setCapabilitiesReady(true);
-        const posts = feed();
-        if (!walletPage && posts && sessionReady() && opening()) {
-          syncActivity(posts, capabilities());
-          setOpening(false);
-        } else if (error()) {
-          setOpening(false);
-        }
-      }
+      setOpening(false);
     }
   }
   async function loadPublicCommunity(gen: number) {
@@ -499,19 +614,32 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       get<PublicCommunityPayload>("/api/public/community"),
     ]);
     if (
+      !config ||
+      typeof config !== "object" ||
       config.schema !== "pirate.community-client-config/1" ||
       config.canonicalOrigin !== location.origin ||
       config.fixture === true ||
       typeof config.communityId !== "string" ||
       !config.communityId
     )
-      throw new Error(
+      throw new IdentityValidationError(
+        "This is not the live community. Open its canonical address.",
+      );
+    if (
+      !community ||
+      typeof community !== "object" ||
+      typeof community.communityId !== "string" ||
+      community.communityId !== config.communityId ||
+      typeof community.name !== "string" ||
+      !community.name.trim()
+    )
+      throw new IdentityValidationError(
         "This is not the live community. Open its canonical address.",
       );
     let posts: CommunityFeed;
-    if (Array.isArray(community.posts)) {
-      if (community.communityId !== config.communityId)
-        throw new Error(
+    if (community.posts !== undefined) {
+      if (!isValidFeedPosts(community.posts))
+        throw new IdentityValidationError(
           "This is not the live community. Open its canonical address.",
         );
       posts = {
@@ -522,10 +650,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     } else {
       const rawFeed = await get<CommunityFeed>("/api/feed");
       if (
-        rawFeed.communityId !== undefined &&
-        rawFeed.communityId !== config.communityId
+        !rawFeed ||
+        typeof rawFeed !== "object" ||
+        rawFeed.schema !== "pirate.community-feed/1" ||
+        typeof rawFeed.communityId !== "string" ||
+        rawFeed.communityId !== config.communityId ||
+        !isValidFeedPosts(rawFeed.posts)
       )
-        throw new Error("The published feed changed community.");
+        throw new IdentityValidationError(
+          "The published feed does not match this community.",
+        );
       posts = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
@@ -533,18 +667,20 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       };
     }
     if (gen !== bootGeneration) return;
-    if (boot()?.communityId && boot()!.communityId !== config.communityId) {
-      invalidateDance();
-      composerRuntime.invalidate();
-      actionOwner.clear();
-      offersRequest++;
-      setRewardOffers(null);
-      setCapabilities(null);
-      setCapabilitiesReady(false);
-      setHistoryGeneration((value) => value + 1);
+    const switched =
+      boot() !== null && boot()!.communityId !== config.communityId;
+    const stagedReady =
+      stagedCapabilities !== null &&
+      stagedCapabilities.gen === gen &&
+      stagedCapabilities.ready;
+    if (switched) {
+      clearScopedState({
+        clearPublic: false,
+        clearCapabilities: !stagedReady,
+      });
     }
+    committedGen = gen;
     setBoot(config);
-    membership.sync();
     setName(community.name);
     setDescription(
       typeof community.description === "string" ? community.description : "",
@@ -552,16 +688,24 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     document.title = `${community.name} · Pirate`;
     setFeed(posts);
     setError(false);
+    if (stagedReady) {
+      commitCapabilities(gen, stagedCapabilities!.caps, posts);
+    } else {
+      membership.sync();
+    }
     if (!walletPage) {
       const requested = activityRoute(new URL(location.href));
-      if (requested.kind === "none" || (capabilitiesReady() && sessionReady())) {
-        syncActivity(posts, capabilities());
+      const capsNow = stagedReady ? stagedCapabilities!.caps : capabilities();
+      const capsReadyNow = stagedReady || capabilitiesReady();
+      if (requested.kind === "none" || (capsReadyNow && sessionReady())) {
+        syncActivity(posts, capsNow);
         setOpening(false);
       }
     }
   }
   async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
     const gen = ++bootGeneration;
+    stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
     setPublicRefreshing(true);
     setError(false);
@@ -572,6 +716,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       if (gen === bootGeneration && options.clearStatusOnSuccess) setStatus("");
     } catch (failure) {
       if (gen === bootGeneration) {
+        if (failure instanceof IdentityValidationError) {
+          stagedCapabilities = null;
+          clearScopedState({ clearPublic: true, clearCapabilities: true });
+        }
         setError(true);
         setStatus(
           failure instanceof Error
@@ -726,6 +874,18 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         }
       : null;
   });
+  const canPublishSong = () => {
+    const config = boot(),
+      caps = capabilities(),
+      current = settling() ? null : session();
+    return Boolean(
+      config &&
+        caps &&
+        caps.upload === true &&
+        caps.publication === true &&
+        current?.publisher === true,
+    );
+  };
   let composerScope = "",
     composerGeneration = "";
   const composerContext = (): CommunityHostContext | null => {
@@ -734,7 +894,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const accountId = profileIntegration.ownerAccountId();
     const caps = capabilities(),
       songs = feed();
-    if (!config || !current || !accountId || !caps || !songs) {
+    if (
+      !config ||
+      !current ||
+      !accountId ||
+      !caps ||
+      !songs ||
+      !current.publisher ||
+      caps.upload !== true ||
+      caps.publication !== true
+    ) {
       composerScope = "";
       return null;
     }
@@ -787,7 +956,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       if (!owner.active()) return;
       if (
         posts.schema !== "pirate.community-feed/1" ||
-        posts.communityId !== owner.owner.communityId
+        posts.communityId !== owner.owner.communityId ||
+        !isValidFeedPosts(posts.posts)
       )
         throw new Error("The published feed changed community.");
       setFeed(posts);
@@ -800,7 +970,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   let joinIntent = 0;
   let joinReturnFocus: HTMLElement | undefined;
   let memberClosing = false;
-  const membershipSupported = () => capabilities() !== null && capabilities()?.membership !== false;
+  const membershipSupported = () =>
+    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -981,14 +1152,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={view()}
       walletPage={walletPage}
-      rewards={capabilities()?.rewards === true}
+      rewards={Boolean(boot() && capabilities()?.rewards === true)}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
       ready={!!boot()}
       busy={busy() || settling()}
-      canSignIn={capabilities()?.signIn === true}
+      canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
       accountSeed={session()?.mossAddress}
-      composing={view() === "publish" && !!session() && session()?.publisher === true}
+      composing={view() === "publish" && canPublishSong()}
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported()}><ChooseHandle
@@ -1127,9 +1298,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           }
           signIn={profileSignIn}
           logout={profileLogout}
-          canSignIn={capabilities()?.signIn === true}
+          canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
           canSignOut={!!session() && !settling()}
-          walletAvailable={capabilities()?.rewards === true}
+          walletAvailable={Boolean(boot() && capabilities()?.rewards === true)}
           canChooseName={shellMembership()?.canChooseName === true}
           chooseName={() => shellMembership()?.chooseName()}
           learningPolicy={capabilities()?.learningPolicy}
@@ -1162,11 +1333,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               settling={settling()}
               busy={busy()}
               error={error()}
-              study={capabilities()?.study === true}
-              karaoke={capabilities() !== null && capabilities()?.membership !== false}
-              publisher={capabilities() !== null && session()?.publisher === true}
-              canSignIn={capabilities()?.signIn === true}
-              rewards={capabilities()?.rewards === true}
+              study={Boolean(boot() && capabilities()?.study === true)}
+              karaoke={Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false)}
+              publisher={canPublishSong()}
+              canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+              rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
               integrations={{
                 ...props.integrations,
@@ -1221,20 +1392,39 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 <CommunityComposerHost
                   open={view() === "publish"}
                   scope={composerRuntime}
-                  unavailable={() =>
-                    composerBootstrapFailed()
-                      ? {
-                          message:
-                            status() ||
-                            "The community is temporarily unavailable. Please try again.",
-                          retrying: publicRefreshing() || bootPending(),
-                          onRetry: () => {
-                            setStatus("");
-                            void refresh({ clearStatusOnSuccess: true });
-                          },
-                        }
-                      : null
-                  }
+                  unavailable={() => {
+                    if (composerBootstrapFailed()) {
+                      return {
+                        message:
+                          status() ||
+                          "The community is temporarily unavailable. Please try again.",
+                        retrying: publicRefreshing() || bootPending(),
+                        onRetry: () => {
+                          setStatus("");
+                          void refresh({ clearStatusOnSuccess: true });
+                        },
+                      };
+                    }
+                    if (
+                      !bootPending() &&
+                      sessionReady() &&
+                      capabilitiesReady() &&
+                      boot() &&
+                      session() &&
+                      !canPublishSong()
+                    ) {
+                      return {
+                        message:
+                          "Song publishing is currently unavailable in this community.",
+                        retrying: publicRefreshing() || bootPending(),
+                        onRetry: () => {
+                          setStatus("");
+                          void refresh({ clearStatusOnSuccess: true });
+                        },
+                      };
+                    }
+                    return null;
+                  }}
                   onOpenChange={(open) => {
                     if (!open) navigateInApp("/#/");
                   }}

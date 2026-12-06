@@ -129,7 +129,10 @@ export async function serveAccounts(page: Page) {
         mirrors: [],
       });
     if (path === "/api/public/community")
-      return json({ name: "Study account fixture" });
+      return json({
+        communityId: song.communityId,
+        name: "Study account fixture",
+      });
     if (path === "/api/capabilities")
       return json({
         schema: "pirate.community-capabilities/1",

@@ -522,3 +522,390 @@ test("mismatched communityId or fixture bootstrap fails closed without rendering
     await fixtureSrv.close();
   }
 });
+
+test("real 200 capabilities with upload=false and publication=false hides Post on Home and blocks direct /#/publish", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: true });
+  try {
+    await page.route("**/api/capabilities", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.upload = false;
+      body.publication = false;
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
+
+    // Direct /#/publish under the same 200 response must not mount upload controls
+    await page.goto(`${srv.origin}/#/publish`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByText(
+        "Song publishing is currently unavailable in this community.",
+      ),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("fallback /api/feed closes on mismatched /api/public/community identity, unbound feed, or malformed feed", async ({
+  page,
+}) => {
+  // 1. Mismatched communityId on /api/public/community + unbound /api/feed
+  const srvA = await startFirstListenServer();
+  try {
+    await page.route("**/api/public/community", (route) =>
+      route.fulfill({
+        json: { communityId: "0x" + "4".repeat(64), name: "Wrong community" },
+      }),
+    );
+    await page.route("**/api/feed", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      delete data.communityId;
+      delete data.schema;
+      await route.fulfill({ response, json: data });
+    });
+    await page.goto(srvA.origin, { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByText(
+        "This is not the live community. Open its canonical address.",
+      ),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(0);
+  } finally {
+    await page.unrouteAll();
+    await srvA.close();
+  }
+
+  // 2. Mismatched communityId on /api/public/community even with a correctly bound /api/feed
+  const srvB = await startFirstListenServer();
+  try {
+    await page.route("**/api/public/community", (route) =>
+      route.fulfill({
+        json: { communityId: "0x" + "4".repeat(64), name: "Wrong community" },
+      }),
+    );
+    await page.goto(srvB.origin, { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByText(
+        "This is not the live community. Open its canonical address.",
+      ),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(0);
+  } finally {
+    await page.unrouteAll();
+    await srvB.close();
+  }
+
+  // 3. Valid /api/public/community without posts + invalid fallback /api/feed schema/posts
+  const srvC = await startFirstListenServer();
+  try {
+    await page.route("**/api/public/community", (route) =>
+      route.fulfill({
+        json: { communityId: COMMUNITY_ID, name: "Jaz Leeuw" },
+      }),
+    );
+    await page.route("**/api/feed", (route) =>
+      route.fulfill({
+        json: {
+          schema: "pirate.community-feed/999",
+          communityId: COMMUNITY_ID,
+          posts: "not-an-array",
+        },
+      }),
+    );
+    await page.goto(srvC.origin, { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByText("The published feed does not match this community."),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(0);
+  } finally {
+    await page.unrouteAll();
+    await srvC.close();
+  }
+});
+
+test("song detail Back after external direct entry, in-app traversal, and browser Back never exits origin", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer();
+  try {
+    await page.route("https://outside.invalid/", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<h1>Previous site</h1>" }),
+    );
+    await page.goto("https://outside.invalid/");
+    await page.goto(`${srv.origin}/#song-${POST_ID}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(
+      page.getByRole("heading", { name: LONG_TITLE, exact: true }),
+    ).toBeVisible();
+
+    // Traverse in-app then use browser Back to return to the direct-entry song
+    await page.evaluate(() => {
+      location.hash = "#/songs";
+    });
+    await expect(
+      page.getByRole("heading", { name: "Your songs", exact: true }),
+    ).toBeVisible();
+    await page.goBack();
+    await expect(
+      page.getByRole("heading", { name: LONG_TITLE, exact: true }),
+    ).toBeVisible();
+
+    // Pressing the song Back button must fall back to Home on the same origin
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    expect(new URL(page.url()).origin).toBe(srv.origin);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("switching tracks A -> B -> A plays A again and playback survives detail without moveBefore", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const secondId = "0x" + "e".repeat(64);
+  try {
+    await page.route("**/api/public/community", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const second = structuredClone(data.posts[0]);
+      second.manifest.postId = secondId;
+      second.manifest.title = "Second song";
+      second.audioUrl = `/api/public/posts/${secondId}/audio`;
+      second.postUrl = `/#song-${secondId}`;
+      data.posts.push(second);
+      await route.fulfill({ response, json: data });
+    });
+    await page.route(`**/api/public/posts/${secondId}/audio`, (route) =>
+      route.fulfill({ body: makeWav(3), contentType: "audio/wav" }),
+    );
+
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    for (const title of [LONG_TITLE, "Second song", LONG_TITLE]) {
+      await page.getByRole("button", { name: `Play ${title}`, exact: true }).click();
+      const audio = page.getByLabel(`Audio for ${title}`, { exact: true });
+      await expect
+        .poll(() =>
+          audio.evaluate((el: HTMLAudioElement) => !el.paused && el.currentTime > 0),
+        )
+        .toBe(true);
+    }
+
+    // Without Element.prototype.moveBefore, fallback appendChild still resumes across detail
+    const fallbackCtx = await page.context().browser()!.newContext({
+      viewport: { width: 390, height: 844 },
+    });
+    const fallbackPage = await fallbackCtx.newPage();
+    try {
+      await fallbackPage.addInitScript(() => {
+        Object.defineProperty(Element.prototype, "moveBefore", {
+          value: undefined,
+          configurable: true,
+        });
+      });
+      await fallbackPage.goto(srv.origin, { waitUntil: "domcontentloaded" });
+      await fallbackPage
+        .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
+        .click();
+      await expect
+        .poll(() =>
+          fallbackPage
+            .getByLabel(`Audio for ${LONG_TITLE}`, { exact: true })
+            .evaluate((el: HTMLAudioElement) => el.currentTime),
+        )
+        .toBeGreaterThan(0);
+      await fallbackPage
+        .locator("[data-community-post]")
+        .getByRole("link", { name: LONG_TITLE, exact: true })
+        .click();
+      await expect(
+        fallbackPage.locator("[data-public-post-state=content]"),
+      ).toBeVisible();
+      const detailAudio = fallbackPage.getByLabel(`Audio for ${LONG_TITLE}`, {
+        exact: true,
+      });
+      const first = await detailAudio.evaluate(
+        (el: HTMLAudioElement) => el.currentTime,
+      );
+      await expect
+        .poll(() =>
+          detailAudio.evaluate((el: HTMLAudioElement) => el.currentTime),
+        )
+        .toBeGreaterThan(first);
+    } finally {
+      await fallbackCtx.close();
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("generation-staged refresh handles both arrival orders across same-origin community switch and clears stale scope on post-load mismatch", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const COMMUNITY_B = "0x" + "9".repeat(64);
+  const srv = await startFirstListenServer({ signedIn: true });
+
+  // Dynamic intercept state so we can control arrival order and community switches on one origin
+  let activeCommunityId = COMMUNITY_ID;
+  let activeCommunityName = "Community A";
+  let responseCommunityId: string | null = null;
+  let publishEnabled = false;
+  let publicGate: Promise<void> | null = null;
+  let capsGate: Promise<void> | null = null;
+  let capsServed = 0;
+
+  try {
+    await page.route("**/.well-known/pirate-client.json", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.communityId = activeCommunityId;
+      await route.fulfill({ response, json: body });
+    });
+    await page.route("**/api/public/community", async (route) => {
+      if (publicGate) await publicGate;
+      const response = await route.fetch();
+      const body = await response.json();
+      body.communityId = responseCommunityId ?? activeCommunityId;
+      body.name = activeCommunityName;
+      await route.fulfill({ response, json: body });
+    });
+    await page.route("**/api/profile/owner", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.communityId = activeCommunityId;
+      body.profile.communityId = activeCommunityId;
+      await route.fulfill({ response, json: body });
+    });
+    await page.route("**/api/public/authors", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.communityId = activeCommunityId;
+      for (const p of body.profiles) p.communityId = activeCommunityId;
+      await route.fulfill({ response, json: body });
+    });
+    await page.route("**/api/capabilities", async (route) => {
+      if (capsGate) await capsGate;
+      const response = await route.fetch();
+      const body = await response.json();
+      body.upload = publishEnabled;
+      body.publication = publishEnabled;
+      capsServed++;
+      await route.fulfill({ response, json: body });
+    });
+
+    // Order 1: capabilities settles BEFORE loadPublicCommunity across same-origin switch A -> B
+    await page.goto(`${srv.origin}/#/publish`, {
+      waitUntil: "domcontentloaded",
+    });
+    const tryAgain = page.getByRole("button", {
+      name: "Try again",
+      exact: true,
+    });
+    await expect(tryAgain).toBeVisible();
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      0,
+    );
+
+    let releasePublic!: () => void;
+    publicGate = new Promise<void>((r) => (releasePublic = r));
+    activeCommunityId = COMMUNITY_B;
+    activeCommunityName = "Community B";
+    publishEnabled = true;
+
+    const capsBeforeOrder1 = capsServed;
+    await tryAgain.click();
+    // Wait for gen-2 capabilities to settle WHILE public community B is still gated
+    await expect.poll(() => capsServed).toBe(capsBeforeOrder1 + 1);
+    // Staged capabilities must not leak into Community A before Community B validates
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      0,
+    );
+
+    // Now release public community B: already-settled capabilities must commit (not be wiped!)
+    releasePublic();
+    publicGate = null;
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      1,
+    );
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await expect(
+      page.getByRole("heading", { name: "Community B", level: 1 }),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post-slot]")).toBeEnabled();
+    // No extra capabilities fetch was required to restore readiness
+    expect(capsServed).toBe(capsBeforeOrder1 + 1);
+
+    // Order 2: loadPublicCommunity settles BEFORE capabilities across same-origin switch B -> A
+    publishEnabled = false;
+    await page.evaluate(() => {
+      location.hash = "#/publish";
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(tryAgain).toBeVisible();
+
+    let releaseCaps!: () => void;
+    capsGate = new Promise<void>((r) => (releaseCaps = r));
+    activeCommunityId = COMMUNITY_ID;
+    activeCommunityName = "Community A Restored";
+    publishEnabled = true;
+
+    await tryAgain.click();
+    // Community A commits while capabilities is still pending -> upload controls stay closed
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      0,
+    );
+    releaseCaps();
+    capsGate = null;
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      1,
+    );
+
+    // Order 3: Failed identity check AFTER a successful load clears previous boot, feed, and Post
+    publishEnabled = false;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(tryAgain).toBeVisible();
+
+    responseCommunityId = "0x" + "5".repeat(64);
+    publishEnabled = true;
+    await tryAgain.click();
+    await expect(
+      page.getByText(
+        "This is not the live community. Open its canonical address.",
+      ),
+    ).toBeVisible();
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(
+      0,
+    );
+    // Navigate to Home via hash (same document, no reload): stale feed and Post must be gone
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await expect(page.locator("[data-community-post]")).toHaveCount(0);
+    await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Community A Restored", level: 1 }),
+    ).toHaveCount(0);
+  } finally {
+    await srv.close();
+  }
+});

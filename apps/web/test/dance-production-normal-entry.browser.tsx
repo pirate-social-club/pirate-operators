@@ -90,7 +90,11 @@ export async function runDanceProductionNormalEntryBrowserCase(host: HTMLElement
       canonicalOrigin: location.origin, apiBase: "/api", protocolVersions: [5],
       defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
     });
-    if (url.pathname === "/api/public/community") return reply({ name: "Diagnostic community" });
+    if (url.pathname === "/api/public/community")
+      return reply({
+        communityId: scope.communityId,
+        name: "Diagnostic community",
+      });
     if (url.pathname === "/api/capabilities") return reply({
       schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
       study: true, upload: false, publication: false, policyVersion: "diagnostic",

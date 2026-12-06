@@ -49,7 +49,8 @@ export async function runStudyPrivateNormalEntryBrowserCase(host: HTMLElement, s
       creator: null, pendingConnection: null, publicResults: scenario === "legacy-v4" ? "on" : "unavailable", publisher: false });
     if (url.pathname === "/.well-known/pirate-client.json") return json({ schema: "pirate.community-client-config/1", communityId,
       canonicalOrigin: location.origin, apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
-    if (url.pathname === "/api/public/community") return json({ name: "Normal private Study fixture" });
+    if (url.pathname === "/api/public/community")
+      return json({ communityId, name: "Normal private Study fixture" });
     if (url.pathname === "/api/capabilities") return json({ schema: "pirate.community-capabilities/1", signIn: true,
       creatorConnection: false, upload: false, publication: false, study: true, learningServiceMode: "internal", policyVersion: "offline-study-fixture",
       ...(privateMode ? { studyRuntime: "private-v5" } : scenario === "unknown" ? { studyRuntime: "private-v6" } : {}) });
