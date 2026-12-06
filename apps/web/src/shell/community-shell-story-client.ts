@@ -3,7 +3,7 @@ import { createSignal } from "solid-js";
 export interface CommunityShellStoryState {
   name: string;
   communityId: string;
-  view: "home";
+  view: "home" | "notifications";
   walletPage: false;
   rewards: true;
   practiceOpen: false;
@@ -11,11 +11,13 @@ export interface CommunityShellStoryState {
   ready: boolean;
   busy: boolean;
   canSignIn: boolean;
-  accountSeed?: string;
+  accountHandle?: string;
 }
 
 /** Story-only session/community client boundary for the production shell. */
-export function createCommunityShellStoryClient(initial: CommunityShellStoryState) {
+export function createCommunityShellStoryClient(
+  initial: CommunityShellStoryState,
+) {
   const [snapshot, setSnapshot] = createSignal(initial, { ownedWrite: true });
   return {
     snapshot,
@@ -26,7 +28,7 @@ export function createCommunityShellStoryClient(initial: CommunityShellStoryStat
         ...current,
         signedIn: true,
         busy: false,
-        accountSeed: "catalog-account",
+        accountHandle: current.accountHandle ?? "harbor.8s28",
       }));
     },
   };

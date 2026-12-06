@@ -287,14 +287,14 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
       0,
     );
 
-    // No root Back arrow on single-community Home; Home tab active in footer; About tab shown
+    // No root Back arrow on single-community Home; For You tab active in footer; About tab shown
     await expect(
       page.getByRole("button", { name: "Go back", exact: true }),
     ).toHaveCount(0);
     await expect(
       page
         .getByRole("navigation", { name: "Primary navigation" })
-        .getByRole("button", { name: "Home", exact: true }),
+        .getByRole("button", { name: "For You", exact: true }),
     ).toHaveAttribute("aria-current", "page");
     await expect(
       page.getByRole("button", { name: "About", exact: true }),

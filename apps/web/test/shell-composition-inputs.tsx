@@ -190,7 +190,7 @@ export function ShellCompositionPreview(props: {
         ready={props.scenario !== "community-loading"}
         busy={false}
         canSignIn
-        accountSeed={session()?.mossAddress}
+        accountHandle={session() ? "Fixture member" : undefined}
         onSignIn={() => record("sign-in")}
       >
         <CommunityPages

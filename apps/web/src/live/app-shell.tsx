@@ -18,6 +18,8 @@ import {
   SidebarContent,
   type SidebarItem,
 } from "../shell/reference/app-sidebar.tsx";
+import type { NavigationCommunity } from "../shell/reference/navigation-model.ts";
+import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { MobileFooterNav } from "../shell/reference/mobile-footer-nav.tsx";
 import { communityChrome } from "../shell/chrome-adapter.ts";
 import { NavigationDrawer } from "../shell/reference/navigation-drawer.tsx";
@@ -40,7 +42,10 @@ export function CommunityAppShell(props: {
   ready: boolean;
   busy: boolean;
   canSignIn: boolean;
+  accountHandle?: string | null;
+  accountAvatarSrc?: string | null;
   accountSeed?: string;
+  communities?: readonly NavigationCommunity[];
   onSignIn: () => void;
   composing?: boolean;
   children: JSX.Element;
@@ -97,8 +102,25 @@ export function CommunityAppShell(props: {
   createEffect(desktop, (wide, previous) => {
     if (wide && previous === false) setMenuOpen(false);
   });
+  const memberHandle = () =>
+    props.signedIn
+      ? (safeAccountHandle(props.accountHandle) ??
+        safeAccountHandle(props.accountSeed))
+      : undefined;
+  const knownCommunities = (): readonly NavigationCommunity[] =>
+    props.communities?.length
+      ? props.communities
+      : props.name.trim()
+        ? [
+            {
+              communityId: props.communityId || "current",
+              displayName: props.name,
+              href: "/#/",
+            },
+          ]
+        : [];
   const items = (): SidebarItem[] => [
-    { id: "home", label: "Home", href: "/#/", iconKind: "home" },
+    { id: "home", label: "For You", href: "/#/", iconKind: "home" },
     { id: "songs", label: "Your Songs", href: "/#/songs", iconKind: "songs" },
     ...(props.rewards
       ? [
@@ -111,11 +133,16 @@ export function CommunityAppShell(props: {
         ]
       : []),
     {
+      id: "notifications",
+      label: "Notifications",
+      href: "/#/notifications",
+      iconKind: "notifications",
+    },
+    {
       id: "profile",
       label: "Profile",
       href: "/#/account",
       iconKind: "profile",
-      avatar: { fallback: "Profile", seed: props.accountSeed },
     },
   ];
   const navigateItem = (id: string) => {
@@ -127,13 +154,15 @@ export function CommunityAppShell(props: {
       class={
         mobile ? "h-full w-full border-0" : "sticky top-0 hidden h-dvh md:flex"
       }
+      ariaLabel={props.name || "Navigation"}
       activeItemId={active()}
       primaryItems={items()}
-      brandLabel={props.name || undefined}
-      homeAriaLabel={props.name ? `Go home to ${props.name}` : "Go home"}
       onHomeClick={() => go("/#/")}
       onNavigate={navigateItem}
+      onNavigateCommunity={go}
       communityState={{ kind: "hidden" }}
+      communities={knownCommunities()}
+      currentPath={props.view === "song" ? "/#/" : undefined}
       navigationScope={{
         kind: "community",
         community: {
@@ -151,8 +180,10 @@ export function CommunityAppShell(props: {
         props.signedIn
           ? {
               label: "Profile",
-              displayName: "Profile",
-              avatarSeed: props.accountSeed,
+              displayName: memberHandle() ?? "Profile",
+              subtitle: props.name || undefined,
+              avatarSrc: props.accountAvatarSrc,
+              avatarSeed: memberHandle(),
               onClick: () => go("/#/account"),
             }
           : undefined
@@ -229,6 +260,7 @@ export function CommunityAppShell(props: {
               </SheetHeader>
               <NavigationDrawer
                 state={{ kind: "hidden" }}
+                communities={knownCommunities()}
                 scope={{
                   kind: "community",
                   community: {
@@ -280,7 +312,13 @@ export function CommunityAppShell(props: {
                       </IconButton>
                     }
                     mobileCenterContent={
-                      <Show when={policy().mobileTitle && props.view !== "songs"}>
+                      <Show
+                        when={
+                          policy().mobileTitle &&
+                          props.view !== "songs" &&
+                          props.view !== "notifications"
+                        }
+                      >
                         <Type as="span" variant="h4">
                           {policy().mobileTitle}
                         </Type>
@@ -305,6 +343,10 @@ export function CommunityAppShell(props: {
               <MobileFooterNav
                 forceMobile
                 showWallet={props.rewards}
+                showNotifications
+                signedIn={props.signedIn}
+                accountHandle={memberHandle()}
+                userAvatarSrc={props.accountAvatarSrc}
                 class={
                   props.composing || policy().hideMobileFooter
                     ? "hidden"
@@ -312,15 +354,17 @@ export function CommunityAppShell(props: {
                 }
                 activeItem={mobileActive()}
                 labels={{
-                  home: "Home",
+                  home: "For You",
                   songs: "Your Songs",
+                  wallet: "Wallet",
+                  notifications: "Notifications",
                   profile: "Profile",
                 }}
-                avatarFallback="Profile"
-                userAvatarSeed={props.accountSeed}
+                avatarFallback={memberHandle() ?? "Profile"}
                 onHomeClick={() => go("/#/")}
                 onSongsClick={() => go("/#/songs")}
                 onWalletClick={() => go("/wallet")}
+                onNotificationsClick={() => go("/#/notifications")}
                 onProfileClick={() => go("/#/account")}
               />
             </div>

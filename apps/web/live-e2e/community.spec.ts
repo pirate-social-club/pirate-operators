@@ -367,6 +367,18 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     exact: true,
   });
   await expect(nav).toBeVisible();
+  for (const label of [
+    "For You",
+    "Your Songs",
+    "Wallet",
+    "Notifications",
+    "Profile",
+  ]) {
+    await expect(nav.getByRole("link", { name: label, exact: true })).toBeVisible();
+  }
+  await expect(
+    nav.getByRole("heading", { name: "Communities", exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Open navigation", exact: true }),
   ).toHaveCount(0);
@@ -405,6 +417,13 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await page.keyboard.press("Enter");
   await expect(page.locator("#app-content")).toBeFocused();
   expect(new URL(page.url()).hash).toBe("#/songs");
+  await nav.getByRole("link", { name: "Notifications", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Notifications", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Nothing yet.", { exact: true }),
+  ).toBeVisible();
   await nav.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Fixture member", exact: true }),
@@ -567,6 +586,17 @@ test("mobile community, library, post and composer use the accepted route chrome
       exact: true,
     });
     await expect(footer).toBeVisible();
+    for (const label of [
+      "For You",
+      "Your Songs",
+      "Wallet",
+      "Notifications",
+      "Profile",
+    ]) {
+      await expect(
+        footer.getByRole("button", { name: label, exact: true }),
+      ).toBeVisible();
+    }
     await expect(
       page.getByRole("navigation", { name: "Main navigation", exact: true }),
     ).toBeHidden();
@@ -605,12 +635,21 @@ test("mobile community, library, post and composer use the accepted route chrome
     ).toBe(true);
     const bottom = await footer.boundingBox();
     expect(bottom!.y + bottom!.height).toBeLessThanOrEqual(844);
+    await footer
+      .getByRole("button", { name: "Notifications", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Nothing yet.", { exact: true }),
+    ).toBeVisible();
     await footer.getByRole("button", { name: "Profile", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Fixture member", exact: true }),
     ).toBeVisible();
     await expect(page.locator("[data-profile-layout]")).toBeVisible();
-    await footer.getByRole("button", { name: "Home", exact: true }).click();
+    await footer.getByRole("button", { name: "For You", exact: true }).click();
     await page
       .locator("[data-community-post]")
       .getByRole("link", { name: "Published fixture song", exact: true })
@@ -633,6 +672,21 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(songHeading).toBeInViewport();
     const songHeadingBox = await songHeading.boundingBox();
     expect(songHeadingBox!.y).toBeGreaterThanOrEqual(64);
+    // When author is unknown, Post options sits in the mobile header row beside Back rather than an orphan row above the song card.
+    const postOptions = detail.locator("header").getByRole("button", {
+      name: "Post options",
+      exact: true,
+    });
+    await expect(postOptions).toBeVisible();
+    const optionsBox = await postOptions.boundingBox();
+    const backBox = await detail
+      .locator("header")
+      .getByRole("button", { name: "Back", exact: true })
+      .boundingBox();
+    expect(Math.abs(optionsBox!.y - backBox!.y)).toBeLessThanOrEqual(8);
+    expect(optionsBox!.y + optionsBox!.height).toBeLessThanOrEqual(
+      songHeadingBox!.y,
+    );
     const activitiesBox = await detail
       .getByRole("navigation", { name: "Song activities" })
       .boundingBox();

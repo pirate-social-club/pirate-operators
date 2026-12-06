@@ -39,6 +39,7 @@ import type { RewardAvailableOffers } from "../../../../packages/rewards/contrac
 import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
+import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import {
   appView,
   activityRoute,
@@ -1308,6 +1309,38 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       if (open) setChooseHandleLoaded(true);
     },
   );
+  const accountHandle = () => {
+    const current = session();
+    if (!current || settling()) return undefined;
+    const nameView = memberView().name;
+    const claimed =
+      nameView?.state === "consumed"
+        ? safeAccountHandle(nameView.claim.name)
+        : undefined;
+    if (claimed) return claimed;
+    const profileState = profileIntegration.state().view;
+    if (
+      profileState.kind === "ready" &&
+      profileState.owner.communityId === boot()?.communityId &&
+      profileState.owner.profile.authorId === current.authorId
+    ) {
+      return safeAccountHandle(profileState.owner.profile.displayName);
+    }
+    return undefined;
+  };
+  const accountAvatarSrc = () => {
+    const current = session();
+    if (!current || settling()) return undefined;
+    const profileState = profileIntegration.state().view;
+    if (
+      profileState.kind === "ready" &&
+      profileState.owner.communityId === boot()?.communityId &&
+      profileState.owner.profile.authorId === current.authorId
+    ) {
+      return profileState.owner.profile.avatarRef ?? undefined;
+    }
+    return undefined;
+  };
   return (
     <CommunityAppShell
       name={name()}
@@ -1322,7 +1355,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       ready={!!boot()}
       busy={busy() || settling()}
       canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
-      accountSeed={session()?.mossAddress}
+      accountHandle={accountHandle()}
+      accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && canPublishSong()}
       onSignIn={() => void run(signIn)}
     >
@@ -1594,6 +1628,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
+              accountHandle={accountHandle()}
+              accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
               busy={busy()}
               error={error()}

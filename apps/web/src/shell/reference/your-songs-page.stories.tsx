@@ -148,7 +148,9 @@ const meta = {
         ready
         busy={false}
         canSignIn
-        accountSeed="0x2222222222222222222222222222222222222222"
+        accountHandle={
+          context.args.state !== "signed-out" ? "harbor.8s28" : undefined
+        }
         onSignIn={fn()}
       >
         <Story />

@@ -149,7 +149,7 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
         ready
         busy={false}
         canSignIn
-        accountSeed="harbor-member"
+        accountHandle={(props.signedIn ?? true) ? "harbor.8s28" : undefined}
         onSignIn={fn()}
       >
         <SongDetailScreen {...props} />

@@ -22,6 +22,12 @@ import {
   SongDetailScreen,
   type SongDetailActivity,
 } from "./song-detail-screen.tsx";
+import { NotificationsPage } from "./notifications-page.tsx";
+import {
+  IconPerson,
+  handleInitial,
+  safeAccountHandle,
+} from "./reference/profile-avatar.tsx";
 import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
@@ -39,6 +45,8 @@ export interface CommunityPagesProps {
   communityId: string;
   feed: CommunityFeed | null;
   session: CommunitySessionView | null;
+  accountHandle?: string | null;
+  accountAvatarSrc?: string | null;
   settling: boolean;
   busy: boolean;
   error: boolean;
@@ -231,11 +239,30 @@ export function CommunityPages(props: CommunityPagesProps) {
                   onClick={() => props.onNavigate("/#/account")}
                   variant="ghost"
                 >
-                  <Avatar
-                    fallback="Profile"
-                    fallbackSeed={props.session?.mossAddress}
-                    size="sm"
-                  />
+                  <Show
+                    when={
+                      props.accountAvatarSrc ||
+                      handleInitial(props.accountHandle)
+                    }
+                    fallback={
+                      <Avatar
+                        fallback="Profile"
+                        fallbackIcon={
+                          <IconPerson class="size-5 text-secondary-foreground" />
+                        }
+                        size="sm"
+                      />
+                    }
+                  >
+                    <Avatar
+                      fallback={
+                        safeAccountHandle(props.accountHandle) ?? "Profile"
+                      }
+                      fallbackSeed={handleInitial(props.accountHandle)}
+                      src={props.accountAvatarSrc ?? undefined}
+                      size="sm"
+                    />
+                  </Show>
                 </IconButton>
               </Show>
             </div>
@@ -280,6 +307,9 @@ export function CommunityPages(props: CommunityPagesProps) {
             />
           )}
         </Show>
+      </Show>
+      <Show when={props.view === "notifications"}>
+        <NotificationsPage />
       </Show>
       <Show when={props.view === "song"}>
         <SongDetailScreen

@@ -2,6 +2,7 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 export type AppView =
   | "home"
   | "songs"
+  | "notifications"
   | "account"
   | "publish"
   | "settings"
@@ -19,7 +20,14 @@ export function appView(hash: string): AppView {
   if (hash.startsWith("#song-")) return "song";
   const view = hash.slice(2);
   return hash.startsWith("#/") &&
-    ["songs", "account", "publish", "settings", "telegram"].includes(view)
+    [
+      "songs",
+      "notifications",
+      "account",
+      "publish",
+      "settings",
+      "telegram",
+    ].includes(view)
     ? (view as AppView)
     : "missing";
 }
@@ -91,7 +99,9 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
-      /^#\/(?:songs|account|publish|settings|telegram|join)?$/.test(target.hash) ||
+      /^#\/(?:songs|notifications|account|publish|settings|telegram|join)?$/.test(
+        target.hash,
+      ) ||
       target.hash.startsWith("#song-") ||
       target.hash.startsWith("#profile-")
     )

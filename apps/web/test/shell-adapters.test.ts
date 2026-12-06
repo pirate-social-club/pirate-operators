@@ -4,6 +4,10 @@ import { test } from "node:test";
 import type { CommunityFeed } from "../src/api-contract.ts";
 import { communityChrome } from "../src/shell/chrome-adapter.ts";
 import {
+  handleInitial,
+  safeAccountHandle,
+} from "../src/shell/reference/account-handle.ts";
+import {
   projectSongPosts,
   songLibrary,
 } from "../src/shell/decentralized-adapter.ts";
@@ -173,9 +177,31 @@ test("community and post chrome retain their own mobile header policy", () => {
     "Your songs",
   );
   assert.equal(
+    communityChrome("notifications", "/", false, "community-a").activeItemId,
+    "notifications",
+  );
+  assert.equal(
+    communityChrome("notifications", "/", false, "community-a").mobileActiveItem,
+    "notifications",
+  );
+  assert.equal(
     communityChrome("settings", "/", false, "community-a").activeItemId,
     "settings",
   );
+});
+
+test("account handles ignore raw hex addresses and derive initials only from handles", () => {
+  assert.equal(
+    safeAccountHandle("0x2222222222222222222222222222222222222222"),
+    undefined,
+  );
+  assert.equal(
+    handleInitial("0x2222222222222222222222222222222222222222"),
+    undefined,
+  );
+  assert.equal(safeAccountHandle("harbor.8s28"), "harbor.8s28");
+  assert.equal(handleInitial("harbor.8s28"), "H");
+  assert.equal(handleInitial("@wavemaker"), "W");
 });
 
 test("activity/verification/operator takeover routes never inherit app navigation", () => {
