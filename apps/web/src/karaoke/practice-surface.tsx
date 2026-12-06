@@ -70,6 +70,9 @@ export interface KaraokePracticeSurfaceProps {
   startError?: string;
   /** Route-owned recovery status rendered above the activity actions. */
   statusSlot?: JSX.Element;
+  /** The results screen stays up while the next take is requested, so
+   * "Sing again" carries the pending state the singing status cannot. */
+  restarting?: boolean;
   centeredStatus?: KaraokeCenteredStatus;
   centeredStatusAction?: KaraokeCenteredStatusAction;
 }
@@ -268,10 +271,10 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
               : !resultsFooter() && busy()}
           primaryVariant="default"
           results={footerKind() === "start" && resultsFooter()}
-          secondaryDisabled={resultsFooter() && busy()}
+          secondaryDisabled={resultsFooter() && (busy() || Boolean(props.restarting))}
           secondaryIcon={resultsFooter() ? <IconArrowCounterClockwise class="size-5" /> : undefined}
           secondaryLabel={footerKind() === "start" && resultsFooter() ? "Sing again" : undefined}
-          secondaryLoading={resultsFooter() && busy()}
+          secondaryLoading={resultsFooter() && (busy() || Boolean(props.restarting))}
           topSlot={props.statusSlot}
         />
       ) : undefined}

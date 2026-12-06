@@ -156,3 +156,45 @@ test("access loss clears actual actor view/review and stops private playback own
     h.actor.stop();
   }
 });
+// Guards for the return-from-background change: these held before it and
+// must keep holding. Only a journey with nothing recorded may prepare again.
+test("a take interrupted by the background returns to recovery, not to a new prepare", async () => {
+  const h = harness();
+  h.recorder.record = async () => {
+    h.calls.push("record");
+    return new Promise(() => {});
+  };
+  h.actor.start();
+  try {
+    await waitFor(h.actor, (s) => s.matches("objectives"));
+    h.actor.send({ type: "ACCEPT" });
+    await waitFor(h.actor, (s) => s.matches("camera"));
+    h.actor.send({ type: "RECORD" });
+    assert.equal(h.actor.getSnapshot().matches("capturing"), true);
+    h.actor.send({ type: "BACKGROUND" });
+    h.actor.send({ type: "FOREGROUND" });
+    assert.equal(h.actor.getSnapshot().matches("recovery"), true);
+    assert.equal(h.calls.filter((c) => c === "prepare").length, 1);
+    assert.equal(h.calls.filter((c) => c === "enter").length, 1);
+  } finally {
+    h.actor.stop();
+  }
+});
+test("recovery stays recovery across the background; nothing is prepared or recovered unasked", async () => {
+  const h = harness();
+  h.recorder.prepare = async () => {
+    h.calls.push("prepare");
+    throw new Error("simulated_prepare_failure");
+  };
+  h.actor.start();
+  try {
+    await waitFor(h.actor, (s) => s.matches("recovery"));
+    h.actor.send({ type: "BACKGROUND" });
+    h.actor.send({ type: "FOREGROUND" });
+    assert.equal(h.actor.getSnapshot().matches("recovery"), true);
+    assert.equal(h.calls.filter((c) => c === "prepare").length, 1);
+    assert.equal(h.calls.includes("recover"), false);
+  } finally {
+    h.actor.stop();
+  }
+});

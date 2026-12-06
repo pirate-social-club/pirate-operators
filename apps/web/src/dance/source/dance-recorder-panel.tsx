@@ -99,7 +99,13 @@ export function DanceRecorderPanel(props: {
       journey?.send({ type: "BACKGROUND" });
     else journey?.send({ type: "FOREGROUND" });
   };
-  const online = () => journey?.send({ type: "FOREGROUND" });
+  // The network can come back while the phone is still locked. Resuming then
+  // would prepare the camera behind a hidden tab; the visibility handler
+  // resumes the journey when the dancer returns.
+  const online = () => {
+    if (document.visibilityState !== "hidden")
+      journey?.send({ type: "FOREGROUND" });
+  };
   const back = () => {
     if (state()?.value === "camera" && recorder) {
       void recorder
