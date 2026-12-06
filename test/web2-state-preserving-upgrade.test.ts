@@ -2848,6 +2848,7 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
     successorBootstrapDigest: parsedReceipt.successorBootstrapDigest,
     controllerApprovalDigest: parsedReceipt.controllerApprovalDigest,
     targetDigest: parsedReceipt.targetDigest,
+    predecessorBaseline: parsedReceipt.predecessorBaseline,
     phase: "completed",
     upgradeDigest: parsedReceipt.upgradeDigest,
   };
