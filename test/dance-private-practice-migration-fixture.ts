@@ -41,12 +41,12 @@ export async function privatePracticeFixture() {
     const names = (await readdir(new URL("../" + base, import.meta.url)))
       .filter(
         (name) =>
-          /^\d{4}_.+\.sql$/.test(name) && Number(name.slice(0, 4)) <= 22,
+          /^\d{4}_.+\.sql$/.test(name) && Number(name.slice(0, 4)) <= 23,
       )
       .sort();
     assert.deepEqual(
       names.map((name) => Number(name.slice(0, 4))),
-      Array.from({ length: 22 }, (_, i) => i + 1),
+      Array.from({ length: 23 }, (_, i) => i + 1),
     );
     const records = await ownerMigrationRecords(
       names.map((name) => base + name),
@@ -81,7 +81,7 @@ export async function privatePracticeFixture() {
       rubricText: "Offline categorical review rubric",
       mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
     };
-    const apply = (through: 21 | 22) =>
+    const apply = (through: 21 | 22 | 23) =>
       applyOwnerMigrationRecords(db, records.slice(0, through));
     const ledger = () => ownerMigrationLedger(db);
     const configJson = canonical(config);
@@ -246,12 +246,22 @@ export async function privatePracticeFixture() {
       beforeBatch: (before: () => void | Promise<void>) =>
         observed(undefined, before),
       async applyBroken22() {
-        const last = records.at(-1)!,
+        const target = records[21]!,
           sql =
-            last.sql + "\nSELECT * FROM fixture_missing_private_dance_table;";
+            target.sql + "\nSELECT * FROM fixture_missing_private_dance_table;";
         return applyOwnerMigrationRecords(db, [
           ...records.slice(0, 21),
-          { ...last, sql, hash: migrationSha(sql), statements: [sql] },
+          { ...target, sql, hash: migrationSha(sql), statements: [sql] },
+        ]);
+      },
+      async applyBroken23() {
+        const target = records[22]!,
+          sql =
+            target.sql +
+            "\nSELECT * FROM fixture_missing_private_verdict_table;";
+        return applyOwnerMigrationRecords(db, [
+          ...records.slice(0, 22),
+          { ...target, sql, hash: migrationSha(sql), statements: [sql] },
         ]);
       },
       dispose: () => runtime.dispose(),

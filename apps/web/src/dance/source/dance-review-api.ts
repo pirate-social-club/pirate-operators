@@ -1,5 +1,5 @@
-import type { DanceCapture } from "../capture.ts";
-import type { DanceReceipt, DanceReview } from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
+import type { DanceReceipt } from "../../../../../packages/dance/contracts.ts";
 import type { ReadyMedia } from "../../../../../packages/community-media/contracts.ts";
 import { assertCapture, type DanceCaptureTarget } from "./ports.ts";
 
@@ -12,8 +12,8 @@ export type DanceResult =
     }
   | {
       readonly kind: "review";
-      readonly state: DanceReview["state"];
-      readonly review: DanceReview;
+      readonly state: AnyDanceReview["state"];
+      readonly review: AnyDanceReview;
     }
   | {
       readonly kind: "receipt";
@@ -40,13 +40,23 @@ export function danceReviewEditable(result: DanceResult) {
   );
 }
 export function assertDanceReview(
-  review: DanceReview,
+  review: AnyDanceReview,
   scope: DanceCaptureTarget,
   capture?: DanceCapture,
 ) {
   assertCapture(review.capture, scope);
   const r = review.receipt,
     c = review.capture;
+  const isPrivateV2 =
+    c.version === "pirate.dance/2" && c.publication.kind === "private";
+  const deadlineValid = isPrivateV2
+    ? typeof r.sealedAtMs === "number" &&
+      Number.isSafeInteger(r.sealedAtMs) &&
+      r.sealedAtMs >= c.reservedAtMs &&
+      r.sealedAtMs <= r.trustedSubmittedAtMs &&
+      r.reviewDeadlineMs === r.sealedAtMs + 604800000 &&
+      typeof r.showPubliclyIfPassed === "boolean"
+    : r.reviewDeadlineMs === r.trustedSubmittedAtMs + 604800000;
   if (
     review.version !== "pirate.dance/1" ||
     review.reviewId !== c.captureId ||
@@ -57,7 +67,7 @@ export function assertDanceReview(
     !Number.isSafeInteger(r.trustedSubmittedAtMs) ||
     r.trustedSubmittedAtMs < c.reservedAtMs ||
     !Number.isSafeInteger(r.reviewDeadlineMs) ||
-    r.reviewDeadlineMs !== r.trustedSubmittedAtMs + 604800000 ||
+    !deadlineValid ||
     review.media.accountId !== scope.accountId ||
     review.media.songKey !== c.songKey ||
     review.media.songRevision !== c.songRevision ||
@@ -65,6 +75,65 @@ export function assertDanceReview(
     review.media.startSample !== c.startSample ||
     review.media.durationSamples !== c.durationSamples
   )
+    throw Error("dance_result_target_mismatch");
+  if (isPrivateV2) {
+    if (review.publicationChoice !== undefined) {
+      const pc = review.publicationChoice;
+      if (
+        !pc ||
+        typeof pc !== "object" ||
+        typeof pc.showPubliclyIfPassed !== "boolean" ||
+        !Number.isSafeInteger(pc.revision) ||
+        pc.revision < 1 ||
+        typeof pc.closed !== "boolean" ||
+        ![
+          "pending",
+          "not_applicable",
+          "private_kept",
+          "released",
+          "not_permitted",
+          "failed",
+        ].includes(pc.releaseState)
+      )
+        throw Error("dance_result_projection_invalid");
+    }
+    if (review.decision !== null) {
+      const d = review.decision;
+      if (
+        !d ||
+        typeof d !== "object" ||
+        typeof d.commandId !== "string" ||
+        !d.commandId ||
+        d.intentId !== d.commandId ||
+        typeof d.localIntegrityHash !== "string" ||
+        !d.localIntegrityHash ||
+        !d.preimage ||
+        d.preimage.submissionId !== review.reviewId ||
+        !["pass", "not_passed"].includes(d.preimage.verdict)
+      )
+        throw Error("dance_result_projection_invalid");
+    }
+    const e = review.canonical;
+    if (e !== null) {
+      if (
+        !review.decision ||
+        e.version !== "pirate.dance-verdict/1" ||
+        e.verification !== "coordinator-validated/1" ||
+        e.commandId !== review.decision.commandId ||
+        e.submissionId !== review.reviewId ||
+        e.intentIntegrityHash !== review.decision.localIntegrityHash ||
+        !["pass", "not_passed"].includes(e.verdict) ||
+        typeof e.canonical !== "boolean" ||
+        e.removed !== false ||
+        !["latest", "safe"].includes(e.finality) ||
+        !/^[1-9]\d*$/.test(e.committedAtSeconds) ||
+        BigInt(e.committedAtSeconds) > BigInt(Number.MAX_SAFE_INTEGER) / 1000n
+      )
+        throw Error("dance_result_projection_invalid");
+    }
+    return;
+  }
+  if (c.version !== "pirate.dance/1")
     throw Error("dance_result_target_mismatch");
   if (
     review.canonical &&
@@ -112,16 +181,24 @@ export function danceResultPresentation(result: DanceResult): {
         ? {
             title: "Passed",
             detail:
-              e.finality === "safe"
-                ? "Your dance passed review."
-                : "Your review is awaiting confirmation.",
+              e.finality !== "safe"
+                ? "Your review is awaiting confirmation."
+                : r.publicationChoice?.releaseState === "released"
+                  ? "Your dance passed review. Your video was posted to the community feed."
+                  : r.publicationChoice?.releaseState === "private_kept"
+                    ? "Your dance passed review. Your video stays private."
+                    : r.publicationChoice?.releaseState === "not_permitted"
+                      ? "Your dance passed review. Your video stays private because public video posting is not currently permitted."
+                      : "Your dance passed review.",
           }
         : {
             title: "Not passed",
             detail:
-              e.finality === "safe"
-                ? "You can return to the song to record another attempt."
-                : "Your review is awaiting confirmation.",
+              e.finality !== "safe"
+                ? "Your review is awaiting confirmation."
+                : r.publicationChoice
+                  ? "Your dance did not pass review. Your video was not posted publicly."
+                  : "You can return to the song to record another attempt.",
           };
     if (r.localDenied || r.state === "withdrawal_pending")
       return {

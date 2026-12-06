@@ -1,4 +1,5 @@
 import type {
+  MediaDanceIntent,
   MediaIntent,
   MediaStatus,
   PublishedMediaSong,
@@ -6,7 +7,6 @@ import type {
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MEDIA_VERSION,
-  PUBLIC_POSTING_UNDECIDED,
 } from "../../../../packages/community-media/contracts.ts";
 import { MediaHttpError, type MediaClient } from "./client.ts";
 
@@ -165,6 +165,10 @@ export class MediaAttemptController {
     if (
       record.version !== MEDIA_ATTEMPT_VERSION ||
       record.intent.purpose !== "public-feed" ||
+      record.intent.publicConsent !== true ||
+      (record.intent.danceIntent !== undefined &&
+        record.intent.danceIntent !== "none" &&
+        record.intent.danceIntent !== "new_choreography") ||
       record.accountId !== this.ports.accountId ||
       record.communityId !== this.ports.communityId ||
       record.song.communityId !== record.communityId ||
@@ -266,7 +270,8 @@ export class MediaAttemptController {
         ready.recordingSha256 !== record.intent.recordingSha256 ||
         ready.startSample !== record.intent.startSample ||
         ready.durationSamples !== record.intent.durationSamples ||
-        ready.purpose !== record.intent.purpose
+        ready.purpose !== record.intent.purpose ||
+        (ready.danceIntent ?? "none") !== (record.intent.danceIntent ?? "none")
       )
         throw new Error("Media receipt changed frozen bindings");
     }
@@ -464,23 +469,33 @@ export class MediaAttemptController {
     song: PublishedMediaSong;
     startSample: number;
     durationSamples: number;
+    /** Separate explicit public-post consent from the final publication action. */
+    publicConsent: boolean;
+    danceIntent?: MediaDanceIntent;
   }) {
     return this.exclusive(async (active) => {
       if (this.record)
         throw new Error("Resolve the retained video before starting another");
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
-      if (!PUBLIC_POSTING_UNDECIDED.allowed)
+      if (input.publicConsent !== true)
         throw new MediaHttpError(403, "media_public_posting_not_permitted");
       const capability = await this.ports.client.capability(
         input.song.songKey,
         input.song.songRevision,
       );
       if (!capability.publicPosting.allowed)
-        throw new MediaHttpError(403, "media_public_posting_not_permitted");
+        throw new MediaHttpError(
+          403,
+          capability.publicPosting.reason === "derivative_video_blocked"
+            ? "derivative_video_blocked"
+            : "media_public_posting_not_permitted",
+        );
+      const minSamples =
+        input.danceIntent === "new_choreography" ? 6 * 48000 : 3 * 48000;
       if (
         input.song.communityId !== this.ports.communityId ||
-        input.durationSamples < 3 * 48000 ||
+        input.durationSamples < minSamples ||
         input.durationSamples > 15 * 48000 ||
         !Number.isSafeInteger(input.startSample) ||
         !Number.isSafeInteger(input.durationSamples) ||
@@ -497,7 +512,10 @@ export class MediaAttemptController {
         startSample: input.startSample,
         durationSamples: input.durationSamples,
         purpose: "public-feed",
-        publicConsent: false,
+        publicConsent: input.publicConsent,
+        ...(input.danceIntent && input.danceIntent !== "none"
+          ? { danceIntent: input.danceIntent }
+          : {}),
       };
       const intentDigest = await digestIntent(intent);
       active.assert();
@@ -614,5 +632,22 @@ export class MediaAttemptController {
     if (!terminal(record.status) && !rejectedBeforeCommit)
       await this.withdraw();
     await this.discard();
+  }
+  /** Clear local retention once the exact ready item is live on the public feed. */
+  completePublished() {
+    return this.exclusive(async (active) => {
+      const record = this.require();
+      if (
+        record.pending ||
+        record.authenticationHold ||
+        record.status?.state !== "ready"
+      )
+        throw new Error("Video is not yet confirmed ready");
+      active.assert();
+      await this.ports.storage.remove();
+      this.record = null;
+      this.withdrawalRequested = false;
+      if (active.current()) this.ports.onChange?.(null, active.current);
+    });
   }
 }
