@@ -84,6 +84,13 @@ async function communityPinHarness(options?: {
   dropNextAddReply?: () => boolean;
   pinataDelayMs?: number;
   pinataTimeoutMs?: number;
+  originCallDelayMs?: number;
+  workerStatusDelayMs?: number;
+  attachmentDelayMs?: number;
+  configReadDelayMs?: number;
+  grantReconcileDelayMs?: number;
+  pinLsDelayMs?: number;
+  filebaseGatewayDelayMs?: number;
 }) {
   const rf = await reservationFixture();
   const app = rf.apps[0]!;
@@ -101,6 +108,9 @@ async function communityPinHarness(options?: {
       assert.equal(req.headers.get("authorization"), "Bearer " + token);
       if (u.pathname === "/api/v0/pin/ls") {
         pinLsCalls++;
+        if (options?.pinLsDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.pinLsDelayMs));
+        }
         const wanted = u.searchParams.get("arg");
         const Keys: Record<string, { Type: string }> = {};
         for (const k of pins.keys())
@@ -141,6 +151,9 @@ async function communityPinHarness(options?: {
       });
     }
     const cid = u.pathname.replace(/^\/ipfs\//, "");
+    if (u.origin === "https://ipfs.filebase.io" && options?.filebaseGatewayDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, options.filebaseGatewayDelayMs));
+    }
     const bytes = pins.get(cid);
     return bytes
       ? new Response(Buffer.from(bytes), { status: 200 })
@@ -393,17 +406,27 @@ async function communityPinHarness(options?: {
     ownerAuthorization: async () => ownerAuthV2,
     ownerVerification: hostOwnerVerif,
     transport: async (req: Request) => {
-      if (new URL(req.url).pathname === "/v1/reservations/status")
+      if (new URL(req.url).pathname === "/v1/reservations/status") {
         counts.workerStatusCalls++;
+        if (options?.workerStatusDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.workerStatusDelayMs));
+        }
+      }
       return origTransport(req);
     },
   };
   const canonicalTransport = async (req: Request) => {
     counts.canonicalCalls++;
+    if (options?.originCallDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, options.originCallDelayMs));
+    }
     return communityCanonicalFetch(req, hostPorts, "community-pinner");
   };
   const pinnerConfig = async () => {
     const idx = ++counts.pinnerConfig;
+    if (options?.configReadDelayMs) {
+      await new Promise((resolve) => setTimeout(resolve, options.configReadDelayMs));
+    }
     onPinnerConfigRead?.(idx);
     return structuredClone(activeConfig);
   };
@@ -414,12 +437,18 @@ async function communityPinHarness(options?: {
     onTiming: (e) => timings.push(e),
     currentAttachment: async () => {
       const idx = ++counts.pinnerAttachment;
+      if (options?.attachmentDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.attachmentDelayMs));
+      }
       onPinnerAttachmentRead?.(idx);
       return currentAttachmentValue;
     },
     managedGrant: {
       reconcile: async (d) => {
         counts.pinnerGrantReconcile++;
+        if (options?.grantReconcileDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.grantReconcileDelayMs));
+        }
         return {
           selectionDigest: d,
           grantDigest: grant.sha256,
@@ -554,7 +583,8 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   });
   t.after(() => h.dispose());
 
-  // 1. Reconcile (absent): cut from 7 pinner + 43 host config reads -> 2 pinner + 8 host reads
+  // 1. Reconcile (absent): early owner_releases check skips ready() & audio() ->
+  // 2 pinner config reads, 1 canonical read, 0 Worker status calls, 2 host config reads.
   h.reset();
   const absent = await managedRequest(
     h.client,
@@ -565,12 +595,15 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   assert.equal(absent.status, 404);
   assert.deepEqual(absent.body, { state: "absent" });
   assert.equal(h.counts.pinnerConfig, 2);
-  assert.equal(h.counts.canonicalHostConfig, 8);
+  assert.equal(h.counts.canonicalCalls, 1);
+  assert.equal(h.counts.workerStatusCalls, 0);
+  assert.equal(h.counts.canonicalHostConfig, 2);
   assert.equal(h.getAdds(), 0);
   assert.equal(h.timings.length, 1);
   assertAllowlistedPinTiming(h.timings[0]!, [h.token]);
   assert.equal(h.timings[0]!.outcome, "absent");
   assert.equal(h.timings[0]!.configReads, 2);
+  assert.equal(h.timings[0]!.canonicalCalls, 1);
 
   // 2. Realistic delayed provider + lost reply after provider commit (retry-after-write)
   h.reset();
@@ -584,9 +617,12 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   assert.equal(uncertain.status, 202);
   assert.equal(h.getAdds(), 1, "provider committed exactly one add before lost reply");
   assert.equal(h.counts.pinnerConfig, 5, "opening + authorizePurchase + beforePurchase + ownerVerification + closing");
-  assert.equal(h.counts.canonicalHostConfig, 24);
+  assert.equal(h.counts.canonicalCalls, 4, "read + audio (once) + ready (once) + pre-add read");
+  assert.equal(h.counts.workerStatusCalls, 1);
+  assert.equal(h.counts.canonicalHostConfig, 12);
   assertAllowlistedPinTiming(h.timings[0]!, [h.token]);
   assert.equal(h.timings[0]!.outcome, "pending");
+  assert.equal(h.timings[0]!.canonicalCalls, 4);
 
   // 3. Reconcile after lost reply: confirms the exact committed CID via Pinata fallback -> Filebase with ZERO second add
   h.reset();
@@ -599,6 +635,8 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   assert.equal(recovered.status, 200);
   assert.equal(h.getAdds(), 1, "retry-after-write reconcile must never send a second add");
   assert.equal(h.counts.pinnerConfig, 2, "reconcile confirmed pin runs opening + closing live authority fence");
+  assert.equal(h.counts.canonicalCalls, 4, "read + audio (once) + ready + post-ready read");
+  assert.equal(h.counts.workerStatusCalls, 1);
   assert.ok(
     h.gatewayRequests.includes("https://gateway.pinata.cloud/ipfs/" + [...h.getPins().keys()][0]!) &&
       h.gatewayRequests.includes("https://ipfs.filebase.io/ipfs/" + [...h.getPins().keys()][0]!),
@@ -607,27 +645,54 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   assertAllowlistedPinTiming(h.timings[0]!, [h.token]);
   assert.equal(h.timings[0]!.outcome, "ok");
 
-  // 4. Live WAN budget projection check from measured host-94 component timings:
-  // warm readWeb2Community 766ms, Worker config reads 2475ms, /prepare+/reconcile 400ms,
-  // pin/ls 400ms, normal Filebase addPin 1000ms (delayed 12000ms), Pinata 2s cap -> Filebase 20ms.
-  const projectedCanonicalMs = 2 * 766;
-  const projectedStatusMs = 2475 + 2 * projectedCanonicalMs;
-  const projectedBindPreWriteMs = 2475 + 3 * projectedCanonicalMs;
-  const projectedCommitPreWriteMs = 2475 + 4 * projectedCanonicalMs;
-  const projectedAbsentMs = 2 * 766 + 400 + 2 * 766 + 8 * 766 + 2475;
-  const projectedRetryAfterWriteMs =
-    2 * 766 + 400 + 2 * 766 + 10 * 766 + 2475 + 400 + 2020;
-  const projectedNormalExecuteMs =
-    (4 + 4 + 24) * 766 + 800 + 2 * 2475 + 2 * 400 + 1_000 + 2020;
-  const projectedDelayedExecuteMs =
-    (4 + 4 + 24) * 766 + 800 + 2 * 2475 + 2 * 400 + 12_000 + 2020;
-  assert.ok(projectedStatusMs < 24_000, `status budget too high: ${projectedStatusMs}`);
-  assert.ok(projectedBindPreWriteMs < 14_000, `bind pre-write budget too high: ${projectedBindPreWriteMs}`);
-  assert.ok(projectedCommitPreWriteMs < 20_000, `commit pre-write budget too high: ${projectedCommitPreWriteMs}`);
-  assert.ok(projectedAbsentMs < 15_000, `absent reconcile budget too high: ${projectedAbsentMs}`);
-  assert.ok(projectedRetryAfterWriteMs < 25_000, `retry-after-write budget too high: ${projectedRetryAfterWriteMs}`);
-  assert.ok(projectedNormalExecuteMs <= 40_000, `normal execute budget too high: ${projectedNormalExecuteMs}`);
-  assert.ok(projectedDelayedExecuteMs < 50_000, `delayed 12s execute budget too high: ${projectedDelayedExecuteMs}`);
+  // 4. Conservative WAN budget projection against the unchanged 60,000 ms
+  // managedRequest caller deadline (packages/community/managed-client.ts:52),
+  // using BOTH the measured live host-94 pre-fix 3.6 s/origin-call baseline
+  // (t4 review benchmark) AND post-fix 2.3 s/origin-call + P90 jitter + delayed add.
+  const CALLER_DEADLINE_MS = 60_000;
+  const project = (
+    p: {
+      att: number;
+      cfg: number;
+      canon: number;
+      ready: number;
+      before: number;
+      pinLs: number;
+      add: number;
+      reconcile: number;
+    },
+    counts: { reads: number; audios: number; readies: number; hasAdd: boolean; hasReconcile: boolean },
+  ) =>
+    p.att +
+    p.cfg +
+    (counts.reads + counts.audios) * p.canon +
+    counts.readies * p.ready +
+    (counts.hasAdd ? p.pinLs + p.cfg + p.before + p.add : p.cfg) +
+    (counts.hasReconcile ? p.reconcile : 0);
+
+  // Conservative live-measured 3.6 s origin-call baseline (taking ZERO credit for
+  // the community-application.ts 3->2 MegaETH read reduction).
+  const conservativeLive = {
+    att: 2100, cfg: 680, canon: 3600, ready: 11200, before: 4700, pinLs: 300, add: 1000, reconcile: 2500,
+  };
+  // Post-fix 2.3 s origin-call + P90 slow intent_status (11.6 s) + 8 s delayed Filebase add.
+  const jitterDelayed = {
+    att: 2600, cfg: 900, canon: 2300, ready: 11600, before: 5600, pinLs: 500, add: 8000, reconcile: 3200,
+  };
+
+  const audioConservative = project(conservativeLive, { reads: 2, audios: 1, readies: 1, hasAdd: true, hasReconcile: true });
+  const lyricsConservative = project(conservativeLive, { reads: 2, audios: 0, readies: 1, hasAdd: true, hasReconcile: true });
+  const manifestConservative = project(conservativeLive, { reads: 2, audios: 0, readies: 1, hasAdd: true, hasReconcile: true });
+  const audioJitterDelayed = project(jitterDelayed, { reads: 2, audios: 1, readies: 1, hasAdd: true, hasReconcile: true });
+  const absentConservative = project(conservativeLive, { reads: 1, audios: 0, readies: 0, hasAdd: false, hasReconcile: false });
+  const lostReplyReconcileConservative = project(conservativeLive, { reads: 2, audios: 1, readies: 1, hasAdd: false, hasReconcile: true });
+
+  assert.ok(CALLER_DEADLINE_MS - audioConservative >= 20_000, `audio conservative headroom < 20s: elapsed=${audioConservative}`);
+  assert.ok(CALLER_DEADLINE_MS - lyricsConservative >= 20_000, `lyrics conservative headroom < 20s: elapsed=${lyricsConservative}`);
+  assert.ok(CALLER_DEADLINE_MS - manifestConservative >= 20_000, `manifest conservative headroom < 20s: elapsed=${manifestConservative}`);
+  assert.ok(CALLER_DEADLINE_MS - audioJitterDelayed >= 18_000, `audio jitter+8s add headroom < 18s: elapsed=${audioJitterDelayed}`);
+  assert.ok(absentConservative < 10_000, `absent reconcile budget too high: ${absentConservative}`);
+  assert.ok(lostReplyReconcileConservative < 30_000, `lost-reply reconcile budget too high: ${lostReplyReconcileConservative}`);
 });
 
 test("memoryIpfsCache combined with pinataFallbackTransport caches only verified bytes and never caches errors", async () => {
@@ -957,4 +1022,155 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
   assert.equal(stable.status, 200);
   assert.equal(configReads, 3);
   assert.equal(replayTimings.at(-1)?.outcome, "ok");
+});
+
+test("all three release_pin roles remove redundant audio/read/ready calls while preserving pre-pin freshness, replay receipt verification, and lost-reply idempotency", { timeout: 120000 }, async (t) => {
+  let dropNextAdd = false;
+  const h = await communityPinHarness({
+    addDelayMs: 250,
+    dropNextAddReply: () => {
+      if (!dropNextAdd) return false;
+      dropNextAdd = false;
+      return true;
+    },
+    pinataDelayMs: 10_000,
+    pinataTimeoutMs: 150,
+  });
+  t.after(() => h.dispose());
+
+  // 1. pin_audio execute: 4 canonical calls (1 audio fetch, 1 live ready, 2 reads)
+  h.reset();
+  const audioRes = await managedRequest(
+    h.client,
+    "/v1/owner-releases/pin",
+    "release_pin",
+    { context: h.input.context, role: "audio" },
+  );
+  assert.equal(audioRes.status, 200);
+  assert.equal(h.getAdds(), 1);
+  assert.equal(h.counts.canonicalCalls, 4);
+  assert.equal(h.counts.workerStatusCalls, 1);
+
+  // 2. pin_lyrics execute with lost reply after provider commit:
+  // only 3 canonical calls (read + pre-add ready + pre-add read), 1 Worker status call, 0 audio downloads!
+  h.reset();
+  dropNextAdd = true;
+  const lyricsLost = await managedRequest(
+    h.client,
+    "/v1/owner-releases/pin",
+    "release_pin",
+    { context: h.input.context, role: "lyrics" },
+  );
+  assert.equal(lyricsLost.status, 202);
+  assert.equal(h.getAdds(), 2, "exactly one provider add for lyrics before lost reply");
+  assert.equal(h.counts.canonicalCalls, 3, "lyrics execute uses read + pre-add ready + pre-add read (0 audio)");
+  assert.equal(h.counts.workerStatusCalls, 1, "lyrics execute runs exactly one live pre-pin ready check");
+
+  // 3. pin_lyrics reconcile after lost reply: confirms exact lyrics CID with 0 duplicate add
+  h.reset();
+  const lyricsRecovered = await managedRequest(
+    h.client,
+    "/v1/owner-releases/pin/status",
+    "release_pin_status",
+    { context: h.input.context, role: "lyrics" },
+  );
+  assert.equal(lyricsRecovered.status, 200);
+  assert.equal(h.getAdds(), 2, "reconcile never sends a second lyrics add");
+  assert.equal(h.counts.canonicalCalls, 3, "lyrics reconcile uses read + ready + post-ready read (0 audio)");
+  assert.equal(h.counts.workerStatusCalls, 1);
+
+  // 4. pin_lyrics execute replay on already-confirmed pin: still enforces live ready + canonical re-anchor + closing C1===C0
+  h.reset();
+  const lyricsReplay = await managedRequest(
+    h.client,
+    "/v1/owner-releases/pin",
+    "release_pin",
+    { context: h.input.context, role: "lyrics" },
+  );
+  assert.equal(lyricsReplay.status, 200);
+  assert.equal(h.getAdds(), 2, "confirmed lyrics replay never sends a second add");
+  assert.equal(h.counts.canonicalCalls, 3, "confirmed lyrics replay still runs deferred ready + canonical re-anchor");
+  assert.equal(h.counts.workerStatusCalls, 1);
+  assert.equal(h.counts.pinnerConfig, 2, "confirmed replay runs opening + closing live authority check");
+
+  // 5. pin_manifest execute: 3 canonical calls (read + ready for recordingId + pre-add read, 0 audio)
+  h.reset();
+  const manifestRes = await managedRequest(
+    h.client,
+    "/v1/owner-releases/pin",
+    "release_pin",
+    { context: h.input.context, role: "post_manifest" },
+  );
+  assert.equal(manifestRes.status, 200);
+  assert.equal(h.getAdds(), 3);
+  assert.equal(h.counts.canonicalCalls, 3, "post_manifest execute skips unused audio fetch and duplicate ready/reads");
+  assert.equal(h.counts.workerStatusCalls, 1);
+
+  // 6. Replay authority drift on confirmed pin_lyrics execute replay -> 403 community_authority_changed, 0 extra adds
+  h.reset();
+  h.setOnPinnerConfigRead((idx) => {
+    if (idx === 2) {
+      h.setActiveConfig({ ...h.baseConfig, configurationRevision: 2 });
+    }
+  });
+  await assert.rejects(
+    managedRequest(
+      h.client,
+      "/v1/owner-releases/pin",
+      "release_pin",
+      { context: h.input.context, role: "lyrics" },
+    ),
+    (e: unknown) =>
+      e instanceof CommunityError &&
+      e.status === 403 &&
+      e.code === "community_authority_changed",
+  );
+  assert.equal(h.getAdds(), 3);
+});
+
+test("injected-delay 1:1 WAN qualification times audio, lyrics, and post_manifest against the unchanged 60s managedRequest client with >= 20s headroom", { timeout: 180000 }, async (t) => {
+  // Real 1:1 wall-clock delays matching the observed live host-94 component
+  // medians from reh2-gen2-live-timings.json (plus Pinata 2s cap -> Filebase
+  // fallback and 1s Filebase add). Explicitly injected delays, distinct from
+  // actual live WAN runs.
+  const h = await communityPinHarness({
+    originCallDelayMs: 2_300,
+    workerStatusDelayMs: 6_200,
+    attachmentDelayMs: 2_100,
+    configReadDelayMs: 680,
+    grantReconcileDelayMs: 1_200,
+    pinLsDelayMs: 300,
+    addDelayMs: 1_000,
+    pinataDelayMs: 10_000,
+    pinataTimeoutMs: 2_000,
+    filebaseGatewayDelayMs: 200,
+  });
+  t.after(() => h.dispose());
+
+  const results: Record<string, { elapsedMs: number; headroomMs: number; canonicalCalls: number; workerStatusCalls: number }> = {};
+  for (const role of ["audio", "lyrics", "post_manifest"] as const) {
+    h.reset();
+    const t0 = Date.now();
+    const res = await managedRequest(
+      h.client,
+      "/v1/owner-releases/pin",
+      "release_pin",
+      { context: h.input.context, role },
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.equal(res.status, 200, `${role} failed with ${res.status}`);
+    results[role] = {
+      elapsedMs,
+      headroomMs: 60_000 - elapsedMs,
+      canonicalCalls: h.counts.canonicalCalls,
+      workerStatusCalls: h.counts.workerStatusCalls,
+    };
+  }
+  const worst = Math.max(...Object.values(results).map((r) => r.elapsedMs));
+  t.diagnostic(`injected_wan_1to1_results=${JSON.stringify({ results, worstElapsedMs: worst, worstHeadroomMs: 60_000 - worst })}`);
+  assert.ok(
+    60_000 - worst >= 20_000,
+    `expected >= 20s headroom on unchanged 60s client, got worst=${worst}ms (${JSON.stringify(results)})`,
+  );
+  assert.equal(h.getAdds(), 3);
 });

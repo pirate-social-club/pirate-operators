@@ -18,7 +18,12 @@ import {
   UNREGISTERED_OWNER_POLICY,
 } from "../community/owner-policy.ts";
 import { canonicalCommunity } from "../recognition/canonical-community.ts";
-import { establishCatalogOwnerRelease, type CatalogOwnerReleaseInputs } from "./catalog-owner-release.ts";
+import { reservationId } from "../recognition/intent.ts";
+import {
+  establishCatalogOwnerRelease,
+  type CatalogOwnerReleaseInputs,
+  type CatalogOwnerReleaseOptions,
+} from "./catalog-owner-release.ts";
 import { selectedAdmission } from "../moderation/curated-admission.ts";
 import { verifyAdmission } from "../moderation/admission.ts";
 import type { PreparedAdmission } from "../moderation/prepare-admission.ts";
@@ -116,6 +121,7 @@ export async function establishOwnerRelease(
   mode: "execute" | "reconcile" = "execute",
   catalog?: CatalogOwnerReleaseInputs,
   admissionGate?: ManagedAdmissionGate,
+  catalogOptions?: CatalogOwnerReleaseOptions,
 ): Promise<AdmittedRelease | null> {
   requireOwnerGrantScope(grant, config);
   const observedAt=now ?? Math.floor(Date.now()/1000);
@@ -135,7 +141,7 @@ export async function establishOwnerRelease(
   );
   if (catalogOwner(config.policies.admission)) {
     insist(catalog,"recognition_release_unconfigured",503);
-    return establishCatalogOwnerRelease(db,context,grant,config,catalog,now,mode,admissionGate);
+    return establishCatalogOwnerRelease(db,context,grant,config,catalog,now,mode,admissionGate,catalogOptions);
   }
   const key = ownerReleaseKey(grant, context.jobId),
     scope = ownerBudgetKey(grant, "songs").scope;
@@ -333,12 +339,48 @@ export async function ownerReleaseFetch(
     const capturedConfig = hashJson(current),
       capturedPairing = hashJson(pairing);
     let dispatchOriginal:{operationId:string;requestHash:`0x${string}`}|undefined;
+    let admittedRelease: AdmittedRelease | null = null;
+    let purchaseAuthorized = false;
+    const verifyCatalogFresh = async (requireLiveReady: boolean) => {
+      insist(service.catalog && admittedRelease?.catalog, "recognition_release_unconfigured", 503);
+      const p = admittedRelease.catalog.intent;
+      const canonicalPorts = canonicalCommunity(await service.catalog.canonical(current.communityId));
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (requireLiveReady || !admittedRelease.catalog.recordingId) {
+        const freshReady = await (await service.catalog.recognition(current.communityId)).ready(p);
+        insist(
+          freshReady.intentSha256 === hashJson(p) &&
+            freshReady.reservationId === reservationId(p) &&
+            freshReady.recordingId &&
+            freshReady.expiresAt > nowSec,
+          "catalog_pending",
+          503,
+        );
+        insist(
+          !admittedRelease.catalog.recordingId ||
+            freshReady.recordingId === admittedRelease.catalog.recordingId,
+          "catalog_release_changed",
+          409,
+        );
+      } else {
+        // Ready receipt was already cryptographically verified in this same request;
+        // enforce that its signed validity window is still live before pinning.
+        insist(
+          typeof admittedRelease.catalog.readyExpiresAt === "number" &&
+            admittedRelease.catalog.readyExpiresAt > nowSec,
+          "catalog_pending",
+          503,
+        );
+      }
+      insist(
+        canonical((await canonicalPorts.read(p.jobId)).intent) === canonical(p),
+        "catalog_release_changed",
+        409,
+      );
+    };
     const authorizePurchase = async () => {
       if (catalogOwner(current.policies.admission)) {
-        insist(service.catalog,"recognition_release_unconfigured",503);
-        const canonicalPorts=canonicalCommunity(await service.catalog.canonical(current.communityId)),intent=await canonicalPorts.read(String(object(body.context).jobId));
-        await (await service.catalog.recognition(current.communityId)).ready(intent.intent);
-        insist(canonical((await canonicalPorts.read(intent.intent.jobId)).intent)===canonical(intent.intent),"catalog_release_changed",409);
+        await verifyCatalogFresh(!admittedRelease?.catalog?.recordingId);
       }
       const fresh = await service.currentConfiguration(pairing),
         active = service.pairings.find(
@@ -365,6 +407,7 @@ export async function ownerReleaseFetch(
         "owner_grant_outside_window",
         403,
       );
+      purchaseAuthorized = true;
     };
     const pinTransport: IpfsTransport = async (request) => {
       if (new URL(request.url).pathname === "/api/v0/add")
@@ -373,6 +416,7 @@ export async function ownerReleaseFetch(
         ? service.pinTransport(request)
         : fetch(request);
     };
+    const requestedRole = typeof body.role === "string" ? body.role : "";
     const release = await establishOwnerRelease(
       db,
       body.context,
@@ -383,8 +427,15 @@ export async function ownerReleaseFetch(
       route.mode,
       service.catalog,
       service.admissionGate,
+      {
+        includeAudio: requestedRole === "audio",
+        deferReadyWhenPriorExists:
+          route.mode === "execute" && requestedRole === "lyrics",
+        skipPostReadyReanchor: route.mode === "execute",
+      },
     );
     if (!release) return reply({ state: "absent" }, 404);
+    admittedRelease = release;
     const role = text(body.role, 32) as ReleaseRole;
     insist(
       (ownerReleaseRoles as readonly string[]).includes(role),
@@ -393,7 +444,8 @@ export async function ownerReleaseFetch(
     );
     const artifactMedia = release.catalog ? { async get(key:string) {
       insist(key===release.audioObjectKey,"catalog_private_media_changed",409);
-      const source=canonicalCommunity(await service.catalog!.canonical(current.communityId)),bytes=await source.audio(release.catalog!.intent);
+      const bytes = release.catalog!.audioBytes ??
+        await canonicalCommunity(await service.catalog!.canonical(current.communityId)).audio(release.catalog!.intent);
       return {async arrayBuffer(){return bytes.slice().buffer as ArrayBuffer;}};
     }} : media;
     insist(artifactMedia, "release_media_unavailable", 503);
@@ -431,6 +483,11 @@ export async function ownerReleaseFetch(
     const result = service.localPin
       ? await service.localPin(operationId, pinGrant, artifact.intent, artifact.bytes, route.mode, authorizePurchase)
       : await fundedPin(db, operationId, pinGrant, artifact.intent, artifact.bytes, service.filebaseCredential, pinTransport, route.mode);
+    if (route.mode === "execute" && release.catalog && !purchaseAuthorized) {
+      // Replay or reconcile-within-execute skipped authorizePurchase; enforce
+      // any deferred ready receipt check and final canonical re-anchor now.
+      await verifyCatalogFresh(!release.catalog.recordingId);
+    }
     if (result.state === "confirmed") {
       // Settlement needs only the reservation, so it also works after expiry.
       const settled = await db

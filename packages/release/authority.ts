@@ -64,7 +64,12 @@ export interface AdmittedRelease {
   config: CommunityConfig;
   prepared: Pick<PreparedAdmission,"title"|"lyrics">;
   audioObjectKey?: string;
-  catalog?: {intent:import("../recognition/intent.ts").AcceptedIntent;recordingId:string};
+  catalog?: {
+    intent: import("../recognition/intent.ts").AcceptedIntent;
+    recordingId: string;
+    readyExpiresAt?: number;
+    audioBytes?: Uint8Array;
+  };
   decision: AdmissionDecision;
   evidenceSha256: string;
   createdAt: number;
