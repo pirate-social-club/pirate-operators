@@ -142,7 +142,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const enroll = () => {
     if (!props.wallet)
       return Promise.reject(
-        new Error("Connect your MOSS account to continue Study."),
+        new Error("Sign in to continue Study."),
       );
     return ensureStudyEnrollment({
       active: current,

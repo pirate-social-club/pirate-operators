@@ -719,7 +719,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setFeed(null);
       setName("");
       setDescription("");
-      document.title = "Pirate";
+      document.title = "Community";
     }
   }
   function commitCapabilities(
@@ -848,7 +848,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setDescription(
       typeof community.description === "string" ? community.description : "",
     );
-    document.title = `${community.name} · Pirate`;
+    document.title = community.name;
     setFeed(posts);
     setError(false);
     if (stagedReady) {

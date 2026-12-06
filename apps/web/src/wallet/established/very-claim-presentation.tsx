@@ -1,7 +1,7 @@
 // Rendering port of c7cb8783 src/routes/verify/very.tsx. Existing testnet intents/launch URLs replace centralized widget services.
 import { Show } from "solid-js";
 import type { VerificationIntent } from "../../../../../packages/rewards/contracts.ts";
-import { Button, Type } from "../../design-system.ts";
+import { Button, buttonVariants, cn, Type } from "../../design-system.ts";
 
 export function VeryClaimPresentation(props: {
   intent: VerificationIntent;
@@ -43,7 +43,11 @@ export function VeryClaimPresentation(props: {
       </Show>
       <div class="flex flex-wrap gap-3">
         <Show when={props.intent.launch_url}>
-          <a href={props.intent.launch_url!} rel="noreferrer">
+          <a
+            href={props.intent.launch_url!}
+            rel="noreferrer"
+            class={cn(buttonVariants(), "inline-flex items-center justify-center")}
+          >
             Open Very
           </a>
         </Show>

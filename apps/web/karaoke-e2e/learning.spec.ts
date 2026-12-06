@@ -118,7 +118,10 @@ async function openLearningSettings(page: Page) {
   const document = await documentOwner(page);
   const rawSearch = await rawFragmentContext(page);
   expect(new URL(page.url()).search).toBe(rawSearch);
-  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  if ((page.viewportSize()?.width ?? 1280) < 768)
+    await page.getByRole("button", { name: "Profile", exact: true }).first().click();
+  else
+    await page.getByRole("link", { name: "Profile", exact: true }).click();
   expect(new URL(page.url()).search).toBe(rawSearch);
   expect(await documentOwner(page)).toBe(document);
   expect(new URL(page.url()).search).toMatch(/[?&]filter=a%20b(?:&|$)/);

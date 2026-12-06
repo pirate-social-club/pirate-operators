@@ -463,17 +463,14 @@ function AccountSettings(props: CommunityPagesProps & { profile?: boolean }) {
                 <Type>Sign in to manage your profile.</Type>
                 <Show when={props.canSignIn}>
                   <Button class="self-start" onClick={props.onSignIn}>
-                    Sign in with MOSS
+                    Sign in
                   </Button>
                 </Show>
               </>
             }
           >
-            {(account) => (
+            {(_account) => (
               <>
-                <Type as="p" variant="caption" class="break-all">
-                  {account().mossAddress}
-                </Type>
                 <div class="flex flex-wrap gap-2">
                   <Show when={props.rewards}>
                     <Button
