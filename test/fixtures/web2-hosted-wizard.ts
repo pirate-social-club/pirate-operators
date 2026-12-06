@@ -159,6 +159,8 @@ export async function hostedWizardFixture(
     csrf = "",
     dropRedeem = false,
     dropTopup = false,
+    redeemLostBeforeDelivery = 0,
+    redeemDeliveries = 0,
     dropPrepare = false,
     changePrepare = false;
   const origins: string[] = [];
@@ -366,6 +368,11 @@ export async function hostedWizardFixture(
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
       hostedCalls++;
+      if (request.url.endsWith("/redeem") && redeemLostBeforeDelivery > 0) {
+        redeemLostBeforeDelivery--;
+        throw Error("redeem lost before reaching the service");
+      }
+      if (request.url.endsWith("/redeem")) redeemDeliveries++;
       if (refuseHostedStatus && request.url.endsWith("/status"))
         return Response.json({error:"origin_not_admitted"}, {status:403});
       if (request.url.endsWith("/status") && nextStatusGate) {
@@ -943,6 +950,12 @@ export async function hostedWizardFixture(
       dropRedeemReply: () => {
         dropRedeem = true;
       },
+      /** The next `times` redeem requests are lost before reaching the service. */
+      loseRedeemBeforeDelivery: (times = 1) => {
+        redeemLostBeforeDelivery = times;
+      },
+      /** Redeem requests the hosted service actually received. */
+      redeemDeliveries: () => redeemDeliveries,
       /** The funding service runs for real; its acknowledgement to the runner is lost. */
       dropTopupReply: () => {
         dropTopup = true;

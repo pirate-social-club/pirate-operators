@@ -30,7 +30,12 @@ import "./setup/setup.css";
 type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
 type Failure =
-  | { kind: "stopped"; message: string }
+  | {
+      kind: "stopped";
+      message: string;
+      /** The explicit step Try again runs, where re-reading state is not enough. */
+      retry?: () => Promise<Web2Snapshot>;
+    }
   | { kind: "approval"; error: ApprovalError }
   | { kind: "connection-lost" }
   | { kind: "session-ended" };
@@ -387,7 +392,11 @@ export function Web2Wizard() {
          * milliseconds while the server is idle; `unsettled` stops setup with
          * that reason, so Try again runs the step once more. Mutations never
          * repeat on a timer. */
-        auto?: [string, () => Promise<Web2Snapshot>, then?: { every: number } | { unsettled: string }];
+        auto?: [
+          string,
+          () => Promise<Web2Snapshot>,
+          then?: { every: number } | { unsettled: string; retry?: () => Promise<Web2Snapshot> },
+        ];
       }
     | { page: "failed"; message: string }
     | { page: "approve"; kind: "register" | "install" | "publish"; approve: () => Promise<Web2Snapshot>; expired?: boolean }
@@ -445,6 +454,19 @@ export function Web2Wizard() {
     const unsent = (op: { state: string }) => op.state === "planned" || op.state === "signed";
     const reverted = v.enrollment?.operations.find((op) => op.state === "reverted");
     if (reverted) return { page: "failed", message: `The ${reverted.kind} transaction reverted.` };
+    if (!registration && v.registrationRetryRequired)
+      // A registration attempt ended without an acknowledgement. Read status
+      // only; if nothing is recorded, stop. Only Try again resumes the
+      // original authorized registration, and a reload reads status again.
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: [
+          "register-status",
+          () => send("registration-status"),
+          { unsettled: "Registration was not confirmed.", retry: () => sendChecked("redeem") },
+        ],
+      };
     if (!registration)
       // This reconcile may redeem the first registration (an effect).
       return {
@@ -522,7 +544,7 @@ export function Web2Wizard() {
         return;
       }
       if (then && "unsettled" in then) {
-        setFailure({ kind: "stopped", message: then.unsettled });
+        setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
         return;
       }
       if (!then) return;
@@ -532,8 +554,14 @@ export function Web2Wizard() {
     },
   );
   function tryAgain() {
+    const explicit = failure();
     attempted.clear();
     temporaryFailures.clear();
+    if (explicit?.kind === "stopped" && explicit.retry) {
+      setFailure(null);
+      void perform(explicit.retry);
+      return;
+    }
     setFailure(null);
     const lost = pending();
     void perform(() => api.state(), true).then((ok) => {

@@ -200,6 +200,14 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     f.dropRedeemReply();
     await page.reload();
     await expect.poll(() => f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
+    // The redeem reached the service and only its reply was lost: a status
+    // read finds the registration, and reopening sends no further redeem.
+    await expect(heading("Registering your community")).toBeVisible();
+    await expect.poll(async () => (await f.state()).registrationRetryRequired).toBe(false);
+    expect(f.redeemDeliveries()).toBe(1);
+    await page.reload();
+    await expect(heading("Registering your community")).toBeVisible();
+    expect(f.redeemDeliveries()).toBe(1);
     expect(signedTypes.filter((type) => type === "InstallationPlan")).toHaveLength(1);
     await expect.poll(async () => (await f.state()).busy).toBe(false);
 

@@ -107,6 +107,10 @@ export interface Web2WizardView {
   challenge: unknown | null;
   enrollment: HostedEnrollmentStatus | null;
   controllerAuthorized: boolean;
+  /** A first registration attempt ended without an acknowledgement and no
+   * registration is recorded. Only registration-status (read-only) or an
+   * explicit redeem may follow; nothing redeems on its own. */
+  registrationRetryRequired: boolean;
   fundingAvailable: boolean;
   fundingAuthorized: boolean;
   recipients: Array<{ address: Hex; value: string }>;
@@ -269,6 +273,14 @@ export async function createWeb2Setup(
   }
   const canReselect = () => Boolean(input.installation?.checkReselection) &&
     !publishing.snapshot()?.pending && canReselectInstallation(journal);
+  const hasRegistration = () =>
+    Boolean(journal.enrollment?.operations.some((op) => op.kind === "registration"));
+  /** The journal's pending marker from an effectful registration attempt
+   * (install's inline redeem, redeem, or a first-registration reconcile)
+   * survives an unknown acknowledgement. Until a registration is recorded,
+   * that attempt may or may not have reached the service. */
+  const registrationAmbiguous = () =>
+    (journal.pending === "redeem" || journal.pending === "reconcile") && !hasRegistration();
   function snapshot(): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
@@ -303,6 +315,7 @@ export async function createWeb2Setup(
       challenge: journal.prepared?.typedData ?? null,
       enrollment: journal.enrollment,
       controllerAuthorized: Boolean(journal.controllerSignature),
+      registrationRetryRequired: !busy && registrationAmbiguous(),
       fundingAvailable: Boolean(e?.allowanceId),
       fundingAuthorized: Boolean(journal.recipientProofs),
       recipients: e?.allowanceId
@@ -364,6 +377,11 @@ export async function createWeb2Setup(
     insist(journal.pending !== "install" || action === "install" || action === "installation-status",
       "web2_installation_status_required", 409);
     let uncertainInstall = false;
+    // An ambiguous registration is settled only by a status read that finds
+    // it or by an explicit redeem. An empty status keeps the marker, so a
+    // reload or another tab cannot redeem on its own.
+    const ambiguousBefore = registrationAmbiguous();
+    let keepPending = false;
     busy = true;
     try {
       if (action === "resume-prepare") {
@@ -478,6 +496,19 @@ export async function createWeb2Setup(
           409,
         );
         journal.phase = "prepared";
+      } else if (action === "registration-status") {
+        // Status only: never redeems or tops up.
+        exact(body, []);
+        insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
+        journal.enrollment = await client.status(journal.prepared, journal.controllerSignature);
+        keepPending = ambiguousBefore && !hasRegistration();
+        if (!keepPending)
+          journal.phase =
+            journal.observation?.state === "running"
+              ? "running"
+              : journal.enrollment.operations.some((o) => o.kind === "registration" && o.state === "consumed")
+                ? "registered"
+                : "pending";
       } else if (
         action === "redeem" ||
         action === "topup" ||
@@ -609,6 +640,7 @@ export async function createWeb2Setup(
         await save();
         const reconcileFirstRegistration =
           action === "reconcile" &&
+          !ambiguousBefore &&
           journal.observation?.state === "running" &&
           journal.installationCommitment !== null &&
           !journal.enrollment?.operations.some((op) => op.kind === "registration");
@@ -746,6 +778,7 @@ export async function createWeb2Setup(
             observation.state === "running" ? "running" : "pending";
           if (
             observation.state === "running" &&
+            !ambiguousBefore &&
             !journal.enrollment?.operations.some(
               (op) => op.kind === "registration",
             )
@@ -769,7 +802,9 @@ export async function createWeb2Setup(
           }
         }
       } else insist(false, "unknown_web2_action", 404);
-      journal.pending = uncertainInstall ? "install" : null;
+      if (action === "reconcile" && ambiguousBefore && !hasRegistration()) keepPending = true;
+      journal.pending = uncertainInstall ? "install" : keepPending ? journal.pending : null;
+      if (keepPending) journal.phase = "unknown";
       journal.revision++;
       await save();
     } catch (error) {

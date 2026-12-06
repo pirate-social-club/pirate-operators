@@ -16,6 +16,7 @@ export type Web2Action =
   | "resume-prepare"
   | "authorize"
   | "redeem"
+  | "registration-status"
   | "reconcile"
   | "topup"
   | "publishing-prepare"
@@ -36,6 +37,7 @@ const actions: readonly string[] = [
   "resume-prepare",
   "authorize",
   "redeem",
+  "registration-status",
   "reconcile",
   "topup",
   "publishing-prepare",

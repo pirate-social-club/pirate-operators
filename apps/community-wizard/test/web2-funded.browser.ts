@@ -88,7 +88,30 @@ test("funded enrollment observes registration and top-up to completion without a
     await initiateWindow("Approve");
     await expect(heading("Install on this server")).toBeVisible();
     const before = f.broadcasts();
+    // Two redeem requests are lost before reaching the service. The runner
+    // keeps the attempt ambiguous; the page reads status only and stops.
+    // Reopening twice sends nothing; only Try again resumes the original
+    // authorized registration, and exactly one reaches the service.
+    f.loseRedeemBeforeDelivery(2);
+    const statusReads = () => posts("registration-status");
+    const unconfirmed = async (reads: number) => {
+      await expect.poll(statusReads).toBe(reads);
+      await expect(heading("Setup stopped")).toBeVisible();
+      await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Registration was not confirmed.");
+      expect(f.broadcasts()).toBe(before);
+      expect(f.redeemDeliveries()).toBe(0);
+      expect((await f.state()).registrationRetryRequired).toBe(true);
+    };
     await initiateWindow("Approve");
+    await unconfirmed(1);
+    await page.reload();
+    await unconfirmed(2);
+    await page.reload();
+    await unconfirmed(3);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await unconfirmed(4);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect.poll(() => f.redeemDeliveries()).toBe(1);
 
     // The installation redeems the registration; its confirmation is observed
     // on this page with read-only reconciles, never another broadcast.
