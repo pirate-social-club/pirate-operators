@@ -139,11 +139,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     caps: CommunityCapabilities | null;
     ready: boolean;
   } | null = null;
-  const navSession = crypto.randomUUID();
-  let navDepth = 0;
   interface PirateNavState {
     readonly version: 1;
-    readonly session: string;
+    readonly origin: string;
     readonly index: number;
     readonly canBackInApp: boolean;
   }
@@ -153,7 +151,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       raw &&
       typeof raw === "object" &&
       raw.version === 1 &&
-      raw.session === navSession &&
+      raw.origin === location.origin &&
       typeof raw.index === "number" &&
       typeof raw.canBackInApp === "boolean"
     )
@@ -168,7 +166,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         ...base,
         pirateNav: {
           version: 1,
-          session: navSession,
+          origin: location.origin,
           index,
           canBackInApp,
         } satisfies PirateNavState,
@@ -177,7 +175,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       location.href,
     );
   }
-  stampNavState(0, false);
+  const initialNav = readNavState();
+  let navDepth = initialNav ? initialNav.index : 0;
+  if (!initialNav) {
+    stampNavState(0, false);
+  }
   const danceAuthority = createDanceSessionOwner();
   const [danceRevision, setDanceRevision] = createSignal(0);
   const danceSession = {
@@ -296,7 +298,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const url = activityUrl(new URL(location.href), "study", song.postId);
     url.searchParams.delete("lesson");
     if (lessonId) url.searchParams.set("lesson", lessonId);
-    if (url.href !== location.href) history.pushState(null, "", url);
+    if (url.href !== location.href) {
+      navDepth += 1;
+      history.pushState(
+        {
+          pirateNav: {
+            version: 1,
+            origin: location.origin,
+            index: navDepth,
+            canBackInApp: true,
+          } satisfies PirateNavState,
+        },
+        "",
+        url,
+      );
+    }
     lastLocation = location.href;
     setSinging(null);
     setStudyLesson(lessonId);
@@ -308,7 +324,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     actionOwner.clear();
     pauseFeed();
     const url = activityUrl(new URL(location.href), "sing", song.postId);
-    if (url.href !== location.href) history.pushState(null, "", url);
+    if (url.href !== location.href) {
+      navDepth += 1;
+      history.pushState(
+        {
+          pirateNav: {
+            version: 1,
+            origin: location.origin,
+            index: navDepth,
+            canBackInApp: true,
+          } satisfies PirateNavState,
+        },
+        "",
+        url,
+      );
+    }
     lastLocation = location.href;
     setStudying(null);
     setStudyLesson(undefined);
@@ -322,7 +352,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setSinging(null);
     setStudyLesson(undefined);
     setRouteNotice("");
-    history.replaceState(null, "", withoutActivity(new URL(location.href)));
+    history.replaceState(
+      history.state,
+      "",
+      withoutActivity(new URL(location.href)),
+    );
     lastLocation = location.href;
     requestAnimationFrame(() =>
       document.getElementById("app-content")?.focus(),
@@ -455,6 +489,31 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   }
   function navigateInApp(href: string) {
     const target = fragmentNavigationHref(href, new URL(location.href));
+    const current = new URL(location.href);
+    const next = new URL(target, location.href);
+    if (
+      next.origin === current.origin &&
+      next.pathname === current.pathname &&
+      next.search === current.search
+    ) {
+      if (next.href !== current.href) {
+        navDepth += 1;
+        history.pushState(
+          {
+            pirateNav: {
+              version: 1,
+              origin: location.origin,
+              index: navDepth,
+              canBackInApp: true,
+            } satisfies PirateNavState,
+          },
+          "",
+          next,
+        );
+        syncLocation();
+      }
+      return;
+    }
     location.assign(target);
   }
   function backToCommunity() {

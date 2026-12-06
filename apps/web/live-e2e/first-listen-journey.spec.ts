@@ -110,7 +110,7 @@ async function startFirstListenServer(options: {
     if (p === "/api/public/community") {
       return json(res, 200, {
         communityId: options.communityIdOverride ?? COMMUNITY_ID,
-        name: "Jaz Leeuw",
+        name: "Harbor Sound",
         description: "Songs released by this community.",
         lang: "en",
         dir: "ltr",
@@ -276,7 +276,7 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
     // Cold load: Home feed must render BEFORE /api/capabilities resolves!
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
     await expect(
-      page.getByRole("heading", { name: "Jaz Leeuw", level: 1 }),
+      page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
     ).toBeVisible();
     await expect(page.locator("[data-community-post]")).toHaveCount(1);
 
@@ -554,6 +554,28 @@ test("real 200 capabilities with upload=false and publication=false hides Post o
       ),
     ).toBeVisible();
     await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
+
+    // Partial permissions (upload=true/publication=false and upload=false/publication=true) also fail closed
+    for (const [upload, publication] of [
+      [true, false],
+      [false, true],
+    ] as const) {
+      await page.unroute("**/api/capabilities");
+      await page.route("**/api/capabilities", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.upload = upload;
+        body.publication = publication;
+        await route.fulfill({ response, json: body });
+      });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByText(
+          "Song publishing is currently unavailable in this community.",
+        ),
+      ).toBeVisible();
+      await expect(page.locator('input[type="file"]')).toHaveCount(0);
+    }
   } finally {
     await srv.close();
   }
@@ -614,7 +636,7 @@ test("fallback /api/feed closes on mismatched /api/public/community identity, un
   try {
     await page.route("**/api/public/community", (route) =>
       route.fulfill({
-        json: { communityId: COMMUNITY_ID, name: "Jaz Leeuw" },
+        json: { communityId: COMMUNITY_ID, name: "Harbor Sound" },
       }),
     );
     await page.route("**/api/feed", (route) =>
@@ -670,6 +692,47 @@ test("song detail Back after external direct entry, in-app traversal, and browse
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(page.locator("[data-community-post]")).toHaveCount(1);
     expect(new URL(page.url()).origin).toBe(srv.origin);
+
+    // Repeat with an intermediate FULL RELOAD on #/songs before browser Back to the direct song
+    const reloadCtx = await page.context().browser()!.newContext({
+      viewport: { width: 390, height: 844 },
+    });
+    const reloadPage = await reloadCtx.newPage();
+    try {
+      await reloadPage.route("https://outside.invalid/", (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: "<h1>Previous site</h1>",
+        }),
+      );
+      await reloadPage.goto("https://outside.invalid/");
+      await reloadPage.goto(`${srv.origin}/#song-${POST_ID}`, {
+        waitUntil: "domcontentloaded",
+      });
+      await expect(
+        reloadPage.getByRole("heading", { name: LONG_TITLE, exact: true }),
+      ).toBeVisible();
+      await reloadPage.evaluate(() => {
+        location.hash = "#/songs";
+      });
+      await expect(
+        reloadPage.getByRole("heading", { name: "Your songs", exact: true }),
+      ).toBeVisible();
+      await reloadPage.reload({ waitUntil: "domcontentloaded" });
+      await expect(
+        reloadPage.getByRole("heading", { name: "Your songs", exact: true }),
+      ).toBeVisible();
+      await reloadPage.goBack();
+      await expect(
+        reloadPage.getByRole("heading", { name: LONG_TITLE, exact: true }),
+      ).toBeVisible();
+      await reloadPage.getByRole("button", { name: "Back", exact: true }).click();
+      await expect.poll(() => new URL(reloadPage.url()).hash).toBe("#/");
+      await expect(reloadPage.locator("[data-community-post]")).toHaveCount(1);
+      expect(new URL(reloadPage.url()).origin).toBe(srv.origin);
+    } finally {
+      await reloadCtx.close();
+    }
   } finally {
     await srv.close();
   }
