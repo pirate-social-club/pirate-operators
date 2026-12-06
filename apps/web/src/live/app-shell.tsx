@@ -86,6 +86,10 @@ export function CommunityAppShell(props: {
     !props.walletPage && (props.view === "home" || props.view === "publish")
       ? "home"
       : policy().activeItemId;
+  const mobileActive = () =>
+    !props.walletPage && (props.view === "home" || props.view === "publish")
+      ? ("home" as const)
+      : policy().mobileActiveItem;
   const desktop = createMediaQuery("(min-width: 768px)");
   createEffect(active, (_, previous) => {
     if (previous !== undefined) setMenuOpen(false);
@@ -306,7 +310,7 @@ export function CommunityAppShell(props: {
                     ? "hidden"
                     : "md:hidden"
                 }
-                activeItem={policy().mobileActiveItem}
+                activeItem={mobileActive()}
                 labels={{
                   home: "Home",
                   songs: "Your Songs",

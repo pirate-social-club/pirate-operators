@@ -1,11 +1,23 @@
 // Independently owned source copy. src/features/posts/song-player/song-player.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Adapter differences: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 // Central controls/captured identity: docs/archive/lanes/v1/v1-shell-player-controls-20261111.md.
-import { Show, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import {
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  untrack,
+} from "solid-js";
 import { Button, Type } from "../../design-system.ts";
 import { SongPlaybackControls } from "../player/playback-controls.tsx";
 import { mediaFacts, seekMedia } from "../player/media-state.ts";
 import { createPlaybackAccessCache } from "../player/access-cache.ts";
+import {
+  useSongPlayback,
+  type PersistentPlaybackTrack,
+  type SongPlaybackContextValue,
+} from "../player/playback-context.tsx";
 import type { SongPlaybackGrant } from "../playback-access.ts";
 
 type PlayerGrant = Omit<SongPlaybackGrant, "expires_at" | "renew_after"> & {
@@ -34,25 +46,148 @@ export interface SongPlayerProps {
   readonly compact?: boolean;
   /** Targeted private detail owns its grant for this mount only. */
   readonly cacheAccess?: boolean;
+  /** Optional CORS attribute for cross-origin anonymous media mirrors. */
+  readonly crossOrigin?: "anonymous" | "use-credentials";
 }
 /** Remount on actual post/access-port identity changes; stale mounts dispose. */
 export function SongPlayer(props: SongPlayerProps) {
+  const shared = useSongPlayback();
   const identity = createMemo(() => ({
     postId: props.postId,
     reader: props.readAccess,
     cache: props.cacheAccess,
+    crossOrigin: props.crossOrigin,
   }));
   return (
     <Show when={identity()} keyed>
-      {(scope) => (
-        <SongPlayerInstance
-          {...props}
-          postId={scope.postId}
-          readAccess={scope.reader}
-          cacheAccess={scope.cache}
-        />
-      )}
+      {(scope) =>
+        shared ? (
+          <SharedSongPlayerInstance
+            {...props}
+            playback={shared}
+            postId={scope.postId}
+            readAccess={scope.reader}
+            cacheAccess={scope.cache}
+            crossOrigin={scope.crossOrigin}
+          />
+        ) : (
+          <SongPlayerInstance
+            {...props}
+            postId={scope.postId}
+            readAccess={scope.reader}
+            cacheAccess={scope.cache}
+            crossOrigin={scope.crossOrigin}
+          />
+        )
+      }
     </Show>
+  );
+}
+function SharedSongPlayerInstance(
+  props: SongPlayerProps & { playback: SongPlaybackContextValue },
+) {
+  const postId = untrack(() => props.postId);
+  const reader = untrack(() => props.readAccess);
+  const cacheAccess = untrack(() => props.cacheAccess);
+  const crossOrigin = untrack(() => props.crossOrigin);
+  let slot: HTMLDivElement | undefined;
+  let attached: PersistentPlaybackTrack | null = null;
+
+  const active = createMemo(() => props.playback.match(postId, reader));
+  const buffering = createMemo(() => {
+    const track = active();
+    return track ? track.busy() || track.waiting() : false;
+  });
+
+  createEffect(
+    () => active(),
+    (track) => {
+      if (attached && attached !== track && slot) {
+        props.playback.park(attached, slot);
+        attached = null;
+      }
+      if (track && slot) {
+        props.playback.attach(track, slot);
+        attached = track;
+      }
+    },
+  );
+
+  onCleanup(() => {
+    if (attached && slot) {
+      props.playback.park(attached, slot);
+      attached = null;
+    }
+  });
+
+  const play = () => {
+    const existing = active();
+    if (existing) {
+      if (slot) props.playback.attach(existing, slot);
+      existing.play();
+      return;
+    }
+    const started = props.playback.activateAndPlay({
+      postId,
+      title: props.title,
+      reader,
+      cacheAccess,
+      now: props.now,
+      crossOrigin,
+      host: slot,
+    });
+    attached = started;
+  };
+
+  return (
+    <div
+      class={props.compact ? "w-full min-w-0" : "flex min-w-0 flex-col gap-2"}
+      data-song-player={postId}
+    >
+      <SongPlaybackControls
+        title={props.title}
+        playing={active()?.playing() ?? false}
+        buffering={buffering()}
+        position={active()?.position()}
+        duration={active()?.duration()}
+        canSeek={active()?.canSeek() ?? false}
+        onPlay={play}
+        onPause={() => active()?.pause()}
+        onSeek={(ms) => active()?.seek(ms)}
+      />
+      <div
+        ref={(el: HTMLDivElement) => {
+          slot = el;
+        }}
+        class="contents"
+      />
+      <Show when={!active()}>
+        <audio
+          hidden
+          aria-label={"Audio for " + props.title}
+          crossorigin={crossOrigin}
+          preload="none"
+        />
+      </Show>
+      <Show when={active()?.issue()}>
+        {(message) => (
+          <Type role="status" variant="caption">
+            {message()}
+          </Type>
+        )}
+      </Show>
+      <Show when={active()?.issue()}>
+        <Button
+          disabled={active()?.busy() ?? false}
+          onClick={() => active()?.retry()}
+          size="sm"
+          type="button"
+          variant="outline"
+        >
+          Retry playback
+        </Button>
+      </Show>
+    </div>
   );
 }
 function SongPlayerInstance(props: SongPlayerProps) {
@@ -265,6 +400,7 @@ function SongPlayerInstance(props: SongPlayerProps) {
       <audio
         hidden
         aria-label={"Audio for " + props.title}
+        crossorigin={props.crossOrigin}
         preload="metadata"
         ref={audio}
         src={grant()?.playback_url}

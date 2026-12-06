@@ -186,7 +186,11 @@ export function MobileFooterNav(props: MobileFooterNavProps) {
             type="button"
           >
             <Avatar
-              class="size-7 bg-card"
+              class={cn(
+                "size-7 bg-card",
+                active() === "profile" &&
+                  "ring-2 ring-foreground ring-offset-2 ring-offset-background",
+              )}
               fallback={props.avatarFallback ?? "Pirate User"}
               fallbackSeed={props.userAvatarSeed ?? undefined}
               size="sm"

@@ -79,7 +79,7 @@ export function createPostProjector(): (
 ) => CommunityPost[] {
   const projections = new WeakMap<
     object,
-    { post: CommunityPost; setJoin: (join: AuthorJoin) => void }
+    { post: CommunityPost; last: AuthorJoin; setJoin: (join: AuthorJoin) => void }
   >();
   return (feed, authors) => {
     const joinOf = authorJoinResolver(feed, authors);
@@ -87,11 +87,15 @@ export function createPostProjector(): (
       const join = joinOf(song.manifest.authorId);
       const cached = projections.get(song);
       if (cached) {
-        cached.setJoin(join);
+        if (!sameJoin(cached.last, join)) {
+          cached.last = join;
+          cached.setJoin(join);
+        }
         return cached.post;
       }
       const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
         equals: sameJoin,
+        ownedWrite: true,
       });
       const post: CommunityPost = {
         id: song.manifest.postId,
@@ -111,7 +115,7 @@ export function createPostProjector(): (
         },
         readPlayback: async () => publicPlaybackAccess(song.audioUrl),
       };
-      projections.set(song, { post, setJoin });
+      projections.set(song, { post, last: join, setJoin });
       return post;
     });
   };
@@ -124,6 +128,7 @@ export function songLibrary(input: {
   progress?: ShellIntegrations["songProgress"];
   currentUrl: URL;
   study: boolean;
+  karaoke?: boolean;
 }): {
   state: "ready" | "not-yet-available";
   active: LibrarySong[];
@@ -144,16 +149,22 @@ export function songLibrary(input: {
         Number.isSafeInteger(row.currentStreak) && row.currentStreak >= 0,
     ) &&
     input.feed.posts.every((song) => rows.has(song.manifest.postId));
+  const karaokeEnabled = input.karaoke !== false;
   const songs: LibrarySong[] = input.feed.posts.map((song) => ({
     id: song.manifest.postId,
     title: song.manifest.title,
+    songPath: `/#song-${song.manifest.postId}`,
     studyPath: input.study
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href
       : undefined,
-    karaokePath: activityUrl(input.currentUrl, "sing", song.manifest.postId)
-      .href,
+    karaokePath: karaokeEnabled
+      ? activityUrl(input.currentUrl, "sing", song.manifest.postId).href
+      : undefined,
     currentStreak: valid ? rows.get(song.manifest.postId) : undefined,
-    activities: input.study ? ["study", "karaoke"] : ["karaoke"],
+    activities: [
+      ...(input.study ? (["study"] as const) : []),
+      ...(karaokeEnabled ? (["karaoke"] as const) : []),
+    ],
   }));
   return {
     state: valid ? "ready" : "not-yet-available",

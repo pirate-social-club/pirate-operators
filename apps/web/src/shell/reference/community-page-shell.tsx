@@ -14,6 +14,7 @@ import {
   Card,
   CardContent,
   CommunityAvatar,
+  ErrorState,
   FlatTabBar,
   FlatTabButton,
   IconArrowLeft,
@@ -243,14 +244,18 @@ function CommunityBanner(props: {
         )}
       </Show>
       <div class="absolute inset-x-0 top-0 flex items-center justify-between px-3 pb-3 pt-[calc(env(safe-area-inset-top)+0.75rem)] md:p-5">
-        <IconButton
-          aria-label="Go back"
-          class="size-10 bg-background/75 text-foreground backdrop-blur-sm"
-          onClick={props.onBack}
-          variant="ghost"
-        >
-          <IconArrowLeft class="size-5" />
-        </IconButton>
+        <Show when={props.onBack} fallback={<div />}>
+          {(onBack) => (
+            <IconButton
+              aria-label="Go back"
+              class="size-10 bg-background/75 text-foreground backdrop-blur-sm"
+              onClick={() => onBack()()}
+              variant="ghost"
+            >
+              <IconArrowLeft class="size-5" />
+            </IconButton>
+          )}
+        </Show>
         <div class="flex items-center gap-2" data-community-banner-actions>
           {props.sortControl}
           {/* More is there for every viewer; its rows follow the viewer:
@@ -459,24 +464,45 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                 the title and counts are centered against it. */}
               <div class="flex min-w-0 items-center gap-3 md:gap-4">
                 <div class="shrink-0">
-                  {/* Initials are 0.85em of the disc's font size: 24px on a
-                    phone and 28px on desktop, both semibold. */}
-                  <CommunityAvatar
-                    avatarSrc={community().avatarSrc}
-                    class="size-20 border-0 text-[calc(24px/0.85)] md:size-24 md:text-[calc(28px/0.85)]"
-                    communityId={community().id ?? community().handle}
-                    displayName={community().name}
-                    size="lg"
-                  />
+                  <Show
+                    when={community().name.trim().length > 0}
+                    fallback={
+                      <div
+                        aria-hidden="true"
+                        class="size-20 animate-pulse rounded-full bg-muted md:size-24"
+                        data-community-avatar-loading
+                      />
+                    }
+                  >
+                    {/* Initials are 0.85em of the disc's font size: 24px on a
+                      phone and 28px on desktop, both semibold. */}
+                    <CommunityAvatar
+                      avatarSrc={community().avatarSrc}
+                      class="size-20 border-0 text-[calc(24px/0.85)] md:size-24 md:text-[calc(28px/0.85)]"
+                      communityId={community().id ?? community().handle}
+                      displayName={community().name}
+                      size="lg"
+                    />
+                  </Show>
                 </div>
                 <div class="min-w-0 flex-1">
-                  <Type
-                    as="h1"
-                    class="line-clamp-2 text-2xl md:text-3xl"
-                    variant="h1"
+                  <Show
+                    when={community().name.trim().length > 0}
+                    fallback={
+                      <div
+                        aria-hidden="true"
+                        class="h-8 w-40 animate-pulse rounded-md bg-muted md:h-9 md:w-52"
+                      />
+                    }
                   >
-                    {community().name}
-                  </Type>
+                    <Type
+                      as="h1"
+                      class="line-clamp-2 text-2xl md:text-3xl"
+                      variant="h1"
+                    >
+                      {community().name}
+                    </Type>
+                  </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
                     <Show when={community().handle}>
                       {(handle) => (
@@ -683,15 +709,20 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                           fallback={
                             <Card>
                               <CardContent class="p-6">
-                                <Type role="alert" variant="body">
-                                  Community posts are temporarily unavailable.
-                                </Type>
-                                <Button
-                                  variant="outline"
-                                  onClick={props.onRetry}
-                                >
-                                  Try again
-                                </Button>
+                                <ErrorState
+                                  error
+                                  title="Community posts are temporarily unavailable."
+                                  description="Check your connection or try again in a moment."
+                                  tone="retryable"
+                                  primaryAction={
+                                    props.onRetry
+                                      ? {
+                                          label: "Try again",
+                                          onClick: props.onRetry,
+                                        }
+                                      : undefined
+                                  }
+                                />
                               </CardContent>
                             </Card>
                           }

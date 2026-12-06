@@ -5,7 +5,6 @@ const leaderboardLibraryHref = (href: string) => href;
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { StreakCount } from "./streak-count.tsx";
 import {
-  Avatar,
   Button,
   Card,
   CardContent,
@@ -16,6 +15,7 @@ import {
   SheetDescription,
   IconFire,
   IconMicrophone,
+  IconMusicNote,
   IconPlaylist,
   Input,
   Type,
@@ -26,6 +26,7 @@ export interface LibrarySong {
   title: string;
   artist?: string;
   artwork?: string;
+  songPath?: string;
   studyPath?: string;
   karaokePath?: string;
   /** Supplied by the song library when its server-backed progress read is available. */
@@ -71,13 +72,25 @@ function SongCollection(props: {
               <Card>
                 <CardContent class="flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
                   <div class="flex min-w-0 flex-1 items-center gap-3">
-                    <Avatar
-                      fallback={song.title}
-                      src={song.artwork}
-                      class="rounded-lg"
-                    />
+                    <div class="grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted">
+                      <Show
+                        when={song.artwork}
+                        fallback={
+                          <IconMusicNote class="size-5 text-muted-foreground" />
+                        }
+                      >
+                        {(src) => (
+                          <img
+                            alt=""
+                            aria-hidden="true"
+                            class="size-full object-cover"
+                            src={src()}
+                          />
+                        )}
+                      </Show>
+                    </div>
                     <div class="min-w-0">
-                      <Type as="h3" variant="h4" class="truncate">
+                      <Type as="h3" variant="h4" class="line-clamp-2 break-words">
                         <Show when={song.leaderboardPath} fallback={song.title}>
                           <button
                             type="button"
@@ -120,27 +133,40 @@ function SongCollection(props: {
                     <StreakCount count={song.currentStreak!} />
                   </Show>
                   <div class="flex shrink-0 flex-wrap gap-2">
-                    <Button
-                      class="flex-1 sm:flex-none"
-                      disabled={!song.studyPath}
-                      leadingIcon={<IconPlaylist class="size-4" />}
-                      onClick={() =>
-                        song.studyPath && props.navigate(song.studyPath)
-                      }
-                    >
-                      Study
-                    </Button>
-                    <Button
-                      class="flex-1 sm:flex-none"
-                      variant="outline"
-                      disabled={!song.karaokePath}
-                      leadingIcon={<IconMicrophone class="size-4" />}
-                      onClick={() =>
-                        song.karaokePath && props.navigate(song.karaokePath)
-                      }
-                    >
-                      Karaoke
-                    </Button>
+                    <Show when={song.studyPath}>
+                      {(studyPath) => (
+                        <Button
+                          class="flex-1 sm:flex-none"
+                          leadingIcon={<IconPlaylist class="size-4" />}
+                          onClick={() => props.navigate(studyPath())}
+                        >
+                          Study
+                        </Button>
+                      )}
+                    </Show>
+                    <Show when={song.karaokePath}>
+                      {(karaokePath) => (
+                        <Button
+                          class="flex-1 sm:flex-none"
+                          variant={song.studyPath ? "outline" : "default"}
+                          leadingIcon={<IconMicrophone class="size-4" />}
+                          onClick={() => props.navigate(karaokePath())}
+                        >
+                          Karaoke
+                        </Button>
+                      )}
+                    </Show>
+                    <Show when={!song.studyPath && !song.karaokePath && song.songPath}>
+                      {(songPath) => (
+                        <Button
+                          class="flex-1 sm:flex-none"
+                          variant="secondary"
+                          onClick={() => props.navigate(songPath())}
+                        >
+                          Open song
+                        </Button>
+                      )}
+                    </Show>
                     <Show when={song.leaderboardPath}>
                       <Button
                         variant="ghost"
@@ -239,6 +265,18 @@ export function YourSongsPage(props: YourSongsPageProps) {
         .includes(query().trim().toLocaleLowerCase()),
     ),
   );
+  const hasLearningActions = () =>
+    (props.trending ?? []).some(
+      (song) => Boolean(song.studyPath || song.karaokePath),
+    );
+  const discoveryHeading = () =>
+    (props.trending?.length ?? 0) > 0 && !hasLearningActions()
+      ? "Community songs"
+      : "Songs to learn";
+  const discoverySubtitle = () =>
+    (props.trending?.length ?? 0) > 0 && !hasLearningActions()
+      ? "Songs released in this community."
+      : "Find something new to study or sing.";
   return (
     <main
       data-route-path="/songs"
@@ -261,8 +299,8 @@ export function YourSongsPage(props: YourSongsPageProps) {
         </Show>
         <Show when={props.state === "signed-out"}>
           <Card>
-            <CardContent class="space-y-4 p-6">
-              <Type>Sign in to see your songs.</Type>
+            <CardContent class="flex flex-col items-start gap-4 p-6">
+              <Type as="p">Sign in to see your songs.</Type>
               <Button onClick={props.onSignIn}>Sign in</Button>
             </CardContent>
           </Card>
@@ -354,10 +392,10 @@ export function YourSongsPage(props: YourSongsPageProps) {
         <section aria-labelledby="songs-to-learn-heading" class="space-y-4">
           <div>
             <Type as="h2" variant="h3" id="songs-to-learn-heading">
-              Songs to learn
+              {discoveryHeading()}
             </Type>
             <Type class="text-muted-foreground">
-              Find something new to study or sing.
+              {discoverySubtitle()}
             </Type>
           </div>
           <Show when={props.trendingState === "not-yet-available"}>
@@ -387,7 +425,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
               }
             >
               <SongCollection
-                label="Songs to learn"
+                label={discoveryHeading()}
                 songs={props.trending ?? []}
                 navigate={props.navigate}
               />

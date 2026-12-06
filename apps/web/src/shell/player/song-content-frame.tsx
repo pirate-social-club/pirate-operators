@@ -9,6 +9,7 @@ export function SongContentFrame(props: {
   artist?: string;
   titleHref?: string;
   nativeNavigation?: boolean;
+  detail?: boolean;
   children: JSX.Element;
 }) {
   return (
@@ -33,23 +34,46 @@ export function SongContentFrame(props: {
           <div class="col-start-2 row-start-1 min-w-0 self-center sm:self-end">
             <div class="min-w-0">
               <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0 leading-tight">
-                <Type
-                  as="span"
-                  class="max-w-full truncate font-semibold text-foreground sm:text-lg"
-                  variant="body-strong"
+                <Show
+                  when={props.detail}
+                  fallback={
+                    <Type
+                      as="span"
+                      class="line-clamp-2 max-w-full break-words font-semibold text-foreground sm:text-lg"
+                      variant="body-strong"
+                    >
+                      <Show when={props.titleHref} fallback={props.title}>
+                        {(href) => (
+                          <a
+                            href={href()}
+                            rel={props.nativeNavigation ? "external" : undefined}
+                            class="hover:underline after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                          >
+                            {props.title}
+                          </a>
+                        )}
+                      </Show>
+                    </Type>
+                  }
                 >
-                  <Show when={props.titleHref} fallback={props.title}>
-                    {(href) => (
-                      <a
-                        href={href()}
-                        rel={props.nativeNavigation ? "external" : undefined}
-                        class="hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        {props.title}
-                      </a>
-                    )}
-                  </Show>
-                </Type>
+                  <Type
+                    as="h1"
+                    class="max-w-full break-words leading-snug text-foreground"
+                    variant="h2"
+                  >
+                    <Show when={props.titleHref} fallback={props.title}>
+                      {(href) => (
+                        <a
+                          href={href()}
+                          rel={props.nativeNavigation ? "external" : undefined}
+                          class="hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          {props.title}
+                        </a>
+                      )}
+                    </Show>
+                  </Type>
+                </Show>
               </div>
               <Show when={props.artist}>
                 {(artist) => (
@@ -64,7 +88,7 @@ export function SongContentFrame(props: {
               </Show>
             </div>
           </div>
-          <div class="col-span-full row-start-2 sm:col-span-1 sm:col-start-2 sm:self-start">
+          <div class="relative z-10 col-span-full row-start-2 sm:col-span-1 sm:col-start-2 sm:self-start">
             {props.children}
           </div>
         </div>

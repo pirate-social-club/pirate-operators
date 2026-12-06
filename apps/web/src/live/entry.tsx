@@ -89,18 +89,22 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
   const [name, setName] = createSignal(""),
+    [description, setDescription] = createSignal(""),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
     [routeNotice, setRouteNotice] = createSignal(""),
     [boot, setBoot] = createSignal<CommunityClientConfig | null>(null),
     [session, setSession] = createSignal<CommunitySessionView | null>(null),
+    [sessionReady, setSessionReady] = createSignal(false),
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
+    [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
     [busy, setBusy] = createSignal(false),
+    [publicRefreshing, setPublicRefreshing] = createSignal(false),
     [learningActions, setLearningActions] =
       createSignal<LearningActions | null>(null),
     [singing, setSinging] = createSignal<{
@@ -127,6 +131,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   const actionOwner = createLearningActionOwner(setLearningActions);
   onCleanup(actionOwner.clear);
   let sessionRead = 0;
+  let bootGeneration = 0;
+  let capabilitiesRead = 0;
+  let hasInAppHistory = false;
   const danceAuthority = createDanceSessionOwner();
   const [danceRevision, setDanceRevision] = createSignal(0);
   const danceSession = {
@@ -147,7 +154,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       } : null)) setDanceRevision(value => value + 1);
     },
   );
-  onCleanup(() => { sessionRead++; danceAuthority.dispose(); });
+  onCleanup(() => { sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   const learningRoute = createMemo(() => {
     const study = studying(),
       sing = singing();
@@ -174,7 +181,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
-  const danceNavigation = () => boot() ? {
+  const danceAvailable = () => Boolean(capabilities()?.dance);
+  const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
       new URL(location.href), boot()!.communityId, { kind: "post", postId },
     ).href,
@@ -333,6 +341,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
     if (lastLocation === location.href) return;
+    hasInAppHistory = true;
     lastLocation = location.href;
     const wasMemberRoute = fragment() === "#/join";
     memberClosing = false;
@@ -394,6 +403,18 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     void run(signIn);
   }
+  function navigateInApp(href: string) {
+    const target = fragmentNavigationHref(href, new URL(location.href));
+    if (target !== location.href) hasInAppHistory = true;
+    location.assign(target);
+  }
+  function backToCommunity() {
+    if (hasInAppHistory && history.length > 1) {
+      history.back();
+      return;
+    }
+    navigateInApp("/#/");
+  }
   async function refreshSession() {
     const request = ++sessionRead;
     const before = session();
@@ -412,49 +433,157 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       invalidateDance();
       composerRuntime.invalidate();
       actionOwner.clear();
+      offersRequest++;
+      setRewardOffers(null);
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
+    setSessionReady(true);
     membership.sync();
+    const posts = feed();
+    if (!walletPage && posts && capabilitiesReady() && opening()) {
+      syncActivity(posts, capabilities());
+      setOpening(false);
+    }
+    if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
+    else if (!next) {
+      offersRequest++;
+      setRewardOffers(null);
+    }
   }
-  async function refresh() {
-    setBootPending(true);
+  interface PublicCommunityPayload {
+    readonly communityId?: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly posts?: CommunityFeed["posts"];
+  }
+  async function refreshCapabilities(gen: number) {
+    const request = ++capabilitiesRead;
     try {
-      await refreshSession();
-      const [config, community, caps, posts] = await Promise.all([
-        get<CommunityClientConfig>("/.well-known/pirate-client.json"),
-        get<{ name: string }>("/api/public/community"),
-        get<CommunityCapabilities>("/api/capabilities"),
-        get<CommunityFeed>("/api/feed"),
-      ]);
-      if (
-        config.schema !== "pirate.community-client-config/1" ||
-        config.canonicalOrigin !== location.origin ||
-        config.fixture === true
-      )
-        throw new Error(
-          "This is not the live community. Open its canonical address.",
-        );
-      if (boot()?.communityId !== config.communityId) {
-        invalidateDance();
-        setHistoryGeneration((value) => value + 1);
+      const caps = await get<CommunityCapabilities>("/api/capabilities");
+      if (request !== capabilitiesRead || gen !== bootGeneration) return;
+      if (caps.schema !== "pirate.community-capabilities/1") {
+        setCapabilities(null);
+        return;
       }
-      setBoot(config);
-      membership.sync();
-      setName(community.name);
-      document.title = `${community.name} · Pirate`;
       setCapabilities(caps);
-      setFeed(posts);
-      if (!walletPage) syncActivity(posts, caps);
-      // Reward offers are optional. Study must never wait for them.
+      membership.sync();
       if (session() && caps.rewards && !walletPage) void loadRewardOffers();
       else {
         offersRequest++;
         setRewardOffers(null);
       }
+    } catch {
+      if (request !== capabilitiesRead || gen !== bootGeneration) return;
+      // Unknown or failed capabilities fail closed without blocking public reads.
+      setCapabilities(null);
+      offersRequest++;
+      setRewardOffers(null);
     } finally {
-      setBootPending(false);
+      if (request === capabilitiesRead && gen === bootGeneration) {
+        setCapabilitiesReady(true);
+        const posts = feed();
+        if (!walletPage && posts && sessionReady() && opening()) {
+          syncActivity(posts, capabilities());
+          setOpening(false);
+        } else if (error()) {
+          setOpening(false);
+        }
+      }
+    }
+  }
+  async function loadPublicCommunity(gen: number) {
+    const [config, community] = await Promise.all([
+      get<CommunityClientConfig>("/.well-known/pirate-client.json"),
+      get<PublicCommunityPayload>("/api/public/community"),
+    ]);
+    if (
+      config.schema !== "pirate.community-client-config/1" ||
+      config.canonicalOrigin !== location.origin ||
+      config.fixture === true ||
+      typeof config.communityId !== "string" ||
+      !config.communityId
+    )
+      throw new Error(
+        "This is not the live community. Open its canonical address.",
+      );
+    let posts: CommunityFeed;
+    if (Array.isArray(community.posts)) {
+      if (community.communityId !== config.communityId)
+        throw new Error(
+          "This is not the live community. Open its canonical address.",
+        );
+      posts = {
+        schema: "pirate.community-feed/1",
+        communityId: config.communityId,
+        posts: community.posts,
+      };
+    } else {
+      const rawFeed = await get<CommunityFeed>("/api/feed");
+      if (
+        rawFeed.communityId !== undefined &&
+        rawFeed.communityId !== config.communityId
+      )
+        throw new Error("The published feed changed community.");
+      posts = {
+        schema: "pirate.community-feed/1",
+        communityId: config.communityId,
+        posts: rawFeed.posts,
+      };
+    }
+    if (gen !== bootGeneration) return;
+    if (boot()?.communityId && boot()!.communityId !== config.communityId) {
+      invalidateDance();
+      composerRuntime.invalidate();
+      actionOwner.clear();
+      offersRequest++;
+      setRewardOffers(null);
+      setCapabilities(null);
+      setCapabilitiesReady(false);
+      setHistoryGeneration((value) => value + 1);
+    }
+    setBoot(config);
+    membership.sync();
+    setName(community.name);
+    setDescription(
+      typeof community.description === "string" ? community.description : "",
+    );
+    document.title = `${community.name} · Pirate`;
+    setFeed(posts);
+    setError(false);
+    if (!walletPage) {
+      const requested = activityRoute(new URL(location.href));
+      if (requested.kind === "none" || (capabilitiesReady() && sessionReady())) {
+        syncActivity(posts, capabilities());
+        setOpening(false);
+      }
+    }
+  }
+  async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
+    const gen = ++bootGeneration;
+    setBootPending(true);
+    setPublicRefreshing(true);
+    setError(false);
+    const sessionTask = refreshSession();
+    void refreshCapabilities(gen);
+    try {
+      await loadPublicCommunity(gen);
+      if (gen === bootGeneration && options.clearStatusOnSuccess) setStatus("");
+    } catch (failure) {
+      if (gen === bootGeneration) {
+        setError(true);
+        setStatus(
+          failure instanceof Error
+            ? failure.message
+            : "The community is temporarily unavailable. Please try again.",
+        );
+        setOpening(false);
+      }
+    } finally {
+      if (gen === bootGeneration) setBootPending(false);
+      await sessionTask;
+      if (gen === bootGeneration) setPublicRefreshing(false);
     }
   }
   let offersRequest = 0;
@@ -544,14 +673,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
-  void run(async () => {
-    try {
-      await refresh();
-    } finally {
-      setOpening(false);
-    }
-    setStatus("");
-  });
+  // Initial boot does not hold the user-action busy flag so startup never spins Post.
+  void refresh({ clearStatusOnSuccess: true });
   const profileIntegration = createCommunityProfileIntegration({
     communityId: () => boot()?.communityId ?? "",
     identity: () =>
@@ -563,6 +686,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           }
         : null,
     ready: () => !walletPage && !!boot() && !settling(),
+    skipAnonymousOwnerRead: true,
   });
   const historySession = () => {
     const current = settling() ? null : session(),
@@ -643,13 +767,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     };
   };
   const composerBootstrapFailed = () =>
-    !bootPending() && error() && (!boot() || !capabilities() || !feed());
+    !bootPending() && error() && (!boot() || !feed());
   // One application Solid owner. No route/renderer/getter constructs a scope.
   const composerRuntime = createCommunityComposerScope({
     current: composerContext,
     loading: () =>
       settling() ||
       bootPending() ||
+      (!error() && !sessionReady()) ||
+      (!error() && !capabilitiesReady()) ||
       (!error() &&
         session() !== null &&
         Boolean(boot()) &&
@@ -903,7 +1029,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         route={dancing()}
         session={danceSession}
         capability={selectedDanceCapability(capabilities(), boot()?.communityId ?? "")}
-        loading={!boot() || !capabilities()}
+        loading={!boot() || !capabilitiesReady()}
         onBack={closeDance}
         onSignIn={() => void run(signIn)}
         onReview={review => openDance({ kind: "review", reviewId: review.reviewId })}
@@ -973,13 +1099,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         <Show when={error() && feed()}>
           <Button
             variant="outline"
-            disabled={busy()}
-            onClick={() =>
-              void run(async () => {
-                await refresh();
-                setStatus("");
-              })
-            }
+            disabled={publicRefreshing() || busy()}
+            onClick={() => void refresh({ clearStatusOnSuccess: true })}
           >
             Try again
           </Button>
@@ -1034,6 +1155,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               view={view()}
               hash={fragment()}
               name={name()}
+              description={description()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
@@ -1041,7 +1163,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               busy={busy()}
               error={error()}
               study={capabilities()?.study === true}
-              publisher={session()?.publisher === true}
+              karaoke={capabilities() !== null && capabilities()?.membership !== false}
+              publisher={capabilities() !== null && session()?.publisher === true}
               canSignIn={capabilities()?.signIn === true}
               rewards={capabilities()?.rewards === true}
               offers={rewardOffers()}
@@ -1053,11 +1176,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 communityMembership: shellMembership(),
               }}
               context={featureContext}
-              onNavigate={(href) =>
-                location.assign(
-                  fragmentNavigationHref(href, new URL(location.href)),
-                )
-              }
+              onBack={backToCommunity}
+              onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
               onSignIn={() => void run(signIn)}
               onSignOut={() =>
@@ -1068,6 +1188,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   joinIntent++; membership.clear();
                   invalidateDance();
                   composerRuntime.invalidate();
+                  offersRequest++;
+                  setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
@@ -1075,7 +1197,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   setStatus("Signed out.");
                 })
               }
-              onRefresh={() => void run(refresh)}
+              onRefresh={() => void refresh({ clearStatusOnSuccess: true })}
               onDownload={
                 learningActions()
                   ? () =>
@@ -1091,7 +1213,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               pendingSongs={() => (
                 <CommunityPendingSongs
                   scope={composerRuntime}
-                  onOpenStatus={() => location.assign("/#/publish")}
+                  onOpenStatus={() => navigateInApp("/#/publish")}
                 />
               )}
               pendingSongCount={composerRuntime.count()}
@@ -1105,17 +1227,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                           message:
                             status() ||
                             "The community is temporarily unavailable. Please try again.",
-                          retrying: busy(),
-                          onRetry: () =>
-                            void run(async () => {
-                              setStatus("");
-                              await refresh();
-                            }),
+                          retrying: publicRefreshing() || bootPending(),
+                          onRetry: () => {
+                            setStatus("");
+                            void refresh({ clearStatusOnSuccess: true });
+                          },
                         }
                       : null
                   }
                   onOpenChange={(open) => {
-                    if (!open) location.assign("/#/");
+                    if (!open) navigateInApp("/#/");
                   }}
                 />
               )}
