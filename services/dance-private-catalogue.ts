@@ -510,7 +510,19 @@ export function createDancePrivateCatalogue(input: {
       title: published.title,
     };
   }
+  const policyHash = hashJson(policy);
+  async function hostReady() {
+    try {
+      const fences = await context();
+      await store.assert(fences);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return {
+    policyHash,
+    hostReady,
     select,
     current,
     mediaAccess,

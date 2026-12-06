@@ -14,6 +14,8 @@ export function DancePageMount(props: {
   session: DanceSessionProducer;
   capability: CommunityDanceCapability | null;
   loading: boolean;
+  resolveSongPostId?(songKey: string): string | null;
+  onCreateDance?(postId: string): void;
   onBack(): void;
   onSignIn(): void;
   onReview(review: DanceReview): void;
@@ -71,6 +73,8 @@ export function DancePageMount(props: {
           route={owner.route}
           maximumBytes={owner.maximumBytes}
           profile={owner.profile}
+          resolveSongPostId={props.resolveSongPostId}
+          onCreateDance={props.onCreateDance ? postId => { if (owns()) props.onCreateDance!(postId); } : undefined}
           onBack={() => { if (owns()) props.onBack(); }}
           onSignIn={() => { if (owns()) props.onSignIn(); }}
           onReview={review => {

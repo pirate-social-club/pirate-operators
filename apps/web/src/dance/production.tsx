@@ -114,6 +114,9 @@ export function DanceProductionPage(props: {
   producer: ReturnType<typeof createProductionDanceProducer>;
   communityId: string;
   route: DanceProductionRoute;
+  fetcher?: typeof fetch;
+  resolveSongPostId?(songKey: string): string | null;
+  onCreateDance?(postId: string): void;
   onBack(): void;
   onSignIn(): void;
   onReview(review: DanceReview): void;
@@ -153,11 +156,64 @@ export function DanceProductionPage(props: {
     });
   });
   onCleanup(() => { unsubscribe(); request.abort(); clear(); });
-  if (route.kind === "song" || route.kind === "post") return <Show when={songKey()}
-    fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>}>
-    <DanceSongPage communityId={props.communityId} songKey={songKey()}
-    account={props.producer.account} catalogue={props.producer.catalogue} playback={props.producer.playback}
-    source={props.producer.source} onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
+  if (route.kind === "song" || route.kind === "post") {
+    const postIdForSong = () =>
+      route.kind === "post"
+        ? route.postId
+        : songKey()
+          ? (props.resolveSongPostId?.(songKey()) ?? null)
+          : null;
+    const canCreateDance = async (key: string, signal: AbortSignal) => {
+      const postId = postIdForSong();
+      if (!postId || !props.onCreateDance) return false;
+      const send = props.fetcher ?? fetch;
+      const factsRes = await send(
+        `/api/media/songs/${encodeURIComponent(postId)}`,
+        { signal },
+      );
+      if (!factsRes.ok) return false;
+      const facts = (await factsRes.json()) as {
+        version?: string;
+        communityId?: string;
+        postId?: string;
+        songKey?: string;
+        songRevision?: number;
+        durationSamples?: number;
+        allowsDerivatives?: boolean;
+      };
+      if (
+        facts.version !== "pirate.community-video-song-facts/1" ||
+        facts.communityId !== props.communityId ||
+        facts.postId !== postId ||
+        facts.songKey !== key ||
+        !Number.isSafeInteger(facts.songRevision) ||
+        !Number.isSafeInteger(facts.durationSamples) ||
+        facts.durationSamples! < 6 * 48_000 ||
+        facts.allowsDerivatives === false
+      )
+        return false;
+      const capRes = await send(
+        `/api/media/capability?songKey=${encodeURIComponent(key)}&songRevision=${facts.songRevision}`,
+        { signal },
+      );
+      if (!capRes.ok) return false;
+      const cap = (await capRes.json()) as {
+        publicPosting?: { allowed?: boolean };
+      };
+      return cap.publicPosting?.allowed === true;
+    };
+    return <Show when={songKey()}
+      fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>}>
+      <DanceSongPage communityId={props.communityId} songKey={songKey()}
+      account={props.producer.account} catalogue={props.producer.catalogue} playback={props.producer.playback}
+      source={props.producer.source}
+      canCreateDance={props.onCreateDance ? canCreateDance : undefined}
+      onCreateDance={props.onCreateDance ? () => {
+        const postId = postIdForSong();
+        if (postId) props.onCreateDance!(postId);
+      } : undefined}
+      onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
+  }
   return <Show when={loaded()} fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>} keyed>
     {value => route.kind === "result" ? <DanceResultPage source={value.source} reviewId={route.reviewId}
       onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
@@ -175,6 +231,8 @@ export function DanceProductionMount(props: {
   route: DanceProductionRoute | null;
   maximumBytes: number;
   profile?: "private-v2";
+  resolveSongPostId?(songKey: string): string | null;
+  onCreateDance?(postId: string): void;
   onBack(): void;
   onSignIn(): void;
   onReview(review: DanceReview): void;
@@ -193,6 +251,7 @@ export function DanceProductionMount(props: {
     const producer = createProductionDanceProducer({ session: props.session, maximumBytes: owner.maximumBytes, profile: owner.profile });
     onCleanup(producer.dispose);
     return <DanceProductionPage producer={producer} communityId={owner.communityId} route={owner.route}
+      resolveSongPostId={props.resolveSongPostId} onCreateDance={props.onCreateDance}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
       onManage={props.onManage} onAccessLost={props.onAccessLost} />;
   }}</Show>;

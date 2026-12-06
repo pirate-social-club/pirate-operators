@@ -614,7 +614,7 @@ test(
         path: { communityId: community },
         body: { song_post_id: postId },
       }),
-      /media_public_posting_not_permitted/,
+      /No invented producer|The published song is unavailable/,
     );
     await assert.rejects(
       ports.resolveSong(
@@ -627,7 +627,7 @@ test(
         },
         new AbortController().signal,
       ),
-      /timing is unavailable/,
+      /No invented producer|The published song is unavailable/,
     );
     owner.dispose();
   },

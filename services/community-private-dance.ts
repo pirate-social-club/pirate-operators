@@ -1,4 +1,5 @@
 import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
+import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { DanceSource3Bindings as Source3 } from "./dance-source3-bindings.ts";
@@ -33,7 +34,8 @@ import { DanceReviewService } from "./dance-review.ts";
 import type { DanceSelectedCatalogue } from "./dance-production.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
 import type { MediaIntent } from "../packages/community-media/contracts.ts";
-import { readMediaBody } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
+import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 
 export type PrivateMediaJob = {
   kind: "community-media/1";
@@ -54,6 +56,7 @@ export class CommunityPrivateDance {
   readonly catalogue?: DanceSelectedCatalogue;
   readonly source3?: DanceSource3Bindings;
   readonly current?: () => Promise<void>;
+  readonly hasPublicPosting: boolean;
   constructor(input: {
     db: D1Database;
     bucket: R2Bucket;
@@ -67,8 +70,12 @@ export class CommunityPrivateDance {
     current?: () => Promise<void>;
     active: CommunityMediaPorts["active"];
     song: CommunityMediaPorts["song"];
+    songByPostId?: CommunityMediaPorts["songByPostId"];
     reservation: NonNullable<CommunityMediaPorts["privateReservation"]>;
     preview(actor: MediaActor, media: MediaRecord): Promise<boolean>;
+    /** Protected Root-composed public-video selection; absent input stays undecided. */
+    publicPosting?: CommunityMediaPorts["publicPosting"];
+    onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
     now?: () => number;
   }) {
@@ -79,6 +86,7 @@ export class CommunityPrivateDance {
     this.catalogue = input.catalogue;
     this.source3 = input.source3;
     this.current = input.current;
+    this.hasPublicPosting = input.publicPosting !== undefined;
     const store = new DanceStore(input.db);
     const denied = (error: unknown) =>
       error instanceof CommunityError &&
@@ -89,6 +97,7 @@ export class CommunityPrivateDance {
       now: input.now ?? Date.now,
       active: input.active,
       song: input.song,
+      songByPostId: input.songByPostId,
       async privateReservation(actor, intent, song) {
         const fence = await input.reservation(actor, intent, song);
         insist(
@@ -101,8 +110,9 @@ export class CommunityPrivateDance {
         );
         return fence;
       },
-      publicPosting: async () => PUBLIC_POSTING_UNDECIDED,
+      publicPosting: input.publicPosting ?? (async () => PUBLIC_POSTING_UNDECIDED),
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
+      onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),
       enqueue: (mediaId) =>
         input.enqueue({
@@ -156,18 +166,28 @@ export class CommunityPrivateDance {
             : await accountSession(r, this.db, context);
           const actor = { accountId: session.account_id };
           if (this.source3) {
-            insist(r.headers.get("x-dance-account") === actor.accountId,
-              "dance_account_changed", 409);
-            if (r.method === "POST" && new URL(r.url).pathname === "/api/media") {
+            const expectedAccount = r.headers.get("x-dance-account");
+            if (expectedAccount !== null)
+              insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
+            const pathname = new URL(r.url).pathname;
+            if (r.method === "POST" && pathname === "/api/media") {
               const bytes = await readMediaBody(r.clone(), 8192);
               let intent: MediaIntent;
               try { intent = JSON.parse(new TextDecoder().decode(bytes)); }
               catch { throw new CommunityError("invalid_media_intent"); }
               insist(intent && typeof intent === "object", "invalid_media_intent");
               if (intent.purpose === "private-review") {
+                insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
                 const id = r.headers.get("x-dance-capture-id"), hash = r.headers.get("x-dance-capture-hash");
                 insist(id && hash, "dance_source3_capture_witness_missing", 403);
                 await this.source3.bindIntent(actor, id, hash, intent);
+              }
+            } else {
+              const recordMatch = /^\/api\/media\/([a-f0-9-]{36})(?:\/|$)/.exec(pathname);
+              if (recordMatch) {
+                const existing = await this.media.ports.repository.get(recordMatch[1]!).catch(() => null);
+                if (existing?.purpose === "private-review")
+                  insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
               }
             }
           }
@@ -224,16 +244,66 @@ export class CommunityPrivateDance {
         .run();
     }
   }
+
+  async danceCapability(): Promise<CommunityDanceCapability | null> {
+    await this.current?.();
+    if (this.privateV2) {
+      if (!(await this.privateV2.hostReady())) return null;
+      return {
+        version: "pirate.dance-capability/2",
+        communityId: this.communityId,
+        captureProfile: "private-v2",
+        media: {
+          version: "pirate.community-media/1",
+          purpose: "private-review",
+          policyVersion: "pirate.dance-private/1",
+          maximumBytes: MAX_MEDIA_BYTES,
+        },
+      };
+    }
+    if (this.catalogue) {
+      const host = await this.db
+        .prepare("SELECT 1 AS ready FROM dance_host_context WHERE community_id=?")
+        .bind(this.communityId)
+        .first<{ ready: number }>();
+      if (!host) return null;
+      return {
+        version: "pirate.dance-capability/1",
+        communityId: this.communityId,
+        media: {
+          version: "pirate.community-media/1",
+          purpose: "private-review",
+          policyVersion: "pirate.dance-private/1",
+          maximumBytes: MAX_MEDIA_BYTES,
+        },
+      };
+    }
+    return null;
+  }
 }
 
 /** Explicit fresh private profile. Same media service, tables, queue protocol,
  * processor and R2 objects; no V4 placeholder or second recorder pipeline. */
 export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;config:CommunityConfig;reads:PublicReadPorts;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;renderer:Pick<Fetcher,"fetch">;
-  enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
+  song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
+  publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
+  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
+  const capturedConfig=structuredClone(input.config);
   const catalogue=createDancePrivateCatalogue(input);
-  const source3=new Source3({db:input.db,communityId:input.config.communityId,privateV2:{current:(actor,capture)=>catalogue.mediaAccess(actor,capture)}});
-  return new CommunityPrivateDance({db:input.db,bucket:input.bucket,communityId:input.config.communityId,renderer:input.renderer,
-    privateV2:catalogue,source3,active:actor=>catalogue.active(actor),song:(key,revision)=>catalogue.publishedSong(key,revision),
-    reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),enqueue:input.enqueue,now:input.now});
+  const source3=new Source3({db:input.db,communityId:capturedConfig.communityId,privateV2:{current:(actor,capture)=>catalogue.mediaAccess(actor,capture)}});
+  return new CommunityPrivateDance({db:input.db,bucket:input.bucket,communityId:capturedConfig.communityId,renderer:input.renderer,
+    privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
+    song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
+    reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
+    publicPosting:input.publicPosting,
+    onRoutineReady:async media=>{
+      await input.current?.();
+      await projectReadyMediaRoutineSelection({
+        db:input.db,config:capturedConfig,reads:input.reads,
+        currentConfiguration:input.currentConfiguration ?? (async ()=>structuredClone(capturedConfig)),
+        mediaId:media.id,
+      });
+    },
+    enqueue:input.enqueue,now:input.now});
 }

@@ -1,6 +1,7 @@
 /** Community media v1. All times are integer Unix milliseconds. */
 export const MEDIA_VERSION = "pirate.community-media/1" as const;
 export type MediaPurpose = "public-feed" | "private-review";
+export type MediaDanceIntent = "none" | "new_choreography";
 export type MediaState =
   | "uploading"
   | "receiving"
@@ -22,7 +23,42 @@ export interface PublishedMediaSong {
   /** Server-probed canonical sample count at 48 kHz. */
   durationSamples: number;
   title: string;
+  /** Catalog derivative-use permission; false blocks derivative video posts. */
+  allowsDerivatives?: boolean;
 }
+export interface CanonicalVideoSongFacts extends PublishedMediaSong {
+  version: "pirate.community-video-song-facts/1";
+  postId: string;
+  postRevision: number;
+  audioRevision: number;
+}
+export interface MediaIntervalPreflightInput {
+  clip_start_samples: number;
+  clip_duration_samples: number;
+}
+export type MediaIntervalPreflightResult = {
+  readonly state: "ready";
+  readonly song_post_id: string;
+  readonly audio_revision: number;
+  readonly canonical_duration_samples: number;
+  readonly interval_policy: {
+    readonly min_clip_duration_samples: number;
+    readonly max_clip_duration_samples: number;
+    readonly policy_revision: 1;
+    readonly sample_rate_hz: 48000;
+  };
+  readonly interval:
+    | null
+    | { readonly accepted: true }
+    | {
+        readonly accepted: false;
+        readonly reason:
+          | "invalid_interval"
+          | "interval_too_short"
+          | "interval_too_long"
+          | "canonical_song_interval_uncovered";
+      };
+};
 export interface MediaBinding {
   communityId: string;
   accountId: string;
@@ -33,6 +69,7 @@ export interface MediaBinding {
   startSample: number;
   durationSamples: number;
   mediaPolicyVersion: string;
+  danceIntent?: MediaDanceIntent;
 }
 export interface MediaDurationPolicy {
   version: string;
@@ -49,6 +86,7 @@ export interface MediaIntent {
   durationSamples: number;
   purpose: MediaPurpose;
   publicConsent: boolean;
+  danceIntent?: MediaDanceIntent;
 }
 export interface RenditionFacts {
   sha256: string;

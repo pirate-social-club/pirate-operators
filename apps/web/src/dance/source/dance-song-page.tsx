@@ -52,6 +52,11 @@ export interface DanceSongPageProps {
     current: () => DanceScope | null,
   ) => DanceSourcePorts;
   readonly recorder?: typeof createDanceRecorder;
+  readonly canCreateDance?: (
+    songKey: string,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  readonly onCreateDance?: () => void;
   readonly onBack: () => void;
   readonly onSignIn: () => void;
   readonly onReview?: (review: DanceReview) => void;
@@ -59,6 +64,7 @@ export interface DanceSongPageProps {
 type Ready = {
   account: DanceAccount;
   choices: readonly DanceReferenceChoice[];
+  canCreate: boolean;
   consent: DanceConsentPolicy;
   owner: boolean;
   cursor: string | null;
@@ -138,10 +144,15 @@ export function DanceSongPage(props: DanceSongPageProps) {
       }
       if (!account.accountId || !account.sessionKey || !account.profileLabel)
         throw Error("dance_owner_account_required");
-      const options = await props.catalogue.options(
-        { communityId: community, songKey: song, accountId: account.accountId },
-        pending.signal,
-      );
+      const [options, canCreate] = await Promise.all([
+        props.catalogue.options(
+          { communityId: community, songKey: song, accountId: account.accountId },
+          pending.signal,
+        ),
+        props.canCreateDance && props.onCreateDance
+          ? props.canCreateDance(song, pending.signal).catch(() => false)
+          : Promise.resolve(false),
+      ]);
       if (!owns()) return;
       const fresh = props.account.current();
       if (
@@ -165,6 +176,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
       setValue({
         account,
         choices: options.choices,
+        canCreate: Boolean(canCreate),
         consent: options.consent,
         owner: options.owner,
         cursor: options.cursor,
@@ -415,7 +427,10 @@ export function DanceSongPage(props: DanceSongPageProps) {
           <>
             <Show when={!recording()}>
               <Show
-                when={shown.choices.length > 0}
+                when={
+                  shown.choices.length > 0 ||
+                  (shown.canCreate && !!props.onCreateDance && postingAllowed())
+                }
                 fallback={<p>No dances are available for this song yet.</p>}
               >
                 <div
@@ -423,6 +438,23 @@ export function DanceSongPage(props: DanceSongPageProps) {
                   role="group"
                   aria-label="Dances for this song"
                 >
+                  <Show
+                    when={
+                      shown.canCreate &&
+                      !!props.onCreateDance &&
+                      postingAllowed()
+                    }
+                  >
+                    <button
+                      type="button"
+                      class="relative flex aspect-[177/300] items-center justify-center overflow-hidden rounded-lg border border-border bg-card p-3 text-center text-sm font-medium text-foreground"
+                      onClick={() => props.onCreateDance?.()}
+                      aria-label="New dance"
+                      data-dance-new
+                    >
+                      New dance
+                    </button>
+                  </Show>
                   <For each={shown.choices}>
                     {(target, index) => (
                       <button
@@ -446,6 +478,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
                     )}
                   </For>
                 </div>
+                <Show when={shown.choices.length === 0}>
+                  <p>No dances are available for this song yet.</p>
+                </Show>
               </Show>
               <Show when={shown.cursor}>
                 <Button
