@@ -18,6 +18,8 @@ import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare
 import {
   createPublicClient,
   createWalletClient,
+  encodeAbiParameters,
+  encodeErrorResult,
   http,
   keccak256,
   type Abi,
@@ -59,6 +61,11 @@ import {
 import { createHostedEnrollmentService } from "../../services/hosted-community-enrollment.ts";
 import { createHostedFundingService } from "../../services/hosted-community-funding.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
+import {
+  installationReadbackMessage,
+  installationReadbackTypedData,
+} from "../../packages/community/web2-installation-readback.ts";
+import { installationPlanCommitmentTypedData } from "../../packages/community/web2-installation-commitment.ts";
 
 const fixtureAccounts = Array.from({ length: 6 }, (_, i) =>
   privateKeyToAccount(`0x${(i + 1).toString(16).padStart(64, "0")}`),
@@ -73,6 +80,8 @@ function compile() {
   const files = [
     "contracts/community/CommunityDirectoryV3.sol",
     "contracts/community/PublicationReference.sol",
+    "contracts/community/CommunityPostsV1.sol",
+    "contracts/interfaces/community/ICommunityPostsV1.sol",
     "contracts/interfaces/community/ICommunityDirectoryV1.sol",
     "contracts/interfaces/community/ICommunityDirectoryV3.sol",
     "contracts/test/MockAccount.sol",
@@ -140,7 +149,30 @@ function compile() {
   );
   return artifacts;
 }
-export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean } = {}) {
+export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: {
+  packaged?: boolean;
+  chainId?: 31337 | 6343;
+  lowFeeQuote?: boolean;
+  ens?: {
+    universalResolver?: Address;
+    universalResolution?: { contenthash: Hex; resolver: Address };
+    universalOffchainLookup?: { gatewayUrl: string };
+    registry?: Address;
+    chainId?: number;
+    assignmentTrust: { keyId: string; spki: string };
+    maxAssignmentAgeSeconds?: number;
+    maxBlockAgeSeconds?: number;
+    resolver?: Address;
+    contenthash: Hex;
+    supported?: boolean;
+  };
+} = {}) {
+  const chainId = options.chainId ?? 31337,
+    // Explicit compatible fees keep the chain's real EIP-1559 validation active
+    // under the opt-in low-fee quote; viem's oracle-derived tip would exceed the
+    // low base fee cap. Unset otherwise so default consumers are unchanged.
+    adminFees = options.lowFeeQuote ? { maxFeePerGas: 30000000n, maxPriorityFeePerGas: 1000000n } : {},
+    fixtureChain = { ...foundry, id: chainId };
   const compiled = compile(),
     portReservation = createServer();
   portReservation.listen(0, "127.0.0.1");
@@ -157,11 +189,20 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       "--port",
       String(port),
       "--chain-id",
-      "31337",
+      String(chainId),
       "--timestamp",
-      String(options.packaged ? Math.floor(Date.now() / 1000) - 30 : 1800000000),
+      String(options.packaged || chainId === 6343 ? Math.floor(Date.now() / 1000) - 30 : 1800000000),
       "--slots-in-an-epoch",
       "1",
+      "--max-persisted-states",
+      "10000",
+      // Opt-in low-fee quote for packaged publication rehearsal: the signed
+      // runtime caps gasPrice at 30,000,000 wei and anvil's default 1 gwei min
+      // priority floor alone exceeds that. Off by default; other consumers keep
+      // the prior fee market. Matches web2-first-song-chain.ts when enabled.
+      ...(options.lowFeeQuote
+        ? ["--block-base-fee-per-gas", "1000000", "--gas-price", "1000000", "--disable-min-priority-fee"]
+        : []),
       "--silent",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -186,7 +227,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     };
   const local = createPublicClient({
     transport: http(url, { retryCount: 0 }),
-    chain: foundry,
+    chain: fixtureChain,
   });
   const journal = options.packaged ? await mkdtemp(join(tmpdir(), "hosted-worker-journal-")) : undefined;
   const mf = new Miniflare({
@@ -197,15 +238,30 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     ...(journal ? { d1Persist: journal } : {}),
   });
   const pins = new Map<string, Uint8Array>(),
+    installations = new Map<string, { config: Web2CommunityConfig; publisherAccount: (typeof fixtureAccounts)[number] }>(),
     state = {
       dropSend: 0,
       dropBeforeSend: 0,
       sendCount: 0,
-      clock: options.packaged ? Math.floor(Date.now() / 1000) : 1800000030,
+      clock: options.packaged || chainId === 6343 ? Math.floor(Date.now() / 1000) : 1800000030,
       invalidPin: false,
       redirectPin: false,
+      installationStatus: 200,
+      installationMismatch: false,
+      installationProofInvalid: false,
+      readInstallation: undefined as typeof fetch | undefined,
+      registrarSignatures: 0,
+      funderSignatures: 0,
       failRpc: false,
       beforeSend: undefined as (() => Promise<void>) | undefined,
+      ensCalls: [] as string[],
+      ensCallDetails: [] as Array<{ to: string; data: Hex; blockTag?: unknown }>,
+      ensResolver: options.ens?.resolver ?? ("0x000000000000000000000000000000000000beef" as Address),
+      ensContenthash: options.ens?.contenthash ?? "0x" as Hex,
+      ensSupported: options.ens?.supported ?? true,
+      ensUniversal: options.ens?.universalResolution ?? null,
+      ensUniversalOffchainLookup: options.ens?.universalOffchainLookup ?? null,
+      ensFail: false,
     };
   // A real HTTP transport proxy may lose a response only after the actual RPC
   // processed it. It does not fabricate chain methods or successful receipts.
@@ -225,7 +281,78 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       return;
     }
     const body = Buffer.concat(chunks),
-      parsed = JSON.parse(body.toString()) as { method?: string };
+      parsed = JSON.parse(body.toString()) as { method?: string; params?: unknown[]; id?: unknown };
+    if (req.url === "/ens-rpc") {
+      const reply = (result: unknown) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, result }));
+      };
+      state.ensCalls.push(String(parsed.method));
+      if (state.ensFail) {
+        res.writeHead(503);
+        res.end("fixture ENS RPC unavailable");
+        return;
+      }
+      if (parsed.method === "eth_chainId") {
+        reply(`0x${(options.ens?.chainId ?? 1).toString(16)}`);
+        return;
+      }
+      if (parsed.method === "eth_getBlockByNumber") {
+        const number = 12345678n, zeroHash = `0x${"0".repeat(64)}`;
+        reply({
+          baseFeePerGas: "0x1", blobGasUsed: "0x0", difficulty: "0x0", excessBlobGas: "0x0", extraData: "0x",
+          gasLimit: "0x1c9c380", gasUsed: "0x0", hash: `0x${"ab".repeat(32)}`, logsBloom: `0x${"00".repeat(256)}`,
+          miner: "0x0000000000000000000000000000000000000000", mixHash: zeroHash, nonce: "0x0000000000000000",
+          number: `0x${number.toString(16)}`, parentHash: zeroHash, receiptsRoot: zeroHash, sha3Uncles: zeroHash,
+          size: "0x1", stateRoot: zeroHash, timestamp: `0x${Math.floor(state.clock).toString(16)}`, totalDifficulty: "0x0",
+          transactions: [], transactionsRoot: zeroHash, uncles: [], withdrawals: [], withdrawalsRoot: zeroHash,
+        });
+        return;
+      }
+      if (parsed.method === "eth_call") {
+        const call = object((parsed.params as unknown[])[0]), data = String(call.data), selector = data.slice(0, 10).toLowerCase();
+        state.ensCalls.push(`eth_call:${selector}`);
+        state.ensCallDetails.push({ to: String(call.to).toLowerCase(), data: data as Hex, blockTag: (parsed.params as unknown[])[1] });
+        if (selector === "0x0178b8bf") {
+          reply(encodeAbiParameters([{ type: "address" }], [state.ensResolver]));
+          return;
+        }
+        if (selector === "0x01ffc9a7") {
+          reply(encodeAbiParameters([{ type: "bool" }], [state.ensSupported]));
+          return;
+        }
+        if (selector === "0xbc1c58d1") {
+          reply(encodeAbiParameters([{ type: "bytes" }], [state.ensContenthash]));
+          return;
+        }
+        if (selector === "0x9061b923" && state.ensUniversal) {
+          if (state.ensUniversalOffchainLookup) {
+            const offchainLookup = encodeErrorResult({
+              abi: [{ type: "error", name: "OffchainLookup", inputs: [
+                { name: "sender", type: "address" }, { name: "urls", type: "string[]" },
+                { name: "callData", type: "bytes" }, { name: "callbackFunction", type: "bytes4" },
+                { name: "extraData", type: "bytes" },
+              ] }],
+              errorName: "OffchainLookup",
+              args: [state.ensUniversal.resolver, [state.ensUniversalOffchainLookup.gatewayUrl], "0x", "0x00000000", "0x"],
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: 3, message: "execution reverted: OffchainLookup", data: offchainLookup } }));
+            return;
+          }
+          // resolve wraps the resolver's ABI-encoded return value with its address.
+          const result = encodeAbiParameters([{ type: "bytes" }], [state.ensUniversal.contenthash]);
+          reply(encodeAbiParameters([{ type: "bytes" }, { type: "address" }], [result, state.ensUniversal.resolver]));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: -32601, message: "unsupported fixture ENS call" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? 1, error: { code: -32601, message: "unsupported fixture ENS method" } }));
+      return;
+    }
     if (
       parsed.method === "eth_sendRawTransaction" &&
       state.dropBeforeSend > 0
@@ -292,9 +419,10 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     const wallet = createWalletClient({
       account: admin,
       transport: http(url, { retryCount: 0 }),
-      chain: foundry,
+      chain: fixtureChain,
     });
     const hash = await wallet.deployContract({
+      ...adminFees,
       abi: compiled.CommunityDirectoryV3!.abi,
       bytecode: compiled.CommunityDirectoryV3!.bytecode,
       args: [admin.address],
@@ -302,7 +430,21 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     const receipt = await local.waitForTransactionReceipt({ hash });
     assert(receipt.contractAddress);
     const directory = lower(receipt.contractAddress);
+    const postsHash = await wallet.deployContract({
+      ...adminFees,
+      abi: compiled.CommunityPostsV1!.abi,
+      bytecode: compiled.CommunityPostsV1!.bytecode,
+      args: [directory],
+    });
+    const postsReceipt = await local.waitForTransactionReceipt({ hash: postsHash });
+    assert(postsReceipt.contractAddress);
+    const posts = {
+      address: lower(postsReceipt.contractAddress),
+      runtimeCodeHash: keccak256((await local.getCode({ address: postsReceipt.contractAddress, blockNumber: postsReceipt.blockNumber }))!),
+      deploymentBlock: String(postsReceipt.blockNumber),
+    };
     const configure = await wallet.writeContract({
+      ...adminFees,
       address: directory,
       abi: directoryV3Abi,
       functionName: "configureRegistrar",
@@ -333,7 +475,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       serviceOrigin: "https://hosted.example",
       deployment: {
         schema: "pirate.web2-directory/3",
-        chainId: 31337,
+        chainId,
         directory,
         directoryCodeHash: directoryV3Build.runtimeCodeHash,
         directoryAbiSha256: directoryV3Build.abiSha256,
@@ -367,7 +509,16 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     const evidenceDirectory = await mkdtemp(join(process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ?? tmpdir(), "hosted-fixture-"));
     const evidence = async (label: string, value: unknown) => writeFile(join(evidenceDirectory, label + ".json"), JSON.stringify(value, null, 2), { mode: 0o600 });
     const packageInput = { identity: { prefix: "pirate-hosted-local-fixture", packageProfile: "hosted-enrollment" as const, planId: publicId(),
-      state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/" };
+      state: { store: "pirate-encrypted-local" as const, stack: "pirate-hosted-local-fixture" } }, policy, rpcUrl: proxyUrl + "/", configurationGateway: proxyUrl + "/ipfs/",
+      ...(options.ens ? { ens: {
+        registry: options.ens.registry ?? ("0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e" as Address),
+        ...(options.ens.universalResolver ? { universalResolver: options.ens.universalResolver } : {}),
+        chainId: options.ens.chainId ?? 1,
+        rpcUrl: proxyUrl + "/ens-rpc",
+        assignmentTrust: options.ens.assignmentTrust,
+        maxAssignmentAgeSeconds: options.ens.maxAssignmentAgeSeconds ?? 3600,
+        maxBlockAgeSeconds: options.ens.maxBlockAgeSeconds ?? 300,
+      } } : {}) };
     const pkg = options.packaged ? await hostedCommunityPackage(packageInput, await ownedManagedPackageDependencies()) : undefined;
     const packageDirectory = pkg ? await mkdtemp(join(tmpdir(), "hosted-worker-package-")) : undefined;
     const cwd = pkg ? await writeHostedCommunityPackage(packageDirectory!, pkg) : undefined;
@@ -400,10 +551,14 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       await mf.setOptions({ modules: true, script: await readFile(join(cwd, "worker/worker.mjs"), "utf8"),
         compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "hosted-fixture" }, d1Persist: journal,
         bindings, outboundService: async (request: import("miniflare").Request) => {
-          const url = new URL(request.url); assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
+          const url = new URL(request.url), relay = async (response: Response) =>
+            new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
+          if (url.origin === "https://community.example" && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET")
+            return relay(await readInstallation(request.url, { method: request.method, headers: Object.fromEntries(request.headers) }));
+          assert.equal(url.origin, proxyUrl, "only exact disposable fixture transport");
           const response = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
             body: request.method === "GET" || request.method === "HEAD" ? undefined : new Uint8Array(await request.arrayBuffer()), redirect: "error" });
-          return new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
+          return relay(response);
         } });
       db = await mf.getD1Database("DB");
     };
@@ -470,8 +625,52 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
     const worker = pkg && cwd ? { context: pkg.profile.configuration.schemaContext, pkg, cwd, restart, repeatMigrations, collectProfile, configurationFault, request: requestWorker, evidence } : undefined;
     const signer = (a: typeof admin): HostedSigner => ({
       address: lower(a.address),
-      signTransaction: async (tx) => a.signTransaction(tx),
+      signTransaction: async (tx) => {
+        if (a === registrar) state.registrarSignatures++;
+        if (a === funder) state.funderSignatures++;
+        return a.signTransaction(tx);
+      },
     });
+    const readInstallation: typeof fetch = async (url, init) => {
+        if (state.readInstallation) return state.readInstallation(url, init);
+        const requestUrl = new URL(String(url)),
+          id = requestUrl.searchParams.get("communityId");
+        const installed = id ? installations.get(id as `0x${string}`) : undefined;
+        if (!installed || state.installationStatus !== 200)
+          return Response.json({ error: "installation unavailable" }, { status: state.installationStatus, headers: { "cache-control": "no-store" } });
+        const config = state.installationMismatch
+          ? { ...installed.config, app: { ...installed.config.app, label: "substituted" } }
+          : installed.config;
+        const message = installationReadbackMessage({
+          enrollmentId: requestUrl.searchParams.get("enrollmentId") as Hex,
+          config,
+          nonce: requestUrl.searchParams.get("nonce") as Hex,
+          installation: {
+              generation: 1,
+              planId: "web2-" + (requestUrl.searchParams.get("enrollmentId") as Hex).slice(2),
+              durableScope: "a".repeat(64),
+              releaseArtifactDigest: ("0x" + "b".repeat(64)) as Hex,
+              releaseSourceDigest: ("0x" + "c".repeat(64)) as Hex,
+              targetDigest: "d".repeat(64),
+              hostFingerprint: "fixture-installation",
+            },
+        });
+        const signature = await (state.installationProofInvalid ? stranger : installed.publisherAccount).signTypedData(
+          installationReadbackTypedData(config, message),
+        );
+        return Response.json(
+          {
+            schema: "pirate.web2-installation-readback-response/1",
+            configuration: config,
+            proof: {
+              schema: "pirate.web2-installation-readback/1",
+              ...message,
+              signature,
+            },
+          },
+          { headers: { "cache-control": "no-store" } },
+        );
+    };
     const runtime: HostedRuntime = {
       db,
       policy,
@@ -482,6 +681,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       funder: signer(funder),
       readConfiguration: async (uri) =>
         fetch(`${proxyUrl}/ipfs/${uri.slice(7)}`),
+      readInstallation,
     };
     const enrollment = createHostedEnrollmentService(runtime),
       funding = createHostedFundingService(runtime);
@@ -503,46 +703,29 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         body: (await response.json()) as Record<string, unknown>,
       };
     };
-    const invite = async (
+    const registrationInput = async (
       opts: {
         controller?: Address;
         publisher?: Address;
-        allowanceId?: Hex;
-        ttl?: number;
       } = {},
     ) => {
-      const id = publicId(),
-        secret = token(),
-        allowanceId = opts.allowanceId ?? publicId(),
-        key = publicId(),
+      const key = publicId(),
         installationId = publicId();
-      await provisionHostedInvite(
-        db,
-        policy,
-        {
-          id,
-          token: secret,
-          allowanceId,
-          expiresAt: state.clock + (opts.ttl ?? 3600),
-        },
-        state.clock,
-        pkg?.profile.configuration.schemaContext,
-      );
       const profile = validateWeb2Profile({
         ...policy.deployment,
         communityKey: key,
-        communityId: directoryInstanceId(31337, key),
+        communityId: directoryInstanceId(chainId, key),
         installationId,
       });
       const config: Web2CommunityConfig = {
         schema: "pirate.community-config/4",
-        chainId: 31337,
+        chainId,
         directory,
         communityId: profile.communityId,
         communityKey: key,
         installationId,
         configurationRevision: 1,
-        postsContract: lower(stranger.address),
+        postsContract: posts.address,
         controller: lower(opts.controller ?? controller.address),
         publisher: lower(opts.publisher ?? publisher.address),
         operatorPayments: zero,
@@ -564,26 +747,99 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       const bytes = new TextEncoder().encode(canonical(config)),
         pin = await preparePin(bytes, "application/json");
       pins.set(pin.uri, bytes);
-      const body = {
-        inviteToken: secret,
-        profile: web2ProfileDocument(profile),
+      installations.set(config.communityId, {
         config,
-        uri: pin.uri,
-        noticeSha256: policy.noticeSha256,
+        publisherAccount: (opts.publisher ?? publisher.address).toLowerCase() === publisher.address.toLowerCase() ? publisher : controller,
+      });
+      return {
+        profile,
+        config,
+        body: {
+          profile: web2ProfileDocument(profile),
+          config,
+          uri: pin.uri,
+          noticeSha256: policy.noticeSha256,
+        },
       };
-      return { id, secret, allowanceId, profile, config, body };
+    };
+    const invite = async (
+      opts: {
+        controller?: Address;
+        publisher?: Address;
+        allowanceId?: Hex;
+        ttl?: number;
+      } = {},
+    ) => {
+      const id = publicId(),
+        secret = token(),
+        allowanceId = opts.allowanceId ?? publicId();
+      await provisionHostedInvite(
+        db,
+        policy,
+        {
+          id,
+          token: secret,
+          allowanceId,
+          expiresAt: state.clock + (opts.ttl ?? 3600),
+        },
+        state.clock,
+        pkg?.profile.configuration.schemaContext,
+      );
+      const selected = await registrationInput(opts);
+      const body = {
+        ...selected.body,
+        inviteToken: secret,
+      };
+      return { id, secret, allowanceId, profile: selected.profile, config: selected.config, body };
+    };
+    const permissionless = async (
+      opts: {
+        controller?: Address;
+        publisher?: Address;
+      } = {},
+    ) => {
+      const selected = await registrationInput(opts);
+      return { profile: selected.profile, config: selected.config, body: selected.body };
     };
     const prepare = async (
-      i: Awaited<ReturnType<typeof invite>>,
+      i: { body: unknown },
       signerAccount = controller,
+      handler?: (request: Request) => Promise<Response>,
     ) => {
-      const response = await post("/prepare", i.body);
+      const response = await post("/prepare", i.body, handler);
       assert.equal(response.status, 200, JSON.stringify(response));
       const e = await loadEnrollment(db, response.body.enrollmentId as Hex);
       const controllerSignature = await signerAccount.signTypedData(
         enrollmentTypedData(e),
       );
-      return { e, auth: { enrollmentId: e.id, controllerSignature } };
+      const installation = {
+        enrollmentId: e.id,
+        communityId: e.plan.profile.communityId,
+        installationId: e.plan.profile.installationId,
+        generation: 1,
+        planId: "web2-" + e.id.slice(2),
+        durableScope: "a".repeat(64),
+        releaseArtifactDigest: ("0x" + "b".repeat(64)) as Hex,
+        releaseSourceDigest: ("0x" + "c".repeat(64)) as Hex,
+        targetDigest: "d".repeat(64),
+        hostFingerprint: "fixture-installation",
+      };
+      const installationCommitment = {
+        schema: "pirate.web2-installation-plan-commitment/1" as const,
+        ...installation,
+        controllerSignature: await signerAccount.signTypedData(
+          installationPlanCommitmentTypedData(e.plan.profile, installation),
+        ),
+      };
+      return {
+        e,
+        auth: { enrollmentId: e.id, controllerSignature },
+        registrationAuth: {
+          enrollmentId: e.id,
+          controllerSignature,
+          installationCommitment,
+        },
+      };
     };
     return {
       runtime,
@@ -600,9 +856,12 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       mine,
       post,
       invite,
+      permissionless,
       prepare,
       pins,
       compiled,
+      posts,
+      proxyUrl,
       enrollment,
       funding,
       async close() {

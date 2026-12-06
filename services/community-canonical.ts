@@ -17,7 +17,7 @@ import { verifiedPublication } from "../packages/recognition/model.ts";
 import { readCanonicalIntent } from "../packages/recognition/canonical-intent.ts";
 import {
   authorizeCanonicalRequest,
-  canonicalPath,
+  canonicalPath, communityPinSourcePath,
   canonicalResponse,
   canonicalRequestBody,
 } from "../packages/recognition/canonical-protocol.ts";
@@ -29,12 +29,13 @@ import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 export async function communityCanonicalFetch(
   request: Request,
   ports: CatalogPublicationPorts,
+  sourceRole: "managed" | "community-pinner" = "managed",
 ) {
   const config = await ports.currentConfiguration(),
     url = new URL(request.url);
   insist(
     url.origin === config.app.origin &&
-      url.pathname === canonicalPath &&
+      url.pathname === (sourceRole === "managed" ? canonicalPath : communityPinSourcePath) &&
       !url.search &&
       request.method === "POST",
     "not_found",
@@ -42,7 +43,7 @@ export async function communityCanonicalFetch(
   );
   const wire = await authorizeCanonicalRequest(
       await canonicalRequestBody(request),
-      config,
+      config, undefined, sourceRole,
     ),
     body = wire.body;
   const source = localCanonicalCommunity(ports);

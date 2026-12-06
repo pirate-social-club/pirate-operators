@@ -1,9 +1,11 @@
 import { createPublicClient, http, type Hex } from "viem";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
-import { canonical, exact, hashText, insist, object } from "../packages/community/common.ts";
+import { canonical, exact, hashText, insist, integer, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { ownHostedSchemaContext, type HostedSchemaContext } from "../packages/community/hosted-enrollment-store.ts";
 import type { HostedRuntime, HostedSigner } from "../packages/community/hosted-topup-chain.ts";
+import { publicClientEnsReader, type HostedEnsConfiguration } from "./hosted-ens-verification.ts";
+import { address } from "../packages/community/manifest-core.ts";
 
 export interface HostedCommunityConfiguration {
   schema: "pirate.hosted-community-runtime/1";
@@ -11,6 +13,7 @@ export interface HostedCommunityConfiguration {
   rpcUrl: string;
   configurationGateway: string;
   schemaContext: HostedSchemaContext;
+  ens?: HostedEnsConfiguration & { rpcUrl: string };
 }
 export interface HostedCommunityEnv {
   DB: D1Database;
@@ -22,7 +25,8 @@ export interface HostedCommunityEnv {
 }
 export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCommunityConfiguration> {
   const value = object(structuredClone(input));
-  exact(value, ["schema", "policy", "rpcUrl", "configurationGateway", "schemaContext"]);
+  exact(value, ["schema", "policy", "rpcUrl", "configurationGateway", "schemaContext",
+    ...(Object.hasOwn(value, "ens") ? ["ens"] : [])]);
   insist(value.schema === "pirate.hosted-community-runtime/1", "hosted_configuration_unavailable", 503);
   const policy = parsePolicyDocument(value.policy);
   const endpoint = (raw: unknown, gateway: boolean) => {
@@ -33,9 +37,27 @@ export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCom
       (!gateway || url.pathname.endsWith("/")), "hosted_transport_unavailable", 503);
     return raw;
   };
+  let ens: (HostedEnsConfiguration & { rpcUrl: string }) | undefined;
+  if (Object.hasOwn(value, "ens")) {
+    const row = object(value.ens);
+    exact(row, Object.hasOwn(row, "universalResolver")
+      ? ["registry", "universalResolver", "chainId", "rpcUrl", "assignmentTrust", "maxAssignmentAgeSeconds", "maxBlockAgeSeconds"]
+      : ["registry", "chainId", "rpcUrl", "assignmentTrust", "maxAssignmentAgeSeconds", "maxBlockAgeSeconds"]);
+    const trust = object(row.assignmentTrust);
+    exact(trust, ["keyId", "spki"]);
+    ens = Object.freeze({
+      registry: address(row.registry),
+      ...(Object.hasOwn(row, "universalResolver") ? { universalResolver: address(row.universalResolver) } : {}),
+      chainId: integer(row.chainId, 1, 2 ** 31 - 1),
+      rpcUrl: endpoint(row.rpcUrl, false),
+      assignmentTrust: Object.freeze({ keyId: text(trust.keyId, 128), spki: text(trust.spki, 4096) }),
+      maxAssignmentAgeSeconds: integer(row.maxAssignmentAgeSeconds, policy.challengeSeconds, 31 * 24 * 3600),
+      maxBlockAgeSeconds: integer(row.maxBlockAgeSeconds, 30, 24 * 3600),
+    });
+  }
   return Object.freeze({ schema: "pirate.hosted-community-runtime/1", policy: Object.freeze(policyDocument(policy)),
     rpcUrl: endpoint(value.rpcUrl, false), configurationGateway: endpoint(value.configurationGateway, true),
-    schemaContext: ownHostedSchemaContext(value.schemaContext) });
+    schemaContext: ownHostedSchemaContext(value.schemaContext), ...(ens ? { ens } : {}) });
 }
 /** Request-owned ports. Public role identity never requires a current effect key.
  * A role secret is read/decoded only inside signing, never returned or logged. */
@@ -64,7 +86,21 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
       return raw;
     },
   });
-  return { db: env.DB, policy, schemaContext: config.schemaContext,
+  const ens = config.ens === undefined ? undefined : {
+    config: Object.freeze({
+      registry: config.ens.registry,
+      ...(config.ens.universalResolver ? { universalResolver: config.ens.universalResolver } : {}),
+      chainId: config.ens.chainId,
+      assignmentTrust: config.ens.assignmentTrust,
+      maxAssignmentAgeSeconds: config.ens.maxAssignmentAgeSeconds,
+      maxBlockAgeSeconds: config.ens.maxBlockAgeSeconds,
+    }),
+    // Offchain resolution is explicitly disabled: a CCIP-read lookup would
+    // introduce gateway egress and evidence semantics this verifier does not
+    // review, so any resolver requiring it reverts and stays fail-closed.
+    reader: publicClientEnsReader(createPublicClient({ ccipRead: false, transport: http(config.ens.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) })),
+  };
+  return { db: env.DB, policy, schemaContext: config.schemaContext, ...(ens ? { ens } : {}),
     client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) }),
     now: () => Math.floor(Date.now() / 1000), registrar: signer("registrar"), funder: signer("funder"),
     readConfiguration: async uri => {

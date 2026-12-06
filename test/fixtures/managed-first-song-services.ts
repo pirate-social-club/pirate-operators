@@ -94,7 +94,8 @@ async function bundle(entry: string) {
     target: "es2024", external: ["node:*"], logLevel: "silent" });
   return result.outputFiles[0]!.text;
 }
-export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean } = {}) {
+export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string } = {}) {
+  const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
   const journalCandidateEvidence: { field: string; suffix: string; installationRows: number }[] = [];
   const cleanups: Array<() => Promise<void>> = []; let closed = false;
   async function close() {
@@ -114,7 +115,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     profileBody = { schema: "pirate.recognition-profile/1" as const, namespace, origin: "https://recognition.web2.example",
       signer: signer.address.toLowerCase(), providerBindingSha256: hashJson(binding) },
     profile: RecognitionProfile = { ...profileBody, sha256: hashJson(profileBody) };
-  const chain = await web2SongChain(profile, { evidenceDirectory: join(serviceEvidenceRoot, runId, "chain") }); cleanups.push(() => chain.close());
+  const chain = await web2SongChain(profile, { evidenceDirectory: join(evidenceRoot, runId, "chain") }); cleanups.push(() => chain.close());
   const pair = generateKeyPairSync("ed25519"),
     privateIssuer = pair.privateKey.export({ format: "der", type: "pkcs8" }),
     trust: TrustAnchor = { keyId: "fixture-pirate-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
@@ -209,8 +210,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     ...(consume ? { queueConsumers: { recognition: { maxBatchSize: 1, maxBatchTimeout: 0, maxRetries: 1 } } } : {}),
     bindings: recognitionBindings, outboundService: outbound });
   const runtimeState = await mkdtemp(join(tmpdir(), "pirate-managed-journals-"));
-  await mkdir(join(serviceEvidenceRoot, runId), { recursive: true, mode: 0o700 });
-  await writeFile(join(serviceEvidenceRoot, runId, "runtime-journals.json"), JSON.stringify({ runtimeState,
+  await mkdir(join(evidenceRoot, runId), { recursive: true, mode: 0o700 });
+  await writeFile(join(evidenceRoot, runId, "runtime-journals.json"), JSON.stringify({ runtimeState,
     retention: "Owned actual managed/recognition D1 files retained in private inherited TMPDIR; no keys or credentials copied" }), { mode: 0o600 });
   const optionsForRuntime = () => ({ d1Persist: join(runtimeState, "d1"), workers: [{ name: "managed", ...managedOptions() }, { name: "recognition", ...recognitionOptions() }] });
   const runtime = new Miniflare(optionsForRuntime());
@@ -265,7 +266,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       }],
       [profile.origin, async (request: Request) => recognitionFetch(request.url, {
         method: request.method, headers: Object.fromEntries(request.headers), body: await request.arrayBuffer(), redirect: "manual" })],
-    ]), join(serviceEvidenceRoot, runId, "http"));
+    ]), join(evidenceRoot, runId, "http"));
     cleanups.push(() => http!.close());
     const transport = async (request: Request) => {
       if (new URL(request.url).origin !== registration.serviceOrigin) { crossed++; throw Error("crossed origin"); }
@@ -424,20 +425,25 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           await mkdir(leases, { mode: 0o700 }); await mkdir(keys, { mode: 0o700 }); await privateDirectory(leases); await privateDirectory(keys);
           const identity = await processIdentity(process.pid); assert(identity);
           lease = await acquireOperation(leases, "managed-service-fixture", installationId, { selection: selection.selectionDigest }, identity.pidNamespace);
-          const material = [{ ref: "publisher", bytes: publisherKey }, { ref: "service-auth", bytes: Buffer.from(credential) }, { ref: "host-issuer", bytes: privateIssuer }];
+          const material = [{ ref: "publisher", bytes: publisherKey }, { ref: "service-auth", bytes: Buffer.from(credential) }, { ref: "host-issuer", bytes: privateIssuer },
+            { ref: "community-media", bytes: randomBytes(32) }];
           for (const item of material) await writeFile(join(keys, item.ref), item.bytes, { mode: 0o600 });
           const authenticationKey = randomBytes(32), socket = join(keys, "agent.sock");
+          await writeFile(join(keys, "channel-auth"), authenticationKey, { mode: 0o600 });
           agent = await startManagedKeyAgent({ socket, directory: keys, installationId, authenticationKey, lease,
             keys: material.map(item => ({ ref: item.ref, generation: 1, path: join(keys, item.ref), bytes: item.bytes.length })),
             signingKeyFile: join(keys, "host-issuer"), trust, permittedProfileDigests: new Set(), capturedRoots: [join(root, "never-key-payload")] });
-          cleanups.push(() => agent!.close());
+          cleanups.push(async () => { await agent!.close(); await rm(root!, { recursive: true }); });
           key = await createManagedKeyClient({ socket, installationId, authenticationKey, lease });
           cleanups.push(async () => { key!.dispose(); });
+          authenticationKey.fill(0);
           installed = await provisionWeb2ManagedServiceInputs({ body: installedBody(), trust, signing: key, keyReference: "host-issuer", generation: 1 });
           await writeFile(join(root, "installed-inputs.json"), canonical(installed), { mode: 0o600 });
         }
         const selectedLease = lease, selectedKey = key; assert(selectedLease && selectedKey && installed);
         return { record: installed, trust, key: selectedKey, lease: selectedLease, now: () => Math.floor(Date.now() / 1000),
+          installationId, keyAgentSocket: join(root!, "keys/agent.sock"), keyAuthenticationFile: join(root!, "keys/channel-auth"),
+          installedInputsFile: join(root!, "installed-inputs.json"), provisionSigner: sign,
           currentInstalled: async () => { assert(root); return readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(join(root, "installed-inputs.json")); }, transport };
       },
       async mutateCustodyGeneration() {
@@ -549,7 +555,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         }
       },
       async artifact(label: string) {
-        const directory = join(serviceEvidenceRoot, runId);
+        const directory = join(evidenceRoot, runId);
         await mkdir(directory, { recursive: true });
         await writeFile(`${directory}/${label}.json`, JSON.stringify({ schema: "pirate.managed-service-integration-evidence/1",
           label, runId, pinAdds, journalCandidateEvidence, sourceRevision: (await promisify(execFile)("git", ["rev-parse", "HEAD"])).stdout.trim(),

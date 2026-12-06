@@ -51,6 +51,16 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
         const remote=await c.promise;await remote.ready();</script>`});
     });
     await page.goto(f.origin+"/?setup=linux-web2");
+    // The composed entry derives the earliest incomplete step: with DNS already
+    // verified this is media storage, so the wallet screen is reached through
+    // the same normal linear path an operator takes.
+    await expect(page.getByRole("heading",{name:"Connect media storage"})).toBeVisible();
+    f.filebase.accepted.set("token-alpha",3);
+    await page.getByLabel("Filebase IPFS RPC API token").fill("token-alpha");
+    await page.getByRole("button",{name:"Check and save token",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Token saved",exact:true})).toBeVisible();
+    await page.getByRole("button",{name:"Continue setup",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Connect your controller wallet"})).toBeVisible();
     const open=async(label:string)=>{const event=page.waitForEvent("popup");await page.getByRole("button",{name:label,exact:true}).click();return event;};
     let popup=await open("Connect MOSS");
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);

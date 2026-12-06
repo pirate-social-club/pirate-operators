@@ -1,4 +1,4 @@
-import { canonical, exact, hashText, insist, object, token } from "./common.ts";
+import { canonical, CommunityError, exact, hashText, insist, object, token } from "./common.ts";
 import { sharedBytes32 } from "./shared-identity.ts";
 import {
   configureBudget,
@@ -8,6 +8,7 @@ import {
 } from "./budgets.ts";
 import {
   enrollmentDocument,
+  HOSTED_NO_INVITE_ID,
   parseEnrollment,
   parsePolicyDocument,
   policyDocument,
@@ -21,7 +22,7 @@ import type { Hex } from "viem";
 // SHA-256 of canonical ordered sqlite_master name/type/normalized SQL, generated
 // from the exact unapplied schema. Runtime never repairs or initializes a DB.
 export const HOSTED_SCHEMA_SHA256 =
-  "0x5298bcc8f828f30bdbe9fb856625918085dfcb72b33f8256ff0f41b3579f8db4";
+  "0xd9bb8398f8f518b6f8869fa3299b2b13257a83c72c96a30463f55f9851cc40b4";
 /** Private package context; never part of policy or an HTTP/signature envelope. */
 export interface HostedSchemaContext {
   readonly schema: "pirate.hosted-schema-alchemy/1";
@@ -93,24 +94,7 @@ export interface Invite {
   expires_at: number;
   revoked: number;
 }
-export async function provisionHostedInvite(
-  db: D1Database,
-  p: HostedPolicy,
-  input: { id: Hex; token: string; allowanceId: Hex; expiresAt: number },
-  now: number,
-  context?: HostedSchemaContext,
-) {
-  const { id, token: secret, allowanceId, expiresAt } = input;
-  sharedBytes32(id);
-  sharedBytes32(allowanceId);
-  insist(/^[0-9a-f]{64}(?![\s\S])/.test(secret), "invalid_invite_token");
-  insist(
-    Number.isSafeInteger(expiresAt) &&
-      expiresAt > now &&
-      expiresAt - now <= p.inviteMaxSeconds,
-    "invalid_invite_expiry",
-  );
-  await assertHostedSchema(db, context);
+async function initializeBudgetNamespace(db: D1Database, p: HostedPolicy) {
   const g = token();
   await db.batch([
     db
@@ -123,13 +107,50 @@ export async function provisionHostedInvite(
         "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN EXISTS(SELECT 1 FROM hosted_schema WHERE version=1 AND budget_namespace=?) THEN 1 ELSE 0 END)",
       )
       .bind(g, p.pilotId),
-    db
-      .prepare(
-        "INSERT INTO hosted_invites(id,token_hash,allowance_id,policy_hash,expires_at) VALUES(?,?,?,?,?)",
-      )
-      .bind(id, hashText(secret), allowanceId, policyHash(p), expiresAt),
     db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(g),
   ]);
+}
+export async function ensureBudgetNamespace(db: D1Database, p: HostedPolicy) {
+  const row = await db
+    .prepare("SELECT budget_namespace FROM hosted_schema WHERE version=1")
+    .first<{ budget_namespace: string | null }>();
+  if (row?.budget_namespace === null)
+    await db
+      .prepare(
+        "UPDATE hosted_schema SET budget_namespace=? WHERE version=1 AND budget_namespace IS NULL",
+      )
+      .bind(p.pilotId)
+      .run();
+  await assertBudgetNamespace(db, p);
+}
+export async function provisionHostedInvite(
+  db: D1Database,
+  p: HostedPolicy,
+  input: { id: Hex; token: string; allowanceId: Hex; expiresAt: number },
+  now: number,
+  context?: HostedSchemaContext,
+) {
+  const { id, token: secret, allowanceId, expiresAt } = input;
+  insist(
+    sharedBytes32(id) !== HOSTED_NO_INVITE_ID &&
+      sharedBytes32(allowanceId) !== HOSTED_NO_INVITE_ID,
+    "invalid_invite_identifier",
+  );
+  insist(/^[0-9a-f]{64}(?![\s\S])/.test(secret), "invalid_invite_token");
+  insist(
+    Number.isSafeInteger(expiresAt) &&
+      expiresAt > now &&
+      expiresAt - now <= p.inviteMaxSeconds,
+    "invalid_invite_expiry",
+  );
+  await assertHostedSchema(db, context);
+  await initializeBudgetNamespace(db, p);
+  await db
+    .prepare(
+      "INSERT INTO hosted_invites(id,token_hash,allowance_id,policy_hash,expires_at) VALUES(?,?,?,?,?)",
+    )
+    .bind(id, hashText(secret), allowanceId, policyHash(p), expiresAt)
+    .run();
 }
 export async function assertBudgetNamespace(db: D1Database, p: HostedPolicy) {
   const row = await db
@@ -202,14 +223,111 @@ export async function savePreparation(
     .run();
   const row = await db
     .prepare(
-      "SELECT request_hash,body FROM hosted_preparations WHERE invite_id=?",
+      "SELECT request_hash,body FROM hosted_preparations WHERE id=?",
     )
-    .bind(e.inviteId)
+    .bind(e.id)
     .first<{ request_hash: string; body: string }>();
   insist(row?.request_hash === requestHash, "invite_preparation_conflict", 409);
   return parseEnrollment(JSON.parse(row.body));
 }
+export interface StoredEnsProof {
+  preparation_id: string;
+  node: string;
+  assignment_digest: string;
+  ipns_name: string;
+  request: string;
+  observation: string;
+}
+export async function loadEnsProof(db: D1Database, id: Hex) {
+  return await db
+    .prepare("SELECT * FROM hosted_ens_proofs WHERE preparation_id=?")
+    .bind(sharedBytes32(id))
+    .first<StoredEnsProof>() ?? null;
+}
+export async function loadPreparation(db: D1Database, id: Hex) {
+  const row = await db
+    .prepare("SELECT request_hash,body FROM hosted_preparations WHERE id=?")
+    .bind(sharedBytes32(id))
+    .first<{ request_hash: string; body: string }>();
+  if (!row) return null;
+  return { enrollment: parseEnrollment(JSON.parse(row.body)), requestHash: sharedBytes32(row.request_hash) };
+}
+function ensReuseError(row: StoredEnsProof, proof: { node: Hex; assignmentDigest: Hex; ipnsName: string }) {
+  if (row.assignment_digest === proof.assignmentDigest) return new CommunityError("ens_assignment_reused", 409);
+  if (row.ipns_name === proof.ipnsName) return new CommunityError("ens_ipns_reused", 409);
+  return new CommunityError("ens_name_reused", 409);
+}
+function sameEnsOriginal(
+  saved: StoredEnsProof,
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string; request: string },
+) {
+  return saved.node === proof.node && saved.assignment_digest === proof.assignmentDigest &&
+    saved.ipns_name === proof.ipnsName && saved.request === proof.request;
+}
+async function conflictingEnsProof(
+  db: D1Database,
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string },
+) {
+  return await db
+    .prepare("SELECT * FROM hosted_ens_proofs WHERE node=? OR assignment_digest=? OR ipns_name=? ORDER BY preparation_id LIMIT 1")
+    .bind(proof.node, proof.assignmentDigest, proof.ipnsName)
+    .first<StoredEnsProof>() ?? null;
+}
+export async function saveEnsPreparation(
+  db: D1Database,
+  e: Enrollment,
+  requestHash: Hex,
+  p: HostedPolicy,
+  proof: { node: Hex; assignmentDigest: Hex; ipnsName: string; request: string; observation: string },
+) {
+  const existing = await loadPreparation(db, e.id);
+  if (existing) {
+    insist(existing.requestHash === requestHash, "invite_preparation_conflict", 409);
+    const saved = await loadEnsProof(db, e.id);
+    insist(saved, "ens_proof_unavailable", 503);
+    insist(sameEnsOriginal(saved, proof), "ens_original_changed", 503);
+    return existing.enrollment;
+  }
+  const conflict = await conflictingEnsProof(db, proof);
+  if (conflict) throw ensReuseError(conflict, proof);
+  const body = canonical(enrollmentDocument(e));
+  try {
+    await db.batch([
+      db.prepare(
+        "INSERT INTO hosted_preparations(id,invite_id,request_hash,body,policy) VALUES(?,?,?,?,?)",
+      ).bind(e.id, e.inviteId, requestHash, body, canonical(policyDocument(p))),
+      db.prepare(
+        "INSERT INTO hosted_ens_proofs(preparation_id,node,assignment_digest,ipns_name,request,observation) VALUES(?,?,?,?,?,?)",
+      ).bind(e.id, proof.node, proof.assignmentDigest, proof.ipnsName, proof.request, proof.observation),
+    ]);
+  } catch (error) {
+    // A racing identical request may have committed after the precheck. Recover
+    // that exact original; a different winner is a conflict and neither batch
+    // leaves a usable new preparation because D1 batch failure is atomic.
+    const row = await loadPreparation(db, e.id);
+    if (row) {
+      insist(row.requestHash === requestHash, "invite_preparation_conflict", 409);
+      const saved = await loadEnsProof(db, e.id);
+      insist(saved && sameEnsOriginal(saved, proof), "ens_original_changed", 503);
+      return row.enrollment;
+    }
+    const winner = await conflictingEnsProof(db, proof);
+    if (winner) throw ensReuseError(winner, proof);
+    throw error;
+  }
+  const row = await loadPreparation(db, e.id);
+  insist(row?.requestHash === requestHash, "invite_preparation_conflict", 409);
+  const saved = await loadEnsProof(db, e.id);
+  insist(saved && sameEnsOriginal(saved, proof) && saved.observation === proof.observation, "ens_proof_unavailable", 503);
+  return row.enrollment;
+}
 export function activeCondition(e: Enrollment, now: number) {
+  if (e.inviteId === null)
+    return {
+      clause: "? > ?",
+      binds: [e.expiresAt, now],
+      code: "enrollment_inactive",
+    };
   return {
     clause:
       "EXISTS(SELECT 1 FROM hosted_invites WHERE id=? AND revoked=0 AND expires_at>? AND policy_hash=?) AND ? > ?",
@@ -394,12 +512,22 @@ export async function createOperation(
 export function operationBudgetKeys(
   p: HostedPolicy,
   e: Enrollment,
+  kind: HostedOperation["kind"],
   recipient: string,
 ): BudgetKey[] {
   const period = "lifetime",
-    asset = `native:${e.plan.profile.chainId}`;
+    asset = `native:${e.plan.profile.chainId}`,
+    global = `hosted:${p.pilotId}:global`;
+  if (kind === "registration")
+    return [
+      global,
+      ...(e.allowanceId === null
+        ? []
+        : [`hosted:${p.pilotId}:community:${e.allowanceId}`]),
+    ].map((scope) => ({ scope, period, asset }));
+  insist(e.allowanceId !== null, "hosted_topup_allowance_required", 409);
   return [
-    `hosted:${p.pilotId}:global`,
+    global,
     `hosted:${p.pilotId}:community:${e.allowanceId}`,
     `hosted:${p.pilotId}:recipient:${recipient}`,
   ].map((scope) => ({ scope, period, asset }));
@@ -412,8 +540,11 @@ export async function reserveOperation(
   recipient: string,
   now: number,
 ) {
-  const keys = operationBudgetKeys(p, e, recipient),
-    caps = [p.globalCeiling, p.communityCeiling, p.recipientCeiling];
+  const keys = operationBudgetKeys(p, e, op.kind, recipient),
+    caps =
+      op.kind === "registration"
+        ? [p.globalCeiling, ...(keys.length === 1 ? [] : [p.communityCeiling])]
+        : [p.globalCeiling, p.communityCeiling, p.recipientCeiling];
   for (let i = 0; i < keys.length; i++)
     await configureBudget(db, keys[i]!, caps[i]!);
   await reserveBudget(
@@ -501,7 +632,7 @@ export async function settleOperation(
   await settleBudget(
     db,
     op.id,
-    operationBudgetKeys(p, e, recipient),
+    operationBudgetKeys(p, e, op.kind, recipient),
     op.reservation,
   );
 }

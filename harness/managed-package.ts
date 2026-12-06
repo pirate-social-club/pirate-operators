@@ -474,12 +474,13 @@ import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
+import { hostedCommunityConfiguration, type HostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
 import { policyDocument, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 
 /** Separate fresh hosted D1, no adoption of historical or managed journals. */
 export async function hostedCommunityPackage(input: {
   identity: Parameters<typeof managedFreshStackIdentity>[0]; policy: HostedPolicy; rpcUrl: string; configurationGateway: string;
+  ens?: HostedCommunityConfiguration["ens"];
 }, dependencies?: ManagedPackageDependencyInput) {
   const selected = structuredClone(input), identity = managedFreshStackIdentity(selected.identity);
   insist(identity.packageProfile === "hosted-enrollment", "hosted_package_profile_required");
@@ -500,7 +501,8 @@ export async function hostedCommunityPackage(input: {
   } finally { await rm(dir, { recursive: true }); }
   const configuration = hostedCommunityConfiguration({ schema: "pirate.hosted-community-runtime/1", policy: policyDocument(selected.policy),
     rpcUrl: selected.rpcUrl, configurationGateway: selected.configurationGateway,
-    schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations } });
+    schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations },
+    ...(selected.ens ? { ens: selected.ens } : {}) });
   const bundle = await build({ entryPoints: ["services/hosted-community-worker.ts"], bundle: true, write: false,
     platform: "browser", format: "esm", target: "es2024", external: ["node:*"], minify: true, metafile: true, logLevel: "silent", legalComments: "none" });
   const sources = [...new Set([...(await ownedModuleGraph("harness/managed-package.ts")),

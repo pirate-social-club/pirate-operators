@@ -14,6 +14,7 @@ import type { CommunityConfig } from "../community/config-manifest.ts";
 import { address, httpsOrigin } from "../community/manifest-core.ts";
 import { catalogOwner } from "../community/owner-policy.ts";
 export const canonicalPath = "/api/internal/catalog";
+export const communityPinSourcePath = "/api/internal/community-pin-source";
 const requestDomain = {
   name: "Pirate Canonical Community Request",
   version: "1",
@@ -54,7 +55,7 @@ export interface CanonicalWireRequest {
   signature: Hex;
 }
 const sign = (
-  signer: PrivateKeyAccount,
+  signer: Pick<PrivateKeyAccount, "address" | "signTypedData">,
   domain: typeof requestDomain | typeof responseDomain,
   payload: unknown,
 ) =>
@@ -93,7 +94,7 @@ export function canonicalAuthority(config: CommunityConfig) {
   return config.policies.recognition;
 }
 export async function signCanonicalRequest(
-  signer: PrivateKeyAccount,
+  signer: Pick<PrivateKeyAccount, "address" | "signTypedData">,
   config: CommunityConfig,
   action: CanonicalAction,
   body: Record<string, unknown>,
@@ -122,6 +123,7 @@ export async function authorizeCanonicalRequest(
   input: unknown,
   config: CommunityConfig,
   now = Math.floor(Date.now() / 1000),
+  source: "managed" | "community-pinner" = "managed",
 ) {
   const v = object(input);
   exact(v, ["payload", "body", "signature"]);
@@ -174,18 +176,15 @@ export async function authorizeCanonicalRequest(
     "canonical_request_body_changed",
     403,
   );
-  insist(
-    payload.signer === profile.signer ||
-      payload.signer === config.policies.moderationSigner,
-    "canonical_caller_forbidden",
-    403,
-  );
-  insist(
-    payload.action !== "ready" ||
-      payload.signer === config.policies.moderationSigner,
-    "canonical_caller_forbidden",
-    403,
-  );
+  if (source === "community-pinner") {
+    insist(payload.signer === config.publisher && ["read", "audio", "ready"].includes(payload.action),
+      "canonical_caller_forbidden", 403);
+  } else {
+    insist(payload.signer === profile.signer || payload.signer === config.policies.moderationSigner,
+      "canonical_caller_forbidden", 403);
+    insist(payload.action !== "ready" || payload.signer === config.policies.moderationSigner,
+      "canonical_caller_forbidden", 403);
+  }
   insist(
     (await recovered(requestDomain, payload, v.signature)) === payload.signer,
     "canonical_signature_invalid",
@@ -197,7 +196,7 @@ export async function authorizeCanonicalRequest(
 export async function canonicalResponse(
   wire: CanonicalWireRequest,
   config: CommunityConfig,
-  signer: PrivateKeyAccount,
+  signer: Pick<PrivateKeyAccount, "address" | "signTypedData">,
   data: unknown | Uint8Array,
 ) {
   insist(
