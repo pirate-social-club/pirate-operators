@@ -27,7 +27,7 @@ import type { DnsView } from "../server/web2-dns-setup.ts";
  * actions remain inline inside their owning sections; the footer carries only
  * navigation. */
 
-type Screen = "name" | "hub" | "address" | "hns" | "ens" | "storage" | "wallet";
+type Screen = "name" | "hub" | "address" | "storage" | "wallet";
 type ErrorAnchor =
   | "top"
   | "enrollment"
@@ -426,30 +426,10 @@ export function Web2Wizard() {
                     {dnsVerified() ? "View" : view()?.dns?.selection ? "Continue" : "Set up"}
                   </button>
                 </div>
-                <div class="hub-row" data-testid="hub-hns">
-                  <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 0 0 6.4.4l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.7 1.7"/><path d="M14 10a4.5 4.5 0 0 0-6.4-.4l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.7-1.7"/></svg></span>
-                  <div class="hub-row-text">
-                    <h2>Handshake TLD</h2>
-                    <p>Offer member names such as nightshift.harbor.</p>
-                    <p class="hub-status">Optional · Unavailable in this pilot</p>
-                  </div>
-                  <button type="button" onClick={() => go("hns")}>Details</button>
-                </div>
-                <div class="hub-row" data-testid="hub-ens">
-                  <span class="row-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5 5.5 12.2 12 16.5l6.5-4.3z"/><path d="M5.5 13.6 12 21.5l6.5-7.9L12 18z"/></svg></span>
-                  <div class="hub-row-text">
-                    <h2>ENS name (.eth)</h2>
-                    <p>Point an ENS name to a read-only copy of a release.</p>
-                    <p class="hub-status">Optional · Unavailable in this pilot</p>
-                  </div>
-                  <button type="button" onClick={() => go("ens")}>Details</button>
-                </div>
               </div>
-              <p class="setup-note">
-                {dnsVerified()
-                  ? "You can continue with both optional names skipped."
-                  : "Verify control of the web address to continue."}
-              </p>
+              <Show when={!dnsVerified()}>
+                <p class="setup-note">Verify control of the web address to continue.</p>
+              </Show>
             </Match>
             <Match when={!continuation() && activeScreen() === "address"}>
               <h1 tabindex="-1">Set your web address</h1>
@@ -460,29 +440,6 @@ export function Web2Wizard() {
                 act={(action, input) => dnsAct(action, input)}
                 draftName={() => nameDraft()}
               />
-            </Match>
-            <Match when={!continuation() && activeScreen() === "hns"}>
-              <h1 tabindex="-1">Handshake member names</h1>
-              <p>
-                Connect a Handshake top-level domain you control to offer
-                eligible members names beneath it.
-              </p>
-              <p>
-                Handshake setup is unavailable in this pilot. You can revisit
-                it in Community Management when enabled.
-              </p>
-            </Match>
-            <Match when={!continuation() && activeScreen() === "ens"}>
-              <h1 tabindex="-1">ENS release mirror</h1>
-              <p>
-                Use an ENS name you control to point readers to a published,
-                read-only copy of your community.
-              </p>
-              <p>Members sign in at the community web address.</p>
-              <p>
-                ENS release mirroring is unavailable in this pilot. You can
-                revisit it in Community Management when enabled.
-              </p>
             </Match>
             <Match when={!continuation() && activeScreen() === "storage"}>
               <h1 tabindex="-1">Media storage</h1>
@@ -509,7 +466,7 @@ export function Web2Wizard() {
                     <h2>{view()?.dns?.selection?.name || communityName()}</h2>
                     <p>{view()?.dns?.selection?.hostname}</p>
                     <p class="hub-status hub-verified">
-                      Domain control verified. Handshake and ENS skipped.
+                      Domain control verified.
                     </p>
                   </div>
                 </div>
@@ -1125,7 +1082,7 @@ export function Web2Wizard() {
               Continue<span aria-hidden="true" class="nav-arrow">→</span>
             </button>
           </Show>
-          <Show when={!continuation() && (activeScreen() === "address" || activeScreen() === "hns" || activeScreen() === "ens")}>
+          <Show when={!continuation() && activeScreen() === "address"}>
             <button type="button" class="footer-back" onClick={() => go("hub")}>
               <span aria-hidden="true" class="nav-arrow-back">←</span>Back to addresses
             </button>

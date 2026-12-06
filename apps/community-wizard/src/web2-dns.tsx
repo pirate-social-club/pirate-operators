@@ -95,9 +95,7 @@ export function Web2DnsSection(props: {
       return;
     }
     if (/\.eth$/i.test(hostname)) {
-      setEntryError(
-        "Use a web domain here. You can add your ENS name from Addresses and names after your first release.",
-      );
+      setEntryError("Use a web domain here.");
       hostInput?.focus();
       return;
     }

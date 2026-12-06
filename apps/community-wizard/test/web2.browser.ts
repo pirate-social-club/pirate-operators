@@ -86,26 +86,17 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await page.getByLabel("Community name").fill("Harbor Lights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
-    // The central hub. Setup cannot continue until domain control is proven,
-    // and the unavailable optional names stay truthful about the pilot.
+    // Only the working Domain setup is offered until ENS and Handshake work.
+    // Setup cannot continue until domain control is proven.
     await expect(
       page.getByRole("heading", { name: "Addresses and names" }),
     ).toBeVisible();
-    await expect(page.getByTestId("hub-hns")).toContainText("Unavailable in this pilot");
-    await expect(page.getByTestId("hub-ens")).toContainText("Unavailable in this pilot");
-    await expect(page.getByTestId("hub-ens")).not.toContainText("after your first release");
+    await expect(page.getByTestId("hub-web-address")).toBeVisible();
+    await expect(page.getByTestId("hub-hns")).toHaveCount(0);
+    await expect(page.getByTestId("hub-ens")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Continue setup", exact: true }),
     ).toBeDisabled();
-    await page.getByTestId("hub-hns").getByRole("button", { name: "Details" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Handshake member names" }),
-    ).toBeVisible();
-    await expect(page.getByText("unavailable in this pilot", { exact: false })).toBeVisible();
-    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Addresses and names" }),
-    ).toBeVisible();
 
     // The address screen carries the draft as fixed context: the name is not
     // re-entered here, and it is not persisted until dns-select submits it
