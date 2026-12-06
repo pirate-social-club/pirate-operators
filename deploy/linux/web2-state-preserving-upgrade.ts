@@ -103,6 +103,7 @@ export interface Web2UpgradeJournal {
   controllerApprovalDigest: string;
   targetDigest: string;
   upgradeDigest?: string;
+  rollbackFromPhase?: Web2UpgradePhase;
 }
 
 export interface CompletedWeb2UpgradeReceipt {
@@ -1148,7 +1149,12 @@ export async function executeWeb2StatePreservingUpgrade(
         409,
       );
       if (journal) {
-        const { phase: _p, upgradeDigest: _u, ...savedBase } = journal;
+        const {
+          phase: _p,
+          upgradeDigest: _u,
+          rollbackFromPhase: _r,
+          ...savedBase
+        } = journal;
         insist(
           canonical(savedBase) === canonical(baseJournal),
           "web2_upgrade_journal_conflict",
@@ -1221,7 +1227,12 @@ export async function executeWeb2StatePreservingUpgrade(
       "web2_upgrade_rollback_in_progress",
       409,
     );
-    const { phase: _p, upgradeDigest: _u, ...savedBase } = journal;
+    const {
+      phase: _p,
+      upgradeDigest: _u,
+      rollbackFromPhase: _r,
+      ...savedBase
+    } = journal;
     insist(
       canonical(savedBase) === canonical(baseJournal) &&
         Object.hasOwn(PHASE_ORDER, journal.phase),
@@ -1674,13 +1685,30 @@ export async function rollbackStoppedWeb2Upgrade(
     "web2_upgrade_journal_conflict",
     409,
   );
+  // Persistently conservative forward-only cutoff: once journal.phase reaches
+  // "starting" (synced BEFORE successorController.start is ever called), D1
+  // initialization could have begun or committed ahead of web2-initialize-receipt.json.
+  // Never allow rollback at or past "starting" even when the receipt is absent!
+  const rollbackAllowedPhases = new Set<Web2UpgradePhase>([
+    "prepared",
+    "staged",
+    "stopping",
+    "stopped",
+    "retiring_prior",
+    "retired_prior",
+    "committed",
+    "creating",
+    "created",
+  ]);
+  const effectivePhase =
+    journal.phase === "rolling_back" ? journal.rollbackFromPhase : journal.phase;
   insist(
-    journal.phase !== "completed",
-    "web2_upgrade_rollback_past_db_transition",
+    effectivePhase !== undefined && rollbackAllowedPhases.has(effectivePhase),
+    "web2_upgrade_rollback_past_start_boundary",
     409,
   );
 
-  // Refuse rollback if the durable database has already transitioned to generation N+1.
+  // Defense in depth: also refuse if web2-initialize-receipt.json already shows gen N+1.
   const initReceiptPath = join(
     priorPolicy.graph.stateRoots.readiness!,
     "web2-initialize-receipt.json",
@@ -1695,17 +1723,15 @@ export async function rollbackStoppedWeb2Upgrade(
       initReceipt.releaseSha256 === journal.targetReleaseSha256 ||
       initReceipt.generation >= journal.targetGeneration)
   ) {
-    insist(false, "web2_upgrade_rollback_past_db_transition", 409);
+    insist(false, "web2_upgrade_rollback_past_start_boundary", 409);
   }
 
   const pastRetirement =
-    journal.phase === "retiring_prior" ||
-    journal.phase === "retired_prior" ||
-    journal.phase === "committed" ||
-    journal.phase === "creating" ||
-    journal.phase === "created" ||
-    journal.phase === "starting" ||
-    journal.phase === "rolling_back";
+    effectivePhase === "retiring_prior" ||
+    effectivePhase === "retired_prior" ||
+    effectivePhase === "committed" ||
+    effectivePhase === "creating" ||
+    effectivePhase === "created";
 
   const checkCurrent = async () => {
     assert(!signal?.aborted, "web2_upgrade_rollback_cancelled");
@@ -1719,6 +1745,7 @@ export async function rollbackStoppedWeb2Upgrade(
     const rollingBack: Web2UpgradeJournal = {
       ...journal,
       phase: "rolling_back",
+      rollbackFromPhase: journal.phase,
     };
     await writeAtomicPrivateJson(journalPath, rollingBack);
     await lease.record("web2-upgrade-rollback-started", {

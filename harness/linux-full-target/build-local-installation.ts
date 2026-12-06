@@ -144,7 +144,9 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
    // The installed entrypoint is loaded BEFORE it imports the backend. Its
    // eager imports need the same retained package closure, even when the
    // backend does not call their historical exports.
-   entryPoints:[join(root,o.profile==="web2-first-song/1"?"deploy/linux/web2-service.ts":"deploy/linux/local-install-main.ts")],
+   entryPoints:o.profile==="web2-first-song/1"
+    ?[join(root,"deploy/linux/web2-service.ts"),join(root,"deploy/linux/web2-upgrade-cli.ts")]
+    :[join(root,"deploy/linux/local-install-main.ts")],
    outdir:join(o.outputDirectory,"analysis-only"),
    bundle:true,write:false,platform:"node",format:"esm",target:"es2024",metafile:true,packages:"external",
    external:["node:*","cloudflare:*","miniflare:*"],logLevel:"silent"});

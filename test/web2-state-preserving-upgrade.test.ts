@@ -2539,9 +2539,10 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   assert.notEqual(wrongPriorRollback.exitCode, 0);
   assert.match(wrongPriorRollback.stderr, /web2_upgrade_journal_conflict/);
 
-  // 3. Lost rm reply + no-effect create refusal -> test full pre-DB-transition rollback
-  //    AFTER prior retirement and Stage 4 commit! Restores backed-up gen-1 admission &
-  //    launch config, recreates and starts gen-1, and verifies gen-1 serves HTTPS again!
+  // 3. No-effect create refusal then lost create reply -> test full pre-start rollback
+  //    AFTER prior retirement, Stage 4 commit, AND unstarted gen-2 creation!
+  //    Removes unstarted gen-2 (Status==="created"), restores backed-up gen-1 admission
+  //    and launch config, recreates and starts gen-1, and verifies gen-1 serves HTTPS!
   const sCreateFail = await f.docker.readState();
   sCreateFail.injectRefusalNoEffect = "create";
   await f.docker.writeState(sCreateFail);
@@ -2554,6 +2555,16 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
     "creating",
   );
   assert.equal((await f.docker.readState()).containers.length, 0);
+  // Now let create succeed with a lost reply so gen-2 exists in Status==="created" (never started!).
+  const sCreateLostBeforeRollback = await f.docker.readState();
+  sCreateLostBeforeRollback.injectLostReply = "create";
+  await f.docker.writeState(sCreateLostBeforeRollback);
+  assert.notEqual(
+    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
+    0,
+  );
+  assert.equal((await f.docker.readState()).containers.length, 1);
+  assert.equal((await f.docker.readState()).containers[0]!.State.Status, "created");
   // Confirm Stage 4 already overwrote launch config to generation 2 while preserving backups!
   assert.equal(
     (
@@ -2655,22 +2666,55 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
     postRollbackCounts.start + 1,
   );
 
-  // Wait for gen-2 to finish maintenance.bootstrap initialize (DB transitioned!) and confirm
-  // rollback is now REFUSED with web2_upgrade_rollback_past_db_transition!
+  // 4b. Rollback racing live initialization (immediately in phase "starting", even
+  //     if web2-initialize-receipt.json has not been persisted yet!) MUST refuse!
+  const initReceiptPath = join(f.dirs.readiness, "web2-initialize-receipt.json");
+  await rm(initReceiptPath, { force: true });
+  const rollbackRacingInit = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.notEqual(rollbackRacingInit.exitCode, 0);
+  assert.match(
+    rollbackRacingInit.stderr,
+    /web2_upgrade_rollback_past_start_boundary/,
+  );
+
+  // Wait for gen-2 to finish maintenance.bootstrap initialize (D1 transitioned!).
   await waitForUpstreamReady(
     f.upstreamPort,
     f.upstreamCa,
     f.upstreamServerName,
     f.originHost,
   );
-  const rollbackAfterDb = await runOperatorCli(f.cliConfigPath, "rollback");
-  assert.notEqual(rollbackAfterDb.exitCode, 0);
-  assert.match(
-    rollbackAfterDb.stderr,
-    /web2_upgrade_rollback_past_db_transition/,
+  assert.equal(
+    (await readPrivateJSON<{ upgradeDigest: string }>(initReceiptPath))
+      .upgradeDigest.length,
+    64,
   );
 
-  // 5. Final retry reconciles already-running gen-2 without duplicate start!
+  // 4c. Simulate crash AFTER D1 committed and BEFORE web2-initialize-receipt.json
+  //     was written: stop gen-2 AND remove web2-initialize-receipt.json while journal
+  //     is in "starting". Absence of the receipt MUST NOT allow rollback to gen-1!
+  const gen2IdBeforeCrash = (await f.docker.readState()).containers[0]!.Id;
+  await execFileAsync(f.docker.docker, [
+    "container",
+    "stop",
+    "--time",
+    "30",
+    gen2IdBeforeCrash,
+  ]);
+  await rm(initReceiptPath, { force: true });
+  const rollbackMissingReceipt = await runOperatorCli(
+    f.cliConfigPath,
+    "rollback",
+  );
+  assert.notEqual(rollbackMissingReceipt.exitCode, 0);
+  assert.match(
+    rollbackMissingReceipt.stderr,
+    /web2_upgrade_rollback_past_start_boundary/,
+  );
+
+  // 5. Forward retry in "starting" restarts gen-2 cleanly -> idempotent D1
+  //    upgradeWeb2Schema succeeds -> writes web2-initialize-receipt.json -> passes!
+  const countsBeforeRecoveryStart = (await f.docker.readState()).counts;
   const finalRun = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.equal(finalRun.exitCode, 0, finalRun.stderr);
   const outcome = JSON.parse(
@@ -2678,11 +2722,16 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   ) as Web2StatePreservingUpgradeOutcome;
   const countsAtCompletion = (await f.docker.readState()).counts;
   assert.deepEqual(countsAtCompletion, {
-    create: postRollbackCounts.create + 1,
-    start: postRollbackCounts.start + 1,
-    stop: postRollbackCounts.stop + 1,
-    rm: postRollbackCounts.rm + 1,
+    create: countsBeforeRecoveryStart.create,
+    start: countsBeforeRecoveryStart.start + 1,
+    stop: countsBeforeRecoveryStart.stop,
+    rm: countsBeforeRecoveryStart.rm,
   });
+  assert.equal(
+    (await readPrivateJSON<{ upgradeDigest: string }>(initReceiptPath))
+      .upgradeDigest,
+    outcome.upgradeDigest,
+  );
 
   // --- Part C: Explicit file-write boundary tests on the completion tail (Probes B, C, D) ---
   const savedCompletedReceipt = await readFile(completedPath, "utf8");

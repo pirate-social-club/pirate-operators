@@ -299,7 +299,9 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         const row=found[0];
         assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
           row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
-        assert(!row.State.Running && row.State.Pid===0,"rollback_successor_still_running");
+        assert(row.State.Status==="created" && !row.State.Running && row.State.Pid===0 &&
+          (!row.State.StartedAt || row.State.StartedAt==="0001-01-01T00:00:00Z"),
+          "rollback_successor_already_started");
         await lease.record("container-rollback-remove-intent",{resourceKey:spec.key,name:spec.name,id:row.Id});
         await command(["container","rm",row.Id],signal,45,assertCurrent);
         await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
