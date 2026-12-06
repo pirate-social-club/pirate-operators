@@ -350,6 +350,16 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
       page.getByRole("navigation", { name: "Song activities" }),
     ).toHaveCount(0);
 
+    // Compact song row shows the in-card scrubber while playing and never shows lyrics or "Unknown author"
+    await expect(
+      detail.getByText("Unknown author", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      detail
+        .locator("[data-song-player]")
+        .getByRole("slider", { name: `Track position for ${LONG_TITLE}` }),
+    ).toBeVisible();
+
     // Same audio element keeps playing seamlessly with zero extra HTTP fetches
     const detailAudio = detail.getByLabel(`Audio for ${LONG_TITLE}`, {
       exact: true,
@@ -405,6 +415,11 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
         src: el.currentSrc,
       })),
     ).toEqual({ paused: true, time: 0, src: "" });
+    await expect(
+      detail
+        .locator("[data-song-player]")
+        .getByRole("slider", { name: `Track position for ${LONG_TITLE}` }),
+    ).toHaveCount(0);
 
     // Back from deep-linked/reloaded detail returns safely in-app to Home
     await page.getByRole("button", { name: "Back", exact: true }).click();
@@ -1164,6 +1179,7 @@ test("deferred routes recover from one-shot 503 on composer, lazy routes, shared
       await verifyRecovered(page);
       expect(errors).toEqual([]);
     } finally {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
       await context.close();
     }
   };

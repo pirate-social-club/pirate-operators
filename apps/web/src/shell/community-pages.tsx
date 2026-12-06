@@ -286,7 +286,6 @@ export function CommunityPages(props: CommunityPagesProps) {
           communityName={props.name}
           post={cardPost()}
           language={post()?.manifest.language}
-          lyricsText={post()?.lyricsText}
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
           activities={cardPost() ? detailActivities(cardPost()!.id) : []}

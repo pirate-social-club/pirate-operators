@@ -502,8 +502,11 @@ test("reference PostCard owns the compact SongPlayer and post detail owns its ac
     page.locator("[data-public-post-state=content] [data-song-player]"),
   ).toHaveAttribute("data-song-player", "0x" + "3".repeat(64));
   await expect(
-    page.getByText("A fixture lyric line", { exact: true }),
+    page.getByRole("heading", { name: "Published fixture song", level: 1 }),
   ).toBeVisible();
+  await expect(
+    page.getByText("A fixture lyric line", { exact: true }),
+  ).toHaveCount(0);
   await expect(
     page
       .getByRole("navigation", { name: "Song activities" })
@@ -617,21 +620,33 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("button", { name: "Open navigation", exact: true }),
     ).toHaveCount(0);
     const detail = page.locator("[data-public-post-state=content]");
-    const author = detail.getByText("Unknown author", { exact: true });
-    await expect(author).toBeInViewport();
-    const authorBox = await author.boundingBox();
-    expect(authorBox!.y).toBeGreaterThanOrEqual(64);
-    const lyricsBox = await detail
-      .getByText("A fixture lyric line", { exact: true })
-      .boundingBox();
+    await expect(
+      detail.getByText("Unknown author", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      detail.getByText("A fixture lyric line", { exact: true }),
+    ).toHaveCount(0);
+    const songHeading = detail.getByRole("heading", {
+      name: "Published fixture song",
+      level: 1,
+    });
+    await expect(songHeading).toBeInViewport();
+    const songHeadingBox = await songHeading.boundingBox();
+    expect(songHeadingBox!.y).toBeGreaterThanOrEqual(64);
     const activitiesBox = await detail
       .getByRole("navigation", { name: "Song activities" })
       .boundingBox();
-    expect(activitiesBox!.y).toBeLessThan(lyricsBox!.y);
+    expect(songHeadingBox!.y).toBeLessThan(activitiesBox!.y);
     await page.reload();
     await expect(
-      detail.getByText("Unknown author", { exact: true }),
+      detail.getByRole("heading", {
+        name: "Published fixture song",
+        level: 1,
+      }),
     ).toBeInViewport();
+    await expect(
+      detail.getByText("Unknown author", { exact: true }),
+    ).toHaveCount(0);
     await page.goto(origin + "/#/publish");
     await expect(footer).toBeHidden();
     await expect(
