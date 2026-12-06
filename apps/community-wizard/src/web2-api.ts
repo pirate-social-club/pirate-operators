@@ -139,7 +139,10 @@ export function createWeb2WizardClient(
             ? value.error
             : "The step is unavailable. Retain the original request.",
         ),
-        { status: response.status },
+        {
+          status: response.status,
+          code: record(value) && typeof value.code === "string" ? value.code : undefined,
+        },
       );
     if (
       !record(value) ||

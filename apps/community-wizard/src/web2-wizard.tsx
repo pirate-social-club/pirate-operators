@@ -90,13 +90,26 @@ export function Web2Wizard() {
 
   /** Runs one server step. Unknown failures stop setup; a lost transport
    * shows the connection page; an ended pairing shows the session page. */
-  async function perform(work: () => Promise<Web2Snapshot>, readOnly = false) {
+  async function perform(
+    work: () => Promise<Web2Snapshot>,
+    readOnly = false,
+    /** A failure this accepts is temporary: setup keeps going on fresh state. */
+    transient?: (e: unknown) => boolean,
+  ) {
     if (busy() || (!readOnly && view()?.busy)) return false;
     setBusy(true);
     try {
       setSnapshot(await work());
       return true;
     } catch (e) {
+      if (transient?.(e)) {
+        try {
+          setSnapshot(await api.state());
+        } catch {
+          setFailure({ kind: "connection-lost" });
+        }
+        return false;
+      }
       const message = e instanceof Error ? e.message : "This step did not complete.";
       if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
       else setFailure({ kind: "stopped", message });
@@ -328,16 +341,43 @@ export function Web2Wizard() {
 
   /** How often a pending chain operation is observed again. */
   const OBSERVE_MS = 3000;
+  /** Consecutive temporary (503) observation failures tolerated, such as a
+   * receipt not yet at the service's safe block. */
+  const OBSERVE_TEMPORARY_LIMIT = 5;
+  const temporaryFailures = new Map<string, number>();
+  /** Every expected recipient has a sent top-up. */
+  const fundingSent = (v: Web2Snapshot["view"]) => {
+    const topups = v.enrollment?.operations.filter((op) => op.kind === "topup") ?? [];
+    return topups.length >= v.recipients.length && topups.every((op) => op.state !== "planned" && op.state !== "signed");
+  };
+  /** Sends the funding mutation once. If its outcome is unknown or refused,
+   * reads enrollment status first and never resends on its own: only a
+   * dispatched result continues; otherwise setup stops for Try again. */
+  async function fund() {
+    try {
+      return await send("topup");
+    } catch (refused) {
+      const fresh = await api.state().catch(() => null);
+      if (fresh && !fresh.view.busy) {
+        const checked = await api.send("reconcile", {}, fresh).catch(() => null);
+        if (checked && fundingSent(checked.view)) return checked;
+      }
+      throw refused;
+    }
+  }
   /** The page the continuation needs now, from the snapshot alone. */
   type Stage =
     | {
         page: "wait";
         kind: "resuming" | "preparing" | "installing" | "registering" | "activating";
-        /** A step to run once, by key; with `every`, repeated after that many
-         * milliseconds while the page stays on this wait and the server is idle. */
-        auto?: [string, () => Promise<Web2Snapshot>, every?: number];
+        /** A step to run once, by key. Afterwards, if the page still asks for
+         * it: `every` repeats a read-only observation after that many
+         * milliseconds while the server is idle; `unsettled` stops setup with
+         * that reason, so Try again runs the step once more. Mutations never
+         * repeat on a timer. */
+        auto?: [string, () => Promise<Web2Snapshot>, then?: { every: number } | { unsettled: string }];
       }
-    | { page: "stopped"; message: string }
+    | { page: "failed"; message: string }
     | { page: "approve"; kind: "register" | "install" | "publish"; approve: () => Promise<Web2Snapshot>; expired?: boolean }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
@@ -382,25 +422,40 @@ export function Web2Wizard() {
       if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
       return { page: "approve", kind: "install", approve: install };
     }
-    // Chain operations settle after their reply: keep observing them with
-    // read-only reconciles until they are consumed. A reverted one cannot
-    // settle by waiting.
+    // Chain operations, by state. A dispatched one settles by observation
+    // (read-only reconcile on a timer). An unsent one (planned or signed) or
+    // a missing one needs its mutation, which the service resumes per
+    // operation and which runs once per attempt. A reverted one is final.
     const registration = operations("registration")[0];
-    // The service funds each recipient with its own top-up operation.
+    // The service funds each recipient with its own top-up operation, one
+    // after another, so an interruption can leave some recipients without one.
     const topups = operations("topup");
+    const unsent = (op: { state: string }) => op.state === "planned" || op.state === "signed";
     const reverted = v.enrollment?.operations.find((op) => op.state === "reverted");
-    if (reverted) return { page: "stopped", message: `The ${reverted.kind} transaction reverted.` };
-    // The first reconcile may redeem (an effect); once the registration
-    // operation exists, reconcile is a status read and is repeated.
-    if (!registration) return { page: "wait", kind: "registering", auto: ["register", () => send("reconcile")] };
+    if (reverted) return { page: "failed", message: `The ${reverted.kind} transaction reverted.` };
+    if (!registration)
+      // This reconcile may redeem the first registration (an effect).
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: ["register", () => send("reconcile"), { unsettled: "Registration did not start." }],
+      };
+    if (unsent(registration))
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: ["register-send", () => send("redeem"), { unsettled: "Registration was not sent." }],
+      };
     if (!registrationConsumed())
-      return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), OBSERVE_MS] };
-    // Funding is offered only where the policy grants an allowance; once its
-    // operation exists, only its confirmation is awaited.
-    if (v.fundingAvailable && !topups.length)
-      return { page: "wait", kind: "registering", auto: ["topup", () => send("topup")] };
-    if (topups.some((op) => op.state !== "consumed"))
-      return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), OBSERVE_MS] };
+      return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
+    if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: ["topup", fund, { unsettled: "Funding did not reach every recipient." }],
+      };
+    if (topups.some((op) => op.state === "dispatched"))
+      return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     if (!publishing) {
       const controller = v.selection!.controller;
       const prepare = () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
@@ -436,20 +491,37 @@ export function Web2Wizard() {
     },
     (auto) => {
       if (!auto) return;
-      const [key, run, every] = auto;
+      const [key, run, then] = auto;
+      // A read-only observation, including its first run, rides out a bounded
+      // run of temporary (503) failures; mutations never do.
+      const observe = Boolean(then && "every" in then);
+      const temporary = (e: unknown) => {
+        const count = (temporaryFailures.get(key) ?? 0) + 1;
+        temporaryFailures.set(key, count);
+        return (e as { status?: number })?.status === 503 && count <= OBSERVE_TEMPORARY_LIMIT;
+      };
+      const attempt = () =>
+        void perform(run, false, observe ? temporary : undefined).then((ok) => {
+          if (ok) temporaryFailures.delete(key);
+        });
       if (!attempted.has(key)) {
         attempted.add(key);
-        void perform(run);
+        attempt();
         return;
       }
-      if (!every) return;
+      if (then && "unsettled" in then) {
+        setFailure({ kind: "stopped", message: then.unsettled });
+        return;
+      }
+      if (!then) return;
       // Each new snapshot re-arms the observation; leaving the wait cancels it.
-      const timer = window.setTimeout(() => void perform(run), every);
+      const timer = window.setTimeout(attempt, then.every);
       return () => window.clearTimeout(timer);
     },
   );
   function tryAgain() {
     attempted.clear();
+    temporaryFailures.clear();
     setFailure(null);
     const lost = pending();
     void perform(() => api.state(), true).then((ok) => {
@@ -588,10 +660,10 @@ export function Web2Wizard() {
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage domain={new URL(view()!.selection!.origin).host} kind={s().kind} />}
           </Match>
-          <Match when={stage().page === "stopped" && (stage() as Extract<Stage, { page: "stopped" }>)}>
+          <Match when={stage().page === "failed" && (stage() as Extract<Stage, { page: "failed" }>)}>
             {(s) => (
               <div data-reason={s().message}>
-                <StatusPage kind="stopped" onAction={tryAgain} />
+                <StatusPage kind="transaction-failed" />
               </div>
             )}
           </Match>

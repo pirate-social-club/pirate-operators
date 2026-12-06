@@ -6,7 +6,11 @@ import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.t
 // A funded policy on one open page: registration and top-up confirmations are
 // observed until consumed, the top-up mutation runs exactly once, and a reload
 // with both consumed never tops up again. Session expiry while polling a busy
-// server ends the session; a dropped read does not.
+// server ends the session; a dropped read does not. Then each interrupted
+// shape (missing recipient, unsent or dispatched top-up, unsent registration,
+// zero recipients, refused or lost top-up reply, temporary observation
+// failures, reverted operation) is read by a reloaded page and handled as its
+// state needs.
 test("funded enrollment observes registration and top-up to completion without a reload", async ({
   page,
   context,
@@ -148,6 +152,181 @@ test("funded enrollment observes registration and top-up to completion without a
     expect((await f.state()).fundingAvailable).toBe(true);
     expect(posts("topup")).toBe(1);
     expect(f.broadcasts()).toBe(before + 1 + recipients);
+
+    // Recovery shapes after an interruption, each read by a reloaded page.
+    // Only the page's first state read is rewritten; its mutations reach the
+    // real server, which resumes each operation and skips consumed ones.
+    type Op = { kind: string; state: string };
+    const rewriteNextState = (change: (ops: Op[]) => Op[], times = 1) =>
+      page.route(
+        "**/api/web2/state",
+        async (route) => {
+          const reply = await route.fetch();
+          const body = await reply.json();
+          body.view.enrollment.operations = change(body.view.enrollment.operations);
+          await route.fulfill({ response: reply, json: body });
+        },
+        { times },
+      );
+    const replyWith = (action: string, change: (ops: Op[]) => Op[]) =>
+      page.route(
+        "**/api/web2/" + action,
+        async (route) => {
+          const reply = await route.fetch();
+          const body = await reply.json();
+          body.view.enrollment.operations = change(body.view.enrollment.operations);
+          await route.fulfill({ response: reply, json: body });
+        },
+        { times: 1 },
+      );
+    const quietFor = async (ms: number) => {
+      const count = requests.filter((r) => r.method === "POST").length;
+      await page.waitForTimeout(ms);
+      expect(requests.filter((r) => r.method === "POST").length).toBe(count);
+    };
+    const settled = () => expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
+    const broadcasts = f.broadcasts();
+
+    // A recipient without a top-up (interrupted between recipients): the
+    // top-up mutation runs once and setup continues.
+    let topupPosts = posts("topup");
+    await rewriteNextState((ops) => ops.slice(0, -1));
+    await page.reload();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts + 1);
+
+    // An unsent top-up (signed, never broadcast): the mutation runs once.
+    topupPosts = posts("topup");
+    await rewriteNextState((ops) => ops.map((op, i) => (i === ops.length - 1 ? { ...op, state: "signed" } : op)));
+    await page.reload();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts + 1);
+
+    // If the mutation leaves a recipient unfunded, setup stops instead of
+    // retrying on a timer; Try again re-reads state and, with the recipient
+    // still unfunded, runs it once more.
+    topupPosts = posts("topup");
+    await rewriteNextState((ops) => ops.slice(0, -1), 2);
+    await replyWith("topup", (ops) => ops.slice(0, -1));
+    await page.reload();
+    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Funding did not reach every recipient.");
+    expect(posts("topup")).toBe(topupPosts + 1);
+    await quietFor(4000);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts + 2);
+
+    // A dispatched top-up is only observed: reconcile, never the mutation.
+    topupPosts = posts("topup");
+    const reconcilePosts = posts("reconcile");
+    await rewriteNextState((ops) => ops.map((op, i) => (i === ops.length - 1 ? { ...op, state: "dispatched" } : op)));
+    await page.reload();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts);
+    expect(posts("reconcile")).toBe(reconcilePosts + 1);
+
+    // An unsent registration is sent again with redeem, once.
+    const redeemPosts = posts("redeem");
+    await rewriteNextState((ops) => ops.map((op) => (op.kind === "registration" ? { ...op, state: "planned" } : op)));
+    await page.reload();
+    await settled();
+    expect(posts("redeem")).toBe(redeemPosts + 1);
+
+    // An allowance with zero expected recipients (both policy amounts zero)
+    // needs no funding: setup continues without a top-up.
+    topupPosts = posts("topup");
+    await page.route(
+      "**/api/web2/state",
+      async (route) => {
+        const reply = await route.fetch();
+        const body = await reply.json();
+        body.view.recipients = [];
+        body.view.enrollment.operations = body.view.enrollment.operations.filter((op: Op) => op.kind !== "topup");
+        await route.fulfill({ response: reply, json: body });
+      },
+      { times: 1 },
+    );
+    await page.reload();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts);
+
+    // A refused top-up with no effect: the page reads enrollment status once,
+    // never resends, and stops. Try again resends only while status still
+    // shows the recipient unfunded.
+    topupPosts = posts("topup");
+    let statusChecks = posts("reconcile");
+    await rewriteNextState((ops) => ops.slice(0, -1), 99);
+    await page.route(
+      "**/api/web2/topup",
+      (route) => route.fulfill({ status: 503, json: { code: "hosted_request_refused", error: "refused" } }),
+      { times: 1 },
+    );
+    await replyWith("reconcile", (ops) => ops.slice(0, -1));
+    await page.reload();
+    await expect(heading("Setup stopped")).toBeVisible();
+    expect(posts("topup")).toBe(topupPosts + 1);
+    expect(posts("reconcile")).toBe(statusChecks + 1);
+    await quietFor(4000);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts + 2);
+    await page.unroute("**/api/web2/state");
+
+    // A top-up whose reply is lost after the service sent it: the status read
+    // shows every recipient funded, so setup continues without a resend.
+    topupPosts = posts("topup");
+    statusChecks = posts("reconcile");
+    await rewriteNextState((ops) => ops.slice(0, -1));
+    await page.route(
+      "**/api/web2/topup",
+      async (route) => {
+        await route.fetch();
+        await route.fulfill({ status: 503, json: { code: "hosted_acknowledgement_unknown", error: "unknown" } });
+      },
+      { times: 1 },
+    );
+    await page.reload();
+    await settled();
+    expect(posts("topup")).toBe(topupPosts + 1);
+    expect(posts("reconcile")).toBe(statusChecks + 1);
+    await expect(heading("Setup stopped")).toHaveCount(0);
+
+    // Observation rides out temporary (503) failures, such as a receipt not
+    // yet at the safe block, and still never sends the mutation.
+    topupPosts = posts("topup");
+    statusChecks = posts("reconcile");
+    // The page re-reads state after each temporary failure: keep it dispatched
+    // for the load and both re-reads, so only the third observation settles.
+    await rewriteNextState((ops) => ops.map((op, i) => (i === ops.length - 1 ? { ...op, state: "dispatched" } : op)), 3);
+    await page.route(
+      "**/api/web2/reconcile",
+      (route) => route.fulfill({ status: 503, json: { code: "hosted_request_refused", error: "not final" } }),
+      { times: 2 },
+    );
+    await page.reload();
+    await settled();
+    expect(posts("reconcile")).toBe(statusChecks + 3);
+    expect(posts("topup")).toBe(topupPosts);
+
+    // A reverted operation is final: no Try again and no further requests.
+    await page.route("**/api/web2/state", async (route) => {
+      const reply = await route.fetch();
+      const body = await reply.json();
+      body.view.enrollment.operations = body.view.enrollment.operations.map((op: Op, i: number) =>
+        i === body.view.enrollment.operations.length - 1 ? { ...op, state: "reverted" } : op,
+      );
+      await route.fulfill({ response: reply, json: body });
+    });
+    await page.reload();
+    await expect(heading("Setup can’t continue")).toBeVisible();
+    await expect(page.getByText("A network transaction failed.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button")).toHaveCount(0);
+    await quietFor(4000);
+    await page.unroute("**/api/web2/state");
+
+    // None of the recovery shapes broadcast anything new.
+    expect(f.broadcasts()).toBe(broadcasts);
   } finally {
     await f.close();
     process.chdir(previous);

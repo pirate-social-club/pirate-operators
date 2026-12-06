@@ -109,3 +109,7 @@ export const CantContinue: Story = {
   name: "cant-continue",
   render: () => <StatusPage kind="cant-continue" />,
 };
+export const TransactionFailed: Story = {
+  name: "transaction-failed",
+  render: () => <StatusPage kind="transaction-failed" />,
+};

@@ -95,11 +95,13 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
-type StatusKind = "live" | "stopped" | "cant-continue" | "connection-lost" | "session-ended";
+type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
 const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; action?: string }> = {
   stopped: { title: "Setup stopped", line: "Your progress is saved.", action: "Try again" },
   "cant-continue": { title: "Setup can’t continue", line: "This server can’t install communities." },
+  // Final: a reverted network transaction does not change by retrying.
+  "transaction-failed": { title: "Setup can’t continue", line: "A network transaction failed." },
   "connection-lost": {
     title: "Lost connection to your server",
     line: "Reconnect, then reload this page.",
