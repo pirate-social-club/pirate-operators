@@ -932,6 +932,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
+    toast.clear();
     setSignInError(null);
     setSignInSheet("waiting");
     setSettling(true);
@@ -1421,6 +1422,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     profileIntegration.controller()?.clear();
     savedKaraokeHistory.clear();
     try {
+      toast.clear();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       actionOwner.clear();
@@ -1804,6 +1806,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   offersRequest++;
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
+                  toast.clear();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
