@@ -202,7 +202,12 @@ ${p.tls.kind === "local-fixture-ca" ? "  tls internal\n" : ""}  @private path /_
   handle @private {
     respond 404
   }
+  @compressible {
+    not path /api/public/posts/*/audio
+    not header Range *
+  }
   handle {
+    encode @compressible zstd gzip
     reverse_proxy ${q(p.upstream)} {
       header_up Host ${q(new URL(p.origin).host)}
       header_up -Forwarded

@@ -323,6 +323,44 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
+const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";
+const HASHED_STATIC_ASSET_PATH =
+  /^\/app\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+
+/**
+ * Apply application security headers to static asset responses while limiting
+ * immutable caching strictly to successful, non-HTML, inventoried content-hashed
+ * assets explicitly marked immutable by the asset store.
+ */
+export function applyStaticAssetHeaders(
+  asset: Response,
+  pathname: string,
+  security: Headers | HeadersInit,
+): Response {
+  const assetHeaders = new Headers(asset.headers);
+  const securityHeaders = new Headers(security);
+  const upstreamCacheControl = asset.headers.get("cache-control");
+  const contentType = (asset.headers.get("content-type") ?? "").toLowerCase();
+  for (const [name, value] of securityHeaders) {
+    if (name.toLowerCase() === "cache-control") continue;
+    assetHeaders.set(name, value);
+  }
+  const allowImmutable =
+    asset.status === 200 &&
+    upstreamCacheControl === IMMUTABLE_STATIC_CACHE &&
+    HASHED_STATIC_ASSET_PATH.test(pathname) &&
+    !contentType.includes("text/html");
+  assetHeaders.set(
+    "cache-control",
+    allowImmutable ? IMMUTABLE_STATIC_CACHE : "no-store",
+  );
+  return new Response(asset.body, {
+    status: asset.status,
+    statusText: asset.statusText,
+    headers: assetHeaders,
+  });
+}
+
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 export async function web2PublishingActivationEnvironment(
   env: CommunityEnv,
@@ -659,14 +697,8 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request),
-        assetHeaders = new Headers(asset.headers);
-      for (const [name, value] of security) assetHeaders.set(name, value);
-      return new Response(asset.body, {
-        status: asset.status,
-        statusText: asset.statusText,
-        headers: assetHeaders,
-      });
+      const asset = await env.ASSETS.fetch(request);
+      return applyStaticAssetHeaders(asset, url.pathname, security);
     }
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
@@ -1330,14 +1362,8 @@ async function communityFetchBusiness(
       "method_not_allowed",
       405,
     );
-    const asset = await env.ASSETS.fetch(request),
-      assetHeaders = new Headers(asset.headers);
-    for (const [name, value] of security) assetHeaders.set(name, value);
-    return new Response(asset.body, {
-      status: asset.status,
-      statusText: asset.statusText,
-      headers: assetHeaders,
-    });
+    const asset = await env.ASSETS.fetch(request);
+    return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
     return reply(
       {
