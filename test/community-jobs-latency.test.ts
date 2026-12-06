@@ -216,7 +216,7 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
     ...publicProfile,
     sha256: hashJson(publicProfile),
   };
-  let providerPolls = 0;
+  let providerPolls: number = 0;
   let recognitionReady = false;
   let readyJobId: string | null = null;
   let f!: Awaited<ReturnType<typeof catalogCommunityFixture>>;
@@ -363,7 +363,7 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
     // On tick 2, also inject both a simultaneous overlapping delivery AND a sequential
     // duplicate delivery of the same wake message.
     for (let tick = 1; tick <= 4; tick++) {
-      const pollsAtStart = providerPolls;
+      const pollsAtStart: number = providerPolls;
       for (let step = 0; step < 4; step++) {
         now += 15_000;
         if (tick === 2 && step === 0) {

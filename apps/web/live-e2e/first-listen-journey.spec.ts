@@ -399,7 +399,8 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
       .locator("[data-community-post]")
       .getByRole("link", { name: LONG_TITLE, exact: true });
     await songLink.focus();
-    await page.keyboard.press("Enter");
+    await expect(songLink).toBeFocused();
+    await songLink.press("Enter");
     await expect(detail).toBeVisible();
 
     // Warm reload in same browser: audio resets (no autoplay) and renders cleanly

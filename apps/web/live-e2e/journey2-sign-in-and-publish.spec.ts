@@ -65,6 +65,8 @@ async function startJourney2Fixture(state: {
   verifyGate: Promise<void> | null;
   audioGate: Promise<void> | null;
   instrumentalGate: Promise<void> | null;
+  vocalsGate: Promise<void> | null;
+  dropCurrentInstrumental?: boolean;
   jobPhase: string;
   publishedInFeed: boolean;
   verifiedChallengeIds: string[];
@@ -282,6 +284,14 @@ async function startJourney2Fixture(state: {
         await readBody(req);
         if (slot === "instrumental" && state.instrumentalGate) {
           await state.instrumentalGate;
+          if (state.dropCurrentInstrumental) {
+            state.dropCurrentInstrumental = false;
+            if (!res.writableEnded) res.destroy();
+            return;
+          }
+        }
+        if (slot === "vocals" && state.vocalsGate) {
+          await state.vocalsGate;
         }
         if (aborted || res.destroyed) return;
         const existing = stems.get(slot);
@@ -382,6 +392,8 @@ for (const viewport of [
       verifyGate: null as Promise<void> | null,
       audioGate: null as Promise<void> | null,
       instrumentalGate: null as Promise<void> | null,
+      vocalsGate: null as Promise<void> | null,
+      dropCurrentInstrumental: false,
       jobPhase: "admission",
       publishedInFeed: false,
       verifiedChallengeIds: [] as string[],
@@ -569,14 +581,20 @@ for (const viewport of [
       await expect(stopButton).toBeVisible();
       await stopButton.click();
 
-      // Stopping returns cleanly to Release policy; holding instrumental on resume proves
-      // recovered progress starts from the 1 already-confirmed file.
+      // Stopping returns cleanly to Release policy; holding instrumental and vocals on
+      // resume proves recovered progress starts from the 1 already-confirmed file and
+      // advances to 2 of 3 files after instrumental completes.
       await expect(
         page.getByRole("heading", { name: "Release policy" }),
       ).toBeVisible({ timeout: 5000 });
       let releaseInstrumental2!: () => void;
+      let releaseVocals!: () => void;
+      state.dropCurrentInstrumental = true;
       state.instrumentalGate = new Promise<void>((resolvePromise) => {
         releaseInstrumental2 = resolvePromise;
+      });
+      state.vocalsGate = new Promise<void>((resolvePromise) => {
+        releaseVocals = resolvePromise;
       });
       releaseInstrumental1();
 
@@ -586,6 +604,11 @@ for (const viewport of [
       await expect(uploadingEl).not.toContainText("%");
       releaseInstrumental2();
       state.instrumentalGate = null;
+
+      await expect(uploadingEl).toContainText("2 of 3 files", { timeout: 5000 });
+      await expect(uploadingEl).not.toContainText("%");
+      releaseVocals();
+      state.vocalsGate = null;
 
       // Step 3: Review — human labels ("Catalog release", "English", "Allowed"), zero raw IDs or disclaimers.
       await expect(page.getByRole("heading", { name: "Review" })).toBeVisible({
@@ -632,6 +655,8 @@ for (const viewport of [
       verifyGate: null as Promise<void> | null,
       audioGate: null as Promise<void> | null,
       instrumentalGate: null as Promise<void> | null,
+      vocalsGate: null as Promise<void> | null,
+      dropCurrentInstrumental: false,
       jobPhase: "admission",
       publishedInFeed: false,
       verifiedChallengeIds: [] as string[],
