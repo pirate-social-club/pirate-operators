@@ -57,7 +57,7 @@ import {
   INSTALLATION_INGRESS_WAIT_MS,
   IngressStartupFailure,
   PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
-  REGISTERED_INGRESS_WAIT_MS,
+  REGISTERED_INDEX_CATCHUP_WAIT_MS,
   inspectCommunityIngress,
   publicIngressFrom,
   retainPublicIngress,
@@ -87,7 +87,7 @@ export function publishingActivationStartAdmissionBufferMs(
   const count = Math.max(1, containerCount);
   const readinessMs = hasInstallationProbe
     ? INSTALLATION_INGRESS_WAIT_MS
-    : REGISTERED_INGRESS_WAIT_MS;
+    : REGISTERED_INDEX_CATCHUP_WAIT_MS;
   return (
     CONTAINER_START_BUDGET_MS * count +
     readinessMs +
