@@ -83,6 +83,43 @@ test("paired Web2 Wizard retains one original across lost redeem reply and resta
 });
 
 
+test("an ambiguous first registration survives restart and observational actions until an explicit redeem", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    let view = await f.send("prepare", f.prepareInput);
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    // The install's inline redeem is lost before reaching the service.
+    f.loseRedeemBeforeDelivery(1);
+    view = await f.install();
+    assert.equal(view.phase, "unknown");
+    assert.equal(view.registrationRetryRequired, true);
+    view = await f.send("registration-status", {});
+    assert.equal(view.registrationRetryRequired, true);
+    await f.restart();
+    assert.equal((await f.state()).registrationRetryRequired, true);
+    // Observational actions over the running installation keep the marker
+    // and never redeem.
+    view = await f.send("installation-status", {});
+    assert.equal(view.registrationRetryRequired, true);
+    view = await f.send("reconcile", {});
+    assert.equal(view.registrationRetryRequired, true);
+    // Competing effect actions are refused while the marker is outstanding.
+    const refused = await f.post("installation-prepare", {});
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "web2_registration_retry_required");
+    assert.equal(f.redeemDeliveries(), 0);
+    assert.equal(f.broadcasts(), 0);
+    // The explicit redeem (Try again) sends exactly one registration.
+    view = await f.send("redeem", {});
+    assert.equal(f.redeemDeliveries(), 1);
+    assert.equal(f.broadcasts(), 1);
+    assert.equal(view.registrationRetryRequired, false);
+    assert.equal(view.enrollment?.operations[0]?.kind, "registration");
+  } finally {
+    await f.close();
+  }
+});
+
 test("the Wizard gates registration on a running installation and publishing on its receipt", async () => {
   const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
   try {

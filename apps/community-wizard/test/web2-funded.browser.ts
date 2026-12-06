@@ -108,8 +108,25 @@ test("funded enrollment observes registration and top-up to completion without a
     await unconfirmed(2);
     await page.reload();
     await unconfirmed(3);
-    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    // An observational action over the running installation keeps the marker
+    // and a competing effect action is refused; a reopen still only reads.
+    const post = (action: string) =>
+      page.evaluate(async (action) => {
+        const state = await (await fetch("/api/web2/state", { cache: "no-store" })).json();
+        const reply = await fetch("/api/web2/" + action, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Wizard-Token": state.csrf },
+          body: JSON.stringify({ revision: state.view.revision }),
+        });
+        return reply.status;
+      }, action);
+    expect(await post("installation-status")).toBe(200);
+    expect(await post("installation-prepare")).toBe(409);
+    await page.reload();
     await unconfirmed(4);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await unconfirmed(5);
     await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect.poll(() => f.redeemDeliveries()).toBe(1);
 

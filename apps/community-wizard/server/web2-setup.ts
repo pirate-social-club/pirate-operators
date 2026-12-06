@@ -367,6 +367,14 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    // An ambiguous first registration admits only status reads over the
+    // existing running installation and the explicit redeem (Try again).
+    insist(
+      !registrationAmbiguous() ||
+        ["registration-status", "reconcile", "installation-status", "redeem"].includes(action),
+      "web2_registration_retry_required",
+      409,
+    );
     if (action === "installation-prepare" && journal.installPlan && journal.pending !== "installation-prepare") {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
@@ -802,7 +810,9 @@ export async function createWeb2Setup(
           }
         }
       } else insist(false, "unknown_web2_action", 404);
-      if (action === "reconcile" && ambiguousBefore && !hasRegistration()) keepPending = true;
+      // Only an explicit redeem or a recorded registration settles the marker;
+      // every observational action that finds none keeps it.
+      if (ambiguousBefore && action !== "redeem" && !hasRegistration()) keepPending = true;
       journal.pending = uncertainInstall ? "install" : keepPending ? journal.pending : null;
       if (keepPending) journal.phase = "unknown";
       journal.revision++;
