@@ -51,6 +51,7 @@ export interface Web2UpgradeOperationConfiguration {
   keyAgent?: { socket: string; web2SigningDirectory: string };
   rpcTransportUrl?: string;
   policy?: unknown;
+  serviceConfigurationFile?: string;
   readback?: Web2UpgradeReadbackExpectation;
 }
 
@@ -120,6 +121,9 @@ export async function runWeb2UpgradeOperation(
     ...(Object.hasOwn(row, "keyAgent") ? ["keyAgent"] : []),
     ...(Object.hasOwn(row, "rpcTransportUrl") ? ["rpcTransportUrl"] : []),
     ...(Object.hasOwn(row, "policy") ? ["policy"] : []),
+    ...(Object.hasOwn(row, "serviceConfigurationFile")
+      ? ["serviceConfigurationFile"]
+      : []),
     ...(Object.hasOwn(row, "readback") ? ["readback"] : []),
   ]);
   assert(
@@ -127,7 +131,10 @@ export async function runWeb2UpgradeOperation(
       typeof cfg.installationId === "string" &&
       cfg.installationId.length > 0 &&
       typeof cfg.controlDirectory === "string" &&
-      cfg.controlDirectory.startsWith("/"),
+      cfg.controlDirectory.startsWith("/") &&
+      (cfg.serviceConfigurationFile === undefined ||
+        (typeof cfg.serviceConfigurationFile === "string" &&
+          cfg.serviceConfigurationFile.startsWith("/"))),
     "web2_upgrade_cli_configuration_invalid",
   );
   screenConfiguration(cfg);
@@ -196,6 +203,9 @@ export async function runWeb2UpgradeOperation(
         successorBootstrap: cfg.successorBootstrap,
         successorPolicy: cfg.successorPolicy,
         controllerApproval: approval,
+        ...(cfg.serviceConfigurationFile
+          ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
+          : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
       },
       signal,
@@ -313,6 +323,9 @@ export async function runWeb2UpgradeOperation(
         successorBootstrap: cfg.successorBootstrap,
         successorPolicy: cfg.successorPolicy,
         controllerApproval: approval,
+        ...(cfg.serviceConfigurationFile
+          ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
+          : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
         signRelease: (body) =>
           signDynamic("full-release", body, successorPolicy.generation),

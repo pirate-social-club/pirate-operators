@@ -46,6 +46,7 @@ import {
 import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
 import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
+import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import {
   canonicalDigest,
@@ -974,7 +975,11 @@ async function runOperatorCli(
   }
 }
 
-async function createDisposableInstallationFixture(t: TestContext) {
+async function createDisposableInstallationFixture(
+  t: TestContext,
+  options: { seedPost?: boolean } = {},
+) {
+  const seedPost = options.seedPost ?? true;
   const baseTmp = await releaseSafeTempRoot();
   const root = await mkdtemp(join(baseTmp, "pirate-web2-upgrade-"));
   await chmod(root, 0o700);
@@ -1851,140 +1856,142 @@ process.on("SIGINT", stop);
   );
   hosted.pins.set(postManifestPin.uri, postManifestBytes);
 
-  const publishTxHash = await publisherWallet.sendTransaction({
-    to: input.config.postsContract,
-    data: encodeFunctionData({
-      abi: postsAbi,
-      functionName: "publishRevision",
-      args: [
-        input.config.communityId,
-        postId,
-        0n,
-        BigInt(input.config.configurationRevision),
-        gen1Session.authorId,
-        0,
-        postManifestPin.sha256,
-        postManifestPin.uri,
-      ],
-    }),
-  });
-  await hosted.mine();
-  const publishReceipt = await hosted.client.getTransactionReceipt({
-    hash: publishTxHash,
-  });
-  assert.equal(publishReceipt.status, "success");
-
-  // Stop gen-1 cleanly, persist the published song obligations & R2 audio, and restart gen-1.
-  await execFileAsync(docker.docker, [
-    "container",
-    "stop",
-    "--time",
-    "30",
-    gen1ContainerId,
-  ]);
-  const seedMf = new Miniflare({
-    modules: true,
-    script: "export default { fetch() { return new Response('seed'); } }",
-    compatibilityDate: "2026-08-06",
-    d1Databases: { DB: `database-${durableScope}` },
-    r2Buckets: { MEDIA: `objects-${durableScope}` },
-    d1Persist: dirs.database,
-    r2Persist: dirs.objects,
-  });
-  try {
-    const db = await seedMf.getD1Database("DB");
-    const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
-    const submissionId = "11111111-1111-4111-8111-111111111111";
-    const jobId = "22222222-2222-4222-8222-222222222222";
-    const nowSec = hosted.state.clock;
-    await media.put(`submissions/${submissionId}/audio.mp3`, audioBytes, {
-      httpMetadata: { contentType: "audio/mpeg" },
-    });
-    await db.batch([
-      db
-        .prepare(
-          `INSERT INTO media_submissions(
-            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-            object_key,upload_state,object_etag,created_at,sealed_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .bind(
-          submissionId,
-          gen1Profile.accountId,
-          gen1Session.authorId,
+  if (seedPost) {
+    const publishTxHash = await publisherWallet.sendTransaction({
+      to: input.config.postsContract,
+      data: encodeFunctionData({
+        abi: postsAbi,
+        functionName: "publishRevision",
+        args: [
+          input.config.communityId,
           postId,
-          "idem-upgrade-fixture-1",
-          hashText("req-upgrade-fixture-1"),
-          JSON.stringify({
-            title: postManifest.title,
-            language: postManifest.language,
-            rating: postManifest.rating,
-            lyricsText: lyricsObj.sourceText,
-          }),
-          ownerWallet,
-          JSON.stringify({ mode: "owner_curated" }),
-          audioPin.sha256,
-          audioBytes.byteLength,
-          `submissions/${submissionId}/audio.mp3`,
-          "sealed",
-          "etag-upgrade-fixture-1",
-          nowSec,
-          nowSec,
-        ),
-      db
-        .prepare(
-          `INSERT INTO publication_jobs(
-            job_id,submission_id,input_hash,authority_json,phase,
-            progress_json,revision,due_at,created_at,updated_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .bind(
-          jobId,
-          submissionId,
-          hashText("job-input-upgrade-fixture-1"),
-          JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
-          "publication",
-          JSON.stringify({ transactionHash: publishTxHash }),
-          1,
-          nowSec,
-          nowSec,
-          nowSec,
-        ),
-      db
-        .prepare(
-          `INSERT INTO publication_catalog_obligations(
-            job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
-          ) VALUES(?,?,?,?,?,?,?,?)`,
-        )
-        .bind(
-          jobId,
-          intentJson,
-          intentSha256,
-          reservationId,
-          "complete",
-          JSON.stringify({ postId, transactionHash: publishTxHash }),
-          JSON.stringify({ transactionHash: publishTxHash, status: "success" }),
-          JSON.stringify({ promoted: true, reservationId }),
-        ),
-      db
-        .prepare(
-          "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
-        )
-        .bind(nowSec, jobId),
-    ]);
-  } finally {
-    await seedMf.dispose();
-  }
+          0n,
+          BigInt(input.config.configurationRevision),
+          gen1Session.authorId,
+          0,
+          postManifestPin.sha256,
+          postManifestPin.uri,
+        ],
+      }),
+    });
+    await hosted.mine();
+    const publishReceipt = await hosted.client.getTransactionReceipt({
+      hash: publishTxHash,
+    });
+    assert.equal(publishReceipt.status, "success");
 
-  // Restart gen-1 and reset Docker counters to 0 so test assertions measure upgrade mutations cleanly!
-  await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);
-  await waitForUpstreamReady(
-    upstreamPort,
-    upstreamCa,
-    upstreamServerName,
-    originHost,
-  );
+    // Stop gen-1 cleanly, persist the published song obligations & R2 audio, and restart gen-1.
+    await execFileAsync(docker.docker, [
+      "container",
+      "stop",
+      "--time",
+      "30",
+      gen1ContainerId,
+    ]);
+    const seedMf = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('seed'); } }",
+      compatibilityDate: "2026-08-06",
+      d1Databases: { DB: `database-${durableScope}` },
+      r2Buckets: { MEDIA: `objects-${durableScope}` },
+      d1Persist: dirs.database,
+      r2Persist: dirs.objects,
+    });
+    try {
+      const db = await seedMf.getD1Database("DB");
+      const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+      const submissionId = "11111111-1111-4111-8111-111111111111";
+      const jobId = "22222222-2222-4222-8222-222222222222";
+      const nowSec = hosted.state.clock;
+      await media.put(`submissions/${submissionId}/audio.mp3`, audioBytes, {
+        httpMetadata: { contentType: "audio/mpeg" },
+      });
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO media_submissions(
+              submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+              metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+              object_key,upload_state,object_etag,created_at,sealed_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            submissionId,
+            gen1Profile.accountId,
+            gen1Session.authorId,
+            postId,
+            "idem-upgrade-fixture-1",
+            hashText("req-upgrade-fixture-1"),
+            JSON.stringify({
+              title: postManifest.title,
+              language: postManifest.language,
+              rating: postManifest.rating,
+              lyricsText: lyricsObj.sourceText,
+            }),
+            ownerWallet,
+            JSON.stringify({ mode: "owner_curated" }),
+            audioPin.sha256,
+            audioBytes.byteLength,
+            `submissions/${submissionId}/audio.mp3`,
+            "sealed",
+            "etag-upgrade-fixture-1",
+            nowSec,
+            nowSec,
+          ),
+        db
+          .prepare(
+            `INSERT INTO publication_jobs(
+              job_id,submission_id,input_hash,authority_json,phase,
+              progress_json,revision,due_at,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            jobId,
+            submissionId,
+            hashText("job-input-upgrade-fixture-1"),
+            JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
+            "publication",
+            JSON.stringify({ transactionHash: publishTxHash }),
+            1,
+            nowSec,
+            nowSec,
+            nowSec,
+          ),
+        db
+          .prepare(
+            `INSERT INTO publication_catalog_obligations(
+              job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+            ) VALUES(?,?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            jobId,
+            intentJson,
+            intentSha256,
+            reservationId,
+            "complete",
+            JSON.stringify({ postId, transactionHash: publishTxHash }),
+            JSON.stringify({ transactionHash: publishTxHash, status: "success" }),
+            JSON.stringify({ promoted: true, reservationId }),
+          ),
+        db
+          .prepare(
+            "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
+          )
+          .bind(nowSec, jobId),
+      ]);
+    } finally {
+      await seedMf.dispose();
+    }
+
+    // Restart gen-1 and reset Docker counters to 0 so test assertions measure upgrade mutations cleanly!
+    await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);
+    await waitForUpstreamReady(
+      upstreamPort,
+      upstreamCa,
+      upstreamServerName,
+      originHost,
+    );
+  }
   const resetState = await docker.readState();
   resetState.counts = { create: 0, start: 0, stop: 0, rm: 0 };
   await docker.writeState(resetState);
@@ -2115,7 +2122,9 @@ process.on("SIGINT", stop);
       },
       rpcTransportUrl: hosted.proxyUrl,
       policy: policyDoc,
-      readback: { expectedPostId: postId, timeoutMs: 25_000 },
+      readback: seedPost
+        ? { expectedPostId: postId, timeoutMs: 25_000 }
+        : { timeoutMs: 25_000 },
       ...overrides,
     };
     await writeFile(targetPath, JSON.stringify(cfg, null, 2) + "\n", {
@@ -2177,6 +2186,14 @@ process.on("SIGINT", stop);
     writeCliConfig,
     postId,
     audioBytes,
+    audioPin,
+    publisherWallet,
+    ownerWallet,
+    keySocket,
+    keyAuthenticationFile,
+    policyDoc,
+    deployment,
+    ingressTlsCertFile: ingressTls.certificateFile,
     sessionCookie,
     gen1Session,
     gen1Profile,
@@ -5640,4 +5657,650 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
   await verifyThroughPublicIngress([QUALIFIED_MIRROR_CID]);
   await gen2Svc2.shutdown();
   await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+});
+
+test("service boot-entry promotion with crash/retry and custody checks, plus pre-stop predecessor baseline capture, empty-feed/missing-post/changed-bytes refusals, legitimate new posts, and legitimately empty communities", async (t) => {
+  // --- Part A & B: Service boot-entry promotion, custody checks, crash/retry, and
+  //     populated predecessor baseline capture with caller omitting expectedPostId ---
+  const f = await createDisposableInstallationFixture(t);
+  const serviceDir = join(f.root, "installed-service-boot");
+  const serviceSecretsDir = join(serviceDir, "service-secrets");
+  const serviceWizardDir = join(f.root, "boot-wizard");
+  const serviceNonceDir = join(f.root, "boot-nonces");
+  await mkdir(serviceSecretsDir, { recursive: true, mode: 0o700 });
+  await chmod(serviceDir, 0o700);
+  await mkdir(serviceWizardDir, { recursive: true, mode: 0o700 });
+  await mkdir(serviceNonceDir, { recursive: true, mode: 0o700 });
+
+  const frontPort = await reserveLoopbackPort();
+  const innerPort = await reserveLoopbackPort();
+  const serviceConfigPath = join(serviceDir, "web2-local-installation.json");
+  const runtimeProfilePath = join(serviceDir, "web2-runtime-profile.json");
+  const backendConfigPath = join(serviceSecretsDir, "backend.json");
+
+  const {
+    schema: _ds,
+    name: _dn,
+    origin: _do,
+    planId: _dp,
+    directoryProfile: _ddp,
+    ...wizardDeployment
+  } = f.deployment;
+  const gen1RuntimeProfileObj = {
+    schema: "pirate.linux-web2-runtime/1",
+    installationId: f.installationId,
+    backendConfigurationFile: join(f.dirs.gen1Release, "source/backend.ts"),
+    wizardDirectory: serviceWizardDir,
+    pairingNonceDirectory: serviceNonceDir,
+    frontPort,
+    innerPort,
+  };
+  const gen1LocalConfigObj = {
+    schema: "pirate.web2-local-installation/1",
+    release: f.gen1Bootstrap,
+    trust: f.trust,
+    runtimeProfileFile: runtimeProfilePath,
+  };
+  const gen1BackendConfigObj = {
+    schema: "pirate.production-web2-bootstrap/1",
+    installationId: f.installationId,
+    controlDirectory: f.dirs.control,
+    bootstrap: f.gen1Bootstrap,
+    trust: f.trust,
+    bindingPolicy: f.priorPolicy,
+    keyAuthenticationFile: f.keyAuthenticationFile,
+    keyAgent: { socket: f.keySocket, web2SigningDirectory: f.dirs.web2Signing },
+    managedInputsFile: join(serviceSecretsDir, "managed-inputs.json"),
+    managedInputsTrust: f.trust,
+    rpcTransportUrl: f.hosted.proxyUrl,
+    signingOrigin: f.origin,
+    wizardDirectory: serviceWizardDir,
+    media: { keyRef: "media-vault", keyGeneration: 1 },
+    dns: { serverIpv4: "127.0.0.1" },
+    canonicalIngress: { port: f.ingress.httpsPort, caFile: f.ingressTlsCertFile },
+    wizard: {
+      notice: "Test boot entry",
+      deployment: wizardDeployment,
+      configuration: {
+        operatorPayments: f.input.config.operatorPayments,
+        signingKeyId: f.input.config.signingKeyId,
+        policies: f.input.config.policies,
+      },
+      policy: f.policyDoc,
+    },
+  };
+  const writeGen1BootEntry = async () => {
+    await writeFile(runtimeProfilePath, JSON.stringify(gen1RuntimeProfileObj, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(serviceConfigPath, JSON.stringify(gen1LocalConfigObj, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(backendConfigPath, JSON.stringify(gen1BackendConfigObj, null, 2) + "\n", { mode: 0o600 });
+  };
+  await writeGen1BootEntry();
+
+  // Before upgrade: the single operator boot selector resolves GEN-1!
+  const preBootCmd = await resolveWeb2ServiceBootCommand(serviceConfigPath);
+  assert.equal(preBootCmd.releaseRoot, f.dirs.gen1Release);
+  assert.equal(preBootCmd.sourceHead, GEN1_SOURCE_HEAD);
+  assert.equal(preBootCmd.node, join(f.dirs.gen1Release, "toolchain/node"));
+  assert.equal(preBootCmd.argv[2], join(f.dirs.gen1Release, "source/deploy/linux/web2-service.ts"));
+  assert.equal(preBootCmd.argv[3], serviceConfigPath);
+
+  const sessionCookieFile = join(f.root, "boot-test-session.txt");
+  await writeFile(sessionCookieFile, f.sessionCookie + "\n", { mode: 0o600 });
+  const sessionSecretToken = f.sessionCookie.split("=")[1]!;
+
+  // Notice: intentionally OMIT expectedPostId so pre-stop baseline capture binds the song!
+  const bootUpgradeCfgPath = join(f.root, "upgrade-op-with-boot-entry.json");
+  await f.writeCliConfig(
+    {
+      serviceConfigurationFile: serviceConfigPath,
+      readback: {
+        sessionCookieFile,
+        expectedSessionAuthorId: f.gen1Session.authorId,
+        expectedProfileDisplayName: "Harbor Steward",
+        timeoutMs: 25_000,
+      },
+    },
+    bootUpgradeCfgPath,
+  );
+
+  // Private custody negative controls MUST fail closed BEFORE stopping gen-1!
+  const stopsBeforeNeg = (await f.docker.readState()).counts.stop;
+  await chmod(serviceConfigPath, 0o644);
+  assert.notEqual((await runOperatorCli(bootUpgradeCfgPath, "upgrade")).exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBeforeNeg);
+  await chmod(serviceConfigPath, 0o600);
+
+  await writeFile(
+    runtimeProfilePath,
+    JSON.stringify({ ...gen1RuntimeProfileObj, backendConfigurationFile: "/tmp/foreign-backend.ts" }) + "\n",
+    { mode: 0o600 },
+  );
+  const badProfileRes = await runOperatorCli(bootUpgradeCfgPath, "upgrade");
+  assert.notEqual(badProfileRes.exitCode, 0);
+  assert.match(badProfileRes.stderr, /web2_upgrade_service_boot_entry_mismatch/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBeforeNeg);
+  await writeFile(runtimeProfilePath, JSON.stringify(gen1RuntimeProfileObj, null, 2) + "\n", { mode: 0o600 });
+
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify({ ...gen1BackendConfigObj, signingOrigin: "https://privateKey.invalid" }) + "\n",
+    { mode: 0o600 },
+  );
+  const embeddedKeyRes = await runOperatorCli(bootUpgradeCfgPath, "upgrade");
+  assert.notEqual(embeddedKeyRes.exitCode, 0);
+  assert.match(embeddedKeyRes.stderr, /production_issuer_private_key_refused/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBeforeNeg);
+  await writeFile(backendConfigPath, JSON.stringify(gen1BackendConfigObj, null, 2) + "\n", { mode: 0o600 });
+
+  // Pause before "starting" (at "creating") -> persisted service boot entry MUST still point strictly to gen-1!
+  const pauseSt = await f.docker.readState();
+  pauseSt.injectRefusalNoEffect = "create";
+  await f.docker.writeState(pauseSt);
+  assert.notEqual((await runOperatorCli(bootUpgradeCfgPath, "upgrade")).exitCode, 0);
+  assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen1Release);
+  // Rollback leaves gen-1 boot entry untouched and gen-1 running!
+  const rbBeforePromote = await runOperatorCli(bootUpgradeCfgPath, "rollback");
+  assert.equal(rbBeforePromote.exitCode, 0, rbBeforePromote.stderr);
+  assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen1Release);
+
+  // Full forward upgrade promotes ALL 3 boot entry files automatically & captures predecessorBaseline!
+  const promotedUpgradeRes = await runOperatorCli(bootUpgradeCfgPath, "upgrade");
+  assert.equal(promotedUpgradeRes.exitCode, 0, promotedUpgradeRes.stderr);
+  assert(!promotedUpgradeRes.stdout.includes(sessionSecretToken));
+  const promotedOutcome = JSON.parse(promotedUpgradeRes.stdout.trim()) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(promotedOutcome.generation, 2);
+
+  // Verify the SAME operator boot entry now resolves GEN-2 with ZERO scratch rewrites!
+  const postBootCmd = await resolveWeb2ServiceBootCommand(serviceConfigPath);
+  assert.equal(postBootCmd.releaseRoot, f.dirs.gen2Release);
+  assert.equal(postBootCmd.sourceHead, GEN2_SOURCE_HEAD);
+  assert.equal(postBootCmd.node, join(f.dirs.gen2Release, "toolchain/node"));
+  assert.equal(postBootCmd.argv[2], join(f.dirs.gen2Release, "source/deploy/linux/web2-service.ts"));
+  assert.equal(postBootCmd.argv[3], serviceConfigPath);
+  const promotedBackendOnDisk = await readPrivateJSON<{
+    bootstrap: SignedRecord<Web2BootstrapRelease>;
+    bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  }>(backendConfigPath, 16 * 1024 ** 2);
+  assert.equal(canonicalDigest(promotedBackendOnDisk.bootstrap), canonicalDigest(f.gen2Bootstrap));
+  assert.equal(canonicalDigest(promotedBackendOnDisk.bindingPolicy), canonicalDigest(f.successorPolicy));
+
+  // Verify predecessorBaseline was bound in completed receipt (zero session secrets)!
+  const completedRaw = await readFile(join(f.dirs.plan, "web2-upgrade-completed.json"), "utf8");
+  assert(!completedRaw.includes(sessionSecretToken));
+  const completedReceipt = JSON.parse(completedRaw) as CompletedWeb2UpgradeReceipt;
+  assert.equal(completedReceipt.serviceConfigurationFile, serviceConfigPath);
+  assert.equal(completedReceipt.predecessorBaseline?.emptyFeed, false);
+  assert.equal(completedReceipt.predecessorBaseline?.samplePost?.postId, f.postId);
+  assert.equal(completedReceipt.predecessorBaseline?.samplePost?.audioRange, "bytes=0-1023");
+  assert.equal(completedReceipt.predecessorBaseline?.samplePost?.audioByteLength, 1024);
+  assert.equal(
+    completedReceipt.predecessorBaseline?.samplePost?.audioRangeSha256,
+    hash(f.audioBytes.subarray(0, 1024)),
+  );
+
+  // Offline crash/retry at ALL 3 promotion file-write boundaries (unreachable RPC, no key agent)!
+  const savedPromotedBackend = await readFile(backendConfigPath, "utf8");
+  const savedPromotedProfile = await readFile(runtimeProfilePath, "utf8");
+  const offlinePromotedCfgPath = join(f.root, "upgrade-op-offline-boot.json");
+  await writeFile(
+    offlinePromotedCfgPath,
+    JSON.stringify({
+      schema: "pirate.linux-web2-upgrade-operation/1",
+      installationId: f.installationId,
+      controlDirectory: f.dirs.control,
+      trust: f.trust,
+      priorPolicy: f.priorPolicy,
+      successorBootstrap: f.gen2Bootstrap,
+      successorPolicy: f.successorPolicy,
+      controllerApproval: f.gen2Approval,
+      rpcTransportUrl: "http://127.0.0.1:1/offline-unreachable",
+      serviceConfigurationFile: serviceConfigPath,
+      readback: { sessionCookieFile, timeoutMs: 15_000 },
+    } satisfies Web2UpgradeOperationConfiguration) + "\n",
+    { mode: 0o600 },
+  );
+  const synthCompletedJournal: Web2UpgradeJournal = {
+    schema: "pirate.web2-state-preserving-upgrade-journal/1",
+    phase: "completed",
+    installationId: completedReceipt.installationId,
+    durableScope: completedReceipt.durableScope,
+    originalPlanDigest: completedReceipt.originalPlanDigest,
+    originalNativeDigest: completedReceipt.originalDigest,
+    previousGeneration: completedReceipt.previousGeneration,
+    targetGeneration: completedReceipt.generation,
+    previousReleaseSha256: completedReceipt.previousReleaseSha256,
+    targetReleaseSha256: completedReceipt.releaseSha256,
+    priorPolicyDigest: completedReceipt.priorPolicyDigest,
+    successorPolicyDigest: completedReceipt.successorPolicyDigest,
+    successorBootstrapDigest: completedReceipt.successorBootstrapDigest,
+    controllerApprovalDigest: completedReceipt.controllerApprovalDigest,
+    targetDigest: completedReceipt.targetDigest,
+    serviceConfigurationFile: serviceConfigPath,
+    predecessorBaseline: completedReceipt.predecessorBaseline,
+    upgradeDigest: completedReceipt.upgradeDigest,
+  };
+  const jPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+
+  // Crash boundary 1: completedPath written, NONE of the 3 boot files promoted yet.
+  await writeGen1BootEntry();
+  await writeFile(jPath, JSON.stringify(synthCompletedJournal) + "\n", { mode: 0o600 });
+  const r1 = await runOperatorCli(offlinePromotedCfgPath, "upgrade");
+  assert.equal(r1.exitCode, 0, r1.stderr);
+  assert.deepEqual(JSON.parse(r1.stdout.trim()), promotedOutcome);
+  assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
+  await assert.rejects(() => lstat(jPath), /ENOENT/);
+
+  // Crash boundary 2: backend.json promoted, profile + local config still gen-1.
+  await writeGen1BootEntry();
+  await writeFile(backendConfigPath, savedPromotedBackend, { mode: 0o600 });
+  await writeFile(jPath, JSON.stringify(synthCompletedJournal) + "\n", { mode: 0o600 });
+  const r2 = await runOperatorCli(offlinePromotedCfgPath, "upgrade");
+  assert.equal(r2.exitCode, 0, r2.stderr);
+  assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
+  await assert.rejects(() => lstat(jPath), /ENOENT/);
+
+  // Crash boundary 3: backend.json + profile promoted, web2-local-installation.json still gen-1.
+  await writeGen1BootEntry();
+  await writeFile(backendConfigPath, savedPromotedBackend, { mode: 0o600 });
+  await writeFile(runtimeProfilePath, savedPromotedProfile, { mode: 0o600 });
+  await writeFile(jPath, JSON.stringify(synthCompletedJournal) + "\n", { mode: 0o600 });
+  const r3 = await runOperatorCli(offlinePromotedCfgPath, "upgrade");
+  assert.equal(r3.exitCode, 0, r3.stderr);
+  assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
+  await assert.rejects(() => lstat(jPath), /ENOENT/);
+
+  // --- Part C: Negative — post-upgrade EMPTY FEED when gen-1 had a song (expectedPostId OMITTED!) ---
+  const fEmptyFail = await createDisposableInstallationFixture(t);
+  const fEmptyCfg = join(fEmptyFail.root, "upgrade-omit-postid.json");
+  await fEmptyFail.writeCliConfig({ readback: { timeoutMs: 3_500 } }, fEmptyCfg);
+  const stEF = await fEmptyFail.docker.readState();
+  stEF.injectRefusalNoEffect = "start";
+  await fEmptyFail.docker.writeState(stEF);
+  assert.notEqual((await runOperatorCli(fEmptyCfg, "upgrade")).exitCode, 0);
+  const efJournal = await readPrivateJSON<Web2UpgradeJournal>(join(fEmptyFail.dirs.plan, "web2-upgrade-journal.json"));
+  assert.equal(efJournal.predecessorBaseline?.emptyFeed, false);
+  assert.equal(efJournal.predecessorBaseline?.samplePost?.postId, fEmptyFail.postId);
+
+  // Wipe post rows from persisted D1 while gen-2 is stopped at "created".
+  {
+    const mfWipe = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('wipe'); } }",
+      compatibilityDate: "2026-08-06",
+      d1Databases: { DB: `database-${fEmptyFail.durableScope}` },
+      d1Persist: fEmptyFail.dirs.database,
+    });
+    try {
+      const db = await mfWipe.getD1Database("DB");
+      await db.batch([
+        db.prepare("DELETE FROM publication_catalog_obligations"),
+        db.prepare("DELETE FROM publication_jobs"),
+        db.prepare("DELETE FROM media_submissions"),
+      ]);
+    } finally {
+      await mfWipe.dispose();
+    }
+  }
+  const emptyFeedFailRes = await runOperatorCli(fEmptyCfg, "upgrade");
+  assert.notEqual(emptyFeedFailRes.exitCode, 0);
+  assert.match(emptyFeedFailRes.stderr, /web2_upgrade_readback_baseline_post_missing/);
+  await assert.rejects(() => lstat(join(fEmptyFail.dirs.plan, "web2-upgrade-completed.json")), /ENOENT/);
+
+  // --- Part D, E, F: Missing baseline post (non-empty feed with different post),
+  //     changed audio bytes (1 byte flipped), and legitimate new post alongside baseline ---
+  const fMut = await createDisposableInstallationFixture(t);
+  const fMutCfg = join(fMut.root, "upgrade-mut-omit-postid.json");
+  await fMut.writeCliConfig({ readback: { timeoutMs: 3_500 } }, fMutCfg);
+  const stMut = await fMut.docker.readState();
+  stMut.injectRefusalNoEffect = "start";
+  await fMut.docker.writeState(stMut);
+  assert.notEqual((await runOperatorCli(fMutCfg, "upgrade")).exitCode, 0);
+
+  // Helper to publish a second legitimate post on-chain and insert it into D1.
+  const secondPostId = hashText("upgrade-fixture-second-legit-post-4") as Hex;
+  const secondAudioBytes = new Uint8Array(4096);
+  for (let i = 0; i < secondAudioBytes.length; i++) secondAudioBytes[i] = (i * 19 + 7) & 0xff;
+  const secondAudioPin = await preparePin(secondAudioBytes, "audio/mpeg");
+  fMut.hosted.pins.set(secondAudioPin.uri, secondAudioBytes);
+  const secondLyricsObj = createLyrics(
+    {
+      chainId: 6343,
+      postsContract: fMut.input.config.postsContract,
+      communityId: fMut.input.config.communityId,
+      postId: secondPostId,
+    },
+    "Second legitimate song line",
+    "en",
+  );
+  const secondLyricsBytes = new TextEncoder().encode(canonical(secondLyricsObj));
+  const secondLyricsPin = await preparePin(secondLyricsBytes, "application/json");
+  fMut.hosted.pins.set(secondLyricsPin.uri, secondLyricsBytes);
+  const secondResId = hashText("upgrade-fixture-second-res") as Hex;
+  const secondRecId = hashText("upgrade-fixture-second-rec") as Hex;
+  const secondIntentJson = canonical({
+    communityId: fMut.input.config.communityId,
+    postId: secondPostId,
+    reservationId: secondResId,
+    recordingId: secondRecId,
+  });
+  const secondIntentSha256 = hashText(secondIntentJson) as Hex;
+  const secondManifest = validatePost({
+    schema: "pirate.community-post/4" as const,
+    chainId: 6343 as const,
+    postsContract: fMut.input.config.postsContract,
+    communityId: fMut.input.config.communityId,
+    postId: secondPostId,
+    authorId: fMut.gen1Session.authorId,
+    kind: "song" as const,
+    revision: 1,
+    configurationRevision: fMut.input.config.configurationRevision,
+    publishedAt: fMut.hosted.state.clock + 10,
+    title: "Legitimate New Song",
+    language: "en",
+    rating: "general" as const,
+    media: [
+      {
+        role: "audio" as const,
+        uri: secondAudioPin.uri,
+        sha256: secondAudioPin.sha256,
+        byteLength: secondAudioBytes.byteLength,
+        mediaType: "audio/mpeg" as const,
+      },
+      {
+        role: "lyrics" as const,
+        uri: secondLyricsPin.uri,
+        sha256: secondLyricsPin.sha256,
+        byteLength: secondLyricsBytes.byteLength,
+        mediaType: "application/json" as const,
+      },
+    ],
+    admission: {
+      policyVersion: CATALOG_OWNER_POLICY_VERSION,
+      policySha256: CATALOG_OWNER_POLICY_HASH,
+      decision: "publish" as const,
+      rating: "general" as const,
+      coverDisplayed: false,
+      evidenceSha256: hashText("upgrade-fixture-second-ev") as Hex,
+      automatedContent: "deferred" as const,
+      declarationSource: "operator_declared" as const,
+    },
+    registration: ABSENT_REGISTRATION,
+    terms: { revision: 1, allowsDerivatives: false },
+    recognition: {
+      namespace: fMut.input.config.policies.recognition!.namespace,
+      profileSha256: fMut.input.config.policies.recognition!.sha256,
+      intentSha256: secondIntentSha256,
+      reservationId: secondResId,
+      recordingId: secondRecId,
+    },
+  });
+  const secondManifestBytes = new TextEncoder().encode(canonical(secondManifest));
+  const secondManifestPin = await preparePin(secondManifestBytes, "application/json");
+  fMut.hosted.pins.set(secondManifestPin.uri, secondManifestBytes);
+  const secondTxHash = await fMut.publisherWallet.sendTransaction({
+    to: fMut.input.config.postsContract,
+    data: encodeFunctionData({
+      abi: postsAbi,
+      functionName: "publishRevision",
+      args: [
+        fMut.input.config.communityId,
+        secondPostId,
+        0n,
+        BigInt(fMut.input.config.configurationRevision),
+        fMut.gen1Session.authorId,
+        0,
+        secondManifestPin.sha256,
+        secondManifestPin.uri,
+      ],
+    }),
+  });
+  await fMut.hosted.mine();
+
+  // Part E: Changed audio bytes relative to the bound pre-stop baseline MUST fail closed
+  // with web2_upgrade_readback_audio_digest_mismatch (without writing completed receipt)!
+  const mutJournalPath = join(fMut.dirs.plan, "web2-upgrade-journal.json");
+  const savedMutJournalRaw = await readFile(mutJournalPath, "utf8");
+  const savedMutJournal = JSON.parse(savedMutJournalRaw) as Web2UpgradeJournal;
+  assert(savedMutJournal.predecessorBaseline?.samplePost);
+  const flippedSha =
+    (savedMutJournal.predecessorBaseline.samplePost.audioRangeSha256.startsWith("0")
+      ? "1"
+      : "0") +
+    savedMutJournal.predecessorBaseline.samplePost.audioRangeSha256.slice(1);
+  await writeFile(
+    mutJournalPath,
+    JSON.stringify({
+      ...savedMutJournal,
+      predecessorBaseline: {
+        ...savedMutJournal.predecessorBaseline,
+        samplePost: {
+          ...savedMutJournal.predecessorBaseline.samplePost,
+          audioRangeSha256: flippedSha,
+        },
+      },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const changedBytesRes = await runOperatorCli(fMutCfg, "upgrade");
+  assert.notEqual(changedBytesRes.exitCode, 0);
+  assert.match(changedBytesRes.stderr, /web2_upgrade_readback_audio_digest_mismatch/);
+  await assert.rejects(() => lstat(join(fMut.dirs.plan, "web2-upgrade-completed.json")), /ENOENT/);
+  // Restore exact bound baseline journal for Parts D & F.
+  await writeFile(mutJournalPath, savedMutJournalRaw, { mode: 0o600 });
+
+  // Stop gen-2 cleanly before mutating D1 for Part D (missing baseline post while feed is non-empty)!
+  const mutGen2Id = (await fMut.docker.readState()).containers[0]!.Id;
+  await execFileAsync(fMut.docker.docker, ["container", "stop", "--time", "30", mutGen2Id]);
+
+  // Part D: Insert secondPostId AND hide baseline postId from D1
+  // so /api/feed returns 1 post (NOT empty!) while baseline postId is missing!
+  let savedSubRow: Record<string, unknown> | undefined;
+  let savedJobRow: Record<string, unknown> | undefined;
+  let savedObRow: Record<string, unknown> | undefined;
+  {
+    const mfSwap = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('swap'); } }",
+      compatibilityDate: "2026-08-06",
+      d1Databases: { DB: `database-${fMut.durableScope}` },
+      r2Buckets: { MEDIA: `objects-${fMut.durableScope}` },
+      d1Persist: fMut.dirs.database,
+      r2Persist: fMut.dirs.objects,
+    });
+    try {
+      const db = await mfSwap.getD1Database("DB");
+      const media = (await mfSwap.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+      await media.put("submissions/44444444-4444-4444-8444-444444444444/audio.mp3", secondAudioBytes, {
+        httpMetadata: { contentType: "audio/mpeg" },
+      });
+      savedSubRow = (await db.prepare("SELECT * FROM media_submissions WHERE post_id=?").bind(fMut.postId).first()) as Record<string, unknown>;
+      savedJobRow = (await db.prepare("SELECT * FROM publication_jobs WHERE submission_id=?").bind(savedSubRow.submission_id).first()) as Record<string, unknown>;
+      savedObRow = (await db.prepare("SELECT * FROM publication_catalog_obligations WHERE job_id=?").bind(savedJobRow.job_id).first()) as Record<string, unknown>;
+      const nowSec2 = fMut.hosted.state.clock + 10;
+      await db.batch([
+        db.prepare("DELETE FROM publication_catalog_obligations WHERE job_id=?").bind(savedJobRow.job_id),
+        db.prepare("DELETE FROM publication_jobs WHERE job_id=?").bind(savedJobRow.job_id),
+        db.prepare("DELETE FROM media_submissions WHERE submission_id=?").bind(savedSubRow.submission_id),
+        db.prepare(
+          `INSERT INTO media_submissions(
+            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+            object_key,upload_state,object_etag,created_at,sealed_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          "44444444-4444-4444-8444-444444444444",
+          fMut.gen1Profile.accountId,
+          fMut.gen1Session.authorId,
+          secondPostId,
+          "idem-upgrade-fixture-2",
+          hashText("req-upgrade-fixture-2"),
+          JSON.stringify({
+            title: secondManifest.title,
+            language: secondManifest.language,
+            rating: secondManifest.rating,
+            lyricsText: secondLyricsObj.sourceText,
+          }),
+          fMut.ownerWallet,
+          JSON.stringify({ mode: "owner_curated" }),
+          secondAudioPin.sha256,
+          secondAudioBytes.byteLength,
+          "submissions/44444444-4444-4444-8444-444444444444/audio.mp3",
+          "sealed",
+          "etag-upgrade-fixture-2",
+          nowSec2,
+          nowSec2,
+        ),
+        db.prepare(
+          `INSERT INTO publication_jobs(
+            job_id,submission_id,input_hash,authority_json,phase,
+            progress_json,revision,due_at,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          "55555555-5555-4555-8555-555555555555",
+          "44444444-4444-4444-8444-444444444444",
+          hashText("job-input-upgrade-fixture-2"),
+          JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION } }),
+          "publication",
+          JSON.stringify({ transactionHash: secondTxHash }),
+          1,
+          nowSec2,
+          nowSec2,
+          nowSec2,
+        ),
+        db.prepare(
+          `INSERT INTO publication_catalog_obligations(
+            job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+          ) VALUES(?,?,?,?,?,?,?,?)`,
+        ).bind(
+          "55555555-5555-4555-8555-555555555555",
+          secondIntentJson,
+          secondIntentSha256,
+          secondResId,
+          "complete",
+          JSON.stringify({ postId: secondPostId, transactionHash: secondTxHash }),
+          JSON.stringify({ transactionHash: secondTxHash, status: "success" }),
+          JSON.stringify({ promoted: true, reservationId: secondResId }),
+        ),
+        db.prepare(
+          "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
+        ).bind(nowSec2, "55555555-5555-4555-8555-555555555555"),
+      ]);
+    } finally {
+      await mfSwap.dispose();
+    }
+  }
+  const missingBaselinePostRes = await runOperatorCli(fMutCfg, "upgrade");
+  assert.notEqual(missingBaselinePostRes.exitCode, 0);
+  assert.match(
+    missingBaselinePostRes.stderr,
+    /web2_upgrade_readback_(baseline_post_missing|proof_unavailable)/,
+  );
+  // Confirm /api/feed was genuinely non-empty (serving secondPostId) yet upgrade refused!
+  const feedDuringMissingBaseline = JSON.parse(
+    (
+      await httpsCall({
+        port: fMut.upstreamPort,
+        ca: fMut.upstreamCa,
+        serverName: fMut.upstreamServerName,
+        host: fMut.originHost,
+        path: "/api/feed",
+      })
+    ).body.toString("utf8"),
+  ) as { posts: Array<{ manifest: { postId: string } }> };
+  assert.equal(feedDuringMissingBaseline.posts.length, 1);
+  assert.equal(feedDuringMissingBaseline.posts[0]?.manifest.postId, secondPostId);
+  await assert.rejects(() => lstat(join(fMut.dirs.plan, "web2-upgrade-completed.json")), /ENOENT/);
+
+  // Part F: Restore baseline postId alongside the newer legitimate secondPostId -> MUST SUCCEED
+  // (verifies upgrade does NOT assume no legitimate new posts and needs no unbounded feed crawl)!
+  await execFileAsync(fMut.docker.docker, ["container", "stop", "--time", "30", mutGen2Id]);
+  {
+    const mfRestore = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('restore'); } }",
+      compatibilityDate: "2026-08-06",
+      d1Databases: { DB: `database-${fMut.durableScope}` },
+      d1Persist: fMut.dirs.database,
+    });
+    try {
+      const db = await mfRestore.getD1Database("DB");
+      assert(savedSubRow && savedJobRow && savedObRow);
+      await db.batch([
+        db.prepare(
+          `INSERT INTO media_submissions(
+            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+            object_key,upload_state,object_etag,created_at,sealed_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          savedSubRow.submission_id,
+          savedSubRow.account_id,
+          savedSubRow.author_id,
+          savedSubRow.post_id,
+          savedSubRow.idempotency_key,
+          savedSubRow.request_hash,
+          savedSubRow.metadata_json,
+          savedSubRow.captured_wallet,
+          savedSubRow.creator_json,
+          savedSubRow.audio_sha256,
+          savedSubRow.audio_bytes,
+          savedSubRow.object_key,
+          savedSubRow.upload_state,
+          savedSubRow.object_etag,
+          savedSubRow.created_at,
+          savedSubRow.sealed_at,
+        ),
+        db.prepare(
+          `INSERT INTO publication_jobs(
+            job_id,submission_id,input_hash,authority_json,phase,
+            progress_json,revision,due_at,created_at,updated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          savedJobRow.job_id,
+          savedJobRow.submission_id,
+          savedJobRow.input_hash,
+          savedJobRow.authority_json,
+          "publication",
+          savedJobRow.progress_json,
+          savedJobRow.revision,
+          savedJobRow.due_at,
+          savedJobRow.created_at,
+          savedJobRow.updated_at,
+        ),
+        db.prepare(
+          `INSERT INTO publication_catalog_obligations(
+            job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+          ) VALUES(?,?,?,?,?,?,?,?)`,
+        ).bind(
+          savedObRow.job_id,
+          savedObRow.intent_json,
+          savedObRow.intent_sha256,
+          savedObRow.reservation_id,
+          savedObRow.state,
+          savedObRow.posting_json,
+          savedObRow.chain_receipt_json,
+          savedObRow.promotion_receipt_json,
+        ),
+        db.prepare(
+          "UPDATE publication_jobs SET phase='published', updated_at=? WHERE job_id=?",
+        ).bind(savedJobRow.updated_at, savedJobRow.job_id),
+      ]);
+    } finally {
+      await mfRestore.dispose();
+    }
+  }
+  const withNewPostRes = await runOperatorCli(fMutCfg, "upgrade");
+  assert.equal(withNewPostRes.exitCode, 0, withNewPostRes.stderr);
+  assert.equal((JSON.parse(withNewPostRes.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
+
+  // --- Part G: Positive — LEGITIMATELY EMPTY community upgrades cleanly with expectedPostId omitted! ---
+  const fLegitEmpty = await createDisposableInstallationFixture(t, { seedPost: false });
+  const legitEmptyRes = await runOperatorCli(fLegitEmpty.cliConfigPath, "upgrade");
+  assert.equal(legitEmptyRes.exitCode, 0, legitEmptyRes.stderr);
+  assert.equal((JSON.parse(legitEmptyRes.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
+  const legitEmptyReceipt = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
+    join(fLegitEmpty.dirs.plan, "web2-upgrade-completed.json"),
+  );
+  assert.equal(legitEmptyReceipt.predecessorBaseline?.emptyFeed, true);
+  assert.equal(legitEmptyReceipt.predecessorBaseline?.samplePost, undefined);
 });

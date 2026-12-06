@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Hex } from "viem";
 import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
@@ -37,6 +37,7 @@ import {
   type OperationLease,
   type ProcessIdentity,
 } from "./backend-state.ts";
+import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import { pinOriginalFence } from "./final-fence-unlink.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import {
@@ -91,6 +92,20 @@ export type Web2UpgradePhase =
   | "starting"
   | "completed";
 
+export interface Web2UpgradePredecessorBaseline {
+  schema: "pirate.web2-upgrade-baseline/1";
+  communityId: string;
+  canonicalOrigin: string;
+  emptyFeed: boolean;
+  samplePost?: {
+    postId: Hex;
+    proofSha256: string;
+    audioRange: string;
+    audioByteLength: number;
+    audioRangeSha256: string;
+  };
+}
+
 export interface Web2UpgradeJournal {
   schema: "pirate.web2-state-preserving-upgrade-journal/1";
   phase: Web2UpgradePhase;
@@ -107,6 +122,8 @@ export interface Web2UpgradeJournal {
   successorBootstrapDigest: string;
   controllerApprovalDigest: string;
   targetDigest: string;
+  serviceConfigurationFile?: string;
+  predecessorBaseline?: Web2UpgradePredecessorBaseline;
   upgradeDigest?: string;
   rollbackFromPhase?: Web2UpgradePhase;
   /** False while rollback has only recorded intent and not yet mutated any container,
@@ -129,6 +146,8 @@ export interface CompletedWeb2UpgradeReceipt {
   successorBootstrapDigest: string;
   controllerApprovalDigest: string;
   targetDigest: string;
+  serviceConfigurationFile?: string;
+  predecessorBaseline?: Web2UpgradePredecessorBaseline;
   upgradeDigest: string;
 }
 
@@ -178,6 +197,11 @@ export interface Web2StatePreservingUpgradeInputs {
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   controllerApproval: Web2InstallationPlanCommitment;
+  /** Optional persisted private operator boot entry (web2-local-installation.json)
+   * whose sibling web2-runtime-profile.json and service-secrets/backend.json are
+   * validated pre-stop and atomically promoted to the verified successor after
+   * durable upgrade completion, with crash/retry reconciliation. */
+  serviceConfigurationFile?: string;
   readback?: Web2UpgradeReadbackExpectation;
   signRelease(body: FullRelease): Promise<SignedRecord<FullRelease>>;
   signApplicationRelease(
@@ -581,15 +605,631 @@ interface Web2InitializeReceipt {
   };
 }
 
+export function validatePredecessorBaseline(
+  baseline: unknown,
+  expectedCommunityId: string,
+  expectedOrigin: string,
+): Web2UpgradePredecessorBaseline {
+  insist(
+    baseline !== null && typeof baseline === "object",
+    "web2_upgrade_baseline_invalid",
+    409,
+  );
+  const b = baseline as Web2UpgradePredecessorBaseline;
+  insist(
+    b.schema === "pirate.web2-upgrade-baseline/1" &&
+      b.communityId === expectedCommunityId &&
+      b.canonicalOrigin === expectedOrigin &&
+      typeof b.emptyFeed === "boolean",
+    "web2_upgrade_baseline_invalid",
+    409,
+  );
+  if (b.emptyFeed) {
+    insist(b.samplePost === undefined, "web2_upgrade_baseline_invalid", 409);
+    return b;
+  }
+  insist(
+    b.samplePost !== undefined &&
+      typeof b.samplePost === "object" &&
+      b.samplePost !== null &&
+      typeof b.samplePost.postId === "string" &&
+      /^0x[a-f0-9]{64}$/i.test(b.samplePost.postId) &&
+      typeof b.samplePost.proofSha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(b.samplePost.proofSha256) &&
+      typeof b.samplePost.audioRange === "string" &&
+      /^bytes=[0-9]+-[0-9]+$/.test(b.samplePost.audioRange) &&
+      Number.isSafeInteger(b.samplePost.audioByteLength) &&
+      b.samplePost.audioByteLength > 0 &&
+      typeof b.samplePost.audioRangeSha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(b.samplePost.audioRangeSha256),
+    "web2_upgrade_baseline_invalid",
+    409,
+  );
+  return b;
+}
+
+async function capturePredecessorBaseline(input: {
+  ingress: PublicIngress;
+  expectedOrigin: string;
+  expectedCommunityId: Hex;
+  expectedPostId?: Hex;
+  expectedPostAudioRange?: string;
+  expectedPostAudioRangeSha256?: string;
+  sessionCookieFile?: string;
+  expectedSessionAuthorId?: Hex;
+  expectedProfileDisplayName?: string;
+  timeoutMs: number;
+  checkLive: () => Promise<void>;
+}): Promise<Web2UpgradePredecessorBaseline> {
+  assert(
+    (await realpath(input.ingress.upstreamCaFile)) ===
+      input.ingress.upstreamCaFile,
+    "web2_upgrade_upstream_ca_symlink_refused",
+  );
+  const ca = await readFile(input.ingress.upstreamCaFile);
+  assert.equal(
+    hash(ca),
+    input.ingress.upstreamCaSha256,
+    "web2_upgrade_upstream_ca_changed",
+  );
+  const audioRange = input.expectedPostAudioRange ?? "bytes=0-1023";
+  insist(
+    /^bytes=[0-9]+-[0-9]+$/.test(audioRange),
+    "web2_upgrade_readback_audio_expectation_invalid",
+    400,
+  );
+  if (input.expectedPostAudioRangeSha256 !== undefined) {
+    insist(
+      input.expectedPostId !== undefined &&
+        /^[a-f0-9]{64}$/.test(input.expectedPostAudioRangeSha256),
+      "web2_upgrade_readback_audio_expectation_invalid",
+      400,
+    );
+  }
+  if (
+    input.expectedSessionAuthorId !== undefined ||
+    input.expectedProfileDisplayName !== undefined
+  ) {
+    insist(
+      typeof input.sessionCookieFile === "string" &&
+        input.sessionCookieFile.startsWith("/"),
+      "web2_upgrade_readback_session_cookie_file_required",
+      400,
+    );
+  }
+  let sessionCookieBuffer: Buffer | undefined;
+  let sessionCookieHeader: string | undefined;
+  if (input.sessionCookieFile !== undefined) {
+    insist(
+      typeof input.sessionCookieFile === "string" &&
+        input.sessionCookieFile.startsWith("/"),
+      "web2_upgrade_readback_session_cookie_file_invalid",
+      400,
+    );
+    const cookieFile = await privateFile(input.sessionCookieFile, 8192);
+    try {
+      sessionCookieBuffer = await cookieFile.readFile();
+    } finally {
+      await cookieFile.close();
+    }
+    sessionCookieHeader = sessionCookieBuffer.toString("utf8").trim();
+    insist(
+      sessionCookieHeader.length > 0 &&
+        !/[\r\n\x00]/.test(sessionCookieHeader),
+      "web2_upgrade_readback_session_cookie_invalid",
+      400,
+    );
+  }
+
+  const externalOrigin = "https://mirror-readback.invalid";
+  const deadline = Date.now() + Math.min(input.timeoutMs, 15_000);
+  let lastError: unknown;
+  try {
+    while (Date.now() <= deadline) {
+      await input.checkLive();
+      try {
+        const clientRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/.well-known/pirate-client.json",
+          { origin: externalOrigin },
+        );
+        insist(
+          clientRes.status === 200,
+          "web2_upgrade_baseline_client_unavailable",
+          503,
+        );
+        const clientJson = JSON.parse(clientRes.body.toString("utf8")) as {
+          canonicalOrigin?: string;
+          communityId?: string;
+        };
+        insist(
+          clientJson.canonicalOrigin === input.expectedOrigin &&
+            clientJson.communityId === input.expectedCommunityId,
+          "web2_upgrade_baseline_identity_mismatch",
+          503,
+        );
+
+        const communityRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/api/public/community",
+          { origin: externalOrigin },
+        );
+        insist(
+          communityRes.status === 200,
+          "web2_upgrade_baseline_community_unavailable",
+          503,
+        );
+        const communityJson = JSON.parse(
+          communityRes.body.toString("utf8"),
+        ) as { communityId?: string };
+        insist(
+          communityJson.communityId === input.expectedCommunityId,
+          "web2_upgrade_baseline_community_mismatch",
+          503,
+        );
+
+        const feedRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/api/feed",
+          { origin: externalOrigin },
+        );
+        insist(
+          feedRes.status === 200,
+          "web2_upgrade_baseline_feed_unavailable",
+          503,
+        );
+        const feedJson = JSON.parse(feedRes.body.toString("utf8")) as {
+          posts?: Array<{ manifest?: { postId?: string } }>;
+        };
+        insist(
+          Array.isArray(feedJson.posts),
+          "web2_upgrade_baseline_feed_invalid",
+          503,
+        );
+
+        let samplePost: Web2UpgradePredecessorBaseline["samplePost"];
+        if (input.expectedPostId !== undefined) {
+          insist(
+            feedJson.posts.length > 0,
+            "web2_upgrade_baseline_expected_post_missing",
+            503,
+          );
+          const proofRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${input.expectedPostId}/proof`,
+            { origin: externalOrigin },
+          );
+          insist(
+            proofRes.status === 200,
+            "web2_upgrade_baseline_proof_unavailable",
+            503,
+          );
+          const audioRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${input.expectedPostId}/audio`,
+            { origin: externalOrigin, range: audioRange },
+          );
+          insist(
+            audioRes.status === 206 && audioRes.body.length > 0,
+            "web2_upgrade_baseline_audio_unavailable",
+            503,
+          );
+          const audioSha = hash(audioRes.body);
+          if (input.expectedPostAudioRangeSha256 !== undefined) {
+            insist(
+              audioSha === input.expectedPostAudioRangeSha256,
+              "web2_upgrade_baseline_audio_digest_mismatch",
+              503,
+            );
+          }
+          samplePost = {
+            postId: input.expectedPostId,
+            proofSha256: hash(proofRes.body),
+            audioRange,
+            audioByteLength: audioRes.body.length,
+            audioRangeSha256: audioSha,
+          };
+        } else if (feedJson.posts.length > 0) {
+          // Bounded single-post baseline capture (no unbounded feed crawl).
+          const firstPostId = feedJson.posts[0]?.manifest?.postId;
+          insist(
+            typeof firstPostId === "string" &&
+              /^0x[a-f0-9]{64}$/i.test(firstPostId),
+            "web2_upgrade_baseline_feed_invalid",
+            503,
+          );
+          const proofRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${firstPostId}/proof`,
+            { origin: externalOrigin },
+          );
+          insist(
+            proofRes.status === 200,
+            "web2_upgrade_baseline_proof_unavailable",
+            503,
+          );
+          const audioRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${firstPostId}/audio`,
+            { origin: externalOrigin, range: audioRange },
+          );
+          insist(
+            audioRes.status === 206 && audioRes.body.length > 0,
+            "web2_upgrade_baseline_audio_unavailable",
+            503,
+          );
+          samplePost = {
+            postId: firstPostId as Hex,
+            proofSha256: hash(proofRes.body),
+            audioRange,
+            audioByteLength: audioRes.body.length,
+            audioRangeSha256: hash(audioRes.body),
+          };
+        }
+
+        if (sessionCookieHeader !== undefined) {
+          const authSessionRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            "/api/session",
+            { cookie: sessionCookieHeader },
+          );
+          insist(
+            authSessionRes.status === 200 &&
+              headerValue(
+                authSessionRes.headers,
+                "access-control-allow-origin",
+              ) === undefined,
+            "web2_upgrade_baseline_private_session_unavailable",
+            503,
+          );
+          const authSessionJson = JSON.parse(
+            authSessionRes.body.toString("utf8"),
+          ) as { authenticated?: boolean; authorId?: string };
+          insist(
+            authSessionJson.authenticated === true &&
+              (input.expectedSessionAuthorId === undefined ||
+                authSessionJson.authorId === input.expectedSessionAuthorId),
+            "web2_upgrade_baseline_private_session_mismatch",
+            503,
+          );
+          const ownerProfileRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            "/api/profile/owner",
+            { cookie: sessionCookieHeader },
+          );
+          insist(
+            ownerProfileRes.status === 200 &&
+              headerValue(
+                ownerProfileRes.headers,
+                "access-control-allow-origin",
+              ) === undefined,
+            "web2_upgrade_baseline_private_profile_unavailable",
+            503,
+          );
+          const ownerProfileJson = JSON.parse(
+            ownerProfileRes.body.toString("utf8"),
+          ) as { profile?: { displayName?: string } };
+          if (input.expectedProfileDisplayName !== undefined) {
+            insist(
+              ownerProfileJson.profile?.displayName ===
+                input.expectedProfileDisplayName,
+              "web2_upgrade_baseline_private_profile_mismatch",
+              503,
+            );
+          }
+        }
+
+        return validatePredecessorBaseline(
+          {
+            schema: "pirate.web2-upgrade-baseline/1",
+            communityId: input.expectedCommunityId,
+            canonicalOrigin: input.expectedOrigin,
+            emptyFeed: samplePost === undefined,
+            ...(samplePost ? { samplePost } : {}),
+          },
+          input.expectedCommunityId,
+          input.expectedOrigin,
+        );
+      } catch (error) {
+        lastError = error;
+        if (Date.now() >= deadline) break;
+        await delay(100);
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("web2_upgrade_baseline_capture_failed");
+  } finally {
+    sessionCookieBuffer?.fill(0);
+    sessionCookieHeader = undefined;
+  }
+}
+
+interface ServiceBootPromotionPlan {
+  serviceConfigurationFile: string;
+  runtimeProfileFile: string;
+  backendConfigurationFile: string;
+  promote(lease: OperationLease): Promise<void>;
+}
+
+const PRODUCTION_BACKEND_CONFIG_KEYS = [
+  "bindingPolicy",
+  "bootstrap",
+  "canonicalIngress",
+  "controlDirectory",
+  "dns",
+  "installationId",
+  "keyAgent",
+  "keyAuthenticationFile",
+  "managedInputsFile",
+  "managedInputsTrust",
+  "media",
+  "rpcTransportUrl",
+  "schema",
+  "signingOrigin",
+  "trust",
+  "wizard",
+  "wizardDirectory",
+];
+
+async function validateAndPlanServiceBootPromotion(input: {
+  serviceConfigurationFile: string;
+  installationId: string;
+  trust: TrustAnchor;
+  priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  successorBootstrap: SignedRecord<Web2BootstrapRelease>;
+  successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+}): Promise<ServiceBootPromotionPlan> {
+  const { serviceConfigurationFile, installationId, trust } = input;
+  insist(
+    typeof serviceConfigurationFile === "string" &&
+      isAbsolute(serviceConfigurationFile) &&
+      normalize(serviceConfigurationFile) === serviceConfigurationFile &&
+      serviceConfigurationFile !== "/",
+    "web2_upgrade_service_boot_entry_invalid",
+    400,
+  );
+  const serviceDir = dirname(serviceConfigurationFile);
+  await privateDirectory(serviceDir);
+
+  const priorPolicyBody = verifyRecord(input.priorPolicy, trust);
+  const successorBootstrapBody = verifyRecord(input.successorBootstrap, trust);
+  const successorPolicyBody = verifyRecord(input.successorPolicy, trust);
+  const priorBackendPath = join(
+    priorPolicyBody.graph.releaseRoot,
+    "source/backend.ts",
+  );
+  const successorBackendPath = join(
+    successorBootstrapBody.root,
+    "source/backend.ts",
+  );
+  const expectedTrustDigest = canonicalDigest(trust);
+
+  const localConfig = await readPrivateJSON<{
+    schema: string;
+    release: SignedRecord<Web2BootstrapRelease>;
+    trust: TrustAnchor;
+    runtimeProfileFile: string;
+  }>(serviceConfigurationFile, 16 * 1024 ** 2);
+  insist(
+    localConfig.schema === "pirate.web2-local-installation/1" &&
+      Object.keys(localConfig).sort().join(",") ===
+        "release,runtimeProfileFile,schema,trust" &&
+      canonicalDigest(localConfig.trust) === expectedTrustDigest,
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+  const localRelease = verifyRecord(localConfig.release, trust);
+  const localMatchesPrior =
+    localRelease.schema === "pirate.linux-web2-bootstrap-release/1" &&
+    localRelease.root === priorPolicyBody.graph.releaseRoot &&
+    localRelease.artifactDigest === priorPolicyBody.bootstrapArtifactDigest &&
+    localRelease.sourceDigest === priorPolicyBody.bootstrapSourceDigest;
+  const localMatchesSuccessor =
+    canonicalDigest(localConfig.release) ===
+    canonicalDigest(input.successorBootstrap);
+  insist(
+    localMatchesPrior || localMatchesSuccessor,
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+
+  const runtimeProfileFile = localConfig.runtimeProfileFile;
+  insist(
+    typeof runtimeProfileFile === "string" &&
+      isAbsolute(runtimeProfileFile) &&
+      normalize(runtimeProfileFile) === runtimeProfileFile &&
+      runtimeProfileFile !== "/",
+    "web2_upgrade_service_boot_entry_invalid",
+    409,
+  );
+  await privateDirectory(dirname(runtimeProfileFile));
+  const rawRuntimeProfile = await readPrivateJSON<Record<string, unknown>>(
+    runtimeProfileFile,
+    65536,
+  );
+  insist(
+    rawRuntimeProfile.schema === "pirate.linux-web2-runtime/1",
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+  const parsedRuntimeProfile = linuxCreateRuntimeProfileFrom({
+    ...rawRuntimeProfile,
+    schema: "pirate.linux-create-runtime/1",
+  });
+  insist(
+    parsedRuntimeProfile.installationId === installationId &&
+      (parsedRuntimeProfile.backendConfigurationFile === priorBackendPath ||
+        parsedRuntimeProfile.backendConfigurationFile === successorBackendPath),
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+
+  const backendConfigurationFile = join(serviceDir, "service-secrets/backend.json");
+  await privateDirectory(dirname(backendConfigurationFile));
+  const backendConfig = await readPrivateJSON<Record<string, unknown>>(
+    backendConfigurationFile,
+    16 * 1024 ** 2,
+  );
+  insist(
+    backendConfig.schema === "pirate.production-web2-bootstrap/1" &&
+      Object.keys(backendConfig).sort().join(",") ===
+        PRODUCTION_BACKEND_CONFIG_KEYS.join(",") &&
+      backendConfig.installationId === installationId &&
+      canonicalDigest(backendConfig.trust) === expectedTrustDigest,
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+  const backendBootstrapRec =
+    backendConfig.bootstrap as SignedRecord<Web2BootstrapRelease>;
+  const backendPolicyRec =
+    backendConfig.bindingPolicy as SignedRecord<Web2RuntimeBindingPolicy>;
+  const screenedBackend = JSON.stringify(
+    backendConfig,
+    function (this: unknown, key, value: unknown) {
+      if (
+        this === backendBootstrapRec?.body &&
+        (key === "files" || key === "sourceHashes") &&
+        value !== null &&
+        typeof value === "object"
+      )
+        return Object.values(value);
+      return value;
+    },
+  );
+  insist(
+    !/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(screenedBackend),
+    "production_issuer_private_key_refused",
+    400,
+  );
+  const backendBootstrap = verifyRecord(backendBootstrapRec, trust);
+  const backendBootstrapMatchesPrior =
+    backendBootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
+    backendBootstrap.root === priorPolicyBody.graph.releaseRoot &&
+    backendBootstrap.artifactDigest === priorPolicyBody.bootstrapArtifactDigest &&
+    backendBootstrap.sourceDigest === priorPolicyBody.bootstrapSourceDigest;
+  const backendBootstrapMatchesSuccessor =
+    canonicalDigest(backendBootstrapRec) ===
+    canonicalDigest(input.successorBootstrap);
+  const backendPolicyMatchesPrior =
+    canonicalDigest(backendPolicyRec) === canonicalDigest(input.priorPolicy);
+  const backendPolicyMatchesSuccessor =
+    canonicalDigest(backendPolicyRec) === canonicalDigest(input.successorPolicy);
+  insist(
+    (backendBootstrapMatchesPrior && backendPolicyMatchesPrior) ||
+      (backendBootstrapMatchesSuccessor && backendPolicyMatchesSuccessor),
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+
+  const promotedBackend = {
+    ...structuredClone(backendConfig),
+    bootstrap: structuredClone(input.successorBootstrap),
+    bindingPolicy: structuredClone(input.successorPolicy),
+  };
+  const promotedRuntimeProfile = {
+    ...structuredClone(rawRuntimeProfile),
+    backendConfigurationFile: successorBackendPath,
+  };
+  const promotedLocalConfig = {
+    ...structuredClone(localConfig),
+    release: structuredClone(input.successorBootstrap),
+  };
+
+  return {
+    serviceConfigurationFile,
+    runtimeProfileFile,
+    backendConfigurationFile,
+    async promote(lease: OperationLease) {
+      await lease.assertHeld();
+      await privateDirectory(serviceDir);
+      await privateDirectory(dirname(runtimeProfileFile));
+      await privateDirectory(dirname(backendConfigurationFile));
+      const desiredBackendDigest = canonicalDigest(promotedBackend);
+      const desiredProfileDigest = canonicalDigest(promotedRuntimeProfile);
+      const desiredLocalDigest = canonicalDigest(promotedLocalConfig);
+
+      // Promote bottom-up so the top-level boot entry flips LAST only after
+      // backend.json and web2-runtime-profile.json already match gen N+1.
+      const currentBackend = await readPrivateJSON<unknown>(
+        backendConfigurationFile,
+        16 * 1024 ** 2,
+      );
+      let wroteAny = false;
+      if (canonicalDigest(currentBackend) !== desiredBackendDigest) {
+        await writeAtomicPrivateJson(backendConfigurationFile, promotedBackend);
+        wroteAny = true;
+      }
+      const currentProfile = await readPrivateJSON<unknown>(
+        runtimeProfileFile,
+        65536,
+      );
+      if (canonicalDigest(currentProfile) !== desiredProfileDigest) {
+        await writeAtomicPrivateJson(runtimeProfileFile, promotedRuntimeProfile);
+        wroteAny = true;
+      }
+      const currentLocal = await readPrivateJSON<unknown>(
+        serviceConfigurationFile,
+        16 * 1024 ** 2,
+      );
+      if (canonicalDigest(currentLocal) !== desiredLocalDigest) {
+        await writeAtomicPrivateJson(
+          serviceConfigurationFile,
+          promotedLocalConfig,
+        );
+        wroteAny = true;
+      }
+
+      // Re-read and verify exact promoted digests on disk.
+      assert.equal(
+        canonicalDigest(
+          await readPrivateJSON<unknown>(backendConfigurationFile, 16 * 1024 ** 2),
+        ),
+        desiredBackendDigest,
+        "web2_upgrade_service_boot_promotion_verify_failed",
+      );
+      assert.equal(
+        canonicalDigest(await readPrivateJSON<unknown>(runtimeProfileFile, 65536)),
+        desiredProfileDigest,
+        "web2_upgrade_service_boot_promotion_verify_failed",
+      );
+      assert.equal(
+        canonicalDigest(
+          await readPrivateJSON<unknown>(serviceConfigurationFile, 16 * 1024 ** 2),
+        ),
+        desiredLocalDigest,
+        "web2_upgrade_service_boot_promotion_verify_failed",
+      );
+      if (wroteAny) {
+        await lease.record("web2-upgrade-service-boot-promoted", {
+          installationId,
+          generation: successorPolicyBody.generation,
+          releaseArtifactDigest: successorBootstrapBody.artifactDigest,
+          serviceConfigurationFile,
+        });
+      }
+    },
+  };
+}
+
 /** Real post-start verification against the newly started generation N+1
  * internal container TLS upstream (distinct from canonical public HTTPS ingress
  * and any later unmodified browser-CID check). Requires BOTH the launcher's
  * durable initialize receipt (proving actual maintenance.bootstrap initialize
  * upgraded D1 to exact upgradeDigest) AND internal upstream TLS readback
- * (bootstrap mirrors + CORS, public community/feed/post/audio + optional byte
- * digest, cross-origin /api/session isolation, and optional runtime-only private
- * session/profile continuity read from a mode-0600 cookie file without persisting
- * any session secrets). */
+ * (bootstrap mirrors + CORS, public community/feed/post/proof/audio bound to
+ * the pre-stop predecessor baseline + optional caller expectations, cross-origin
+ * /api/session isolation, and optional runtime-only private session/profile
+ * continuity read from a mode-0600 cookie file without persisting any secrets). */
 async function verifyStartedUpstreamReadback(input: {
   ingress: PublicIngress;
   readinessDirectory: string;
@@ -602,6 +1242,7 @@ async function verifyStartedUpstreamReadback(input: {
   expectedOrigin: string;
   expectedCommunityId: Hex;
   expectedMirrors: readonly string[];
+  predecessorBaseline?: Web2UpgradePredecessorBaseline;
   expectedPostId?: Hex;
   expectedPostAudioRange?: string;
   expectedPostAudioRangeSha256?: string;
@@ -766,37 +1407,52 @@ async function verifyStartedUpstreamReadback(input: {
           503,
         );
 
-        if (feedJson.posts.length > 0 && !input.expectedPostId) {
-          insist(false, "web2_upgrade_readback_expected_post_required", 503);
-        }
-        if (input.expectedPostId) {
-          insist(
-            feedJson.posts.some(
-              (row) => row.manifest?.postId === input.expectedPostId,
-            ),
-            "web2_upgrade_readback_post_missing",
-            503,
-          );
+        const verifiedBaseline = input.predecessorBaseline
+          ? validatePredecessorBaseline(
+              input.predecessorBaseline,
+              input.expectedCommunityId,
+              input.expectedOrigin,
+            )
+          : undefined;
+
+        const verifyPostProofAndAudio = async (check: {
+          postId: Hex;
+          expectedProofSha256?: string;
+          audioRange: string;
+          expectedAudioByteLength?: number;
+          expectedAudioRangeSha256?: string;
+          missingCode: string;
+        }) => {
+          insist(feedJson.posts!.length > 0, check.missingCode, 503);
           const proofRes = await fetchUpstreamHttps(
             input.ingress,
             ca,
-            `/api/public/posts/${input.expectedPostId}/proof`,
+            `/api/public/posts/${check.postId}/proof`,
             { origin: externalOrigin },
           );
           insist(
             proofRes.status === 200 &&
               headerValue(proofRes.headers, "access-control-allow-origin") ===
                 "*",
-            "web2_upgrade_readback_proof_unavailable",
+            proofRes.status === 404
+              ? check.missingCode
+              : "web2_upgrade_readback_proof_unavailable",
             503,
           );
+          if (check.expectedProofSha256 !== undefined) {
+            insist(
+              hash(proofRes.body) === check.expectedProofSha256,
+              "web2_upgrade_readback_baseline_proof_mismatch",
+              503,
+            );
+          }
           const audioRes = await fetchUpstreamHttps(
             input.ingress,
             ca,
-            `/api/public/posts/${input.expectedPostId}/audio`,
+            `/api/public/posts/${check.postId}/audio`,
             {
               origin: externalOrigin,
-              range: input.expectedPostAudioRange ?? "bytes=0-1023",
+              range: check.audioRange,
             },
           );
           insist(
@@ -808,16 +1464,55 @@ async function verifyStartedUpstreamReadback(input: {
                 "access-control-allow-credentials",
               ) === undefined &&
               audioRes.body.length > 0,
-            "web2_upgrade_readback_audio_unavailable",
+            audioRes.status === 404
+              ? check.missingCode
+              : "web2_upgrade_readback_audio_unavailable",
             503,
           );
-          if (input.expectedPostAudioRangeSha256 !== undefined) {
+          if (check.expectedAudioByteLength !== undefined) {
             insist(
-              hash(audioRes.body) === input.expectedPostAudioRangeSha256,
+              audioRes.body.length === check.expectedAudioByteLength,
               "web2_upgrade_readback_audio_digest_mismatch",
               503,
             );
           }
+          if (check.expectedAudioRangeSha256 !== undefined) {
+            insist(
+              hash(audioRes.body) === check.expectedAudioRangeSha256,
+              "web2_upgrade_readback_audio_digest_mismatch",
+              503,
+            );
+          }
+        };
+
+        if (verifiedBaseline && !verifiedBaseline.emptyFeed) {
+          const sample = verifiedBaseline.samplePost!;
+          await verifyPostProofAndAudio({
+            postId: sample.postId,
+            expectedProofSha256: sample.proofSha256,
+            audioRange: sample.audioRange,
+            expectedAudioByteLength: sample.audioByteLength,
+            expectedAudioRangeSha256: sample.audioRangeSha256,
+            missingCode: "web2_upgrade_readback_baseline_post_missing",
+          });
+        } else if (!verifiedBaseline && feedJson.posts.length > 0 && !input.expectedPostId) {
+          insist(false, "web2_upgrade_readback_expected_post_required", 503);
+        }
+
+        if (
+          input.expectedPostId &&
+          (!verifiedBaseline ||
+            verifiedBaseline.emptyFeed ||
+            verifiedBaseline.samplePost?.postId !== input.expectedPostId ||
+            input.expectedPostAudioRange !== undefined ||
+            input.expectedPostAudioRangeSha256 !== undefined)
+        ) {
+          await verifyPostProofAndAudio({
+            postId: input.expectedPostId,
+            audioRange: input.expectedPostAudioRange ?? "bytes=0-1023",
+            expectedAudioRangeSha256: input.expectedPostAudioRangeSha256,
+            missingCode: "web2_upgrade_readback_post_missing",
+          });
         }
 
         const sessionCorsRes = await fetchUpstreamHttps(
@@ -905,9 +1600,17 @@ async function verifyStartedUpstreamReadback(input: {
 
 function matchesCompletedReceipt(
   receipt: CompletedWeb2UpgradeReceipt,
-  expected: Omit<CompletedWeb2UpgradeReceipt, "schema" | "upgradeDigest">,
+  expected: Omit<
+    CompletedWeb2UpgradeReceipt,
+    "schema" | "upgradeDigest" | "predecessorBaseline"
+  >,
 ): boolean {
-  const { schema: receiptSchema, upgradeDigest: _u, ...saved } = receipt;
+  const {
+    schema: receiptSchema,
+    upgradeDigest: _u,
+    predecessorBaseline: _b,
+    ...saved
+  } = receipt;
   return (
     receiptSchema === "pirate.web2-state-preserving-upgrade-completed/1" &&
     canonical(saved) === canonical(expected)
@@ -1001,6 +1704,7 @@ export async function executeWeb2StatePreservingUpgrade(
     successorBootstrap: inputs.successorBootstrap,
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
+    serviceConfigurationFile: inputs.serviceConfigurationFile,
     readback: inputs.readback,
   });
   const chain = ownWeb2ChainAuthority(inputs.chain);
@@ -1174,9 +1878,24 @@ export async function executeWeb2StatePreservingUpgrade(
     409,
   );
 
+  const serviceBootPromotion = captured.serviceConfigurationFile
+    ? await validateAndPlanServiceBootPromotion({
+        serviceConfigurationFile: captured.serviceConfigurationFile,
+        installationId: lease.installationId,
+        trust: captured.trust,
+        priorPolicy: captured.priorPolicy,
+        successorBootstrap: captured.successorBootstrap,
+        successorPolicy: captured.successorPolicy,
+      })
+    : undefined;
+
   const baseJournal: Omit<
     Web2UpgradeJournal,
-    "phase" | "upgradeDigest" | "rollbackFromPhase" | "rollbackEffectsApplied"
+    | "phase"
+    | "upgradeDigest"
+    | "rollbackFromPhase"
+    | "rollbackEffectsApplied"
+    | "predecessorBaseline"
   > = {
     schema: "pirate.web2-state-preserving-upgrade-journal/1",
     installationId: lease.installationId,
@@ -1192,11 +1911,14 @@ export async function executeWeb2StatePreservingUpgrade(
     successorBootstrapDigest: canonicalDigest(captured.successorBootstrap),
     controllerApprovalDigest: canonicalDigest(captured.controllerApproval),
     targetDigest,
+    ...(captured.serviceConfigurationFile
+      ? { serviceConfigurationFile: captured.serviceConfigurationFile }
+      : {}),
   };
 
   const expectedReceiptBase: Omit<
     CompletedWeb2UpgradeReceipt,
-    "schema" | "upgradeDigest"
+    "schema" | "upgradeDigest" | "predecessorBaseline"
   > = {
     installationId: lease.installationId,
     durableScope: successorPolicy.graph.durableScope,
@@ -1211,6 +1933,9 @@ export async function executeWeb2StatePreservingUpgrade(
     successorBootstrapDigest: canonicalDigest(captured.successorBootstrap),
     controllerApprovalDigest: canonicalDigest(captured.controllerApproval),
     targetDigest,
+    ...(captured.serviceConfigurationFile
+      ? { serviceConfigurationFile: captured.serviceConfigurationFile }
+      : {}),
   };
 
   const makeOutcome = (upgradeDigest: string): Web2StatePreservingUpgradeOutcome => ({
@@ -1251,6 +1976,7 @@ export async function executeWeb2StatePreservingUpgrade(
           upgradeDigest: _u,
           rollbackFromPhase: _r,
           rollbackEffectsApplied: _e,
+          predecessorBaseline: savedJournalBaseline,
           ...savedBase
         } = journal;
         insist(
@@ -1258,7 +1984,25 @@ export async function executeWeb2StatePreservingUpgrade(
           "web2_upgrade_journal_conflict",
           409,
         );
+        if (
+          savedJournalBaseline !== undefined &&
+          existingCompleted.predecessorBaseline !== undefined
+        ) {
+          insist(
+            canonical(savedJournalBaseline) ===
+              canonical(existingCompleted.predecessorBaseline),
+            "web2_upgrade_baseline_mismatch",
+            409,
+          );
+        }
       }
+      const completedBaseline = existingCompleted.predecessorBaseline
+        ? validatePredecessorBaseline(
+            existingCompleted.predecessorBaseline,
+            originalPlan.draft.enrollment.communityId,
+            successorPolicy.origin,
+          )
+        : undefined;
       const successorController = await createLocalController(
         successorPolicy.target,
         lease,
@@ -1286,6 +2030,7 @@ export async function executeWeb2StatePreservingUpgrade(
         expectedOrigin: successorPolicy.origin,
         expectedCommunityId: originalPlan.draft.enrollment.communityId,
         expectedMirrors,
+        predecessorBaseline: completedBaseline,
         expectedPostId: captured.readback?.expectedPostId,
         expectedPostAudioRange: captured.readback?.expectedPostAudioRange,
         expectedPostAudioRangeSha256:
@@ -1297,6 +2042,7 @@ export async function executeWeb2StatePreservingUpgrade(
         timeoutMs: captured.readback?.timeoutMs ?? 30_000,
         checkLive: checkLeaseAndSignal,
       });
+      if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
       await cleanupStagingFiles(planDirectory, transientPaths);
       return makeOutcome(existingCompleted.upgradeDigest);
     }
@@ -1381,12 +2127,14 @@ export async function executeWeb2StatePreservingUpgrade(
     previousUpgradeDigest = verifiedPrior.upgradeDigest;
   }
 
+  let predecessorBaseline: Web2UpgradePredecessorBaseline;
   if (journal) {
     const {
       phase: _p,
       upgradeDigest: _u,
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
+      predecessorBaseline: savedJournalBaseline,
       ...savedBase
     } = journal;
     insist(
@@ -1394,6 +2142,11 @@ export async function executeWeb2StatePreservingUpgrade(
         Object.hasOwn(PHASE_ORDER, journal.phase),
       "web2_upgrade_journal_conflict",
       409,
+    );
+    predecessorBaseline = validatePredecessorBaseline(
+      savedJournalBaseline,
+      originalPlan.draft.enrollment.communityId,
+      priorPolicy.origin,
     );
     if (journal.phase === "rolling_back") {
       // Distinguish zero rollback effects (e.g. crash or racing-start refusal before
@@ -1413,6 +2166,7 @@ export async function executeWeb2StatePreservingUpgrade(
         }
         const restored: Web2UpgradeJournal = {
           ...baseJournal,
+          predecessorBaseline,
           phase: journal.rollbackFromPhase,
           ...(journal.upgradeDigest
             ? { upgradeDigest: journal.upgradeDigest }
@@ -1429,7 +2183,9 @@ export async function executeWeb2StatePreservingUpgrade(
       }
     }
   } else {
-    // Run host fingerprint check before creating journal or stopping anything.
+    // Run host fingerprint check and capture the live predecessor baseline
+    // (single bounded post/proof/fixed-range audio digest or legitimately empty
+    // feed, zero secrets) BEFORE creating journal or stopping anything.
     const preflightController = await createLocalController(
       priorPolicy.target,
       lease,
@@ -1445,7 +2201,21 @@ export async function executeWeb2StatePreservingUpgrade(
     } finally {
       await preflightController.dispose();
     }
-    journal = { ...baseJournal, phase: "prepared" };
+    predecessorBaseline = await capturePredecessorBaseline({
+      ingress: publicIngressFrom(priorPolicy.ingress),
+      expectedOrigin: priorPolicy.origin,
+      expectedCommunityId: originalPlan.draft.enrollment.communityId,
+      expectedPostId: captured.readback?.expectedPostId,
+      expectedPostAudioRange: captured.readback?.expectedPostAudioRange,
+      expectedPostAudioRangeSha256:
+        captured.readback?.expectedPostAudioRangeSha256,
+      sessionCookieFile: captured.readback?.sessionCookieFile,
+      expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
+      expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
+      timeoutMs: captured.readback?.timeoutMs ?? 30_000,
+      checkLive,
+    });
+    journal = { ...baseJournal, predecessorBaseline, phase: "prepared" };
     await writeAtomicPrivateJson(journalPath, journal);
     await lease.record("web2-upgrade-prepared", journal);
   }
@@ -1810,6 +2580,7 @@ export async function executeWeb2StatePreservingUpgrade(
     expectedOrigin: successorPolicy.origin,
     expectedCommunityId: originalPlan.draft.enrollment.communityId,
     expectedMirrors,
+    predecessorBaseline,
     expectedPostId: captured.readback?.expectedPostId,
     expectedPostAudioRange: captured.readback?.expectedPostAudioRange,
     expectedPostAudioRangeSha256:
@@ -1821,15 +2592,18 @@ export async function executeWeb2StatePreservingUpgrade(
     checkLive,
   });
 
-  // Persist the durable completion receipt FIRST, then mark completed/record
-  // lease, and remove transient staging/journal files ONLY after the receipt is
-  // durably synced to disk.
+  // Persist the durable completion receipt FIRST, promote the persisted
+  // installed service boot entry (if configured), mark completed/record lease,
+  // and remove transient staging/journal files ONLY LAST so any crash during
+  // boot-entry promotion remains blocked from unsafe boot and recovers on retry.
   const receipt: CompletedWeb2UpgradeReceipt = {
     schema: "pirate.web2-state-preserving-upgrade-completed/1",
     ...expectedReceiptBase,
+    predecessorBaseline,
     upgradeDigest,
   };
   await writeAtomicPrivateJson(completedPath, receipt);
+  if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
   const outcome = makeOutcome(upgradeDigest);
   await lease.record("web2-state-preserving-upgrade-completed", outcome);
   if (journal.phase !== "completed") await advance("completed", upgradeDigest);
@@ -2168,6 +2942,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     | "successorBootstrap"
     | "successorPolicy"
     | "controllerApproval"
+    | "serviceConfigurationFile"
     | "readback"
   >,
   signal?: AbortSignal,
@@ -2183,6 +2958,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorBootstrap: inputs.successorBootstrap,
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
+    serviceConfigurationFile: inputs.serviceConfigurationFile,
     readback: inputs.readback,
   });
   const priorPolicy = verifyRecord(captured.priorPolicy, captured.trust);
@@ -2262,9 +3038,19 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
   );
+  const serviceBootPromotion = captured.serviceConfigurationFile
+    ? await validateAndPlanServiceBootPromotion({
+        serviceConfigurationFile: captured.serviceConfigurationFile,
+        installationId: lease.installationId,
+        trust: captured.trust,
+        priorPolicy: captured.priorPolicy,
+        successorBootstrap: captured.successorBootstrap,
+        successorPolicy: captured.successorPolicy,
+      })
+    : undefined;
   const expectedReceiptBase: Omit<
     CompletedWeb2UpgradeReceipt,
-    "schema" | "upgradeDigest"
+    "schema" | "upgradeDigest" | "predecessorBaseline"
   > = {
     installationId: lease.installationId,
     durableScope: successorPolicy.graph.durableScope,
@@ -2279,6 +3065,9 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorBootstrapDigest: canonicalDigest(captured.successorBootstrap),
     controllerApprovalDigest: canonicalDigest(captured.controllerApproval),
     targetDigest,
+    ...(captured.serviceConfigurationFile
+      ? { serviceConfigurationFile: captured.serviceConfigurationFile }
+      : {}),
   };
   if (!matchesCompletedReceipt(existingCompleted, expectedReceiptBase)) {
     if (existingCompleted.generation >= successorPolicy.generation) {
@@ -2308,7 +3097,11 @@ export async function tryRecoverCompletedWeb2Upgrade(
   if (journal) {
     const baseJournal: Omit<
       Web2UpgradeJournal,
-      "phase" | "upgradeDigest" | "rollbackFromPhase" | "rollbackEffectsApplied"
+      | "phase"
+      | "upgradeDigest"
+      | "rollbackFromPhase"
+      | "rollbackEffectsApplied"
+      | "predecessorBaseline"
     > = {
       schema: "pirate.web2-state-preserving-upgrade-journal/1",
       installationId: lease.installationId,
@@ -2324,12 +3117,16 @@ export async function tryRecoverCompletedWeb2Upgrade(
       successorBootstrapDigest: canonicalDigest(captured.successorBootstrap),
       controllerApprovalDigest: canonicalDigest(captured.controllerApproval),
       targetDigest,
+      ...(captured.serviceConfigurationFile
+        ? { serviceConfigurationFile: captured.serviceConfigurationFile }
+        : {}),
     };
     const {
       phase: _p,
       upgradeDigest: _u,
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
+      predecessorBaseline: savedJournalBaseline,
       ...savedBase
     } = journal;
     insist(
@@ -2337,7 +3134,25 @@ export async function tryRecoverCompletedWeb2Upgrade(
       "web2_upgrade_journal_conflict",
       409,
     );
+    if (
+      savedJournalBaseline !== undefined &&
+      existingCompleted.predecessorBaseline !== undefined
+    ) {
+      insist(
+        canonical(savedJournalBaseline) ===
+          canonical(existingCompleted.predecessorBaseline),
+        "web2_upgrade_baseline_mismatch",
+        409,
+      );
+    }
   }
+  const completedBaseline = existingCompleted.predecessorBaseline
+    ? validatePredecessorBaseline(
+        existingCompleted.predecessorBaseline,
+        originalPlan.draft.enrollment.communityId,
+        successorPolicy.origin,
+      )
+    : undefined;
 
   const successorController = await createLocalController(
     successorPolicy.target,
@@ -2367,6 +3182,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     expectedOrigin: successorPolicy.origin,
     expectedCommunityId: originalPlan.draft.enrollment.communityId,
     expectedMirrors,
+    predecessorBaseline: completedBaseline,
     expectedPostId: captured.readback?.expectedPostId,
     expectedPostAudioRange: captured.readback?.expectedPostAudioRange,
     expectedPostAudioRangeSha256:
@@ -2380,6 +3196,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       await lease.assertHeld();
     },
   });
+  if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
   await cleanupStagingFiles(planDirectory, transientPaths);
   return {
     recovered: true,
