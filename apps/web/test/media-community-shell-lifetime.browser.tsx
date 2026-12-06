@@ -420,21 +420,20 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       check(next(), "source Song Next missing");
       next()!.click();
       await settle();
-      const consent = root.querySelector<HTMLInputElement>(
-          'input[type="checkbox"]',
-        ),
-        rating = root.querySelector<HTMLInputElement>(
-          'input[type="radio"][value="general"]',
-        );
-      check(consent && rating, "source backend policy inputs missing");
-      consent.click();
-      rating.click();
-      await settle();
+      check(
+        !root.querySelector('[aria-label="Declared release rating"]') &&
+          !root.querySelector('input[type="radio"][value="general"]'),
+        "unexpected release rating selector",
+      );
       check(next(), "source policy Next missing");
       next()!.click();
       await until(() => gate.entered.done);
       await until(() => runtime.record()?.pending === "audio");
       const original = runtime.record()!;
+      check(
+        original.body.rating === "general",
+        "source release rating did not default to general",
+      );
       app.route("home");
       await settle();
       const before = f.calls.length;

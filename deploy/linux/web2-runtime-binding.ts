@@ -1,4 +1,9 @@
-import { canonical, hashJson } from "../../packages/community/common.ts";
+import type { Hex } from "viem";
+import { canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { checkSavedWeb2RecoverySelection, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
+import { authenticateReselection, checkWeb2CutoverHost } from "./web2-installation-reselection.ts";
+import type { LinuxWeb2PlanSummary, LinuxWeb2Reselection } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { Web2InstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { ownerOnly } from "../../packages/community/owner-policy.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { publishingAttachment } from "./web2-publishing-attachment.ts";
@@ -16,6 +21,7 @@ import {
 import {
   canonicalDigest,
   readPrivateJSON,
+  readPrivateText,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -36,9 +42,10 @@ import {
   createLocalController,
   type InstalledTarget,
 } from "./local-target-controller.ts";
+import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
-  authenticateWeb2Enrollment,
+  authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
@@ -65,8 +72,16 @@ export interface Web2RuntimeBindingPolicy {
   graph: Omit<NativeGraph, "directoryRuntimeBinding">;
   target: InstalledTarget;
   ingress: PublicIngress;
+  /** Public, non-secret publisher custody selection fixed at signing time. The
+   * managed registration may appear only after the original registration
+   * transaction exists inside the Wizard, so the pre-enrollment publisher
+   * proof binding lives here rather than in a separate signing service. */
+  publisherCustody?: { keyReference: string; generation: number; publisher: string };
   currentAdmissionFile: string;
   bindingDirectory: string;
+  /** Host-selected, issuer-signed predecessor policy retained during retirement. */
+  retiredBindingPolicyFile?: string;
+  retiredBindingPolicyDigest?: string;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -89,6 +104,7 @@ export interface Web2RuntimeBindingInputs {
   signProfile(
     body: Web2InstallPlan,
     generation: number,
+    registrationWitness?: Hex,
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 interface BindingIntent {
@@ -167,7 +183,7 @@ export const web2TargetDigest = (
   nativeRuntimeDirectory: string,
 ) => canonicalDigest({ target, ingress, nativeRuntimeDirectory });
 
-export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
+export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, wizardDirectory: string) {
   const {
     lease,
     now,
@@ -228,6 +244,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
+  const publishingActivationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
   const targetDigest = web2TargetDigest(
     policy.target,
     ingress,
@@ -235,6 +255,22 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
   );
   const policyDigest = canonicalDigest(captured.policy),
     bootstrapDigest = canonicalDigest(captured.bootstrap);
+  const successorFor = (draft: LinuxWeb2Draft) => ({
+    policyDigest,
+    binding: {
+      generation: policy.generation, planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
+      durableScope: policy.graph.durableScope, releaseArtifactDigest: bootstrap.artifactDigest as `0x${string}`,
+      releaseSourceDigest: bootstrap.sourceDigest as `0x${string}`, targetDigest, hostFingerprint: policy.hostFingerprint,
+    },
+  });
+  function checkSuccessor(draft: LinuxWeb2Draft, reselection?: LinuxWeb2Reselection | null) {
+    if (!reselection) return;
+    const {policyDigest, binding} = reselection;
+    insist(binding.generation > reselection.previousGeneration &&
+      canonical({policyDigest, binding}) === canonical(successorFor(draft)) &&
+      draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed" &&
+        op.transactionHash === reselection.registrationTransaction), "web2_installation_context_changed", 409);
+  }
   function live() {
     assert(
       Number.isSafeInteger(now()) &&
@@ -248,7 +284,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     await lease.assertHeld();
     await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
     assert(draft.origin === policy.origin, "web2_binding_origin_changed");
-    await authenticateWeb2Enrollment(chain, draft);
+    const enrollment = await authenticateWeb2InstallEnrollment(chain, draft);
     const controller = await createLocalController(policy.target, lease);
     try {
       const host = await controller.inspectHost(AbortSignal.timeout(45000));
@@ -261,6 +297,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     }
     live();
     await lease.assertHeld();
+    return enrollment;
   }
   function validateIntent(intent: BindingIntent, draft?: LinuxWeb2Draft) {
     assert(
@@ -300,7 +337,6 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     return owned;
   }
   function graphFor(draft: LinuxWeb2Draft, attachment?: Web2PublishingAttachment): NativeGraph {
-    if (ownerOnly(draft.configuration.policies.admission)) assert(attachment,"web2_publishing_attachment_required");
     if (attachment) {
       const a = publishingAttachment(attachment), scope = a.selection.scope, c = draft.configuration;
       assert(scope.enrollmentId === draft.enrollment.enrollmentId && scope.hostInstallationId === policy.installationId &&
@@ -315,6 +351,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
         ...structuredClone(policy.graph.applicationBindings),
         { name: "COMMUNITY_NAME", text: draft.name },
         { name: "PLAN_ID", text: draft.deployment.planId },
+        ...(ownerOnly(draft.configuration.policies.admission) && publishing ? [
+          {name:"WEB2_PUBLISHING_ACTIVATION_JSON",file:publishingActivationFile},
+        ] : []),
         ...(attachment ? [
           {name:"OWNER_GRANT_JSON",text:JSON.stringify(attachment.selection.grant)},
           {name:"OWNER_AUTHORIZATION_JSON",text:JSON.stringify(attachment.authorization)},
@@ -345,8 +384,48 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       revokedPlanIds: [],
     };
   }
+  async function ensurePublishingActivationFile() {
+    if (!publishing) return;
+    await privateDirectory(dirname(publishingActivationFile));
+    try {
+      const file = await open(
+        publishingActivationFile,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      await file.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    await syncDirectory(dirname(publishingActivationFile));
+  }
+  async function checkCutover(prior: LinuxWeb2PlanSummary | number, files = new Set<string>(), created = false) {
+    live();
+    await lease.assertHeld();
+    const controller = await createLocalController(policy.target, lease);
+    try {
+      await checkWeb2CutoverHost(controller, policy, prior, captured.trust, files, created);
+    } finally {
+      await controller.dispose();
+    }
+    live();
+    await lease.assertHeld();
+  }
+
+  async function checkActivation(plan?: Web2InstallPlan) {
+    try {
+      const bytes = await readPrivateText(publishingActivationFile);
+      if (bytes.length) {
+        insist(plan, "web2_installation_retirement_required", 409);
+        web2PublishingActivationBody(verifyRecord(JSON.parse(bytes), captured.trust), plan);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
   async function hostInputs(
-    bound: BoundRuntime,
+    bound: BoundRuntime, reselection?: LinuxWeb2Reselection | null,
   ): Promise<Web2InstallationHostInputs> {
     assert(bound.schema === "pirate.web2-bound-runtime/1");
     const draft = validateIntent(bound.intent);
@@ -407,6 +486,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       hostFingerprint: policy.hostFingerprint,
       minimumGeneration: policy.generation,
     });
+    await ensurePublishingActivationFile();
     return {
       release: bound.release,
       applicationRelease: bound.applicationRelease,
@@ -421,12 +501,26 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
       hostFingerprint: policy.hostFingerprint,
       nativeRuntimeDirectory: policy.nativeRuntimeDirectory,
       now,
-      signProfile: async (body,generation) => {
+      ...(reselection ? {
+        async checkVacancy(plan: Web2InstallPlan, created: boolean) {
+          // The signed records above and the loaded plan bind these successor
+          // files. apply compares any retained launch bytes before Docker acts.
+          const files = new Set([intentPath, boundPath, policy.currentAdmissionFile,
+            join(policy.bindingDirectory, "web2-original.json"), join(policy.bindingDirectory, "web2-launch.json")]);
+          if (created) files.add(join(policy.bindingDirectory, "web2-start-intent.json"));
+          if (publishing) {
+            await checkActivation(plan);
+            files.add(publishingActivationFile);
+          }
+          await checkCutover(reselection.previousGeneration, files, created);
+        },
+      } : {}),
+      signProfile: async (body,generation,registrationWitness) => {
         if (bound.intent.publishingAttachment) {
           assert(publishing,"web2_publishing_authority_unavailable");
           assert(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
         }
-        return signProfile(body,generation);
+        return signProfile(body,generation,registrationWitness);
       },
     };
   }
@@ -435,26 +529,45 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
     bootstrap: captured.bootstrap,
     trust: captured.trust,
     lease,
-    async retained() {
-      const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
-      return bound ? hostInputs(bound) : null;
+    async checkReselection(draft: LinuxWeb2Draft, prior: LinuxWeb2PlanSummary, commitment: Web2InstallationPlanCommitment) {
+      live();
+      await lease.assertHeld();
+      await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
+      assert(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
+        "web2_original_installation_changed");
+      await authenticateReselection(chain, draft, commitment);
+      await checkCutover(prior);
+      return successorFor(draft);
     },
-    async bind(value: unknown) {
+    async retained(reselection?: LinuxWeb2Reselection | null) {
+      const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
+      if (bound) checkSuccessor(bound.intent.draft, reselection);
+      return bound ? hostInputs(bound, reselection) : null;
+    },
+    async bind(value: unknown, reselection?: LinuxWeb2Reselection) {
       assert(!busy, "web2_binding_in_progress");
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
-        await authenticate(draft);
+        if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
+        checkSuccessor(draft, reselection);
+        const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {
           validateIntent(bound.intent, draft);
-          return hostInputs(bound);
+          return hostInputs(bound, reselection);
         }
         let intent = await optionalWeb2Record<BindingIntent>(intentPath);
         if (intent) validateIntent(intent, draft);
-        else {
-          const attachment = ownerOnly(draft.configuration.policies.admission)
-            ? (assert(publishing,"web2_publishing_authority_unavailable"), await publishing.attachment(draft)) : undefined;
+        const hadIntent = intent !== null;
+        if (!intent) {
+          let attachment: Web2PublishingAttachment | undefined;
+          if (
+            ownerOnly(draft.configuration.policies.admission) &&
+            publishing &&
+            enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+          )
+            attachment = await publishing.attachment(draft);
           const graph = graphFor(draft, attachment);
           intent = {
             schema: "pirate.web2-runtime-binding-intent/1",
@@ -471,11 +584,23 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
             admission: admissionFor(draft, now()),
           };
         }
+        if (reselection) {
+          const files = new Set<string>();
+          if (hadIntent) {
+            files.add(intentPath);
+            if (publishing) {
+              await checkActivation();
+              files.add(publishingActivationFile);
+            }
+          }
+          await checkCutover(reselection.previousGeneration, files);
+        }
         await retainWeb2Record(
           policy.bindingDirectory,
           "web2-binding-intent",
           intent,
         );
+        await ensurePublishingActivationFile();
         await authenticate(draft);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(
@@ -506,7 +631,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs) {
           "web2-bound-runtime",
           result,
         );
-        return hostInputs(result);
+        return hostInputs(result, reselection);
       } finally {
         busy = false;
       }

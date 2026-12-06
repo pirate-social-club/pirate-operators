@@ -118,7 +118,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       title: string;
     } | null>(null),
     [status, setStatus] = createSignal(""),
-    [error, setError] = createSignal(false);
+    [error, setError] = createSignal(false),
+    [bootPending, setBootPending] = createSignal(true);
   // Practice deep links hold their loading state until the community resolves
   // the song and permission. The requested activity stays in the address.
   const [opening, setOpening] = createSignal(
@@ -447,38 +448,43 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     membership.sync();
   }
   async function refresh() {
-    await refreshSession();
-    const [config, community, caps, posts] = await Promise.all([
-      get<CommunityClientConfig>("/.well-known/pirate-client.json"),
-      get<{ name: string }>("/api/public/community"),
-      get<CommunityCapabilities>("/api/capabilities"),
-      get<CommunityFeed>("/api/feed"),
-    ]);
-    if (
-      config.schema !== "pirate.community-client-config/1" ||
-      config.canonicalOrigin !== location.origin ||
-      config.fixture === true
-    )
-      throw new Error(
-        "This is not the live community. Open its canonical address.",
-      );
-    if (boot()?.communityId !== config.communityId) {
-      invalidateDance();
-      setHistoryGeneration((value) => value + 1);
-    }
-    setBoot(config);
-    membership.sync();
-    setName(community.name);
-    document.title = `${community.name} · Pirate`;
-    setCapabilities(caps);
-    setFeed(posts);
-    if (caps.publicVideo) setVideoFeedVersion((value) => value + 1);
-    if (!walletPage) syncActivity(posts, caps);
-    // Reward offers are optional. Study must never wait for them.
-    if (session() && caps.rewards && !walletPage) void loadRewardOffers();
-    else {
-      offersRequest++;
-      setRewardOffers(null);
+    setBootPending(true);
+    try {
+      await refreshSession();
+      const [config, community, caps, posts] = await Promise.all([
+        get<CommunityClientConfig>("/.well-known/pirate-client.json"),
+        get<{ name: string }>("/api/public/community"),
+        get<CommunityCapabilities>("/api/capabilities"),
+        get<CommunityFeed>("/api/feed"),
+      ]);
+      if (
+        config.schema !== "pirate.community-client-config/1" ||
+        config.canonicalOrigin !== location.origin ||
+        config.fixture === true
+      )
+        throw new Error(
+          "This is not the live community. Open its canonical address.",
+        );
+      if (boot()?.communityId !== config.communityId) {
+        invalidateDance();
+        setHistoryGeneration((value) => value + 1);
+      }
+      setBoot(config);
+      membership.sync();
+      setName(community.name);
+      document.title = `${community.name} · Pirate`;
+      setCapabilities(caps);
+      setFeed(posts);
+      if (caps.publicVideo) setVideoFeedVersion((value) => value + 1);
+      if (!walletPage) syncActivity(posts, caps);
+      // Reward offers are optional. Study must never wait for them.
+      if (session() && caps.rewards && !walletPage) void loadRewardOffers();
+      else {
+        offersRequest++;
+        setRewardOffers(null);
+      }
+    } finally {
+      setBootPending(false);
     }
   }
   let offersRequest = 0;
@@ -666,9 +672,18 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       feed: songs,
     };
   };
+  const composerBootstrapFailed = () =>
+    !bootPending() && error() && (!boot() || !capabilities() || !feed());
   // One application Solid owner. No route/renderer/getter constructs a scope.
   const composerRuntime = createCommunityComposerScope({
     current: composerContext,
+    loading: () =>
+      settling() ||
+      bootPending() ||
+      (!error() &&
+        session() !== null &&
+        Boolean(boot()) &&
+        profileIntegration.state().view.kind === "loading"),
     refreshFeed: async () => {
       const owner = composerRuntime.runtime();
       if (!owner) return;
@@ -978,7 +993,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         </div>
       </Show>
       <Show when={!walletPage && !practiceOpen()}>
-        <Show when={status()}>
+        <Show
+          when={
+            status() && !(view() === "publish" && composerBootstrapFailed())
+          }
+        >
           <p
             class={`live-status${error() ? " live-error" : ""}`}
             role="status"
@@ -1133,6 +1152,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 <CommunityComposerHost
                   open={view() === "publish"}
                   scope={composerRuntime}
+                  unavailable={() =>
+                    composerBootstrapFailed()
+                      ? {
+                          message:
+                            status() ||
+                            "The community is temporarily unavailable. Please try again.",
+                          retrying: busy(),
+                          onRetry: () =>
+                            void run(async () => {
+                              setStatus("");
+                              await refresh();
+                            }),
+                        }
+                      : null
+                  }
                   videoEnabled={capabilities()?.publicVideo === true}
                   initialVideo={composerInitialVideo()}
                   onMediaPosted={() => {

@@ -9,7 +9,6 @@ import {
   text,
 } from "../community/common.ts";
 import { identifyMp3, type AcrCredentials } from "../moderation/acrcloud.ts";
-import { atStage } from "../moderation/failure-stage.ts";
 import {
   providerFetch,
   providerJson,
@@ -39,7 +38,7 @@ export interface VerificationOptions {
 export function catalogVerification(
   options: VerificationOptions,
 ): EnrollmentDependencies["verify"] {
-  return async (r, p, signal, beforeSend) => {
+  return async (r, p, signal, dispatch) => {
     const sample = await options.sample(p, signal);
     insist(
       sample.canonicalAudioSha256 === r.audio_sha256 &&
@@ -49,9 +48,10 @@ export function catalogVerification(
     );
     signal.throwIfAborted();
     let receipt: ProviderResponse | undefined;
-    // beforeSend (claim, quota, authorization and source checks) runs after the
-    // request is signed, immediately before dispatch; the provider deadline
-    // starts after it, and caller cancellation aborts the same send.
+    // The dispatch checks (claim, quota, authorization and source) run after
+    // the request is signed; the journal follows them, and the provider
+    // deadline is armed after the journal, immediately before the transport
+    // call. Caller cancellation aborts the same send.
     await identifyMp3(
       sample.bytes,
       options.credentials,
@@ -64,7 +64,10 @@ export function catalogVerification(
       {
         signal,
         timer: options.timer,
-        before: () => atStage("preflight", beforeSend),
+        before: dispatch.before,
+        commit: dispatch.commit,
+        handoff: dispatch.handoff,
+        release: dispatch.release,
       },
     );
     insist(receipt, "recognition_verification_receipt_missing", 503);

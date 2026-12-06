@@ -13,7 +13,7 @@ export const recognitionFailureStages = [
   "wake_validation",
   // Queue run of a reservation.
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
-  "final_freshness", "dispatch", "response_body", "receipt_persistence",
+  "final_freshness", "authorization_window", "dispatch_prepare", "journal_dispatch", "handoff_window", "journal_release", "dispatch", "response_body", "receipt_persistence",
   "journal_recovery", "disposition", "ready_refresh",
   // Queue run of a recording.
   "recording_run", "preflight",
@@ -38,8 +38,62 @@ export interface RecognitionFailureEvent {
   stage: RecognitionFailureStage;
   elapsedMs: number;
   code: string;
+  /** HTTP status of a non-2xx reply from another service, when the error came from one. */
+  upstreamStatus?: number;
 }
 export type RecognitionFailureSink = (event: RecognitionFailureEvent) => void;
+
+export interface RecognitionEnrollmentTimingEvent {
+  event: "recognition_enrollment_timing";
+  recordingId: string;
+  attempt: number;
+  effect: "upload" | "verify";
+  outcome: "ready" | "progress" | "waiting" | "failed" | "error";
+  elapsedMs: number;
+  leaseMs: number;
+  leaseHeadroomMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: {
+    lookupMs: number;
+    audioMs: number;
+    preflightMs: number;
+    freshAuthorityMs: number;
+    providerMs: number;
+  };
+  code?: string;
+}
+export type RecognitionTimingSink = (
+  event: RecognitionEnrollmentTimingEvent,
+) => void;
+
+export interface RecognitionReservationTimingEvent {
+  event: "recognition_reservation_timing";
+  action: RecognitionAction;
+  reservationId?: string;
+  outcome: "ok" | "error";
+  status: number;
+  elapsedMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: {
+    authMs: number;
+    intentMs: number;
+    verifyMs: number;
+    preWriteMs: number;
+    writeMs: number;
+    signMs: number;
+    fenceMs: number;
+  };
+  code?: string;
+}
+export type RecognitionReservationTimingSink = (
+  event: RecognitionReservationTimingEvent,
+) => void;
 
 interface FailureContext { stage?: RecognitionFailureStage; reservationId?: string; operationId?: string }
 const contexts = new WeakMap<object, FailureContext>();
@@ -47,6 +101,14 @@ const contexts = new WeakMap<object, FailureContext>();
  * changing it. A stage marked deeper in the call (atStage) takes precedence. */
 export function noteRecognitionFailure(error: unknown, context: FailureContext) {
   if (typeof error === "object" && error !== null && !contexts.has(error)) contexts.set(error, context);
+}
+
+const upstreamStatuses = new WeakMap<object, number>();
+/** Attach the HTTP status of the non-2xx reply that caused this error, without
+ * changing the error. Only an integer status from 100 to 599 is kept. */
+export function withUpstreamStatus<T extends object>(error: T, status: number): T {
+  if (Number.isInteger(status) && status >= 100 && status <= 599 && !upstreamStatuses.has(error)) upstreamStatuses.set(error, status);
+  return error;
 }
 
 /** Bounded code: a CommunityError code, a deadline or cancellation, or "unexpected". */
@@ -80,6 +142,8 @@ export function recognitionFailureEvent(
   if (reservationId && ID.test(reservationId)) event.reservationId = reservationId;
   if (operationId && ID.test(operationId)) event.operationId = operationId;
   if (base.recordingId && ID.test(base.recordingId)) event.recordingId = base.recordingId;
+  const upstream = typeof error === "object" && error !== null ? upstreamStatuses.get(error) : undefined;
+  if (upstream !== undefined) event.upstreamStatus = upstream;
   return event;
 }
 
@@ -93,5 +157,120 @@ export function reportRecognitionFailure(sink: RecognitionFailureSink | undefine
     (sink ?? logRecognitionFailure)(event());
   } catch {
     // A failing sink must not turn a retry into a crash.
+  }
+}
+
+const clampDuration = (value: number) =>
+  Number.isFinite(value) ? Math.min(Math.max(Math.trunc(value), 0), 86_400_000) : 0;
+const clampSignedDuration = (value: number) =>
+  Number.isFinite(value) ? Math.min(Math.max(Math.trunc(value), -86_400_000), 86_400_000) : 0;
+const clampCount = (value: number) =>
+  Number.isFinite(value) ? Math.min(Math.max(Math.trunc(value), 0), 10_000) : 0;
+
+export function recognitionEnrollmentTimingEvent(input: {
+  recordingId: string;
+  attempt: number;
+  effect: "upload" | "verify";
+  outcome: RecognitionEnrollmentTimingEvent["outcome"];
+  elapsedMs: number;
+  leaseMs: number;
+  leaseHeadroomMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: RecognitionEnrollmentTimingEvent["stages"];
+  error?: unknown;
+}): RecognitionEnrollmentTimingEvent {
+  const event: RecognitionEnrollmentTimingEvent = {
+    event: "recognition_enrollment_timing",
+    recordingId: ID.test(input.recordingId) ? input.recordingId : "0x" + "0".repeat(64),
+    attempt: clampCount(input.attempt),
+    effect: input.effect === "verify" ? "verify" : "upload",
+    outcome: input.outcome,
+    elapsedMs: clampDuration(input.elapsedMs),
+    leaseMs: clampDuration(input.leaseMs),
+    leaseHeadroomMs: clampSignedDuration(input.leaseHeadroomMs),
+    configReads: clampCount(input.configReads),
+    configReadMs: clampDuration(input.configReadMs),
+    hostCalls: clampCount(input.hostCalls),
+    hostCallMs: clampDuration(input.hostCallMs),
+    stages: {
+      lookupMs: clampDuration(input.stages.lookupMs),
+      audioMs: clampDuration(input.stages.audioMs),
+      preflightMs: clampDuration(input.stages.preflightMs),
+      freshAuthorityMs: clampDuration(input.stages.freshAuthorityMs),
+      providerMs: clampDuration(input.stages.providerMs),
+    },
+  };
+  if (input.error !== undefined) event.code = recognitionFailureCode(input.error);
+  return event;
+}
+
+export const logRecognitionTiming: RecognitionTimingSink = (event) => {
+  console.info(JSON.stringify(event));
+};
+
+export function reportRecognitionTiming(
+  sink: RecognitionTimingSink | undefined,
+  event: () => RecognitionEnrollmentTimingEvent,
+) {
+  try {
+    (sink ?? logRecognitionTiming)(event());
+  } catch {
+    // A failing sink must not turn an attempt into a failure.
+  }
+}
+
+export function recognitionReservationTimingEvent(input: {
+  action: RecognitionAction;
+  reservationId?: string;
+  outcome: "ok" | "error";
+  status: number;
+  elapsedMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: RecognitionReservationTimingEvent["stages"];
+  error?: unknown;
+}): RecognitionReservationTimingEvent {
+  const event: RecognitionReservationTimingEvent = {
+    event: "recognition_reservation_timing",
+    action: actions.has(input.action) ? input.action : "intent_status",
+    outcome: input.outcome === "ok" ? "ok" : "error",
+    status: Number.isInteger(input.status) && input.status >= 100 && input.status <= 599 ? input.status : 503,
+    elapsedMs: clampDuration(input.elapsedMs),
+    configReads: clampCount(input.configReads),
+    configReadMs: clampDuration(input.configReadMs),
+    hostCalls: clampCount(input.hostCalls),
+    hostCallMs: clampDuration(input.hostCallMs),
+    stages: {
+      authMs: clampDuration(input.stages.authMs),
+      intentMs: clampDuration(input.stages.intentMs),
+      verifyMs: clampDuration(input.stages.verifyMs),
+      preWriteMs: clampDuration(input.stages.preWriteMs),
+      writeMs: clampDuration(input.stages.writeMs),
+      signMs: clampDuration(input.stages.signMs),
+      fenceMs: clampDuration(input.stages.fenceMs),
+    },
+  };
+  if (input.reservationId && ID.test(input.reservationId)) event.reservationId = input.reservationId;
+  if (input.error !== undefined) event.code = recognitionFailureCode(input.error);
+  return event;
+}
+
+export const logRecognitionReservationTiming: RecognitionReservationTimingSink = (event) => {
+  console.info(JSON.stringify(event));
+};
+
+export function reportRecognitionReservationTiming(
+  sink: RecognitionReservationTimingSink | undefined,
+  event: () => RecognitionReservationTimingEvent,
+) {
+  try {
+    (sink ?? logRecognitionReservationTiming)(event());
+  } catch {
+    // A failing sink must not turn a request into a failure.
   }
 }

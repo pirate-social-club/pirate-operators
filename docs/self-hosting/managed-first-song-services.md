@@ -153,10 +153,13 @@ consumer are present in the combined base; local results and remaining external
 qualification are recorded separately in the v4 packet.
 The historical profiles retain the existing registered/static-owner behavior. Historical automated moderation
 is not enabled in the fresh catalog profile.
-Accordingly the fresh App omits only the deferred OPENAI_API_KEY binding. Its
-canonical MODERATION_SIGNER_PRIVATE_KEY and selected provider secrets remain
-required Config.Redacted inputs. Historical App secret requirements, including
-OpenAI, stay intact. Signing-only has no secret Config bindings. Qualification
+The fresh App leaves out the deferred OPENAI_API_KEY binding. With
+community-owned pins, omit FILEBASE_IPFS_TOKEN from Alchemy. The community
+VPS holds its bucket token and carries out the pin requests. A fresh service
+that performs managed pinning requires its own redacted Filebase binding.
+The canonical MODERATION_SIGNER_PRIVATE_KEY and selected recognition provider
+secrets remain required. Historical App secret requirements stay intact.
+Signing-only has no secret Config bindings. Qualification
 collects the actual selected Alchemy resource program and resolves its real
 Config values through an explicit isolated fixture ConfigProvider; no cloud
 provider, real secret store or blank production credential substitutes for it.

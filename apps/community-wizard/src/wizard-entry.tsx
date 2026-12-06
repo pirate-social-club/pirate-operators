@@ -16,11 +16,13 @@ export function WizardEntry(props:{cloudflare:()=>JSX.Element}){
   setMode(requested==="linux"||requested==="cloudflare"||requested==="linux-web2"?requested:state.web2Available?"linux-web2":state.available?"linux":"cloudflare");
  })().catch(e=>setError(e instanceof Error?e.message:"Reconnect to the original authenticated setup runner."));});
  return <>
+  <Show when={mode()!=="linux-web2"}>
   <nav class="wizard-modes" aria-label="Hosting setup">
    <a href="/?setup=linux-web2" aria-current={mode()==="linux-web2"?"page":undefined}>HTTPS community</a>
    <a href="/?setup=linux" aria-current={mode()==="linux"?"page":undefined}>Linux / existing VPS</a>
    <a href="/?setup=cloudflare" aria-current={mode()==="cloudflare"?"page":undefined}>Cloudflare setup</a>
   </nav>
+  </Show>
   <Show when={error()}><div class="wizard-entry-message alert" role="alert">{error()} Reload the original paired runner to recover.</div></Show>
   <Show when={!error()&&mode()} fallback={!error()?<p class="wizard-entry-message" role="status">Connecting to the setup runner…</p>:undefined}>
    <Show when={mode()==="linux-web2"} fallback={<Show when={mode()==="linux"} fallback={

@@ -5,6 +5,7 @@ import { Match, Show, Switch, createMemo } from "solid-js";
 import {
   Button,
   Card,
+  FormNote,
   IconButton,
   IconCheckCircle,
   IconClock,
@@ -57,6 +58,9 @@ export interface PostedSongProps {
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
   readonly onRetry: (submissionId: string) => void;
+  readonly onResume?: (submissionId: string) => void;
+  readonly resuming?: boolean;
+  readonly resumeError?: string | null;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -96,6 +100,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       current.reasonCode === "moderation_unavailable"
       ? "Automatic checks aren't available right now, so a moderator will check this song."
       : "A moderator will check this song.";
+  };
+
+  const reconcilingDetail = () => {
+    const current = view();
+    return current.status === "reconciling" &&
+      current.reasonCode === "catalog_pending"
+      ? "Catalog confirmation is still pending. You can leave this page or check status now."
+      : "A publishing step has not confirmed yet. You can leave this page or check status now.";
   };
 
   const header = () => (
@@ -189,10 +201,55 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             "status",
           )}
         </Match>
+        <Match
+          when={
+            view().status === "reconciling" &&
+            (view() as Extract<typeof view extends () => infer V ? V : never, { status: "reconciling" }>).resumable === true
+          }
+        >
+          <div
+            aria-busy="false"
+            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
+            role="status"
+          >
+            <IconClock
+              aria-hidden="true"
+              class="size-10 text-muted-foreground"
+            />
+            <Type as="h3" variant="h3">
+              Waiting for confirmation
+            </Type>
+            <Type class="text-muted-foreground" variant="caption">
+              {reconcilingDetail()}
+            </Type>
+            <Show when={props.resumeError}>
+              {(message) => (
+                <div role="alert" class="mt-1">
+                  <FormNote tone="warning">{message()}</FormNote>
+                </div>
+              )}
+            </Show>
+          </div>
+        </Match>
+        <Match when={view().status === "reconciling"}>
+          <div
+            aria-busy="true"
+            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
+            role="status"
+          >
+            <Spinner class="size-10 text-primary" decorative size="lg" />
+            <Type as="h3" variant="h3">
+              Confirming publication
+            </Type>
+            <Type class="text-muted-foreground" variant="caption">
+              Checking the community feed. You can leave this page.
+            </Type>
+          </div>
+        </Match>
         <Match when={true}>
           <div
             aria-busy="true"
-            class="flex flex-col items-center gap-3 text-center"
+            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
             role="status"
           >
             <Spinner class="size-10 text-primary" decorative size="lg" />
@@ -250,6 +307,25 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           type="button"
         >
           Try again
+        </Button>
+      );
+    }
+    if (
+      current.status === "reconciling" &&
+      current.resumable === true &&
+      props.onResume
+    ) {
+      return (
+        <Button
+          class={phone() ? "h-12 w-full" : "min-w-40"}
+          disabled={props.resuming === true || props.item.rerunning}
+          loading={props.resuming === true || props.item.rerunning}
+          onClick={() => props.onResume?.(props.item.submissionId)}
+          size="lg"
+          type="button"
+          variant="outline"
+        >
+          Check and resume
         </Button>
       );
     }

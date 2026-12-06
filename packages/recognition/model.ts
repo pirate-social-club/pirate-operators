@@ -157,7 +157,7 @@ export interface RecognitionCatalog {
     recording: Recording,
     audio: Uint8Array,
     signal: AbortSignal,
-    beforeSend: () => Promise<void>,
+    dispatch: import("./worker.ts").EffectDispatch,
   ): Promise<CatalogUpload>;
   remove(
     recording: Recording,

@@ -111,7 +111,7 @@ export function PostComposerStepFooter(props: {
         props.runtime &&
         !props.runtime.prepared
       ) {
-        // Advancing past policy consent uploads the audio first; a failed or uncertain
+        // Advancing past the release choices uploads the audio first; a failed or uncertain
         // upload stays on this step with the host's error surfaced. The target
         // is computed before the await because a successful upload re-seeds the
         // step state, which would otherwise advance a second time.
@@ -157,7 +157,7 @@ export function PostComposerStepFooter(props: {
 
   // The final step's PublishButton renders the submit error beside itself.
   // Earlier steps have no such button, so an audio upload that fails on
-  // Continue would otherwise leave the author on policy consent with no explanation.
+  // Continue would otherwise leave the author on the release step with no explanation.
   const stepError = (className?: string) => (
     <Show when={!props.steps.isLast() && controller.submit.error}>
       {(message) => (

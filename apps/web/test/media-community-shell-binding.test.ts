@@ -183,7 +183,12 @@ test(
       0,
     );
     f.phase("uncertain");
-    assert.equal((await job.source.refresh())?.status, "reconciling");
+    const uncertainView = await job.source.refresh();
+    assert.equal(uncertainView?.status, "reconciling");
+    assert.equal(
+      uncertainView?.status === "reconciling" && uncertainView.resumable,
+      true,
+    );
     assert.equal((await job.source.retry()).status, "processing");
     assert.equal(
       f.calls.filter((call) => call.path.endsWith("/resume")).length,

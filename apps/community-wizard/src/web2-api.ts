@@ -1,13 +1,20 @@
-import type { Web2WizardView } from "../server/web2-setup.ts";
+import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
+import type {
+  Web2ActionView,
+  Web2WizardView,
+} from "../server/web2-setup.ts";
 export type { Web2WizardView };
 export interface Web2Snapshot {
   available: true;
   csrf: string;
-  view: Web2WizardView;
+  /** The action view: storage action replies carry their typed outcome here,
+   * part of the public contract rather than a cast. */
+  view: Web2ActionView;
 }
 export type Web2Action =
   | "prepare"
   | "resume-prepare"
+  | "authorize"
   | "redeem"
   | "reconcile"
   | "topup"
@@ -17,10 +24,17 @@ export type Web2Action =
   | "publishing-reconcile"
   | "installation-prepare"
   | "install"
-  | "installation-status";
+  | "installation-reselect"
+  | "installation-status"
+  | "storage-save"
+  | "storage-check"
+  | "storage-reconcile"
+  | "dns-select"
+  | "dns-check";
 const actions: readonly string[] = [
   "prepare",
   "resume-prepare",
+  "authorize",
   "redeem",
   "reconcile",
   "topup",
@@ -30,7 +44,13 @@ const actions: readonly string[] = [
   "publishing-reconcile",
   "installation-prepare",
   "install",
+  "installation-reselect",
   "installation-status",
+  "storage-save",
+  "storage-check",
+  "storage-reconcile",
+  "dns-select",
+  "dns-check",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
@@ -55,10 +75,12 @@ export function createWeb2WizardClient(
     });
     if (new TextEncoder().encode(bytes).length > 196608)
       throw Error("This request exceeds the setup limit.");
+    const method = action ? "POST" : "GET";
+    const path = "/api/web2/" + (action ?? "state");
     let response: Response;
     try {
-      response = await transport("/api/web2/" + (action ?? "state"), {
-        method: action ? "POST" : "GET",
+      response = await transport(path, {
+        method,
         credentials: "same-origin",
         cache: "no-store",
         headers: action
@@ -68,13 +90,7 @@ export function createWeb2WizardClient(
             }
           : {},
         ...(action ? { body: bytes } : {}),
-        signal: AbortSignal.timeout(
-          action === "installation-prepare" ||
-            action === "install" ||
-            action === "installation-status"
-            ? 180_000
-            : 30_000,
-        ),
+        signal: AbortSignal.timeout(web2RequestTimeoutMs(method, path)),
       });
     } catch {
       throw Error(

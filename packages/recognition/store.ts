@@ -1,8 +1,9 @@
-import { acceptedIntent, type AcceptedIntent } from "./intent.ts";
+import { acceptedIntent, reservationId, type AcceptedIntent } from "./intent.ts";
 import {
   bytes32,
   canonical,
   CommunityError,
+  hashJson,
   insist,
   integer,
   token,
@@ -354,6 +355,9 @@ export class RecognitionStore {
     state: RecordingState,
     evidence: unknown,
     file?: CatalogFile,
+    /** For a paid send: the exact source it was authorized for must still be
+     * eligible when the journal commits, not merely some association. */
+    source?: VerifiedPublication | AcceptedIntent,
   ) {
     if (file) {
       insist(
@@ -387,20 +391,35 @@ export class RecognitionStore {
       WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.state='active') AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations q
       WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.state IN ('enrollment_pending','ready','committing'))`
           : "";
+    const exact = !source
+      ? { sql: "", binds: [] as unknown[] }
+      : "schema" in source
+        ? {
+            sql: ` AND EXISTS(SELECT 1 FROM shared_recognition_reservations q
+      WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.namespace=? AND q.reservation_id=? AND q.intent_json=?
+      AND q.state IN ('enrollment_pending','ready','committing'))`,
+            binds: [this.namespace, reservationId(source), canonical(source)],
+          }
+        : {
+            sql: ` AND EXISTS(SELECT 1 FROM shared_recognition_publications p
+      WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.namespace=? AND p.association_id=? AND p.publication_json=?
+      AND p.state='active')`,
+            binds: [this.namespace, associationId(source), canonical(source)],
+          };
     const results = await this.db.batch<Recording>([
       this.db
         .prepare(
           `INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
-        SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE ${condition}${active}`,
+        SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE ${condition}${active}${exact.sql}`,
         )
-        .bind(state, canonical(evidence), now, ...binds),
+        .bind(state, canonical(evidence), now, ...binds, ...exact.binds),
       this.db
         .prepare(
           `UPDATE shared_recognition_recordings SET state=?,
         provider_file_id=COALESCE(?,provider_file_id),provider_match_id=COALESCE(?,provider_match_id)
-        WHERE ${condition}${active} RETURNING *`,
+        WHERE ${condition}${active}${exact.sql} RETURNING *`,
         )
-        .bind(state, file?.fileId ?? null, file?.matchId ?? null, ...binds),
+        .bind(state, file?.fileId ?? null, file?.matchId ?? null, ...binds, ...exact.binds),
     ]);
     insist(
       results[1]!.results.length === 1,
@@ -410,6 +429,84 @@ export class RecognitionStore {
     // Use the exact CAS result. A separate read could observe a successor lease
     // after expiry and accidentally let this worker adopt another worker's claim.
     return results[1]!.results[0]!;
+  }
+  /** The spending identity of one logical upload or verification. It is
+   * derived from persisted state, so a new process recovers it before any
+   * charge: it changes only when a response for that effect is retained
+   * (a new verification after a known inconclusive one) or the source
+   * changes. Proven pre-send failures and released dispatches reuse it. The
+   * claim attempt stays the fence for transitions and receipts. */
+  async effectOperation(
+    r: Recording,
+    effect: "upload" | "verify",
+    source: unknown,
+  ) {
+    const row = await this.db
+      .prepare(
+        `SELECT count(*) AS received FROM shared_recognition_events WHERE recording_id=? AND kind=?`,
+      )
+      .bind(r.recording_id, `receipt:${effect}`)
+      .first<{ received: number }>();
+    insist(row, "recognition_effect_identity_unavailable", 503);
+    return hashJson({
+      purpose: "recognition-effect/2",
+      recordingId: r.recording_id,
+      effect,
+      round: integer(row.received, 0, Number.MAX_SAFE_INTEGER),
+      sourceSha256: hashJson(source),
+    });
+  }
+  /** Synchronous: the claim this worker holds has not lapsed by its own clock. */
+  leaseLive(r: Recording) {
+    return r.lease_until > this.now();
+  }
+  /** Undoes one journaled dispatch whose request provably never reached the
+   * transport: only for this claim token and attempt, only while the
+   * recording is still in that dispatch's unknown state, and only if no
+   * response was retained for that attempt. A successor claim is never
+   * rewound. Decides from persisted state: if the row is not back in its
+   * prior state afterwards, the dispatch stays unknown. */
+  async releaseDispatch(
+    r: Recording,
+    prior: "pending" | "processing",
+    effect: "upload" | "verify",
+    operationId: string,
+  ) {
+    const unknown = effect === "upload" ? "upload_unknown" : "verification_unknown",
+      condition = `recording_id=? AND namespace=? AND claim_token=? AND attempt=? AND state=?
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind=?
+          AND json_extract(e.evidence_json,'$.attempt')=?)`,
+      binds = [
+        r.recording_id,
+        this.namespace,
+        r.claim_token,
+        r.attempt,
+        unknown,
+        r.recording_id,
+        `receipt:${effect}`,
+        r.attempt,
+      ];
+    const results = await this.db.batch<Recording>([
+      this.db
+        .prepare(
+          `INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
+        SELECT recording_id,?,?,? FROM shared_recognition_recordings WHERE ${condition}`,
+        )
+        .bind(
+          `${effect}_released`,
+          canonical({ attempt: r.attempt, operationId }),
+          this.now(),
+          ...binds,
+        ),
+      this.db
+        .prepare(
+          `UPDATE shared_recognition_recordings SET state=? WHERE ${condition} RETURNING *`,
+        )
+        .bind(prior, ...binds),
+    ]);
+    const released = results[1]!.results[0];
+    insist(released, "recognition_release_unresolved", 409);
+    return released;
   }
   async matched(matchId: string) {
     return this.db

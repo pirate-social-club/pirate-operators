@@ -47,6 +47,7 @@ export interface FirstSongRuntimeEnv {
   CATALOG_TRANSPORT?: (request:Request)=>Promise<Response>;
   /** Trusted service binding; the configured managed origin remains the request scope. */
   MANAGED_RELEASE_SERVICE?: Fetcher;
+  COMMUNITY_PIN_SERVICE?: Fetcher;
 }
 function managedTransport(env: FirstSongRuntimeEnv) {
   return env.MANAGED_RELEASE_SERVICE
@@ -82,7 +83,7 @@ export async function managedOwnerReleaseConfigured(
 ) {
   try {
     const response = await managedTransport(env)(new Request(deployment.managedOrigin + "/health", {
-        ...(env.WEB2_PUBLISHING_SELECTION_SHA256 ? {headers:{"x-pirate-community":grant.communityId,"x-pirate-owner-grant":grant.sha256}} : {}),
+        ...(env.WEB2_PUBLISHING_SELECTION_SHA256 ? {headers:{"x-pirate-community":grant.communityId,"x-pirate-owner-grant":grant.sha256, ...(env.COMMUNITY_PIN_SERVICE ? {"x-pirate-pin-custody":"community"} : {})}} : {}),
         redirect: "manual",
         signal: AbortSignal.timeout(15000),
       })),
@@ -171,7 +172,8 @@ export function ownerSongRuntime(
     db: env.DB,
     media: env.MEDIA,
     managed,
-    release: { client: managed, grantHash: grant!.sha256, ownerGrant: grant!, ipfs: communityIpfsTransport(deployment) },
+    release: { ...(env.COMMUNITY_PIN_SERVICE ? {communityStorage: true} : {}), client: env.COMMUNITY_PIN_SERVICE ? { publisher, configuration, origin: configuration.app.origin,
+      transport: request => env.COMMUNITY_PIN_SERVICE!.fetch(request) } : managed, grantHash: grant!.sha256, ownerGrant: grant!, ipfs: communityIpfsTransport(deployment) },
     posting: {
       db: env.DB,
       client: managedChainClient,
@@ -224,7 +226,9 @@ export function ownerSongRuntime(
       authorizeRecognition:async(id,request)=>{requireOwnerGrantScope(grant!,await currentConfiguration());await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>{
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
         return {clause:"unixepoch()>=? AND unixepoch()<?",binds:[Math.max(owner.validFrom,grant!.validFrom),Math.min(owner.expiresAt,grant!.expiresAt)],code:"owner_authorization_outside_window"};
-      });await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);}};
+      });const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
+        // The service rechecks this window immediately before it sends, including for a replayed reservation.
+        return {validFrom:Math.max(owner.validFrom,grant!.validFrom),expiresAt:Math.min(owner.expiresAt,grant!.expiresAt)};}};
   }
   return runtime;
 }

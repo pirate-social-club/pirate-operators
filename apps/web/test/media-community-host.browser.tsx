@@ -1,7 +1,9 @@
 // Coordinator browser harness only: actual host/controller/HTTP/native IDB and
 // copied observer lifetime. HTTP replies are explicit protocol fixtures.
 import { render } from "@solidjs/web";
+import { createSignal } from "solid-js";
 import { CommunityComposerHost } from "../src/media/community-host.tsx";
+import { createCommunityComposerScope } from "../src/media/community-composer-scope.ts";
 import {
   captureCommunityOwner,
   OWNER_RELEASE_POLICY,
@@ -173,8 +175,6 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
     file,
     instrumental: file,
     vocals: file,
-    originalConsent: true,
-    rating: "general",
   });
   await controller.publish();
   seedOwner.dispose();
@@ -271,6 +271,58 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
       await cleanup.remove();
     });
     cleanupOwner.dispose();
+    // Verify transient reload loading suppresses reconnect copy until settled,
+    // while explicit invalidation never gets masked as loading.
+    {
+      const [loading, setLoading] = createSignal(true);
+      const [ctx, setCtx] = createSignal<CommunityHostContext | null>(null);
+      let loadingScope!: ReturnType<typeof createCommunityComposerScope>;
+      const disposeLoading = render(() => {
+        loadingScope = createCommunityComposerScope({
+          current: ctx,
+          loading,
+          refreshFeed: async () => {},
+        });
+        return (
+          <CommunityComposerHost
+            open
+            scope={loadingScope}
+            onOpenChange={() => {}}
+          />
+        );
+      }, root);
+      try {
+        await until(() =>
+          (root.textContent ?? "").includes("Loading composer"),
+        );
+        check(
+          !(root.textContent ?? "").includes(
+            "Reconnect your private community profile",
+          ),
+          "Transient reload flashed reconnect copy while loading",
+        );
+        setLoading(false);
+        await until(() =>
+          (root.textContent ?? "").includes(
+            "Reconnect your private community profile before opening the composer.",
+          ),
+        );
+        setCtx(restored);
+        await until(() => loadingScope.runtime() !== null);
+        loadingScope.invalidate();
+        setCtx(null);
+        setLoading(true);
+        await until(() => !loadingScope.loading());
+        check(
+          (root.textContent ?? "").includes(
+            "Reconnect your private community profile",
+          ),
+          "Explicit invalidation was masked as loading",
+        );
+      } finally {
+        disposeLoading();
+      }
+    }
     return {
       cases: [
         "actual host native durable restore",
@@ -278,6 +330,7 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
         "disposed host callback fence",
         "read-only reopen original observer/feed/proof",
         "single canonical feed refresh",
+        "transient reload loading suppresses reconnect copy without masking invalidation",
       ],
       acceptance: "protocol simulation; native browser execution required",
     };

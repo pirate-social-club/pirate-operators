@@ -8,6 +8,9 @@ import {assertStartAllowed,createMaintenanceGuard} from "./maintenance-guard.ts"
 import {containerProcessEvidence,requireObserverHostFrame,requireLifetimeAbsent} from "./writer-evidence.ts";
 import {readPrivateJSON,canonicalDigest,evidenceId} from "./installed-records.ts";
 
+export const CONTAINER_STOP_BUDGET_MS = 45_000;
+export const CONTAINER_START_BUDGET_MS = 45_000;
+
 export interface InstalledContainer {
   key:string;name:string;imageId:string;configurationDigest:string;ingress:boolean;
   user:string;argv:string[];roles:string[];network:string;
@@ -150,6 +153,28 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         if(!row.actual.State.Running)await command(["container","start",row.actual.Id],signal,45,assertCurrent);
       }
       const after=await inspect(signal);assert(after.resources.every(x=>x.actual?.State.Running),"required_service_not_running");
+      return after;
+    },
+    async stopForRestart(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      await assertStartAllowed(config.maintenanceDirectory);
+      const before=await inspect(signal),stopped:Array<{key:string;id:string}>=[];
+      for(const row of [...before.resources].sort((a,b)=>Number(b.spec.ingress)-Number(a.spec.ingress))) {
+        assert(row.actual,"missing_original_resource");
+        await assertStartAllowed(config.maintenanceDirectory);
+        assert(!row.actual.State.Paused && !row.actual.State.Restarting && !row.actual.State.Dead,"web2_publishing_activation_state_ambiguous");
+        if(row.actual.State.Running) {
+          const observer=requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
+          const evidence=containerProcessEvidence(observer,row.actual.Id,row.actual.State.Pid,await processIdentity(row.actual.State.Pid));
+          await lease.record("controller-writer-observed",evidence);
+          await command(["container","stop","--time","30",row.actual.Id],signal,Math.ceil(CONTAINER_STOP_BUDGET_MS/1000),assertCurrent);
+          stopped.push({key:row.spec.key,id:row.actual.Id});
+        }
+      }
+      const after=await inspect(signal);
+      assert(after.resources.every(x=>x.actual && !x.actual.State.Running && x.actual.State.Pid===0 && !x.actual.State.Paused && !x.actual.State.Restarting && !x.actual.State.Dead),"writers_not_cleanly_stopped");
+      await lease.record("controller-restart-stop-completed",{installationId:config.installationId,stopped});
       return after;
     },
     async stop(signal:AbortSignal,assertCurrent:()=>Promise<void>) {

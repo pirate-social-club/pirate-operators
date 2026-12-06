@@ -37,8 +37,7 @@ export function pendingSongStatusSelector(submissionId: string): string {
  * step count, made a wait of about a minute read like a procedure. The
  * progress bar still advances with the phases. Owner wording, 2026-10-08.
  */
-export const SONG_PROCESSING_TEXT =
-  "Processing your song. This usually takes about a minute.";
+export const SONG_PROCESSING_TEXT = "Processing your song.";
 
 /** How many server phases the progress bar spans. */
 export const SONG_PROCESSING_PHASES = 4;
@@ -73,6 +72,16 @@ function attention(
   view: SongSubmissionView,
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
   switch (view.status) {
+    case "reconciling":
+      return {
+        text:
+          view.resumable === true
+            ? view.reasonCode === "catalog_pending"
+              ? "Catalog confirmation is still pending."
+              : "Waiting for publishing confirmation."
+            : "Confirming publication in the community feed.",
+        tone: "status",
+      };
     case "manual_review":
       // Review is a decision waiting to be made, not the server working: say
       // so, so the author does not read it as a stuck upload. Which of the
@@ -355,7 +364,12 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                       Try processing again
                     </Button>
                   </Show>
-                  <Show when={item().view.status !== "manual_review"}>
+                  <Show
+                    when={
+                      item().view.status !== "manual_review" &&
+                      item().view.status !== "reconciling"
+                    }
+                  >
                     <Button
                       onClick={() => props.onDismiss(item().submissionId)}
                       size="sm"

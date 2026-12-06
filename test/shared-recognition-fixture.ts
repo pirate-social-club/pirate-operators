@@ -14,6 +14,7 @@ import {
   verificationFromReceipt,
 } from "../packages/recognition/verification.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
+import { ENROLLMENT_CLAIM_LEASE_MS } from "../packages/recognition/worker.ts";
 import {
   type Recording,
   type VerifiedPublication,
@@ -268,7 +269,7 @@ export async function recognitionFixture(
             return receipt ? verificationFromReceipt(r, receipt) : null;
           },
           readAudio: async () => {
-            if (expireRead) time += 60001;
+            if (expireRead) time += ENROLLMENT_CLAIM_LEASE_MS + 1;
             return audio;
           },
           authorizeEffect: async (kind) => {

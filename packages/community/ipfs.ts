@@ -27,8 +27,36 @@ export interface PublicIpfsCache {
     maximum: number,
   ): Promise<Uint8Array<ArrayBuffer> | undefined>;
   write(uri: string, digest: Hex, bytes: Uint8Array): Promise<void>;
+  /** Names where a hit came from in returned evidence. */
+  readonly label?: string;
 }
 const transport: IpfsTransport = (request) => fetch(request);
+/** Public bytes held for the life of one warm isolate or process, keyed by the
+ * IPFS URI and expected digest, least recently used first out. Only bytes that
+ * fetchPublicIpfs verified are written, and it re-verifies length, digest and
+ * root CID on every hit. Nothing here stands in for a chain read. */
+export function memoryIpfsCache(bound: { entries: number; bytes: number }): PublicIpfsCache {
+  const entries = new Map<string, Uint8Array<ArrayBuffer>>();
+  let held = 0;
+  const key = (uri: string, digest: Hex) => `${uri}\n${digest}`;
+  const drop = (k: string) => { held -= entries.get(k)?.length ?? 0; entries.delete(k); };
+  return {
+    label: "memory:verified-public-content",
+    async read(uri, digest, maximum) {
+      const k = key(uri, digest), bytes = entries.get(k);
+      if (!bytes || bytes.length > maximum) return undefined;
+      entries.delete(k); entries.set(k, bytes);
+      return bytes.slice();
+    },
+    async write(uri, digest, bytes) {
+      const k = key(uri, digest);
+      drop(k);
+      if (bytes.length > bound.bytes) return;
+      entries.set(k, Uint8Array.from(bytes)); held += bytes.length;
+      while (entries.size > bound.entries || held > bound.bytes) drop(entries.keys().next().value!);
+    },
+  };
+}
 // Both paths returned the pinned configuration's exact public bytes. Gateway
 // availability depends on the caller's network; CID and digest checks apply to
 // every path. Final acceptance also checks retrieval through another provider.
@@ -36,6 +64,10 @@ export const publicGateways = [
   "https://gateway.pinata.cloud",
   "https://ipfs.filebase.io",
 ] as const;
+/** Cap non-final public gateways so a stalled/rate-limited primary gateway
+ * falls back promptly to Filebase while preserving full CID+SHA-256 checks. */
+export const PRIMARY_GATEWAY_TIMEOUT_MS = 2_000;
+export const FINAL_GATEWAY_TIMEOUT_MS = 30_000;
 const rpcOrigin = "https://rpc.filebase.io";
 
 /** Fixed UnixFS importer settings are part of the captured operation request.
@@ -121,17 +153,22 @@ export async function fetchPublicIpfs(
       const bytes = await cache.read(uri, expectedSha256, maximum);
       if (bytes) {
         await verify(bytes);
-        return { bytes, gateway: "r2:verified-public-content" };
+        return { bytes, gateway: cache.label ?? "r2:verified-public-content" };
       }
     } catch {
       // Corrupt, missing or unavailable cached content is never readiness proof.
     }
   }
-  for (const gateway of publicGateways) {
+  for (let index = 0; index < publicGateways.length; index++) {
+    const gateway = publicGateways[index]!;
+    const timeoutMs =
+      index < publicGateways.length - 1
+        ? PRIMARY_GATEWAY_TIMEOUT_MS
+        : FINAL_GATEWAY_TIMEOUT_MS;
     try {
       const response = await send(
         new Request(`${gateway}/ipfs/${cid}`, {
-          signal: AbortSignal.timeout(30000),
+          signal: AbortSignal.timeout(timeoutMs),
           redirect: "manual",
           headers: { "cache-control": "no-cache" },
         }),
@@ -209,6 +246,49 @@ export async function addPin(
     503,
   );
   return reconcilePin(intent, token, send);
+}
+/** Read-only credential access check. One bounded pin-list call proves the
+ * token is accepted for its bucket without creating any object; the outcome
+ * distinguishes a provider refusal from an unavailable check so the operator
+ * sees the honest cause. The token never appears in any returned value. */
+export async function checkPinListAccess(
+  token: string,
+  send: IpfsTransport = transport,
+): Promise<
+  | { state: "ok"; pinCount: number; responseSha256: Hex }
+  | { state: "declined"; status: number }
+  | { state: "unavailable"; status: number | null }
+> {
+  let response: Response;
+  try {
+    response = await send(rpc(token, "/api/v0/pin/ls"));
+  } catch {
+    return { state: "unavailable", status: null };
+  }
+  if (response.status === 401 || response.status === 403)
+    return { state: "declined", status: response.status };
+  if (!response.ok) return { state: "unavailable", status: response.status };
+  let raw: Uint8Array;
+  try {
+    raw = await readBounded(response, 1024 * 1024);
+  } catch {
+    return { state: "unavailable", status: response.status };
+  }
+  try {
+    const result = object(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
+    );
+    const keys = object(result.Keys);
+    return {
+      state: "ok",
+      pinCount: Object.keys(keys).length,
+      responseSha256: hashText(
+        new TextDecoder("utf-8", { fatal: true }).decode(raw),
+      ),
+    };
+  } catch {
+    return { state: "unavailable", status: response.status };
+  }
 }
 export async function reconcilePin(
   intent: PinIntent,

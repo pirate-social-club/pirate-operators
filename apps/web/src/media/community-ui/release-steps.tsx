@@ -3,8 +3,6 @@ import { Show } from "solid-js";
 import {
   Button,
   CardContent,
-  Checkbox,
-  CheckboxLabel,
   FormNote,
   RadioGroup,
   RadioGroupItem,
@@ -17,17 +15,10 @@ import type {
   SongFlowRuntime,
 } from "../reference/src/features/posts/post-composer/types.ts";
 import type { ComposerSteps } from "../reference/src/features/posts/post-composer/composer-steps.ts";
-import {
-  CATALOG_RELEASE_POLICY,
-  requiresDeclaredRating,
-} from "../community-contracts.ts";
+import { CATALOG_RELEASE_POLICY } from "../community-contracts.ts";
 export interface CommunityReleaseUI {
   authorized(): boolean;
   policy(): string;
-  consent(): boolean;
-  onConsent(value: boolean): void;
-  rating(): "general" | "adult" | null;
-  onRating(value: "general" | "adult"): void;
   allowsDerivatives(): boolean | null;
   onAllowsDerivatives(value: boolean): void;
   language(): string;
@@ -43,7 +34,7 @@ interface Props {
   release: CommunityReleaseUI;
 }
 // StepCard and ReviewRow composition/classes copied from the owned 289 Song
-// rights/review source. Current backend accepts policy consent, not splits.
+// rights/review source.
 function StepCard(props: Props & { children: JSX.Element }) {
   return (
     <CardContent
@@ -87,28 +78,17 @@ export function SongRightsStep(props: Props) {
         disabled={props.runtime?.retained || props.runtime?.locked}
       >
         <Type as="p">{props.release.policy()}</Type>
-        <Checkbox
-          checked={props.release.consent()}
-          onChange={props.release.onConsent}
+        <nav
+          aria-label="Community documents"
+          class="flex gap-4 text-sm"
         >
-          <CheckboxLabel>
-            I have the rights needed to publish this recording and accept the
-            community release policy.
-          </CheckboxLabel>
-        </Checkbox>
-        <Show when={requiresDeclaredRating(props.release.policy())}>
-          <RadioGroup
-            aria-label="Declared release rating"
-            value={props.release.rating() ?? ""}
-            onChange={(value) => {
-              if (value === "general" || value === "adult")
-                props.release.onRating(value);
-            }}
-          >
-            <RadioGroupItem value="general">General</RadioGroupItem>
-            <RadioGroupItem value="adult">18+</RadioGroupItem>
-          </RadioGroup>
-        </Show>
+          <a href="/terms" target="_blank" rel="noopener" class="underline">
+            Terms
+          </a>
+          <a href="/privacy" target="_blank" rel="noopener" class="underline">
+            Privacy
+          </a>
+        </nav>
         <Show when={props.release.policy() === CATALOG_RELEASE_POLICY}>
           <RadioGroup
             aria-label="Derivative use"
@@ -132,10 +112,6 @@ export function SongRightsStep(props: Props) {
           <FormNote>Your selection is saved with this release.</FormNote>
         </Show>
       </fieldset>
-      <FormNote>
-        Collaborator credits and royalty splits are unavailable in this release
-        protocol.
-      </FormNote>
       <Show when={props.release.issue()}>
         {(message) => <FormNote tone="warning">{message()}</FormNote>}
       </Show>
@@ -177,12 +153,6 @@ export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
                   ? "Allowed"
                   : "Not allowed"
             }
-          />
-        </Show>
-        <Show when={props.release.rating()}>
-          <ReviewRow
-            label="Declared rating"
-            value={props.release.rating() === "adult" ? "18+" : "General"}
           />
         </Show>
       </div>

@@ -1,6 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { recoverTypedDataAddress, type Hex } from "viem";
+import { canonical, hashText } from "../packages/community/common.ts";
+import {
+  installationReadbackTypedData,
+  parseInstallationReadbackProof,
+} from "../packages/community/web2-installation-readback.ts";
+
+test("installed Web2 application freshly signs a one-use installation readback", { timeout: 120000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, nativeOriginal: true, evidenceDirectory: ".local/web2-installation-readback" });
+  t.after(f.close);
+  const config = await f.application.configuration(),
+    enrollmentId = hashText("actual-local-fixture-enrollment") as Hex,
+    nonce = hashText("installation readback nonce") as Hex;
+  const plain = await f.application.fetch("/.well-known/pirate-community.json");
+  assert.equal(((await plain.json()) as { schema: string }).schema, "pirate.community-config/4");
+  const response = await f.application.fetch(
+    `/.well-known/pirate-community.json?enrollmentId=${enrollmentId}&communityId=${config.communityId}&installationId=${config.installationId}&nonce=${nonce}`,
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json() as { schema: string; configuration: unknown; proof: unknown };
+  assert.equal(body.schema, "pirate.web2-installation-readback-response/1");
+  assert.equal(canonical(body.configuration), canonical(config));
+  const proof = parseInstallationReadbackProof(body.proof),
+    { schema: _schema, signature, ...message } = proof;
+  assert.equal(proof.enrollmentId, enrollmentId);
+  assert.equal(proof.nonce, nonce);
+  assert.equal(proof.originHash, hashText(config.app.origin));
+  assert.equal(proof.configurationDigest, hashText(canonical(config)));
+  assert.equal(
+    (await recoverTypedDataAddress({
+      ...installationReadbackTypedData(config, message),
+      signature,
+    })).toLowerCase(),
+    config.publisher,
+  );
+  const wrong = await f.application.fetch(
+    `/.well-known/pirate-community.json?enrollmentId=${enrollmentId}&communityId=${config.communityId}&installationId=${"0x" + "0".repeat(64)}&nonce=${nonce}`,
+  );
+  assert.equal(wrong.status, 404);
+});
 
 test("V2 ERC1271 controller authorization passes actual first-song HTTP, D1, canonical witnesses and publication", { timeout: 120000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, contractController:true, evidenceDirectory:".local/web2-owner-signing-implementation/recognition-expiry" });
@@ -206,4 +247,16 @@ test("pending recognition recording refuses a new catalog upload after real owne
   assert.equal(recovered.reservation.intent_sha256,original.reservation.intent_sha256);
   assert.deepEqual(recovered.originalCall,original.originalCall);
   assert.deepEqual(recovered.operations,original.operations);
+});
+
+test("installed community pinner publishes the approved catalog song once across a lost Filebase reply", {timeout: 180000}, async t => {
+  const fixture = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(fixture.close);
+  fixture.loseNextPinAcknowledgement();
+  const song = await fixture.publish(await fixture.login(), { restart: true });
+  assert.equal(song.job.phase, "published");
+  assert.equal(fixture.effects.pinAdds, 3);
+  assert.equal(fixture.effects.broadcasts, 1);
+  await fixture.assertPublicSong(song);
+  await fixture.assertLocalPinReceipts(song.jobId);
 });

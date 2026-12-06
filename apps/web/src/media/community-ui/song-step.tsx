@@ -1,6 +1,6 @@
 // Song step: the audio first (its card shows the embedded artwork), then the
-// title and optional lyrics, one full-width field per row. Release policy
-// consent and any backend-required rating declaration belong to the next step.
+// title and optional lyrics, one full-width field per row. Release settings
+// such as derivative permissions belong to the next step.
 // Primary audio, Instrumental and Vocals are required; the title is prefilled
 // from ID3 or the filename and stays editable.
 

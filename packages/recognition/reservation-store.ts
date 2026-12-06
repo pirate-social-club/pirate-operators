@@ -43,13 +43,15 @@ export class ReservationStore {
     return this.database.withSession("first-primary").prepare("SELECT * FROM shared_recognition_original_calls WHERE reservation_id=?")
       .bind(id).first<OriginalCall>();
   }
-  /** Namespace fence + both non-resetting charges + provider intent are one transaction.
-   * A lost response leaves the fence in place forever until exact recovery. */
-  async begin(p: AcceptedIntent, limits: {service: number; community: number}, now: number) {
+  /** Namespace fence + both non-resetting charges are one transaction. The
+   * provider intent is journaled separately by dispatch() at the send boundary,
+   * so a failure before it sends nothing and leaves the reservation queued:
+   * the next run repeats begin() under the same operation, fence and charges. */
+  async begin(p: AcceptedIntent, limits: {service: number; community: number}) {
     const id=reservationId(p), operation=hashJson({purpose:"original-identification/1",reservationId:id}),
       scopes=[`recognition:${p.namespace}:original`, `recognition:${p.namespace}:${p.communityId}:original`],
       request=hashJson({intent:hashJson(p),operation});
-    const results=await this.database.batch([
+    await this.database.batch([
       ...scopes.map((scope,i)=>this.database.prepare("INSERT INTO shared_recognition_quota_limits(scope,ceiling) VALUES(?,?) ON CONFLICT DO NOTHING").bind(scope,i===0?limits.service:limits.community)),
       this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=? AND (reservation_id IS NULL
         OR EXISTS(SELECT 1 FROM shared_recognition_reservations old WHERE old.reservation_id=shared_recognition_original_gate.reservation_id AND old.state='cancelled'))
@@ -57,18 +59,42 @@ export class ReservationStore {
         AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted'))`).bind(id,this.namespace,id,this.namespace),
       ...scopes.map(scope=>this.database.prepare(`INSERT INTO shared_recognition_quota_charges(operation_id,scope)
         SELECT ?,? WHERE EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) ON CONFLICT DO NOTHING`).bind(operation,scope,this.namespace,id)),
-      this.database.prepare(`INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,started_at)
-        SELECT ?,?,?,revision,'unknown',? FROM shared_recognition_catalog_revision c WHERE namespace=?
-        AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) ON CONFLICT DO NOTHING`)
-        .bind(operation,id,request,now,this.namespace,this.namespace,id),
-      this.database.prepare(`UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=? AND state='queued'
-        AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`).bind(id,id),
     ]);
     const ceilings=await this.database.withSession("first-primary").prepare("SELECT scope,ceiling FROM shared_recognition_quota_limits WHERE scope IN (?,?)").bind(...scopes).all<{scope:string;ceiling:number}>();
     insist(scopes.every((s,i)=>ceilings.results.find(r=>r.scope===s)?.ceiling===(i===0?limits.service:limits.community)),"recognition_quota_changed",409);
-    const call=await this.call(id);
-    insist(call?.request_sha256===request,"recognition_catalog_pending",409);
-    return {...call,created:results[5]!.meta.changes===1};
+    const gate=await this.database.withSession("first-primary").prepare("SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?")
+      .bind(this.namespace).first<{reservation_id:string|null}>();
+    insist(gate?.reservation_id===id,"recognition_catalog_pending",409);
+    return {operation_id:operation,request_sha256:request};
+  }
+  /** The last step before the provider request: journal the call as unknown and
+   * move the reservation out of queued, under the fence this reservation holds.
+   * Only one run can insert it; any other run stops here without sending. From
+   * this point an unanswered request is unknown and recovers only from a receipt. */
+  async dispatch(id: string, operation: string, request: string, now: number) {
+    const results=await this.database.batch([
+      this.database.prepare(`INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,started_at)
+        SELECT ?,?,?,revision,'unknown',? FROM shared_recognition_catalog_revision c WHERE namespace=?
+        AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') ON CONFLICT DO NOTHING`)
+        .bind(operation,id,request,now,this.namespace,this.namespace,id,id),
+      this.database.prepare(`UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=? AND state='queued'
+        AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=?)`).bind(id,id,operation),
+    ]);
+    insist(results[0]!.meta.changes===1,"recognition_original_journal_changed",409);
+  }
+  /** Undoes dispatch() only for a request that provably never reached the
+   * transport: the unanswered call of this operation goes, and the reservation
+   * returns to queued under the fence and charges it still holds. Anything
+   * else leaves the call journaled. */
+  async release(id: string, operation: string) {
+    await this.database.batch([
+      this.database.prepare(`DELETE FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json IS NULL`)
+        .bind(id,operation),
+      this.database.prepare(`UPDATE shared_recognition_reservations SET state='queued' WHERE reservation_id=? AND state='identification_unknown'
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`).bind(id,id),
+    ]);
+    insist(!(await this.call(id)),"recognition_original_release_unresolved",409);
   }
   async received(id: string, operation: string, receipt: unknown) {
     const json=canonical(receipt);

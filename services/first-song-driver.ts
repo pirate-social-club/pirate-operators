@@ -141,7 +141,7 @@ export function firstSongDriver(
             input,
             operation.step,
             releaseBinding(ports),
-            ports.managed.origin,
+            operation.step.startsWith("pin_") ? ports.release.client.origin : ports.managed.origin,
           ),
         ) &&
         canonical(JSON.parse(operation.request_json)) ===
@@ -150,7 +150,7 @@ export function firstSongDriver(
               input,
               operation.step,
               releaseBinding(ports),
-              ports.managed.origin,
+              operation.step.startsWith("pin_") ? ports.release.client.origin : ports.managed.origin,
             ),
           ),
       "publication_operation_input_changed",
@@ -196,7 +196,7 @@ export function firstSongDriver(
         input,
         step,
         releaseBinding(ports),
-        ports.managed.origin,
+        step.startsWith("pin_") ? ports.release.client.origin : ports.managed.origin,
       );
     },
     async prepare(operation,job) {

@@ -27,8 +27,6 @@ export interface SongReleaseInput {
   file: File;
   instrumental: File;
   vocals: File;
-  originalConsent: boolean;
-  rating: "general" | "adult" | null;
   allowsDerivatives?: boolean | null;
 }
 export type SongCommand =
@@ -195,7 +193,7 @@ export class CommunitySongController {
     if (draft.hashes.audio !== draft.body.audioSha256)
       throw new Error("Saved master digest changed.");
   }
-  private async capture(input: SongReleaseInput) {
+  private async capture(input: SongReleaseInput, rating: "general" | "adult" = "general") {
     if (!songCapability(this.owner.current).allowed)
       throw new Error(songCapability(this.owner.current).reason);
     for (const file of [input.file, input.instrumental, input.vocals]) {
@@ -203,7 +201,6 @@ export class CommunitySongController {
       if (issue) throw new Error(issue);
     }
     if (
-      !input.originalConsent ||
       !input.title.trim() ||
       input.title.length > 200 ||
       input.lyrics.length > 32768 ||
@@ -211,10 +208,8 @@ export class CommunitySongController {
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
       input.lyrics.split(/\r?\n/).filter((line) => line.trim()).length > 2000
     )
-      throw new Error("Check title, lyrics, language and publication consent.");
+      throw new Error("Check the title, lyrics and language.");
     const policy = this.owner.current.capabilities.policyVersion;
-    if (requiresDeclaredRating(policy) && !input.rating)
-      throw new Error("Declare the release rating before reserving it.");
     let terms: { revision: 1; allowsDerivatives: boolean } | undefined;
     if (policy === CATALOG_RELEASE_POLICY) {
       if (typeof input.allowsDerivatives !== "boolean")
@@ -236,7 +231,7 @@ export class CommunitySongController {
       acceptedPolicy: policy,
       audioSha256: hashes.audio,
       audioBytes: input.file.size,
-      ...(requiresDeclaredRating(policy) ? { rating: input.rating! } : {}),
+      ...(requiresDeclaredRating(policy) ? { rating } : {}),
       ...(terms ? { terms } : {}),
     };
     return {
@@ -457,7 +452,7 @@ export class CommunitySongController {
           pending: null,
         });
       } else if (input) {
-        const next = await this.capture(input);
+        const next = await this.capture(input, this.record.body.rating);
         if (
           next.bodyDigest !== this.record.bodyDigest ||
           next.hashes.instrumental !== this.record.hashes.instrumental ||
@@ -534,7 +529,12 @@ export class CommunitySongController {
           post.manifest.authorId === draft.authorId,
       );
       if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return { status: "reconciling", submissionId: draft.submissionId };
+        return {
+          status: "reconciling",
+          submissionId: draft.submissionId,
+          resumable: false,
+          reasonCode: null,
+        };
       const proof = await this.http<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
@@ -557,7 +557,12 @@ export class CommunitySongController {
       };
     }
     if (job.phase === "uncertain")
-      return { status: "reconciling", submissionId: draft.submissionId };
+      return {
+        status: "reconciling",
+        submissionId: draft.submissionId,
+        resumable: job.resumable,
+        reasonCode: job.errorCode,
+      };
     if (["held", "failed"].includes(job.phase))
       return {
         status: "processing_failed",
