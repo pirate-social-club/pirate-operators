@@ -213,6 +213,19 @@ export async function createWeb2Setup(
       clock,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  // A journal written before the stored registration marker may hold
+  // pending "reconcile" from a reconcile that redeemed: a running
+  // installation with its approved commitment and no registration. Store it
+  // as "redeem" once, so later host observations cannot reclassify it.
+  if (
+    journal.pending === "reconcile" &&
+    journal.observation?.state === "running" &&
+    journal.installationCommitment !== null &&
+    !journal.enrollment?.operations.some((op) => op.kind === "registration")
+  ) {
+    journal.pending = "redeem";
+    await save();
+  }
   const client = createHostedEnrollmentClient(policy, input.transport, clock);
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
@@ -275,12 +288,13 @@ export async function createWeb2Setup(
     !publishing.snapshot()?.pending && canReselectInstallation(journal);
   const hasRegistration = () =>
     Boolean(journal.enrollment?.operations.some((op) => op.kind === "registration"));
-  /** The journal's pending marker from an effectful registration attempt
-   * (install's inline redeem, redeem, or a first-registration reconcile)
-   * survives an unknown acknowledgement. Until a registration is recorded,
-   * that attempt may or may not have reached the service. */
-  const registrationAmbiguous = () =>
-    (journal.pending === "redeem" || journal.pending === "reconcile") && !hasRegistration();
+  /** Every attempt that could send the first registration stores pending
+   * "redeem" before it reaches the service: install's inline redeem, redeem,
+   * and a reconcile that redeems. Until a registration is recorded, that
+   * attempt may or may not have reached the service. The stored value does
+   * not depend on later host observations, and a status-only reconcile
+   * (stored as "reconcile") never blocks installing. */
+  const registrationAmbiguous = () => journal.pending === "redeem" && !hasRegistration();
   function snapshot(): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
@@ -652,6 +666,11 @@ export async function createWeb2Setup(
           journal.observation?.state === "running" &&
           journal.installationCommitment !== null &&
           !journal.enrollment?.operations.some((op) => op.kind === "registration");
+        if (reconcileFirstRegistration) {
+          // This reconcile redeems: store the registration marker first.
+          journal.pending = "redeem";
+          await save();
+        }
         journal.enrollment =
           action === "redeem" || reconcileFirstRegistration
             ? await client.redeem(
