@@ -115,16 +115,19 @@ change.
 
 The UI source is vendored from pirate-web-solid at c7cb8783. The consumer
 package adds one type-only patch for Solid rc.21's native data attributes on
-shared dialog close controls and declares the pinned rc.21 peers. The original
-patched Kobalte archive is retained. A derived archive registers dismissable
-layers when their DOM refs arrive, preserving Escape dismissal and focus return
-on rc.21. Both JSX and compiled JS exports carry the same fix. [vendor/PROVENANCE.json](vendor/PROVENANCE.json)
+shared dialog close controls and declares rc.21 peers, which this
+application's overrides resolve to its own Solid pins. The original patched
+Kobalte archive is retained. A derived archive registers dismissable layers
+when their DOM refs arrive, preserving Escape dismissal and focus return. It
+was written for rc.21 and is still required on 2.0.3, where Escape otherwise
+leaves Modal and Sheet open. Both JSX and compiled JS exports carry the same fix. [vendor/PROVENANCE.json](vendor/PROVENANCE.json)
 records source, patch and package digests and every transformation.
 `scripts/vendor-solid-ui.sh` rebuilds the packages byte for byte.
 
 This application owns its Solid runtime and compiler pins independently of the
-imported UI source. Solid, the web renderer, signals and compiler are rc.21;
-`@solidjs/vite-plugin` is next.57. The old `vite-plugin-solid` dependency name
+imported UI source. Solid, the web renderer and signals are 2.0.3, the
+compiler is 2.0.2, and `@solidjs/vite-plugin` is next.57. The setup wizard
+keeps its own rc.21 pins. The old `vite-plugin-solid` dependency name
 is an npm alias for that same implementation and version, required by the
 Storybook peer. The original lock-alignment helper is a source comparison
 diagnostic; its write mode must not replace these reviewed consumer pins.
