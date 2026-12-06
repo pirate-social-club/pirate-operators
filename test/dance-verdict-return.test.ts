@@ -975,7 +975,9 @@ async function setupFixture(
         jobs.push(job);
       },
       now: () => clockMs,
-      ...(withPublisher ? { verdictPublisher } : {}),
+      ...(withPublisher
+        ? { verdictPublisher, allowLocalSimulatedVerdictPublisher: true }
+        : {}),
     });
   }
   dance = buildRuntime();

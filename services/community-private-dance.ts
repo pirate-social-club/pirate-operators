@@ -84,8 +84,18 @@ export class CommunityPrivateDance {
     enqueue(job: PrivateMediaJob): Promise<void>;
     now?: () => number;
     verdictPublisher?: DancePrivateVerdictPublisher;
+    /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
+    allowLocalSimulatedVerdictPublisher?: boolean;
   }) {
     insist(input.dance || input.privateV2, "dance_runtime_unavailable", 503);
+    if (input.verdictPublisher) {
+      insist(
+        input.verdictPublisher.mode === "canonical-chain/1" ||
+          input.allowLocalSimulatedVerdictPublisher === true,
+        "dance_simulated_verdict_publisher_forbidden",
+        503,
+      );
+    }
     this.privateV2 = input.privateV2;
     this.db = input.db;
     this.communityId = input.communityId;
@@ -333,6 +343,8 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   verdictPublisher?:DancePrivateVerdictPublisher;
+  /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
+  allowLocalSimulatedVerdictPublisher?:boolean;
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const catalogue=createDancePrivateCatalogue(input);
@@ -342,6 +354,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
     publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
+    allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
       await projectReadyMediaRoutineSelection({

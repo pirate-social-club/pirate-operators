@@ -10,6 +10,7 @@ import { execFile, spawn } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -104,7 +105,12 @@ import {
   createDancePublishedSongFactsByPostId,
   createDancePublishedSongProjection,
 } from "../services/dance-song-projection.ts";
-import { communityRuntime } from "../test/community-runtime.ts";
+import { Miniflare } from "miniflare";
+import { communityMigrations } from "./package-migrations.ts";
+import {
+  migrateOwnerDatabase,
+  ownerMigrationLedger,
+} from "../test/owner-publishing-migration-fixture.ts";
 
 const exec = promisify(execFile);
 const requireFromWeb = createRequire(
@@ -535,7 +541,18 @@ test(
     );
     await mkdir(evidenceDir, { recursive: true });
     const serverNow = () => Date.now();
-    const runtime = await communityRuntime();
+    const miniflare = new Miniflare({
+      modules: true,
+      script: "export default {fetch(){return new Response('verdict-return-proof')}}",
+      compatibilityDate: "2026-08-06",
+      d1Databases: ["DB"],
+      r2Buckets: ["MEDIA"],
+    });
+    const runtime = {
+      db: (await miniflare.getD1Database("DB")) as unknown as D1Database,
+      media: (await miniflare.getR2Bucket("MEDIA")) as unknown as R2Bucket,
+      dispose: () => miniflare.dispose(),
+    };
     const distRoot = resolve(
       new URL("../apps/web/dist/live", import.meta.url).pathname,
     );
@@ -692,17 +709,26 @@ test(
     const routineSha256 = await sha256(routineBytes);
 
 
-    const profilesMigration = await readFile(
-      new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url),
-      "utf8",
+    const migrationDir = "apps/community-wizard/infra/migrations";
+    const availableMigrations = await readdir(
+      new URL(`../${migrationDir}/`, import.meta.url),
     );
-    await runtime.db.batch(
-      profilesMigration
-        .replace(/^--.*$/gm, "")
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => runtime.db.prepare(s)),
+    const installedMigrations = communityMigrations(availableMigrations, {
+      rewards: true,
+      ownerPublishing: false,
+      v4: false,
+      privateDance: true,
+    });
+    assert.ok(installedMigrations.includes("0022_dance_private_practice.sql"));
+    assert.ok(
+      installedMigrations.includes("0023_dance_private_verdict_release.sql"),
+    );
+    const preOverlayMigrations = installedMigrations.filter(
+      (name) => Number(name.slice(0, 4)) <= 19,
+    );
+    await migrateOwnerDatabase(
+      runtime.db,
+      preOverlayMigrations.map((name) => `${migrationDir}/${name}`),
     );
     await runtime.db.batch(
       catalogPhaseTransitionStatements(
@@ -710,24 +736,30 @@ test(
         await readFile(new URL("../packages/community/catalog-phase-rebuild.sql", import.meta.url), "utf8"),
       ),
     );
-    const sqlFiles = await Promise.all([
-      readFile(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"),
-      readFile(new URL("../packages/community/catalog-obligation.sql", import.meta.url), "utf8"),
-      readFile(new URL("../packages/community-media/schema.sql", import.meta.url), "utf8"),
-      readFile(new URL("../packages/dance/schema.sql", import.meta.url), "utf8"),
-      readFile(new URL("../apps/community-wizard/infra/migrations/0022_dance_private_practice.sql", import.meta.url), "utf8"),
-    ]);
+    const catalogObligationSql = await readFile(
+      new URL("../packages/community/catalog-obligation.sql", import.meta.url),
+      "utf8",
+    );
     await runtime.db.batch(
-      sqlFiles
-        .flatMap((sql) =>
-          sql
-            .replace(/^--.*$/gm, "")
-            .trim()
-            .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        )
+      catalogObligationSql
+        .replace(/^--.*$/gm, "")
+        .trim()
+        .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+        .map((s) => s.trim())
+        .filter(Boolean)
         .map((s) => runtime.db.prepare(s)),
+    );
+    await migrateOwnerDatabase(
+      runtime.db,
+      installedMigrations.map((name) => `${migrationDir}/${name}`),
+    );
+    const migrationLedger = await ownerMigrationLedger(runtime.db);
+    assert.equal(migrationLedger.length, installedMigrations.length);
+    assert.equal(
+      await runtime.db
+        .prepare("SELECT count(*) AS n FROM setup_schema WHERE version=23")
+        .first<number>("n"),
+      1,
     );
 
     const controller = privateKeyToAccount(`0x${"51".repeat(32)}`);
@@ -1215,6 +1247,7 @@ test(
         songByPostId: songFactsByPostId,
         publicPosting: compositePublicPosting,
         verdictPublisher,
+        allowLocalSimulatedVerdictPublisher: true,
         enqueue: async (job) => {
           await env.JOBS.send(job);
         },
@@ -1873,7 +1906,13 @@ test(
     const receiptPayload = {
       schema: "pirate.web2-verdict-return-proof/1",
       scope:
-        "local 390px verdict-and-return prototype proof layered on verified 1ed3ab8 + Dec 5 picker-to-guide + Dec 6 private-submission v2 baseline; no live chain, funds, provider, deployment, or registered checkout",
+        "local 390px verdict-and-return branch-integration proof on feat/dance-publication-journal-v2 using packaged privateDance migrations (through 0023_dance_private_verdict_release.sql); local-only simulated verdict publisher explicitly opted in; no live chain, funds, provider, or deployment",
+      installedMigrations: {
+        profile: { rewards: true, ownerPublishing: false, v4: false, privateDance: true },
+        migrations: installedMigrations,
+        setupSchemaVersion: 23,
+        alchemyLedgerSha256: hashJson(migrationLedger),
+      },
       acrWriterUsed: false,
       externalCredentialsUsed: false,
       recordedAt: new Date().toISOString(),
