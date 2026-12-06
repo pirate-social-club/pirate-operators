@@ -13,15 +13,28 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
+import { createBrowserMediaStorage } from "./community-browser-storage.ts";
+import { communityHttp } from "./community-http.ts";
+import { createCommunityVideoPorts } from "./community-video-ports.ts";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
 } from "./community-composer-scope.ts";
 import type { CommunityComposerRuntime } from "./community-composer-runtime.ts";
+import type { VideoComposerPorts } from "./video-flow.ts";
+import type { MediaDanceIntent } from "../../../../packages/community-media/contracts.ts";
 export type { CommunityHostContext } from "./community-contracts.ts";
 
 interface ViewProps {
   open: boolean;
+  /** Disposable or capability-gated ordinary video mount. */
+  video?: VideoComposerPorts;
+  videoEnabled?: boolean;
+  initialVideo?: {
+    readonly song?: { readonly postId: string; readonly communityId?: string };
+    readonly danceIntent?: MediaDanceIntent;
+  };
+  onMediaPosted?: () => void;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
   /** Route-level bootstrap failure when the community host has not loaded yet. */
@@ -300,7 +313,10 @@ function CommunityHostView(
   };
   const close = (open: boolean) => {
     const current = lease.active();
-    if (!open) lease.close();
+    if (!open) {
+      lease.close();
+      if (current) props.onMediaPosted?.();
+    }
     if (current) props.onOpenChange(open);
   };
   const showingPostedSong = () => {
@@ -320,6 +336,24 @@ function CommunityHostView(
         !r.record()?.pending &&
         capability().allowed,
     );
+  const client = mediaClient(() => {
+    owner.assert();
+    return owner.current.session.csrf;
+  });
+  const video =
+    props.video ??
+    (props.videoEnabled
+      ? createCommunityVideoPorts({
+          owner,
+          http: communityHttp(owner),
+          media: client,
+          storage: createBrowserMediaStorage({
+            accountId: owner.accountId,
+            communityId: owner.communityId,
+            signal: owner.signal,
+          }),
+        }).ports
+      : undefined);
   return (
     <>
       <CommunityPostComposer
@@ -327,12 +361,17 @@ function CommunityHostView(
         onOpenChange={close}
         community={context.community}
         accountId={owner.accountId}
-        client={mediaClient(() => {
-          owner.assert();
-          return owner.current.session.csrf;
-        })}
+        client={client}
         song={port}
-        initialMode="song"
+        video={video}
+        initialMode={
+          video && props.initialVideo
+            ? "video"
+            : video && !r.selectedId() && !r.record()
+              ? "text"
+              : "song"
+        }
+        initialVideo={props.initialVideo}
         isCurrent={lease.active}
         initialSongSubmissionId={r.selectedId()}
         draftVersion={r.draftVersion()}

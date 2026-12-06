@@ -1,9 +1,6 @@
 import { parseDanceCaptureV2 } from "../../../../../packages/dance/capture-v2.ts";
-import type { DanceCapture } from "../capture.ts";
-import type {
-  DanceConsentPolicy,
-  DanceReview,
-} from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
+import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";
 import type {
   MediaIntent,
   MediaStatus,
@@ -121,7 +118,7 @@ export interface DanceCatalogue {
     readonly owner: boolean;
     readonly cursor: string | null;
   }>;
-  latest(scope: DanceScope, signal: AbortSignal): Promise<DanceReview | null>;
+  latest(scope: DanceScope, signal: AbortSignal): Promise<AnyDanceReview | null>;
 }
 /** This is the one source3 private producer, not a new renderer/uploader. Each
  * method must enforce expected account before private access and after awaits.
@@ -152,7 +149,7 @@ export interface DancePrivateMediaPort {
   ): Promise<MediaStatus>;
   /** Current same-account review permission on every GET/HEAD/range. */
   playback(
-    review: DanceReview,
+    review: AnyDanceReview,
     signal: AbortSignal,
   ): Promise<{ url: string; expiresAtMs: number }>;
 }

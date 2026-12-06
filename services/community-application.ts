@@ -36,6 +36,7 @@ import {
   canonical,
   CommunityError,
   cookie,
+  hashJson,
   insist,
   jsonBody,
   requestOrigin,
@@ -53,6 +54,14 @@ import { directoryHistoryCache } from "../packages/community/configuration-index
 import { publicResultManifest } from "../packages/records/result-manifest.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { RequestTiming } from "./request-timing.ts";
+import {
+  createDancePublishedSongFactsByPostId,
+  createDancePublishedSongProjection,
+} from "./dance-song-projection.ts";
+import {
+  createCommunityMediaReferenceAccess,
+  createDanceProtectedHostProducers,
+} from "./dance-protected-host.ts";
 import { publicIpfsCache } from "./public-ipfs-cache.ts";
 import {
   beginCreatorConnection,
@@ -136,10 +145,15 @@ import {
   rewardResultSources,
 } from "./reward-sources.ts";
 import { selectedDanceRewardSource } from "../packages/dance-chain/source-selection.ts";
-import type {
-  CommunityPrivateDance,
-  CommunityQueueJob,
+import { verifyDanceSourceAt } from "../packages/dance-chain/reader.ts";
+import { danceReadPort } from "../packages/dance-chain/rpc.ts";
+import {
+  createPrivatePracticeDance,
+  type CommunityPrivateDance,
+  type CommunityQueueJob,
 } from "./community-private-dance.ts";
+import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
+import { selectedCommunityMediaPosting } from "./community-media-posting.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
@@ -153,6 +167,11 @@ import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from "./dance-production-defaults.ts";
 
+export interface DancePrivatePracticeRuntimeInputs {
+  policy: DancePrivatePolicyV2;
+  renderer: Pick<Fetcher, "fetch">;
+  publicVideoPosting?: unknown;
+}
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -176,6 +195,9 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** In-process Root composition only: NOT a deployable JSON/env permission.
    * Root must bind the reviewed actual producers after independent admission. */
   DANCE_PRODUCTION_INPUTS?: DanceProductionRuntimeInputs;
+  /** In-process Root composition for Web2 private-v2 Dance; requires matching
+   * COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON activities.dance.policyHash. */
+  DANCE_PRIVATE_V2_INPUTS?: DancePrivatePracticeRuntimeInputs;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
@@ -210,10 +232,84 @@ export interface CommunityDependencies {
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
   privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
-export function communityPrivateDanceDefaults(env: CommunityEnv) {
+export function communityPrivateDanceDefaults(
+  env: CommunityEnv,
+  runtime?: {
+    client?: ReturnType<typeof megaethReadClient>;
+    /** Fresh authenticated current configuration; never the memoized public-history promise. */
+    currentConfiguration?: () => Promise<CommunityConfig>;
+    /** Ordinary dependency-owned public post/proof reader for canonical song projection. */
+    publicReads?: PublicReadPorts;
+  },
+) {
+  const profile = deploymentProfile(env);
+  const client = runtime?.client ?? megaethReadClient(undefined, profile.rpcUrl);
   const factory = createDanceProductionDefaults({
     db: env.DB, bucket: env.MEDIA, enqueue: async job => { await env.JOBS.send(job); },
     selected: env.DANCE_PRODUCTION_INPUTS,
+    client,
+    current: runtime?.currentConfiguration && (async (config, source) => {
+      const fresh = await runtime.currentConfiguration!();
+      insist(canonical(fresh) === canonical(config),
+        "dance_production_configuration_changed", 503);
+      const rpc = danceReadPort(client), safe = await rpc.safe();
+      insist(await rpc.chainId() === config.chainId && BigInt(config.chainId) === source.domain.chainId,
+        "dance_wrong_chain", 503);
+      await verifyDanceSourceAt(danceReadPort(client, safe), source, safe.number);
+      const after = await rpc.block(safe.number);
+      insist(after.hash === safe.hash && after.timestamp === safe.timestamp,
+        "dance_production_source_changed", 503);
+    }),
+    song: runtime?.publicReads && runtime.currentConfiguration
+      ? (config, source) => createDancePublishedSongProjection({
+        db: env.DB,
+        config,
+        source,
+        reads: runtime.publicReads!,
+        currentConfiguration: runtime.currentConfiguration!,
+      })
+      : undefined,
+    songByPostId: runtime?.publicReads && runtime.currentConfiguration
+      ? (config, source) => createDancePublishedSongFactsByPostId({
+        db: env.DB,
+        config,
+        source,
+        reads: runtime.publicReads!,
+        currentConfiguration: runtime.currentConfiguration!,
+      })
+      : undefined,
+    host: runtime?.publicReads
+      ? async ({ db, source, config, client }) => ({
+        ...createDanceProtectedHostProducers({
+          db,
+          source,
+          config,
+          client,
+          reads: runtime.publicReads!,
+        }),
+        song: runtime.currentConfiguration
+          ? createDancePublishedSongProjection({
+            db,
+            config,
+            source,
+            reads: runtime.publicReads!,
+            currentConfiguration: runtime.currentConfiguration,
+          })
+          : undefined,
+        songByPostId: runtime.currentConfiguration
+          ? createDancePublishedSongFactsByPostId({
+            db,
+            config,
+            source,
+            reads: runtime.publicReads!,
+            currentConfiguration: runtime.currentConfiguration,
+          })
+          : undefined,
+      })
+      : undefined,
+    maxSafeBlockAgeSeconds: isWeb2Deployment(profile)
+      ? BigInt(profile.freshness.maxSafeBlockAgeSeconds)
+      : undefined,
   });
   return async (config: CommunityConfig) => {
     if (env.DANCE_REWARD_SOURCE_JSON || env.DANCE_REWARD_SOURCE_SELECTION_HASH) {
@@ -257,22 +353,118 @@ function dependencies(
     return readConfigurationHistory(client,directory,transport,directoryHistoryCache(env.DB,client,directory));
   };
   let history:Promise<CommunityConfig[]>|undefined;
-  const configurationHistory=()=>history??=timing.measure("configuration",readHistory);
-  return {
-    deployment,
-    freshConfiguration:async()=> (await readHistory()).at(-1)!,
-    privateDance: isWeb2Deployment(deployment) ? undefined : communityPrivateDanceDefaults(env),
-    async configuration() {
-      return (await configurationHistory()).at(-1)!;
-    },
-    publicReads: {
+  const configurationHistory=()=>history??=timing.measure("configuration",readHistory),
+    ordinaryPublicReads={
       client,
       transport,
       profile: publicPostsProfile(deployment),
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
-      manifestAvailable: async (hash) => !!(await publicResultManifest(hash)),
+      manifestAvailable: async (hash: import("viem").Hex) => !!(await publicResultManifest(hash)),
+    };
+  return {
+    deployment,
+    freshConfiguration:async()=> (await readHistory()).at(-1)!,
+    privateDance: isWeb2Deployment(deployment)
+      ? env.DANCE_PRODUCTION_INPUTS
+        ? communityPrivateDanceDefaults(env, {
+            client,
+            currentConfiguration: async () => (await readHistory()).at(-1)!,
+            publicReads: ordinaryPublicReads,
+          })
+        : privatePractice?.activities.dance && env.DANCE_PRIVATE_V2_INPUTS
+          ? async (config: CommunityConfig) => {
+              const selectedInputs = env.DANCE_PRIVATE_V2_INPUTS;
+              const currentProfile = communityPrivatePractice(env, deployment);
+              insist(
+                selectedInputs &&
+                  currentProfile?.activities.dance?.kind === "private-v2" &&
+                  canonical(currentProfile) === canonical(privatePractice) &&
+                  hashJson(selectedInputs.policy) ===
+                    currentProfile.activities.dance.policyHash,
+                "dance_private_v2_runtime_required",
+                503,
+              );
+              const originalConfig = canonical(config);
+              const captured = structuredClone(config);
+              const freshConfig = async () => (await readHistory()).at(-1)!;
+              const current = async () => {
+                const liveProfile = communityPrivatePractice(env, deployment);
+                insist(
+                  liveProfile?.activities.dance?.kind === "private-v2" &&
+                    canonical(liveProfile) === canonical(privatePractice),
+                  "dance_private_v2_runtime_changed",
+                  409,
+                );
+                insist(
+                  canonical(await freshConfig()) === originalConfig &&
+                    canonical(config) === originalConfig,
+                  "dance_private_configuration_changed",
+                  409,
+                );
+              };
+              const song = createDancePublishedSongProjection({
+                db: env.DB,
+                config: captured,
+                reads: ordinaryPublicReads,
+                currentConfiguration: freshConfig,
+              });
+              const songByPostId = createDancePublishedSongFactsByPostId({
+                db: env.DB,
+                config: captured,
+                reads: ordinaryPublicReads,
+                currentConfiguration: freshConfig,
+              });
+              return createPrivatePracticeDance({
+                db: env.DB,
+                bucket: env.MEDIA,
+                config: captured,
+                reads: ordinaryPublicReads,
+                policy: selectedInputs.policy,
+                referenceAccess: createCommunityMediaReferenceAccess({
+                  db: env.DB,
+                  origin: captured.app.origin,
+                  song,
+                }),
+                renderer: selectedInputs.renderer,
+                song,
+                songByPostId,
+                publicPosting:
+                  selectedInputs.publicVideoPosting === undefined
+                    ? undefined
+                    : selectedCommunityMediaPosting({
+                        db: env.DB,
+                        config: captured,
+                        decision: selectedInputs.publicVideoPosting,
+                        verification: {
+                          client,
+                          currentConfiguration: async () => {
+                            await current();
+                            return structuredClone(captured);
+                          },
+                          now: () => Math.floor(Date.now() / 1000),
+                          maxSafeBlockAgeSeconds: BigInt(
+                            deployment.freshness.maxSafeBlockAgeSeconds,
+                          ),
+                        },
+                      }),
+                currentConfiguration: freshConfig,
+                current,
+                enqueue: async (job) => {
+                  await env.JOBS.send(job);
+                },
+              });
+            }
+          : undefined
+      : communityPrivateDanceDefaults(env, {
+        client,
+        currentConfiguration: async () => (await readHistory()).at(-1)!,
+        publicReads: ordinaryPublicReads,
+      }),
+    async configuration() {
+      return (await configurationHistory()).at(-1)!;
     },
+    publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
       const client = megaethReadClient(undefined,deployment.rpcUrl);
       insist((await client.getChainId()) === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
@@ -320,7 +512,7 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "x-frame-options": "DENY",
     "permissions-policy":
       'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")',
-    "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
@@ -359,7 +551,8 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
       const path=new URL(request.url).pathname;
-      insist(!web2ExcludedPath(path) || privatePracticeAllows(communityPrivatePractice(env,deployment),path), "feature_unavailable", 404);
+      insist(!web2ExcludedPath(path) || privatePracticeAllows(communityPrivatePractice(env,deployment),path) ||
+        danceProductionAllows(env,path), "feature_unavailable", 404);
     }
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
@@ -380,6 +573,10 @@ function web2ExcludedPath(path: string) {
     "/api/rewards", "/api/operator/rewards", "/api/operator/song-alignment", "/api/community/join",
     "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
 }
+function danceProductionAllows(env: CommunityEnv, path: string) {
+  return !!env.DANCE_PRODUCTION_INPUTS &&
+    ["/api/dance", "/api/media"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+}
 async function communityFetchBusiness(
   request: Request,
   env: CommunityEnv,
@@ -389,6 +586,7 @@ async function communityFetchBusiness(
   const web2 = isWeb2Deployment(deployment);
   const privatePractice=communityPrivatePractice(env,deployment);
   const timing = new RequestTiming();
+  const hasProvidedDance = !!ports?.privateDance;
   ports ??= dependencies(env, timing);
   const url = new URL(request.url),
     security = headers(env),
@@ -398,10 +596,22 @@ async function communityFetchBusiness(
     };
   try {
     insist(url.origin === deployment.origin, "wrong_community_host", 403);
-    insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname), "feature_unavailable", 404);
-    // This release joins private Study only. Explicit selection cannot route
-    // unfinished private Karaoke/Dance into their historical public handlers.
-    if(web2 && privatePracticeAllows(privatePractice,url.pathname) &&
+    const danceProduction = web2 && danceProductionAllows(env,url.pathname);
+    const privateDanceV2Route =
+      web2 &&
+      !danceProduction &&
+      !!privatePractice?.activities.dance &&
+      (hasProvidedDance || !!env.DANCE_PRIVATE_V2_INPUTS) &&
+      (url.pathname === "/api/public/dance/verdicts" ||
+        ["/api/dance", "/api/media"].some(
+          (prefix) =>
+            url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
+        ));
+    insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname) ||
+      danceProduction, "feature_unavailable", 404);
+    // Explicit selection cannot route unfinished private Karaoke/Dance into
+    // their historical public handlers when no private runtime is installed.
+    if(web2 && !danceProduction && !privateDanceV2Route && privatePracticeAllows(privatePractice,url.pathname) &&
       !["/api/study","/study"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
     const policy = !web2 && learningPolicyPage(
@@ -453,9 +663,28 @@ async function communityFetchBusiness(
       ports.privateDance &&
       (url.pathname === "/api/media" ||
         url.pathname.startsWith("/api/media/") ||
-        url.pathname.startsWith("/api/dance/"))
+        url.pathname.startsWith("/api/dance/") ||
+        url.pathname === "/api/public/dance/verdicts")
     ) {
-      const runtime = await ports.privateDance(await configuration());
+      const currentConfig = await configuration(privateDanceV2Route);
+      if (privateDanceV2Route) {
+        insist(
+          canonical(communityPrivatePractice(env, deployment)) ===
+            canonical(privatePractice),
+          "dance_private_v2_runtime_changed",
+          409,
+        );
+      }
+      const runtime = await ports.privateDance(currentConfig);
+      if (privateDanceV2Route) {
+        insist(
+          runtime.privateV2 &&
+            runtime.privateV2.policyHash ===
+              privatePractice!.activities.dance!.policyHash,
+          "dance_private_v2_runtime_required",
+          503,
+        );
+      }
       const response = await runtime.fetch(request, context, security);
       if (response) return response;
     }
@@ -982,8 +1211,47 @@ async function communityFetchBusiness(
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
         catch { /* A selected but unavailable runtime never falls back to V4. */ }
       }
+      let publicVideo = false;
+      let danceCapability: CommunityCapabilities["dance"] | undefined;
+      if (
+        ports.privateDance &&
+        (!web2 ||
+          hasProvidedDance ||
+          env.DANCE_PRODUCTION_INPUTS !== undefined ||
+          (!!privatePractice?.activities.dance && !!env.DANCE_PRIVATE_V2_INPUTS))
+      ) {
+        try {
+          const runtime = await ports.privateDance(config);
+          if (
+            web2 &&
+            privatePractice?.activities.dance &&
+            !env.DANCE_PRODUCTION_INPUTS
+          ) {
+            insist(
+              runtime.privateV2 &&
+                runtime.privateV2.policyHash ===
+                  privatePractice.activities.dance.policyHash,
+              "dance_private_v2_runtime_required",
+              503,
+            );
+          }
+          if (
+            hasProvidedDance ||
+            env.DANCE_PRODUCTION_INPUTS?.publicVideoPosting !== undefined ||
+            env.DANCE_PRIVATE_V2_INPUTS?.publicVideoPosting !== undefined
+          ) {
+            publicVideo = runtime.hasPublicPosting;
+          }
+          const candidate = await runtime.danceCapability();
+          if (candidate) danceCapability = candidate;
+        } catch {
+          /* Fail closed when Dance or public-video runtime inputs do not verify. */
+        }
+      }
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),
+        ...(publicVideo ? { publicVideo: true } : {}),
+        ...(danceCapability ? { dance: danceCapability } : {}),
         ...(!web2 && env.REWARDS_PROFILE_JSON ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
@@ -1370,6 +1638,18 @@ export async function communityScheduled(
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
     }
+    if(privatePractice?.activities.dance && (provided?.privateDance || env.DANCE_PRIVATE_V2_INPUTS)) {
+      insist(ports.privateDance,"dance_private_v2_runtime_required",503);
+      const runtime = await ports.privateDance(config);
+      insist(
+        runtime.communityId === config.communityId &&
+          runtime.privateV2 &&
+          runtime.privateV2.policyHash === privatePractice.activities.dance.policyHash,
+        "dance_private_v2_runtime_required",
+        503,
+      );
+      await runtime.tick();
+    }
     return;
   }
   const failures: unknown[] = [];
@@ -1514,8 +1794,30 @@ export async function communityQueue(
         publication = undefined;
       }
       if (job.kind === "community-media/1") {
-        insist(!isWeb2Deployment(deployment), "feature_unavailable", 503);
+        const web2PrivateDance =
+          isWeb2Deployment(deployment) &&
+          !!communityPrivatePractice(env, deployment)?.activities.dance &&
+          (!!provided?.privateDance || !!env.DANCE_PRIVATE_V2_INPUTS);
+        insist(
+          !isWeb2Deployment(deployment) ||
+            !!env.DANCE_PRODUCTION_INPUTS ||
+            !!provided?.privateDance ||
+            web2PrivateDance,
+          "feature_unavailable",
+          503,
+        );
         privateDance ??= await ports.privateDance?.(config);
+        if (web2PrivateDance && !env.DANCE_PRODUCTION_INPUTS) {
+          const activePractice = communityPrivatePractice(env, deployment);
+          insist(
+            privateDance?.privateV2 &&
+              activePractice?.activities.dance &&
+              privateDance.privateV2.policyHash ===
+                activePractice.activities.dance.policyHash,
+            "dance_private_v2_runtime_required",
+            503,
+          );
+        }
         insist(
           privateDance && privateDance.communityId === config.communityId,
           "media_processor_unavailable",

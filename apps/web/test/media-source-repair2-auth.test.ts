@@ -18,7 +18,10 @@ import {
   clipFitMessage,
   fitClipToExcerpt,
 } from "../src/media/reference/src/features/posts/video-submission/clip-duration.ts";
-import { PUBLIC_POSTING_UNDECIDED } from "../../../packages/community-media/contracts.ts";
+import {
+  MEDIA_VERSION,
+  PUBLIC_POSTING_UNDECIDED,
+} from "../../../packages/community-media/contracts.ts";
 import type {
   useCommunityVideoFlow,
   VideoFlowProps,
@@ -243,6 +246,7 @@ async function flowHarness(
     clipFitMessage,
     fitClipToExcerpt,
     PUBLIC_POSTING_UNDECIDED,
+    MEDIA_VERSION,
     useOwnedActor,
   };
   const factory = new Function(
@@ -413,7 +417,15 @@ for (const authStatus of [401, 403])
             { timeout: 1000 },
           );
           solid.flush();
-          assert.deepEqual(order, ["GET", "PUT", "GET", "GET", "GET", "GET"]);
+          assert.deepEqual(order, [
+            "GET",
+            "PUT",
+            "GET",
+            "GET",
+            "GET",
+            "GET",
+            "GET",
+          ]);
           assert.equal(readyCalls, 1);
           assert.equal(exits, 0);
           assert.equal(store.value()?.pending, null);

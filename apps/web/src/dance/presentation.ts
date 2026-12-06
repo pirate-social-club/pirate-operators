@@ -1,6 +1,6 @@
-import type { DanceReview } from "../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview } from "./capture.ts";
 import { canonicalMilliseconds } from "../../../../packages/dance/categorical-source.ts";
-export function danceNeedsObservation(review: DanceReview): boolean {
+export function danceNeedsObservation(review: AnyDanceReview): boolean {
   if (review.localDenied || review.state === "expired") return false;
   if (review.canonical?.canonical && review.canonical.finality === "safe")
     return false;
@@ -11,7 +11,7 @@ export function danceNeedsObservation(review: DanceReview): boolean {
       (!review.canonical.canonical || review.canonical.finality === "latest"))
   );
 }
-export function danceStatus(r: DanceReview): { title: string; detail: string } {
+export function danceStatus(r: AnyDanceReview): { title: string; detail: string } {
   if (r.canonical?.canonical) {
     if (r.canonical.verdict === "not_passed")
       return {

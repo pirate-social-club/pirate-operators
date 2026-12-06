@@ -684,6 +684,9 @@ export async function managedPackageEntryBoundaryFixture() {
       const fresh = profile === "managed-web2" || profile === "operator-signing-only", packageFile = join(directory, "managed-web2-package.json"),
         pkg = { packageProfile: profile, prefix, identity: { prefix, packageProfile: profile, planId,
           state: { store: "pirate-encrypted-local", stack: prefix } }, publishing: {}, recognition: {}, trust: {},
+          configurationDelivery: { schema: "pirate.embedded-managed-configuration/1",
+            publishing: hashText("independent fixture publishing configuration delivery"),
+            recognition: hashText("independent fixture recognition configuration delivery") },
           operatorSigning: profile === "operator-signing-only" ? { schema: "pirate.operator-signing-closure/1" } : null },
         bytes = Buffer.from(JSON.stringify(pkg)), env: NodeJS.ProcessEnv = {
           PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NO_COLOR: "1", XDG_CONFIG_HOME: join(directory, "config"),

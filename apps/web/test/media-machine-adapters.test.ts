@@ -245,6 +245,7 @@ test(
         song: record.song,
         startSample: 0,
         durationSamples: 480000,
+        publicConsent: false,
       }),
       MediaHttpError,
     );
