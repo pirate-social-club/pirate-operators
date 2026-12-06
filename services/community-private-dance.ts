@@ -46,7 +46,7 @@ export type PrivateMediaJob = {
   mediaId: string;
 };
 export type CommunityQueueJob =
-  | { kind?: "publication"; jobId: string }
+  | { kind?: "publication"; jobId: string; revision?: number }
   | PrivateMediaJob;
 
 export class CommunityPrivateDance {

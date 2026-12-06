@@ -8,7 +8,10 @@ import {
 } from "./community-host.tsx";
 import { createCommunityComposerScope } from "./community-composer-scope.ts";
 import { CATALOG_RELEASE_POLICY } from "./community-contracts.ts";
-import type { SongComposerState } from "./reference/src/features/posts/post-composer/types.ts";
+import type {
+  SongComposerState,
+  SongUploadProgress,
+} from "./reference/src/features/posts/post-composer/types.ts";
 
 const meta = {
   title: "Community/Flows/Song composer",
@@ -40,7 +43,7 @@ function ComposerPreview(props: {
   prefilled?: boolean;
   allowsDerivatives?: boolean | null;
   uploading?: boolean;
-  uploadProgress?: number | null;
+  uploadProgress?: { completedFiles: number; totalFiles: number } | null;
   submitError?: string | null;
   autoAdvancePrepare?: boolean;
 }) {
@@ -64,7 +67,7 @@ function ComposerPreview(props: {
     props.allowsDerivatives ?? null,
   );
   const [prepared, setPrepared] = createSignal(props.initialStep === 3);
-  const [progress, setProgress] = createSignal<number | null>(
+  const [progress, setProgress] = createSignal<SongUploadProgress | null>(
     props.uploadProgress ?? null,
   );
 
@@ -108,10 +111,10 @@ function ComposerPreview(props: {
             onStopUpload: fn(),
             prepare: async () => {
               if (!props.autoAdvancePrepare) return false;
-              setProgress(40);
+              setProgress({ completedFiles: 1, totalFiles: 3 });
               await Promise.resolve();
               setPrepared(true);
-              setProgress(100);
+              setProgress({ completedFiles: 3, totalFiles: 3 });
               return true;
             },
           }}
@@ -167,7 +170,7 @@ export const Uploading: Story = {
       prefilled
       allowsDerivatives={true}
       uploading
-      uploadProgress={40}
+      uploadProgress={{ completedFiles: 1, totalFiles: 3 }}
     />
   ),
 };

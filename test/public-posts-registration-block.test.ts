@@ -433,18 +433,44 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
       },
     } as unknown as PublicClient;
 
-    // Transient RPC failure falls back to unclamped Posts deployment block
+    // Transient RPC failure falls back to unclamped Posts deployment block and persists cursor
+    let anchorCalls = 0;
     const songs = await publicSongs(db, config, {
       client,
       profile,
       registrationBlock: async () => {
+        anchorCalls++;
         throw new Error("rpc_timeout");
       },
     });
     assert.deepEqual(songs, []);
+    assert.equal(anchorCalls, 1);
     assert.deepEqual(scannedRanges, [
       { fromBlock: profile.deploymentBlock, toBlock: headBlock },
     ]);
+
+    // Subsequent read retains the persisted incremental cursor without re-running anchor discovery
+    const nextHead = headBlock + 25n;
+    const advancedClient = {
+      ...client,
+      async getBlockNumber() {
+        return nextHead + 1n;
+      },
+    } as unknown as PublicClient;
+    const second = await publicSongs(db, config, {
+      client: advancedClient,
+      profile,
+      registrationBlock: async () => {
+        anchorCalls++;
+        throw new Error("must_not_re_query_anchor_once_cursor_persisted");
+      },
+    });
+    assert.deepEqual(second, []);
+    assert.equal(anchorCalls, 1);
+    assert.deepEqual(scannedRanges.at(-1), {
+      fromBlock: headBlock + 1n,
+      toBlock: nextHead,
+    });
 
     // Clear cursor and verify provenance refusal still fails closed
     await db.prepare("DELETE FROM chain_scan_state").run();

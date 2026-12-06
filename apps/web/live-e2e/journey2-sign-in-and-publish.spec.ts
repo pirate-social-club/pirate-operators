@@ -61,15 +61,20 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
 
 async function startJourney2Fixture(state: {
   signedIn: boolean;
+  publicResults?: "on" | "off";
   verifyGate: Promise<void> | null;
   audioGate: Promise<void> | null;
+  instrumentalGate: Promise<void> | null;
   jobPhase: string;
   publishedInFeed: boolean;
+  verifiedChallengeIds: string[];
+  publicResultsOnCalls: number;
 }) {
   let origin = "";
   let reserved = false;
   let masterUploaded = false;
   let sealed = false;
+  let challengeCounter = 0;
   const stems = new Map<
     string,
     { slot: string; sha256: string; byteLength: number; state: string }
@@ -123,21 +128,30 @@ async function startJourney2Fixture(state: {
         publisher: true,
         creator: null,
         pendingConnection: null,
-        publicResults: "on",
+        publicResults: state.publicResults ?? "on",
       });
     }
     if (p === "/api/auth/challenge" && m === "POST") {
       await readBody(req);
+      challengeCounter++;
       return json(res, 200, {
-        id: "challenge-1",
-        message: "Sign in to Harbor Lights",
+        id: `challenge-${challengeCounter}`,
+        message: `Sign in to Harbor Lights (#${challengeCounter})`,
       });
     }
     if (p === "/api/auth/verify" && m === "POST") {
-      await readBody(req);
+      const body = JSON.parse((await readBody(req)).toString("utf8")) as {
+        id?: string;
+      };
       if (state.verifyGate) await state.verifyGate;
+      state.verifiedChallengeIds.push(body.id ?? "unknown");
       state.signedIn = true;
       return json(res, 200, { authenticated: true });
+    }
+    if (p === "/api/learning/public-results/on" && m === "POST") {
+      await readBody(req);
+      state.publicResultsOnCalls++;
+      return json(res, 200, { ok: true });
     }
     if (p === "/api/profile/owner") {
       if (!state.signedIn) return json(res, 401, { error: "session_required" });
@@ -228,8 +242,13 @@ async function startJourney2Fixture(state: {
       });
     }
     if (p === `/api/uploads/${SUBMISSION_ID}/audio` && m === "PUT") {
+      let aborted = false;
+      res.on("close", () => {
+        if (!res.writableEnded) aborted = true;
+      });
       await readBody(req);
       if (state.audioGate) await state.audioGate;
+      if (aborted || res.destroyed) return;
       masterUploaded = true;
       return json(res, 200, { uploaded: true });
     }
@@ -256,7 +275,15 @@ async function startJourney2Fixture(state: {
         return json(res, 200, { stem: record });
       }
       if (m === "PUT") {
+        let aborted = false;
+        res.on("close", () => {
+          if (!res.writableEnded) aborted = true;
+        });
         await readBody(req);
+        if (slot === "instrumental" && state.instrumentalGate) {
+          await state.instrumentalGate;
+        }
+        if (aborted || res.destroyed) return;
         const existing = stems.get(slot);
         if (existing) {
           stems.set(slot, { ...existing, state: "sealed" });
@@ -316,11 +343,33 @@ async function startJourney2Fixture(state: {
   };
 }
 
+function walletIframeHtml() {
+  return `<!doctype html><body><script type="module">
+    import { connect, WindowMessenger } from '/penpal.mjs';
+    const origin = document.referrer ? new URL(document.referrer).origin : '*';
+    let signCall = 0;
+    const connection = connect({
+      messenger: new WindowMessenger({ remoteWindow: window.parent, allowedOrigins: [origin] }),
+      methods: {
+        status: () => ({ status: 'disconnected' }),
+        connect: () => Promise.resolve({ status: 'connected', address: '${WALLET_ADDRESS}' }),
+        signMessage: async () => {
+          const n = ++signCall;
+          await fetch('/__test/sign-gate/' + n);
+          return { status: 'success', signature: '0x' + 'a'.repeat(130) };
+        },
+      },
+    });
+    const app = await connection.promise;
+    await app.ready();
+  </script></body>`;
+}
+
 for (const viewport of [
   { name: "phone", width: 390, height: 844 },
   { name: "desktop", width: 1280, height: 900 },
 ]) {
-  test(`Journey 2 (${viewport.name}): zero-shift Sign in and full Song composer upload/stop/review/publish flow`, async ({
+  test(`Journey 2 (${viewport.name}): zero-shift Sign in, same-document cancel/retry with late signer, and honest Song composer upload/stop/recovery/publish flow`, async ({
     page,
   }) => {
     await page.setViewportSize({
@@ -329,14 +378,26 @@ for (const viewport of [
     });
     const state = {
       signedIn: false,
+      publicResults: "on" as const,
       verifyGate: null as Promise<void> | null,
       audioGate: null as Promise<void> | null,
+      instrumentalGate: null as Promise<void> | null,
       jobPhase: "admission",
       publishedInFeed: false,
+      verifiedChallengeIds: [] as string[],
+      publicResultsOnCalls: 0,
     };
     const srv = await startJourney2Fixture(state);
     const penpalSrc = await readFile(PENPAL_PATH, "utf8");
-    let allowWalletConnect = false;
+    const signGateResolvers = new Map<number, () => void>();
+    const signGateSeen = new Map<number, Promise<void>>();
+    const signGateSeenResolvers = new Map<number, () => void>();
+    for (const n of [1, 2]) {
+      signGateSeen.set(
+        n,
+        new Promise<void>((r) => signGateSeenResolvers.set(n, r)),
+      );
+    }
     let releaseVerify!: () => void;
 
     await page.route("https://account.megaeth.com/**", async (route) => {
@@ -347,23 +408,18 @@ for (const viewport of [
           body: penpalSrc,
         });
       }
-      const mode = allowWalletConnect ? "succeed" : "hang";
+      const gateMatch = pathname.match(/^\/__test\/sign-gate\/(\d+)$/);
+      if (gateMatch) {
+        const n = Number(gateMatch[1]);
+        signGateSeenResolvers.get(n)?.();
+        await new Promise<void>((resolvePromise) => {
+          signGateResolvers.set(n, resolvePromise);
+        });
+        return route.fulfill({ status: 200, body: "ok" });
+      }
       return route.fulfill({
         contentType: "text/html",
-        body: `<!doctype html><body><script type="module">
-          import { connect, WindowMessenger } from '/penpal.mjs';
-          const origin = document.referrer ? new URL(document.referrer).origin : '*';
-          const connection = connect({
-            messenger: new WindowMessenger({ remoteWindow: window.parent, allowedOrigins: [origin] }),
-            methods: {
-              status: () => ({ status: 'disconnected' }),
-              connect: () => ${mode === "succeed" ? `Promise.resolve({ status: 'connected', address: '${WALLET_ADDRESS}' })` : `new Promise(() => {})`},
-              signMessage: () => Promise.resolve({ status: 'success', signature: '0x' + 'a'.repeat(130) }),
-            },
-          });
-          const app = await connection.promise;
-          await app.ready();
-        </script></body>`,
+        body: walletIframeHtml(),
       });
     });
 
@@ -381,11 +437,12 @@ for (const viewport of [
       const headingBefore = await page.locator("h1").first().boundingBox();
       expect(headingBefore).not.toBeNull();
 
-      // 2. Waiting state opens in kit Modal with zero layout shift and can be cancelled on phone.
+      // 2. Waiting state opens in kit Modal with zero layout shift and can be cancelled.
       await signInButton.click();
       await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
         timeout: 5000,
       });
+      await signGateSeen.get(1);
       await expect(page.locator(".live-status")).toHaveCount(0);
       const headingDuringWait = await page.locator("h1").first().boundingBox();
       expect(headingDuringWait?.y).toBe(headingBefore!.y);
@@ -404,20 +461,31 @@ for (const viewport of [
         0,
       );
 
-      // 3. Reload with instant wallet peer + gated /api/auth/verify to prove working state locks sheet & zero layout shift.
-      allowWalletConnect = true;
+      // 3. Same-document retry (no reload!): settling must be cleared and a late
+      // completion of the cancelled first signer promise must emit zero stale verify POSTs.
       state.verifyGate = new Promise<void>((resolvePromise) => {
         releaseVerify = resolvePromise;
       });
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await expect(
-        page.getByRole("heading", { name: "Harbor Lights" }),
-      ).toBeVisible();
-      const headingBefore2 = await page.locator("h1").first().boundingBox();
       await page
         .getByRole("button", { name: "Sign in", exact: true })
         .first()
         .click();
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
+        timeout: 5000,
+      });
+      await signGateSeen.get(2);
+
+      // Resolve cancelled attempt #1's pending signer late while attempt #2 is waiting.
+      signGateResolvers.get(1)?.();
+      await page.waitForTimeout(150);
+      expect(state.verifiedChallengeIds).toEqual([]);
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+      await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
+        0,
+      );
+
+      // Now release attempt #2's signer -> enters locked working state with zero layout shift.
+      signGateResolvers.get(2)?.();
       await expect(page.locator('[data-sign-in-state="working"]')).toBeVisible({
         timeout: 5000,
       });
@@ -425,7 +493,7 @@ for (const viewport of [
       await page.keyboard.press("Escape");
       await expect(page.locator('[data-sign-in-state="working"]')).toBeVisible();
       const headingDuringWork = await page.locator("h1").first().boundingBox();
-      expect(headingDuringWork?.y).toBe(headingBefore2!.y);
+      expect(headingDuringWork?.y).toBe(headingBefore!.y);
 
       releaseVerify();
       state.verifyGate = null;
@@ -434,11 +502,13 @@ for (const viewport of [
           .getByRole("status")
           .filter({ hasText: "Signed in. Choose a song to study or sing." }),
       ).toHaveText("Signed in. Choose a song to study or sing.");
+      expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
       await expect(page.locator(".live-status")).toHaveCount(0);
       const headingAfterSignIn = await page.locator("h1").first().boundingBox();
-      expect(headingAfterSignIn?.y).toBe(headingBefore2!.y);
+      expect(headingAfterSignIn?.y).toBe(headingBefore!.y);
 
-      // 4. Open Song composer, exercise removeAudio (stays on Song step), attach stems, release policy, uploading + Stop, review, publish.
+      // 4. Open Song composer, exercise removeAudio (stays on Song step), attach stems,
+      // release policy, honest file-count upload progress + Stop + recovery, review, publish.
       await page.goto(`${srv.origin}/#/publish`, {
         waitUntil: "domcontentloaded",
       });
@@ -473,27 +543,49 @@ for (const viewport of [
       await expect(page.getByRole("checkbox")).toHaveCount(0);
       await page.getByText("Allow derivative use", { exact: true }).click();
 
-      // Hold audio upload to prove explicit Uploading view + progress + Stop button.
+      // Hold master audio first (0 of 3 files, zero fabricated percentage),
+      // then release master and hold instrumental (1 of 3 files), Stop, and resume (still 1 of 3 files).
       let releaseAudio!: () => void;
+      let releaseInstrumental1!: () => void;
       state.audioGate = new Promise<void>((resolvePromise) => {
         releaseAudio = resolvePromise;
+      });
+      state.instrumentalGate = new Promise<void>((resolvePromise) => {
+        releaseInstrumental1 = resolvePromise;
       });
       await page.getByRole("button", { name: "Next", exact: true }).click();
       const uploadingEl = page.locator("[data-composer-uploading]");
       await expect(uploadingEl).toBeVisible({ timeout: 5000 });
       await expect(uploadingEl).toContainText("Uploading");
-      await expect(uploadingEl).toContainText("%");
+      await expect(uploadingEl).toContainText("0 of 3 files");
+      await expect(uploadingEl).not.toContainText("%");
+
+      releaseAudio();
+      state.audioGate = null;
+      await expect(uploadingEl).toContainText("1 of 3 files", { timeout: 5000 });
+      await expect(uploadingEl).not.toContainText("%");
+
       const stopButton = page.getByRole("button", { name: "Stop", exact: true });
       await expect(stopButton).toBeVisible();
       await stopButton.click();
-      releaseAudio();
-      state.audioGate = null;
 
-      // Stopping returns cleanly to Release policy; clicking Next resumes saved upload into Review.
+      // Stopping returns cleanly to Release policy; holding instrumental on resume proves
+      // recovered progress starts from the 1 already-confirmed file.
       await expect(
         page.getByRole("heading", { name: "Release policy" }),
       ).toBeVisible({ timeout: 5000 });
+      let releaseInstrumental2!: () => void;
+      state.instrumentalGate = new Promise<void>((resolvePromise) => {
+        releaseInstrumental2 = resolvePromise;
+      });
+      releaseInstrumental1();
+
       await page.getByRole("button", { name: "Next", exact: true }).click();
+      await expect(uploadingEl).toBeVisible({ timeout: 5000 });
+      await expect(uploadingEl).toContainText("1 of 3 files");
+      await expect(uploadingEl).not.toContainText("%");
+      releaseInstrumental2();
+      state.instrumentalGate = null;
 
       // Step 3: Review — human labels ("Catalog release", "English", "Allowed"), zero raw IDs or disclaimers.
       await expect(page.getByRole("heading", { name: "Review" })).toBeVisible({
@@ -522,6 +614,108 @@ for (const viewport of [
       await expect(
         page.getByRole("link", { name: "View song", exact: true }),
       ).toHaveAttribute("href", `/#song-${POST_ID}`);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test(`Journey 2 (${viewport.name}): cancelling legacy second sign-in prompt does not reopen working or trap gated routes`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({
+      width: viewport.width,
+      height: viewport.height,
+    });
+    const state = {
+      signedIn: false,
+      publicResults: "off" as const,
+      verifyGate: null as Promise<void> | null,
+      audioGate: null as Promise<void> | null,
+      instrumentalGate: null as Promise<void> | null,
+      jobPhase: "admission",
+      publishedInFeed: false,
+      verifiedChallengeIds: [] as string[],
+      publicResultsOnCalls: 0,
+    };
+    const srv = await startJourney2Fixture(state);
+    const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+    let releaseSecondSign!: () => void;
+    let markSecondSignSeen!: () => void;
+    const secondSignSeen = new Promise<void>((r) => {
+      markSecondSignSeen = r;
+    });
+
+    await page.route("https://account.megaeth.com/**", async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === "/penpal.mjs") {
+        return route.fulfill({
+          contentType: "application/javascript",
+          body: penpalSrc,
+        });
+      }
+      if (pathname === "/__test/sign-gate/1") {
+        return route.fulfill({ status: 200, body: "ok" });
+      }
+      if (pathname === "/__test/sign-gate/2") {
+        markSecondSignSeen();
+        await new Promise<void>((r) => {
+          releaseSecondSign = r;
+        });
+        return route.fulfill({ status: 200, body: "ok" });
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: walletIframeHtml(),
+      });
+    });
+
+    try {
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByRole("heading", { name: "Harbor Lights" }),
+      ).toBeVisible();
+
+      await page
+        .getByRole("button", { name: "Sign in", exact: true })
+        .first()
+        .click();
+
+      // First prompt verifies immediately, clears public-results, then opens second prompt.
+      await secondSignSeen;
+      expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+      expect(state.publicResultsOnCalls).toBe(1);
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
+        timeout: 5000,
+      });
+
+      if (viewport.name === "phone") {
+        await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      } else {
+        await page.keyboard.press("Escape");
+      }
+
+      // Cancel must unwind cleanly without reopening "working", and late second-signer
+      // resolution must not emit a second verify POST.
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toHaveCount(
+        0,
+      );
+      releaseSecondSign();
+      await page.waitForTimeout(200);
+      await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
+        0,
+      );
+      await expect(page.locator('[data-sign-in-state="failed"]')).toHaveCount(
+        0,
+      );
+      expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+
+      // Verified first session stays intact and settling is cleared: composer unlocks.
+      await page.goto(`${srv.origin}/#/publish`, {
+        waitUntil: "domcontentloaded",
+      });
+      await expect(
+        page.locator('input[aria-label="Upload audio"]'),
+      ).toBeAttached({ timeout: 5000 });
     } finally {
       await srv.close();
     }

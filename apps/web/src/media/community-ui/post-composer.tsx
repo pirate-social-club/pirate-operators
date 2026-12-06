@@ -43,8 +43,22 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     isMultiStep() && (preparing() || props.songFlowRuntime?.uploading === true);
   const uploadProgress = () => {
     const raw = props.songFlowRuntime?.uploadProgress;
-    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-    return Math.max(0, Math.min(100, Math.round(raw)));
+    if (
+      !raw ||
+      typeof raw.completedFiles !== "number" ||
+      typeof raw.totalFiles !== "number" ||
+      !Number.isFinite(raw.completedFiles) ||
+      !Number.isFinite(raw.totalFiles) ||
+      raw.totalFiles <= 0
+    ) {
+      return null;
+    }
+    const totalFiles = Math.max(1, Math.round(raw.totalFiles));
+    const completedFiles = Math.max(
+      0,
+      Math.min(totalFiles, Math.round(raw.completedFiles)),
+    );
+    return { completedFiles, totalFiles };
   };
 
   const requestPost = () => {
@@ -88,14 +102,17 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
             <Type as="h3" variant="h3" class="text-center">
               Uploading
             </Type>
-            <Show when={uploadProgress() !== null}>
-              <Type
-                as="p"
-                variant="body"
-                class="text-center text-muted-foreground"
-              >
-                {uploadProgress()}%
-              </Type>
+            <Show when={uploadProgress()}>
+              {(progress) => (
+                <Type
+                  as="p"
+                  variant="body"
+                  class="text-center text-muted-foreground"
+                  data-upload-files={`${progress().completedFiles}/${progress().totalFiles}`}
+                >
+                  {progress().completedFiles} of {progress().totalFiles} files
+                </Type>
+              )}
             </Show>
           </div>
         </div>

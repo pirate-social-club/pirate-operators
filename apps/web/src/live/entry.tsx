@@ -179,6 +179,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     cancel?.();
     setSignInSheet(null);
     setSignInError(null);
+    if (settling()) {
+      setSettling(false);
+      membership.sync();
+    }
   }
   function awaitWhileSignInActive<T>(
     attempt: number,
@@ -926,6 +930,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
   ) {
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
     setSignInSheet("waiting");
     const account = await awaitWhileSignInActive(attempt, mega.connect());
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
@@ -951,6 +956,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       id: challenge.id,
       signature: signed.signature,
     });
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     await refreshSession();
@@ -961,7 +967,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setSignInSheet("unavailable");
       return;
     }
+    const previousCancel = cancelSignInWait;
+    cancelSignInWait = null;
     const attempt = ++signInAttempt;
+    previousCancel?.();
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
@@ -994,17 +1003,29 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
     if (current?.publicResults === "off") {
-      const cleared = await post(
-        "/api/learning/public-results/on",
-        {},
-        current.csrf,
-      ).then(
-        () => true,
-        () => false,
+      const cleared = await awaitWhileSignInActive(
+        attempt,
+        post("/api/learning/public-results/on", {}, current.csrf).then(
+          () => true,
+          () => false,
+        ),
       );
-      // Declining this second prompt leaves the first sign-in in place.
-      if (cleared) await signInOnce(mega, attempt).catch(() => undefined);
+      // Declining this second prompt leaves the first sign-in in place,
+      // whereas explicit cancellation unwinds without reopening "working".
+      if (cleared) {
+        try {
+          await signInOnce(mega, attempt);
+        } catch (error) {
+          if (
+            error instanceof SignInCancelledByUser ||
+            attempt !== signInAttempt
+          ) {
+            throw new SignInCancelledByUser();
+          }
+        }
+      }
     }
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
     setSignInSheet("working");
     await refresh();
     if (attempt !== signInAttempt) return;

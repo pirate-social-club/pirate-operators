@@ -21,9 +21,14 @@ const CATALOG_PENDING_WAKE_DELAY_SECONDS = 15;
 // the next 60s cron tick.
 const CATALOG_PENDING_RECOVERY_GRACE_MS = 45_000;
 
+export interface PublicationWakeMessage {
+  jobId: string;
+  revision?: number;
+}
+
 export interface PublicationWakeQueue {
   send(
-    message: { jobId: string },
+    message: PublicationWakeMessage,
     options?: QueueSendOptions,
   ): Promise<unknown>;
 }
@@ -59,10 +64,19 @@ export async function runCommunityJob(
   ports: FirstSongDriverPorts,
   jobs: PublicationWakeQueue,
   id: string,
+  expectedRevision?: number,
 ) {
   insist(/^[A-Za-z0-9:_-]{1,128}$/.test(id), "invalid_job_identity", 400);
   const now = ports.clock?.now() ?? Date.now();
   const saved = await loadJob(ports.db, id);
+  if (
+    expectedRevision !== undefined &&
+    Number.isSafeInteger(expectedRevision) &&
+    saved.revision !== expectedRevision
+  ) {
+    // Stale or duplicate wake for an already-superseded job revision.
+    return saved.phase;
+  }
   if (saved.phase === "uncertain") {
     const owner = await ports.db
       .prepare("SELECT account_id FROM media_submissions WHERE submission_id=?")
@@ -112,17 +126,13 @@ export async function runCommunityJob(
     return phase;
   }
   const activeJob: PublicationJob = leasedJob;
-  let errorCode: string | null = null;
-  let parkedRevision: number | null = null;
-  if (phase === "uncertain") {
-    const row = await ports.db
-      .withSession("first-primary")
-      .prepare("SELECT error_code, revision FROM publication_jobs WHERE job_id=?")
-      .bind(id)
-      .first<{ error_code: string | null; revision: number }>();
-    errorCode = row?.error_code ?? null;
-    parkedRevision = row?.revision ?? null;
-  }
+  const after = await ports.db
+    .withSession("first-primary")
+    .prepare("SELECT error_code, revision FROM publication_jobs WHERE job_id=?")
+    .bind(id)
+    .first<{ error_code: string | null; revision: number }>();
+  const errorCode = phase === "uncertain" ? (after?.error_code ?? null) : null;
+  const nextRevision = after?.revision ?? null;
   const delaySeconds = nextJobWakeDelay(
     activeJob.phase,
     phase,
@@ -130,24 +140,39 @@ export async function runCommunityJob(
     true,
   );
   if (delaySeconds !== null) {
+    if (nextRevision === null || nextRevision <= activeJob.revision) {
+      return phase;
+    }
     if (phase === "uncertain" && errorCode === "catalog_pending") {
-      if (parkedRevision === null || parkedRevision <= activeJob.revision) {
-        return phase;
-      }
       const stepNow = ports.clock?.now() ?? Date.now();
       const claimed = await ports.db
         .prepare(
           `UPDATE publication_jobs SET due_at=?
            WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=?`,
         )
-        .bind(stepNow + CATALOG_PENDING_RECOVERY_GRACE_MS, id, parkedRevision)
+        .bind(stepNow + CATALOG_PENDING_RECOVERY_GRACE_MS, id, nextRevision)
         .run();
       if (claimed.meta.changes !== 1) {
         return phase;
       }
+      try {
+        await jobs.send({ jobId: id, revision: nextRevision }, { delaySeconds });
+      } catch (error) {
+        // Release the grace window if enqueueing failed so maintenance cron recovers promptly.
+        await ports.db
+          .prepare(
+            `UPDATE publication_jobs SET due_at=?
+             WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=?`,
+          )
+          .bind(stepNow, id, nextRevision)
+          .run()
+          .catch(() => {});
+        throw error;
+      }
+      return phase;
     }
     await jobs.send(
-      { jobId: id },
+      { jobId: id, revision: nextRevision },
       delaySeconds > 0 ? { delaySeconds } : undefined,
     );
   }
@@ -160,9 +185,10 @@ export async function recoverCommunityJobs(
 ) {
   const rows = await db
     .prepare(
-      "SELECT job_id FROM publication_jobs WHERE (phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?) ORDER BY updated_at LIMIT 10",
+      "SELECT job_id, revision FROM publication_jobs WHERE (phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?) ORDER BY updated_at LIMIT 10",
     )
     .bind(now, now, now)
-    .all<{ job_id: string }>();
-  for (const row of rows.results) await jobs.send({ jobId: row.job_id });
+    .all<{ job_id: string; revision: number }>();
+  for (const row of rows.results)
+    await jobs.send({ jobId: row.job_id, revision: row.revision });
 }

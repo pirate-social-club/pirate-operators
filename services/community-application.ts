@@ -1922,7 +1922,7 @@ export async function communityQueue(
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
-        await runCommunityJob(publication, env.JOBS, job.jobId);
+        await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
     } catch {

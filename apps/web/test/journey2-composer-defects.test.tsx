@@ -184,7 +184,10 @@ describe("Journey 2 defects (failing-first regressions)", () => {
   test("advancing past Release policy shows explicit Paper Uploading view with progress and Stop button", async () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     const onStopUpload = vi.fn();
-    const [progress, setProgress] = createSignal<number | null>(null);
+    const [progress, setProgress] = createSignal<{
+      completedFiles: number;
+      totalFiles: number;
+    } | null>(null);
     let resolvePrepare!: (ok: boolean) => void;
     const host = mount(() => (
       <CommunitySongComposer
@@ -216,7 +219,7 @@ describe("Journey 2 defects (failing-first regressions)", () => {
           },
           onStopUpload,
           prepare: async () => {
-            setProgress(40);
+            setProgress({ completedFiles: 0, totalFiles: 3 });
             return new Promise<boolean>((resolve) => {
               resolvePrepare = resolve;
             });
@@ -231,7 +234,8 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Uploading");
     });
-    expect(host.textContent).toContain("40%");
+    expect(host.textContent).toContain("0 of 3 files");
+    expect(host.textContent).not.toContain("%");
     const stopButton = [...host.querySelectorAll("button")].find(
       (btn) => btn.textContent?.trim() === "Stop",
     );

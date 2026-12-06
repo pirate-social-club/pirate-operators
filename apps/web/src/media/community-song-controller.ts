@@ -5,6 +5,8 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
+import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
+export type { SongUploadProgress };
 import {
   CATALOG_RELEASE_POLICY,
   requiresDeclaredRating,
@@ -120,13 +122,13 @@ export class CommunitySongController {
   private readonly store: ScopedStorage<CommunitySongDraft>;
   private readonly http: CommunityHttp;
   private readonly changed: (record: CommunitySongDraft | null) => void;
-  private readonly progress: (percent: number | null) => void;
+  private readonly progress: (progress: SongUploadProgress | null) => void;
   constructor(ports: {
     owner: CommunityOwner;
     store: ScopedStorage<CommunitySongDraft>;
     http: CommunityHttp;
     onChange?: (record: CommunitySongDraft | null) => void;
-    onProgress?: (percent: number | null) => void;
+    onProgress?: (progress: SongUploadProgress | null) => void;
   }) {
     this.owner = ports.owner;
     this.store = ports.store;
@@ -333,41 +335,19 @@ export class CommunitySongController {
       return this.record;
     });
   }
-  private reportUploadProgress(
-    draft: CommunitySongDraft,
-    activeSlot?: "reserve" | "audio" | "instrumental" | "vocals" | "done",
-  ) {
+  private reportUploadProgress(draft: CommunitySongDraft) {
     if (!this.owner.active() || this.operationGeneration !== this.generation)
       return;
-    if (activeSlot === "done") {
-      this.progress(100);
-      return;
-    }
-    const audioBytes = Math.max(1, draft.files.audio.size);
-    const instBytes = Math.max(1, draft.files.instrumental.size);
-    const vocalBytes = Math.max(1, draft.files.vocals.size);
-    const total = audioBytes + instBytes + vocalBytes;
-    const completed =
-      (draft.master ? audioBytes : 0) +
-      (draft.stems.instrumental ? instBytes : 0) +
-      (draft.stems.vocals ? vocalBytes : 0);
-    const activeWeight =
-      activeSlot === "audio"
-        ? audioBytes * 0.25
-        : activeSlot === "instrumental"
-          ? instBytes * 0.25
-          : activeSlot === "vocals"
-            ? vocalBytes * 0.25
-            : 0;
-    const raw = Math.round(10 + ((completed + activeWeight) / total) * 85);
-    this.progress(
-      activeSlot === "reserve" ? 5 : Math.max(10, Math.min(98, raw)),
-    );
+    const completedFiles =
+      (draft.master ? 1 : 0) +
+      (draft.stems.instrumental ? 1 : 0) +
+      (draft.stems.vocals ? 1 : 0);
+    this.progress({ completedFiles, totalFiles: 3 });
   }
   private async prepareSaved() {
     let draft = this.require();
     if (!draft.submissionId) {
-      this.reportUploadProgress(draft, "reserve");
+      this.reportUploadProgress(draft);
       await this.command(
         "reserve",
         () =>
@@ -390,7 +370,6 @@ export class CommunitySongController {
     draft = this.require();
     this.reportUploadProgress(draft);
     if (!draft.master) {
-      this.reportUploadProgress(draft, "audio");
       this.uploadAbort = new AbortController();
       try {
         await this.command(
@@ -419,7 +398,6 @@ export class CommunitySongController {
     for (const slot of ["instrumental", "vocals"] as const) {
       draft = this.require();
       if (draft.stems[slot]) continue;
-      this.reportUploadProgress(draft, slot);
       await this.command(
         `${slot}-reserve`,
         () =>
@@ -475,11 +453,12 @@ export class CommunitySongController {
       }
       this.reportUploadProgress(this.require());
     }
-    this.reportUploadProgress(this.require(), "done");
+    this.reportUploadProgress(this.require());
   }
   prepare(input?: SongReleaseInput) {
     return this.exclusive(async () => {
-      this.progress(5);
+      if (this.record) this.reportUploadProgress(this.record);
+      else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
         if (!this.record) {
           if (!input) throw new Error("Choose the recording and stems first.");

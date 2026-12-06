@@ -16,7 +16,12 @@ import {
 import type { FirstSongDriverPorts } from "../services/first-song-driver.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
-import type { RecognitionProfile } from "../packages/recognition/intent.ts";
+import {
+  reservationId,
+  type RecognitionProfile,
+} from "../packages/recognition/intent.ts";
+import { readCanonicalIntent } from "../packages/recognition/canonical-intent.ts";
+import { signReservation } from "../packages/recognition/reservation-receipt.ts";
 import { catalogCommunityFixture } from "./fixtures/recognition-community.ts";
 import {
   reserveOwnerSubmission,
@@ -197,7 +202,7 @@ test("runCommunityJob schedules immediate handoff on phase advance and bounded 1
   assert.equal(nextJobWakeDelay("catalog_reserve", "failed", "rejected", true), null);
 });
 
-test("catalog_pending wake chains do not multiply across scheduled ticks and recover if a wake is lost", async () => {
+test("catalog_pending wake chains do not multiply across scheduled ticks, duplicate/overlapping deliveries, or lost wake recovery, and advance once ready", async () => {
   const signer = privateKeyToAccount(`0x${"74".repeat(32)}`);
   const namespace = hashText("wake-idempotence-catalog");
   const publicProfile = {
@@ -211,12 +216,49 @@ test("catalog_pending wake chains do not multiply across scheduled ticks and rec
     ...publicProfile,
     sha256: hashJson(publicProfile),
   };
-  const f = await catalogCommunityFixture(
+  let providerPolls = 0;
+  let recognitionReady = false;
+  let readyJobId: string | null = null;
+  let f!: Awaited<ReturnType<typeof catalogCommunityFixture>>;
+  f = await catalogCommunityFixture(
     recognition,
-    async () => Response.json({ error: "catalog_pending" }, { status: 503 }),
+    async (request) => {
+      providerPolls++;
+      if (recognitionReady && readyJobId) {
+        const wire = JSON.parse(await request.text()) as Record<string, unknown>;
+        const { intent } = await readCanonicalIntent(f.canonicalPorts, readyJobId);
+        const issuedAt = Math.floor(Date.now() / 1000);
+        const receipt = await signReservation(signer, {
+          schema: "pirate.recognition-reservation-receipt/1",
+          purpose: "accepted_intent",
+          namespace: recognition.namespace,
+          profileSha256: recognition.sha256,
+          communityId: intent.communityId,
+          configurationRevision: intent.configurationRevision,
+          requestSha256: hashJson(wire),
+          intentSha256: hashJson(intent),
+          reservationId: reservationId(intent),
+          recordingId: "0x" + "cc".repeat(32),
+          state: "ready",
+          recordingState: "ready",
+          postingSha256: null,
+          publicationSha256: null,
+          issuedAt,
+          expiresAt: issuedAt + 45,
+        });
+        return Response.json({ receipt });
+      }
+      return Response.json({ error: "catalog_pending" }, { status: 503 });
+    },
   );
   try {
     let now = Date.now() + 10_000;
+    await f.community.db
+      .prepare(
+        "INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)",
+      )
+      .bind(f.session.binding_id, f.session.account_id, f.session.wallet, now)
+      .run();
     const ports: FirstSongDriverPorts = {
       ...f.ports,
       clock: { now: () => now },
@@ -284,37 +326,60 @@ test("catalog_pending wake chains do not multiply across scheduled ticks and rec
 
     interface ScheduledWake {
       jobId: string;
+      revision?: number;
       deliverAt: number;
     }
     const pending: ScheduledWake[] = [];
     const jobs = {
-      async send(msg: { jobId: string }, options?: QueueSendOptions) {
+      async send(
+        msg: { jobId: string; revision?: number },
+        options?: QueueSendOptions,
+      ) {
         pending.push({
           jobId: msg.jobId,
+          revision: msg.revision,
           deliverAt: now + (options?.delaySeconds ?? 0) * 1000,
         });
       },
     };
 
-    // Initial run moves job into uncertain / catalog_pending with one 15s wake
+    // Initial run moves job into uncertain / catalog_pending with one 15s wake carrying revision
     const firstPhase = await runCommunityJob(ports, jobs, sealed.jobId);
     assert.equal(firstPhase, "uncertain");
     assert.equal(pending.length, 1, "initial catalog_pending park should enqueue 1 wake");
+    assert.equal(typeof pending[0]!.revision, "number");
+    assert.equal(providerPolls, 1);
 
     const drainDue = async () => {
       while (true) {
         const idx = pending.findIndex((item) => item.deliverAt <= now);
         if (idx < 0) break;
         const [item] = pending.splice(idx, 1);
-        await runCommunityJob(ports, jobs, item!.jobId);
+        await runCommunityJob(ports, jobs, item!.jobId, item!.revision);
       }
     };
 
-    // Simulate three 60-second maintenance cron ticks while the 15s wake chain is active
-    for (let tick = 1; tick <= 3; tick++) {
+    // Simulate four 60-second maintenance cron ticks while the 15s wake chain is active.
+    // On tick 2, also inject both a simultaneous overlapping delivery AND a sequential
+    // duplicate delivery of the same wake message.
+    for (let tick = 1; tick <= 4; tick++) {
+      const pollsAtStart = providerPolls;
       for (let step = 0; step < 4; step++) {
         now += 15_000;
-        await drainDue();
+        if (tick === 2 && step === 0) {
+          const [orig] = pending.splice(0, 1);
+          assert.ok(orig);
+          const dup = { ...orig };
+          // Overlapping simultaneous delivery of the same wake
+          await Promise.all([
+            runCommunityJob(ports, jobs, orig.jobId, orig.revision),
+            runCommunityJob(ports, jobs, dup.jobId, dup.revision),
+          ]);
+          // Sequential duplicate arriving shortly after the winner already parked
+          await runCommunityJob(ports, jobs, dup.jobId, dup.revision);
+        } else {
+          await drainDue();
+        }
       }
       await recoverCommunityJobs(f.community.db, jobs, now);
       await drainDue();
@@ -323,35 +388,73 @@ test("catalog_pending wake chains do not multiply across scheduled ticks and rec
         1,
         `expected exactly 1 outstanding wake after cron tick ${tick}, got ${pending.length}`,
       );
+      assert.equal(
+        providerPolls - pollsAtStart,
+        4,
+        `expected exactly 4 effective polls (1 per 15s) during 60s tick ${tick}, got ${providerPolls - pollsAtStart}`,
+      );
     }
 
-    // A competing wake arriving while the job is actively leased dies without emitting a wake
-    const beforeLease = pending.length;
-    await f.community.db
-      .prepare("UPDATE publication_jobs SET phase='catalog_reserve', lease_token='held-by-other', lease_until=? WHERE job_id=?")
-      .bind(now + 180_000, sealed.jobId)
-      .run();
-    await runCommunityJob(ports, jobs, sealed.jobId);
-    assert.equal(
-      pending.length,
-      beforeLease,
-      "losing chain while lease is held must not enqueue a follow-up wake",
-    );
-
-    // Restore uncertain/catalog_pending with due_at in the past to simulate a lost queue message:
-    // the next scheduled tick must recover the job once.
-    pending.length = 0;
-    await f.community.db
-      .prepare("UPDATE publication_jobs SET phase='uncertain', error_code='catalog_pending', lease_token=NULL, lease_until=0, due_at=? WHERE job_id=?")
-      .bind(now + 45_000, sealed.jobId)
-      .run();
-    // Before grace window expires: cron emits nothing
+    // Simulate a lost/dropped queue wake (or crash before send):
+    const droppedWake = pending.splice(0, 1)[0]!;
+    assert.equal(pending.length, 0);
+    // Before grace window expires (30s): cron emits nothing
     await recoverCommunityJobs(f.community.db, jobs, now + 30_000);
     assert.equal(pending.length, 0);
-    // Past grace window: cron recovers the dropped chain once
+    // Past grace window (60s): cron recovers the dropped chain once
     now += 60_000;
     await recoverCommunityJobs(f.community.db, jobs, now);
     assert.equal(pending.length, 1);
+    const pollsBeforeRecovery = providerPolls;
+    await drainDue();
+    assert.equal(providerPolls, pollsBeforeRecovery + 1);
+    assert.equal(pending.length, 1);
+
+    // Late arrival of the earlier dropped wake (stale revision) is a complete no-op
+    const pollsBeforeLate = providerPolls;
+    await runCommunityJob(ports, jobs, droppedWake.jobId, droppedWake.revision);
+    assert.equal(providerPolls, pollsBeforeLate, "stale dropped wake must not poll provider");
+    assert.equal(pending.length, 1, "stale dropped wake must not enqueue a second chain");
+
+    // Simulate queue send failure: due_at is released immediately so cron recovers next tick
+    const nextWake = pending.splice(0, 1)[0]!;
+    now = nextWake.deliverAt;
+    await assert.rejects(
+      runCommunityJob(
+        ports,
+        {
+          async send() {
+            throw new Error("simulated_queue_outage");
+          },
+        },
+        nextWake.jobId,
+        nextWake.revision,
+      ),
+      /simulated_queue_outage/,
+    );
+    await recoverCommunityJobs(f.community.db, jobs, now);
+    assert.equal(pending.length, 1, "failed wake send must leave job immediately recoverable by cron");
+
+    // Eventual ready: once recognition returns a signed ready receipt, the next
+    // wake reconciles once, advances into pin_audio, and hands off immediately (0s delay).
+    recognitionReady = true;
+    readyJobId = sealed.jobId;
+    const readyWake = pending.splice(0, 1)[0]!;
+    const pollsBeforeReady = providerPolls;
+    const readyPhase = await runCommunityJob(
+      ports,
+      jobs,
+      readyWake.jobId,
+      readyWake.revision,
+    );
+    assert.equal(readyPhase, "pin_audio");
+    assert.equal(
+      providerPolls,
+      pollsBeforeReady + 2,
+      "ready wake reconciles and validates once with recognition before advancing",
+    );
+    assert.equal(pending.length, 1, "phase advance schedules 1 immediate handoff wake");
+    assert.equal(pending[0]!.deliverAt, now, "phase advance handoff delay must be 0s");
   } finally {
     await f.dispose();
   }

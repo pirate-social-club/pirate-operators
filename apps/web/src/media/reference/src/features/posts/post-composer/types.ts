@@ -437,6 +437,11 @@ interface PostComposerSubmitState {
   progress?: SubmitProgress | null;
 }
 
+export interface SongUploadProgress {
+  readonly completedFiles: number;
+  readonly totalFiles: number;
+}
+
 export interface SongFlowRuntime {
   readonly personaId?: string;
   readonly prepare: () => Promise<boolean>;
@@ -450,7 +455,7 @@ export interface SongFlowRuntime {
   readonly retained: boolean;
   readonly locked: boolean;
   readonly uploading?: boolean;
-  readonly uploadProgress?: number | null;
+  readonly uploadProgress?: SongUploadProgress | null;
   readonly onStopUpload?: () => void;
 }
 

@@ -27,6 +27,7 @@ import {
   type CommunitySongDraft,
   type SongReleaseInput,
 } from "./community-song-controller.ts";
+import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
 
@@ -88,10 +89,8 @@ export function createCommunityComposerRuntime(
     >(null, { ownedWrite: true });
     const [busy, setBusy] = createSignal(false, { ownedWrite: true });
     const [uploading, setUploading] = createSignal(false, { ownedWrite: true });
-    const [uploadProgress, setUploadProgress] = createSignal<number | null>(
-      null,
-      { ownedWrite: true },
-    );
+    const [uploadProgress, setUploadProgress] =
+      createSignal<SongUploadProgress | null>(null, { ownedWrite: true });
     const [error, setError] = createSignal<string | null>(null, {
       ownedWrite: true,
     });
@@ -387,7 +386,7 @@ export function createCommunityComposerRuntime(
       prepare: (input: SongReleaseInput) =>
         run(async () => {
           setUploading(true);
-          setUploadProgress(5);
+          setUploadProgress(null);
           try {
             return await requireController().prepare(input);
           } finally {
