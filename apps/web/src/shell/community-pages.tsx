@@ -1,4 +1,4 @@
-import { fragmentNavigationHref } from "./routing.ts";
+import { danceRoute, fragmentNavigationHref } from "./routing.ts";
 import { For, lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
@@ -127,8 +127,19 @@ export function CommunityPages(props: CommunityPagesProps) {
           currentUrl: new URL(location.href),
           study: props.study,
           karaoke: props.karaoke !== false,
+          danceHref: props.integrations?.danceNavigation?.postHref,
         })
       : null;
+  const navigateFromSongs = (href: string) => {
+    if (
+      props.integrations?.danceNavigation &&
+      danceRoute(new URL(href, location.href)).kind === "dance"
+    ) {
+      props.integrations.danceNavigation.open(href);
+      return;
+    }
+    props.onLearningLink(href);
+  };
   const goBack = () => (props.onBack ? props.onBack() : back());
   const detailActivities = (songId: string): SongDetailActivity[] => [
     ...(props.study
@@ -252,7 +263,7 @@ export function CommunityPages(props: CommunityPagesProps) {
             <YourSongsPage
               songs={[]}
               state={props.error ? "unavailable" : "loading"}
-              navigate={props.onLearningLink}
+              navigate={navigateFromSongs}
               onRetry={props.onRefresh}
             />
           }
@@ -263,7 +274,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               state={props.session ? collection().state : "signed-out"}
               trending={collection().remaining}
               trendingState="ready"
-              navigate={props.onLearningLink}
+              navigate={navigateFromSongs}
               onSignIn={props.onSignIn}
               onRetry={props.onRefresh}
             />

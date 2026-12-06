@@ -681,6 +681,11 @@ test("Study opens from Your songs with bare chrome, and resumes the same lesson 
   const state = await serveStudy(page);
   const studyOrigin = new URL(state.url).origin;
   await page.goto(studyOrigin + "/#/songs");
+  await page
+    .getByRole("list", { name: "Songs to learn", exact: true })
+    .getByRole("button")
+    .first()
+    .click();
   await page.getByRole("button", { name: "Study", exact: true }).click();
   await readyStudy(page);
   const lessonId = new URL(page.url()).searchParams.get("lesson");
@@ -738,6 +743,11 @@ test("Karaoke retains its song route across reload and reads server attempt stat
     route.fulfill({ status: 302, headers: { location: "/fixture-song.wav" } }),
   );
   await page.goto(origin + "/#/songs");
+  await page
+    .getByRole("list", { name: "Songs to learn", exact: true })
+    .getByRole("button")
+    .first()
+    .click();
   await page.getByRole("button", { name: "Karaoke", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Start karaoke", exact: true }),

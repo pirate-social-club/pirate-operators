@@ -280,7 +280,7 @@ export function CommunityAppShell(props: {
                       </IconButton>
                     }
                     mobileCenterContent={
-                      <Show when={policy().mobileTitle}>
+                      <Show when={policy().mobileTitle && props.view !== "songs"}>
                         <Type as="span" variant="h4">
                           {policy().mobileTitle}
                         </Type>

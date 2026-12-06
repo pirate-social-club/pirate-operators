@@ -129,6 +129,7 @@ export function songLibrary(input: {
   currentUrl: URL;
   study: boolean;
   karaoke?: boolean;
+  danceHref?: (postId: string) => string;
 }): {
   state: "ready" | "not-yet-available";
   active: LibrarySong[];
@@ -160,10 +161,12 @@ export function songLibrary(input: {
     karaokePath: karaokeEnabled
       ? activityUrl(input.currentUrl, "sing", song.manifest.postId).href
       : undefined,
+    dancePath: input.danceHref?.(song.manifest.postId),
     currentStreak: valid ? rows.get(song.manifest.postId) : undefined,
     activities: [
       ...(input.study ? (["study"] as const) : []),
       ...(karaokeEnabled ? (["karaoke"] as const) : []),
+      ...(input.danceHref ? (["dance"] as const) : []),
     ],
   }));
   return {

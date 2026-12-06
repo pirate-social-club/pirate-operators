@@ -45,6 +45,8 @@ export {
   IconBroadcast,
   IconCalendarBlank,
   IconCaretLeft,
+  IconCaretRight,
+  IconChatCircleDots,
   IconCheck,
   IconCheckCircle,
   IconClock,
