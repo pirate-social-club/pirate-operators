@@ -10,13 +10,15 @@ import { catalogVerification, verificationFromReceipt } from "../packages/recogn
 import { originalIdentification } from "../packages/recognition/original-identification.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { recognitionEffectBudget } from "../packages/recognition/effect-budget.ts";
+import { recognitionAuthority } from "../packages/recognition/authorization.ts";
 import { recognitionProfile, type AcceptedIntent, type RecognitionProfile } from "../packages/recognition/intent.ts";
+import type { ReservationAttempt } from "./shared-recognition-reservations.ts";
 import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recognition/canonical-intent.ts";
 import { canonicalCommunity, type CanonicalAttemptObserver, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
-import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
+import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionReservationTimingSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import { atStage } from "../packages/moderation/failure-stage.ts";
 
 export type RecognitionWake={kind:'reservation';reservationId:string}|{kind:'recording';recordingId:string};
@@ -41,6 +43,10 @@ export interface SharedRecognitionRuntimeInputs {
   diagnostics?:RecognitionFailureSink;
   /** Allowlisted enrollment timing events; defaults to one JSON line on console.info. */
   timingDiagnostics?:RecognitionTimingSink;
+  /** Allowlisted reservation HTTP timing events; defaults to one JSON line on console.info. */
+  reservationTimingDiagnostics?:RecognitionReservationTimingSink;
+  /** Optional reservation HTTP soft deadline budget override (defaults to 24000ms). */
+  reservationRequestBudgetMs?:number;
   /** Optional enrollment claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
   enrollmentLeaseMs?:number;
   journal:{epoch:string;restoreAnchorSha256:string};
@@ -153,6 +159,57 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       },
     };
   };
+  const beginReservationAttempt=async(communityId:string,observer?:CanonicalAttemptObserver):Promise<ReservationAttempt|null>=>{
+    await installation();
+    const openingEntry=inputs.communities.get(communityId);
+    if(!openingEntry) return null;
+    const base=community(communityId);
+    const attempt=base.beginAttempt?await base.beginAttempt(observer):null;
+    const ports=attempt?attempt.community:base;
+    const config=attempt?attempt.config:await base.currentConfiguration();
+    insist(config.communityId===communityId&&canonical(config.policies.recognition)===canonical(profile),'recognition_profile_changed',403);
+    const authority=recognitionAuthority({
+      namespace:profile.namespace,profileSha256:profile.sha256,communityId,communityOrigin:config.app.origin,
+      publisher:config.publisher,configurationRevision:config.configurationRevision,enabled:true,
+    });
+    const attemptOwnerWindows=new Map<string,RecognitionWindow>();
+    const verifyIntent=async(jobId:string)=>{
+      const s=await ports.read(jobId);
+      // Keyed by the owner record's content hash, so the dates cannot differ between reads.
+      attemptOwnerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);
+      ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);
+      return s.intent;
+    };
+    const attemptOriginal=originalIdentification({
+      credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,now,sample:sampleFrom(ports),
+      authorize:async(p,id)=>{const host=await ports.authorize(p,id),
+        grant=inputs.grants.get(p.communityId),owner=attemptOwnerWindows.get(p.ownerAuthorizationSha256)??ownerWindows.get(p.ownerAuthorizationSha256);
+        insist(grant,"recognition_grant_window_unavailable",503);insist(owner,"recognition_owner_window_unavailable",503);
+        return {validFrom:Math.max(host.validFrom,grant.validFrom,owner.validFrom),expiresAt:Math.min(host.expiresAt,grant.expiresAt,owner.expiresAt)};},
+      recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;},
+    });
+    // Preserves loadAuthority in the stack trace for authority-recheck hooks.
+    const loadAuthorityRecheck=async()=>{
+      await installation();
+      const currentEntry=inputs.communities.get(communityId);
+      insist(currentEntry&&currentEntry===openingEntry,'recognition_pairing_changed',403);
+      const freshConfig=attempt?await attempt.verifyFreshAuthority():await base.currentConfiguration();
+      insist(freshConfig.communityId===communityId&&canonical(freshConfig.policies.recognition)===canonical(profile),'recognition_profile_changed',403);
+      const freshAuthority=recognitionAuthority({
+        namespace:profile.namespace,profileSha256:profile.sha256,communityId,communityOrigin:freshConfig.app.origin,
+        publisher:freshConfig.publisher,configurationRevision:freshConfig.configurationRevision,enabled:true,
+      });
+      insist(canonical(freshAuthority)===canonical(authority),'recognition_pairing_changed',403);
+    };
+    return {
+      authority,
+      verifyIntent,
+      verifyPosting:(p,posting)=>ports.posting(p,posting),
+      verifyPublication:(p,posting)=>ports.publication(p,posting),
+      original:attemptOriginal,
+      verifyFreshAuthority:loadAuthorityRecheck,
+    };
+  };
   const wakeRecording=async(recordingId:string)=>{await inputs.queue.send({kind:'recording',recordingId});};
   const service=sharedRecognitionService({db:inputs.db,namespace:profile.namespace,profileSha256:profile.sha256,origin:profile.origin,
     statusSigner:inputs.signer,now,loadAuthority,
@@ -168,7 +225,8 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       authorizeUpload:async p=>inside(await ownerAndGrant(p)),
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
       authorizeEffect:authorizeEffectWith(community)},
-    reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,diagnostics:inputs.diagnostics,
+    reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,beginAttempt:beginReservationAttempt,diagnostics:inputs.diagnostics,
+      timingDiagnostics:inputs.reservationTimingDiagnostics,requestBudgetMs:inputs.reservationRequestBudgetMs,
       verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);
         // Keyed by the owner record's content hash, so the dates cannot differ between reads.
         ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);return s.intent;},

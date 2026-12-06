@@ -69,6 +69,32 @@ export type RecognitionTimingSink = (
   event: RecognitionEnrollmentTimingEvent,
 ) => void;
 
+export interface RecognitionReservationTimingEvent {
+  event: "recognition_reservation_timing";
+  action: RecognitionAction;
+  reservationId?: string;
+  outcome: "ok" | "error";
+  status: number;
+  elapsedMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: {
+    authMs: number;
+    intentMs: number;
+    verifyMs: number;
+    preWriteMs: number;
+    writeMs: number;
+    signMs: number;
+    fenceMs: number;
+  };
+  code?: string;
+}
+export type RecognitionReservationTimingSink = (
+  event: RecognitionReservationTimingEvent,
+) => void;
+
 interface FailureContext { stage?: RecognitionFailureStage; reservationId?: string; operationId?: string }
 const contexts = new WeakMap<object, FailureContext>();
 /** Attach the caller's coarse stage and identifiers to a thrown error without
@@ -193,5 +219,58 @@ export function reportRecognitionTiming(
     (sink ?? logRecognitionTiming)(event());
   } catch {
     // A failing sink must not turn an attempt into a failure.
+  }
+}
+
+export function recognitionReservationTimingEvent(input: {
+  action: RecognitionAction;
+  reservationId?: string;
+  outcome: "ok" | "error";
+  status: number;
+  elapsedMs: number;
+  configReads: number;
+  configReadMs: number;
+  hostCalls: number;
+  hostCallMs: number;
+  stages: RecognitionReservationTimingEvent["stages"];
+  error?: unknown;
+}): RecognitionReservationTimingEvent {
+  const event: RecognitionReservationTimingEvent = {
+    event: "recognition_reservation_timing",
+    action: actions.has(input.action) ? input.action : "intent_status",
+    outcome: input.outcome === "ok" ? "ok" : "error",
+    status: Number.isInteger(input.status) && input.status >= 100 && input.status <= 599 ? input.status : 503,
+    elapsedMs: clampDuration(input.elapsedMs),
+    configReads: clampCount(input.configReads),
+    configReadMs: clampDuration(input.configReadMs),
+    hostCalls: clampCount(input.hostCalls),
+    hostCallMs: clampDuration(input.hostCallMs),
+    stages: {
+      authMs: clampDuration(input.stages.authMs),
+      intentMs: clampDuration(input.stages.intentMs),
+      verifyMs: clampDuration(input.stages.verifyMs),
+      preWriteMs: clampDuration(input.stages.preWriteMs),
+      writeMs: clampDuration(input.stages.writeMs),
+      signMs: clampDuration(input.stages.signMs),
+      fenceMs: clampDuration(input.stages.fenceMs),
+    },
+  };
+  if (input.reservationId && ID.test(input.reservationId)) event.reservationId = input.reservationId;
+  if (input.error !== undefined) event.code = recognitionFailureCode(input.error);
+  return event;
+}
+
+export const logRecognitionReservationTiming: RecognitionReservationTimingSink = (event) => {
+  console.info(JSON.stringify(event));
+};
+
+export function reportRecognitionReservationTiming(
+  sink: RecognitionReservationTimingSink | undefined,
+  event: () => RecognitionReservationTimingEvent,
+) {
+  try {
+    (sink ?? logRecognitionReservationTiming)(event());
+  } catch {
+    // A failing sink must not turn a request into a failure.
   }
 }

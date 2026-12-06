@@ -64,6 +64,10 @@ export const publicGateways = [
   "https://gateway.pinata.cloud",
   "https://ipfs.filebase.io",
 ] as const;
+/** Cap non-final public gateways so a stalled/rate-limited primary gateway
+ * falls back promptly to Filebase while preserving full CID+SHA-256 checks. */
+export const PRIMARY_GATEWAY_TIMEOUT_MS = 2_000;
+export const FINAL_GATEWAY_TIMEOUT_MS = 30_000;
 const rpcOrigin = "https://rpc.filebase.io";
 
 /** Fixed UnixFS importer settings are part of the captured operation request.
@@ -155,11 +159,16 @@ export async function fetchPublicIpfs(
       // Corrupt, missing or unavailable cached content is never readiness proof.
     }
   }
-  for (const gateway of publicGateways) {
+  for (let index = 0; index < publicGateways.length; index++) {
+    const gateway = publicGateways[index]!;
+    const timeoutMs =
+      index < publicGateways.length - 1
+        ? PRIMARY_GATEWAY_TIMEOUT_MS
+        : FINAL_GATEWAY_TIMEOUT_MS;
     try {
       const response = await send(
         new Request(`${gateway}/ipfs/${cid}`, {
-          signal: AbortSignal.timeout(30000),
+          signal: AbortSignal.timeout(timeoutMs),
           redirect: "manual",
           headers: { "cache-control": "no-cache" },
         }),

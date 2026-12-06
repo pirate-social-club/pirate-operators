@@ -16,13 +16,14 @@ import type { CanonicalCommunity } from "../packages/recognition/canonical-commu
 import type { RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { ProviderDeadlineTimer, ProviderTransport } from "../packages/moderation/provider-http.ts";
-import type { RecognitionFailureEvent, RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
+import type { RecognitionFailureEvent, RecognitionReservationTimingSink, RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 
 export const recognitionOwner=privateKeyToAccount(`0x${"51".repeat(32)}`),otherOwner=privateKeyToAccount(`0x${"52".repeat(32)}`),
   reservationSigner=privateKeyToAccount(`0x${"73".repeat(32)}`);
 /** providerTimer and wrapProvider are explicit simulations of the deadline clock and provider network. */
 export async function reservationFixture(options:{secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
   providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;timingDiagnostics?:RecognitionTimingSink;
+  reservationTimingDiagnostics?:RecognitionReservationTimingSink;reservationRequestBudgetMs?:number;
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
   /** The recognition service's clock in milliseconds; the communities keep real time. */
   serviceNow?:()=>number}={}) {
@@ -112,7 +113,8 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
   const build=()=>{
     return sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities:liveCommunities,grants,now:options.serviceNow,
     quotas:{service:100,community:60},journal,queue:{send:async message=>{wakes.push(message);}},providerTransport:options.wrapProvider?.(provider)??provider,
-    providerTimer:options.providerTimer,diagnostics:options.diagnostics,timingDiagnostics:options.timingDiagnostics,enrollmentLeaseMs:options.enrollmentLeaseMs,
+    providerTimer:options.providerTimer,diagnostics:options.diagnostics,timingDiagnostics:options.timingDiagnostics,
+    reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,enrollmentLeaseMs:options.enrollmentLeaseMs,
     cancellation:async(ports,p)=>{
       const operation=await ports.db.withSession('first-primary').prepare("SELECT operation_id FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL").bind(p.jobId).first();
       assert.equal(operation,null,'no signed posting may remain cancellable');return hashJson({cancelled:p.jobId,input:p.inputHash});

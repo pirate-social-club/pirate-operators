@@ -137,6 +137,7 @@ export async function openInstalledCommunityStorage(
             parseWeb2ProfileDocument(d.directoryProfile),
             chain,
             chain.send,
+            chain.cache,
           );
           insist(
             view.eligibility.status === "available",

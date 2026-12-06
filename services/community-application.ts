@@ -471,8 +471,17 @@ async function communityFetchBusiness(
       const local = url.pathname === communityPinSourcePath;
       insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);
       insist(web2, "not_found", 404);
-      const config = await configuration(true), runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, () => configuration(true), deployment);
+      const config = await configuration(true);
+      let reusedOpening = false;
+      const canonicalConfiguration = () => {
+        if (!reusedOpening) {
+          reusedOpening = true;
+          return Promise.resolve(config);
+        }
+        return configuration(true);
+      };
+      const runtime = ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, canonicalConfiguration, deployment);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
       return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed");
     }

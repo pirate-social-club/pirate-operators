@@ -432,6 +432,9 @@ export interface CommunityIngressInstallationProbe
 
 /** A real application response over verified upstream TLS, not a readiness flag. */
 class ApplicationBootPending extends Error {}
+/** Distinct healthy catch-up response from GET /api/public/community on an
+ * empty or lagging SQLite public posts index. */
+class PublicIndexCatchingUp extends ApplicationBootPending {}
 
 export interface CommunityIngressAttemptObservation {
   tlsEstablished: boolean;
@@ -449,10 +452,11 @@ export interface CommunityIngressWaitObservation {
     connectionReset: number;
     pipe: number;
     applicationBootPending: number;
+    publicIndexCatchingUp: number;
     silentUpstream: number;
   };
   last?: {
-    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "silent_upstream" | "nonretryable";
+    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "public_index_catching_up" | "silent_upstream" | "nonretryable";
     errorName?: string;
     errorCode?: string;
     tlsEstablished: boolean;
@@ -463,6 +467,14 @@ export interface CommunityIngressWaitObservation {
 
 export interface CommunityIngressWaitDiagnostic {
   observe?: (observation: CommunityIngressWaitObservation) => void;
+  /** Test-only bounded wait override; production callers omit this and use
+   * the exported constants directly. */
+  waitBudget?: {
+    startupWaitMs?: number;
+    catchUpWaitMs?: number;
+    probeTimeoutMs?: number;
+    catchUpProbeTimeoutMs?: number;
+  };
 }
 
 function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObservation) {
@@ -471,12 +483,19 @@ function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObs
   if (code === "ECONNRESET") return "connection_reset" as const;
   if (code === "EPIPE") return "pipe" as const;
   if (attempt.socketTimeoutObserved && attempt.httpStatus === null) return "silent_upstream" as const;
+  if (error instanceof PublicIndexCatchingUp) return "public_index_catching_up" as const;
   if (error instanceof ApplicationBootPending) return "application_boot_pending" as const;
   if (attempt.httpStatus === null && attempt.tlsEstablished) return "silent_upstream" as const;
   return error === undefined ? "ready" as const : "nonretryable" as const;
 }
 
 export const REGISTERED_INGRESS_WAIT_MS = 60_000;
+/** Bounded ceiling for a registered community actively answering verified TLS
+ * 503 {"error":"public_index_catching_up"} while catching up an empty/lagging
+ * public posts index (observed ~75 s for 1.53M MegaETH blocks). Failed startup
+ * without catch-up remains capped at REGISTERED_INGRESS_WAIT_MS (60 s). */
+export const REGISTERED_INDEX_CATCHUP_WAIT_MS = 180_000;
+export const REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS = 15_000;
 export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
 /** Per-request idle socket limit for /api/capabilities. Exceeds the managed
  * /health call timeout (15s) so a slow successful capability check is never
@@ -496,17 +515,47 @@ export async function waitForCommunityIngress(
   diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
   // The first installation must finish native initialization before it can
-  // answer a fresh publisher challenge. Registered starts use the shorter wait.
-  const started = Date.now(),
-    signal = AbortSignal.timeout(
-      installation ? INSTALLATION_INGRESS_WAIT_MS : REGISTERED_INGRESS_WAIT_MS,
-    );
+  // answer a fresh publisher challenge. Registered starts keep the 60 s base
+  // ceiling for startup failures and extend up to REGISTERED_INDEX_CATCHUP_WAIT_MS
+  // only while upstream actively answers verified 503 public_index_catching_up.
+  const started = Date.now();
+  const startupWaitMs =
+    diagnostic.waitBudget?.startupWaitMs ??
+    (installation ? INSTALLATION_INGRESS_WAIT_MS : REGISTERED_INGRESS_WAIT_MS);
+  const catchUpWaitMs = installation
+    ? startupWaitMs
+    : Math.max(
+        startupWaitMs,
+        diagnostic.waitBudget?.catchUpWaitMs ?? REGISTERED_INDEX_CATCHUP_WAIT_MS,
+      );
+  const probeTimeoutMs = diagnostic.waitBudget?.probeTimeoutMs ?? 5_000;
+  const catchUpProbeTimeoutMs =
+    diagnostic.waitBudget?.catchUpProbeTimeoutMs ??
+    REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS;
+  let seenIndexCatchUp = false;
+  let nonCatchUpStartedAt: number | null = null;
+  const effectiveDeadline = () => {
+    if (installation || !seenIndexCatchUp) return started + startupWaitMs;
+    const ceiling = started + catchUpWaitMs;
+    return nonCatchUpStartedAt === null
+      ? ceiling
+      : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs);
+  };
+  const timeoutError = () =>
+    new DOMException("The operation was aborted due to timeout", "TimeoutError");
   const observation: CommunityIngressWaitObservation = {
     schema: "pirate.community-ingress-wait-observation/1",
     attempts: 0,
     elapsedMs: 0,
     outcome: "error",
-    retryable: { connectionRefused: 0, connectionReset: 0, pipe: 0, applicationBootPending: 0, silentUpstream: 0 },
+    retryable: {
+      connectionRefused: 0,
+      connectionReset: 0,
+      pipe: 0,
+      applicationBootPending: 0,
+      publicIndexCatchingUp: 0,
+      silentUpstream: 0,
+    },
   };
   let finished = false;
   const finish = (outcome: CommunityIngressWaitObservation["outcome"]) => {
@@ -516,24 +565,50 @@ export async function waitForCommunityIngress(
     observation.elapsedMs = Date.now() - started;
     diagnostic.observe?.(structuredClone(observation));
   };
-  const aborted = () => {
-    try { signal.throwIfAborted(); return false; } catch { return true; }
-  };
+  const remainingMs = () => effectiveDeadline() - Date.now();
   for (;;) {
-    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
-    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
-    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    if (remainingMs() <= 0) {
+      finish("deadline_exceeded");
+      throw timeoutError();
+    }
+    try {
+      await assertCurrent();
+    } catch (error) {
+      finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+      throw error;
+    }
+    const attemptRemaining = remainingMs();
+    if (attemptRemaining <= 0) {
+      finish("deadline_exceeded");
+      throw timeoutError();
+    }
+    const attemptSignal = AbortSignal.timeout(attemptRemaining);
     const attempt: CommunityIngressAttemptObservation = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false };
     observation.attempts++;
     try {
-      await inspectCommunityIngress(ingress, expectedCommunityId, false, signal, installation, attempt);
+      await inspectCommunityIngress(
+        ingress,
+        expectedCommunityId,
+        false,
+        attemptSignal,
+        installation,
+        attempt,
+        !installation && seenIndexCatchUp ? catchUpProbeTimeoutMs : probeTimeoutMs,
+      );
     } catch (error) {
       const cls = ingressAttemptClass(error, attempt);
       if (cls === "connection_refused") observation.retryable.connectionRefused++;
       else if (cls === "connection_reset") observation.retryable.connectionReset++;
       else if (cls === "pipe") observation.retryable.pipe++;
-      else if (cls === "application_boot_pending") observation.retryable.applicationBootPending++;
+      else if (cls === "public_index_catching_up") {
+        observation.retryable.publicIndexCatchingUp++;
+        seenIndexCatchUp = true;
+        nonCatchUpStartedAt = null;
+      } else if (cls === "application_boot_pending") observation.retryable.applicationBootPending++;
       else if (cls === "silent_upstream") observation.retryable.silentUpstream++;
+      if (seenIndexCatchUp && cls !== "public_index_catching_up" && nonCatchUpStartedAt === null) {
+        nonCatchUpStartedAt = Date.now();
+      }
       observation.last = {
         class: cls,
         errorName: error instanceof Error ? error.name : undefined,
@@ -545,15 +620,35 @@ export async function waitForCommunityIngress(
       const notListening = error instanceof Error && "code" in error &&
         ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
       if (!(error instanceof ApplicationBootPending) && !notListening) {
-        finish(aborted() ? "deadline_exceeded" : "error");
+        finish(attemptSignal.aborted || remainingMs() <= 0 ? "deadline_exceeded" : "error");
         throw error;
       }
-      try { await delay(250, undefined, { signal }); } catch (delayError) { finish("deadline_exceeded"); throw delayError; }
+      const delayRemaining = remainingMs();
+      if (delayRemaining <= 0) {
+        finish("deadline_exceeded");
+        throw timeoutError();
+      }
+      try {
+        await delay(Math.min(250, delayRemaining), undefined, {
+          signal: AbortSignal.timeout(delayRemaining),
+        });
+      } catch (delayError) {
+        finish("deadline_exceeded");
+        throw delayError;
+      }
       continue;
     }
     observation.last = { class: "ready", tlsEstablished: attempt.tlsEstablished, httpStatus: attempt.httpStatus, socketTimeoutObserved: attempt.socketTimeoutObserved };
-    try { await assertCurrent(); } catch (error) { finish(aborted() ? "deadline_exceeded" : "error"); throw error; }
-    if (aborted()) { finish("deadline_exceeded"); signal.throwIfAborted(); }
+    try {
+      await assertCurrent();
+    } catch (error) {
+      finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+      throw error;
+    }
+    if (remainingMs() <= 0) {
+      finish("deadline_exceeded");
+      throw timeoutError();
+    }
     finish("ready");
     return observation;
   }
@@ -566,6 +661,7 @@ export async function inspectCommunityIngress(
   signal?: AbortSignal,
   installation?: CommunityIngressInstallationProbe,
   attemptObservation?: CommunityIngressAttemptObservation,
+  requestTimeoutMs = 5000,
 ) {
   if (attemptObservation) {
     attemptObservation.tlsEstablished = false;
@@ -604,7 +700,7 @@ export async function inspectCommunityIngress(
         method: "GET",
         path,
         headers: { Host: new URL(ingress.origin).host },
-        timeout: 5000,
+        timeout: requestTimeoutMs,
         signal,
       },
       (res) => {
@@ -621,7 +717,25 @@ export async function inspectCommunityIngress(
         res.once("error", reject);
         res.once("end", () => {
           void (async () => {
-            if (res.statusCode === 503) throw new ApplicationBootPending("application_boot_pending");
+            if (res.statusCode === 503) {
+              if (!installation) {
+                try {
+                  const parsed = JSON.parse(body) as unknown;
+                  if (
+                    parsed &&
+                    typeof parsed === "object" &&
+                    !Array.isArray(parsed) &&
+                    Object.keys(parsed).length === 1 &&
+                    (parsed as { error?: unknown }).error === "public_index_catching_up"
+                  ) {
+                    throw new PublicIndexCatchingUp("public_index_catching_up");
+                  }
+                } catch (err) {
+                  if (err instanceof PublicIndexCatchingUp) throw err;
+                }
+              }
+              throw new ApplicationBootPending("application_boot_pending");
+            }
             assert(res.statusCode === 200, "application_readback_unavailable");
             const actual: unknown = JSON.parse(body);
             if (!installation) {

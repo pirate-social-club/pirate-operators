@@ -7,14 +7,30 @@ import { ReservationStore, type ReservationSnapshot } from "../packages/recognit
 import { signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
 import { originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
-import { noteRecognitionFailure, recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionFailureStage } from "../packages/recognition/failure-diagnostics.ts";
+import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
+import type { CanonicalAttemptObserver } from "../packages/recognition/canonical-community.ts";
 
+export const RESERVATION_REQUEST_BUDGET_MS = 24_000;
+export const RESERVATION_HEAVY_WRITE_BUDGET_MS = 20_000;
+
+export interface ReservationAttempt {
+  readonly authority:RecognitionAuthority;
+  verifyIntent(jobId:string):Promise<AcceptedIntent>;
+  verifyPosting(intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
+  verifyPublication(intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
+  /** Full uncached authority recheck (installation, admission, pinned chain
+   * configuration and profile) verifying authority matches opening state. */
+  verifyFreshAuthority():Promise<void>;
+  /** Optional attempt-scoped original identification runner for queue execution. */
+  original?:OriginalIdentification;
+}
 /** Canonical private read ports; never deserialize facts asserted by a publisher.
  * verifyPublication must observe the actual successful receipt and exact post.
  * recover is retained journal access only, never a second paid identification. */
 export interface SharedReservationPorts {
   db:D1Database; profile:RecognitionProfile; signer:PrivateKeyAccount;
   loadAuthority(communityId:string):Promise<RecognitionAuthority|null>;
+  beginAttempt?(communityId:string,observer?:CanonicalAttemptObserver):Promise<ReservationAttempt|null>;
   verifyIntent(authority:RecognitionAuthority,jobId:string):Promise<AcceptedIntent>;
   verifyPosting(authority:RecognitionAuthority,intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
   verifyPublication(authority:RecognitionAuthority,intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
@@ -24,8 +40,12 @@ export interface SharedReservationPorts {
   wake(reservationId:string):Promise<void>;
   wakeRecording(recordingId:string):Promise<void>;
   now?:()=>number;
+  /** Soft request deadline checked before external awaits prior to D1 writes. */
+  requestBudgetMs?:number;
   /** Allowlisted failure events; defaults to one JSON line on console.error. */
   diagnostics?:RecognitionFailureSink;
+  /** Allowlisted per-request timing events; defaults to one JSON line on console.info. */
+  timingDiagnostics?:RecognitionReservationTimingSink;
 }
 export const reservationActions:ReadonlyMap<string,RecognitionAction>=new Map<string,RecognitionAction>([
   ["/v1/reservations", "intent_reserve"],
@@ -39,10 +59,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     store=()=>new ReservationStore(ports.db,profile.namespace);
   insist(ports.signer.address.toLowerCase()===profile.signer,"recognition_signing_pin_mismatch",503);
   integer(ports.quotas.service,1,1000000);integer(ports.quotas.community,1,1000000);
-  const authority=async(id:string)=>{
-    const loaded=await ports.loadAuthority(id),a=loaded?recognitionAuthority(loaded):null;
+  const validateAuthority=(loaded:RecognitionAuthority|null)=>{
+    const a=loaded?recognitionAuthority(loaded):null;
     insist(a?.enabled&&a.namespace===profile.namespace&&a.profileSha256===profile.sha256,"recognition_pairing_changed",403);return a;
   };
+  const authority=async(id:string)=>validateAuthority(await ports.loadAuthority(id));
   const fresh=async(a:RecognitionAuthority,p:AcceptedIntent)=>{
     insist(canonical(await authority(a.communityId))===canonical(a),"recognition_pairing_changed",403);
     insist(canonical(acceptedIntent(await ports.verifyIntent(a,p.jobId)))===canonical(p),"recognition_intent_changed",403);
@@ -58,8 +79,20 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     const community=owned.community_id;
     const s=store(),r=await s.snapshot(id,community);
     insist(r,"recognition_reservation_not_found",404);
-    const a=await authority(community),p=acceptedIntent(JSON.parse(r.intent_json));
-    await fresh(a,p);
+    const p=acceptedIntent(JSON.parse(r.intent_json));
+    const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
+    const a=attempt?validateAuthority(attempt.authority):await authority(community);
+    const verifyIntentAndAuthority=async()=>{
+      if(attempt) {
+        insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+        await attempt.verifyFreshAuthority();
+      } else {
+        await fresh(a,p);
+      }
+    };
+    if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+    else await fresh(a,p);
+    let refreshedBeforeReady=false;
     if(r.state==='queued'||r.state==='identification_unknown') {
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
@@ -71,8 +104,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // leaves this reservation queued for the next run under the same
         // operation. After it, only a failure to arm the deadline (before the
         // transport call) releases the journal; anything else stays unknown.
-        await ports.original.identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt),async()=>{
-          await fresh(a,p);
+        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt),async()=>{
+          await verifyIntentAndAuthority();
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
         },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
@@ -80,19 +113,21 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       }
       stage='journal_recovery';
       if(call.state==='unknown') {
-        const recovered=await ports.original.recover(call.operation_id);
+        const recovered=await (attempt?.original??ports.original).recover(call.operation_id);
         if(recovered) await s.received(id,call.operation_id,recovered);
       }
       call=await s.call(id);
       if(!call?.receipt_json) return "catalog_pending";
       stage='disposition';
       const matched=await originalDisposition(new RecognitionStore(ports.db,profile.namespace,now),p,JSON.parse(call.receipt_json));
-      await fresh(a,p);
+      await verifyIntentAndAuthority();
+      refreshedBeforeReady=true;
       const enrolled=await s.disposition(p,call,matched);
       if(enrolled.recording_id) await ports.wakeRecording(enrolled.recording_id);
     }
     stage='ready_refresh';
-    await fresh(a,p);
+    if(attempt && refreshedBeforeReady) await attempt.verifyFreshAuthority();
+    else await verifyIntentAndAuthority();
     const current=await s.refreshReady(id,community);
     return current?.state==='ready'?"ready":"catalog_pending";
     } catch(error) {noteRecognitionFailure(error,{stage,reservationId:id,operationId});throw error;}
@@ -102,26 +137,78 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     async fetch(request:Request) {
       const reply=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store"}});
       const started=now();
-      let action:RecognitionAction|undefined,stage:RecognitionFailureStage='request_authorization',reservation:string|undefined;
+      let action:RecognitionAction|undefined,stage:RecognitionFailureStage='request_authorization',reservation:string|undefined,writeStarted=false;
+      let configReads=0,configReadMs=0,hostCalls=0,hostCallMs=0;
+      const stages={authMs:0,intentMs:0,verifyMs:0,preWriteMs:0,writeMs:0,signMs:0,fenceMs:0};
+      const observer:CanonicalAttemptObserver={
+        onConfigurationRead(durationMs) { configReads++; configReadMs+=Math.max(0,durationMs); },
+        onHostCall(_action,durationMs) { hostCalls++; hostCallMs+=Math.max(0,durationMs); },
+      };
+      const measure=async<T>(key:keyof typeof stages,fn:()=>Promise<T>):Promise<T>=>{
+        const t0=now();
+        try { return await fn(); }
+        finally { stages[key]+=Math.max(0,now()-t0); }
+      };
+      const checkBudget=()=>{
+        const budgetMs=ports.requestBudgetMs??(action==='intent_bind'||action==='intent_commit'?RESERVATION_HEAVY_WRITE_BUDGET_MS:RESERVATION_REQUEST_BUDGET_MS);
+        if(!writeStarted) insist(now()-started<budgetMs,"recognition_request_deadline_exceeded",503);
+      };
+      const emitTiming=(outcome:"ok"|"error",status:number,error?:unknown)=>{
+        if(!action) return;
+        reportRecognitionReservationTiming(ports.timingDiagnostics,()=>recognitionReservationTimingEvent({
+          action:action!,reservationId:reservation,outcome,status,elapsedMs:now()-started,
+          configReads,configReadMs,hostCalls,hostCallMs,stages,error,
+        }));
+      };
       try {
         const url=new URL(request.url);
         action = reservationActions.get(url.pathname);
         insist(url.origin===profile.origin&&!url.search&&request.method==='POST'&&action,"not_found",404);
-        const wire=await jsonBody(request,64*1024), wireHash=hashJson(wire),s=store(),
-          auth=await authorizeRecognitionRequest(ports.db.withSession('first-primary'),wire,action,profile.namespace,profile.sha256,profile.origin,ports.loadAuthority,()=>Math.floor(now()/1000)),
+        const wire=await jsonBody(request,64*1024), wireHash=hashJson(wire),s=store();
+        let attempt:ReservationAttempt|null=null;
+        const loadAttemptAuthority=async(communityId:string)=>{
+          checkBudget();
+          if(!ports.beginAttempt) return ports.loadAuthority(communityId);
+          const opened=await ports.beginAttempt(communityId,observer);
+          if(!opened) return null;
+          const validated=validateAuthority(opened.authority);
+          attempt=opened;
+          return validated;
+        };
+        const auth=await measure('authMs',()=>authorizeRecognitionRequest(ports.db.withSession('first-primary'),wire,action!,profile.namespace,profile.sha256,profile.origin,loadAttemptAuthority,()=>Math.floor(now()/1000))),
           a=auth.authority,body=auth.body;
+        const readIntent=(jobId:string)=>{checkBudget();return attempt?attempt.verifyIntent(jobId):ports.verifyIntent(a,jobId);};
+        const readPosting=(intent:AcceptedIntent,posting:unknown)=>{checkBudget();return attempt?attempt.verifyPosting(intent,posting):ports.verifyPosting(a,intent,posting);};
+        const readPublication=(intent:AcceptedIntent,posting:PostingBinding)=>{checkBudget();return attempt?attempt.verifyPublication(intent,posting):ports.verifyPublication(a,intent,posting);};
+        const verifyFreshAuthority=async()=>{
+          checkBudget();
+          if(attempt) await attempt.verifyFreshAuthority();
+          else insist(canonical(await authority(a.communityId))===canonical(a),"recognition_pairing_changed",403);
+        };
+        const verifyFreshIntentAndAuthority=async(p:AcceptedIntent)=>{
+          if(attempt) {
+            checkBudget();
+            insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+            checkBudget();
+            await attempt.verifyFreshAuthority();
+          } else {
+            checkBudget();
+            await fresh(a,p);
+          }
+        };
         exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[])]);
         stage='intent_read';
-        const p=acceptedIntent(await ports.verifyIntent(a,text(body.jobId,128)));
+        const p=acceptedIntent(await measure('intentMs',()=>readIntent(text(body.jobId,128))));
         insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&p.configurationRevision===a.configurationRevision&&
           p.namespace===profile.namespace&&p.profileSha256===profile.sha256,"recognition_intent_scope_mismatch",403);
-        stage='freshness';
-        await fresh(a,p);
         const id=reservationId(p);reservation=id;
-        let r:ReservationSnapshot|null;
+        let r:ReservationSnapshot|null, freshlyPromoted=false;
         if(action==='intent_reserve') {
+          stage='freshness';
+          await measure('preWriteMs',verifyFreshAuthority);
           stage='reservation_write';
-          r=await s.accept(p); await ports.wake(id);
+          writeStarted=true;
+          r=await measure('writeMs',async()=>{const accepted=await s.accept(p);await ports.wake(id);return accepted;});
         } else {stage='reservation_read';r=await s.snapshot(id,a.communityId);}
         if(action==='intent_status'&&!r) {
           // A joined snapshot can disappear while a reservation still exists.
@@ -138,37 +225,53 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             issuedAt,expiresAt:Math.min(issuedAt+60,auth.authorization.expiresAt),
           };
           stage='receipt_signing';
-          const receipt=await signReservation(ports.signer,payload);
+          const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));
           stage='receipt_fence';
-          await fresh(a,p);
-          insist(await absent()&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
+          await measure('fenceMs',async()=>{
+            await verifyFreshIntentAndAuthority(p);
+            insist(await absent()&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
+          });
+          emitTiming('ok',200);
           return reply({receipt});
         }
         insist(r?.intent_json===canonical(p),"recognition_reservation_conflict",409);
         if(action==='intent_bind'||action==='intent_commit') {
           stage='posting_verify';
-          const posting=await ports.verifyPosting(a,p,body.posting);
-          await fresh(a,p);
-          stage='reservation_write';
-          if(action==='intent_bind') r=await s.bind(id,a.communityId,posting);
-          else {
+          const posting=await measure('verifyMs',()=>readPosting(p,body.posting));
+          if(action==='intent_bind') {
+            stage='freshness';
+            await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+            stage='reservation_write';
+            writeStarted=true;
+            r=await measure('writeMs',()=>s.bind(id,a.communityId,posting));
+          } else {
             insist(r.posting_json===canonical(posting),"recognition_posting_binding_conflict",409);
             stage='publication_verify';
-            const publication=await ports.verifyPublication(a,p,posting);
-            await fresh(a,p);
+            const publication=await measure('verifyMs',()=>readPublication(p,posting));
+            stage='freshness';
+            await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
             stage='reservation_write';
             // Fresh primary read after receipt/authority awaits, before atomic promotion.
             const fence=await s.snapshot(id,a.communityId);
             insist(fence?.posting_json===canonical(posting)&&fence.recording_state==='ready'&&
               (fence.state==='committing'||fence.state==='committed'),"recognition_promotion_changed",409);
-            r=await s.promote(p,posting,publication);
+            freshlyPromoted=fence.state==='committing';
+            writeStarted=true;
+            r=await measure('writeMs',()=>s.promote(p,posting,publication));
           }
         } else if(action==='intent_cancel') {
           stage='cancellation_verify';
-          const evidence=await ports.verifyCancellation(a,p);await fresh(a,p);
-          stage='reservation_write';await s.cancel(p,evidence);
-          r=await s.snapshot(id,a.communityId);
-          if(r?.recording_id) await ports.wakeRecording(r.recording_id);
+          const evidence=await measure('verifyMs',()=>ports.verifyCancellation(a,p));
+          stage='freshness';
+          await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          stage='reservation_write';
+          writeStarted=true;
+          r=await measure('writeMs',async()=>{
+            await s.cancel(p,evidence);
+            const next=await s.snapshot(id,a.communityId);
+            if(next?.recording_id) await ports.wakeRecording(next.recording_id);
+            return next;
+          });
         } else {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
         insist(r,"recognition_reservation_not_found",404);
         const before=canonical(r),issuedAt=Math.floor(now()/1000),
@@ -178,20 +281,26 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             recordingId:r.recording_id,state:r.state,recordingState:r.recording_state,postingSha256:r.posting_json?hashJson(JSON.parse(r.posting_json)):null,
             publicationSha256:r.publication_json?hashJson(JSON.parse(r.publication_json)):null,issuedAt,expiresAt:Math.min(issuedAt+60,auth.authorization.expiresAt)};
         stage='receipt_signing';
-        const receipt=await signReservation(ports.signer,payload);
-        if(r.state==='committed') {
+        const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));
+        if(r.state==='committed' && !freshlyPromoted) {
           insist(r.posting_json&&r.publication_json,"recognition_chain_receipt_missing",409);
           stage='publication_verify';
-          const publication=await ports.verifyPublication(a,p,JSON.parse(r.posting_json));
+          const publication=await measure('fenceMs',()=>readPublication(p,JSON.parse(r.posting_json!)));
           insist(canonical(publication)===r.publication_json,"recognition_published_facts_changed",409);
         }
         stage='receipt_fence';
-        await fresh(a,p);
-        insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
-        return reply({receipt},r.state==='committed'||r.state==='ready'||r.state==='committing'?200:202);
+        await measure('fenceMs',async()=>{
+          await verifyFreshIntentAndAuthority(p);
+          insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
+        });
+        const status=r.state==='committed'||r.state==='ready'||r.state==='committing'?200:202;
+        emitTiming('ok',status);
+        return reply({receipt},status);
       } catch(error) {
+        const status=error instanceof CommunityError?error.status:503;
         reportRecognitionFailure(ports.diagnostics,()=>recognitionFailureEvent({event:'recognition_request_failure',action,reservationId:reservation,stage},error,now()-started));
-        return reply({error:error instanceof CommunityError?error.code:'recognition_service_unavailable'},error instanceof CommunityError?error.status:503);
+        emitTiming('error',status,error);
+        return reply({error:error instanceof CommunityError?error.code:'recognition_service_unavailable'},status);
       }
     },
     async recover() {

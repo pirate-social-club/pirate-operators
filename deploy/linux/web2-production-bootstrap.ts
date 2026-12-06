@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, join } from "node:path";
@@ -10,7 +11,7 @@ import { canonical, CommunityError, insist } from "../../packages/community/comm
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
-import type { IpfsTransport } from "../../packages/community/ipfs.ts";
+import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
@@ -59,6 +60,34 @@ export interface Web2ProductionProofSeam {
   contentTransport?: IpfsTransport;
   pinTransport?: IpfsTransport;
   dnsResolver?: DnsResolver;
+}
+
+/** Verified public configuration bytes for this warm host process only;
+ * every chain read and enrollment check remains live. */
+const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+
+/** Cap slow Pinata gateway fetches so fetchPublicIpfs falls back promptly to
+ * ipfs.filebase.io while keeping full CID and SHA-256 verification and leaving
+ * all non-Pinata RPC/gateway signals untouched. */
+export function pinataFallbackTransport(
+  send: IpfsTransport = (request) => fetch(request, { redirect: "manual" }),
+  pinataTimeoutMs = 2000,
+): IpfsTransport {
+  return (request: Request) => {
+    const url = new URL(request.url);
+    if (
+      request.method === "GET" &&
+      url.origin === "https://gateway.pinata.cloud" &&
+      url.pathname.startsWith("/ipfs/")
+    ) {
+      const timeout = AbortSignal.timeout(pinataTimeoutMs);
+      const signal = request.signal
+        ? AbortSignal.any([request.signal, timeout])
+        : timeout;
+      return send(new Request(request, { signal, redirect: "manual" }));
+    }
+    return send(request);
+  };
 }
 
 function exactKeys(value: Record<string, unknown>, keys: string[]) {
@@ -189,7 +218,11 @@ export async function createProductionWeb2BootstrapInputs(
       return managedLate;
     };
     const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0 }), cacheTime: 0 });
-    const chain = { client, send: proofSeam.contentTransport ?? ((request: Request) => fetch(request, { redirect: "manual" })),
+    const defaultContentTransport = pinataFallbackTransport(
+      (request: Request) => fetch(request, { redirect: "manual" }),
+    );
+    const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
+      cache: configurationBytes,
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
       deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
     const activationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-publishing-activation.json");
@@ -212,7 +245,16 @@ export async function createProductionWeb2BootstrapInputs(
       const transactionHash = original(retained);
       assert(transactionHash && transactionHash === original(current), "web2_post_receipt_draft_changed");
     }
-    async function consumedOriginal(value?: LinuxWeb2Draft) {
+    interface AttachmentCallScope {
+      draftCanonical?: string;
+      consumed?: Promise<{
+        plan: Web2InstallPlan | null;
+        draft: LinuxWeb2Draft;
+        transactionHash: Hex;
+      }>;
+    }
+    const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
+    async function consumedOriginalUncached(value?: LinuxWeb2Draft) {
       const plan = await readOriginalPlan();
       let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
       try {
@@ -276,6 +318,25 @@ export async function createProductionWeb2BootstrapInputs(
       assert(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required");
       return { plan, draft, transactionHash: authority.transactionHash };
     }
+    async function consumedOriginal(value?: LinuxWeb2Draft) {
+      const scope = attachmentCallScope.getStore();
+      if (!scope) return consumedOriginalUncached(value);
+      if (scope.consumed) {
+        const result = await scope.consumed;
+        if (value) assertSameRegistration(linuxWeb2DraftFrom(value), result.draft);
+        return result;
+      }
+      const pending = consumedOriginalUncached(value);
+      scope.consumed = pending;
+      try {
+        const result = await pending;
+        scope.draftCanonical = canonical(result.draft);
+        return result;
+      } catch (error) {
+        if (scope.consumed === pending) scope.consumed = undefined;
+        throw error;
+      }
+    }
     const requireExactOriginal = async (draft?: LinuxWeb2Draft) => {
       const loaded = await loadManaged();
       const original = await consumedOriginal(draft);
@@ -334,25 +395,33 @@ export async function createProductionWeb2BootstrapInputs(
       return canonicalDigest(body);
     }
     const publishing = { chain, grants, activate };
+    const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft) => {
+      const scope = attachmentCallScope.getStore();
+      if (scope?.consumed && scope.draftCanonical === canonical(draft))
+        return scope.consumed;
+      return authenticateWeb2InstallEnrollment(chain, draft);
+    };
     const publishingReader = await createWeb2PublishingSetup(cfg.wizardDirectory, {
       hostInstallationId: cfg.installationId, publisher: publisherProof,
-      publishing: { chain, grants }, now: () => Math.floor(Date.now() / 1000),
+      publishing: { chain, grants, authenticateEnrollment: authenticateScopedEnrollment },
+      now: () => Math.floor(Date.now() / 1000),
     });
-    const currentAttachment = async () => {
-      const { plan, draft } = await consumedOriginal();
-      insist(plan, "web2_publishing_registration_required", 409);
-      const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(activationFile),
-        activation = web2PublishingActivationBody(verifyRecord(activationRecord, cfg.trust), plan),
-        attachment = await publishingReader.attachment(draft);
-      assert.equal(activation.attachmentDigest, attachment.digest, "web2_publishing_activation_attachment_changed");
-      assert.equal(canonical(activation.attachment), canonical(attachment), "web2_publishing_activation_attachment_changed");
-      assert.equal(activation.installationId === cfg.installationId && activation.generation === plan.generation, true,
-        "web2_publishing_activation_generation_changed");
-      return attachment;
-    };
+    const currentAttachment = async () =>
+      attachmentCallScope.run({}, async () => {
+        const { plan, draft } = await consumedOriginal();
+        insist(plan, "web2_publishing_registration_required", 409);
+        const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(activationFile),
+          activation = web2PublishingActivationBody(verifyRecord(activationRecord, cfg.trust), plan),
+          attachment = await publishingReader.attachment(draft);
+        assert.equal(activation.attachmentDigest, attachment.digest, "web2_publishing_activation_attachment_changed");
+        assert.equal(canonical(activation.attachment), canonical(attachment), "web2_publishing_activation_attachment_changed");
+        assert.equal(activation.installationId === cfg.installationId && activation.generation === plan.generation, true,
+          "web2_publishing_activation_generation_changed");
+        return attachment;
+      });
     return {
       communityStorage: { channel, keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration,
-        ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}),
+        send: proofSeam.pinTransport ?? pinataFallbackTransport((request: Request) => fetch(request)),
         registeredAttachment: currentAttachment,
         canonicalTransport: async (request: Request) => {
           const url = new URL(request.url), ingress = cfg.canonicalIngress;

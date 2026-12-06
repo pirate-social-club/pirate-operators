@@ -1383,8 +1383,8 @@ test(
     const activationDigest = await h.writeSignedActivation(1);
     const fullBuffer = publishingActivationAdmissionBufferMs(false);
     const startBuffer = publishingActivationStartAdmissionBufferMs(false);
-    assert.equal(fullBuffer, 45_000 + 45_000 + 60_000 + 60_000 + 30_000);
-    assert.equal(startBuffer, 45_000 + 60_000 + 60_000 + 30_000);
+    assert.equal(fullBuffer, 45_000 + 45_000 + 180_000 + 60_000 + 30_000);
+    assert.equal(startBuffer, 45_000 + 180_000 + 60_000 + 30_000);
     assert.equal(
       publishingActivationAdmissionBufferMs(true),
       45_000 + 45_000 + 210_000 + 60_000 + 30_000,

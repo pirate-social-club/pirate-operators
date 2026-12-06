@@ -173,6 +173,9 @@ export function canonicalCommunityClient(
             currentConfiguration: currentConfig,
           }
         : undefined;
+    const attemptChain: CanonicalChainInputs = ownerVerification
+      ? { ...inputs.chain, ownerVerification }
+      : inputs.chain;
     const call = async (
       action: CanonicalAction,
       body: Record<string, unknown>,
@@ -320,7 +323,7 @@ export function canonicalCommunityClient(
           witness = await independentCanonicalPublication(
             response.data,
             response.config,
-            inputs.chain,
+            attemptChain,
           );
         insist(
           canonical(witness.intent) === canonical(p) &&
@@ -328,12 +331,14 @@ export function canonicalCommunityClient(
           "recognition_intent_changed",
           409,
         );
-        insist(
-          canonical(await readFreshConfig()) ===
-            canonical(response.config),
-          "canonical_authority_changed",
-          403,
-        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) ===
+              canonical(response.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
         return witness.publication;
       },
       async findPublication(postId, revision) {
@@ -341,7 +346,7 @@ export function canonicalCommunityClient(
         const r = await call("find_publication", { postId, revision });
         if (r.data === null) return null;
         const value = (
-          await independentCanonicalPublication(r.data, r.config, inputs.chain)
+          await independentCanonicalPublication(r.data, r.config, attemptChain)
         ).publication;
         insist(
           value.communityId === r.config.communityId &&
@@ -350,11 +355,13 @@ export function canonicalCommunityClient(
           "canonical_publication_changed",
           409,
         );
-        insist(
-          canonical(await readFreshConfig()) === canonical(r.config),
-          "canonical_authority_changed",
-          403,
-        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) === canonical(r.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
         return value;
       },
       async audio(p, signal) {
@@ -433,12 +440,14 @@ export function canonicalCommunityClient(
           "catalog_pending",
           503,
         );
-        insist(
-          canonical(await readFreshConfig()) ===
-            canonical(response.config),
-          "canonical_authority_changed",
-          403,
-        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) ===
+              canonical(response.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
         return r;
       },
     };

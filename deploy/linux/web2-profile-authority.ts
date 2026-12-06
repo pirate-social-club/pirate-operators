@@ -30,7 +30,7 @@ import {
   parseEnrollment,
 } from "../../packages/community/hosted-enrollment.ts";
 import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";
-import type { IpfsTransport } from "../../packages/community/ipfs.ts";
+import type { IpfsTransport, PublicIpfsCache } from "../../packages/community/ipfs.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
@@ -61,6 +61,8 @@ export interface Web2HostAdmission {
 export interface Web2ChainAuthority {
   client: PublicClient;
   send: IpfsTransport;
+  /** Verified configuration bytes only; every chain read stays live. */
+  cache?: PublicIpfsCache;
   now: () => bigint;
   maxSafeBlockAgeSeconds: bigint;
   /** Exact installed source/deployment allowlist, independent of the draft. */
@@ -219,21 +221,28 @@ export async function authenticateWeb2Enrollment(
     maxFeePerGas: tx.maxFeePerGas,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
-  const observed = await observeWeb2Registration(authority.client, operation);
+  const [observedOutcome, currentOutcome] = await Promise.allSettled([
+    observeWeb2Registration(authority.client, operation),
+    readWeb2Community(
+      authority.client,
+      p,
+      {
+        now: authority.now,
+        maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds,
+      },
+      authority.send,
+      authority.cache,
+    ),
+  ]);
+  if (observedOutcome.status === "rejected") throw observedOutcome.reason;
+  const observed = observedOutcome.value;
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
     503,
   );
-  const current = await readWeb2Community(
-    authority.client,
-    p,
-    {
-      now: authority.now,
-      maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds,
-    },
-    authority.send,
-  );
+  if (currentOutcome.status === "rejected") throw currentOutcome.reason;
+  const current = currentOutcome.value;
   // An unlisted community is installable. Unavailable evidence is not authority.
   insist(
     current.eligibility.status === "available",
