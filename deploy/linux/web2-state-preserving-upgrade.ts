@@ -2586,6 +2586,7 @@ export function deriveWeb2SuccessorInputs(input: {
   const successorGraph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
     ...prior.graph,
     releaseRoot: input.installedReleaseRoot,
+    schemaPath: join(input.installedReleaseRoot, "workerd.capnp"),
     migrationPlanFile: join(input.installedReleaseRoot, "migration-plan.json"),
     applicationBindings,
   };

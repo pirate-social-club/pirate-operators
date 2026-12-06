@@ -4915,6 +4915,10 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   assert.equal(derived.successorBootstrapBody.artifactDigest, f1.gen2Bootstrap.body.artifactDigest);
   assert.equal(derived.successorBootstrapBody.sourceDigest, f1.gen2Bootstrap.body.sourceDigest);
   assert.equal(derived.successorPolicyBody.generation, 2);
+  assert.equal(
+    derived.successorPolicyBody.graph.schemaPath,
+    join(f1.gen2Bootstrap.body.root, "workerd.capnp"),
+  );
   assert.equal(derived.targetDigest, web2TargetDigest(f1.successorPolicy.body.target, f1.ingress, f1.dirs.runtime));
   assert.equal(derived.unsignedControllerCommitment.generation, 2);
   assert.equal(derived.unsignedControllerCommitment.targetDigest, derived.targetDigest);
