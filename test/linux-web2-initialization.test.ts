@@ -666,22 +666,53 @@ test(
     );
     assert.deepEqual(retainedAfter, retainedBefore);
 
-    // 2. Historical non-Web2 original refuses privateDance migrations.
-    const historicalRuntime = new Miniflare({
+    // 2. Plan/profile compatibility checks reject BEFORE the first DB mutation
+    //    (zero sqlite_schema or _pirate_linux_migrations writes on fresh DB).
+    const preflightRuntime = new Miniflare({
       modules: true,
       script:
-        "export default {fetch(){return new Response('linux-historical-refusal')}}",
+        "export default {fetch(){return new Response('linux-preflight-refusal')}}",
       compatibilityDate: "2026-08-06",
       d1Databases: ["DB"],
       r2Buckets: ["MEDIA"],
     });
-    t.after(() => historicalRuntime.dispose());
+    t.after(() => preflightRuntime.dispose());
+    const preflightDb = (await preflightRuntime.getD1Database("DB")) as unknown as D1Database;
+    const preflightMedia = (await preflightRuntime.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+    const readSchema = async (target: D1Database) =>
+      (
+        await target
+          .prepare(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name<>'_cf_METADATA' ORDER BY type,name,tbl_name",
+          )
+          .all()
+      ).results;
+    const countDbAccess = (target: D1Database) => {
+      let calls = 0;
+      const proxy = new Proxy(target, {
+        get(t, prop, receiver) {
+          if (prop === "prepare" || prop === "batch" || prop === "exec") {
+            return (...args: unknown[]) => {
+              calls++;
+              return Reflect.apply(Reflect.get(t, prop, receiver), t, args);
+            };
+          }
+          const value = Reflect.get(t, prop, receiver);
+          return typeof value === "function" ? value.bind(t) : value;
+        },
+      });
+      return { proxy, calls: () => calls };
+    };
+    const emptySchemaBefore = await readSchema(preflightDb);
+
+    // 2a. Historically incompatible non-Web2 original with privateDance migrations.
+    const historicalMeter = countDbAccess(preflightDb);
     await assert.rejects(
       bootstrapModule.default.fetch(
         new Request("http://bootstrap.local/initialize", { method: "POST" }),
         {
-          DB: await historicalRuntime.getD1Database("DB"),
-          MEDIA: await historicalRuntime.getR2Bucket("MEDIA"),
+          DB: historicalMeter.proxy,
+          MEDIA: preflightMedia,
           MIGRATION_PLAN_JSON: JSON.stringify({
             schema: "pirate.linux-migration-plan/1",
             qualificationOnly: true,
@@ -695,9 +726,75 @@ test(
       ),
       /Private Dance requires the native Web2 schema/,
     );
+    assert.equal(historicalMeter.calls(), 0);
+    assert.deepEqual(await readSchema(preflightDb), emptySchemaBefore);
+
+    // 2b. Partial (0022-only and 0023-only) and out-of-order (0023 before 0022) Dance pairs.
+    for (const badMigrations of [
+      privateDanceMigrations.slice(0, -1),
+      [...songMigrations, privateDanceMigrations.at(-1)!],
+      [
+        ...songMigrations,
+        privateDanceMigrations.at(-1)!,
+        privateDanceMigrations.at(-2)!,
+      ],
+    ]) {
+      const badMeter = countDbAccess(preflightDb);
+      await assert.rejects(
+        bootstrapModule.default.fetch(
+          new Request("http://bootstrap.local/initialize", { method: "POST" }),
+          {
+            DB: badMeter.proxy,
+            MEDIA: preflightMedia,
+            MIGRATION_PLAN_JSON: JSON.stringify({
+              schema: "pirate.linux-migration-plan/1",
+              qualificationOnly: true,
+              releaseSha256: digestPlan(badMigrations),
+              migrations: badMigrations,
+              web2Schema,
+            }),
+            NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginalRaw,
+          },
+        ),
+        /web2_private_dance_migrations_changed/,
+      );
+      assert.equal(badMeter.calls(), 0);
+      assert.deepEqual(await readSchema(preflightDb), emptySchemaBefore);
+    }
+
+    // 2c. Tampered migration bytes in 0023 fail before applying 0001..0022 or creating ledger.
+    const tamperedMigrations = [
+      ...privateDanceMigrations.slice(0, -1),
+      {
+        ...privateDanceMigrations.at(-1)!,
+        sql: privateDanceMigrations.at(-1)!.sql + "\n",
+      },
+    ];
+    const tamperedMeter = countDbAccess(preflightDb);
+    await assert.rejects(
+      bootstrapModule.default.fetch(
+        new Request("http://bootstrap.local/initialize", { method: "POST" }),
+        {
+          DB: tamperedMeter.proxy,
+          MEDIA: preflightMedia,
+          MIGRATION_PLAN_JSON: JSON.stringify({
+            schema: "pirate.linux-migration-plan/1",
+            qualificationOnly: true,
+            releaseSha256: privateDanceReleaseSha,
+            migrations: tamperedMigrations,
+            web2Schema,
+          }),
+          NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginalRaw,
+        },
+      ),
+      /Migration bytes changed/,
+    );
+    assert.equal(tamperedMeter.calls(), 0);
+    assert.deepEqual(await readSchema(preflightDb), emptySchemaBefore);
 
     // 3. Default Song profile remains intact (19 migrations) and single-release bootstrap
-    //    fails closed on cross-release in-place upgrade from Song-only to privateDance.
+    //    fails closed on incompatible plans and cross-release in-place upgrade without mutating
+    //    sqlite_schema or retained migration ledgers.
     const songRuntime = new Miniflare({
       modules: true,
       script:
@@ -741,6 +838,7 @@ test(
     await songDb
       .prepare("INSERT INTO community_accounts VALUES('song-retained','0x11',10)")
       .run();
+    const songSqliteSchemaBefore = await readSchema(songDb);
     const songLedgerBefore = (
       await songDb
         .prepare("SELECT * FROM _pirate_linux_migrations ORDER BY ordinal")
@@ -749,6 +847,67 @@ test(
     const songSchemaBefore = await songDb
       .prepare("SELECT * FROM _pirate_web2_schema")
       .first();
+
+    // Historically incompatible and partial/out-of-order Dance plans reject against retained Song DB without mutation.
+    await assert.rejects(
+      bootstrapModule.default.fetch(
+        new Request("http://bootstrap.local/initialize", { method: "POST" }),
+        {
+          DB: songDb,
+          MEDIA: songMedia,
+          MIGRATION_PLAN_JSON: JSON.stringify({
+            schema: "pirate.linux-migration-plan/1",
+            qualificationOnly: true,
+            releaseSha256: privateDanceReleaseSha,
+            migrations: privateDanceMigrations,
+          }),
+          NATIVE_APPLICATION_ORIGINAL_JSON: JSON.stringify({
+            schema: "pirate.native-application-original/1",
+          }),
+        },
+      ),
+      /Private Dance requires the native Web2 schema/,
+    );
+    for (const badMigrations of [
+      privateDanceMigrations.slice(0, -1),
+      [
+        ...songMigrations,
+        privateDanceMigrations.at(-1)!,
+        privateDanceMigrations.at(-2)!,
+      ],
+    ]) {
+      await assert.rejects(
+        bootstrapModule.default.fetch(
+          new Request("http://bootstrap.local/initialize", { method: "POST" }),
+          {
+            DB: songDb,
+            MEDIA: songMedia,
+            MIGRATION_PLAN_JSON: JSON.stringify({
+              schema: "pirate.linux-migration-plan/1",
+              qualificationOnly: true,
+              releaseSha256: digestPlan(badMigrations),
+              migrations: badMigrations,
+              web2Schema,
+            }),
+            NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginalRaw,
+          },
+        ),
+        /web2_private_dance_migrations_changed/,
+      );
+    }
+    assert.deepEqual(await readSchema(songDb), songSqliteSchemaBefore);
+    assert.deepEqual(
+      (
+        await songDb
+          .prepare("SELECT * FROM _pirate_linux_migrations ORDER BY ordinal")
+          .all()
+      ).results,
+      songLedgerBefore,
+    );
+    assert.deepEqual(
+      await songDb.prepare("SELECT * FROM _pirate_web2_schema").first(),
+      songSchemaBefore,
+    );
 
     // Attempting an in-place cross-release upgrade via the single-release bootstrap fails closed.
     await assert.rejects(
@@ -763,6 +922,7 @@ test(
       ),
       /Migration ledger changed/,
     );
+    assert.deepEqual(await readSchema(songDb), songSqliteSchemaBefore);
     assert.deepEqual(
       (
         await songDb
@@ -812,6 +972,7 @@ test(
               nativeObjectKey: firstBody.nativeObjectKey,
               sameReleaseRerunPreservedRetainedRows: true,
               nonWeb2ProfileRefused: true,
+              preflightRefusalPreservedSchemaAndLedger: true,
             },
             defaultSongProfilePreserved: {
               selection: baseSelection,
