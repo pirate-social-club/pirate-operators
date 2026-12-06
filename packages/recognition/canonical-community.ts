@@ -6,7 +6,9 @@ import {
   canonicalPosting,
   canonicalPublication,
   readCanonicalIntent,
+  recognitionWindow,
   type CanonicalIntentPorts,
+  type RecognitionWindow,
 } from "./canonical-intent.ts";
 import type { AcceptedIntent, PostingBinding } from "./intent.ts";
 import type { VerifiedPublication } from "./model.ts";
@@ -18,6 +20,8 @@ export interface CanonicalSnapshot {
   title: string;
   lyrics: string;
   ownerAuthorization: unknown;
+  /** Window of the verified owner authorization bound to intent.ownerAuthorizationSha256. */
+  ownerWindow: RecognitionWindow;
 }
 export type CanonicalSource = AcceptedIntent | VerifiedPublication;
 export function requireSameCanonicalSource(
@@ -68,13 +72,19 @@ export interface CanonicalCommunity {
     publication: CanonicalSource,
     signal?: AbortSignal,
   ): Promise<Uint8Array<ArrayBuffer>>;
-  authorize(source: CanonicalSource, operationId: string): Promise<void>;
+  authorize(
+    source: CanonicalSource,
+    operationId: string,
+  ): Promise<RecognitionWindow>;
 }
 export function localCanonicalCommunity(
   ports: CanonicalIntentPorts,
 ): CanonicalCommunity {
   const read = async (jobId: string): Promise<CanonicalSnapshot> => {
-    const { intent, config, input } = await readCanonicalIntent(ports, jobId);
+    const { intent, config, input, owner } = await readCanonicalIntent(
+      ports,
+      jobId,
+    );
     return {
       intent,
       config,
@@ -82,6 +92,7 @@ export function localCanonicalCommunity(
       title: input.metadata.title,
       lyrics: input.metadata.lyrics.sourceText,
       ownerAuthorization: await ports.ownerAuthorization(),
+      ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
     };
   };
   const source = async (p: CanonicalSource) => {
@@ -145,8 +156,11 @@ export function localCanonicalCommunity(
     },
     async authorize(p, id) {
       await source(p);
-      await ports.authorizeRecognition(id, hashJson(p));
+      const window = recognitionWindow(
+        await ports.authorizeRecognition(id, hashJson(p)),
+      );
       await source(p);
+      return window;
     },
   };
 }

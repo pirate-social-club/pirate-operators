@@ -64,16 +64,19 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
       if(!call) {
-        const start=await s.begin(p,ports.quotas,now());call=start;operationId=call.operation_id;
-        if(start.created) {
-          stage='identification';
-          // The journal is durable before the adapter may send. No catch/retry.
-          await ports.original.identify(p,call.operation_id,receipt=>s.received(id,call!.operation_id,receipt),async()=>{
-            await fresh(a,p);
-            const current=await s.call(id);
-            insist(current?.state==='unknown'&&current.operation_id===call!.operation_id,"recognition_original_journal_changed",409);
-          });
-        }
+        const start=await s.begin(p,ports.quotas);operationId=start.operation_id;
+        stage='identification';
+        // The adapter journals the call through dispatch() after the final
+        // checks, just before it sends. A failure before that sends nothing and
+        // leaves this reservation queued for the next run under the same
+        // operation. After it, only a failure to arm the deadline (before the
+        // transport call) releases the journal; anything else stays unknown.
+        await ports.original.identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt),async()=>{
+          await fresh(a,p);
+          insist(!(await s.call(id)),"recognition_original_journal_changed",409);
+        },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
+        call=await s.call(id);
+        insist(call?.operation_id===start.operation_id,"recognition_original_journal_changed",409);
       }
       stage='journal_recovery';
       if(call.state==='unknown') {

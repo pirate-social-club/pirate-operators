@@ -9,9 +9,11 @@ import {
 } from "./canonical-protocol.ts";
 import { sha256 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
+import { withUpstreamStatus } from "./failure-diagnostics.ts";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashJson,
   insist,
@@ -25,6 +27,7 @@ import { requireOwnerIdentity } from "../community/owner-authorization.ts";
 import { recognitionRequestTypes } from "./authorization.ts";
 import type { ReleaseContext } from "../release/authority.ts";
 import { acceptedIntent, reservationId } from "./intent.ts";
+import { recognitionWindow } from "./canonical-intent.ts";
 import {
   verifyReservation,
   type ReservationReceipt,
@@ -120,6 +123,7 @@ async function snapshot(
     title: text(v.title, 200),
     lyrics: text(v.lyrics, 256 * 1024),
     ownerAuthorization: v.ownerAuthorization,
+    ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
   };
 }
 export interface CanonicalClientInputs {
@@ -156,7 +160,14 @@ export function canonicalCommunityClient(
         body: canonical(wire),
       }),
     );
-    insist(response.ok, "canonical_community_unavailable", 503);
+    if (!response.ok) {
+      // Not awaited: a cancellation that never settles must not hold the error.
+      response.body?.cancel().catch(() => {});
+      throw withUpstreamStatus(
+        new CommunityError("canonical_community_unavailable", 503),
+        response.status,
+      );
+    }
     insist(
       response.headers.get("content-type") ===
         (action === "audio" ? "application/octet-stream" : "application/json"),
@@ -275,7 +286,11 @@ export function canonicalCommunityClient(
       return bytes;
     },
     async authorize(p, operationId) {
-      await call("authorize", { ...sourceBody(p), operationId });
+      const response = await call("authorize", { ...sourceBody(p), operationId }),
+        data = object(response.data);
+      exact(data, ["authorized", "validFrom", "expiresAt"]);
+      insist(data.authorized === true, "canonical_response_invalid", 503);
+      return recognitionWindow(data);
     },
     async ready(p) {
       requireFirstSongRevision(p.publicationRevision);

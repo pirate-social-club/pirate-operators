@@ -108,7 +108,8 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     env.JOBS && typeof env.JOBS.send === "function" && typeof env.MANAGED_PUBLISHING_CONFIGURATION_JSON === "string" &&
     env.MANAGED_PUBLISHING_CONFIGURATION_JSON.length <= 1024 * 1024, "recognition_installation_inputs_unavailable", 503);
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
-    admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>();
+    admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
+    grants = new Map<string, { validFrom: number; expiresAt: number }>();
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -129,6 +130,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
     };
+    grants.set(r.scope.communityId, { validFrom: r.grant.validFrom, expiresAt: r.grant.expiresAt });
     const client = megaethReadClient(undefined, d.rpcUrl);
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
@@ -136,7 +138,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
-    catalogToken, communities, quotas: c.quotas, journal: c.journal,
+    catalogToken, communities, grants, quotas: c.quotas, journal: c.journal,
     async cancellation() { throw new Error("recognition_cancellation_not_supported"); },
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
