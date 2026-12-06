@@ -352,10 +352,14 @@ export function Web2Wizard() {
   };
   /** Sends a chain mutation. When the hosted acknowledgement was lost, the
    * runner answers 200 with phase "unknown": read enrollment status once
-   * before any decision, so nothing is resent on a guess. */
+   * before any decision, so nothing is resent on a guess. The runner's
+   * reconcile is a status read only once a registration row exists; without
+   * one it redeems, so no follow-up is sent and the unsettled step stops for
+   * Try again. */
   async function sendChecked(action: "topup" | "redeem" | "reconcile") {
     const next = await send(action);
-    return next.view.phase === "unknown" ? api.send("reconcile", {}, next) : next;
+    const statusOnly = next.view.enrollment?.operations.some((op) => op.kind === "registration");
+    return next.view.phase === "unknown" && statusOnly ? api.send("reconcile", {}, next) : next;
   }
   /** Sends the funding mutation once. If its outcome is unknown or refused,
    * reads enrollment status first and never resends on its own: only a

@@ -363,6 +363,30 @@ test("funded enrollment observes registration and top-up to completion without a
     await page.reload();
     await settled();
 
+    // An unknown reply to the first registration reconcile carries no
+    // registration row. Another reconcile would redeem rather than read
+    // status, so the page sends none: it stops, and only Try again sends one.
+    const reconcilesBeforeUnknown = posts("reconcile");
+    await rewriteNextState(() => []);
+    await page.route(
+      "**/api/web2/reconcile",
+      async (route) => {
+        const reply = await route.fetch();
+        const body = await reply.json();
+        body.view.phase = "unknown";
+        body.view.enrollment.operations = [];
+        await route.fulfill({ response: reply, json: body });
+      },
+      { times: 1 },
+    );
+    await page.reload();
+    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Registration did not start.");
+    expect(posts("reconcile")).toBe(reconcilesBeforeUnknown + 1);
+    await quietFor(4000);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await settled();
+
     // A reverted operation is final: no Try again and no further requests.
     await page.route("**/api/web2/state", async (route) => {
       const reply = await route.fetch();
