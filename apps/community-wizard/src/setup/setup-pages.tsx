@@ -63,6 +63,8 @@ export interface AddressesPageProps {
   /** The connected domain. Omit until one is connected. */
   domain?: string;
   onAdd?: () => void;
+  /** Change a connected domain; the domain name becomes a button. */
+  onEdit?: () => void;
   onContinue?: () => void;
 }
 
@@ -74,9 +76,21 @@ export function AddressesPage(props: AddressesPageProps) {
         <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
           <IconGlobe class="size-[22px]" />
         </span>
-        <span class="min-w-0 flex-1 truncate text-base font-semibold leading-6">
-          {props.domain ?? "Domain"}
-        </span>
+        <Show
+          when={props.domain && props.onEdit}
+          fallback={
+            <span class="min-w-0 flex-1 truncate text-base font-semibold leading-6">{props.domain ?? "Domain"}</span>
+          }
+        >
+          <button
+            aria-label={`Change domain ${props.domain}`}
+            class="min-w-0 flex-1 cursor-pointer truncate text-start text-base font-semibold leading-6 underline-offset-4 hover:underline"
+            onClick={props.onEdit}
+            type="button"
+          >
+            {props.domain}
+          </button>
+        </Show>
         <Show
           when={props.domain}
           fallback={
@@ -242,12 +256,14 @@ export function StoragePage(
 
 export function ConnectWalletPage(props: {
   connecting?: boolean;
+  error?: "not-finished" | "popup-blocked";
   onBack?: () => void;
   onConnect?: () => void;
 }) {
   return (
     <SetupShell step="approve">
       <SetupHeading line="This wallet controls your community." onBack={props.onBack} title="Connect your wallet" />
+      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
     </SetupShell>
   );
@@ -259,7 +275,7 @@ const APPROVALS = {
   publish: { title: "Turn on publishing", index: 3 },
 } as const;
 
-const APPROVAL_ERRORS = {
+export const APPROVAL_ERRORS = {
   "not-finished": "Approval didn’t finish. Try again.",
   "popup-blocked": "Allow pop-ups for this page, then try again.",
   "wrong-wallet": "Approve with the wallet you connected.",
@@ -282,12 +298,12 @@ export function ApprovalPage(props: ApprovalPageProps) {
     <SetupShell step="approve">
       <SetupHeading line={`Approval ${approval().index} of 3`} onBack={props.onBack} title={approval().title} />
       <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
-      <dl class="flex flex-col">
+      <dl class="flex flex-col gap-0 text-base">
         <For each={props.rows}>
           {(row) => (
             <div class="flex flex-col border-b border-border-soft py-3">
-              <dt class="text-sm leading-5 text-muted-foreground">{row.label}</dt>
-              <dd class="truncate text-base leading-6">{row.value}</dd>
+              <dt class="text-sm font-normal leading-5 text-muted-foreground">{row.label}</dt>
+              <dd class="m-0 truncate text-base leading-6 text-foreground">{row.value}</dd>
             </div>
           )}
         </For>

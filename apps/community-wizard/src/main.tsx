@@ -7,7 +7,8 @@ import { LearningSetup } from "./learning-setup.tsx";
 import { ManagedServices } from "./managed-services.tsx";
 import { Readiness } from "./readiness.tsx";
 import { InfisicalConnection } from "./infisical-connection.tsx";
-import "./style.css";
+import "./setup/setup.css";
+import "./legacy.css";
 
 const blank: Settings = {
   name: "",

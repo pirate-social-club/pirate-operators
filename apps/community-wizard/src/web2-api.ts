@@ -133,10 +133,13 @@ export function createWeb2WizardClient(
       );
     }
     if (!response.ok)
-      throw Error(
-        record(value) && typeof value.error === "string"
-          ? value.error
-          : "The step is unavailable. Retain the original request.",
+      throw Object.assign(
+        Error(
+          record(value) && typeof value.error === "string"
+            ? value.error
+            : "The step is unavailable. Retain the original request.",
+        ),
+        { status: response.status },
       );
     if (
       !record(value) ||

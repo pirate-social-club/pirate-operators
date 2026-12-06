@@ -3,7 +3,7 @@
 // sheet "Proposed · Simple setup". Components take plain props and own no
 // server state, so Storybook and the installed Wizard render the same markup.
 import type { JSX } from "@solidjs/web";
-import { createSignal, For, onCleanup, Show, type ParentProps } from "solid-js";
+import { createContext, createSignal, For, onCleanup, Show, useContext, type ParentProps } from "solid-js";
 import { Button } from "@/components/actions/button/button";
 import { Type } from "@/components/data-display/type/type";
 import {
@@ -24,6 +24,13 @@ const STEPS: { id: SetupStep; label: string }[] = [
   { id: "storage", label: "Storage" },
   { id: "approve", label: "Approve" },
 ];
+
+/** Lets the installed Wizard reopen a finished step from the step list.
+ * Stories provide nothing, so the list stays plain text there. */
+export const SetupNav = createContext<{
+  open?: (step: SetupStep) => void;
+  canOpen?: (step: SetupStep) => boolean;
+}>({});
 
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
@@ -62,6 +69,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
 }
 
 function SetupRail(props: { step: SetupStep }) {
+  const nav = useContext(SetupNav);
   const current = () => STEPS.findIndex((s) => s.id === props.step);
   return (
     <nav aria-label="Setup steps" class="w-[280px] shrink-0 border-e border-border-soft px-6 py-12">
@@ -92,7 +100,18 @@ function SetupRail(props: { step: SetupStep }) {
                     <IconCheck class="size-3.5" />
                   </Show>
                 </span>
-                {step.label}
+                <Show
+                  when={state() === "done" && nav.open && nav.canOpen?.(step.id)}
+                  fallback={<span>{step.label}</span>}
+                >
+                  <button
+                    class="cursor-pointer text-start hover:underline underline-offset-4"
+                    onClick={() => nav.open?.(step.id)}
+                    type="button"
+                  >
+                    {step.label}
+                  </button>
+                </Show>
               </li>
             );
           }}
