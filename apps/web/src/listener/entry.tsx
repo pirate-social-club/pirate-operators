@@ -149,14 +149,12 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
       return {
         id: props.config.expectedCommunityId ?? "listener-community",
         name: host,
-        description: "",
         posts: [],
       };
     }
     return {
       id: current.snapshot.community.communityId,
       name: current.snapshot.community.name,
-      description: current.snapshot.community.description,
       posts: projectedPosts(),
     };
   });
@@ -178,7 +176,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
 
   const postCanonicalActions = (postId: string) => (
     <a
-      class={buttonVariants({ size: "sm", variant: "outline" })}
+      class={buttonVariants({ size: "sm", variant: "secondary" })}
       data-action="open-canonical-song"
       href={canonicalSongHref(canonicalOrigin, postId)}
       rel="external"
@@ -187,23 +185,32 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     </a>
   );
 
+  const isSongRoute = createMemo(() => !notFoundPage && songPostId() !== null);
+
   return (
     <div class="min-h-screen bg-background text-foreground">
       <header
-        class="border-b border-border-soft bg-muted/60"
+        class={
+          isSongRoute()
+            ? "mt-[calc(env(safe-area-inset-top)+3.5rem)] border-b border-border-soft bg-muted/40 md:mt-0"
+            : "border-b border-border-soft bg-muted/40"
+        }
         data-mode="mirror"
       >
-        <div class="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-sm">
-          <span class="text-muted-foreground" data-mirror-notice="true">
-            Public listener mirror · Sign in and publishing stay on {host}
+        <div class="mx-auto flex h-9 w-full max-w-6xl items-center justify-between gap-3 px-4 text-xs md:px-5">
+          <span
+            class="min-w-0 truncate text-muted-foreground"
+            data-mirror-notice="true"
+          >
+            Public mirror · {host}
           </span>
           <a
-            class="font-medium text-foreground underline underline-offset-4"
+            class="shrink-0 font-medium text-foreground hover:underline underline-offset-4"
             data-action="sign-in"
             href={signInHref()}
             rel="external"
           >
-            Sign in on {host}
+            Sign in
           </a>
         </div>
       </header>
@@ -398,7 +405,6 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                           )}
                           nativeNavigation
                           crossOrigin="anonymous"
-                          actions={postCanonicalActions(song().id)}
                           menuActions={[
                             {
                               label: "Publication receipt",
@@ -415,6 +421,16 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                             },
                           ]}
                         />
+                        <div class="grid grid-cols-1 gap-3">
+                          <a
+                            class={`${buttonVariants({ variant: "secondary" })} h-11 w-full rounded-xl font-medium`}
+                            data-action="open-canonical-song"
+                            href={canonicalSongHref(canonicalOrigin, song().id)}
+                            rel="external"
+                          >
+                            Open on {host}
+                          </a>
+                        </div>
                         <Show when={selectedSongView()?.lyricsText}>
                           {(lyrics) => (
                             <Type
