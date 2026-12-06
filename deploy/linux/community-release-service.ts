@@ -22,6 +22,22 @@ import type {
 import type { Web2CommunityDeploymentProfile } from "../../services/community-deployment-profile.ts";
 import type { CommunityPinExecutor } from "./community-publication-pins.ts";
 
+export interface CommunityPinTimingEvent {
+  event: "community_pin_timing";
+  action: "release_pin" | "release_pin_status";
+  outcome: "ok" | "absent" | "pending" | "error";
+  status: number;
+  elapsedMs: number;
+  attachmentMs: number;
+  releaseMs: number;
+  beforePurchaseMs: number;
+  configReads: number;
+  configReadMs: number;
+  canonicalCalls: number;
+  canonicalCallMs: number;
+  code?: string;
+}
+
 export interface CommunityReleaseInputs {
   installationId: string;
   deployment: Web2CommunityDeploymentProfile;
@@ -31,6 +47,8 @@ export interface CommunityReleaseInputs {
   currentConfiguration(): Promise<CommunityConfig>;
   source: Pick<CanonicalClientInputs, "signer" | "chain" | "transport">;
   pins: CommunityPinExecutor;
+  /** Optional sink for allowlisted non-secret per-request timing diagnostics. */
+  onTiming?: (event: CommunityPinTimingEvent) => void;
 }
 
 /** Private workerd service binding. Signed requests name a job and role only.
@@ -38,6 +56,42 @@ export interface CommunityReleaseInputs {
 export function communityReleaseService(input: CommunityReleaseInputs) {
   const d = input.deployment;
   return async (request: Request): Promise<Response> => {
+    const startedAt = Date.now();
+    let action: CommunityPinTimingEvent["action"] = "release_pin";
+    let attachmentMs = 0;
+    let releaseMs = 0;
+    let beforePurchaseMs = 0;
+    let configReads = 0;
+    let configReadMs = 0;
+    let canonicalCalls = 0;
+    let canonicalCallMs = 0;
+    const emitTiming = (
+      outcome: CommunityPinTimingEvent["outcome"],
+      status: number,
+      code?: string,
+    ) => {
+      const event: CommunityPinTimingEvent = {
+        event: "community_pin_timing",
+        action,
+        outcome,
+        status,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        attachmentMs,
+        releaseMs,
+        beforePurchaseMs,
+        configReads,
+        configReadMs,
+        canonicalCalls,
+        canonicalCallMs,
+        ...(code ? { code } : {}),
+      };
+      try {
+        input.onTiming?.(event);
+        console.info(JSON.stringify(event));
+      } catch {
+        /* Diagnostics never alter release outcomes. */
+      }
+    };
     try {
       const url = new URL(request.url);
       insist(
@@ -50,7 +104,13 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         "not_found",
         404,
       );
+      action =
+        url.pathname === "/v1/owner-releases/pin/status"
+          ? "release_pin_status"
+          : "release_pin";
+      const attachmentStarted = Date.now();
       const attachment = publishingAttachment(await input.currentAttachment());
+      attachmentMs += Date.now() - attachmentStarted;
       const { selection } = attachment,
         { scope, grant } = selection;
       insist(
@@ -64,55 +124,119 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         "community_pin_installation_changed",
         403,
       );
-      const currentConfiguration = async () => {
-        const config = await input.currentConfiguration();
-        insist(
-          config.schema === "pirate.community-config/4" &&
-            config.communityId === scope.communityId &&
-            config.installationId === scope.installationId &&
-            config.directory === d.directoryProfile.directory &&
-            config.communityKey === d.directoryProfile.communityKey &&
-            config.publisher === scope.publisher &&
-            config.controller === scope.controller &&
-            config.chainId === scope.chainId &&
-            config.postsContract === scope.postsContract &&
-            config.app.origin === scope.origin &&
-            canonical(config.policies.admission) === canonical(scope.policy),
-          "community_pin_configuration_changed",
-          403,
-        );
-        return config;
+      const readFreshConfiguration = async () => {
+        const t0 = Date.now();
+        configReads++;
+        try {
+          const config = await input.currentConfiguration();
+          insist(
+            config.schema === "pirate.community-config/4" &&
+              config.communityId === scope.communityId &&
+              config.installationId === scope.installationId &&
+              config.directory === d.directoryProfile.directory &&
+              config.communityKey === d.directoryProfile.communityKey &&
+              config.publisher === scope.publisher &&
+              config.controller === scope.controller &&
+              config.chainId === scope.chainId &&
+              config.postsContract === scope.postsContract &&
+              config.app.origin === scope.origin &&
+              canonical(config.policies.admission) === canonical(scope.policy),
+            "community_pin_configuration_changed",
+            403,
+          );
+          return config;
+        } finally {
+          configReadMs += Date.now() - t0;
+        }
       };
+      // One live opening config snapshot for this request; pre-add (authorizePurchase
+      // + beforePurchase) and closing non-confirmed responses re-read live authority.
+      const openingConfig = await readFreshConfiguration();
+      let activeConfig = openingConfig;
+      let serviceConfigCalls = 0;
+      const serviceCurrentConfiguration = async () => {
+        serviceConfigCalls++;
+        if (serviceConfigCalls === 1) return openingConfig;
+        const fresh = await readFreshConfiguration();
+        activeConfig = fresh;
+        return fresh;
+      };
+      const scopedConfiguration = async () => activeConfig;
+      const freshOwnerVerification = input.source.chain.ownerVerification
+        ? {
+            ...input.source.chain.ownerVerification,
+            currentConfiguration: readFreshConfiguration,
+          }
+        : undefined;
+      const scopedOwnerVerification = input.source.chain.ownerVerification
+        ? {
+            ...input.source.chain.ownerVerification,
+            currentConfiguration: scopedConfiguration,
+          }
+        : undefined;
       const beforePurchase = async () => {
-        const observation = requireGrantObservation(
-          await input.managedGrant.reconcile(selection.selectionDigest),
-          selection,
-        );
-        insist(
-          observation.state === "attached" &&
-            (await input.currentAttachment()).digest === attachment.digest,
-          "community_pin_grant_inactive",
-          403,
-        );
-        await requireAuthorizedOwner(
-          attachment.authorization,
-          await currentConfiguration(),
-          grant.ownerWallet,
-          undefined,
-          input.source.chain.ownerVerification,
-        );
+        const t0 = Date.now();
+        try {
+          const observation = requireGrantObservation(
+            await input.managedGrant.reconcile(selection.selectionDigest),
+            selection,
+          );
+          const freshAttachmentStarted = Date.now();
+          const freshAttachment = await input.currentAttachment();
+          attachmentMs += Date.now() - freshAttachmentStarted;
+          insist(
+            observation.state === "attached" &&
+              freshAttachment.digest === attachment.digest,
+            "community_pin_grant_inactive",
+            403,
+          );
+          const freshConfig = await readFreshConfiguration();
+          insist(
+            canonical(freshConfig) === canonical(openingConfig),
+            "community_authority_changed",
+            403,
+          );
+          activeConfig = freshConfig;
+          await requireAuthorizedOwner(
+            attachment.authorization,
+            freshConfig,
+            grant.ownerWallet,
+            undefined,
+            freshOwnerVerification,
+          );
+        } finally {
+          beforePurchaseMs += Date.now() - t0;
+        }
+      };
+      const baseTransport = input.source.transport;
+      const timedCanonicalTransport = async (canonicalRequest: Request) => {
+        const t0 = Date.now();
+        canonicalCalls++;
+        try {
+          return await (baseTransport
+            ? baseTransport(canonicalRequest)
+            : fetch(canonicalRequest));
+        } finally {
+          canonicalCallMs += Date.now() - t0;
+        }
       };
       const source = canonicalCommunityClient({
         ...input.source,
-        currentConfiguration,
+        chain: {
+          ...input.source.chain,
+          ownerVerification: scopedOwnerVerification,
+        },
+        transport: timedCanonicalTransport,
+        currentConfiguration: scopedConfiguration,
         source: "community-pinner",
       });
-      return await input.pins.release(
+      const releaseStarted = Date.now();
+      const response = await input.pins.release(
         request,
         {
           origin: d.origin,
           ownerGrant: grant,
-          currentConfiguration,
+          currentConfiguration: serviceCurrentConfiguration,
           pairings: [
             {
               schema: "pirate.managed-pairing/2",
@@ -136,16 +260,48 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         },
         beforePurchase,
       );
+      releaseMs = Date.now() - releaseStarted;
+      // Bracket non-confirmed responses (absent reconcile or pending) and
+      // already-confirmed journal replies that did not run beforePurchase with a
+      // live closing authority check without hiding a freshly committed pin.
+      if (
+        response.status === 404 ||
+        response.status === 202 ||
+        (response.status === 200 && configReads < 2)
+      ) {
+        const closing = await readFreshConfiguration();
+        insist(
+          canonical(closing) === canonical(openingConfig),
+          "community_authority_changed",
+          403,
+        );
+      }
+      let outcome: CommunityPinTimingEvent["outcome"] = "error";
+      let code: string | undefined;
+      if (response.status === 200) outcome = "ok";
+      else if (response.status === 404) outcome = "absent";
+      else if (response.status === 202) outcome = "pending";
+      else {
+        try {
+          const parsed = (await response.clone().json()) as { error?: unknown };
+          if (typeof parsed.error === "string") code = parsed.error;
+        } catch {
+          /* ignore non-JSON error bodies */
+        }
+      }
+      emitTiming(outcome, response.status, code);
+      return response;
     } catch (error) {
+      const code =
+        error instanceof CommunityError
+          ? error.code
+          : "community_release_unavailable";
+      const status = error instanceof CommunityError ? error.status : 503;
+      emitTiming("error", status, code);
       return Response.json(
+        { error: code },
         {
-          error:
-            error instanceof CommunityError
-              ? error.code
-              : "community_release_unavailable",
-        },
-        {
-          status: error instanceof CommunityError ? error.status : 503,
+          status,
           headers: { "cache-control": "no-store" },
         },
       );

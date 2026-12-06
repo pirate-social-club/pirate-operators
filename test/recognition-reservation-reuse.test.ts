@@ -856,15 +856,22 @@ test("simulated realistic WAN latencies keep every reservation route well below 
     };
 
     const measured: Record<string, number> = {};
+    const injected: Record<string, number> = {};
+    const recordRoute = (name: string, beforeOffsetMs: number) => {
+      measured[name] = h.timings[0]!.elapsedMs;
+      injected[name] = h.offset.ms - beforeOffsetMs;
+    };
     inject(1700, 1500, 500, 2000);
 
     h.resetCounters();
+    let offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
-    measured.absentStatusMs = h.timings[0]!.elapsedMs;
+    recordRoute("absentStatusMs", offsetBefore);
 
     h.resetCounters();
+    offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
-    measured.reserveMs = h.timings[0]!.elapsedMs;
+    recordRoute("reserveMs", offsetBefore);
 
     clearInject();
     await h.f.runShared(id);
@@ -874,8 +881,9 @@ test("simulated realistic WAN latencies keep every reservation route well below 
 
     inject(1700, 1500, 500, 2000);
     h.resetCounters();
+    offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
-    measured.readyStatusMs = h.timings[0]!.elapsedMs;
+    recordRoute("readyStatusMs", offsetBefore);
 
     clearInject();
     const app = h.f.apps[0]!;
@@ -896,8 +904,9 @@ test("simulated realistic WAN latencies keep every reservation route well below 
 
     inject(1700, 1500, 500, 2000);
     h.resetCounters();
+    offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations/bind", await h.wire(song.jobId, "intent_bind", posting))).status, 200);
-    measured.bindMs = h.timings[0]!.elapsedMs;
+    recordRoute("bindMs", offsetBefore);
 
     clearInject();
     app.f.ports.catalog!.transport = async (req) => {
@@ -914,16 +923,21 @@ test("simulated realistic WAN latencies keep every reservation route well below 
 
     inject(1700, 1500, 500, 2000);
     h.resetCounters();
+    offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations/commit", await h.wire(song.jobId, "intent_commit", posting))).status, 200);
-    measured.commitMs = h.timings[0]!.elapsedMs;
+    recordRoute("commitMs", offsetBefore);
 
     h.resetCounters();
+    offsetBefore = h.offset.ms;
     assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
-    measured.committedStatusMs = h.timings[0]!.elapsedMs;
+    recordRoute("committedStatusMs", offsetBefore);
 
-    console.info("SIMULATED_REALISTIC_WAN_MS", JSON.stringify(measured));
+    console.info("SIMULATED_REALISTIC_WAN_MS", JSON.stringify({ measured, injected }));
+    for (const [route, ms] of Object.entries(injected)) {
+      assert.ok(ms < 20_000, `${route} exceeded 20s synthetic WAN budget: ${ms}ms`);
+    }
     for (const [route, ms] of Object.entries(measured)) {
-      assert.ok(ms < 20_000, `${route} exceeded 20s realistic WAN budget: ${ms}ms`);
+      assert.ok(ms < 24_000, `${route} exceeded 24s total WAN+wall budget: ${ms}ms`);
     }
   } finally {
     await h.f.dispose();

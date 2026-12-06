@@ -55,6 +55,8 @@ import { web2Wire } from "./web2-journal.ts";
 export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
+  /** Optional request-scoped enrollment verifier used inside one attachment read. */
+  authenticateEnrollment?(draft: LinuxWeb2Draft): Promise<unknown>;
   activate?(
     attachment: Web2PublishingAttachment,
     draft: LinuxWeb2Draft,
@@ -111,13 +113,19 @@ export async function createWeb2PublishingSetup(
       pending: j.attachmentPending,
     };
   }
-  async function context(draft: LinuxWeb2Draft, ownerWallet: Address) {
+  async function context(
+    draft: LinuxWeb2Draft,
+    ownerWallet: Address,
+    options?: { skipInitialConfigRecheck?: boolean },
+  ) {
     insist(
       chain && input.publisher && input.publishing && input.hostInstallationId,
       "web2_publishing_authority_unavailable",
       503,
     );
-    await authenticateWeb2Enrollment(chain, draft);
+    await (input.publishing.authenticateEnrollment
+      ? input.publishing.authenticateEnrollment(draft)
+      : authenticateWeb2Enrollment(chain, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&
@@ -157,6 +165,7 @@ export async function createWeb2PublishingSetup(
           maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
         },
         chain.send,
+        chain.cache,
       );
       insist(
         read.eligibility.status === "available" &&
@@ -166,7 +175,7 @@ export async function createWeb2PublishingSetup(
       );
       return read.config;
     };
-    await currentConfiguration();
+    if (!options?.skipInitialConfigRecheck) await currentConfiguration();
     return {
       config,
       scope,
@@ -179,11 +188,16 @@ export async function createWeb2PublishingSetup(
       },
     };
   }
-  async function reselect(draft: LinuxWeb2Draft) {
+  async function reselect(
+    draft: LinuxWeb2Draft,
+    options?: { skipIntermediateConfigRecheck?: boolean },
+  ) {
     await journal.reload();
     const j = journal.value;
     insist(j, "web2_publishing_review_required", 409);
-    const c = await context(draft, j.selection.scope.ownerWallet);
+    const c = await context(draft, j.selection.scope.ownerWallet, {
+      skipInitialConfigRecheck: options?.skipIntermediateConfigRecheck,
+    });
     const selected = configuredGrantSelection(
       await input.publishing!.grants.prepare(structuredClone(c.scope), draft),
       c.scope,
@@ -205,7 +219,8 @@ export async function createWeb2PublishingSetup(
       "web2_original_authorization_changed",
       409,
     );
-    await c.verification.currentConfiguration();
+    if (!options?.skipIntermediateConfigRecheck)
+      await c.verification.currentConfiguration();
     return { j, c };
   }
   async function act(
@@ -379,7 +394,9 @@ export async function createWeb2PublishingSetup(
     snapshot,
     act,
     async attachment(draft: LinuxWeb2Draft): Promise<Web2PublishingAttachment> {
-      const { j, c } = await reselect(draft);
+      const { j, c } = await reselect(draft, {
+        skipIntermediateConfigRecheck: true,
+      });
       insist(
         j.attachment && j.accepted,
         "web2_publishing_attachment_required",

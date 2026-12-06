@@ -54,10 +54,20 @@ export async function communityCanonicalFetch(
       config, undefined, sourceRole,
     ),
     body = wire.body;
-  const source = localCanonicalCommunity(ports);
+  const fixedConfig = async () => config;
+  const attemptPorts: CatalogPublicationPorts = Object.create(ports, {
+    currentConfiguration: { value: fixedConfig, enumerable: true },
+    ownerVerification: {
+      value: ports.ownerVerification
+        ? { ...ports.ownerVerification, currentConfiguration: fixedConfig }
+        : undefined,
+      enumerable: true,
+    },
+  });
+  const source = localCanonicalCommunity(attemptPorts);
   const readyEvidence = async (p: AcceptedIntent) => {
     await source.source(p);
-    const original = await readCanonicalIntent(ports, p.jobId),
+    const original = await readCanonicalIntent(attemptPorts, p.jobId),
       lease = original.input.job.lease_token,
       phase = original.input.job.phase;
     insist(
@@ -66,7 +76,7 @@ export async function communityCanonicalFetch(
       409,
     );
     const current = async () => {
-      const live = await readCanonicalIntent(ports, p.jobId);
+      const live = await readCanonicalIntent(attemptPorts, p.jobId);
       insist(
         canonical(live.intent) === canonical(p),
         "recognition_intent_changed",
