@@ -766,6 +766,9 @@ async function verifyStartedUpstreamReadback(input: {
           503,
         );
 
+        if (feedJson.posts.length > 0 && !input.expectedPostId) {
+          insist(false, "web2_upgrade_readback_expected_post_required", 503);
+        }
         if (input.expectedPostId) {
           insist(
             feedJson.posts.some(
@@ -1753,11 +1756,18 @@ export async function executeWeb2StatePreservingUpgrade(
         signal ?? AbortSignal.timeout(15_000),
       );
       if (journal.phase !== "creating") await advance("creating", upgradeDigest);
-      await successorController.reconcileCreatedForUpgrade(
+      const reconciled = await successorController.reconcileCreatedForUpgrade(
         signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
         checkLive,
+        { allowStopped: true },
       );
-      await advance("created", upgradeDigest);
+      // L2 safety: if the verified signed successor container had already started
+      // (e.g. out-of-band start after a lost create reply), advance straight to the
+      // forward-only "starting" boundary rather than recording "created".
+      await advance(
+        reconciled.anyAlreadyStarted ? "starting" : "created",
+        upgradeDigest,
+      );
     }
     if (PHASE_ORDER[journal.phase] < PHASE_ORDER.completed) {
       await checkLive();
@@ -2636,5 +2646,230 @@ export function deriveWeb2SuccessorInputs(input: {
     targetDigest,
     unsignedControllerCommitment,
     controllerCommitmentTypedData,
+  };
+}
+
+export interface VerifiedCompletedWeb2Upgrade {
+  completed: CompletedWeb2UpgradeReceipt;
+  originalPlan: Web2InstallPlan;
+  originalNative: Web2NativeOriginal;
+  originalNativeDigest: string;
+  upgrade: Web2NativeUpgrade;
+  upgradePlan: Web2InstallPlan;
+  upgradeDigest: string;
+  launch: Web2LaunchConfiguration;
+}
+
+const RUNTIME_ADDED_OWNER_BINDINGS = new Set([
+  "COMMUNITY_NAME",
+  "PLAN_ID",
+  "OWNER_GRANT_JSON",
+  "OWNER_AUTHORIZATION_JSON",
+  "WEB2_PUBLISHING_ATTACHMENT_SHA256",
+  "WEB2_PUBLISHING_ATTACHMENT_JSON",
+  "WEB2_PUBLISHING_SELECTION_SHA256",
+  "OWNER_GRANT_ADMISSION_REFERENCE",
+  "WEB2_PUBLISHING_ACTIVATION_JSON",
+]);
+
+/** Refuse control-service actions while a state-preserving upgrade or rollback
+ * journal is still present on disk. Operators must reconcile via web2-upgrade-cli.ts
+ * before restarting the control service so no unsafe generation is started. */
+export async function assertNoInProgressWeb2Upgrade(
+  planDirectory: string,
+): Promise<void> {
+  const journal = await optionalWeb2Record<Web2UpgradeJournal>(
+    join(planDirectory, "web2-upgrade-journal.json"),
+  );
+  if (journal) {
+    insist(
+      false,
+      journal.phase === "rolling_back"
+        ? "web2_upgrade_rollback_in_progress"
+        : "web2_upgrade_in_progress_control_service_refused",
+      409,
+    );
+  }
+}
+
+/** Verify whether planDirectory holds a cleanly completed state-preserving
+ * upgrade matching the installed control service's signed policy and bootstrap.
+ * - Returns null on an ordinary generation-1 installation (no upgrade records).
+ * - Fails closed if an upgrade/rollback journal is present (in-progress upgrade).
+ * - Fails closed if only partial upgrade records exist.
+ * - Fails closed if the service's policy is stale (older generation than completed)
+ *   or mismatched against the completed successor binding, bootstrap, target,
+ *   launch config, or mirrors/graph bindings. */
+export async function readVerifiedCompletedWeb2Upgrade(input: {
+  policy: SignedRecord<Web2RuntimeBindingPolicy>;
+  bootstrap: SignedRecord<Web2BootstrapRelease>;
+  trust: TrustAnchor;
+  targetDigest: string;
+}): Promise<VerifiedCompletedWeb2Upgrade | null> {
+  const policy = verifyRecord(input.policy, input.trust);
+  const bootstrap = verifyRecord(input.bootstrap, input.trust);
+  const planDirectory = policy.bindingDirectory;
+
+  await assertNoInProgressWeb2Upgrade(planDirectory);
+
+  const completed = await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(
+    join(planDirectory, "web2-upgrade-completed.json"),
+  );
+  const committedUpgrade = await optionalWeb2Record<Web2NativeUpgrade>(
+    join(planDirectory, "web2-upgrade.json"),
+  );
+  if (!completed && !committedUpgrade) return null;
+  insist(
+    completed !== null && committedUpgrade !== null,
+    "web2_upgrade_state_incomplete",
+    409,
+  );
+  insist(
+    completed.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+      completed.installationId === policy.installationId &&
+      completed.durableScope === policy.graph.durableScope &&
+      Number.isSafeInteger(completed.generation) &&
+      completed.generation > 1,
+    "web2_service_successor_binding_mismatch",
+    409,
+  );
+  if (policy.generation < completed.generation) {
+    insist(false, "web2_service_stale_policy_after_upgrade", 409);
+  }
+  const policyDigest = canonicalDigest(input.policy);
+  const bootstrapDigest = canonicalDigest(input.bootstrap);
+  insist(
+    policy.generation === completed.generation &&
+      completed.successorPolicyDigest === policyDigest &&
+      completed.successorBootstrapDigest === bootstrapDigest &&
+      completed.targetDigest === input.targetDigest,
+    "web2_service_successor_binding_mismatch",
+    409,
+  );
+
+  const signedOriginalPlan = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+    join(planDirectory, "web2-original.json"),
+  );
+  const originalPlan = verifyRecord(signedOriginalPlan, input.trust);
+  insist(
+    originalPlan.schema === "pirate.linux-web2-install-plan/1" &&
+      originalPlan.installationId === policy.installationId &&
+      originalPlan.durableScope === policy.graph.durableScope &&
+      originalPlan.hostFingerprint === policy.hostFingerprint &&
+      originalPlan.draft.origin === policy.origin &&
+      canonicalDigest(originalPlan) === completed.originalPlanDigest,
+    "web2_service_original_plan_mismatch",
+    409,
+  );
+
+  const originalNative = await readPrivateJSON<Web2NativeOriginal>(
+    join(planDirectory, "web2-original-native.json"),
+    16 * 1024 ** 2,
+  );
+  await web2NativeOriginal(nativeCanonical(originalNative));
+  const originalNativeDigest = nativeDigest(originalNative);
+  insist(
+    originalNativeDigest === completed.originalDigest &&
+      canonicalDigest(originalNative.trust) === canonicalDigest(input.trust),
+    "web2_service_original_native_mismatch",
+    409,
+  );
+
+  const verifiedUpgrade = await web2NativeUpgrade(
+    nativeCanonical(committedUpgrade),
+    nativeCanonical(originalNative),
+  );
+  const upgradePlan = verifiedUpgrade.upgrade.record.body;
+  insist(
+    verifiedUpgrade.upgradeDigest === completed.upgradeDigest &&
+      upgradePlan.generation === policy.generation &&
+      upgradePlan.installationId === policy.installationId &&
+      upgradePlan.durableScope === policy.graph.durableScope &&
+      upgradePlan.releaseArtifactDigest === bootstrap.artifactDigest &&
+      upgradePlan.releaseSourceDigest === bootstrap.sourceDigest &&
+      upgradePlan.targetDigest === input.targetDigest &&
+      upgradePlan.hostFingerprint === policy.hostFingerprint,
+    "web2_service_upgrade_record_mismatch",
+    409,
+  );
+
+  const launch = await readPrivateJSON<Web2LaunchConfiguration>(
+    join(planDirectory, "web2-launch.json"),
+    16 * 1024 ** 2,
+  );
+  insist(
+    launch.schema === "pirate.linux-web2-launch/1" &&
+      launch.upgradeDigest === completed.upgradeDigest &&
+      launch.minimumGeneration === policy.generation &&
+      launch.currentAdmissionFile === policy.currentAdmissionFile &&
+      launch.privateRuntimeDirectory === policy.nativeRuntimeDirectory &&
+      launch.maintenanceDirectory === policy.target.maintenanceDirectory &&
+      canonicalDigest(launch.trust) === canonicalDigest(input.trust),
+    "web2_service_launch_policy_mismatch",
+    409,
+  );
+
+  const launchRelease = await verifyInstalledRelease(launch.release, input.trust);
+  insist(
+    launchRelease.schema === "pirate.complete-linux-web2-release/1" &&
+      launchRelease.artifactDigest === bootstrap.artifactDigest &&
+      launchRelease.sourceDigest === bootstrap.sourceDigest &&
+      launchRelease.imageId === bootstrap.imageId &&
+      launchRelease.root === bootstrap.root &&
+      canonicalDigest(
+        verifyRecord(launch.applicationRelease, input.trust),
+      ) === canonicalDigest(web2ApplicationReleaseBody(launchRelease)) &&
+      canonicalDigest(launch.applicationRelease) ===
+        canonicalDigest(committedUpgrade.release),
+    "web2_service_launch_release_mismatch",
+    409,
+  );
+
+  // Verify the committed launch graph matches the signed successor policy's
+  // graph and policy application bindings (including COMMUNITY_MIRRORS_JSON).
+  const {
+    directoryRuntimeBinding: launchDeploymentJson,
+    applicationBindings: launchAppBindings,
+    ...launchGraphRest
+  } = launchRelease.graph;
+  const { applicationBindings: policyAppBindings, ...policyGraphRest } =
+    policy.graph;
+  insist(
+    canonical(launchGraphRest) === canonical(policyGraphRest) &&
+      canonicalDigest(JSON.parse(launchDeploymentJson)) ===
+        canonicalDigest(originalPlan.draft.deployment),
+    "web2_service_launch_policy_mismatch",
+    409,
+  );
+  const activationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
+  const policySideBindings = launchAppBindings.filter(
+    (b) => !RUNTIME_ADDED_OWNER_BINDINGS.has(b.name),
+  );
+  const nameBinding = launchAppBindings.find((b) => b.name === "COMMUNITY_NAME");
+  const planIdBinding = launchAppBindings.find((b) => b.name === "PLAN_ID");
+  const activationBinding = launchAppBindings.find(
+    (b) => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON",
+  );
+  insist(
+    canonical(policySideBindings) === canonical(policyAppBindings) &&
+      nameBinding?.text === originalPlan.draft.name &&
+      planIdBinding?.text === originalPlan.draft.deployment.planId &&
+      (!activationBinding || activationBinding.file === activationFile),
+    "web2_service_launch_policy_mismatch",
+    409,
+  );
+
+  return {
+    completed,
+    originalPlan,
+    originalNative,
+    originalNativeDigest,
+    upgrade: committedUpgrade,
+    upgradePlan,
+    upgradeDigest: verifiedUpgrade.upgradeDigest,
+    launch,
   };
 }

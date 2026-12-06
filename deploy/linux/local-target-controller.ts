@@ -339,6 +339,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       await assertStartAllowed(config.maintenanceDirectory);
       const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+      let anyAlreadyStarted=false;
       for(const row of rows) {
         const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
         assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
@@ -359,6 +360,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           const validState=row.State.Status==="created" || (options?.allowStopped===true && (row.State.Status==="exited" || row.State.Running===true));
           assert(validState && !row.State.Paused && !row.State.Restarting && !row.State.Dead,
             "reconcile_created_state_invalid");
+          if(row.State.Status!=="created" || row.State.Running===true ||
+            (typeof row.State.StartedAt==="string" && row.State.StartedAt.length>0 && !row.State.StartedAt.startsWith("0001-01-01"))) {
+            anyAlreadyStarted=true;
+          }
           const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
           let existing: {id:string;key:string} | null = null;
           try { existing=await readPrivateJSON<{id:string;key:string}>(resourcePath); }
@@ -396,7 +401,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         await createJSON(config.resourceDirectory,evidenceId(spec.key),{id,key:spec.key,name:spec.name,
           installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
       }
-      return inspect(signal);
+      return { ...(await inspect(signal)), anyAlreadyStarted };
     },
     async dispose(){closed=true;} // No resource deletion, signal, lease/fence release.
   };

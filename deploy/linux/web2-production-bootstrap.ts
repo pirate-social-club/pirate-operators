@@ -28,6 +28,7 @@ import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
+import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import type { Web2BootstrapInputs } from "./web2-service.ts";
 
@@ -217,9 +218,19 @@ export async function createProductionWeb2BootstrapInputs(
         managedProfileHash: inputs.managedProfileHash, managedProfileGeneration: inputs.managedProfileGeneration };
       return managedLate;
     };
-    const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0 }), cacheTime: 0 });
+    const fixtureTransport = bindingPolicy.graph.fixtureTransport;
+    const rawFetch: typeof fetch = (input, init) => {
+      const request = new Request(input, init);
+      if (!fixtureTransport) return fetch(request, { redirect: "manual" });
+      const url = new URL(request.url);
+      const route = fixtureTransport.routes.find((row) => row.origin === url.origin);
+      if (!route) return fetch(request, { redirect: "manual" });
+      assert(bindingPolicy.graph.allowedOrigins.includes(url.origin), "unconfigured_native_fixture_origin");
+      return fetch(new Request(route.upstream + url.pathname + url.search, request), { redirect: "manual" });
+    };
+    const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0, fetchFn: rawFetch }), cacheTime: 0 });
     const defaultContentTransport = pinataFallbackTransport(
-      (request: Request) => fetch(request, { redirect: "manual" }),
+      (request: Request) => rawFetch(request),
     );
     const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
       cache: configurationBytes,
@@ -271,26 +282,35 @@ export async function createProductionWeb2BootstrapInputs(
       if (plan && policyCustody) {
         const targetDigest = web2TargetDigest(
           bindingPolicy.target, publicIngressFrom(bindingPolicy.ingress), bindingPolicy.nativeRuntimeDirectory);
+        const upgraded = await readVerifiedCompletedWeb2Upgrade({
+          policy: cfg.bindingPolicy,
+          bootstrap: cfg.bootstrap,
+          trust: cfg.trust,
+          targetDigest,
+        });
+        const activePlan = upgraded ? upgraded.upgradePlan : plan;
         const summary = wizard.installPlan;
         // Prepare retains the signed plan before its summary returns to the
         // Wizard. A restart at that cut may revalidate the same original draft.
         const matchesSelection = summary === null
           ? wizard.pending === "installation-prepare"
           : summary && plan.planId === summary.planId &&
-            canonicalDigest(plan) === summary.planDigest &&
+            (canonicalDigest(plan) === summary.planDigest ||
+              canonicalDigest(activePlan) === summary.planDigest) &&
             summary.installationId === cfg.installationId &&
-            plan.generation === summary.binding.generation;
-        assert(plan.schema === "pirate.linux-web2-install-plan/1" && matchesSelection &&
-          plan.planId === "web2-" + wizard.enrollment.enrollmentId.slice(2) &&
-          plan.installationId === cfg.installationId &&
-          plan.durableScope === bindingPolicy.graph.durableScope &&
-          Number.isSafeInteger(plan.generation) && plan.generation >= bindingPolicy.generation &&
-          plan.releaseArtifactDigest === bootstrapBody.artifactDigest &&
-          plan.releaseSourceDigest === bootstrapBody.sourceDigest &&
-          plan.targetDigest === targetDigest && plan.hostFingerprint === bindingPolicy.hostFingerprint &&
-          plan.registrationAuthority.registrar === chain.registrar &&
-          plan.registrationAuthority.registrarRevision === String(chain.registrarRevision) &&
-          plan.registrationAuthority.maxSafeBlockAgeSeconds === String(chain.maxSafeBlockAgeSeconds),
+            (plan.generation === summary.binding.generation ||
+              activePlan.generation === summary.binding.generation);
+        assert(activePlan.schema === "pirate.linux-web2-install-plan/1" && matchesSelection &&
+          activePlan.planId === "web2-" + wizard.enrollment.enrollmentId.slice(2) &&
+          activePlan.installationId === cfg.installationId &&
+          activePlan.durableScope === bindingPolicy.graph.durableScope &&
+          Number.isSafeInteger(activePlan.generation) && activePlan.generation >= bindingPolicy.generation &&
+          activePlan.releaseArtifactDigest === bootstrapBody.artifactDigest &&
+          activePlan.releaseSourceDigest === bootstrapBody.sourceDigest &&
+          activePlan.targetDigest === targetDigest && activePlan.hostFingerprint === bindingPolicy.hostFingerprint &&
+          activePlan.registrationAuthority.registrar === chain.registrar &&
+          activePlan.registrationAuthority.registrarRevision === String(chain.registrarRevision) &&
+          activePlan.registrationAuthority.maxSafeBlockAgeSeconds === String(chain.maxSafeBlockAgeSeconds),
           "web2_original_installation_changed");
       }
       let draft: LinuxWeb2Draft;

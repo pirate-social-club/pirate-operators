@@ -68,13 +68,25 @@ import {
   type PublicIngress,
 } from "./public-ingress.ts";
 import {
+  nativeCanonical,
+  nativeDigest,
+} from "../../packages/community/native-business-binding.ts";
+import {
   web2ApplicationReleaseBody,
+  web2NativeOriginal,
+  web2NativeUpgrade,
   type Web2NativeOriginal,
+  type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
 import {
   web2PublishingActivationBody,
   type Web2PublishingActivation,
 } from "../../packages/community/web2-publishing-activation.ts";
+import {
+  assertNoInProgressWeb2Upgrade,
+  type CompletedWeb2UpgradeReceipt,
+} from "./web2-state-preserving-upgrade.ts";
+import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
 
@@ -166,6 +178,13 @@ export interface Web2InstallationHostInputs {
   hostFingerprint: string;
   nativeRuntimeDirectory: string;
   now: () => number;
+  /** Present only after a verified completed state-preserving upgrade (generation N+1).
+   * Immutable gen-1 web2-original.json and web2-original-native.json stay intact. */
+  activeUpgrade?: {
+    upgrade: Web2NativeUpgrade;
+    upgradeDigest: string;
+    originalNativeDigest: string;
+  };
   checkVacancy?(plan: Web2InstallPlan, created: boolean): Promise<void>;
   signProfile(
     body: Web2InstallPlan,
@@ -192,6 +211,7 @@ export async function createWeb2Installation(
     planDirectory: input.planDirectory,
     hostFingerprint: input.hostFingerprint,
     nativeRuntimeDirectory: input.nativeRuntimeDirectory,
+    activeUpgrade: input.activeUpgrade,
   });
   const chain = ownWeb2ChainAuthority(input.chain),
     ingress = publicIngressFrom(input.ingress);
@@ -266,6 +286,9 @@ export async function createWeb2Installation(
       selected.nativeRuntimeDirectory,
     ),
     originalPath = join(selected.planDirectory, "web2-original.json"),
+    originalNativePath = join(selected.planDirectory, "web2-original-native.json"),
+    upgradePath = join(selected.planDirectory, "web2-upgrade.json"),
+    completedUpgradePath = join(selected.planDirectory, "web2-upgrade-completed.json"),
     activationFile = join(
       dirname(selected.currentAdmissionFile),
       "web2-publishing-activation.json",
@@ -417,9 +440,99 @@ export async function createWeb2Installation(
     await open();
     return { evidence, admission, registrationWitness };
   }
+  async function loadActiveUpgrade(): Promise<{
+    record: SignedRecord<Web2InstallPlan>;
+    body: Web2InstallPlan;
+    originalBody: Web2InstallPlan;
+    upgradeDigest: string;
+  }> {
+    assert(selected.activeUpgrade, "web2_active_upgrade_missing");
+    await assertNoInProgressWeb2Upgrade(selected.planDirectory);
+    const originalRecord =
+        await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath),
+      originalBody = verifyRecord(originalRecord, selected.trust);
+    const originalNative = await readPrivateJSON<Web2NativeOriginal>(
+      originalNativePath,
+      16 * 1024 ** 2,
+    );
+    await web2NativeOriginal(nativeCanonical(originalNative));
+    assert.equal(
+      nativeDigest(originalNative),
+      selected.activeUpgrade.originalNativeDigest,
+      "original_web2_native_changed",
+    );
+    const committedUpgrade = await readPrivateJSON<Web2NativeUpgrade>(
+      upgradePath,
+      16 * 1024 ** 2,
+    );
+    const verifiedUpgrade = await web2NativeUpgrade(
+      nativeCanonical(committedUpgrade),
+      nativeCanonical(originalNative),
+    );
+    assert.equal(
+      verifiedUpgrade.upgradeDigest,
+      selected.activeUpgrade.upgradeDigest,
+      "active_web2_upgrade_changed",
+    );
+    const completed = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
+      completedUpgradePath,
+    );
+    assert(
+      completed.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+        completed.installationId === lease.installationId &&
+        completed.durableScope === release.graph.durableScope &&
+        completed.originalDigest === selected.activeUpgrade.originalNativeDigest &&
+        completed.upgradeDigest === selected.activeUpgrade.upgradeDigest &&
+        completed.targetDigest === targetDigest &&
+        completed.generation === verifiedUpgrade.upgrade.record.body.generation,
+      "active_web2_upgrade_receipt_mismatch",
+    );
+    const body = verifiedUpgrade.upgrade.record.body;
+    assert(
+      body.schema === "pirate.linux-web2-install-plan/1" &&
+        body.planId === originalBody.planId &&
+        body.installationId === lease.installationId &&
+        body.durableScope === release.graph.durableScope &&
+        body.releaseArtifactDigest === release.artifactDigest &&
+        body.releaseSourceDigest === release.sourceDigest &&
+        body.publishingAttachmentDigest ===
+          selected.applicationRelease.body.publishingAttachmentDigest &&
+        body.targetDigest === targetDigest &&
+        body.hostFingerprint === selected.hostFingerprint &&
+        Number.isSafeInteger(body.generation) &&
+        body.generation >= selected.minimumGeneration,
+      "active_web2_upgrade_changed",
+    );
+    assert(
+      canonicalDigest(linuxWeb2DraftFrom(body.draft)) ===
+        canonicalDigest(body.draft) &&
+        canonicalDigest(originalBody.draft) === canonicalDigest(body.draft),
+      "original_web2_draft_changed",
+    );
+    return {
+      record: verifiedUpgrade.upgrade.record,
+      body,
+      originalBody,
+      upgradeDigest: verifiedUpgrade.upgradeDigest,
+    };
+  }
   async function load(selection: LinuxWeb2PlanSelection) {
     await open();
     assert(Object.keys(selection).sort().join(",") === "planDigest,planId");
+    if (selected.activeUpgrade) {
+      const active = await loadActiveUpgrade();
+      assert(
+        active.body.planId === selection.planId &&
+          (canonicalDigest(active.body) === selection.planDigest ||
+            canonicalDigest(active.originalBody) === selection.planDigest),
+        "original_web2_installation_changed",
+      );
+      return {
+        record: active.record,
+        body: active.body,
+        originalBody: active.originalBody,
+      };
+    }
     const record =
         await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath),
       body = verifyRecord(record, selected.trust);
@@ -446,7 +559,7 @@ export async function createWeb2Installation(
       canonicalDigest(linuxWeb2DraftFrom(body.draft)) ===
         canonicalDigest(body.draft),
     );
-    return { record, body };
+    return { record, body, originalBody: body };
   }
   const selectionFor = (p: Web2InstallPlan) => ({
     planId: p.planId,
@@ -506,15 +619,17 @@ export async function createWeb2Installation(
     try {
       await authorize(body.draft, body.planId, body.generation);
       const state = await controller.inspect(AbortSignal.timeout(45000));
-      const intent = await optionalRecord(
-        join(selected.planDirectory, "web2-start-intent.json"),
-      );
-      if (!intent) {
-        assert(
-          state.resources.every((r) => r.actual === null),
-          "unrecorded_installation_effect",
+      if (!selected.activeUpgrade) {
+        const intent = await optionalRecord(
+          join(selected.planDirectory, "web2-start-intent.json"),
         );
-        return { ...base, state: "prepared" };
+        if (!intent) {
+          assert(
+            state.resources.every((r) => r.actual === null),
+            "unrecorded_installation_effect",
+          );
+          return { ...base, state: "prepared" };
+        }
       }
       if (!state.resources.every((r) => r.actual?.State.Running))
         return {
@@ -664,42 +779,76 @@ export async function createWeb2Installation(
           await authorize(body.draft, body.planId, body.generation);
         };
         await current();
-        const intent = {
-          ...selectionFor(body),
-          targetDigest,
-          installationId: body.installationId,
-        };
-        const prior = await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        );
-        if (!prior) await checkVacancy?.(body, false);
-        let neverStarted = !prior;
-        await retain(selected.planDirectory, "web2-launch", {
-          schema: "pirate.linux-web2-launch/1",
-          release: selected.release,
-          applicationRelease: selected.applicationRelease,
-          trust: selected.trust,
-          currentAdmissionFile: selected.currentAdmissionFile,
-          minimumGeneration: body.generation,
-          privateRuntimeDirectory: selected.nativeRuntimeDirectory,
-          maintenanceDirectory: selected.target.maintenanceDirectory,
-        });
-        if (prior) {
-          assert(
-            canonicalDigest(prior) === canonicalDigest(intent),
-            "original_start_intent_changed",
+        let neverStarted = false;
+        if (selected.activeUpgrade) {
+          await assertNoInProgressWeb2Upgrade(selected.planDirectory);
+          const expectedLaunch: Web2LaunchConfiguration = {
+            schema: "pirate.linux-web2-launch/1",
+            release: selected.release,
+            applicationRelease: selected.applicationRelease,
+            trust: selected.trust,
+            currentAdmissionFile: selected.currentAdmissionFile,
+            minimumGeneration: body.generation,
+            privateRuntimeDirectory: selected.nativeRuntimeDirectory,
+            maintenanceDirectory: selected.target.maintenanceDirectory,
+            upgradeDigest: selected.activeUpgrade.upgradeDigest,
+          };
+          const existingLaunch = await readPrivateJSON<Web2LaunchConfiguration>(
+            nativeLaunchFile,
+            16 * 1024 ** 2,
           );
-          // A lost create reply does not authorize creating/adopting missing resources.
+          assert(
+            canonicalDigest(existingLaunch) === canonicalDigest(expectedLaunch),
+            "original_install_record_changed",
+          );
+          // A completed upgrade must already have its successor container(s) on
+          // the host; control-service restart never silently recreates missing resources.
           const state = await controller.inspect(AbortSignal.timeout(45000));
           assert(
             state.resources.every((r) => r.actual !== null),
             "original_start_effect_uncertain",
           );
-          neverStarted = state.resources.every((r) => r.actual.State.Status === "created");
+          neverStarted = state.resources.every(
+            (r) => r.actual.State.Status === "created",
+          );
         } else {
-          await retain(selected.planDirectory, "web2-start-intent", intent);
-          await current();
-          await controller.create(AbortSignal.timeout(180000), current);
+          const intent = {
+            ...selectionFor(body),
+            targetDigest,
+            installationId: body.installationId,
+          };
+          const prior = await optionalRecord(
+            join(selected.planDirectory, "web2-start-intent.json"),
+          );
+          if (!prior) await checkVacancy?.(body, false);
+          neverStarted = !prior;
+          await retain(selected.planDirectory, "web2-launch", {
+            schema: "pirate.linux-web2-launch/1",
+            release: selected.release,
+            applicationRelease: selected.applicationRelease,
+            trust: selected.trust,
+            currentAdmissionFile: selected.currentAdmissionFile,
+            minimumGeneration: body.generation,
+            privateRuntimeDirectory: selected.nativeRuntimeDirectory,
+            maintenanceDirectory: selected.target.maintenanceDirectory,
+          });
+          if (prior) {
+            assert(
+              canonicalDigest(prior) === canonicalDigest(intent),
+              "original_start_intent_changed",
+            );
+            // A lost create reply does not authorize creating/adopting missing resources.
+            const state = await controller.inspect(AbortSignal.timeout(45000));
+            assert(
+              state.resources.every((r) => r.actual !== null),
+              "original_start_effect_uncertain",
+            );
+            neverStarted = state.resources.every((r) => r.actual.State.Status === "created");
+          } else {
+            await retain(selected.planDirectory, "web2-start-intent", intent);
+            await current();
+            await controller.create(AbortSignal.timeout(180000), current);
+          }
         }
         await retainPublicIngress(ingress, lease);
         await current();
@@ -766,13 +915,15 @@ export async function createWeb2Installation(
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
       const run = exclusive(async () => {
-        const { body } = await load(owned);
+        const { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
-        const startIntent = await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        );
-        if (!startIntent) return observation(owned);
-        const signedActivation = await readSignedPublishingActivation(body);
+        if (!selected.activeUpgrade) {
+          const startIntent = await optionalRecord(
+            join(selected.planDirectory, "web2-start-intent.json"),
+          );
+          if (!startIntent) return observation(owned);
+        }
+        const signedActivation = await readSignedPublishingActivation(originalBody);
         insist(
           signedActivation !== null &&
             signedActivation.digest === activationDigest,
@@ -980,7 +1131,7 @@ export async function createWeb2Installation(
           current,
           PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
         );
-        const postSigned = await readSignedPublishingActivation(body);
+        const postSigned = await readSignedPublishingActivation(originalBody);
         insist(
           postSigned !== null && postSigned.digest === activationDigest,
           "web2_publishing_activation_changed",
@@ -1044,6 +1195,50 @@ export async function createWeb2Installation(
     status: (selection) => observation(structuredClone(selection)),
     async resumeOriginal() {
       await open();
+      await assertNoInProgressWeb2Upgrade(selected.planDirectory);
+      if (selected.activeUpgrade) {
+        const active = await loadActiveUpgrade();
+        const selection = selectionFor(active.body);
+        await load(selection);
+        const restartIntent = await readStrictRestartIntent(active.originalBody);
+        if (restartIntent) {
+          const signedActivation = await readSignedPublishingActivation(
+            active.originalBody,
+          );
+          insist(
+            signedActivation !== null,
+            "web2_publishing_activation_changed",
+            409,
+          );
+          if (signedActivation.digest === restartIntent.activationDigest) {
+            return service.activatePublishing!(selection, signedActivation.digest);
+          }
+          return exclusive(async () => {
+            const current = async () => {
+              await authorize(
+                active.body.draft,
+                active.body.planId,
+                active.body.generation,
+              );
+            };
+            await current();
+            const state = await controller.inspect(
+              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+            );
+            if (state.resources.every((r) => r.actual?.State.Running)) {
+              await ensurePublicIngress(current);
+            }
+            await lease.record("web2-publishing-activation-intent-superseded", {
+              planId: active.body.planId,
+              planDigest: canonicalDigest(active.body),
+              staleActivationDigest: restartIntent.activationDigest,
+              currentActivationDigest: signedActivation.digest,
+            });
+            return observation(selection);
+          });
+        }
+        return service.apply(selection);
+      }
       const retained =
         await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
       if (!retained) return null;

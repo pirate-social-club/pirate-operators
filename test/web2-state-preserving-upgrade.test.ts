@@ -13,6 +13,7 @@ import {
   connect as createNetConnection,
   createServer as createNetServer,
 } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { once } from "node:events";
 import { request as httpsRequest } from "node:https";
 import {
@@ -42,7 +43,10 @@ import {
   hash,
   processIdentity,
 } from "../deploy/linux/backend-state.ts";
+import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
 import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
+import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
+import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import {
   canonicalDigest,
   evidenceId,
@@ -1024,6 +1028,15 @@ async function createDisposableInstallationFixture(t: TestContext) {
 
   const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
   const upstreamCa = await readFile(tls.certificateFile);
+  const ingressHttpPort = await reserveLoopbackPort();
+  const ingressHttpsPort = await reserveLoopbackPort();
+  const ingressCertDir = join(dirs.secrets, "ingress-tls");
+  await mkdir(ingressCertDir, { recursive: true, mode: 0o700 });
+  const ingressTls = await generateSelfSignedTls(ingressCertDir, originHost);
+  const ingressCa = await readFile(ingressTls.certificateFile);
+  const ingressPkiDir = join(dirs.ingressData, "pki", "authorities", "local");
+  await mkdir(ingressPkiDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(ingressPkiDir, "root.crt"), ingressCa, { mode: 0o600 });
   const readbackKeyFile = join(dirs.secrets, "readback.key");
   await writeFile(readbackKeyFile, randomBytes(32), { mode: 0o600 });
   const publisherKeyFile = join(dirs.secrets, "publisher.key");
@@ -1031,8 +1044,50 @@ async function createDisposableInstallationFixture(t: TestContext) {
     mode: 0o600,
   });
   await writeFile(join(dirs.plan, "probe-plan.json"), "{}\n", { mode: 0o600 });
-  const caddyStubPath = join(dirs.secrets, "caddy-stub");
-  await writeFile(caddyStubPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const caddyStubPath = join(dirs.secrets, "caddy-stub.mjs");
+  const caddyProxyScript = `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request as httpsReq } from "node:https";
+const key = readFileSync(${JSON.stringify(ingressTls.keyFile)});
+const cert = readFileSync(${JSON.stringify(ingressTls.certificateFile)});
+const ca = readFileSync(${JSON.stringify(tls.certificateFile)});
+const server = createServer({ key, cert }, (req, res) => {
+  if (req.headers.host !== ${JSON.stringify(originHost)}) {
+    res.writeHead(421).end("wrong host");
+    return;
+  }
+  const headers = { ...req.headers, host: ${JSON.stringify(originHost)} };
+  const forward = httpsReq(
+    {
+      hostname: "127.0.0.1",
+      port: ${upstreamPort},
+      servername: ${JSON.stringify(upstreamServerName)},
+      ca,
+      method: req.method,
+      path: req.url,
+      headers,
+      timeout: 15000,
+    },
+    (up) => {
+      res.writeHead(up.statusCode ?? 502, up.headers);
+      up.pipe(res);
+    },
+  );
+  forward.on("error", () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end("upstream error");
+  });
+  req.pipe(forward);
+});
+server.listen(${ingressHttpsPort}, "127.0.0.1");
+const stop = () => {
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`;
+  await writeFile(caddyStubPath, caddyProxyScript, { mode: 0o700 });
 
   // Write key agent private signing key and 32-byte HMAC auth key.
   const signingKeyFile = join(dirs.keyAgent, "issuer.pkcs8");
@@ -1314,8 +1369,8 @@ async function createDisposableInstallationFixture(t: TestContext) {
     executableSha256: hash(await readFile(caddyStubPath)),
     configurationFile: join(dirs.ingressConfig, "Caddyfile"),
     dataDirectory: dirs.ingressData,
-    httpPort: 18080,
-    httpsPort: 18444,
+    httpPort: ingressHttpPort,
+    httpsPort: ingressHttpsPort,
     tls: { kind: "local-fixture-ca" },
   };
 
@@ -2095,6 +2150,8 @@ async function createDisposableInstallationFixture(t: TestContext) {
     upstreamPort,
     upstreamServerName,
     upstreamCa,
+    ingressCa,
+    chain,
     docker,
     keyServer,
     ingress,
@@ -2103,6 +2160,10 @@ async function createDisposableInstallationFixture(t: TestContext) {
     successorPolicy,
     gen1Bootstrap,
     gen2Bootstrap,
+    gen1FullReleaseBody,
+    signedGen1Release,
+    signedGen1AppRelease,
+    signedGen1Admission,
     gen1MigrationPlan,
     gen2MigrationPlan,
     gen1OriginalNative,
@@ -3459,6 +3520,15 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
 
   const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
   const upstreamCa = await readFile(tls.certificateFile);
+  const ingressHttpPort = await reserveLoopbackPort();
+  const ingressHttpsPort = await reserveLoopbackPort();
+  const ingressCertDir = join(dirs.secrets, "ingress-tls");
+  await mkdir(ingressCertDir, { recursive: true, mode: 0o700 });
+  const ingressTls = await generateSelfSignedTls(ingressCertDir, originHost);
+  const ingressCa = await readFile(ingressTls.certificateFile);
+  const ingressPkiDir = join(dirs.ingressData, "pki", "authorities", "local");
+  await mkdir(ingressPkiDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(ingressPkiDir, "root.crt"), ingressCa, { mode: 0o600 });
   const readbackKeyFile = join(dirs.secrets, "readback.key");
   await writeFile(readbackKeyFile, randomBytes(32), { mode: 0o600 });
   const publisherKeyFile = join(dirs.secrets, "publisher.key");
@@ -3466,8 +3536,50 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
     mode: 0o600,
   });
   await writeFile(join(dirs.plan, "probe-plan.json"), "{}\n", { mode: 0o600 });
-  const caddyStubPath = join(dirs.secrets, "caddy-stub");
-  await writeFile(caddyStubPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const caddyStubPath = join(dirs.secrets, "caddy-stub.mjs");
+  const caddyProxyScript = `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request as httpsReq } from "node:https";
+const key = readFileSync(${JSON.stringify(ingressTls.keyFile)});
+const cert = readFileSync(${JSON.stringify(ingressTls.certificateFile)});
+const ca = readFileSync(${JSON.stringify(tls.certificateFile)});
+const server = createServer({ key, cert }, (req, res) => {
+  if (req.headers.host !== ${JSON.stringify(originHost)}) {
+    res.writeHead(421).end("wrong host");
+    return;
+  }
+  const headers = { ...req.headers, host: ${JSON.stringify(originHost)} };
+  const forward = httpsReq(
+    {
+      hostname: "127.0.0.1",
+      port: ${upstreamPort},
+      servername: ${JSON.stringify(upstreamServerName)},
+      ca,
+      method: req.method,
+      path: req.url,
+      headers,
+      timeout: 15000,
+    },
+    (up) => {
+      res.writeHead(up.statusCode ?? 502, up.headers);
+      up.pipe(res);
+    },
+  );
+  forward.on("error", () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end("upstream error");
+  });
+  req.pipe(forward);
+});
+server.listen(${ingressHttpsPort}, "127.0.0.1");
+const stop = () => {
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+};
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`;
+  await writeFile(caddyStubPath, caddyProxyScript, { mode: 0o700 });
   const signingKeyFile = join(dirs.keyAgent, "issuer.pkcs8");
   await writeFile(signingKeyFile, signingKey, { mode: 0o600 });
   const keyAuthBytes = randomBytes(32);
@@ -3858,8 +3970,8 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     executableSha256: hash(await readFile(caddyStubPath)),
     configurationFile: join(dirs.ingressConfig, "Caddyfile"),
     dataDirectory: dirs.ingressData,
-    httpPort: 18080,
-    httpsPort: 18444,
+    httpPort: ingressHttpPort,
+    httpsPort: ingressHttpsPort,
     tls: { kind: "local-fixture-ca" },
   };
 
@@ -5009,6 +5121,80 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   const racedForward = await runOperatorCli(f4.cliConfigPath, "upgrade");
   assert.equal(racedForward.exitCode, 0, racedForward.stderr);
   assert.equal((JSON.parse(racedForward.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
+
+  // Part F (L2): lost create reply (journal at "creating", no resource evidence),
+  // then verified signed successor starts outside the upgrade, initializes D1, stops,
+  // and receipt is removed. Rollback must refuse with ZERO file/container changes,
+  // and exact forward retry must recover without manual cleanup and serve HTTPS!
+  const f5 = await createDisposableInstallationFixture(t);
+  const f5St = await f5.docker.readState();
+  f5St.injectLostReply = "create";
+  await f5.docker.writeState(f5St);
+  assert.notEqual((await runOperatorCli(f5.cliConfigPath, "upgrade")).exitCode, 0);
+  const f5JournalPath = join(f5.dirs.plan, "web2-upgrade-journal.json");
+  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(f5JournalPath)).phase, "creating");
+  const f5Gen2Id = (await f5.docker.readState()).containers[0]!.Id;
+  await execFileAsync(f5.docker.docker, ["container", "start", f5Gen2Id]);
+  await waitForUpstreamReady(f5.upstreamPort, f5.upstreamCa, f5.upstreamServerName, f5.originHost, 60_000);
+  await execFileAsync(f5.docker.docker, ["container", "stop", "--time", "30", f5Gen2Id]);
+  await rm(join(f5.dirs.readiness, "web2-initialize-receipt.json"), { force: true });
+
+  const f5SnapDirs = async () => ({
+    plan: await hashTree(f5.dirs.plan),
+    admission: await hashTree(f5.dirs.admission),
+    maintenance: await hashTree(f5.dirs.maintenance),
+    resources: await hashTree(f5.dirs.resources),
+    database: await hashTree(f5.dirs.database),
+    objects: await hashTree(f5.dirs.objects),
+    readiness: await hashTree(f5.dirs.readiness),
+  });
+  const f5SnapDocker = async () => {
+    const st = await f5.docker.readState();
+    return {
+      counts: structuredClone(st.counts),
+      containers: st.containers.map((c) => ({
+        Id: c.Id,
+        Name: c.Name,
+        Status: c.State.Status,
+        Running: c.State.Running,
+        Pid: c.State.Pid,
+        StartedAt: c.State.StartedAt,
+      })),
+    };
+  };
+  const f5BeforeFiles = await f5SnapDirs();
+  const f5BeforeDocker = await f5SnapDocker();
+  const f5Rb = await runOperatorCli(f5.cliConfigPath, "rollback");
+  assert.notEqual(f5Rb.exitCode, 0);
+  assert.match(f5Rb.stderr, /web2_upgrade_rollback_successor_already_started/);
+  assert.deepEqual(await f5SnapDirs(), f5BeforeFiles);
+  assert.deepEqual(await f5SnapDocker(), f5BeforeDocker);
+  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(f5JournalPath)).phase, "creating");
+
+  const f5Forward = await runOperatorCli(f5.cliConfigPath, "upgrade");
+  assert.equal(f5Forward.exitCode, 0, f5Forward.stderr);
+  const f5Outcome = JSON.parse(f5Forward.stdout.trim()) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(f5Outcome.generation, 2);
+  const f5Receipt = await readPrivateJSON<{ upgradeDigest: string; generation: number }>(
+    join(f5.dirs.readiness, "web2-initialize-receipt.json"),
+  );
+  assert.equal(f5Receipt.upgradeDigest, f5Outcome.upgradeDigest);
+  assert.equal(f5Receipt.generation, 2);
+  await assert.rejects(() => lstat(f5JournalPath));
+  await assert.rejects(() => lstat(join(f5.dirs.maintenance, "maintenance-guard.json")));
+  assert(await lstat(join(f5.dirs.plan, "web2-upgrade-completed.json")));
+  const f5ReadyClient = await httpsCall({
+    port: f5.upstreamPort,
+    ca: f5.upstreamCa,
+    serverName: f5.upstreamServerName,
+    host: f5.originHost,
+    path: "/.well-known/pirate-client.json",
+  });
+  assert.equal(f5ReadyClient.status, 200);
+  assert.deepEqual(
+    (JSON.parse(f5ReadyClient.body.toString("utf8")) as { mirrors: string[] }).mirrors,
+    [QUALIFIED_MIRROR_CID],
+  );
 });
 
 async function setupRaceFixture(t: TestContext) {
@@ -5019,3 +5205,439 @@ async function setupRaceFixture(t: TestContext) {
   assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
   return f;
 }
+
+test("installed control service resumes gen-1 before upgrade, refuses in-progress/stale/mismatched bindings, and restores public ingress and gen-2 state across shutdown and repeat restarts", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const wizardDir = join(f.root, "control-wizard");
+  const nonceDir = join(f.root, "control-nonces");
+  await mkdir(wizardDir, { recursive: true, mode: 0o700 });
+  await mkdir(nonceDir, { recursive: true, mode: 0o700 });
+
+  // Retain normal gen-1 web2-binding-intent.json, web2-bound-runtime.json, and
+  // web2-start-intent.json (matching gen-1 graphFor without optional publishing wrapper).
+  const gen1GraphForBinder: NativeGraph = {
+    ...structuredClone(f.priorPolicy.body.graph),
+    directoryRuntimeBinding: JSON.stringify(f.gen1OriginalPlanBody.draft.deployment),
+    applicationBindings: [
+      ...structuredClone(f.priorPolicy.body.graph.applicationBindings),
+      { name: "COMMUNITY_NAME", text: f.gen1OriginalPlanBody.draft.name },
+      { name: "PLAN_ID", text: f.gen1OriginalPlanBody.draft.deployment.planId },
+    ],
+  };
+  const gen1BoundReleaseBody: FullRelease = {
+    ...structuredClone(f.gen1Bootstrap.body),
+    schema: "pirate.complete-linux-web2-release/1",
+    graph: gen1GraphForBinder,
+    requiredRoles: gen1GraphForBinder.requiredRoles,
+  };
+  const signedGen1BoundRelease = signRecord(gen1BoundReleaseBody, f.trust, f.signingKey);
+  const signedGen1BoundAppRelease = signRecord(
+    web2ApplicationReleaseBody(gen1BoundReleaseBody),
+    f.trust,
+    f.signingKey,
+  );
+  const gen1BindingIntent = {
+    schema: "pirate.web2-runtime-binding-intent/1",
+    bootstrapDigest: canonicalDigest(f.gen1Bootstrap),
+    policyDigest: canonicalDigest(f.priorPolicy),
+    draft: f.gen1OriginalPlanBody.draft,
+    release: gen1BoundReleaseBody,
+    admission: f.signedGen1Admission.body,
+  };
+  await writeFile(
+    join(f.dirs.plan, "web2-binding-intent.json"),
+    JSON.stringify(gen1BindingIntent) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    join(f.dirs.plan, "web2-bound-runtime.json"),
+    JSON.stringify({
+      schema: "pirate.web2-bound-runtime/1",
+      intent: gen1BindingIntent,
+      release: signedGen1BoundRelease,
+      applicationRelease: signedGen1BoundAppRelease,
+      admission: f.signedGen1Admission,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    f.priorPolicy.body.currentAdmissionFile,
+    JSON.stringify(f.signedGen1Admission) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    join(f.dirs.plan, "web2-start-intent.json"),
+    JSON.stringify({
+      planId: f.gen1OriginalPlanBody.planId,
+      planDigest: canonicalDigest(f.gen1OriginalPlanBody),
+      targetDigest: f.gen1TargetDigest,
+      installationId: f.installationId,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  // Save gen-1 launch with retainWeb2Record JSON serialization so gen-1 retain() passes,
+  // while keeping WEB2_PUBLISHING_ACTIVATION_JSON on disk for upgrade continuity.
+  const savedGen1LaunchWithActivation = await readFile(join(f.dirs.plan, "web2-launch.json"), "utf8");
+  await writeFile(
+    join(f.dirs.plan, "web2-launch.json"),
+    JSON.stringify({
+      schema: "pirate.linux-web2-launch/1",
+      release: signedGen1BoundRelease,
+      applicationRelease: signedGen1BoundAppRelease,
+      trust: f.trust,
+      currentAdmissionFile: f.priorPolicy.body.currentAdmissionFile,
+      minimumGeneration: 1,
+      privateRuntimeDirectory: f.dirs.runtime,
+      maintenanceDirectory: f.dirs.maintenance,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Helper that boots an actual foreground control service (lease + createWeb2BootstrapInstallation
+  // + startPairedOperator with beforeListen: resumeOriginal), matching web2-service.ts!
+  const startControlService = async (
+    bootstrapRec: SignedRecord<Web2BootstrapRelease>,
+    policyRec: SignedRecord<Web2RuntimeBindingPolicy>,
+    nowFn: () => number = Date.now,
+  ) => {
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    const installation = await createWeb2BootstrapInstallation(
+      {
+        bootstrap: bootstrapRec,
+        trust: f.trust,
+        policy: policyRec,
+        lease: control.lease,
+        chain: f.chain,
+        now: nowFn,
+        signRelease: async () => {
+          throw new Error("unexpected_sign_on_service_restart");
+        },
+        signApplicationRelease: async () => {
+          throw new Error("unexpected_sign_on_service_restart");
+        },
+        signAdmission: async () => {
+          throw new Error("unexpected_sign_on_service_restart");
+        },
+        signProfile: async () => {
+          throw new Error("unexpected_sign_on_service_restart");
+        },
+      },
+      wizardDir,
+    );
+    const frontPort = await reserveLoopbackPort();
+    const innerPort = await reserveLoopbackPort();
+    try {
+      const paired = await startPairedOperator({
+        installationId: f.installationId,
+        frontPort,
+        innerPort,
+        setup: "linux-web2",
+        pairingSecret: randomBytes(32),
+        pairingNonceDirectory: nonceDir,
+        assertHeld: () => control.lease.assertHeld(),
+        beforeListen: () => installation.resumeOriginal(),
+        createRuntime: async () => {
+          const srv = createHttpServer((_req, res) => {
+            res.writeHead(200).end("ok");
+          });
+          return {
+            server: srv,
+            listen: (port: number) =>
+              new Promise<void>((resolve, reject) => {
+                srv.once("error", reject);
+                srv.listen(port, "127.0.0.1", () => resolve());
+              }),
+            close: () =>
+              new Promise<void>((resolve) => {
+                srv.closeAllConnections();
+                srv.close(() => resolve());
+              }),
+          };
+        },
+      });
+      return {
+        async shutdown() {
+          await installation.shutdownService();
+          await paired.close(() => installation.port.close());
+          await control.closeControl();
+        },
+      };
+    } catch (error) {
+      await installation.shutdownService().catch(() => {});
+      await control.closeControl().catch(() => {});
+      throw error;
+    }
+  };
+
+  const verifyThroughPublicIngress = async (expectedMirrors: string[]) => {
+    const ext = "https://jazleeuw.eth.limo";
+    const clientRes = await httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/.well-known/pirate-client.json",
+      headers: { origin: ext },
+    });
+    assert.equal(clientRes.status, 200);
+    assert.equal(clientRes.headers["access-control-allow-origin"], "*");
+    assert.equal(clientRes.headers["access-control-allow-credentials"], undefined);
+    const clientBody = JSON.parse(clientRes.body.toString("utf8")) as {
+      canonicalOrigin: string;
+      communityId: string;
+      mirrors: string[];
+    };
+    assert.equal(clientBody.canonicalOrigin, f.origin);
+    assert.equal(clientBody.communityId, f.input.config.communityId);
+    assert.deepEqual(clientBody.mirrors, expectedMirrors);
+
+    const feedRes = await httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/api/feed",
+      headers: { origin: ext },
+    });
+    assert.equal(feedRes.status, 200);
+    assert.equal(feedRes.headers["access-control-allow-origin"], "*");
+    assert.equal(
+      (JSON.parse(feedRes.body.toString("utf8")) as { posts: Array<{ manifest: { postId: string } }> })
+        .posts[0]?.manifest.postId,
+      f.postId,
+    );
+
+    const proofRes = await httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: `/api/public/posts/${f.postId}/proof`,
+      headers: { origin: ext },
+    });
+    assert.equal(proofRes.status, 200);
+    assert.equal(proofRes.headers["access-control-allow-origin"], "*");
+
+    for (const [start, end] of [
+      [0, 1023],
+      [1024, 2047],
+      [0, 4095],
+    ] as const) {
+      const aRes = await httpsCall({
+        port: f.ingress.httpsPort,
+        ca: f.ingressCa,
+        serverName: f.originHost,
+        host: f.originHost,
+        path: `/api/public/posts/${f.postId}/audio`,
+        headers: { origin: ext, range: `bytes=${start}-${end}` },
+      });
+      assert.equal(aRes.status, 206);
+      assert.equal(aRes.headers["access-control-allow-origin"], "*");
+      assert.equal(aRes.headers["access-control-allow-credentials"], undefined);
+      assert.deepEqual(new Uint8Array(aRes.body), f.audioBytes.subarray(start, end + 1));
+    }
+
+    const sessRes = await httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/api/session",
+      headers: { cookie: f.sessionCookie, origin: ext },
+    });
+    assert.equal(sessRes.status, 200);
+    assert.equal(sessRes.headers["access-control-allow-origin"], undefined);
+    const sessJson = JSON.parse(sessRes.body.toString("utf8")) as {
+      authenticated: boolean;
+      authorId: string;
+      mossAddress: string;
+    };
+    assert.equal(sessJson.authenticated, true);
+    assert.equal(sessJson.authorId, f.gen1Session.authorId);
+    assert.equal(sessJson.mossAddress, f.gen1Session.mossAddress);
+
+    const profRes = await httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/api/profile/owner",
+      headers: { cookie: f.sessionCookie },
+    });
+    assert.equal(profRes.status, 200);
+    assert.equal(profRes.headers["access-control-allow-origin"], undefined);
+    const profJson = JSON.parse(profRes.body.toString("utf8")) as {
+      accountId: string;
+      profile: { displayName: string };
+    };
+    assert.equal(profJson.accountId, f.gen1Profile.accountId);
+    assert.equal(profJson.profile.displayName, f.gen1Profile.profile.displayName);
+  };
+
+  // 1. Gen-1 behavior preserved: control service boots, restores public ingress, serves gen-1 state, and shuts down cleanly!
+  const gen1Svc = await startControlService(f.gen1Bootstrap, f.priorPolicy);
+  await verifyThroughPublicIngress([]);
+  await gen1Svc.shutdown();
+  await assert.rejects(() =>
+    httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/.well-known/pirate-client.json",
+    }),
+  );
+  await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+
+  // Restore full gen-1 launch (with publishing activation binding) before running upgrade.
+  await writeFile(join(f.dirs.plan, "web2-launch.json"), savedGen1LaunchWithActivation, { mode: 0o600 });
+
+  // 2. In-progress upgrade handling: pause upgrade before gen-2 start (journal present on disk).
+  // Both gen-1 and gen-2 control services MUST fail closed with ZERO container starts and ZERO ingress!
+  const stPause = await f.docker.readState();
+  stPause.injectRefusalNoEffect = "start";
+  await f.docker.writeState(stPause);
+  assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+
+  const startsWhileInProgress = (await f.docker.readState()).counts.start;
+  await assert.rejects(
+    () => startControlService(f.gen1Bootstrap, f.priorPolicy),
+    /web2_upgrade_in_progress_control_service_refused/,
+  );
+  await assert.rejects(
+    () => startControlService(f.gen2Bootstrap, f.successorPolicy),
+    /web2_upgrade_in_progress_control_service_refused/,
+  );
+  assert.equal((await f.docker.readState()).counts.start, startsWhileInProgress);
+  await assert.rejects(() =>
+    httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/.well-known/pirate-client.json",
+    }),
+  );
+
+  // Active rollback journal also fails closed with zero starts!
+  const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+  const savedJournal = await readFile(journalPath, "utf8");
+  const parsedJournal = JSON.parse(savedJournal) as Web2UpgradeJournal;
+  await writeFile(
+    journalPath,
+    JSON.stringify({ ...parsedJournal, phase: "rolling_back", rollbackFromPhase: "created", rollbackEffectsApplied: true }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    () => startControlService(f.gen2Bootstrap, f.successorPolicy),
+    /web2_upgrade_rollback_in_progress/,
+  );
+  assert.equal((await f.docker.readState()).counts.start, startsWhileInProgress);
+  await writeFile(journalPath, savedJournal, { mode: 0o600 });
+
+  // 3. Complete the upgrade cleanly to gen-2!
+  const originalBefore = await readFile(join(f.dirs.plan, "web2-original.json"), "utf8");
+  const activationBefore = await readFile(f.activationFile, "utf8");
+  const completeRun = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(completeRun.exitCode, 0, completeRun.stderr);
+  const originalNativeAfterUpgrade = await readFile(join(f.dirs.plan, "web2-original-native.json"), "utf8");
+
+  // 4. Stale and mismatched binding refusals AFTER completed upgrade (ZERO container starts / ingress!).
+  const startsAfterUpgrade = (await f.docker.readState()).counts.start;
+  await assert.rejects(
+    () => startControlService(f.gen1Bootstrap, f.priorPolicy),
+    /web2_service_stale_policy_after_upgrade/,
+  );
+  const wrongMirrorPolicy = signRecord(
+    {
+      ...structuredClone(f.successorPolicy.body),
+      graph: {
+        ...structuredClone(f.successorPolicy.body.graph),
+        applicationBindings: f.successorPolicy.body.graph.applicationBindings.filter(
+          (b) => b.name !== "COMMUNITY_MIRRORS_JSON",
+        ),
+      },
+    },
+    f.trust,
+    f.signingKey,
+  );
+  await assert.rejects(
+    () => startControlService(f.gen2Bootstrap, wrongMirrorPolicy),
+    /web2_service_successor_binding_mismatch/,
+  );
+  // Exact matching gen-2 policy whose validity window has expired -> fails closed!
+  await assert.rejects(
+    () =>
+      startControlService(
+        f.gen2Bootstrap,
+        f.successorPolicy,
+        () => f.successorPolicy.body.expiresAt + 1000,
+      ),
+    /web2_binding_policy_expired/,
+  );
+  // Tampered web2-launch.json fails closed!
+  const launchPath = join(f.dirs.plan, "web2-launch.json");
+  const savedLaunch = await readFile(launchPath, "utf8");
+  const tamperedLaunch = {
+    ...(JSON.parse(savedLaunch) as Record<string, unknown>),
+    upgradeDigest: "0".repeat(64),
+  };
+  await writeFile(launchPath, JSON.stringify(tamperedLaunch) + "\n", { mode: 0o600 });
+  await assert.rejects(
+    () => startControlService(f.gen2Bootstrap, f.successorPolicy),
+    /web2_service_launch_policy_mismatch/,
+  );
+  await writeFile(launchPath, savedLaunch, { mode: 0o600 });
+  // Missing completed receipt with web2-upgrade.json still present fails closed!
+  const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+  const savedCompleted = await readFile(completedPath, "utf8");
+  await rm(completedPath);
+  await assert.rejects(
+    () => startControlService(f.gen2Bootstrap, f.successorPolicy),
+    /web2_upgrade_state_incomplete/,
+  );
+  await writeFile(completedPath, savedCompleted, { mode: 0o600 });
+  assert.equal((await f.docker.readState()).counts.start, startsAfterUpgrade);
+
+  // 5. Stop gen-2 application container, then perform fresh control-service startup from normal
+  //    installed gen-2 config -> restarts gen-2 container AND restores public TLS ingress!
+  const gen2Id = (await f.docker.readState()).containers[0]!.Id;
+  await execFileAsync(f.docker.docker, ["container", "stop", "--time", "30", gen2Id]);
+  assert.equal((await f.docker.readState()).containers[0]!.State.Running, false);
+
+  const gen2Svc1 = await startControlService(f.gen2Bootstrap, f.successorPolicy);
+  const gen2AfterFirstStart = (await f.docker.readState()).containers[0]!;
+  assert.equal(gen2AfterFirstStart.Id, gen2Id);
+  assert.equal(gen2AfterFirstStart.State.Running, true);
+  assert(gen2AfterFirstStart.State.Pid > 0);
+  await verifyThroughPublicIngress([QUALIFIED_MIRROR_CID]);
+
+  // Immutable gen-1 enrollment/original records remain byte-identical!
+  assert.equal(await readFile(join(f.dirs.plan, "web2-original.json"), "utf8"), originalBefore);
+  assert.equal(await readFile(join(f.dirs.plan, "web2-original-native.json"), "utf8"), originalNativeAfterUpgrade);
+  assert.equal(await readFile(f.activationFile, "utf8"), activationBefore);
+
+  // Clean shutdown stops public ingress and releases foreground control lease!
+  await gen2Svc1.shutdown();
+  await assert.rejects(() =>
+    httpsCall({
+      port: f.ingress.httpsPort,
+      ca: f.ingressCa,
+      serverName: f.originHost,
+      host: f.originHost,
+      path: "/.well-known/pirate-client.json",
+    }),
+  );
+  await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+
+  // 6. Repeat restart (control service restarted while gen-2 container is ALREADY running):
+  //    restores public ingress cleanly without recreating or disrupting the running gen-2 container!
+  const gen2Svc2 = await startControlService(f.gen2Bootstrap, f.successorPolicy);
+  const gen2AfterRepeat = (await f.docker.readState()).containers[0]!;
+  assert.equal(gen2AfterRepeat.Id, gen2Id);
+  assert.equal(gen2AfterRepeat.State.Pid, gen2AfterFirstStart.State.Pid);
+  assert.equal(gen2AfterRepeat.State.Running, true);
+  await verifyThroughPublicIngress([QUALIFIED_MIRROR_CID]);
+  await gen2Svc2.shutdown();
+  await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+});

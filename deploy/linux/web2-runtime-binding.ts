@@ -45,6 +45,10 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
+  readVerifiedCompletedWeb2Upgrade,
+  type VerifiedCompletedWeb2Upgrade,
+} from "./web2-state-preserving-upgrade.ts";
+import {
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   readWeb2HostAdmission,
@@ -524,6 +528,52 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       },
     };
   }
+  async function hostInputsFromCompletedUpgrade(
+    upgraded: VerifiedCompletedWeb2Upgrade,
+    reselection?: LinuxWeb2Reselection | null,
+  ): Promise<Web2InstallationHostInputs> {
+    const draft = linuxWeb2DraftFrom(upgraded.originalPlan.draft);
+    checkSuccessor(draft, reselection);
+    await authenticate(draft);
+    assert(
+      basename(policy.currentAdmissionFile) === "web2-host-admission.json",
+      "owned_admission_filename_required",
+    );
+    await readWeb2HostAdmission({
+      path: policy.currentAdmissionFile,
+      trust: captured.trust,
+      now,
+      installationId: policy.installationId,
+      draft,
+      releaseArtifactDigest: bootstrap.artifactDigest,
+      targetDigest,
+      hostFingerprint: policy.hostFingerprint,
+      minimumGeneration: policy.generation,
+      planId: upgraded.upgradePlan.planId,
+    });
+    await checkActivation(upgraded.originalPlan);
+    return {
+      release: upgraded.launch.release,
+      applicationRelease: upgraded.launch.applicationRelease,
+      trust: captured.trust,
+      lease,
+      target: structuredClone(policy.target),
+      ingress,
+      chain,
+      currentAdmissionFile: policy.currentAdmissionFile,
+      minimumGeneration: policy.generation,
+      planDirectory: policy.bindingDirectory,
+      hostFingerprint: policy.hostFingerprint,
+      nativeRuntimeDirectory: policy.nativeRuntimeDirectory,
+      now,
+      activeUpgrade: {
+        upgrade: upgraded.upgrade,
+        upgradeDigest: upgraded.upgradeDigest,
+        originalNativeDigest: upgraded.originalNativeDigest,
+      },
+      signProfile,
+    };
+  }
   let busy = false;
   return {
     bootstrap: captured.bootstrap,
@@ -540,6 +590,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       return successorFor(draft);
     },
     async retained(reselection?: LinuxWeb2Reselection | null) {
+      const upgraded = await readVerifiedCompletedWeb2Upgrade({
+        policy: captured.policy,
+        bootstrap: captured.bootstrap,
+        trust: captured.trust,
+        targetDigest,
+      });
+      if (upgraded) return hostInputsFromCompletedUpgrade(upgraded, reselection);
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
       if (bound) checkSuccessor(bound.intent.draft, reselection);
       return bound ? hostInputs(bound, reselection) : null;
@@ -549,6 +606,20 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
+        const upgraded = await readVerifiedCompletedWeb2Upgrade({
+          policy: captured.policy,
+          bootstrap: captured.bootstrap,
+          trust: captured.trust,
+          targetDigest,
+        });
+        if (upgraded) {
+          assert(
+            canonicalDigest(linuxWeb2DraftFrom(upgraded.originalPlan.draft)) ===
+              canonicalDigest(draft),
+            "original_web2_draft_changed",
+          );
+          return hostInputsFromCompletedUpgrade(upgraded, reselection);
+        }
         if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
         checkSuccessor(draft, reselection);
         const enrollment = await authenticate(draft);
