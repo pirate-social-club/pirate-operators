@@ -1,5 +1,6 @@
 import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
+import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -60,6 +61,7 @@ export class CommunityPrivateDance {
   readonly current?: () => Promise<void>;
   readonly hasPublicPosting: boolean;
   private readonly now?: () => number;
+  private readonly verdictPublisher?: DancePrivateVerdictPublisher;
   constructor(input: {
     db: D1Database;
     bucket: R2Bucket;
@@ -81,6 +83,7 @@ export class CommunityPrivateDance {
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
     now?: () => number;
+    verdictPublisher?: DancePrivateVerdictPublisher;
   }) {
     insist(input.dance || input.privateV2, "dance_runtime_unavailable", 503);
     this.privateV2 = input.privateV2;
@@ -91,6 +94,7 @@ export class CommunityPrivateDance {
     this.current = input.current;
     this.hasPublicPosting = input.publicPosting !== undefined;
     this.now = input.now;
+    this.verdictPublisher = input.verdictPublisher;
     const store = new DanceStore(input.db);
     const denied = (error: unknown) =>
       error instanceof CommunityError &&
@@ -187,6 +191,7 @@ export class CommunityPrivateDance {
         media: this.media,
         source3: this.source3,
         now: this.now,
+        verdictPublisher: this.verdictPublisher,
       },
       context,
       headers,
@@ -327,6 +332,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
+  verdictPublisher?:DancePrivateVerdictPublisher;
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const catalogue=createDancePrivateCatalogue(input);
@@ -335,7 +341,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    publicPosting:input.publicPosting,
+    publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
       await projectReadyMediaRoutineSelection({

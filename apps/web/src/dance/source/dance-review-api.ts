@@ -77,8 +77,60 @@ export function assertDanceReview(
   )
     throw Error("dance_result_target_mismatch");
   if (isPrivateV2) {
-    if (review.canonical !== null || review.decision !== null)
-      throw Error("dance_result_projection_invalid");
+    if (review.publicationChoice !== undefined) {
+      const pc = review.publicationChoice;
+      if (
+        !pc ||
+        typeof pc !== "object" ||
+        typeof pc.showPubliclyIfPassed !== "boolean" ||
+        !Number.isSafeInteger(pc.revision) ||
+        pc.revision < 1 ||
+        typeof pc.closed !== "boolean" ||
+        ![
+          "pending",
+          "not_applicable",
+          "private_kept",
+          "released",
+          "not_permitted",
+          "failed",
+        ].includes(pc.releaseState)
+      )
+        throw Error("dance_result_projection_invalid");
+    }
+    if (review.decision !== null) {
+      const d = review.decision;
+      if (
+        !d ||
+        typeof d !== "object" ||
+        typeof d.commandId !== "string" ||
+        !d.commandId ||
+        d.intentId !== d.commandId ||
+        typeof d.localIntegrityHash !== "string" ||
+        !d.localIntegrityHash ||
+        !d.preimage ||
+        d.preimage.submissionId !== review.reviewId ||
+        !["pass", "not_passed"].includes(d.preimage.verdict)
+      )
+        throw Error("dance_result_projection_invalid");
+    }
+    const e = review.canonical;
+    if (e !== null) {
+      if (
+        !review.decision ||
+        e.version !== "pirate.dance-verdict/1" ||
+        e.verification !== "coordinator-validated/1" ||
+        e.commandId !== review.decision.commandId ||
+        e.submissionId !== review.reviewId ||
+        e.intentIntegrityHash !== review.decision.localIntegrityHash ||
+        !["pass", "not_passed"].includes(e.verdict) ||
+        typeof e.canonical !== "boolean" ||
+        e.removed !== false ||
+        !["latest", "safe"].includes(e.finality) ||
+        !/^[1-9]\d*$/.test(e.committedAtSeconds) ||
+        BigInt(e.committedAtSeconds) > BigInt(Number.MAX_SAFE_INTEGER) / 1000n
+      )
+        throw Error("dance_result_projection_invalid");
+    }
     return;
   }
   if (c.version !== "pirate.dance/1")
@@ -129,16 +181,24 @@ export function danceResultPresentation(result: DanceResult): {
         ? {
             title: "Passed",
             detail:
-              e.finality === "safe"
-                ? "Your dance passed review."
-                : "Your review is awaiting confirmation.",
+              e.finality !== "safe"
+                ? "Your review is awaiting confirmation."
+                : r.publicationChoice?.releaseState === "released"
+                  ? "Your dance passed review. Your video was posted to the community feed."
+                  : r.publicationChoice?.releaseState === "private_kept"
+                    ? "Your dance passed review. Your video stays private."
+                    : r.publicationChoice?.releaseState === "not_permitted"
+                      ? "Your dance passed review. Your video stays private because public video posting is not currently permitted."
+                      : "Your dance passed review.",
           }
         : {
             title: "Not passed",
             detail:
-              e.finality === "safe"
-                ? "You can return to the song to record another attempt."
-                : "Your review is awaiting confirmation.",
+              e.finality !== "safe"
+                ? "Your review is awaiting confirmation."
+                : r.publicationChoice
+                  ? "Your dance did not pass review. Your video was not posted publicly."
+                  : "You can return to the song to record another attempt.",
           };
     if (r.localDenied || r.state === "withdrawal_pending")
       return {

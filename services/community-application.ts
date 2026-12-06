@@ -563,10 +563,11 @@ async function communityFetchBusiness(
       !danceProduction &&
       !!privatePractice?.activities.dance &&
       (hasProvidedDance || !!env.DANCE_PRIVATE_V2_INPUTS) &&
-      ["/api/dance", "/api/media"].some(
-        (prefix) =>
-          url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
-      );
+      (url.pathname === "/api/public/dance/verdicts" ||
+        ["/api/dance", "/api/media"].some(
+          (prefix) =>
+            url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
+        ));
     insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname) ||
       danceProduction, "feature_unavailable", 404);
     // Explicit selection cannot route unfinished private Karaoke/Dance into
@@ -612,7 +613,8 @@ async function communityFetchBusiness(
       ports.privateDance &&
       (url.pathname === "/api/media" ||
         url.pathname.startsWith("/api/media/") ||
-        url.pathname.startsWith("/api/dance/"))
+        url.pathname.startsWith("/api/dance/") ||
+        url.pathname === "/api/public/dance/verdicts")
     ) {
       const currentConfig = await configuration(privateDanceV2Route);
       if (privateDanceV2Route) {

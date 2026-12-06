@@ -3,6 +3,7 @@ import type {
   DanceConsentPolicy,
   DanceOperatorQueue,
   DanceOperatorReview,
+  DanceVerdict,
 } from "../../../../packages/dance/contracts.ts";
 import type { AnyDanceReview } from "./capture.ts";
 import { DanceClientError, privateAccessLost } from "./client.ts";
@@ -101,6 +102,17 @@ export function createProductionDanceProducer(input: {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
       return api.operatorReview(id, signal);
     },
+    async decide(
+      id: string,
+      revision: number,
+      verdict: DanceVerdict,
+      consentVersion: string,
+      signal: AbortSignal,
+      commandId?: string,
+    ) {
+      if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
+      return api.decide(id, revision, verdict, consentVersion, signal, commandId);
+    },
     async reviewSource(id: string, signal: AbortSignal) {
       const account = await owner.account.load(signal);
       if (!account) throw new DanceClientError("dance_request_denied", false, 401);
@@ -139,6 +151,7 @@ function DanceOperatorQueueView(props: {
   const [error, setError] = createSignal("");
   const [denied, setDenied] = createSignal(false);
   const [preview, setPreview] = createSignal(false);
+  const verdictCommands = new Map<string, string>();
   let active = true;
   let request: AbortController | undefined;
   const clear = () => {
@@ -211,6 +224,30 @@ function DanceOperatorQueueView(props: {
       setDetail(fresh);
       setPreview(true);
     });
+  const decide = (verdict: DanceVerdict) =>
+    void run(async (signal) => {
+      const r = detail();
+      const disclosure = r?.reviewDisclosure;
+      if (!r || !disclosure) return;
+      const key = `${r.reviewId}:${r.revision}:${verdict}:${disclosure.version}`;
+      const commandId = verdictCommands.get(key) ?? crypto.randomUUID();
+      verdictCommands.set(key, commandId);
+      await props.producer.decide(
+        r.reviewId,
+        r.revision,
+        verdict,
+        disclosure.version,
+        signal,
+        commandId,
+      );
+      if (!active || signal.aborted) return;
+      verdictCommands.delete(key);
+      const next = await props.producer.queue(null, signal);
+      if (!active || signal.aborted) return;
+      setPage(next);
+      setDetail(null);
+      setPreview(false);
+    });
   onSettled(() => {
     if (active) load(false);
   });
@@ -244,7 +281,7 @@ function DanceOperatorQueueView(props: {
                   element.load();
                 });
               }}
-              class="w-full max-h-[60dvh] rounded-xl bg-black"
+              class="w-full max-h-[45dvh] rounded-xl bg-black"
               src={`/api/media/${encodeURIComponent(detail()!.mediaId)}/playback`}
               controls
               playsinline
@@ -270,7 +307,7 @@ function DanceOperatorQueueView(props: {
                     songRevision: detail()!.songRevision,
                     audioSha256: detail()!.audioSha256,
                     reference: detail()!.reference,
-                    offerId: null,
+                    offerId: detail()!.offerId,
                   },
                   signal,
                 )
@@ -284,16 +321,20 @@ function DanceOperatorQueueView(props: {
           ) : null
         }
         previewReady={preview()}
-        reviewDisclosure=""
+        reviewDisclosure={detail()?.reviewDisclosure?.text ?? ""}
         canPreview={!!detail() && detail()!.state === "awaiting_review"}
-        canDecide={false}
+        canDecide={
+          !!detail() &&
+          detail()!.state === "awaiting_review" &&
+          !!detail()!.reviewDisclosure
+        }
         status={detail() ? "Waiting for review." : ""}
         onBack={props.onBack}
         onPreview={play}
         onSelect={select}
         onMore={() => load(true)}
         onLoad={() => load(false)}
-        onDecide={() => {}}
+        onDecide={decide}
       />
     </Show>
   );

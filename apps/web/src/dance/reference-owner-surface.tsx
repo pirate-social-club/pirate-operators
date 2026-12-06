@@ -56,8 +56,9 @@ export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceRevie
 }) {
   const canInspect = () => props.canPreview ?? props.canDecide;
   return (
+    <div class="h-dvh overflow-y-auto">
     <main
-      class="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6"
+      class="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 pb-[max(2rem,env(safe-area-inset-bottom))]"
       data-dance-owner={
         props.loading ? "loading" : props.detail ? "detail" : "queue"
       }
@@ -213,5 +214,6 @@ export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceRevie
         </Button>
       </Show>
     </main>
+    </div>
   );
 }

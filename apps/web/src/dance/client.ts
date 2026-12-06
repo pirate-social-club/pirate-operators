@@ -73,6 +73,12 @@ export interface DanceClient {
     revision: number,
     signal?: AbortSignal,
   ): Promise<DanceReceipt>;
+  updateVisibility?(
+    reviewId: string,
+    revision: number,
+    showPubliclyIfPassed: boolean,
+    signal?: AbortSignal,
+  ): Promise<DanceReceipt>;
   recover(signal?: AbortSignal): Promise<DanceJournalEntry | null>;
   /** Read-only capabilities used by the original recorder journey. Optional
    * for historical callers; a source mount requires both explicitly. */
@@ -532,6 +538,13 @@ export function createDanceClient(options: {
         "withdraw:" + id,
         "reviews/" + encodeURIComponent(id) + "/withdraw",
         { revision },
+        signal,
+      ),
+    updateVisibility: (id, revision, showPubliclyIfPassed, signal) =>
+      mutate(
+        `visibility:${id}:${revision}:${showPubliclyIfPassed ? "on" : "off"}`,
+        "reviews/" + encodeURIComponent(id) + "/visibility",
+        { revision, showPubliclyIfPassed },
         signal,
       ),
     recover,

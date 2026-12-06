@@ -12,6 +12,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { parseCaptureRequestV2 } from "../packages/dance/capture-v2.ts";
+import { decodeDanceDecision } from "../packages/dance/commands.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { danceId } from "../packages/dance/validation.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -19,6 +20,7 @@ import { DancePrivateRequestSession } from "./dance-private-session.ts";
 import { DancePrivateCaptureService } from "./dance-private-capture.ts";
 import type { createDancePrivateCatalogue } from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
+import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import { requireProductionTarget } from "./dance-production.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
 
@@ -26,6 +28,7 @@ export interface DancePrivateApiOptions {
   media?: CommunityMedia;
   source3?: DanceSource3Bindings;
   now?: () => number;
+  verdictPublisher?: DancePrivateVerdictPublisher;
 }
 
 export async function dancePrivateCommunityApi(
@@ -36,6 +39,20 @@ export async function dancePrivateCommunityApi(
   headers: Headers,
   options: DancePrivateApiOptions = {},
 ) {
+  const url = new URL(request.url);
+  if (url.pathname === "/api/public/dance/verdicts") {
+    insist(request.method === "GET", "method_not_allowed", 405);
+    const publicHeaders = new Headers(headers);
+    publicHeaders.set("cache-control", "no-store");
+    const page = await DancePrivateReviewService.publicVerdicts({
+      db,
+      communityId: context.communityId,
+      catalogue,
+      wallet: url.searchParams.get("wallet"),
+      songKey: url.searchParams.get("songKey"),
+    });
+    return Response.json(page, { headers: publicHeaders });
+  }
   const session = await DancePrivateRequestSession.open(request, db, context),
     store = new DanceStore(db);
   const now = options.now ?? catalogue.now;
@@ -60,6 +77,7 @@ export async function dancePrivateCommunityApi(
       source3: options.source3,
       communityId: context.communityId,
       now,
+      verdictPublisher: options.verdictPublisher,
     });
   };
   const privateHeaders = new Headers(headers);
@@ -74,7 +92,6 @@ export async function dancePrivateCommunityApi(
     await session.check();
     return Response.json(value, { headers: privateHeaders });
   };
-  const url = new URL(request.url);
   if (url.pathname === "/api/dance/captures") {
     insist(request.method === "POST", "method_not_allowed", 405);
     const body = parseCaptureRequestV2(await jsonBody(request));
@@ -166,7 +183,7 @@ export async function dancePrivateCommunityApi(
     return reply(await reviewService().submit(body));
   }
   const reviewMatch =
-    /^\/api\/dance\/reviews\/(0x[0-9a-f]{64})(?:\/(withdraw|verdict))?$/.exec(
+    /^\/api\/dance\/reviews\/(0x[0-9a-f]{64})(?:\/(withdraw|verdict|visibility))?$/.exec(
       url.pathname,
     );
   if (reviewMatch) {
@@ -186,8 +203,36 @@ export async function dancePrivateCommunityApi(
         ),
       );
     }
-    // Verdict publication is explicitly deferred to a later milestone.
-    throw new CommunityError("dance_v2_verdict_unavailable", 503);
+    if (reviewMatch[2] === "visibility") {
+      insist(request.method === "POST", "method_not_allowed", 405);
+      const body = object(await jsonBody(request));
+      exact(body, ["commandId", "revision", "showPubliclyIfPassed"]);
+      insist(
+        typeof body.showPubliclyIfPassed === "boolean",
+        "dance_public_choice_required",
+        400,
+      );
+      return reply(
+        await reviewService().updateVisibility(
+          danceId(body.commandId),
+          reviewMatch[1]!,
+          integer(body.revision, 1, Number.MAX_SAFE_INTEGER),
+          body.showPubliclyIfPassed,
+        ),
+      );
+    }
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(options.verdictPublisher, "dance_v2_verdict_unavailable", 503);
+    const decoded = decodeDanceDecision(await jsonBody(request));
+    return reply(
+      await reviewService().decide(
+        decoded.commandId,
+        reviewMatch[1]!,
+        decoded.revision,
+        decoded.verdict,
+        decoded.consentVersion,
+      ),
+    );
   }
   throw new CommunityError("dance_v2_review_unavailable", 503);
 }

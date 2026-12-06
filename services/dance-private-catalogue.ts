@@ -16,7 +16,9 @@ import {
   DANCE_PRIVATE_MEDIA_POLICY,
   type DanceConsentPolicy,
   type DanceFence,
+  type DanceReviewerConsentPolicy,
 } from "../packages/dance/contracts.ts";
+import { danceId } from "../packages/dance/validation.ts";
 import type { PrivateCaptureV2 } from "../packages/dance/capture-v2.ts";
 import { DanceStore, DANCE_DB_NOW } from "../packages/dance/store.ts";
 import {
@@ -43,6 +45,7 @@ export interface DancePrivatePolicyV2 {
   mediaEpoch: number;
   captureTtlMs: number;
   consent: DanceConsentPolicy;
+  reviewerConsent?: DanceReviewerConsentPolicy;
   rulesDocument: string;
   rubricText: string;
   mediaPolicyDocument: string;
@@ -98,6 +101,7 @@ export function createDancePrivateCatalogue(input: {
     "mediaEpoch",
     "captureTtlMs",
     "consent",
+    ...(Object.hasOwn(policy, "reviewerConsent") ? ["reviewerConsent"] : []),
     "rulesDocument",
     "rubricText",
     "mediaPolicyDocument",
@@ -134,6 +138,36 @@ export function createDancePrivateCatalogue(input: {
   );
   bytes32(policy.consent.termsHash);
   bytes32(policy.consent.publicityPolicyHash);
+  let reviewerConsent: DanceReviewerConsentPolicy | null = null;
+  if (policy.reviewerConsent !== undefined) {
+    const rc = object(policy.reviewerConsent);
+    exact(rc, [
+      "version",
+      "publicityPolicyHash",
+      "termsHash",
+      "text",
+      "admission",
+    ]);
+    const version = danceId(rc.version);
+    const publicityPolicyHash = bytes32(rc.publicityPolicyHash);
+    const termsHash = bytes32(rc.termsHash);
+    insist(
+      typeof rc.text === "string" &&
+        rc.text.trim().length > 0 &&
+        rc.text.length <= 4096 &&
+        hashText(rc.text) === termsHash &&
+        (rc.admission === "admitted" || rc.admission === "review_pending"),
+      "dance_private_policy_unavailable",
+      503,
+    );
+    reviewerConsent = Object.freeze({
+      version,
+      publicityPolicyHash,
+      termsHash,
+      text: rc.text,
+      admission: rc.admission,
+    });
+  }
   const policyJson = canonical(policy);
   async function context() {
     const row = await db
@@ -533,6 +567,23 @@ export function createDancePrivateCatalogue(input: {
       title: published.title,
     };
   }
+  async function releaseSourceFences(c: PrivateCaptureV2): Promise<DanceFence[]> {
+    const selected = await resources.selected(
+      c.songKey,
+      c.reference?.id ?? null,
+      c.offer?.offerId ?? null,
+    );
+    const s = selected.song;
+    insist(
+      s.songRevision === c.songRevision &&
+        s.manifestSha256 === c.manifestSha256 &&
+        s.audioSha256 === c.audioSha256,
+      "dance_publication_changed",
+      409,
+    );
+    const published = await resources.publication(c.songKey, s);
+    return [...(await context()), selected.fence, published.fence];
+  }
   const policyHash = hashJson(policy);
   async function hostReady() {
     try {
@@ -545,6 +596,7 @@ export function createDancePrivateCatalogue(input: {
   }
   return {
     policyHash,
+    reviewerConsent,
     hostReady,
     context,
     account,
@@ -553,6 +605,7 @@ export function createDancePrivateCatalogue(input: {
     select,
     current,
     mediaAccess,
+    releaseSourceFences,
     list,
     guide,
     active,
