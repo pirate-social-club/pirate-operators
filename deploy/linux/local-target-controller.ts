@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {hostname,platform,arch} from "node:os";
-import {readFile,lstat,realpath,readdir,mkdir,mkdtemp} from "node:fs/promises";
+import {readFile,lstat,realpath,readdir,mkdir,mkdtemp,unlink} from "node:fs/promises";
 import {join} from "node:path";
 import {runOwnedCommand,runCurrentAuthorityCommand} from "./backend-command.ts";
 import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdentity,sameProcess,type OperationLease} from "./backend-state.ts";
@@ -38,7 +38,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function command(args:string[],signal:AbortSignal,seconds=45,assertCurrent?:()=>Promise<void>) {
     const readOnly=args[0]==="info" || args[0]==="inspect" ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
-    const mutation=args[0]==="container" && ["create","start","stop"].includes(args[1]!);
+    const mutation=args[0]==="container" && ["create","start","stop","rm"].includes(args[1]!);
     assert(readOnly || mutation && typeof assertCurrent==="function","actual_current_effect_authority_required");
     assert(!closed && !signal.aborted);await lease.assertHeld();
     requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
@@ -200,6 +200,76 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       }
       const receipt=await lease.record("whole-installed-writer-barrier",{scans,installationId:config.installationId});
       return {receipt,scans,maintenance};
+    },
+    async retireStopped(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      // Maintenance guard MUST be held before retiring stopped containers so no
+      // concurrent start can race container removal. Durable state roots are untouched.
+      const guardFile=await privateFile(join(config.maintenanceDirectory,"maintenance-guard.json"),65536);
+      await guardFile.close();
+      const rows=await all(signal),retired:Array<{key:string;id:string}>=[];
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+          await syncDirectory(config.resourceDirectory);
+          continue;
+        }
+        const actual=await owned(spec,rows);
+        assert(actual && !actual.State.Running && actual.State.Pid===0 && actual.State.ExitCode===0 &&
+          !actual.State.Paused && !actual.State.Restarting && !actual.State.Dead,"writers_not_cleanly_stopped");
+        await lease.record("container-retire-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id});
+        await command(["container","rm",actual.Id],signal,45,assertCurrent);
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        retired.push({key:spec.key,id:actual.Id});
+      }
+      const after=await inspect(signal);
+      assert(after.resources.every(x=>x.actual===null),"retired_container_still_present");
+      await lease.record("controller-retire-stopped-completed",{installationId:config.installationId,retired});
+      return {retired};
+    },
+    async reconcileCreatedForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      await assertStartAllowed(config.maintenanceDirectory);
+      const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+      for(const row of rows) {
+        const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+        assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
+      }
+      let missing=0;
+      for(const spec of config.containers) {
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length){missing++;continue;}
+        const row=found[0];
+        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+          row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
+          canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
+        assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
+          row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
+        assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
+          [...spec.mounts].sort((a,b)=>a.target<b.target?-1:1),"container_state_mounts_changed");
+        assert(row.State.Status==="created" && !row.State.Running && !row.State.Paused && !row.State.Restarting && !row.State.Dead,
+          "reconcile_created_state_invalid");
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        let existing: {id:string;key:string} | null = null;
+        try { existing=await readPrivateJSON<{id:string;key:string}>(resourcePath); }
+        catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+        if(existing) {
+          assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
+        } else {
+          await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
+            installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
+        }
+      }
+      if(missing===config.containers.length) return this.create(signal,assertCurrent);
+      assert(missing===0,"partial_upgrade_create_state_ambiguous");
+      return inspect(signal);
     },
     async dispose(){closed=true;} // No resource deletion, signal, lease/fence release.
   };

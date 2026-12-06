@@ -1,3 +1,6 @@
+import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
+import { web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
+
 /** Explicit fresh-Web2 schema selection, not a numbered migration or upgrade.
  * The installed release pins the complete plan. Owning SQL guards and the
  * initialization ledger commit in one real D1 batch, including trigger bodies. */
@@ -28,16 +31,11 @@ const schemaDocument = `(SELECT json_group_array(json_array(type,name,tbl_name,s
 const guard =
   "CREATE TABLE _pirate_web2_transition_guard(valid INTEGER NOT NULL CONSTRAINT web2_schema_refusal CHECK(valid=1))";
 
-export async function initializeWeb2Schema(
-  db: D1Database,
-  input: Web2SchemaPlan,
-  releaseSha256: string,
-) {
+async function validateWeb2SchemaPlan(input: Web2SchemaPlan) {
   const plan = structuredClone(input);
   if (
     plan?.schema !== "pirate.linux-web2-schema/1" ||
     Object.keys(plan).sort().join(",") !== "overlays,schema" ||
-    !/^[a-f0-9]{64}(?![\s\S])/.test(releaseSha256) ||
     !Array.isArray(plan.overlays) ||
     plan.overlays.length !== names.length
   )
@@ -56,7 +54,17 @@ export async function initializeWeb2Schema(
     )
       throw Error("web2_schema_source_changed");
   }
-  const manifestSha256 = await digest(JSON.stringify(plan));
+  return { plan, manifestSha256: await digest(JSON.stringify(plan)) };
+}
+
+export async function initializeWeb2Schema(
+  db: D1Database,
+  input: Web2SchemaPlan,
+  releaseSha256: string,
+) {
+  if (!/^[a-f0-9]{64}(?![\s\S])/.test(releaseSha256))
+    throw Error("web2_schema_plan_invalid");
+  const { plan, manifestSha256 } = await validateWeb2SchemaPlan(input);
   const existing = await db
     .prepare(
       "SELECT name FROM sqlite_schema WHERE lower(name)='_pirate_web2_schema'",
@@ -98,4 +106,310 @@ export async function initializeWeb2Schema(
     db.prepare("DROP TABLE _pirate_web2_transition_guard"),
   ]);
   return { manifestSha256, alreadyInitialized: false };
+}
+
+/** Explicit same-installation Web2 release upgrade on an already-initialized D1.
+ * Keeps native_application_original(singleton=1) immutable, verifies zero
+ * unapproved DDL/migration drift, records _pirate_web2_active_release, and
+ * advances _pirate_linux_migrations and _pirate_web2_schema atomically. */
+export async function upgradeWeb2Schema(
+  db: D1Database,
+  input: Web2SchemaPlan,
+  options: {
+    previousReleaseSha256: string;
+    releaseSha256: string;
+    originalRaw: string;
+    upgradeRaw: string;
+    migrations: Array<{
+      name: string;
+      sha256: string;
+      sql: string;
+      statements: string[];
+    }>;
+  },
+) {
+  const { manifestSha256 } = await validateWeb2SchemaPlan(input);
+  const verified = await web2NativeUpgrade(
+    options.upgradeRaw,
+    options.originalRaw,
+  );
+  if (
+    options.previousReleaseSha256 !== verified.upgrade.previousReleaseSha256 ||
+    options.releaseSha256 !== verified.upgrade.releaseSha256 ||
+    !Array.isArray(options.migrations) ||
+    !options.migrations.length
+  )
+    throw Error("web2_upgrade_plan_invalid");
+  for (const m of options.migrations) {
+    if (
+      typeof m.name !== "string" ||
+      typeof m.sql !== "string" ||
+      !Array.isArray(m.statements) ||
+      m.statements.join("") !== m.sql ||
+      (await digest(m.sql)) !== m.sha256
+    )
+      throw Error("Migration bytes changed");
+  }
+  const hasSchema = await db
+    .prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_schema'",
+    )
+    .first();
+  const hasMigrations = await db
+    .prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_linux_migrations'",
+    )
+    .first();
+  const hasOriginal = await db
+    .prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name='native_application_original'",
+    )
+    .first();
+  if (!hasSchema || !hasMigrations || !hasOriginal)
+    throw Error("web2_upgrade_uninitialized_database");
+
+  const savedMigrations = (
+    await db
+      .prepare("SELECT ordinal,name,sha256,release_sha256 FROM _pirate_linux_migrations ORDER BY ordinal")
+      .all<{ ordinal: number; name: string; sha256: string; release_sha256: string }>()
+  ).results;
+  if (savedMigrations.length !== options.migrations.length)
+    throw Error("Migration ledger changed");
+  for (const [i, m] of options.migrations.entries()) {
+    const row = savedMigrations[i]!;
+    if (row.ordinal !== i + 1 || row.name !== m.name || row.sha256 !== m.sha256)
+      throw Error("Migration ledger changed");
+  }
+
+  const originalCanonical = nativeCanonical(verified.original),
+    upgradeCanonical = nativeCanonical(verified.upgrade),
+    communityId = verified.original.record.body.draft.enrollment.communityId,
+    origin = verified.original.record.body.draft.origin,
+    targetGeneration = verified.upgrade.record.body.generation,
+    migrationCount = options.migrations.length;
+
+  const hasActiveTable = await db
+    .prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_active_release'",
+    )
+    .first();
+
+  if (!hasActiveTable) {
+    if (
+      verified.upgrade.previousGeneration !==
+        verified.original.record.body.generation ||
+      verified.upgrade.previousUpgradeDigest !== undefined
+    )
+      throw Error("web2_upgrade_refusal");
+    if (
+      !savedMigrations.every(
+        (r) => r.release_sha256 === options.previousReleaseSha256,
+      )
+    )
+      throw Error("Migration ledger changed");
+    await db.batch([
+      db.prepare(guard),
+      db
+        .prepare(
+          `INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN
+          (SELECT count(*) FROM _pirate_web2_schema)=1 AND EXISTS(
+            SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND manifest_sha256=? AND release_sha256=?
+            AND schema_json=${schemaDocument})
+          AND EXISTS(SELECT 1 FROM native_application_original WHERE singleton=1 AND original_digest=? AND original_json=?)
+          AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
+          AND (SELECT count(*) FROM _pirate_linux_migrations)=?
+          AND (SELECT count(*) FROM _pirate_linux_migrations WHERE release_sha256=?)=?
+          THEN 1 ELSE 0 END`,
+        )
+        .bind(
+          manifestSha256,
+          options.previousReleaseSha256,
+          verified.originalDigest,
+          originalCanonical,
+          communityId,
+          origin,
+          migrationCount,
+          options.previousReleaseSha256,
+          migrationCount,
+        ),
+      db.prepare(
+        `CREATE TABLE _pirate_web2_active_release(
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+          original_digest TEXT NOT NULL REFERENCES native_application_original(original_digest),
+          generation INTEGER NOT NULL CHECK(generation>1),
+          upgrade_digest TEXT NOT NULL CHECK(length(upgrade_digest)=64),
+          release_sha256 TEXT NOT NULL CHECK(length(release_sha256)=64),
+          upgrade_json TEXT NOT NULL CHECK(json_valid(upgrade_json))
+        )`,
+      ),
+      db
+        .prepare(
+          "INSERT INTO _pirate_web2_active_release(singleton,original_digest,generation,upgrade_digest,release_sha256,upgrade_json) VALUES(1,?,?,?,?,?)",
+        )
+        .bind(
+          verified.originalDigest,
+          targetGeneration,
+          verified.upgradeDigest,
+          options.releaseSha256,
+          upgradeCanonical,
+        ),
+      db
+        .prepare("UPDATE _pirate_linux_migrations SET release_sha256=?")
+        .bind(options.releaseSha256),
+      db
+        .prepare(
+          `UPDATE _pirate_web2_schema SET release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
+        )
+        .bind(options.releaseSha256),
+      db.prepare(
+        "INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check) THEN 1 ELSE 0 END",
+      ),
+      db.prepare("DROP TABLE _pirate_web2_transition_guard"),
+    ]);
+    return {
+      manifestSha256,
+      alreadyUpgraded: false,
+      generation: targetGeneration,
+      upgradeDigest: verified.upgradeDigest,
+    };
+  }
+
+  const active = await db
+    .prepare(
+      "SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1",
+    )
+    .first<{
+      original_digest: string;
+      generation: number;
+      upgrade_digest: string;
+      release_sha256: string;
+      upgrade_json: string;
+    }>();
+  if (!active) throw Error("web2_upgrade_refusal");
+
+  // Exact idempotent replay / restart of the already-active upgraded release.
+  if (
+    active.original_digest === verified.originalDigest &&
+    active.generation === targetGeneration &&
+    active.upgrade_digest === verified.upgradeDigest &&
+    active.release_sha256 === options.releaseSha256 &&
+    active.upgrade_json === upgradeCanonical
+  ) {
+    if (
+      !savedMigrations.every((r) => r.release_sha256 === options.releaseSha256)
+    )
+      throw Error("Migration ledger changed");
+    await db.batch([
+      db.prepare(guard),
+      db
+        .prepare(
+          `INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN
+          (SELECT count(*) FROM _pirate_web2_schema)=1 AND EXISTS(
+            SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND manifest_sha256=? AND release_sha256=?
+            AND schema_json=${schemaDocument})
+          AND EXISTS(SELECT 1 FROM native_application_original WHERE singleton=1 AND original_digest=? AND original_json=?)
+          AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
+          AND EXISTS(SELECT 1 FROM _pirate_web2_active_release WHERE singleton=1 AND original_digest=? AND generation=? AND upgrade_digest=? AND release_sha256=? AND upgrade_json=?)
+          AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+          THEN 1 ELSE 0 END`,
+        )
+        .bind(
+          manifestSha256,
+          options.releaseSha256,
+          verified.originalDigest,
+          originalCanonical,
+          communityId,
+          origin,
+          verified.originalDigest,
+          targetGeneration,
+          verified.upgradeDigest,
+          options.releaseSha256,
+          upgradeCanonical,
+        ),
+      db.prepare("DROP TABLE _pirate_web2_transition_guard"),
+    ]);
+    return {
+      manifestSha256,
+      alreadyUpgraded: true,
+      generation: targetGeneration,
+      upgradeDigest: verified.upgradeDigest,
+    };
+  }
+
+  // Forward chain from generation N (>= 2) -> N+1.
+  if (
+    active.original_digest === verified.originalDigest &&
+    active.generation === verified.upgrade.previousGeneration &&
+    active.upgrade_digest === verified.upgrade.previousUpgradeDigest &&
+    active.release_sha256 === options.previousReleaseSha256 &&
+    targetGeneration > active.generation
+  ) {
+    if (
+      !savedMigrations.every(
+        (r) => r.release_sha256 === options.previousReleaseSha256,
+      )
+    )
+      throw Error("Migration ledger changed");
+    await db.batch([
+      db.prepare(guard),
+      db
+        .prepare(
+          `INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN
+          (SELECT count(*) FROM _pirate_web2_schema)=1 AND EXISTS(
+            SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND manifest_sha256=? AND release_sha256=?
+            AND schema_json=${schemaDocument})
+          AND EXISTS(SELECT 1 FROM native_application_original WHERE singleton=1 AND original_digest=? AND original_json=?)
+          AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
+          AND EXISTS(SELECT 1 FROM _pirate_web2_active_release WHERE singleton=1 AND original_digest=? AND generation=? AND upgrade_digest=? AND release_sha256=?)
+          AND (SELECT count(*) FROM _pirate_linux_migrations)=?
+          AND (SELECT count(*) FROM _pirate_linux_migrations WHERE release_sha256=?)=?
+          THEN 1 ELSE 0 END`,
+        )
+        .bind(
+          manifestSha256,
+          options.previousReleaseSha256,
+          verified.originalDigest,
+          originalCanonical,
+          communityId,
+          origin,
+          verified.originalDigest,
+          verified.upgrade.previousGeneration,
+          verified.upgrade.previousUpgradeDigest,
+          options.previousReleaseSha256,
+          migrationCount,
+          options.previousReleaseSha256,
+          migrationCount,
+        ),
+      db
+        .prepare(
+          "UPDATE _pirate_web2_active_release SET generation=?,upgrade_digest=?,release_sha256=?,upgrade_json=? WHERE singleton=1",
+        )
+        .bind(
+          targetGeneration,
+          verified.upgradeDigest,
+          options.releaseSha256,
+          upgradeCanonical,
+        ),
+      db
+        .prepare("UPDATE _pirate_linux_migrations SET release_sha256=?")
+        .bind(options.releaseSha256),
+      db
+        .prepare(
+          `UPDATE _pirate_web2_schema SET release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
+        )
+        .bind(options.releaseSha256),
+      db.prepare(
+        "INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check) THEN 1 ELSE 0 END",
+      ),
+      db.prepare("DROP TABLE _pirate_web2_transition_guard"),
+    ]);
+    return {
+      manifestSha256,
+      alreadyUpgraded: false,
+      generation: targetGeneration,
+      upgradeDigest: verified.upgradeDigest,
+    };
+  }
+
+  throw Error("web2_upgrade_refusal");
 }

@@ -36,9 +36,12 @@ import {
 } from "./web2-profile-authority.ts";
 import {
   web2NativeOriginal,
+  web2NativeUpgrade,
   web2ApplicationReleaseBody,
   type Web2NativeOriginal,
+  type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
+import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -51,6 +54,7 @@ export interface Web2LaunchConfiguration {
   minimumGeneration: number;
   privateRuntimeDirectory: string;
   maintenanceDirectory: string;
+  upgradeDigest?: string;
 }
 async function writeExclusive(path: string, value: string) {
   const file = await open(
@@ -126,6 +130,7 @@ export async function runWeb2Native(configPath: string) {
     "release",
     "schema",
     "trust",
+    ...(Object.hasOwn(config, "upgradeDigest") ? ["upgradeDigest"] : []),
   ]);
   const release = await verifyInstalledRelease(config.release, config.trust),
     graph = release.graph;
@@ -133,23 +138,68 @@ export async function runWeb2Native(configPath: string) {
     release.schema === "pirate.complete-linux-web2-release/1",
     "web2_release_required",
   );
-  const signed = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
-    join(graph.stateRoots.configuration!, "web2-original.json"),
-  );
-  const original: Web2NativeOriginal = {
-    schema: "pirate.web2-native-application-original/1",
-    record: signed,
-    release: config.applicationRelease,
-    trust: config.trust,
-    durableScope: graph.durableScope,
-  };
   assert(
     canonicalDigest(config.applicationRelease.body) ===
       canonicalDigest(web2ApplicationReleaseBody(release)),
     "application_release_identity_changed",
   );
-  await web2NativeOriginal(JSON.stringify(original));
-  const plan = original.record.body,
+  const signed = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+    join(graph.stateRoots.configuration!, "web2-original.json"),
+  );
+  let original: Web2NativeOriginal;
+  let upgradeRaw: string | undefined;
+  let activePlan: Web2InstallPlan;
+  if (config.upgradeDigest !== undefined) {
+    assert(/^[a-f0-9]{64}$/.test(config.upgradeDigest), "web2_upgrade_digest_invalid");
+    const originalRecord = await readPrivateJSON<Web2NativeOriginal>(
+      join(graph.stateRoots.configuration!, "web2-original-native.json"),
+    );
+    const upgradeRecord = await readPrivateJSON<Web2NativeUpgrade>(
+      join(graph.stateRoots.configuration!, "web2-upgrade.json"),
+    );
+    const originalJson = nativeCanonical(originalRecord);
+    upgradeRaw = nativeCanonical(upgradeRecord);
+    const verified = await web2NativeUpgrade(upgradeRaw, originalJson);
+    assert(
+      verified.upgradeDigest === config.upgradeDigest &&
+        canonicalDigest(verified.original.record) === canonicalDigest(signed) &&
+        canonicalDigest(verified.upgrade.release) === canonicalDigest(config.applicationRelease) &&
+        verified.upgrade.record.body.releaseArtifactDigest === release.artifactDigest &&
+        verified.upgrade.record.body.releaseSourceDigest === release.sourceDigest &&
+        canonicalDigest(verified.original.trust) === canonicalDigest(config.trust),
+      "web2_launch_upgrade_binding_changed",
+    );
+    assert(
+      (await realpath(graph.migrationPlanFile)) === graph.migrationPlanFile,
+      "web2_launch_upgrade_release_mismatch",
+    );
+    const migrationBytes = await readFile(graph.migrationPlanFile);
+    assert.equal(
+      hash(migrationBytes),
+      release.files["migration-plan.json"],
+      "web2_launch_upgrade_release_mismatch",
+    );
+    const migrationPlan = JSON.parse(migrationBytes.toString("utf8")) as {
+      releaseSha256?: string;
+    };
+    assert(
+      migrationPlan.releaseSha256 === verified.upgrade.releaseSha256,
+      "web2_launch_upgrade_release_mismatch",
+    );
+    original = verified.original;
+    activePlan = verified.upgrade.record.body;
+  } else {
+    original = {
+      schema: "pirate.web2-native-application-original/1",
+      record: signed,
+      release: config.applicationRelease,
+      trust: config.trust,
+      durableScope: graph.durableScope,
+    };
+    await web2NativeOriginal(JSON.stringify(original));
+    activePlan = original.record.body;
+  }
+  const plan = activePlan,
     deployment = plan.draft.deployment;
   const {
     communityId: _id,
@@ -218,6 +268,11 @@ export async function runWeb2Native(configPath: string) {
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
+  let nativeUpgradeFile: string | undefined;
+  if (upgradeRaw) {
+    nativeUpgradeFile = join(scratch, "web2-upgrade.json");
+    await writeExclusive(nativeUpgradeFile, upgradeRaw + "\n");
+  }
   await syncDirectory(scratch);
   const executable = join(release.root, "workerd");
   assert(
@@ -255,7 +310,7 @@ export async function runWeb2Native(configPath: string) {
     const file = join(scratch, mode + ".capnp");
     await writeExclusive(
       file,
-      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true),
+      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true, nativeUpgradeFile),
     );
     await syncDirectory(scratch);
     await current();
