@@ -34,6 +34,8 @@ export interface SongPlayerProps {
   readonly compact?: boolean;
   /** Targeted private detail owns its grant for this mount only. */
   readonly cacheAccess?: boolean;
+  /** Optional CORS credential mode set on <audio> before assigning src. */
+  readonly crossOrigin?: "anonymous" | "use-credentials";
 }
 /** Remount on actual post/access-port identity changes; stale mounts dispose. */
 export function SongPlayer(props: SongPlayerProps) {
@@ -41,6 +43,7 @@ export function SongPlayer(props: SongPlayerProps) {
     postId: props.postId,
     reader: props.readAccess,
     cache: props.cacheAccess,
+    crossOrigin: props.crossOrigin,
   }));
   return (
     <Show when={identity()} keyed>
@@ -50,6 +53,7 @@ export function SongPlayer(props: SongPlayerProps) {
           postId={scope.postId}
           readAccess={scope.reader}
           cacheAccess={scope.cache}
+          crossOrigin={scope.crossOrigin}
         />
       )}
     </Show>
@@ -59,6 +63,7 @@ function SongPlayerInstance(props: SongPlayerProps) {
   const postId = untrack(() => props.postId);
   const reader = untrack(() => props.readAccess);
   const cacheAccess = untrack(() => props.cacheAccess);
+  const crossOrigin = untrack(() => props.crossOrigin);
   let audio: HTMLAudioElement | undefined;
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -265,8 +270,12 @@ function SongPlayerInstance(props: SongPlayerProps) {
       <audio
         hidden
         aria-label={"Audio for " + props.title}
+        crossorigin={crossOrigin}
         preload="metadata"
-        ref={audio}
+        ref={(el) => {
+          audio = el;
+          if (crossOrigin) el.crossOrigin = crossOrigin;
+        }}
         src={grant()?.playback_url}
         onLoadedMetadata={ready}
         onDurationChange={updateFacts}

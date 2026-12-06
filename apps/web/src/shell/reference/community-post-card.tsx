@@ -18,6 +18,7 @@ function SongPost(props: {
   titleHref?: string;
   nativeNavigation?: boolean;
   isolatePlayback?: boolean;
+  crossOrigin?: "anonymous" | "use-credentials";
 }) {
   return (
     <SongContentFrame
@@ -32,6 +33,7 @@ function SongPost(props: {
         postId={props.post.id}
         title={props.post.mediaTitle ?? props.post.title}
         cacheAccess={false}
+        crossOrigin={props.crossOrigin}
         readAccess={props.post.readPlayback}
       />
     </SongContentFrame>
@@ -48,6 +50,7 @@ export function CommunityPostCard(props: {
   flush?: boolean;
   detail?: boolean;
   isolatePlayback?: boolean;
+  crossOrigin?: "anonymous" | "use-credentials";
 }) {
   const author = () => props.post.authorHandle ?? "Unknown author";
   return (
@@ -198,6 +201,7 @@ export function CommunityPostCard(props: {
             titleHref={props.titleHref}
             nativeNavigation={props.nativeNavigation}
             isolatePlayback={props.isolatePlayback}
+            crossOrigin={props.crossOrigin}
           />
         </Show>
       </Show>

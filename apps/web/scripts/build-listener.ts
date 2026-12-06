@@ -1,6 +1,6 @@
 // Build a deterministic UnixFS v1 CAR for the signed-out ENS listener entrance.
 import { execFileSync } from "node:child_process";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
@@ -80,6 +80,46 @@ export interface BuildListenerOptions {
   readonly sourceCommit?: string;
 }
 
+export function resolveListenerProvenance(input: {
+  readonly overrideCommit?: string;
+  readonly gitHead?: string;
+  readonly gitStatusPorcelain?: string;
+}): { readonly sourceCommit: string; readonly sourceTreeDirty: boolean } {
+  const sourceCommit = input.overrideCommit ?? input.gitHead;
+  if (!sourceCommit) throw new Error("build_refused:source_commit_unknown");
+  const worktreeDirty =
+    input.gitStatusPorcelain === undefined || input.gitStatusPorcelain !== "";
+  const commitMismatch =
+    input.overrideCommit !== undefined &&
+    (input.gitHead === undefined || input.overrideCommit !== input.gitHead);
+  return {
+    sourceCommit,
+    sourceTreeDirty: worktreeDirty || commitMismatch,
+  };
+}
+
+export async function allocateBuildOutDir(
+  requestedOutDir?: string,
+  baseDir = appRoot,
+): Promise<string> {
+  if (requestedOutDir !== undefined) {
+    const target = resolve(baseDir, requestedOutDir);
+    await mkdir(dirname(target), { recursive: true });
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error(`build_refused:out_dir_exists:${target}`);
+      }
+      throw error;
+    }
+    return target;
+  }
+  const parent = join(baseDir, "dist/listener");
+  await mkdir(parent, { recursive: true });
+  return mkdtemp(join(parent, "build-"));
+}
+
 export async function buildListenerRelease(options: BuildListenerOptions) {
   const config = parseListenerConfig({
     schema: "pirate.listener-entrance-config/1",
@@ -96,34 +136,29 @@ export async function buildListenerRelease(options: BuildListenerOptions) {
       return undefined;
     }
   };
-  const sourceCommit =
-    options.sourceCommit ??
-    process.env.SOURCE_COMMIT ??
-    git("rev-parse", "HEAD");
-  if (!sourceCommit) throw new Error("build_refused:source_commit_unknown");
-  const sourceTreeDirty =
-    options.sourceCommit === undefined &&
-    process.env.SOURCE_COMMIT === undefined &&
-    (git("status", "--porcelain", "--", ".") ?? "") !== "";
+  const { sourceCommit, sourceTreeDirty } = resolveListenerProvenance({
+    overrideCommit: options.sourceCommit ?? process.env.SOURCE_COMMIT,
+    gitHead: git("rev-parse", "HEAD"),
+    gitStatusPorcelain: git("status", "--porcelain"),
+  });
 
   const pkg = JSON.parse(
     await readFile(join(appRoot, "package.json"), "utf8"),
   ) as { version: string };
   const version = `${pkg.version}+${sourceCommit.slice(0, 8)}`;
 
-  const outDir = resolve(appRoot, options.outDir ?? "dist/listener");
+  const outDir = await allocateBuildOutDir(options.outDir, appRoot);
   const clientOutDir = join(outDir, "client");
   const siteDir = join(outDir, "site");
   const carDir = join(outDir, "car");
 
-  await rm(outDir, { recursive: true, force: true });
   await build({
     root: appRoot,
     configFile: join(appRoot, "vite.listener.config.ts"),
     logLevel: "warn",
     build: {
       outDir: clientOutDir,
-      emptyOutDir: true,
+      emptyOutDir: false,
     },
   });
 
@@ -324,10 +359,13 @@ if (
     JSON.stringify({
       canonicalOrigin: result.carRecord.canonicalOrigin,
       version: result.carRecord.release,
+      sourceCommit: result.carRecord.sourceCommit,
+      outDir: result.outDir,
       rootCid: result.carRecord.rootCid,
       carSha256: result.carRecord.carSha256,
       carBytes: result.carRecord.carBytes,
       initialJsGzipBytes: result.budget.totalGzipBytes,
+      limitGzipBytes: result.budget.limitGzipBytes,
     }),
   );
 }

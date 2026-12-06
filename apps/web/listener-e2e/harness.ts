@@ -2,10 +2,10 @@
 // Runs real built dist/live assets, real communityFetch/D1/R2, real TLS and an
 // offline pinned Kubo daemon; no public network, real MOSS or provider writes.
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,9 +37,18 @@ import { buildListenerRelease } from "../scripts/build-listener.ts";
 
 export const KUBO_IMAGE =
   "ipfs/kubo@sha256:b293923d66e490e70ced64df42ea7a6cf7eac2740e3fb29101df18070fa7be48";
-export const LISTENER_KUBO_CONTAINER = "pirate-ens-listener-kubo";
-export const LISTENER_KUBO_GATEWAY_PORT = 18180;
-export const LISTENER_KUBO_API_PORT = 15101;
+
+function allocateLoopbackPort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = (srv.address() as AddressInfo).port;
+      srv.close((err) => (err ? rejectPort(err) : resolvePort(port)));
+    });
+  });
+}
 
 const webRoot = fileURLToPath(new URL("..", import.meta.url));
 const repoRoot = resolve(webRoot, "../..");
@@ -99,16 +108,23 @@ function docker(...args: string[]) {
   }).trim();
 }
 
-export function stopListenerKubo() {
+function stopListenerKubo(containerName?: string) {
+  if (!containerName) return;
   try {
-    docker("rm", "-f", "-v", LISTENER_KUBO_CONTAINER);
+    docker("rm", "-f", "-v", containerName);
   } catch {
     /* container not present */
   }
 }
 
-async function startListenerKubo(carDir: string, rootCid: string, tempDir: string) {
-  stopListenerKubo();
+async function startListenerKubo(
+  containerName: string,
+  gatewayPort: number,
+  apiPort: number,
+  carDir: string,
+  rootCid: string,
+  tempDir: string,
+) {
   const initScript = join(tempDir, "kubo-listener-init.sh");
   await writeFile(
     initScript,
@@ -120,8 +136,8 @@ async function startListenerKubo(carDir: string, rootCid: string, tempDir: strin
       "ipfs config --json DNS.Resolvers '{}'",
       "ipfs config --json Routing.DelegatedRouters '[]'",
       "ipfs config --json Ipns.DelegatedPublishers '[]'",
-      `ipfs config Addresses.Gateway /ip4/127.0.0.1/tcp/${LISTENER_KUBO_GATEWAY_PORT}`,
-      `ipfs config Addresses.API /ip4/127.0.0.1/tcp/${LISTENER_KUBO_API_PORT}`,
+      `ipfs config Addresses.Gateway /ip4/127.0.0.1/tcp/${gatewayPort}`,
+      `ipfs config Addresses.API /ip4/127.0.0.1/tcp/${apiPort}`,
       "",
     ].join("\n"),
     { mode: 0o755 },
@@ -131,7 +147,7 @@ async function startListenerKubo(carDir: string, rootCid: string, tempDir: strin
     "run",
     "-d",
     "--name",
-    LISTENER_KUBO_CONTAINER,
+    containerName,
     "--network",
     "host",
     "-v",
@@ -145,7 +161,7 @@ async function startListenerKubo(carDir: string, rootCid: string, tempDir: strin
 
   const deadline = Date.now() + 60_000;
   for (;;) {
-    const logs = spawnSync("docker", ["logs", LISTENER_KUBO_CONTAINER], {
+    const logs = spawnSync("docker", ["logs", containerName], {
       encoding: "utf8",
     });
     const combined = `${logs.stdout}${logs.stderr}`;
@@ -158,7 +174,7 @@ async function startListenerKubo(carDir: string, rootCid: string, tempDir: strin
 
   const imported = docker(
     "exec",
-    LISTENER_KUBO_CONTAINER,
+    containerName,
     "ipfs",
     "dag",
     "import",
@@ -171,7 +187,7 @@ async function startListenerKubo(carDir: string, rootCid: string, tempDir: strin
 
   for (;;) {
     const probe = await fetch(
-      `http://127.0.0.1:${LISTENER_KUBO_GATEWAY_PORT}/ipfs/${rootCid}/index.html`,
+      `http://127.0.0.1:${gatewayPort}/ipfs/${rootCid}/index.html`,
       { redirect: "manual" },
     ).catch(() => undefined);
     if (probe && probe.status < 500) break;
@@ -185,6 +201,7 @@ export async function startListenerQualificationHarness() {
   const runtime = await communityRuntime();
   const requests: ObservedRequest[] = [];
   let server: https.Server | undefined;
+  let kuboContainer: string | undefined;
 
   try {
     // 1. Apply 0019 community profiles migration.
@@ -501,9 +518,19 @@ export async function startListenerQualificationHarness() {
       throw new Error(`fixture profile save failed: ${putProfileRes.status}`);
     }
 
-    // 4. Start offline Kubo subdomain gateway pinned to the built listener CAR.
-    await startListenerKubo(built.carDir, mirrorCid, tempDir);
-    const mirrorOrigin = `http://${mirrorCid}.ipfs.localhost:${LISTENER_KUBO_GATEWAY_PORT}`;
+    // 4. Start per-run offline Kubo subdomain gateway pinned to the built listener CAR.
+    kuboContainer = `pirate-ens-listener-kubo-${randomUUID().slice(0, 12)}`;
+    const gatewayPort = await allocateLoopbackPort();
+    const apiPort = await allocateLoopbackPort();
+    await startListenerKubo(
+      kuboContainer,
+      gatewayPort,
+      apiPort,
+      built.carDir,
+      mirrorCid,
+      tempDir,
+    );
+    const mirrorOrigin = `http://${mirrorCid}.ipfs.localhost:${gatewayPort}`;
 
     const postId = ("0x" + "7".repeat(64)) as Hex;
     const songTitle = "Midnight Brass Rehearsal";
@@ -643,7 +670,7 @@ export async function startListenerQualificationHarness() {
         requests.length = 0;
       },
       async dispose() {
-        stopListenerKubo();
+        stopListenerKubo(kuboContainer);
         await new Promise<void>((resolveClose) => {
           if (!server) return resolveClose();
           server.close(() => resolveClose());
@@ -654,7 +681,7 @@ export async function startListenerQualificationHarness() {
       },
     };
   } catch (error) {
-    stopListenerKubo();
+    stopListenerKubo(kuboContainer);
     server?.close();
     server?.closeAllConnections();
     await runtime.dispose();

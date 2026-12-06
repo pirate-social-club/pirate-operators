@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   canonicalAudioUrl,
@@ -7,12 +10,15 @@ import {
   canonicalPublicMediaUrl,
   canonicalSongHref,
   canonicalSongProofHref,
-  canonicalSongSingHref,
   fetchListenerCommunity,
   listenerContentSecurityPolicy,
   parseListenerConfig,
   verifyListenerBootstrap,
 } from "../src/listener/model.ts";
+import {
+  allocateBuildOutDir,
+  resolveListenerProvenance,
+} from "../scripts/build-listener.ts";
 
 const canonicalOrigin = "https://jazleeuw.club";
 const communityId = "0x" + "2".repeat(64);
@@ -88,10 +94,6 @@ test("canonical URL helpers resolve onto canonicalOrigin and prevent network-pat
   assert.equal(
     canonicalSongProofHref(canonicalOrigin, postId),
     `${canonicalOrigin}/api/public/posts/${postId}/proof`,
-  );
-  assert.equal(
-    canonicalSongSingHref(canonicalOrigin, postId),
-    `${canonicalOrigin}/?sing=${postId}#song-${postId}`,
   );
   assert.equal(
     canonicalProfileHref(canonicalOrigin, authorId),
@@ -247,4 +249,67 @@ test("fetchListenerCommunity omits credentials, skips session/capabilities, skip
 
   feedMode = "outage";
   await assert.rejects(() => fetchListenerCommunity(config, mockFetch));
+});
+
+test("builder provenance reports dirty trees even when SOURCE_COMMIT is supplied and never deletes existing output dirs", async () => {
+  const head = "5b4fd47403eb5cd0d870a15d2cb9fe0603618394";
+  const other = "96d2658d173f38e777d8660e8b3bef4451368580";
+
+  assert.deepEqual(
+    resolveListenerProvenance({ gitHead: head, gitStatusPorcelain: "" }),
+    { sourceCommit: head, sourceTreeDirty: false },
+  );
+  assert.deepEqual(
+    resolveListenerProvenance({
+      overrideCommit: head,
+      gitHead: head,
+      gitStatusPorcelain: "",
+    }),
+    { sourceCommit: head, sourceTreeDirty: false },
+  );
+  assert.deepEqual(
+    resolveListenerProvenance({
+      overrideCommit: head,
+      gitHead: head,
+      gitStatusPorcelain: " M apps/web/src/listener/entry.tsx",
+    }),
+    { sourceCommit: head, sourceTreeDirty: true },
+  );
+  assert.deepEqual(
+    resolveListenerProvenance({
+      overrideCommit: other,
+      gitHead: head,
+      gitStatusPorcelain: "",
+    }),
+    { sourceCommit: other, sourceTreeDirty: true },
+  );
+  assert.deepEqual(
+    resolveListenerProvenance({
+      overrideCommit: head,
+      gitHead: undefined,
+      gitStatusPorcelain: undefined,
+    }),
+    { sourceCommit: head, sourceTreeDirty: true },
+  );
+
+  const scratch = await mkdtemp(join(tmpdir(), "listener-builder-safe-"));
+  try {
+    const existing = join(scratch, "occupied");
+    const created = await allocateBuildOutDir(existing, scratch);
+    assert.equal(created, existing);
+    const sentinel = join(existing, "keep.txt");
+    await writeFile(sentinel, "preserve-me");
+
+    await assert.rejects(
+      () => allocateBuildOutDir(existing, scratch),
+      /build_refused:out_dir_exists/,
+    );
+    assert.equal(await readFile(sentinel, "utf8"), "preserve-me");
+
+    const runA = await allocateBuildOutDir(undefined, scratch);
+    const runB = await allocateBuildOutDir(undefined, scratch);
+    assert.notEqual(runA, runB);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 });

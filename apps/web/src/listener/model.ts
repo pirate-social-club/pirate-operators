@@ -131,15 +131,6 @@ export function canonicalSongProofHref(
   return `${origin}/api/public/posts/${postId}/proof`;
 }
 
-export function canonicalSongSingHref(
-  canonicalOrigin: string,
-  postId: string,
-): string {
-  const origin = requireHttpsOrigin(canonicalOrigin);
-  if (!BYTES32.test(postId)) throw new Error("invalid_post_id");
-  return `${origin}/?sing=${postId}#song-${postId}`;
-}
-
 export function canonicalProfileHref(
   canonicalOrigin: string,
   authorId: string,

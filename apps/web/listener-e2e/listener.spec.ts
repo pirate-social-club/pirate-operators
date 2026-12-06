@@ -172,7 +172,35 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     ),
   ).toBe(true);
 
-  // 4. Play and seek the matching audio, verifying HTTP 206 byte ranges.
+  // 4. Play and seek the matching audio with a cross-site-eligible SameSite=None; Secure cookie
+  // present in the browser jar, verifying crossorigin="anonymous" is set before src and keeps all
+  // 206 media requests cookie-free.
+  await context.addCookies([
+    {
+      name: "pirate_media_cookie_probe",
+      value: "eligible-cross-site-cookie",
+      url: harness.canonicalOrigin,
+      httpOnly: true,
+      secure: true,
+      sameSite: "None",
+    },
+  ]);
+
+  const audioBeforePlay = await page.evaluate(() => {
+    const audio = document.querySelector("audio");
+    if (!audio) return null;
+    return {
+      crossoriginAttr: audio.getAttribute("crossorigin"),
+      crossOriginProp: audio.crossOrigin,
+      srcAttr: audio.getAttribute("src"),
+    };
+  });
+  expect(audioBeforePlay).toEqual({
+    crossoriginAttr: "anonymous",
+    crossOriginProp: "anonymous",
+    srcAttr: null,
+  });
+
   const playButton = postCard.getByRole("button", {
     name: `Play ${published.songTitle}`,
   });
@@ -185,6 +213,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
         if (!audio) return null;
         return {
           src: audio.currentSrc,
+          crossOrigin: audio.crossOrigin,
           readyState: audio.readyState,
           duration: audio.duration,
           paused: audio.paused,
@@ -195,6 +224,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     )
     .toMatchObject({
       src: `${harness.canonicalOrigin}/api/public/posts/${published.postId}/audio`,
+      crossOrigin: "anonymous",
       paused: false,
       error: null,
     });
@@ -247,17 +277,27 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     .getByRole("button", { name: `Pause ${published.songTitle}` })
     .click();
 
-  const audio206Requests = harness.requests.filter(
-    (r) =>
-      r.pathname === `/api/public/posts/${published.postId}/audio` &&
-      r.status === 206,
+  const audioRequests = harness.requests.filter(
+    (r) => r.pathname === `/api/public/posts/${published.postId}/audio`,
   );
+  const audio206Requests = audioRequests.filter((r) => r.status === 206);
   expect(audio206Requests.length).toBeGreaterThan(0);
   expect(
-    audio206Requests.every(
-      (r) => r.acao === "*" && !r.hasCookie && r.contentRange?.startsWith("bytes "),
+    audioRequests.every(
+      (r) => r.acao === "*" && r.acac === null && !r.hasCookie,
     ),
   ).toBe(true);
+  expect(
+    audio206Requests.every((r) => r.contentRange?.startsWith("bytes ")),
+  ).toBe(true);
+
+  // Confirm the SameSite=None; Secure cookie really was eligible for canonicalOrigin requests
+  // in this browser context by loading canonicalOrigin in a sibling tab.
+  const probePage = await context.newPage();
+  harness.clearRequests();
+  await probePage.goto(`${harness.canonicalOrigin}/`);
+  expect(harness.requests.some((r) => r.hasCookie)).toBe(true);
+  await probePage.close();
 
   // 5. Direct #song-<postId> reload on the immutable CID and 404 / slash-escape checks.
   await page.goto(`${harness.mirrorOrigin}/#song-${published.postId}`);
@@ -287,8 +327,11 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     metaCsp,
     mirrorsInBootstrap: bootstrapBody.mirrors,
     emptyRequests: summarizeRequests(emptyRequests),
+    audioCrossOriginBeforeSrc: audioBeforePlay?.crossoriginAttr ?? null,
+    sameSiteNoneCookieEligibleOnCanonical: true,
     beforeSeek,
     afterSeek,
+    audioRequestCount: audioRequests.length,
     audio206Count: audio206Requests.length,
     sampleAudio206: summarizeRequests(audio206Requests.slice(0, 3)),
     violations,
@@ -386,7 +429,7 @@ for (const profile of [
   });
 }
 
-test("signed-out phone (390x844) exercises visible canonical action and resumes the matching postId", async ({
+test("signed-out phone (390x844) omits disabled Karaoke shortcut and opens the matching canonical song screen", async ({
   browser,
 }) => {
   const context = await browser.newContext({
@@ -407,50 +450,38 @@ test("signed-out phone (390x844) exercises visible canonical action and resumes 
   );
   expect(overflow).toBeLessThanOrEqual(0);
 
-  // Follow the outgoing canonical song link signed out on phone.
+  // Mirror advertises only the working canonical song action and omits the disabled Karaoke shortcut.
+  await expect(
+    postCard.locator("a[data-action='sing-canonical-song']"),
+  ).toHaveCount(0);
   const openCanonical = postCard.locator("a[data-action='open-canonical-song']");
   await expect(openCanonical).toBeVisible();
+
   await Promise.all([
     page.waitForURL(`${harness.canonicalOrigin}/#song-${harness.postId}`),
     openCanonical.click(),
   ]);
 
   await expect(page.locator("[data-shell-auth='anonymous']")).toBeVisible();
-  await expect(
-    page.locator(`[data-community-post="${harness.postId}"]`),
-  ).toBeVisible();
-
-  // Exercise the visible canonical Karaoke action on the signed-out mobile song screen.
-  const karaokeLink = page.getByRole("link", { name: "Karaoke" });
-  await expect(karaokeLink).toBeVisible();
-  await karaokeLink.click();
-
-  await expect
-    .poll(() => new URL(page.url()).searchParams.get("sing"))
-    .toBe(harness.postId);
-
-  // Also verify direct Karaoke action link from the mirror resumes the exact postId.
-  await page.goto(`${harness.mirrorOrigin}/`);
-  const directKaraoke = page
-    .locator(`[data-community-post="${harness.postId}"]`)
-    .locator("a[data-action='sing-canonical-song']");
-  await expect(directKaraoke).toBeVisible();
-  await Promise.all([
-    page.waitForURL((url) => url.origin === harness.canonicalOrigin),
-    directKaraoke.click(),
-  ]);
-  expect(new URL(page.url()).searchParams.get("sing")).toBe(harness.postId);
-  expect(new URL(page.url()).hash).toBe(`#song-${harness.postId}`);
+  const canonicalPost = page.locator(
+    `[data-community-post="${harness.postId}"]`,
+  );
+  await expect(canonicalPost).toBeVisible();
+  await expect(canonicalPost).toContainText(harness.songTitle);
+  await expect(canonicalPost).toContainText(harness.authorDisplayName);
 
   const violations = await watcher.readViolations();
   expect(violations.pageErrors).toEqual([]);
   expect(violations.cspViolations).toEqual([]);
 
-  (receipt.checks as Record<string, unknown>).signedOutPhoneCanonicalAction = {
+  (receipt.checks as Record<string, unknown>).signedOutPhoneCanonicalNavigation = {
     viewport: { width: 390, height: 844 },
     mirrorHorizontalOverflowPx: overflow,
-    resumedPostId: new URL(page.url()).searchParams.get("sing"),
-    resumedUrl: page.url(),
+    karaokeShortcutOmitted: true,
+    landedUrl: page.url(),
+    landedPostId: harness.postId,
+    signedOutConfirmed: true,
+    authorDisplayed: harness.authorDisplayName,
     violations,
   };
 

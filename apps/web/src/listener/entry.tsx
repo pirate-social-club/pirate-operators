@@ -20,7 +20,6 @@ import {
   canonicalPlaybackAccess,
   canonicalSongHref,
   canonicalSongProofHref,
-  canonicalSongSingHref,
   fetchListenerCommunity,
   parseListenerConfig,
   type ListenerEntranceConfig,
@@ -178,24 +177,14 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   });
 
   const postCanonicalActions = (postId: string) => (
-    <>
-      <a
-        class={buttonVariants({ size: "sm", variant: "outline" })}
-        data-action="open-canonical-song"
-        href={canonicalSongHref(canonicalOrigin, postId)}
-        rel="external"
-      >
-        Open on {host}
-      </a>
-      <a
-        class={buttonVariants({ size: "sm", variant: "ghost" })}
-        data-action="sing-canonical-song"
-        href={canonicalSongSingHref(canonicalOrigin, postId)}
-        rel="external"
-      >
-        Karaoke on {host}
-      </a>
-    </>
+    <a
+      class={buttonVariants({ size: "sm", variant: "outline" })}
+      data-action="open-canonical-song"
+      href={canonicalSongHref(canonicalOrigin, postId)}
+      rel="external"
+    >
+      Open on {host}
+    </a>
   );
 
   return (
@@ -281,6 +270,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                   post={post}
                   titleHref={canonicalSongHref(canonicalOrigin, post.id)}
                   nativeNavigation
+                  crossOrigin="anonymous"
                   actions={postCanonicalActions(post.id)}
                   menuActions={[
                     {
@@ -407,6 +397,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                             song().id,
                           )}
                           nativeNavigation
+                          crossOrigin="anonymous"
                           actions={postCanonicalActions(song().id)}
                           menuActions={[
                             {
