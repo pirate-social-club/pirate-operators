@@ -109,6 +109,8 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(link).not.toBeNull();
     expect(link!.textContent).toBe("Open Very");
     expect(link!.className).toContain("bg-primary");
+    expect(host.querySelector("main")).toBeNull();
+    expect(host.querySelector('section[data-route-path="/verify/very"]')).not.toBeNull();
   });
 
   test("uses plain Sign in copy and hides raw 0x addresses in fallback AccountSettings", () => {

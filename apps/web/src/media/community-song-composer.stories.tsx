@@ -72,7 +72,7 @@ function ComposerPreview(props: {
   );
 
   return (
-    <div class="min-h-screen bg-background px-4 text-foreground md:py-8">
+    <main class="min-h-screen bg-background px-4 text-foreground md:py-8">
       <div class="mx-auto max-w-3xl">
         <CommunitySongComposer
           mode="song"
@@ -127,7 +127,7 @@ function ComposerPreview(props: {
           }}
         />
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -138,14 +138,14 @@ function UnavailablePreview(props: { failure: ComposerUnavailableState }) {
     refreshFeed: async () => {},
   });
   return (
-    <div class="min-h-screen bg-background text-foreground">
+    <main class="min-h-screen bg-background text-foreground">
       <CommunityComposerHost
         open
         scope={scope}
         onOpenChange={fn()}
         unavailable={() => props.failure}
       />
-    </div>
+    </main>
   );
 }
 

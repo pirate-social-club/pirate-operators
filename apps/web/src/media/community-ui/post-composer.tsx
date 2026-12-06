@@ -99,7 +99,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         >
           <Spinner class="size-14 text-primary" decorative size="lg" />
           <div class="flex flex-col items-center gap-1">
-            <Type as="h3" variant="h3" class="text-center">
+            <Type as="h2" variant="h3" class="text-center">
               Uploading
             </Type>
             <Show when={uploadProgress()}>

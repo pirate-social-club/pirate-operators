@@ -13,7 +13,7 @@ export function VeryClaimPresentation(props: {
   onCancel: () => void;
 }) {
   return (
-    <main
+    <section
       data-route-path="/verify/very"
       class="mx-auto flex min-h-screen max-w-xl flex-col gap-6 p-6"
     >
@@ -65,6 +65,6 @@ export function VeryClaimPresentation(props: {
           Cancel
         </Button>
       </div>
-    </main>
+    </section>
   );
 }

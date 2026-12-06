@@ -259,7 +259,7 @@ export function PostComposerStepFooter(props: {
       >
         {wayOut()}
         <Type
-          as="h2"
+          as="h1"
           class={mobile ? "text-center" : undefined}
           variant={mobile ? "h3" : "h2"}
         >
