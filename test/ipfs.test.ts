@@ -208,3 +208,37 @@ test("the memory cache holds only verified bytes within its entry and byte bound
   assert.equal(served.length, 1);
   assert.equal((await get(1, fresh)).gateway, "memory:verified-public-content");
 });
+
+test("fetchPublicIpfs caps a stalled primary Pinata gateway at 2s and falls back to Filebase with CID and SHA-256 verification", { timeout: 15000 }, async () => {
+  const bytes = new TextEncoder().encode('{"kind":"worker-pinata-cap-test"}');
+  const pin = await preparePin(bytes, "application/json");
+  const seen: string[] = [];
+  let pinataAborted = false;
+  const stalledPinata = async (request: Request) => {
+    const u = new URL(request.url);
+    seen.push(u.origin);
+    if (u.origin === "https://gateway.pinata.cloud") {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 15_000);
+        request.signal.addEventListener(
+          "abort",
+          () => {
+            pinataAborted = true;
+            clearTimeout(timer);
+            reject(request.signal.reason ?? new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+    }
+    return new Response(new Uint8Array(bytes), { status: 200 });
+  };
+  const t0 = Date.now();
+  const result = await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, stalledPinata);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(pinataAborted, true, "primary Pinata gateway must abort on its 2s cap");
+  assert.equal(result.gateway, "https://ipfs.filebase.io");
+  assert.deepEqual(result.bytes, bytes);
+  assert.deepEqual(seen, ["https://gateway.pinata.cloud", "https://ipfs.filebase.io"]);
+  assert.ok(elapsedMs >= 1_800 && elapsedMs < 5_000, `expected ~2s cap fallback, got ${elapsedMs}ms`);
+});
