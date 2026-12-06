@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  canonicalAudioUrl,
+  canonicalCommunityHref,
+  canonicalProfileHref,
+  canonicalPublicMediaUrl,
+  canonicalSongHref,
+  canonicalSongProofHref,
+  canonicalSongSingHref,
+  fetchListenerCommunity,
+  listenerContentSecurityPolicy,
+  parseListenerConfig,
+  verifyListenerBootstrap,
+} from "../src/listener/model.ts";
+
+const canonicalOrigin = "https://jazleeuw.club";
+const communityId = "0x" + "2".repeat(64);
+const postId = "0x" + "3".repeat(64);
+const authorId = "0x" + "4".repeat(64);
+
+test("listener config accepts only an exact HTTPS canonical origin and optional 32-byte communityId", () => {
+  const parsed = parseListenerConfig({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+    expectedCommunityId: communityId,
+  });
+  assert.equal(parsed.canonicalOrigin, canonicalOrigin);
+  assert.equal(parsed.expectedCommunityId, communityId);
+
+  for (const invalid of [
+    null,
+    {},
+    { schema: "wrong/1", canonicalOrigin },
+    {
+      schema: "pirate.listener-entrance-config/1",
+      canonicalOrigin: "http://jazleeuw.club",
+    },
+    {
+      schema: "pirate.listener-entrance-config/1",
+      canonicalOrigin: "https://jazleeuw.club/",
+    },
+    {
+      schema: "pirate.listener-entrance-config/1",
+      canonicalOrigin: "https://user:pass@jazleeuw.club",
+    },
+    {
+      schema: "pirate.listener-entrance-config/1",
+      canonicalOrigin,
+      expectedCommunityId: "not-hex",
+    },
+  ]) {
+    assert.throws(() => parseListenerConfig(invalid));
+  }
+});
+
+test("bootstrap verification pins canonicalOrigin, communityId, protocol v1 and rejects fixtures", () => {
+  const config = parseListenerConfig({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+    expectedCommunityId: communityId,
+  });
+  const validBoot = {
+    schema: "pirate.community-client-config/1",
+    communityId,
+    canonicalOrigin,
+    apiBase: "/api",
+    protocolVersions: [1],
+    defaultLanguage: "en",
+    supportedLanguages: ["en"],
+    mirrors: [],
+  };
+  assert.equal(verifyListenerBootstrap(validBoot, config).communityId, communityId);
+
+  for (const bad of [
+    { ...validBoot, canonicalOrigin: "https://other.club" },
+    { ...validBoot, communityId: "0x" + "9".repeat(64) },
+    { ...validBoot, fixture: true },
+    { ...validBoot, protocolVersions: [2] },
+    { ...validBoot, apiBase: "/v2" },
+  ]) {
+    assert.throws(() => verifyListenerBootstrap(bad, config));
+  }
+});
+
+test("canonical URL helpers resolve onto canonicalOrigin and prevent network-path origin escapes", () => {
+  assert.equal(canonicalSongHref(canonicalOrigin, postId), `${canonicalOrigin}/#song-${postId}`);
+  assert.equal(
+    canonicalSongProofHref(canonicalOrigin, postId),
+    `${canonicalOrigin}/api/public/posts/${postId}/proof`,
+  );
+  assert.equal(
+    canonicalSongSingHref(canonicalOrigin, postId),
+    `${canonicalOrigin}/?sing=${postId}#song-${postId}`,
+  );
+  assert.equal(
+    canonicalProfileHref(canonicalOrigin, authorId),
+    `${canonicalOrigin}/#profile-${authorId}`,
+  );
+  assert.equal(
+    canonicalAudioUrl(canonicalOrigin, postId, `/api/public/posts/${postId}/audio`),
+    `${canonicalOrigin}/api/public/posts/${postId}/audio`,
+  );
+
+  for (const malicious of [
+    "//outside.invalid/path",
+    "/\\outside.invalid/path",
+    "\\\\outside.invalid/path",
+  ]) {
+    const resolved = new URL(canonicalCommunityHref(canonicalOrigin, malicious));
+    assert.equal(resolved.origin, canonicalOrigin);
+  }
+
+  for (const badAudio of [
+    `https://outside.invalid/api/public/posts/${postId}/audio`,
+    `//outside.invalid/api/public/posts/${postId}/audio`,
+    `/api/public/posts/${"0x" + "9".repeat(64)}/audio`,
+    `/api/public/posts/${postId}/audio?token=secret`,
+  ]) {
+    assert.throws(() => canonicalAudioUrl(canonicalOrigin, postId, badAudio));
+  }
+
+  assert.equal(
+    canonicalPublicMediaUrl(canonicalOrigin, "/api/public/avatars/a1"),
+    `${canonicalOrigin}/api/public/avatars/a1`,
+  );
+  assert.equal(canonicalPublicMediaUrl(canonicalOrigin, "//outside.invalid/a"), undefined);
+  assert.equal(canonicalPublicMediaUrl(canonicalOrigin, "/api/private/a"), undefined);
+});
+
+test("meta CSP excludes frame-ancestors and scopes connect-src and media-src to canonicalOrigin", () => {
+  const csp = listenerContentSecurityPolicy(canonicalOrigin);
+  assert.equal(csp.includes("frame-ancestors"), false);
+  assert.match(csp, /script-src 'self'(?:;| )/);
+  assert.match(csp, /connect-src 'self' https:\/\/jazleeuw\.club(?:;|$)/);
+  assert.match(csp, /media-src 'self' https:\/\/jazleeuw\.club(?:;|$)/);
+  assert.match(csp, /img-src 'self' data: https:\/\/jazleeuw\.club(?:;|$)/);
+});
+
+test("fetchListenerCommunity omits credentials, skips session/capabilities, skips authors on empty feed, and separates outage from empty feed", async () => {
+  const config = parseListenerConfig({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+  });
+  const calls: Array<{ url: string; credentials?: RequestCredentials; redirect?: RequestRedirect }> = [];
+  let feedMode: "empty" | "song" | "outage" = "empty";
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    calls.push({ url, credentials: init?.credentials, redirect: init?.redirect });
+    const path = new URL(url).pathname + new URL(url).search;
+    if (path === "/.well-known/pirate-client.json") {
+      return Response.json({
+        schema: "pirate.community-client-config/1",
+        communityId,
+        canonicalOrigin,
+        apiBase: "/api",
+        protocolVersions: [1],
+        defaultLanguage: "en",
+        supportedLanguages: ["en"],
+        mirrors: [],
+      });
+    }
+    if (path === "/api/public/community") {
+      return Response.json({
+        communityId,
+        name: "Jazz Club",
+        description: "Songs released by this community.",
+        lang: "en",
+        dir: "ltr",
+        revision: 1,
+        posts: [],
+      });
+    }
+    if (path === "/api/feed") {
+      if (feedMode === "outage") return Response.json({ error: "public_index_catching_up" }, { status: 503 });
+      return Response.json({
+        schema: "pirate.community-feed/1",
+        communityId,
+        posts:
+          feedMode === "empty"
+            ? []
+            : [
+                {
+                  manifest: {
+                    schema: "pirate.community-post/4",
+                    postId,
+                    authorId,
+                    title: "Opening Tune",
+                    language: "en",
+                    rating: "general",
+                  },
+                  audioUrl: `/api/public/posts/${postId}/audio`,
+                  postUrl: `/#song-${postId}`,
+                  transactionHash: "0x" + "5".repeat(64),
+                  lyricsText: "First line",
+                },
+              ],
+      });
+    }
+    if (path === `/api/public/authors?ids=${authorId}`) {
+      return Response.json({
+        schema: "pirate.community-profile-list/1",
+        communityId,
+        profiles: [
+          {
+            schema: "pirate.community-profile/1",
+            communityId,
+            authorId,
+            revision: 1,
+            displayName: "Club Musician",
+            bio: null,
+            avatarRef: null,
+            coverRef: null,
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  const empty = await fetchListenerCommunity(config, mockFetch);
+  assert.equal(empty.feed.posts.length, 0);
+  assert.deepEqual(
+    calls.map((c) => new URL(c.url).pathname),
+    ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"],
+  );
+  assert.ok(calls.every((c) => c.credentials === "omit" && c.redirect === "error"));
+
+  calls.length = 0;
+  feedMode = "song";
+  const withSong = await fetchListenerCommunity(config, mockFetch);
+  assert.equal(withSong.feed.posts.length, 1);
+  assert.equal(
+    withSong.feed.posts[0]?.audioUrl,
+    `${canonicalOrigin}/api/public/posts/${postId}/audio`,
+  );
+  assert.equal(
+    withSong.feed.posts[0]?.postUrl,
+    `${canonicalOrigin}/#song-${postId}`,
+  );
+  assert.equal(withSong.authors?.rows[0]?.displayName, "Club Musician");
+  assert.equal(
+    calls.some((c) => c.url.includes("/api/session") || c.url.includes("/api/capabilities")),
+    false,
+  );
+
+  feedMode = "outage";
+  await assert.rejects(() => fetchListenerCommunity(config, mockFetch));
+});

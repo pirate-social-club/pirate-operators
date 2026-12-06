@@ -67,7 +67,7 @@ import type {
   CommunityFeed,
   CommunitySessionView,
 } from "../packages/community/application-api.ts";
-import { RELEASE_POLICY } from "../packages/community/manifest-core.ts";
+import { ipfsUri, RELEASE_POLICY } from "../packages/community/manifest-core.ts";
 import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { readCommunityDeploymentProfile, communityIpfsTransport, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { firstSong } from "./first-song-profile.ts";
@@ -181,6 +181,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
+  COMMUNITY_MIRRORS_JSON?: string;
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
@@ -227,6 +228,29 @@ export function communityPrivateDanceDefaults(env: CommunityEnv) {
 }
 function deploymentProfile(env:CommunityEnv) {
   return env.COMMUNITY_DEPLOYMENT_PROFILE_JSON ? readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON) : firstSong;
+}
+function configuredMirrors(raw: string | undefined): readonly string[] {
+  if (raw === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CommunityError("invalid_community_mirrors", 503);
+  }
+  if (!Array.isArray(parsed) || parsed.length > 16)
+    throw new CommunityError("invalid_community_mirrors", 503);
+  const cids = parsed.map((entry) => {
+    if (typeof entry !== "string" || !entry || entry.startsWith("ipfs://"))
+      throw new CommunityError("invalid_community_mirrors", 503);
+    try {
+      return ipfsUri("ipfs://" + entry).slice(7);
+    } catch {
+      throw new CommunityError("invalid_community_mirrors", 503);
+    }
+  });
+  if (new Set(cids).size !== cids.length)
+    throw new CommunityError("invalid_community_mirrors", 503);
+  return cids;
 }
 /** Verified public configuration documents for this warm isolate only; chain
  * reads and stored-row checks stay per request. */
@@ -390,14 +414,26 @@ async function communityFetchBusiness(
   const privatePractice=communityPrivatePractice(env,deployment);
   const timing = new RequestTiming();
   ports ??= dependencies(env, timing);
+  let publicCors = false;
   const url = new URL(request.url),
     security = headers(env),
     reply = (value: unknown, status = 200) => {
+      if (publicCors) security.set("access-control-allow-origin", "*");
       security.set("server-timing", timing.header());
       return Response.json(value, { status, headers: security });
     };
   try {
     insist(url.origin === deployment.origin, "wrong_community_host", 403);
+    publicCors =
+      (request.method === "GET" &&
+        (url.pathname === "/.well-known/pirate-client.json" ||
+          url.pathname === "/api/public/community" ||
+          url.pathname === "/api/feed")) ||
+      ((request.method === "GET" || request.method === "HEAD") &&
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.test(
+          url.pathname,
+        ) &&
+        !url.search);
     insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname), "feature_unavailable", 404);
     // This release joins private Study only. Explicit selection cannot route
     // unfinished private Karaoke/Dance into their historical public handlers.
@@ -956,7 +992,7 @@ async function communityFetchBusiness(
         protocolVersions: [1],
         defaultLanguage: "en",
         supportedLanguages: ["en"],
-        mirrors: [],
+        mirrors: configuredMirrors(env.COMMUNITY_MIRRORS_JSON),
       };
       return reply(boot);
     }
