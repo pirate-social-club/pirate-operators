@@ -3,7 +3,8 @@ import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
 import type { MediaClient } from "./client.ts";
 import {
-  PUBLIC_POSTING_UNDECIDED,
+  MEDIA_VERSION,
+  type MediaDanceIntent,
   type PublishedMediaSong,
   type ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
@@ -69,6 +70,7 @@ export interface VideoFlowProps {
   readonly communityId: string;
   readonly client: MediaClient;
   readonly ports: VideoComposerPorts;
+  readonly danceIntent?: MediaDanceIntent;
   readonly onExit: () => void;
   readonly onMediaReady?: (receipt: ReadyMedia) => void;
 }
@@ -98,16 +100,28 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   );
   const excerptStore = createMemoryExcerptDraftStore();
   const songPreflight: SongIntervalPreflight = async (input, signal) => {
-    const response = await owner.ports.songPreflight(input, signal);
+    const minSamples =
+      props.danceIntent === "new_choreography" ? 6 * 48000 : 3 * 48000;
+    const response = await owner.ports.songPreflight(
+      props.danceIntent === "new_choreography"
+        ? {
+            ...input,
+            body: {
+              ...input.body,
+              dance_intent: "new_choreography",
+            } as typeof input.body,
+          }
+        : input,
+      signal,
+    );
     if (response.song_post_id !== input.body.song_post_id)
       throw new Error("The song couldn’t be confirmed. Nothing was uploaded.");
     if (response.state !== "ready") return response;
     const interval = input.body.interval;
-    // Independently versioned public clip bounds, never Dance's 6–30s intake.
     const policy = {
       ...response.interval_policy,
       min_clip_duration_samples: Math.max(
-        3 * 48000,
+        minSamples,
         response.interval_policy.min_clip_duration_samples,
       ),
       max_clip_duration_samples: Math.min(
@@ -172,6 +186,28 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     isCurrentOwner: lifetime.current,
   });
+  const publiclyPosted = async () => {
+    const record = controller.current,
+      ready = record?.status?.ready;
+    if (!record || !ready || record.status?.state !== "ready") return false;
+    try {
+      const page = await owner.client.feed();
+      const matches = page.items.filter((item) => item.id === ready.id);
+      const match = matches.length === 1 ? matches[0] : undefined;
+      return (
+        page.version === MEDIA_VERSION &&
+        match !== undefined &&
+        match.songKey === ready.songKey &&
+        match.songRevision === ready.songRevision &&
+        match.title === record.song.title &&
+        match.readyAt === ready.readyAt &&
+        match.durationMs === ready.rendition.durationMs &&
+        match.playbackUrl === `/api/media/${ready.id}/playback`
+      );
+    } catch {
+      return false;
+    }
+  };
   const media = new VideoComposerMedia({
     ...props.ports.device,
     prepareGuideSource: props.ports.prepareGuideSource,
@@ -228,6 +264,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       } catch (error) {
         if (!controller.current) throw error;
       }
+      if (
+        controller.current?.status?.state === "ready" &&
+        !controller.current.pending &&
+        !controller.current.authenticationHold &&
+        (await publiclyPosted())
+      ) {
+        await controller.completePublished();
+        return { record: null, released: true, resume: false };
+      }
       const record = controller.current;
       if (!signal.aborted && record) showFile(record.file);
       // Reconciliation retains the same identity; restoring never creates a
@@ -282,13 +327,20 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             song: resolved.song,
             startSample: selection.clipStartSamples,
             durationSamples: selection.clipDurationSamples,
+            // The review step publication action is the separate explicit
+            // public-post consent. Selection, capture and inspection never consent.
+            publicConsent: true,
+            danceIntent: props.danceIntent,
           });
         }
         signal.throwIfAborted();
         await controller.submit();
-        // Media readiness is not a public Post acknowledgement. This port has
-        // no published Post ID/href, so the reference machine retains it.
-        return { posted: false };
+        // Media readiness alone is not publication. One existing signed-out
+        // feed read must independently echo the exact public media identity
+        // and same-origin playback href before the reference machine exits.
+        const posted = await publiclyPosted();
+        if (posted) await controller.completePublished();
+        return { posted };
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -298,15 +350,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     async refresh() {
       await controller.refresh();
-      return false;
+      const posted = await publiclyPosted();
+      if (posted) await controller.completePublished();
+      return posted;
     },
     canCapture: (context) =>
       Boolean(props.accountId && props.communityId && approvedFor(context)),
     canPublish: (context) =>
       Boolean(controller.current) ||
       Boolean(
-        PUBLIC_POSTING_UNDECIDED.allowed &&
-          context.file &&
+        context.file &&
           approvedFor(context) &&
           !clipProblemFor(context) &&
           !mismatchFor(context) &&
@@ -316,7 +369,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       Boolean(
         !context.record?.authenticationHold &&
           (context.record?.pending ||
-            ["receiving", "queued", "processing"].includes(
+            ["receiving", "queued", "processing", "ready"].includes(
               context.record?.status?.state ?? "",
             )),
       ),
@@ -453,11 +506,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     file,
     submittedFromReview: () => model().submittedFromReview,
     busy,
-    error: () =>
-      model().error ||
-      (!PUBLIC_POSTING_UNDECIDED.allowed
-        ? "Video posts aren’t available right now."
-        : ""),
+    error: () => model().error,
     progress: () => model().progress,
     captureStatus: () =>
       inCapture("recording") || inCapture("startingGuide")

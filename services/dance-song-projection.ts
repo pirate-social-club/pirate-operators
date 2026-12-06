@@ -1,0 +1,201 @@
+/** Server-owned canonical Dance song projection. The ordinary verified public
+ * post reader and pinned audio bytes are the only publication authority; no
+ * browser field, readiness flag, cached feed row or selected capture supplies
+ * the song facts. The first supported audio shape is an exact 48 kHz MP3
+ * frame stream. */
+import { sha256, type Hex } from "viem";
+import { canonical, bytes32, insist } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
+import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
+import type { CanonicalVideoSongFacts } from "../packages/community-media/contracts.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
+import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
+import { publicSongs, type PublicReadPorts } from "./community-public.ts";
+import type { CommunityMediaPorts } from "./community-media-ports.ts";
+
+const MAXIMUM_SONG_DURATION_MS = 15 * 60_000;
+
+export async function probeDanceSongAudio(
+  bytes: Uint8Array,
+  signal: AbortSignal = AbortSignal.timeout(10_000),
+): Promise<{ sampleRate: 48000; samples: number; receiptBytes: string }> {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.slice());
+      controller.close();
+    },
+  });
+  const probe = await readMp3Probe(stream, MAXIMUM_SONG_DURATION_MS, signal);
+  insist(
+    probe.container === "mp3" && probe.mimeType === "audio/mpeg" &&
+      probe.tracks.length === 1 && probe.tracks[0]!.kind === "audio" &&
+      probe.tracks[0]!.codec === "mp3" && probe.tracks[0]!.sampleRateHz === 48_000 &&
+      Number.isSafeInteger(probe.durationMs) && probe.durationMs > 0 &&
+      probe.durationMs % 24 === 0,
+    "dance_song_audio_unsupported",
+    422,
+  );
+  // MPEG-1 Layer III at 48 kHz has exactly 1152 samples per 24 ms frame.
+  const frames = probe.durationMs / 24,
+    samples = frames * 1152;
+  insist(Number.isSafeInteger(samples) && samples > 0, "dance_song_audio_unsupported", 422);
+  const receipt = canonical({
+    schema: "pirate.dance-song-audio-probe/1",
+    audioSha256: sha256(bytes),
+    container: probe.container,
+    mimeType: probe.mimeType,
+    sampleRateHz: 48_000,
+    durationMs: probe.durationMs,
+    frames,
+    samples,
+    bitrateBps: probe.tracks[0]!.bitrateBps,
+    bitrateMode: probe.tracks[0]!.bitrateMode,
+  });
+  return { sampleRate: 48_000, samples, receiptBytes: receipt };
+}
+
+export interface DancePublishedSongProjectionInput {
+  db: D1Database;
+  config: CommunityConfig;
+  source?: DanceCanonicalSource;
+  reads: PublicReadPorts;
+  currentConfiguration(): Promise<CommunityConfig>;
+  probe?: typeof probeDanceSongAudio;
+}
+
+function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
+  const config = structuredClone(input.config),
+    source = input.source ? structuredClone(input.source) : undefined;
+  insist(
+    config.schema === "pirate.community-config/4" &&
+      config.chainId === 6343 &&
+      input.reads.profile.address === config.postsContract &&
+      (!source ||
+        (source.domain.chainId === 6343n &&
+          config.communityId === source.domain.communityId &&
+          config.directory === source.pin.directory &&
+          config.postsContract === source.pin.posts &&
+          config.learningRecords === source.pin.v4 &&
+          config.publisher === source.pin.fixedPublisher &&
+          input.reads.profile.runtimeCodeHash === source.pin.postsRuntimeHash)),
+    "dance_song_projection_source_changed",
+    503,
+  );
+  const probe = input.probe ?? probeDanceSongAudio;
+  async function verifiedSongs(postId?: string) {
+    const fresh = await input.currentConfiguration();
+    insist(
+      canonical(fresh) === canonical(config),
+      "dance_song_configuration_changed",
+      503,
+    );
+    const cached = input.reads.configurationHistory ? [...await input.reads.configurationHistory()] : [];
+    insist(
+      !cached.some((row) => row.configurationRevision === fresh.configurationRevision &&
+        canonical(row) !== canonical(fresh)),
+      "dance_song_configuration_changed",
+      503,
+    );
+    const history = cached.some((row) => canonical(row) === canonical(fresh))
+      ? cached
+      : [...cached, fresh];
+    const reads: PublicReadPorts = {
+      ...input.reads,
+      configurationHistory: async () => history,
+    };
+    return publicSongs(input.db, fresh, reads, postId);
+  }
+  async function measurePost(post: Awaited<ReturnType<typeof publicSongs>>[number]["post"]) {
+    insist(
+      post.chainId === config.chainId &&
+        post.postsContract === config.postsContract && post.communityId === config.communityId &&
+        post.kind === "song",
+      "dance_song_revision_changed",
+      409,
+    );
+    const audio = post.media.filter((row) => row.role === "audio");
+    insist(audio.length === 1, "dance_song_audio_changed", 409);
+    const reference = audio[0]!;
+    const { bytes } = await fetchPublicIpfs(
+      reference.uri,
+      reference.sha256,
+      reference.byteLength,
+      input.reads.transport,
+      input.reads.contentCache,
+    );
+    insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
+    const measured = await probe(bytes.slice());
+    insist(
+      measured.sampleRate === 48_000 && measured.samples > 0 &&
+        typeof measured.receiptBytes === "string" && measured.receiptBytes.length <= 128 * 1024,
+      "dance_song_audio_unsupported",
+      422,
+    );
+    const key = songKeyOf({
+      chainId: config.chainId,
+      posts: config.postsContract,
+      communityId: config.communityId,
+      postId: post.postId,
+    });
+    return {
+      communityId: config.communityId,
+      songKey: key,
+      songRevision: post.revision,
+      audioSha256: reference.sha256.slice(2),
+      durationSamples: measured.samples,
+      title: post.title,
+      ...(post.terms !== undefined ? { allowsDerivatives: post.terms.allowsDerivatives } : {}),
+    };
+  }
+  return { config, source, verifiedSongs, measurePost };
+}
+
+/** Exact song facts for the existing media capability/reservation port. This
+ * rereads the fresh authenticated configuration and verified Posts proof on
+ * every use; the public history cache may supply older revisions, but never
+ * substitutes for the current fresh configuration. */
+export function createDancePublishedSongProjection(
+  input: DancePublishedSongProjectionInput,
+): CommunityMediaPorts["song"] {
+  const { config, verifiedSongs, measurePost } = validatedProjectionScope(input);
+  return async (songKey, songRevision) => {
+    bytes32(songKey);
+    insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
+    const records = await verifiedSongs();
+    const matches = records.filter(({ post }) =>
+      songKeyOf({
+        chainId: config.chainId,
+        posts: config.postsContract,
+        communityId: config.communityId,
+        postId: post.postId,
+      }) === songKey,
+    );
+    insist(matches.length === 1, "dance_song_not_found", 404);
+    const post = matches[0]!.post;
+    insist(post.revision === songRevision, "dance_song_revision_changed", 409);
+    return measurePost(post);
+  };
+}
+
+/** PostId-indexed canonical video song facts over the same verified public post
+ * and audio probe authority used at reservation and render time. */
+export function createDancePublishedSongFactsByPostId(
+  input: DancePublishedSongProjectionInput,
+): NonNullable<CommunityMediaPorts["songByPostId"]> {
+  const { verifiedSongs, measurePost } = validatedProjectionScope(input);
+  return async (postId): Promise<CanonicalVideoSongFacts> => {
+    bytes32(postId);
+    const records = await verifiedSongs(postId);
+    insist(records.length === 1, "dance_song_not_found", 404);
+    const post = records[0]!.post;
+    const base = await measurePost(post);
+    return {
+      version: "pirate.community-video-song-facts/1",
+      ...base,
+      postId: post.postId,
+      postRevision: post.revision,
+      audioRevision: post.revision,
+    };
+  };
+}

@@ -7,7 +7,10 @@ import type {
   DanceRecorderView,
 } from "../src/dance/source/dance-recorder.ts";
 import { danceSession } from "../src/dance/source/dance-preparation-api.ts";
-import { VideoCaptureError } from "../src/dance/source/platform/capture-failure.ts";
+import {
+  cameraFailure,
+  VideoCaptureError,
+} from "../src/dance/source/platform/capture-failure.ts";
 import { DanceClientError } from "../src/dance/client.ts";
 import {
   captureFixture,
@@ -26,6 +29,8 @@ export type DanceStoryMode =
   | "pending"
   | "owner"
   | "permission"
+  | "no_camera"
+  | "camera_busy"
   | "slow"
   | "offline"
   | "unknown"
@@ -108,6 +113,19 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
           throw new VideoCaptureError(
             "camera_denied",
             "Simulated permission refusal",
+          );
+        }
+        if (
+          (props.mode === "no_camera" || props.mode === "camera_busy") &&
+          !refused
+        ) {
+          refused = true;
+          // The browser's own failure, mapped by the production mapping.
+          throw cameraFailure(
+            new DOMException(
+              "browser text",
+              props.mode === "no_camera" ? "NotFoundError" : "NotReadableError",
+            ),
           );
         }
         await f.seed();

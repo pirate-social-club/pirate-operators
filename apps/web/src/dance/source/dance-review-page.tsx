@@ -65,6 +65,7 @@ export function DanceReviewPage(props: {
     "loading" | "ready" | "anonymous" | "error"
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
+  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(true);
   const [notice, setNotice] = createSignal("");
   const [expired, setExpired] = createSignal(false);
   const [preview, setPreview] = createSignal<string>();
@@ -235,7 +236,10 @@ export function DanceReviewPage(props: {
       setNotice("Your private recording is saved. It couldn’t be closed. Try Done again.");
     }
   }
-  async function act(operation: "submit" | "withdraw") {
+  async function act(
+    operation: "submit" | "withdraw" | "visibility",
+    nextVisibility?: boolean,
+  ) {
     const view = ready();
     if (!view || writeBlocked() || (operation === "submit" && !dancePostingAllowed())) return;
     stopObservation();
@@ -249,7 +253,19 @@ export function DanceReviewPage(props: {
     try {
       const next = await controller.act(
         view.result,
-        { operation },
+        operation === "submit"
+          ? {
+              operation: "submit",
+              ...(privatePractice()
+                ? { showPubliclyIfPassed: showPubliclyIfPassed() }
+                : {}),
+            }
+          : operation === "visibility"
+            ? {
+                operation: "visibility",
+                showPubliclyIfPassed: Boolean(nextVisibility),
+              }
+            : { operation: "withdraw" },
         pending.signal,
       );
       if (!current(attempt, pending.signal)) return;
@@ -266,6 +282,12 @@ export function DanceReviewPage(props: {
         ) {
           setExpired(true);
           setNotice("This recording session has finished.");
+        } else if (
+          error instanceof Error &&
+          error.message === "publication_choice_closed"
+        ) {
+          setNotice("Video visibility can no longer be changed.");
+          void load(false);
         } else
           setNotice(
             (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
@@ -482,17 +504,90 @@ export function DanceReviewPage(props: {
       <footer class="relative z-20 mt-auto flex flex-col gap-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
         <Show when={notice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
         <Show when={ready()}>{(view) => <>
-          <Show when={privatePractice()}><p class="text-sm">Saved privately</p></Show>
-          <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && !privatePractice()}>
+          <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
+            <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
+              <span class="flex flex-col">
+                <span>Show publicly if it passes</span>
+                <span class="text-xs text-muted-foreground">
+                  {showPubliclyIfPassed()
+                    ? "If your recording passes, it can also be posted publicly. Controls video only."
+                    : "This recording will not be posted publicly. Your reviewer still watches privately."}
+                </span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showPubliclyIfPassed() ? "true" : "false"}
+                aria-label="Show publicly if it passes"
+                data-dance-video-switch
+                disabled={writeBlocked()}
+                onClick={() => setShowPubliclyIfPassed((v) => !v)}
+                class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${showPubliclyIfPassed() ? "bg-primary" : "bg-muted"}`}
+              >
+                <span
+                  class={`inline-block size-5 rounded-full bg-background transition-transform ${showPubliclyIfPassed() ? "translate-x-6" : "translate-x-1"}`}
+                />
+              </button>
+            </label>
+          </Show>
+          <Show when={!expired() && view().result.state === "uploaded" && postingAllowed()}>
             <Button class="h-12 w-full rounded-xl" disabled={writeBlocked()} onClick={() => void act("submit")}>{busy() ? "Submitting…" : "Submit for review"}</Button>
           </Show>
-          <Show when={!expired() && snapshot().matches({ review: "error" }) && !privatePractice()}><Button class="h-12 w-full rounded-xl" disabled={busy()} onClick={() => void load(true)}>Resume submission</Button></Show>
+          <Show
+            when={
+              !expired() &&
+              (() => {
+                const res = view().result;
+                return res.kind === "review" &&
+                  res.state === "awaiting_review" &&
+                  !res.review.localDenied &&
+                  res.review.capture.version === "pirate.dance/2" &&
+                  res.review.capture.publication.kind === "private" &&
+                  !res.review.publicationChoice?.closed
+                  ? res.review
+                  : null;
+              })()
+            }
+          >
+            {(pendingReview) => {
+              const currentChoice = () =>
+                pendingReview().publicationChoice?.showPubliclyIfPassed ??
+                Boolean(pendingReview().receipt.showPubliclyIfPassed);
+              return (
+                <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
+                  <span class="flex flex-col">
+                    <span>Show publicly if it passes</span>
+                    <span class="text-xs text-muted-foreground">
+                      {currentChoice()
+                        ? "If your recording passes, it can also be posted publicly. Controls video only."
+                        : "This recording will not be posted publicly. Your reviewer still watches privately."}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={currentChoice() ? "true" : "false"}
+                    aria-label="Show publicly if it passes"
+                    data-dance-pending-video-switch
+                    disabled={writeBlocked()}
+                    onClick={() => void act("visibility", !currentChoice())}
+                    class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
+                  >
+                    <span
+                      class={`inline-block size-5 rounded-full bg-background transition-transform ${currentChoice() ? "translate-x-6" : "translate-x-1"}`}
+                    />
+                  </button>
+                </label>
+              );
+            }}
+          </Show>
+          <Show when={!expired() && snapshot().matches({ review: "error" })}><Button class="h-12 w-full rounded-xl" disabled={busy()} onClick={() => void load(true)}>Resume submission</Button></Show>
           <Show when={editable() && !fullMedia()}><Button variant="secondary" class="h-12 w-full rounded-xl" disabled={previewStatus() === "loading"} onClick={() => void play()}>Preview recording</Button></Show>
           <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
             <Button variant="secondary" class="h-12 w-full rounded-xl" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
           </Show>
           <Show when={!postingAllowed() && view().result.state === "uploaded" && !privatePractice()}><p class={`text-sm ${fullMedia() ? "text-white" : ""}`}>Recording is available on mobile.</p><Button variant="secondary" onClick={provided.onBack}>Back to dance</Button></Show>
-          <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}><Button class="h-12 w-full rounded-xl" variant="secondary" disabled={privatePractice() && busy()} onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}>Done</Button></Show>
+          <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}><Button class="h-12 w-full rounded-xl" variant="secondary" disabled={privatePractice() && busy()} onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}>{privatePractice() ? "Keep private" : "Done"}</Button></Show>
         </>}</Show>
       </footer>
       <Modal open={confirmCancel()} onOpenChange={setConfirmCancel}>

@@ -77,6 +77,10 @@ const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
   export: "ChooseHandle",
 });
+const LazyPublicVideoFeedSection = lazy(
+  () => import("../media/public-video-feed-section.tsx"),
+  { export: "PublicVideoFeedSection" },
+);
 
 async function moss() {
   const { mega } = await import("@megaeth-labs/wallet-sdk");
@@ -123,6 +127,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
+    [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [composerInitialVideo, setComposerInitialVideo] = createSignal<{
+      readonly song: { readonly postId: string; readonly communityId: string };
+      readonly danceIntent: "new_choreography";
+    } | undefined>(),
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
     [busy, setBusy] = createSignal(false),
@@ -258,6 +267,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     subscribe: danceAuthority.subscribe,
   };
   function invalidateDance() {
+    setComposerInitialVideo(undefined);
     if (danceAuthority.clear()) setDanceRevision(value => value + 1);
   }
   // Signal writes commit after their setter returns. Publish from the settled
@@ -326,6 +336,24 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     setView(appView(location.hash)); setFragment(location.hash);
     setDancing(danceRoute(next));
+  }
+  function openNewDanceComposer(postId: string) {
+    const config = boot();
+    if (!config || !session() || settling() || walletPage || !capabilities()?.publicVideo) return;
+    setComposerInitialVideo({
+      song: { postId, communityId: config.communityId },
+      danceIntent: "new_choreography",
+    });
+    setDancing({ kind: "none" });
+    actionOwner.clear();
+    pauseFeed();
+    setStudying(null); setSinging(null); setStudyLesson(undefined); setOpening(false);
+    const next = withoutActivity(new URL(location.href));
+    next.hash = "#/publish";
+    history.pushState(null, "", next);
+    lastLocation = location.href;
+    setFragment(location.hash);
+    setView("publish");
   }
   function closeDance() {
     const marker = history.state?.pirateDance;
@@ -500,8 +528,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     const wasMemberRoute = fragment() === "#/join";
     memberClosing = false;
-    if (view() === "publish") composerRuntime.viewClosed();
-    setView(appView(location.hash));
+    const nextView = appView(location.hash);
+    if (view() === "publish" && nextView !== "publish") {
+      setComposerInitialVideo(undefined);
+      composerRuntime.viewClosed();
+    }
+    setView(nextView);
     setFragment(location.hash);
     actionOwner.clear();
     setStudying(null);
@@ -698,6 +730,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     if (gen !== bootGeneration || committedGen !== gen) return;
     setCapabilities(caps);
     setCapabilitiesReady(true);
+    if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
     membership.sync();
     if (!walletPage && currentPosts && sessionReady() && opening()) {
       syncActivity(currentPosts, caps);
@@ -1048,6 +1081,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         current?.publisher === true,
     );
   };
+  const canOpenComposer = () =>
+    canPublishSong() ||
+    Boolean(
+      boot() &&
+        !settling() &&
+        session() &&
+        capabilities()?.publicVideo === true,
+    );
   let composerScope = "",
     composerGeneration = "";
   const composerContext = (): CommunityHostContext | null => {
@@ -1056,16 +1097,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const accountId = profileIntegration.ownerAccountId();
     const caps = capabilities(),
       songs = feed();
-    if (
-      !config ||
-      !current ||
-      !accountId ||
-      !caps ||
-      !songs ||
-      !current.publisher ||
-      caps.upload !== true ||
-      caps.publication !== true
-    ) {
+    const allowed =
+      (Boolean(current?.publisher) &&
+        caps?.upload === true &&
+        caps?.publication === true) ||
+      caps?.publicVideo === true;
+    if (!config || !current || !accountId || !caps || !songs || !allowed) {
       composerScope = "";
       return null;
     }
@@ -1138,7 +1175,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       capabilitiesReady() &&
       boot() &&
       session() &&
-      !canPublishSong()
+      !canOpenComposer()
     ) {
       return {
         tone: "blocked",
@@ -1159,7 +1196,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       capabilitiesReady() &&
       boot() &&
       session() &&
-      canPublishSong()
+      canOpenComposer()
     ) {
       const profileView = profileIntegration.state().view;
       if (profileView.kind === "unavailable") {
@@ -1259,7 +1296,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     count: () => composerScopeInstance()?.count() ?? 0,
   };
   createEffect(
-    () => view() === "publish" || Boolean(session()?.publisher),
+    () =>
+      view() === "publish" ||
+      Boolean(session()?.publisher) ||
+      Boolean(capabilities()?.publicVideo),
     (needed) => {
       if (needed) ensureComposerLoaded();
     },
@@ -1501,7 +1541,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
-      composing={view() === "publish" && canPublishSong()}
+      composing={view() === "publish" && canOpenComposer()}
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
@@ -1603,6 +1643,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               boot()?.communityId ?? "",
             )}
             loading={!boot() || !capabilitiesReady()}
+            onCreateDance={
+              capabilities()?.publicVideo ? openNewDanceComposer : undefined
+            }
+            onOpenQueue={() => openDance({ kind: "queue" })}
             onBack={closeDance}
             onSignIn={() => void run(signIn)}
             onReview={(review) =>
@@ -1789,6 +1833,28 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 communityMembership: shellMembership(),
+                ...(capabilities()?.publicVideo &&
+                props.integrations?.publicPosting === undefined
+                  ? {
+                      publicPosting: "allowed" as const,
+                      publicComposer: () => null,
+                    }
+                  : {}),
+                ...(capabilities()?.publicVideo &&
+                props.integrations?.publicFeed === undefined
+                  ? {
+                      publicFeed: () => (
+                        <DeferredFeatureBoundary
+                          feature="Community videos"
+                          loadingFallback={null}
+                        >
+                          <LazyPublicVideoFeedSection
+                            refreshKey={videoFeedVersion()}
+                          />
+                        </DeferredFeatureBoundary>
+                      ),
+                    }
+                  : {}),
               }}
               context={featureContext}
               onBack={backToCommunity}
@@ -1895,8 +1961,17 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                         open={view() === "publish"}
                         scope={ready().scope}
                         unavailable={composerUnavailable}
+                        videoEnabled={capabilities()?.publicVideo === true}
+                        initialVideo={composerInitialVideo()}
+                        onMediaPosted={() => {
+                          setComposerInitialVideo(undefined);
+                          setVideoFeedVersion((value) => value + 1);
+                        }}
                         onOpenChange={(open) => {
-                          if (!open) navigateInApp("/#/");
+                          if (!open) {
+                            setComposerInitialVideo(undefined);
+                            navigateInApp("/#/");
+                          }
                         }}
                       />
                     );

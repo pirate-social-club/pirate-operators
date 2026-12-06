@@ -95,12 +95,14 @@ export class DancePrivateCaptureService {
   private readonly session: DancePrivateRequestSession;
   private readonly catalogue: DancePrivateCaptureCatalogue;
   private readonly communityId: Hex;
+  private readonly now?: () => number;
 
   constructor(input: {
     db: D1Database;
     session: DancePrivateRequestSession;
     catalogue: DancePrivateCaptureCatalogue;
     communityId: string;
+    now?: () => number;
   }) {
     insist(
       input.session instanceof DancePrivateRequestSession,
@@ -111,6 +113,10 @@ export class DancePrivateCaptureService {
     this.session = input.session;
     this.catalogue = input.catalogue;
     this.communityId = bytes32(input.communityId);
+    this.now = input.now;
+  }
+  private async clockNow(): Promise<number> {
+    return this.now ? this.now() : this.store.now();
   }
   private async observed<T>(operation: Promise<T>): Promise<T> {
     let result: T;
@@ -226,7 +232,7 @@ export class DancePrivateCaptureService {
         "dance_capture_binding_mismatch",
         409,
       );
-    const reservedAtMs = await this.observed(this.store.now());
+    const reservedAtMs = await this.observed(this.clockNow());
     const snapshot = { ...selected, captureId: freshCaptureId(), reservedAtMs };
     const candidate = parseDanceCaptureV2(
       {
@@ -277,8 +283,10 @@ export class DancePrivateCaptureService {
       await this.observed(this.store.storedCapture(captureId)),
       true,
     );
-    const now = await this.observed(this.store.now());
+    const now = await this.observed(this.clockNow());
     insist(now < capture.expiresAtMs, "dance_capture_expired", 410);
+    const nowSql = this.now ? "?" : DANCE_DB_NOW;
+    const nowValues = this.now ? [now] : [];
     const current = resourceFences(
       await this.observed(this.catalogue.current(this.session.actor, capture)),
     );
@@ -289,13 +297,14 @@ export class DancePrivateCaptureService {
         {
           sql: `EXISTS(SELECT 1 FROM dance_captures c JOIN dance_consents s ON s.capture_id=c.capture_id
         WHERE c.capture_id=? AND c.community_id=? AND c.account_id=? AND c.capture_json=? AND s.consent_json=?
-          AND json_extract(c.capture_json,'$.expiresAtMs')>${DANCE_DB_NOW})`,
+          AND json_extract(c.capture_json,'$.expiresAtMs')>${nowSql})`,
           values: [
             capture.captureId,
             this.communityId,
             this.session.actor.accountId,
             JSON.stringify({ ...capture, consent: null }),
             JSON.stringify(capture.consent),
+            ...nowValues,
           ],
         },
       ]),

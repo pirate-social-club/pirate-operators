@@ -7,10 +7,12 @@ import {
   recoverCommunityMedia,
 } from "./community-media-maintenance.ts";
 import type {
+  CanonicalVideoSongFacts,
   MediaActor,
   MediaBinding,
   MediaFeedPage,
   MediaIntent,
+  MediaIntervalPreflightResult,
   MediaRecord,
   MediaStatus,
   PublishedMediaSong,
@@ -19,6 +21,7 @@ import { MEDIA_VERSION } from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
   mediaText,
+  NEW_CHOREOGRAPHY_CLIP_POLICY,
   UNSUBMITTED_TTL_MS,
   PUBLIC_RETENTION_MS,
   readyFacts,
@@ -62,7 +65,96 @@ export class CommunityMedia {
   }
   async capability(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
+    if (song.allowsDerivatives === false)
+      return { allowed: false, reason: "derivative_video_blocked" };
     return this.ports.publicPosting(actor, song);
+  }
+  async songFacts(
+    actor: MediaActor,
+    postId: string,
+  ): Promise<CanonicalVideoSongFacts> {
+    await this.actor(actor);
+    requireMedia(this.ports.songByPostId, "media_preflight_unavailable", 503);
+    const facts = await this.ports.songByPostId(postId);
+    requireMedia(
+      facts.communityId === this.communityId && facts.postId === postId,
+      "media_wrong_community",
+      403,
+    );
+    return facts;
+  }
+  async preflight(
+    actor: MediaActor,
+    postId: string,
+    interval?: unknown,
+    danceIntent?: unknown,
+  ): Promise<MediaIntervalPreflightResult> {
+    requireMedia(
+      danceIntent === undefined ||
+        danceIntent === "none" ||
+        danceIntent === "new_choreography",
+      "invalid_media_dance_intent",
+      400,
+    );
+    const clipPolicy =
+      danceIntent === "new_choreography"
+        ? NEW_CHOREOGRAPHY_CLIP_POLICY
+        : SONG_CLIP_POLICY;
+    const song = await this.songFacts(actor, postId);
+    requireMedia(
+      song.allowsDerivatives !== false,
+      "derivative_video_blocked",
+      403,
+    );
+    const capability = await this.capability(actor, song);
+    requireMedia(
+      capability.allowed,
+      capability.reason === "derivative_video_blocked"
+        ? "derivative_video_blocked"
+        : "media_public_posting_not_permitted",
+      403,
+    );
+    let evaluated: MediaIntervalPreflightResult["interval"] = null;
+    if (interval !== undefined && interval !== null) {
+      requireMedia(typeof interval === "object", "invalid_interval", 400);
+      const raw = interval as Record<string, unknown>;
+      const start = raw.clip_start_samples,
+        duration = raw.clip_duration_samples;
+      if (
+        typeof start !== "number" ||
+        typeof duration !== "number" ||
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(duration) ||
+        start < 0 ||
+        duration <= 0
+      ) {
+        evaluated = { accepted: false, reason: "invalid_interval" };
+      } else if (duration < clipPolicy.minSamples) {
+        evaluated = { accepted: false, reason: "interval_too_short" };
+      } else if (duration > clipPolicy.maxSamples) {
+        evaluated = { accepted: false, reason: "interval_too_long" };
+      } else if (start + duration > song.durationSamples) {
+        evaluated = {
+          accepted: false,
+          reason: "canonical_song_interval_uncovered",
+        };
+      } else {
+        evaluated = { accepted: true };
+      }
+    }
+    return {
+      state: "ready",
+      song_post_id: song.postId,
+      audio_revision: song.audioRevision,
+      canonical_duration_samples: song.durationSamples,
+      interval_policy: {
+        min_clip_duration_samples: clipPolicy.minSamples,
+        max_clip_duration_samples: clipPolicy.maxSamples,
+        policy_revision: 1,
+        sample_rate_hz: 48000,
+      },
+      interval: evaluated,
+    };
   }
   privateCapability() {
     const policy = this.ports.privateReviewPolicy;
@@ -88,7 +180,9 @@ export class CommunityMedia {
     const policy =
       intent.purpose === "private-review"
         ? this.ports.privateReviewPolicy
-        : SONG_CLIP_POLICY;
+        : intent.danceIntent === "new_choreography"
+          ? NEW_CHOREOGRAPHY_CLIP_POLICY
+          : SONG_CLIP_POLICY;
     requireMedia(policy, "media_private_policy_unconfigured", 503);
     if (intent.purpose === "private-review")
       requireMedia(
@@ -97,12 +191,18 @@ export class CommunityMedia {
         503,
       );
     validateIntent(intent, song, policy);
-    if (intent.purpose === "public-feed")
+    if (intent.purpose === "public-feed") {
+      requireMedia(
+        song.allowsDerivatives !== false,
+        "derivative_video_blocked",
+        403,
+      );
       requireMedia(
         (await this.capability(actor, song)).allowed,
         "media_public_posting_not_permitted",
         403,
       );
+    }
     const fence =
       intent.purpose === "private-review"
         ? await this.ports.privateReservation?.(actor, intent, song)
@@ -127,6 +227,9 @@ export class CommunityMedia {
         startSample: intent.startSample,
         durationSamples: intent.durationSamples,
         mediaPolicyVersion: policy.version,
+        ...(intent.danceIntent && intent.danceIntent !== "none"
+          ? { danceIntent: intent.danceIntent }
+          : {}),
         createdAt: now,
         uploadExpiresAt: now + 3_600_000,
         expiresAt:
@@ -203,9 +306,11 @@ export class CommunityMedia {
       });
       // Recheck identity immediately before committing received bytes.
       await this.usable(receiving);
+      const sealedAt = this.ports.now();
       const queued = await this.ports.repository.save(receiving, {
         state: "queued",
         sourceKey,
+        sealedAt,
         claim: undefined,
         leaseUntil: undefined,
       });
@@ -231,12 +336,18 @@ export class CommunityMedia {
   async retry(id: string, actor: MediaActor) {
     const record = await this.owned(id, actor);
     const song = await this.usable(record);
-    if (record.purpose === "public-feed")
+    if (record.purpose === "public-feed") {
+      requireMedia(
+        song.allowsDerivatives !== false,
+        "derivative_video_blocked",
+        403,
+      );
       requireMedia(
         (await this.capability(actor, song)).allowed,
         "media_public_posting_not_permitted",
         403,
       );
+    }
     requireMedia(
       record.state === "failed" &&
         record.attempts < MAX_ATTEMPTS &&
