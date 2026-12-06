@@ -324,15 +324,15 @@ export async function communityPackage(
     },
     publisher: "0x14b90a55657d9695a727254eaec5e0e32d20d602",
     credentialBinding: {
-      projectId: "fac45f92-9450-42fb-8c2f-f20d043fdfab",
+      projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
       environment: "staging",
       path: `/services/${communityPrefix}`,
       name: "COMMUNITY_PUBLISHER_PRIVATE_KEY",
     },
     stateProtection: {
-      projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
+      projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
       environment: "staging",
-      path: "/communities/first-song-20261105-runner",
+      path: "/runner",
     },
     bounds: {
       executionSeconds: 900,
