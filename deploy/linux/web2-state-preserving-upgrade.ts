@@ -1960,10 +1960,10 @@ export async function rollbackStoppedWeb2Upgrade(
       lease,
     );
     try {
-      const inspected = await preflightSuccessor.inspect(
+      const inspected = await preflightSuccessor.inspectRollbackSafety(
         signal ?? AbortSignal.timeout(45_000),
       );
-      for (const resource of inspected.resources) {
+      for (const resource of inspected) {
         if (resource.actual && containerHasEverStarted(resource.actual)) {
           insist(false, "web2_upgrade_rollback_successor_already_started", 409);
         }
@@ -2036,11 +2036,11 @@ export async function rollbackStoppedWeb2Upgrade(
           // on the very first container, check whether all successor containers
           // are still present and at least one has started (zero removals).
           const postFail = await successorController
-            .inspect(AbortSignal.timeout(15_000))
+            .inspectRollbackSafety(AbortSignal.timeout(15_000))
             .catch(() => null);
           if (
             postFail &&
-            postFail.resources.some(
+            postFail.some(
               (r) => r.actual && containerHasEverStarted(r.actual),
             )
           ) {

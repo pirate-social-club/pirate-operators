@@ -276,6 +276,23 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await lease.record("controller-successor-preflight-verified",{installationId:config.installationId,verified});
       return {verified};
     },
+    /** Strictly read-only inspection of successor containers for rollback safety.
+     * Matches containers by name and installation/resource labels directly via
+     * all(signal) without requiring a persisted resource evidence file (which may
+     * be absent after a lost docker create reply). Zero side effects. */
+    async inspectRollbackSafety(signal:AbortSignal) {
+      assert(!signal.aborted,"native_effect_cancelled");
+      const rows=await all(signal);
+      return config.containers.map(spec=>{
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) return {spec,actual:null as any};
+        const row=found[0];
+        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+          row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+        return {spec,actual:row};
+      });
+    },
     async removeUnstartedOrStoppedForRollback(signal:AbortSignal,assertCurrent:()=>Promise<void>,onBeforeEffect?:()=>Promise<void>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
