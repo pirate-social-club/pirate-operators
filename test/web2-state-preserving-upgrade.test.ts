@@ -82,9 +82,11 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
+  deriveWeb2SuccessorInputs,
   type CompletedWeb2UpgradeReceipt,
   type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeJournal,
+  type Web2UpgradeOfflineStatus,
 } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import type { Web2UpgradeOperationConfiguration } from "../deploy/linux/web2-upgrade-cli.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -459,6 +461,7 @@ interface UpgradeDockerState {
   injectRefusalNoEffect?: "stop" | "rm" | "create" | "start" | null;
   injectConfigDriftImage?: string | null;
   injectStartFailure?: boolean;
+  injectRaceStartAfterNextInspect?: string | null;
 }
 
 /** Disposable Docker CLI stub that actually spawns and terminates out-of-process
@@ -555,10 +558,22 @@ if (args[0] === "inspect") {
     process.exit(0);
   }
   const rows = ids.map((id) => state.containers.find((c) => c.Id === id)).filter(Boolean);
+  const snapshot = rows.map((row) => JSON.parse(JSON.stringify(row)));
+  if (state.injectRaceStartAfterNextInspect) {
+    const raced = rows.find((c) => c.Name === "/" + state.injectRaceStartAfterNextInspect && c.State.Status === "created");
+    if (raced) {
+      raced.State.Status = "exited";
+      raced.State.Running = false;
+      raced.State.Pid = 0;
+      raced.State.StartedAt = new Date().toISOString();
+      state.injectRaceStartAfterNextInspect = null;
+      write(state);
+    }
+  }
   if (fmtIdx >= 0) {
-    for (const row of rows) process.stdout.write(JSON.stringify(row) + "\\n");
+    for (const row of snapshot) process.stdout.write(JSON.stringify(row) + "\\n");
   } else {
-    process.stdout.write(JSON.stringify(rows) + "\\n");
+    process.stdout.write(JSON.stringify(snapshot) + "\\n");
   }
   process.exit(0);
 }
@@ -923,7 +938,7 @@ function extractCookieHeader(
 
 async function runOperatorCli(
   configPath: string,
-  action: "upgrade" | "rollback",
+  action: "upgrade" | "rollback" | "status",
 ): Promise<{
   exitCode: number;
   stdout: string;
@@ -2081,6 +2096,8 @@ async function createDisposableInstallationFixture(t: TestContext) {
     upstreamServerName,
     upstreamCa,
     docker,
+    keyServer,
+    ingress,
     gen1ContainerId,
     priorPolicy,
     successorPolicy,
@@ -4679,3 +4696,322 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     "Docker Steward",
   );
 });
+
+async function hashTree(rootDir: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  async function walk(dir: string, prefix: string) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        out[rel] = hash(await readFile(full));
+      }
+    }
+  }
+  await walk(rootDir, "");
+  return out;
+}
+
+test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offline completed replay/status, audio/session readback, and release input derivation", async (t) => {
+  // Part A: S4 (successor already ran while journal still says "created").
+  // Prove rollback makes ZERO disk/journal/container mutations and exact forward recovery succeeds,
+  // including verified audio range SHA-256 + private session/profile continuity with zero secrets in receipts.
+  const f1 = await createDisposableInstallationFixture(t);
+  const s4State = await f1.docker.readState();
+  s4State.injectLostReply = "start";
+  await f1.docker.writeState(s4State);
+
+  const lostStart = await runOperatorCli(f1.cliConfigPath, "upgrade");
+  assert.notEqual(lostStart.exitCode, 0);
+
+  // Rewrite journal from "starting" back to "created", stop gen-2 after D1 init, and remove
+  // its initialize receipt to model the exact S4 state (external start while journal says "created").
+  const journalPath = join(f1.dirs.plan, "web2-upgrade-journal.json");
+  const journalBefore = await readPrivateJSON<Web2UpgradeJournal>(journalPath);
+  assert.equal(journalBefore.phase, "starting");
+  const s4Journal: Web2UpgradeJournal = { ...journalBefore, phase: "created" };
+  await writeFile(journalPath, JSON.stringify(s4Journal) + "\n", { mode: 0o600 });
+
+  const startedGen2 = (await f1.docker.readState()).containers[0]!;
+  assert.equal(startedGen2.State.Running, true);
+  await execFileAsync(f1.docker.docker, ["container", "stop", "--time", "30", startedGen2.Id]);
+  await rm(join(f1.dirs.readiness, "web2-initialize-receipt.json"), { force: true });
+
+  const snapshotDirs = async () => ({
+    plan: await hashTree(f1.dirs.plan),
+    admission: await hashTree(f1.dirs.admission),
+    maintenance: await hashTree(f1.dirs.maintenance),
+    resources: await hashTree(f1.dirs.resources),
+    database: await hashTree(f1.dirs.database),
+    objects: await hashTree(f1.dirs.objects),
+    readiness: await hashTree(f1.dirs.readiness),
+  });
+  const snapshotContainers = async () => {
+    const st = await f1.docker.readState();
+    return {
+      counts: structuredClone(st.counts),
+      containers: st.containers.map((c) => ({
+        Id: c.Id,
+        Name: c.Name,
+        Status: c.State.Status,
+        Running: c.State.Running,
+        Pid: c.State.Pid,
+        StartedAt: c.State.StartedAt,
+      })),
+    };
+  };
+
+  const beforeFiles = await snapshotDirs();
+  const beforeDocker = await snapshotContainers();
+
+  // S4-1: Rollback omitting successorPolicy at phase "created" refuses with zero changes!
+  const noSuccessorCfg = join(f1.root, "rollback-no-successor.json");
+  await f1.writeCliConfig({ successorPolicy: undefined }, noSuccessorCfg);
+  const rbNoSucc = await runOperatorCli(noSuccessorCfg, "rollback");
+  assert.notEqual(rbNoSucc.exitCode, 0);
+  assert.match(rbNoSucc.stderr, /web2_upgrade_rollback_successor_policy_required/);
+  assert.deepEqual(await snapshotDirs(), beforeFiles);
+  assert.deepEqual(await snapshotContainers(), beforeDocker);
+
+  // S4-2: Rollback with successorPolicy refuses BEFORE writing rolling_back with ZERO changes!
+  const rbS4 = await runOperatorCli(f1.cliConfigPath, "rollback");
+  assert.notEqual(rbS4.exitCode, 0);
+  assert.match(rbS4.stderr, /web2_upgrade_rollback_successor_already_started/);
+  assert.deepEqual(await snapshotDirs(), beforeFiles);
+  assert.deepEqual(await snapshotContainers(), beforeDocker);
+  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase, "created");
+
+  // Prepare runtime-only mode-0600 session cookie file + known audio byte range SHA-256!
+  const audioRange0To1023Sha256 = hash(f1.audioBytes.subarray(0, 1024));
+  const sessionCookieFile = join(f1.root, "runtime-session-cookie.txt");
+  await writeFile(sessionCookieFile, f1.sessionCookie + "\n", { mode: 0o600 });
+
+  // Verify embedded raw session cookie in CLI config is strictly refused!
+  const badEmbeddedCfg = join(f1.root, "bad-embedded-cookie.json");
+  const rawCfg = JSON.parse(await readFile(f1.cliConfigPath, "utf8")) as Record<string, unknown>;
+  await writeFile(
+    badEmbeddedCfg,
+    JSON.stringify({ ...rawCfg, readback: { expectedPostId: f1.postId, sessionCookie: f1.sessionCookie } }) + "\n",
+    { mode: 0o600 },
+  );
+  const badCookieRun = await runOperatorCli(badEmbeddedCfg, "upgrade");
+  assert.notEqual(badCookieRun.exitCode, 0);
+  assert.match(badCookieRun.stderr, /web2_upgrade_embedded_session_secret_refused/);
+
+  // Exact forward recovery with audio digest + private session/profile continuity checks!
+  const strictReadbackCfg = join(f1.root, "strict-readback.json");
+  await f1.writeCliConfig(
+    {
+      readback: {
+        expectedPostId: f1.postId,
+        expectedPostAudioRange: "bytes=0-1023",
+        expectedPostAudioRangeSha256: audioRange0To1023Sha256,
+        sessionCookieFile,
+        expectedSessionAuthorId: f1.gen1Session.authorId,
+        expectedProfileDisplayName: f1.gen1Profile.profile.displayName,
+        timeoutMs: 30_000,
+      },
+    },
+    strictReadbackCfg,
+  );
+  const s4Forward = await runOperatorCli(strictReadbackCfg, "upgrade");
+  assert.equal(s4Forward.exitCode, 0, s4Forward.stderr);
+  const s4Outcome = JSON.parse(s4Forward.stdout.trim()) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(s4Outcome.generation, 2);
+
+  // Confirm ZERO session secrets appear in CLI output or any persisted receipt!
+  const cookieToken = f1.sessionCookie.split("=")[1]!;
+  assert(cookieToken.length > 8);
+  assert(!s4Forward.stdout.includes(cookieToken));
+  for (const receiptFile of [
+    join(f1.dirs.plan, "web2-upgrade-completed.json"),
+    join(f1.dirs.plan, "web2-upgrade.json"),
+    join(f1.dirs.readiness, "web2-initialize-receipt.json"),
+  ]) {
+    const content = await readFile(receiptFile, "utf8");
+    assert(!content.includes(cookieToken), `session secret leaked into ${receiptFile}`);
+  }
+
+  // Part B: Offline completed replay & --action status WITHOUT remote RPC or managed key agent!
+  // Simulate a lost reply with lingering journal + staged file from cleanup tail, STOP the
+  // managed key agent, and point rpcTransportUrl at an unreachable port!
+  await writeFile(
+    journalPath,
+    JSON.stringify({ ...journalBefore, phase: "completed", upgradeDigest: s4Outcome.upgradeDigest }) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(join(f1.dirs.plan, "web2-upgrade-staged.json"), "{}\n", { mode: 0o600 });
+  await f1.keyServer.close();
+
+  const offlineCfg = join(f1.root, "offline-replay.json");
+  await f1.writeCliConfig(
+    {
+      rpcTransportUrl: "http://127.0.0.1:1/unreachable-offline-rpc",
+      readback: {
+        expectedPostId: f1.postId,
+        expectedPostAudioRange: "bytes=0-1023",
+        expectedPostAudioRangeSha256: audioRange0To1023Sha256,
+        sessionCookieFile,
+        expectedSessionAuthorId: f1.gen1Session.authorId,
+        expectedProfileDisplayName: f1.gen1Profile.profile.displayName,
+        timeoutMs: 30_000,
+      },
+    },
+    offlineCfg,
+  );
+  const countsBeforeOffline = structuredClone((await f1.docker.readState()).counts);
+
+  // Offline --action status works with ZERO mutations, ZERO key agent, ZERO RPC!
+  const statusRun = await runOperatorCli(offlineCfg, "status");
+  assert.equal(statusRun.exitCode, 0, statusRun.stderr);
+  const statusBody = JSON.parse(statusRun.stdout.trim()) as Web2UpgradeOfflineStatus;
+  assert.equal(statusBody.offline, true);
+  assert.equal(statusBody.state, "completed");
+  assert.equal(statusBody.forwardOnlyBoundaryCrossed, true);
+  assert.deepEqual(statusBody.completedOutcome, s4Outcome);
+  assert(!statusRun.stdout.includes(cookieToken));
+
+  // Offline --action upgrade recovers the exact outcome, cleans up lingering tail files,
+  // and executes ZERO container mutations and ZERO remote/key-agent calls!
+  const offlineReplay = await runOperatorCli(offlineCfg, "upgrade");
+  assert.equal(offlineReplay.exitCode, 0, offlineReplay.stderr);
+  assert.deepEqual(JSON.parse(offlineReplay.stdout.trim()), s4Outcome);
+  assert.deepEqual((await f1.docker.readState()).counts, countsBeforeOffline);
+  await assert.rejects(() => lstat(journalPath));
+  await assert.rejects(() => lstat(join(f1.dirs.plan, "web2-upgrade-staged.json")));
+
+  // Part C: Release tooling helper deriveWeb2SuccessorInputs derives valid successor inputs!
+  const derived = deriveWeb2SuccessorInputs({
+    sourceHead: f1.gen2Bootstrap.body.sourceHead,
+    sourceTree: f1.gen2Bootstrap.body.sourceTree,
+    installedReleaseRoot: f1.gen2Bootstrap.body.root,
+    imageId: f1.gen2Bootstrap.body.imageId,
+    builtArtifacts: {
+      files: f1.gen2Bootstrap.body.files,
+      sourceHashes: f1.gen2Bootstrap.body.sourceHashes,
+      execution: f1.gen2Bootstrap.body.execution,
+    },
+    priorPolicy: f1.priorPolicy.body,
+    originalPlan: f1.gen1OriginalPlanBody,
+    successorContainers: f1.successorPolicy.body.target.containers.map((c) => ({
+      key: c.key,
+      name: c.name,
+      configurationDigest: c.configurationDigest,
+      argv: c.argv,
+    })),
+    mirrors: [QUALIFIED_MIRROR_CID],
+    issuedAt: f1.successorPolicy.body.issuedAt,
+    expiresAt: f1.successorPolicy.body.expiresAt,
+  });
+  assert.equal(derived.successorBootstrapBody.artifactDigest, f1.gen2Bootstrap.body.artifactDigest);
+  assert.equal(derived.successorBootstrapBody.sourceDigest, f1.gen2Bootstrap.body.sourceDigest);
+  assert.equal(derived.successorPolicyBody.generation, 2);
+  assert.equal(derived.targetDigest, web2TargetDigest(f1.successorPolicy.body.target, f1.ingress, f1.dirs.runtime));
+  assert.equal(derived.unsignedControllerCommitment.generation, 2);
+  assert.equal(derived.unsignedControllerCommitment.targetDigest, derived.targetDigest);
+  assert.equal(derived.controllerCommitmentTypedData.primaryType, "InstallationPlan");
+
+  // Part D: Distinguish zero-effect rollback (rollbackEffectsApplied=false -> forward retry viable)
+  // from partially applied rollback (rollbackEffectsApplied=true -> forward retry refused, rollback completes).
+  const f2 = await createDisposableInstallationFixture(t);
+  const f2St = await f2.docker.readState();
+  f2St.injectRefusalNoEffect = "start";
+  await f2.docker.writeState(f2St);
+  assert.notEqual((await runOperatorCli(f2.cliConfigPath, "upgrade")).exitCode, 0);
+
+  // Set journal to rolling_back with rollbackEffectsApplied=false (crash/race before any rollback effect).
+  const f2JournalPath = join(f2.dirs.plan, "web2-upgrade-journal.json");
+  const f2Journal = await readPrivateJSON<Web2UpgradeJournal>(f2JournalPath);
+  await writeFile(
+    f2JournalPath,
+    JSON.stringify({
+      ...f2Journal,
+      phase: "rolling_back",
+      rollbackFromPhase: "created",
+      rollbackEffectsApplied: false,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const f2Status = JSON.parse((await runOperatorCli(f2.cliConfigPath, "status")).stdout.trim()) as Web2UpgradeOfflineStatus;
+  assert.equal(f2Status.state, "rolling_back");
+  assert.equal(f2Status.rollbackEffectsApplied, false);
+
+  // Forward retry clears zero-effect rollback and completes cleanly!
+  const f2Forward = await runOperatorCli(f2.cliConfigPath, "upgrade");
+  assert.equal(f2Forward.exitCode, 0, f2Forward.stderr);
+  assert.equal((JSON.parse(f2Forward.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
+
+  // Now prove partially applied rollback (rollbackEffectsApplied=true) STILL blocks forward retry
+  // and lets rollback retry finish restoring gen-1!
+  const f3 = await createDisposableInstallationFixture(t);
+  const f3St = await f3.docker.readState();
+  f3St.injectRefusalNoEffect = "start";
+  await f3.docker.writeState(f3St);
+  assert.notEqual((await runOperatorCli(f3.cliConfigPath, "upgrade")).exitCode, 0);
+
+  const f3JournalPath = join(f3.dirs.plan, "web2-upgrade-journal.json");
+  const f3Journal = await readPrivateJSON<Web2UpgradeJournal>(f3JournalPath);
+  await writeFile(
+    f3JournalPath,
+    JSON.stringify({
+      ...f3Journal,
+      phase: "rolling_back",
+      rollbackFromPhase: "created",
+      rollbackEffectsApplied: true,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const f3ForwardRefused = await runOperatorCli(f3.cliConfigPath, "upgrade");
+  assert.notEqual(f3ForwardRefused.exitCode, 0);
+  assert.match(f3ForwardRefused.stderr, /web2_upgrade_rollback_in_progress/);
+
+  const f3RollbackFinish = await runOperatorCli(f3.cliConfigPath, "rollback");
+  assert.equal(f3RollbackFinish.exitCode, 0, f3RollbackFinish.stderr);
+  assert.equal((JSON.parse(f3RollbackFinish.stdout.trim()) as { restoredGeneration: number }).restoredGeneration, 1);
+  assert.equal(
+    (await f3.docker.readState()).containers[0]?.Name,
+    "/" + f3.priorPolicy.body.target.containers[0]!.name,
+  );
+  assert.equal((await f3.docker.readState()).containers[0]?.State.Running, true);
+
+  // Part E: S4 racing start BETWEEN pre-write read-only inspect and removeUnstartedOrStoppedForRollback!
+  // Rollback sees Status="created" on pre-write inspect, writes rolling_back(rollbackEffectsApplied=false),
+  // then a racing start flips gen-2 to StartedAt!=empty before removal. Rollback must refuse with ZERO
+  // container removals, revert web2-upgrade-journal.json back to "created", and leave exact forward recovery viable!
+  const f4 = await setupRaceFixture(t);
+  const f4JournalPath = join(f4.dirs.plan, "web2-upgrade-journal.json");
+  const f4Before = await readPrivateJSON<Web2UpgradeJournal>(f4JournalPath);
+  await writeFile(f4JournalPath, JSON.stringify({ ...f4Before, phase: "created" }) + "\n", { mode: 0o600 });
+  const f4St = await f4.docker.readState();
+  const f4RmBefore = f4St.counts.rm;
+  f4St.injectRaceStartAfterNextInspect = f4.successorPolicy.body.target.containers[0]!.name;
+  await f4.docker.writeState(f4St);
+
+  const racedRollback = await runOperatorCli(f4.cliConfigPath, "rollback");
+  assert.notEqual(racedRollback.exitCode, 0);
+  assert.match(racedRollback.stderr, /web2_upgrade_rollback_successor_already_started/);
+  assert.equal((await f4.docker.readState()).counts.rm, f4RmBefore);
+  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(f4JournalPath)).phase, "created");
+
+  const racedForward = await runOperatorCli(f4.cliConfigPath, "upgrade");
+  assert.equal(racedForward.exitCode, 0, racedForward.stderr);
+  assert.equal((JSON.parse(racedForward.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
+});
+
+async function setupRaceFixture(t: TestContext) {
+  const f = await createDisposableInstallationFixture(t);
+  const st = await f.docker.readState();
+  st.injectRefusalNoEffect = "start";
+  await f.docker.writeState(st);
+  assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+  return f;
+}

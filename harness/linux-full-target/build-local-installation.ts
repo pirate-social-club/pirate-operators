@@ -241,6 +241,12 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedMain)+")"],
    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-entrypoint-import",seconds:60,signal:abort.signal});
+  if(o.profile==="web2-first-song/1"){
+   const installedUpgradeCli=join(built.output,"source/deploy/linux/web2-upgrade-cli.ts");
+   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
+    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedUpgradeCli)+")"],
+    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-upgrade-cli-import",seconds:60,signal:abort.signal});
+  }
   await lease.assertHeld();abort.signal.throwIfAborted();
   await lease.record("artifacts-built",{inventorySha256,output:built.output,dockerExecuted:false,qualification:"UNRUN"});
   abort.signal.throwIfAborted();assert(performance.now()<deadline,"candidate_build_deadline");

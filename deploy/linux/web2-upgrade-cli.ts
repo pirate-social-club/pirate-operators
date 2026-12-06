@@ -30,8 +30,11 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
   executeWeb2StatePreservingUpgrade,
+  inspectWeb2UpgradeStatus,
   rollbackStoppedWeb2Upgrade,
+  tryRecoverCompletedWeb2Upgrade,
   type Web2StatePreservingUpgradeOutcome,
+  type Web2UpgradeOfflineStatus,
   type Web2UpgradeReadbackExpectation,
 } from "./web2-state-preserving-upgrade.ts";
 
@@ -51,7 +54,7 @@ export interface Web2UpgradeOperationConfiguration {
   readback?: Web2UpgradeReadbackExpectation;
 }
 
-export type Web2UpgradeOperationAction = "upgrade" | "rollback";
+export type Web2UpgradeOperationAction = "upgrade" | "rollback" | "status";
 
 const configurationBytes = memoryIpfsCache({
   entries: 64,
@@ -67,23 +70,34 @@ function screenConfiguration(cfg: Web2UpgradeOperationConfiguration) {
       typeof value === "object"
     )
       return Object.values(value);
+    if (this === cfg.readback && key === "sessionCookieFile")
+      return "<redacted-private-path>";
     return value;
   });
   assert(
     !/fixtureIssuerKey|issuerPrivateKey|privateKey/i.test(screened),
     "production_issuer_private_key_refused",
   );
+  assert(
+    !/\bsessionCookie\b|sessionSecret|sessionToken|pirate_session/i.test(screened),
+    "web2_upgrade_embedded_session_secret_refused",
+  );
 }
 
-/** Run an installed state-preserving upgrade or pre-retirement rollback using
- * the normal foreground control lease and installed managed key agent. */
+/** Run an installed state-preserving upgrade, pre-start rollback, or read-only
+ * offline status check. Upgrade replay verifies local completion evidence before
+ * contacting the managed key agent or remote chain RPC. */
 export async function runWeb2UpgradeOperation(
   configurationFile: string,
   action: Web2UpgradeOperationAction,
   signal?: AbortSignal,
-): Promise<Web2StatePreservingUpgradeOutcome | { rolledBack: true; installationId: string; restoredGeneration: number }> {
+): Promise<
+  | Web2StatePreservingUpgradeOutcome
+  | Web2UpgradeOfflineStatus
+  | { rolledBack: true; installationId: string; restoredGeneration: number }
+> {
   assert(
-    action === "upgrade" || action === "rollback",
+    action === "upgrade" || action === "rollback" || action === "status",
     "web2_upgrade_cli_action_invalid",
   );
   const cfg = await readPrivateJSON<Web2UpgradeOperationConfiguration>(
@@ -124,6 +138,15 @@ export async function runWeb2UpgradeOperation(
     "web2_upgrade_cli_installation_mismatch",
   );
 
+  // Offline strictly read-only status inspection: no lease mutation, no key agent, no RPC.
+  if (action === "status") {
+    return await inspectWeb2UpgradeStatus({
+      trust: cfg.trust,
+      priorPolicy: cfg.priorPolicy,
+      ...(cfg.successorPolicy ? { successorPolicy: cfg.successorPolicy } : {}),
+    });
+  }
+
   const control = await acquireWeb2ServiceControl(
     cfg.controlDirectory,
     cfg.installationId,
@@ -157,8 +180,30 @@ export async function runWeb2UpgradeOperation(
     assert(
       cfg.successorBootstrap &&
         cfg.successorPolicy &&
-        cfg.controllerApproval &&
-        typeof cfg.keyAuthenticationFile === "string" &&
+        cfg.controllerApproval,
+      "web2_upgrade_cli_upgrade_inputs_required",
+    );
+    const approval = parseInstallationPlanCommitment(cfg.controllerApproval);
+
+    // Verify local durable completion evidence BEFORE opening the managed key
+    // agent or remote RPC so lost replies and cleanup-tail retries recover offline
+    // without requiring live remote authority or repeating any signing/container effects.
+    const recovered = await tryRecoverCompletedWeb2Upgrade(
+      {
+        lease,
+        trust: cfg.trust,
+        priorPolicy: cfg.priorPolicy,
+        successorBootstrap: cfg.successorBootstrap,
+        successorPolicy: cfg.successorPolicy,
+        controllerApproval: approval,
+        ...(cfg.readback ? { readback: cfg.readback } : {}),
+      },
+      signal,
+    );
+    if (recovered.recovered) return recovered.outcome;
+
+    assert(
+      typeof cfg.keyAuthenticationFile === "string" &&
         cfg.keyAuthenticationFile.startsWith("/") &&
         cfg.keyAgent &&
         typeof cfg.keyAgent.socket === "string" &&
@@ -176,7 +221,6 @@ export async function runWeb2UpgradeOperation(
       parsedPolicy.deployment.chainId === 6343,
       "production_wrong_application_chain",
     );
-    const approval = parseInstallationPlanCommitment(cfg.controllerApproval);
     const successorPolicy = verifyRecord(cfg.successorPolicy, cfg.trust);
 
     authFile = await privateFile(cfg.keyAuthenticationFile, 32);
@@ -299,8 +343,8 @@ if (
       args[0] === "--config" &&
       args[1]?.startsWith("/") &&
       args[2] === "--action" &&
-      (args[3] === "upgrade" || args[3] === "rollback"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback>",
+      (args[3] === "upgrade" || args[3] === "rollback" || args[3] === "status"),
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status>",
   );
   const cancellation = new AbortController();
   const abort = () =>

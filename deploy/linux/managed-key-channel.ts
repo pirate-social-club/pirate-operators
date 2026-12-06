@@ -12,13 +12,25 @@ import {canonicalProfile} from "./profile-canonical.ts";
 import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
 import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
 
+const KEY_CHANNEL_TIMEOUT_MS=5000;
+/** Full-tree verifyWeb2BootstrapRelease over 28k+ installed files can take
+ * 10-30s on cold page cache; bound the channel window specifically for those
+ * two release-signing purposes while keeping the tight 5s window elsewhere. */
+const RELEASE_VERIFY_CHANNEL_TIMEOUT_MS=60000;
+function channelTimeoutMs(action:string,body:unknown) {
+  if(action==="sign-web2-record" && body && typeof body==="object") {
+    const purpose=(body as {purpose?:unknown}).purpose;
+    if(purpose==="full-release" || purpose==="application-release") return RELEASE_VERIFY_CHANNEL_TIMEOUT_MS;
+  }
+  return KEY_CHANNEL_TIMEOUT_MS;
+}
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
-async function exchange(socket:Socket, request?:unknown):Promise<any> {
+async function exchange(socket:Socket, request?:unknown, timeoutMs=KEY_CHANNEL_TIMEOUT_MS):Promise<any> {
   return await new Promise((resolve,reject)=>{
     const chunks:Buffer[]=[];let size=0,done=false;
     const stop=(error?:Error)=>{if(done)return;done=true;clearTimeout(timer);if(error){socket.destroy();reject(error);} };
-    const timer=setTimeout(()=>stop(new Error("key_channel_timeout")),5000);
+    const timer=setTimeout(()=>stop(new Error("key_channel_timeout")),timeoutMs);
     socket.on("error",e=>stop(e));socket.on("data",(b:Buffer)=>{
       size+=b.length;if(size>65536){stop(new Error("key_channel_limit"));return;} chunks.push(b);
       if(b.includes(10)) {
@@ -109,11 +121,12 @@ export async function createManagedKeyClient(input:{socket:string; installationI
   async function call(action:"key"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     assert(!disposed);await input.lease.assertHeld();
     const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
+    const timeoutMs=channelTimeoutMs(action,body);
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
-      nonce:randomBytes(24).toString("hex"),expiresAt:Date.now()+5000};
+      nonce:randomBytes(24).toString("hex"),expiresAt:Date.now()+timeoutMs};
     const socket=connect(input.socket);
     try {
-      const response=await exchange(socket,{request,mac:mac(key,request)});
+      const response=await exchange(socket,{request,mac:mac(key,request)},timeoutMs);
       assert(response.requestNonce===request.nonce && response.installationId===input.installationId &&
         response.expiresAt>=Date.now() && response.expiresAt<=request.expiresAt &&
         authentic(response.mac,mac(key,{requestNonce:response.requestNonce,installationId:response.installationId,
@@ -196,8 +209,9 @@ export async function startManagedKeyAgent(input:{
   const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
   const server=createServer(socket=>{void(async()=>{
     const packet=await exchange(socket);await input.lease.assertHeld();const r=packet.request;
+    const maxWindowMs=channelTimeoutMs(r.action,r.body);
     assert(authentic(packet.mac,mac(key,r)) && r.installationId===input.installationId &&
-      r.expiresAt>=Date.now() && r.expiresAt<=Date.now()+5000 && /^[a-f0-9]{48}$/.test(r.nonce) &&
+      r.expiresAt>=Date.now() && r.expiresAt<=Date.now()+maxWindowMs && /^[a-f0-9]{48}$/.test(r.nonce) &&
       !nonces.has(r.nonce),"key_agent_request_denied");
     assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});

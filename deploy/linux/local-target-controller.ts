@@ -276,23 +276,22 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await lease.record("controller-successor-preflight-verified",{installationId:config.installationId,verified});
       return {verified};
     },
-    async removeUnstartedOrStoppedForRollback(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    async removeUnstartedOrStoppedForRollback(signal:AbortSignal,assertCurrent:()=>Promise<void>,onBeforeEffect?:()=>Promise<void>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       const rows=await all(signal),removed:Array<{key:string;id:string}>=[];
+      const toRemove:Array<{spec:(typeof config.containers)[number];row:any;resourcePath:string}>=[];
+      const staleEvidence:Array<{spec:(typeof config.containers)[number];resourcePath:string}>=[];
+      // Pass 1: validate EVERY container read-only before applying any removal or unlink,
+      // so a started successor container produces a zero-effect refusal.
       for(const spec of config.containers) {
         const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
         const found=rows.filter(x=>x.Name==="/"+spec.name);
         assert(found.length<=1,"ambiguous_container_name");
         if(!found.length) {
-          // Only remove resource evidence if it actually belongs to THIS container name,
-          // never deleting a still-present predecessor container's resource file!
           try {
             const recorded=await readPrivateJSON<{name?:string;key?:string}>(resourcePath);
-            if(recorded.name===spec.name) {
-              await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
-              await syncDirectory(config.resourceDirectory);
-            }
+            if(recorded.name===spec.name) staleEvidence.push({spec,resourcePath});
           } catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
           continue;
         }
@@ -300,8 +299,16 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
           row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
         assert(row.State.Status==="created" && !row.State.Running && row.State.Pid===0 &&
-          (!row.State.StartedAt || row.State.StartedAt==="0001-01-01T00:00:00Z"),
+          (!row.State.StartedAt || row.State.StartedAt.startsWith("0001-01-01")),
           "rollback_successor_already_started");
+        toRemove.push({spec,row,resourcePath});
+      }
+      if((toRemove.length>0 || staleEvidence.length>0) && onBeforeEffect) await onBeforeEffect();
+      for(const {resourcePath} of staleEvidence) {
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+      }
+      for(const {spec,row,resourcePath} of toRemove) {
         await lease.record("container-rollback-remove-intent",{resourceKey:spec.key,name:spec.name,id:row.Id});
         await command(["container","rm",row.Id],signal,45,assertCurrent);
         await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
