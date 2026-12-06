@@ -12,6 +12,7 @@ import { parsePolicyDocument, policyDocument } from "../../packages/community/ho
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
+import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
@@ -229,9 +230,20 @@ export async function createProductionWeb2BootstrapInputs(
       return fetch(new Request(route.upstream + url.pathname + url.search, request), { redirect: "manual" });
     };
     const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0, fetchFn: rawFetch }), cacheTime: 0 });
-    const defaultContentTransport = pinataFallbackTransport(
+    const baseContentTransport = pinataFallbackTransport(
       (request: Request) => rawFetch(request),
     );
+    const defaultContentTransport =
+      fixtureTransport &&
+      Array.isArray(cfg.wizard?.deployment?.ipfsGateways) &&
+      cfg.wizard.deployment.ipfsGateways.length > 0
+        ? communityIpfsTransport(
+            cfg.wizard.deployment as unknown as Parameters<
+              typeof communityIpfsTransport
+            >[0],
+            baseContentTransport,
+          )
+        : baseContentTransport;
     const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
       cache: configurationBytes,
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
