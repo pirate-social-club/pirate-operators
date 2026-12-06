@@ -173,11 +173,13 @@ export function readyFacts(record: MediaRecord): ReadyMedia {
     revision,
     purpose,
     rendition,
+    sealedAt,
     readyAt,
     expiresAt,
     submissionId,
     trustedSubmittedAtMs,
     reviewDeadlineMs,
+    showPubliclyIfPassed,
   } = record;
   return {
     communityId,
@@ -195,11 +197,13 @@ export function readyFacts(record: MediaRecord): ReadyMedia {
     revision,
     purpose,
     rendition: { ...rendition },
+    ...(sealedAt !== undefined ? { sealedAt } : {}),
     readyAt,
     expiresAt,
     submissionId,
     trustedSubmittedAtMs,
     reviewDeadlineMs,
+    ...(showPubliclyIfPassed !== undefined ? { showPubliclyIfPassed } : {}),
   };
 }
 export function terminal(record: MediaRecord) {

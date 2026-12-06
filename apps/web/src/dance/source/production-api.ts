@@ -1,11 +1,72 @@
-import type { DanceCapture } from "../capture.ts";
-import type { DanceReview } from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
+import type {
+  DanceOperatorQueue,
+  DanceOperatorReview,
+} from "../../../../../packages/dance/contracts.ts";
 import { sameDanceTarget, validDanceTarget, type DanceCataloguePage,
   type DanceProductionTarget, type DanceReferenceGrant, type DanceGuideGrant } from "../../../../../packages/dance/production.ts";
 import { DanceClientError } from "../client.ts";
 import { assertDanceReview } from "./dance-review-api.ts";
 import { assertCapture, captureTarget, type DanceCatalogue } from "./ports.ts";
 import type { createProductionDanceAccount } from "./production-account.ts";
+
+const OPERATOR_REVIEW_KEYS = new Set([
+  "version",
+  "reviewId",
+  "revision",
+  "communityId",
+  "songKey",
+  "songRevision",
+  "audioSha256",
+  "reference",
+  "startSample",
+  "durationSamples",
+  "rubricText",
+  "mediaId",
+  "reviewDeadlineMs",
+  "state",
+]);
+
+function assertOperatorReview(r: DanceOperatorReview, communityId: string) {
+  if (!r || typeof r !== "object" || Array.isArray(r))
+    throw Error("dance_review_target_mismatch");
+  const keys = Object.keys(r);
+  if (
+    keys.length !== OPERATOR_REVIEW_KEYS.size ||
+    keys.some((k) => !OPERATOR_REVIEW_KEYS.has(k))
+  )
+    throw Error("dance_review_target_mismatch");
+  if (
+    r.version !== "pirate.dance-operator-review/1" ||
+    r.communityId !== communityId ||
+    r.state !== "awaiting_review" ||
+    !/^0x[0-9a-f]{64}$/.test(r.reviewId) ||
+    !Number.isSafeInteger(r.revision) ||
+    r.revision < 1 ||
+    !/^0x[0-9a-f]{64}$/.test(r.songKey) ||
+    !Number.isSafeInteger(r.songRevision) ||
+    r.songRevision < 1 ||
+    !/^0x[0-9a-f]{64}$/.test(r.audioSha256) ||
+    !Number.isSafeInteger(r.startSample) ||
+    r.startSample < 0 ||
+    !Number.isSafeInteger(r.durationSamples) ||
+    r.durationSamples < 288000 ||
+    typeof r.rubricText !== "string" ||
+    !/^[a-f0-9-]{36}$/.test(r.mediaId) ||
+    !Number.isSafeInteger(r.reviewDeadlineMs) ||
+    r.reviewDeadlineMs <= 0
+  )
+    throw Error("dance_review_target_mismatch");
+  if (
+    r.reference !== null &&
+    (!r.reference ||
+      typeof r.reference !== "object" ||
+      typeof r.reference.id !== "string" ||
+      !Number.isSafeInteger(r.reference.revision) ||
+      r.reference.revision < 1)
+  )
+    throw Error("dance_review_target_mismatch");
+}
 
 export function createProductionDanceApi(input: {
   owner: ReturnType<typeof createProductionDanceAccount>;
@@ -77,7 +138,7 @@ export function createProductionDanceApi(input: {
       return page;
     },
     async latest(scope, signal) {
-      const r = await get<DanceReview | null>("latest?" + targetQuery(scope), signal);
+      const r = await get<AnyDanceReview | null>("latest?" + targetQuery(scope), signal);
       if (r !== null) assertDanceReview(r, scope);
       return r;
     },
@@ -96,11 +157,34 @@ export function createProductionDanceApi(input: {
     },
     async review(id: string, signal: AbortSignal) {
       if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(id)) throw Error("dance_review_target_mismatch");
-      const r = await get<DanceReview>("reviews/" + encodeURIComponent(id), signal);
+      const r = await get<AnyDanceReview>("reviews/" + encodeURIComponent(id), signal);
       const owner = input.owner.currentOwner();
       if (!owner || r.reviewId !== id || r.capture.learner.accountId !== owner.accountId ||
         r.capture.communityId !== owner.communityId) throw Error("dance_review_target_mismatch");
       assertDanceReview(r, { ...captureTarget(r.capture), ...owner });
+      return r;
+    },
+    async queue(cursor: string | null, signal: AbortSignal): Promise<DanceOperatorQueue> {
+      const owner = input.owner.currentOwner();
+      if (!owner) throw new DanceClientError("dance_account_changed");
+      const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
+      const page = await get<DanceOperatorQueue>("queue" + query, signal);
+      if (
+        page.version !== "pirate.dance-operator-queue/1" ||
+        !Array.isArray(page.items) ||
+        !(page.cursor === null || typeof page.cursor === "string")
+      )
+        throw Error("dance_queue_invalid");
+      for (const item of page.items) assertOperatorReview(item, owner.communityId);
+      return page;
+    },
+    async operatorReview(id: string, signal: AbortSignal): Promise<DanceOperatorReview> {
+      if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(id)) throw Error("dance_review_target_mismatch");
+      const owner = input.owner.currentOwner();
+      if (!owner) throw new DanceClientError("dance_account_changed");
+      const r = await get<DanceOperatorReview>("queue/" + encodeURIComponent(id), signal);
+      assertOperatorReview(r, owner.communityId);
+      if (r.reviewId !== id) throw Error("dance_review_target_mismatch");
       return r;
     },
     async captureAccess(c: DanceCapture, signal: AbortSignal) {

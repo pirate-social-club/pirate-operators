@@ -13,10 +13,8 @@ import {
 } from "solid-js";
 import { Button, IconArrowLeft, IconButton, Type } from "../design-system.ts";
 import { privateAccessLost } from "../client.ts";
-import type {
-  DanceConsentPolicy,
-  DanceReview,
-} from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview } from "../capture.ts";
+import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";
 import { DanceRecorderPanel } from "./dance-recorder-panel.tsx";
 import type { createDanceRecorder } from "./dance-recorder.ts";
 import { VideoPlayer } from "./platform/video-player.tsx";
@@ -57,9 +55,10 @@ export interface DanceSongPageProps {
     signal: AbortSignal,
   ) => Promise<boolean>;
   readonly onCreateDance?: () => void;
+  readonly onOpenQueue?: () => void;
   readonly onBack: () => void;
   readonly onSignIn: () => void;
-  readonly onReview?: (review: DanceReview) => void;
+  readonly onReview?: (review: AnyDanceReview) => void;
 }
 type Ready = {
   account: DanceAccount;
@@ -80,7 +79,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
     null,
   );
   const [detail, setDetail] = createSignal<{
-    latest: DanceReview | null;
+    latest: AnyDanceReview | null;
   } | null>(null);
   const [recording, setRecording] = createSignal<DanceSourcePorts | null>(null);
   const [busy, setBusy] = createSignal(false),
@@ -426,6 +425,20 @@ export function DanceSongPage(props: DanceSongPageProps) {
         {(shown) => (
           <>
             <Show when={!recording()}>
+              <Show when={shown.owner && props.onOpenQueue}>
+                <div class="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
+                  <p class="text-sm text-foreground">
+                    You review recordings for this community.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    data-dance-open-queue
+                    onClick={() => props.onOpenQueue?.()}
+                  >
+                    Review recordings
+                  </Button>
+                </div>
+              </Show>
               <Show
                 when={
                   shown.choices.length > 0 ||
@@ -594,9 +607,21 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                 }
                               >
                                 <p>You review recordings for this community.</p>
-                                <a class="underline" href="/operator">
-                                  Review recordings
-                                </a>
+                                <Show
+                                  when={props.onOpenQueue}
+                                  fallback={
+                                    <a class="underline" href="/operator">
+                                      Review recordings
+                                    </a>
+                                  }
+                                >
+                                  <Button
+                                    variant="secondary"
+                                    onClick={() => props.onOpenQueue?.()}
+                                  >
+                                    Review recordings
+                                  </Button>
+                                </Show>
                               </Show>
                             </>
                           )}

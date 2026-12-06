@@ -115,6 +115,7 @@ export interface MediaRecord extends MediaBinding {
   sourceKey?: string;
   renditionKey?: string;
   rendition?: RenditionFacts;
+  sealedAt?: number;
   readyAt?: number;
   error?: string;
   erasePending?: boolean;
@@ -122,6 +123,7 @@ export interface MediaRecord extends MediaBinding {
   submissionBindingCommitment?: string;
   trustedSubmittedAtMs?: number;
   reviewDeadlineMs?: number;
+  showPubliclyIfPassed?: boolean;
 }
 export interface ReadyMedia extends MediaBinding {
   version: typeof MEDIA_VERSION;
@@ -129,11 +131,13 @@ export interface ReadyMedia extends MediaBinding {
   revision: number;
   purpose: MediaPurpose;
   rendition: Readonly<RenditionFacts>;
+  sealedAt?: number;
   readyAt: number;
   expiresAt: number;
   submissionId?: string;
   trustedSubmittedAtMs?: number;
   reviewDeadlineMs?: number;
+  showPubliclyIfPassed?: boolean;
 }
 /** Not a bearer capability. Fences the D1 pending intent only, never final chain ordering. */
 export interface MediaReviewWitness {

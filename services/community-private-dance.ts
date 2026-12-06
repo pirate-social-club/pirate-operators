@@ -1,4 +1,6 @@
 import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
+import { DancePrivateReviewService } from "./dance-private-review.ts";
+import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -57,6 +59,7 @@ export class CommunityPrivateDance {
   readonly source3?: DanceSource3Bindings;
   readonly current?: () => Promise<void>;
   readonly hasPublicPosting: boolean;
+  private readonly now?: () => number;
   constructor(input: {
     db: D1Database;
     bucket: R2Bucket;
@@ -87,6 +90,7 @@ export class CommunityPrivateDance {
     this.source3 = input.source3;
     this.current = input.current;
     this.hasPublicPosting = input.publicPosting !== undefined;
+    this.now = input.now;
     const store = new DanceStore(input.db);
     const denied = (error: unknown) =>
       error instanceof CommunityError &&
@@ -123,6 +127,16 @@ export class CommunityPrivateDance {
       async reviewAuthority(actor, media) {
         if (!media.submissionId || actor.accountId === media.accountId)
           return false;
+        if (input.privateV2) {
+          return DancePrivateReviewService.reviewAuthority({
+            db: input.db,
+            communityId: input.communityId,
+            catalogue: input.privateV2,
+            actor,
+            media,
+            now: input.now,
+          });
+        }
         try {
           const review = await store.review(media.submissionId);
           if (!dance || review.receipt.mediaId !== media.id || review.localDenied)
@@ -139,8 +153,21 @@ export class CommunityPrivateDance {
     });
     this.legacyDance = input.dance ? { ...input.dance, media: integratedDanceMedia(this.media, input.source3) } : null;
     const dance = this.legacyDance ? new DanceReviewService(store, this.legacyDance, this.communityId) : null;
-    const playback = dance ? dancePrivatePlaybackAuthority(dance, input.preview)
-      : async (actor: MediaActor, media: MediaRecord) => !media.submissionId && input.preview(actor, media);
+    const playback = dance
+      ? dancePrivatePlaybackAuthority(dance, input.preview)
+      : input.privateV2 && input.source3
+        ? (actor: MediaActor, media: MediaRecord) =>
+            DancePrivateReviewService.playbackAuthority({
+              db: input.db,
+              communityId: input.communityId,
+              catalogue: input.privateV2!,
+              source3: input.source3!,
+              actor,
+              media,
+              now: input.now,
+            })
+        : async (actor: MediaActor, media: MediaRecord) =>
+            !media.submissionId && input.preview(actor, media);
   }
 
   async fetch(request: Request, context: AuthContext, headers: Headers) {
@@ -152,7 +179,15 @@ export class CommunityPrivateDance {
     );
     const dance = await danceCommunityApi(
       request,
-      { db: this.db, dance: this.legacyDance ?? undefined, catalogue: this.catalogue, privateV2: this.privateV2 },
+      {
+        db: this.db,
+        dance: this.legacyDance ?? undefined,
+        catalogue: this.catalogue,
+        privateV2: this.privateV2,
+        media: this.media,
+        source3: this.source3,
+        now: this.now,
+      },
       context,
       headers,
     );
@@ -183,10 +218,13 @@ export class CommunityPrivateDance {
                 await this.source3.bindIntent(actor, id, hash, intent);
               }
             } else {
-              const recordMatch = /^\/api\/media\/([a-f0-9-]{36})(?:\/|$)/.exec(pathname);
+              const recordMatch = /^\/api\/media\/([a-f0-9-]{36})(?:\/(playback))?(?:\/|$)/.exec(pathname);
               if (recordMatch) {
+                const isBrowserPlayback =
+                  (r.method === "GET" || r.method === "HEAD") &&
+                  recordMatch[2] === "playback";
                 const existing = await this.media.ports.repository.get(recordMatch[1]!).catch(() => null);
-                if (existing?.purpose === "private-review")
+                if (existing?.purpose === "private-review" && !isBrowserPlayback)
                   insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
               }
             }
@@ -288,6 +326,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
+  operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const catalogue=createDancePrivateCatalogue(input);

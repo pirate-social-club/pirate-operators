@@ -3,12 +3,10 @@ import {
   type CaptureRequestV2,
 } from "../../../../packages/dance/capture-v2.ts";
 import { validDanceTarget } from "../../../../packages/dance/production.ts";
-import type { DanceCapture } from "./capture.ts";
+import type { AnyDanceQueue, AnyDanceReview, DanceCapture } from "./capture.ts";
 import type {
   DanceConsentAcceptance,
-  DanceQueue,
   DanceReceipt,
-  DanceReview,
   DanceVerdict,
 } from "../../../../packages/dance/contracts.ts";
 import {
@@ -34,6 +32,7 @@ export interface DanceClient {
     captureId: string,
     mediaId: string,
     recordingSha256: string,
+    options?: { showPubliclyIfPassed?: boolean },
   ): Promise<DanceJournalEntry>;
   dispatchPrepared?(
     entry: DanceJournalEntry,
@@ -59,9 +58,10 @@ export interface DanceClient {
     mediaId: string,
     recordingSha256: string,
     signal?: AbortSignal,
+    options?: { showPubliclyIfPassed?: boolean },
   ): Promise<DanceReceipt>;
-  get(reviewId: string): Promise<DanceReview>;
-  queue(cursor?: string | null): Promise<DanceQueue>;
+  get(reviewId: string): Promise<AnyDanceReview>;
+  queue(cursor?: string | null): Promise<AnyDanceQueue>;
   decide(
     reviewId: string,
     revision: number,
@@ -77,7 +77,7 @@ export interface DanceClient {
   /** Read-only capabilities used by the original recorder journey. Optional
    * for historical callers; a source mount requires both explicitly. */
   retained?(): Promise<DanceJournalEntry | null>;
-  observe?(reviewId: string, signal?: AbortSignal): Promise<DanceReview>;
+  observe?(reviewId: string, signal?: AbortSignal): Promise<AnyDanceReview>;
   acknowledgeRecovery(commandId?: string): Promise<void>;
   resetDefiniteCapture(captureId?: string): Promise<void>;
   dispose(): void;
@@ -149,14 +149,28 @@ export function createDanceClient(options: {
       consent,
     };
   }
-  function publicReview() {
+  function submissionBody(
+    captureId: string,
+    mediaId: string,
+    recordingSha256: string,
+    submissionOptions?: { showPubliclyIfPassed?: boolean },
+  ) {
     current();
-    if (captureProfile)
-      throw new DanceClientError(
-        "dance_private_recording_not_public",
-        false,
-        403,
-      );
+    if (captureProfile) {
+      if (typeof submissionOptions?.showPubliclyIfPassed !== "boolean")
+        throw new DanceClientError(
+          "dance_private_recording_not_public",
+          false,
+          403,
+        );
+      return {
+        captureId,
+        mediaId,
+        recordingSha256,
+        showPubliclyIfPassed: submissionOptions.showPubliclyIfPassed,
+      };
+    }
+    return { captureId, mediaId, recordingSha256 };
   }
   let recovery: Promise<DanceJournalEntry | null> | null = null;
   let denial: DanceClientError | null = null;
@@ -413,14 +427,19 @@ export function createDanceClient(options: {
         "captures",
         captureBody(songKey, offerId, referenceId, consent),
       ),
-    prepareSubmission: async (target, captureId, mediaId, recordingSha256) => {
-      publicReview();
-      return prepare(target, "submission:" + captureId, "reviews", {
-        captureId,
-        mediaId,
-        recordingSha256,
-      });
-    },
+    prepareSubmission: async (
+      target,
+      captureId,
+      mediaId,
+      recordingSha256,
+      submissionOptions,
+    ) =>
+      prepare(
+        target,
+        "submission:" + captureId,
+        "reviews",
+        submissionBody(captureId, mediaId, recordingSha256, submissionOptions),
+      ),
     dispatchPrepared,
     command: async (id) => {
       current();
@@ -452,7 +471,7 @@ export function createDanceClient(options: {
         capture.communityId !== scope.communityId
       )
         throw Error("dance_capture_reset_changed");
-      const review = await get<DanceReview>(
+      const review = await get<AnyDanceReview>(
         "reviews/" + encodeURIComponent(captureId),
         false,
         signal,
@@ -480,28 +499,34 @@ export function createDanceClient(options: {
         captureBody(songKey, offerId, referenceId, consent),
         signal,
       ),
-    submit: async (captureId, mediaId, recordingSha256, signal) => {
-      publicReview();
-      return mutate(
+    submit: async (
+      captureId,
+      mediaId,
+      recordingSha256,
+      signal,
+      submissionOptions,
+    ) =>
+      mutate(
         "submission:" + captureId,
         "reviews",
-        {
-          captureId,
-          mediaId,
-          recordingSha256,
-        },
+        submissionBody(captureId, mediaId, recordingSha256, submissionOptions),
         signal,
-      );
-    },
+      ),
     get: (id) => get("reviews/" + encodeURIComponent(id)),
     queue: (cursor) =>
       get("queue" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : "")),
-    decide: (id, revision, verdict, consentVersion) =>
-      mutate(
+    decide: (id, revision, verdict, consentVersion) => {
+      current();
+      if (captureProfile)
+        return Promise.reject(
+          new DanceClientError("dance_v2_verdict_unavailable", false, 503),
+        );
+      return mutate(
         "decision:" + id,
         "reviews/" + encodeURIComponent(id) + "/verdict",
         { revision, verdict, consentVersion },
-      ),
+      );
+    },
     withdraw: (id, revision, signal) =>
       mutate(
         "withdraw:" + id,

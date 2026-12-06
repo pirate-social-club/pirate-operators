@@ -1,5 +1,7 @@
 import { dancePrivateCommunityApi } from "./dance-private-community-api.ts";
 import type { createDancePrivateCatalogue } from "./dance-private-catalogue.ts";
+import type { CommunityMedia } from "./community-media.ts";
+import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
 import {
   accountSession,
   authenticatedWrite,
@@ -27,6 +29,9 @@ export interface DanceCommunityPorts {
   db: D1Database;
   dance?: DancePorts;
   privateV2?: ReturnType<typeof createDancePrivateCatalogue>;
+  media?: CommunityMedia;
+  source3?: DanceSource3Bindings;
+  now?: () => number;
   /** Required for production catalogue/access routes; no successful fallback. */
   catalogue?: DanceSelectedCatalogue;
 }
@@ -39,7 +44,15 @@ export async function danceCommunityApi(
 ): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/dance/")) return null;
-  if (ports.privateV2) return dancePrivateCommunityApi(request, ports.db, ports.privateV2, context, headers);
+  if (ports.privateV2)
+    return dancePrivateCommunityApi(
+      request,
+      ports.db,
+      ports.privateV2,
+      context,
+      headers,
+      { media: ports.media, source3: ports.source3, now: ports.now },
+    );
   insist(ports.dance, "dance_runtime_unavailable", 503);
   if (request.method !== "GET") requestOrigin(request, context.origin);
   const session =

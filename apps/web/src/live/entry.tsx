@@ -924,6 +924,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         capability={selectedDanceCapability(capabilities(), boot()?.communityId ?? "")}
         loading={!boot() || !capabilities()}
         onCreateDance={capabilities()?.publicVideo ? openNewDanceComposer : undefined}
+        onOpenQueue={() => openDance({ kind: "queue" })}
         onBack={closeDance}
         onSignIn={() => void run(signIn)}
         onReview={review => openDance({ kind: "review", reviewId: review.reviewId })}

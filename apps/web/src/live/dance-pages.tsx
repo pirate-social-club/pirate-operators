@@ -1,5 +1,5 @@
 import { createMemo, onCleanup, Show, untrack } from "solid-js";
-import type { DanceReview } from "../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview } from "../dance/capture.ts";
 import { DanceProductionMount } from "../dance/production.tsx";
 import type { DanceSessionProducer } from "../dance/source/production-account.ts";
 import type { DanceRoute } from "../shell/routing.ts";
@@ -16,9 +16,10 @@ export function DancePageMount(props: {
   loading: boolean;
   resolveSongPostId?(songKey: string): string | null;
   onCreateDance?(postId: string): void;
+  onOpenQueue?(): void;
   onBack(): void;
   onSignIn(): void;
-  onReview(review: DanceReview): void;
+  onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
   onAccessLost(): void;
 }) {
@@ -75,6 +76,7 @@ export function DancePageMount(props: {
           profile={owner.profile}
           resolveSongPostId={props.resolveSongPostId}
           onCreateDance={props.onCreateDance ? postId => { if (owns()) props.onCreateDance!(postId); } : undefined}
+          onOpenQueue={props.onOpenQueue ? () => { if (owns()) props.onOpenQueue!(); } : undefined}
           onBack={() => { if (owns()) props.onBack(); }}
           onSignIn={() => { if (owns()) props.onSignIn(); }}
           onReview={review => {

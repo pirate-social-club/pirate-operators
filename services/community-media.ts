@@ -306,9 +306,11 @@ export class CommunityMedia {
       });
       // Recheck identity immediately before committing received bytes.
       await this.usable(receiving);
+      const sealedAt = this.ports.now();
       const queued = await this.ports.repository.save(receiving, {
         state: "queued",
         sourceKey,
+        sealedAt,
         claim: undefined,
         leaseUntil: undefined,
       });

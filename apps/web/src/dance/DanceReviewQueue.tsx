@@ -1,8 +1,7 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { isServer } from "@solidjs/web";
+import type { AnyDanceQueue, AnyDanceReview } from "./capture.ts";
 import type {
-  DanceQueue,
-  DanceReview,
   DanceVerdict,
   DanceConsentPolicy,
 } from "../../../../packages/dance/contracts.ts";
@@ -17,8 +16,8 @@ export function DanceReviewQueue(props: {
   reviewDisclosure: DanceConsentPolicy;
 }) {
   assertDanceSurfaces(props.media);
-  const [page, setPage] = createSignal<DanceQueue | null>(null),
-    [detail, setDetail] = createSignal<DanceReview | null>(null),
+  const [page, setPage] = createSignal<AnyDanceQueue | null>(null),
+    [detail, setDetail] = createSignal<AnyDanceReview | null>(null),
     [busy, setBusy] = createSignal(false),
     [error, setError] = createSignal(""),
     [preview, setPreview] = createSignal(false);
@@ -86,7 +85,7 @@ export function DanceReviewQueue(props: {
       setPreview(false);
     });
   }
-  async function select(r: DanceReview) {
+  async function select(r: AnyDanceReview) {
     await run(async () => {
       if (await recover()) return;
       const fresh = await props.client.get(r.reviewId);
@@ -139,6 +138,12 @@ export function DanceReviewQueue(props: {
       }
       previewReady={preview()}
       reviewDisclosure={props.reviewDisclosure.text}
+      canPreview={
+        !!detail() &&
+        detail()!.state === "awaiting_review" &&
+        !detail()!.localDenied &&
+        !detail()!.decision
+      }
       canDecide={
         props.reviewDisclosure.admission === "admitted" &&
         !!detail() &&

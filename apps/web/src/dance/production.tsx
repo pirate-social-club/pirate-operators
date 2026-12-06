@@ -1,9 +1,17 @@
 import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
-import type { DanceConsentPolicy, DanceReview } from "../../../../packages/dance/contracts.ts";
+import type {
+  DanceConsentPolicy,
+  DanceOperatorQueue,
+  DanceOperatorReview,
+} from "../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview } from "./capture.ts";
 import { DanceClientError, privateAccessLost } from "./client.ts";
+import { DanceOwnerReviewSurface } from "./reference-owner-surface.tsx";
+import { danceError } from "./presentation.ts";
 import { DanceSongPage } from "./source/dance-song-page.tsx";
 import { DanceReviewPage } from "./source/dance-review-page.tsx";
 import { DanceResultPage } from "./source/dance-result-page.tsx";
+import { VideoPlayer } from "./source/platform/video-player.tsx";
 import { createProductionDanceAccount, type DanceSessionProducer } from "./source/production-account.ts";
 import { createProductionDanceApi } from "./source/production-api.ts";
 import { createDancePrivateMediaPort } from "./source/media-adapter.ts";
@@ -85,6 +93,14 @@ export function createProductionDanceProducer(input: {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
       return api.songKeyForPost(postId, signal);
     },
+    async queue(cursor: string | null, signal: AbortSignal) {
+      if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
+      return api.queue(cursor, signal);
+    },
+    async operatorReview(id: string, signal: AbortSignal) {
+      if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
+      return api.operatorReview(id, signal);
+    },
     async reviewSource(id: string, signal: AbortSignal) {
       const account = await owner.account.load(signal);
       if (!account) throw new DanceClientError("dance_request_denied", false, 401);
@@ -105,8 +121,183 @@ export function createProductionDanceProducer(input: {
   };
 }
 
-export type DanceProductionRoute = { kind: "song"; songKey: string } | { kind: "post"; postId: string } |
-  { kind: "review" | "result"; reviewId: string };
+export type DanceProductionRoute =
+  | { kind: "song"; songKey: string }
+  | { kind: "post"; postId: string }
+  | { kind: "review" | "result"; reviewId: string }
+  | { kind: "queue" };
+
+function DanceOperatorQueueView(props: {
+  producer: ReturnType<typeof createProductionDanceProducer>;
+  onBack(): void;
+  onSignIn(): void;
+  onAccessLost(): void;
+}) {
+  const [page, setPage] = createSignal<DanceOperatorQueue | null>(null);
+  const [detail, setDetail] = createSignal<DanceOperatorReview | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const [denied, setDenied] = createSignal(false);
+  const [preview, setPreview] = createSignal(false);
+  let active = true;
+  let request: AbortController | undefined;
+  const clear = () => {
+    request?.abort();
+    request = undefined;
+    setPreview(false);
+    setPage(null);
+    setDetail(null);
+  };
+  const unsubscribe = props.producer.account.subscribe(() => {
+    clear();
+    setDenied(true);
+    setError("Sign in as an authorized reviewer to view dance reviews.");
+    props.onAccessLost();
+  });
+  onCleanup(() => {
+    active = false;
+    unsubscribe();
+    clear();
+  });
+  async function run(work: (signal: AbortSignal) => Promise<void>) {
+    if (!active || busy()) return;
+    request?.abort();
+    const pending = new AbortController();
+    request = pending;
+    setBusy(true);
+    setError("");
+    setDenied(false);
+    try {
+      await work(pending.signal);
+    } catch (e) {
+      if (!active || pending.signal.aborted) return;
+      if (privateAccessLost(e)) {
+        clear();
+        setDenied(true);
+        setError(danceError(e));
+        props.onAccessLost();
+      } else {
+        setError(danceError(e));
+      }
+    } finally {
+      if (active && request === pending) setBusy(false);
+    }
+  }
+  const load = (more = false) =>
+    void run(async (signal) => {
+      const next = await props.producer.queue(more ? (page()?.cursor ?? null) : null, signal);
+      if (!active || signal.aborted) return;
+      setPage(
+        more && page()
+          ? { ...next, items: [...page()!.items, ...next.items] }
+          : next,
+      );
+      setDetail(null);
+      setPreview(false);
+    });
+  const select = (r: DanceOperatorReview) =>
+    void run(async (signal) => {
+      const fresh = await props.producer.operatorReview(r.reviewId, signal);
+      if (!active || signal.aborted) return;
+      setDetail(fresh);
+      setPreview(false);
+    });
+  const play = () =>
+    void run(async (signal) => {
+      const r = detail();
+      if (!r) return;
+      const fresh = await props.producer.operatorReview(r.reviewId, signal);
+      if (!active || signal.aborted) return;
+      setDetail(fresh);
+      setPreview(true);
+    });
+  onSettled(() => {
+    if (active) load(false);
+  });
+  return (
+    <Show
+      when={!denied()}
+      fallback={
+        <main class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-8" data-dance-owner="denied">
+          <p role="alert">{error() || "This review isn’t available to you."}</p>
+          <div class="flex flex-wrap gap-3">
+            <Button onClick={props.onSignIn}>Sign in</Button>
+            <Button variant="secondary" onClick={props.onBack}>
+              Back
+            </Button>
+          </div>
+        </main>
+      }
+    >
+      <DanceOwnerReviewSurface<DanceOperatorReview>
+        loading={busy()}
+        error={error()}
+        page={page()}
+        detail={detail()}
+        privatePreview={
+          detail() && preview() ? (
+            <video
+              ref={(element) => {
+                onCleanup(() => {
+                  element.pause();
+                  element.removeAttribute("src");
+                  element.load();
+                });
+              }}
+              class="w-full max-h-[60dvh] rounded-xl bg-black"
+              src={`/api/media/${encodeURIComponent(detail()!.mediaId)}/playback`}
+              controls
+              playsinline
+              preload="metadata"
+              aria-label="Submitted private dance recording"
+              data-dance-operator-video
+            />
+          ) : null
+        }
+        referencePreview={
+          detail()?.reference ? (
+            <VideoPlayer
+              postId={detail()!.reference!.id}
+              state={{ playback: "ready", thumbnail: "unavailable" }}
+              activation="manual"
+              layout="card"
+              posterPath={() => ""}
+              mint={(_id, signal) =>
+                props.producer.playback.reference(
+                  {
+                    communityId: detail()!.communityId,
+                    songKey: detail()!.songKey,
+                    songRevision: detail()!.songRevision,
+                    audioSha256: detail()!.audioSha256,
+                    reference: detail()!.reference,
+                    offerId: null,
+                  },
+                  signal,
+                )
+              }
+              onAccessLost={() => {
+                clear();
+                setDenied(true);
+                props.onAccessLost();
+              }}
+            />
+          ) : null
+        }
+        previewReady={preview()}
+        reviewDisclosure=""
+        canPreview={!!detail() && detail()!.state === "awaiting_review"}
+        canDecide={false}
+        status={detail() ? "Waiting for review." : ""}
+        onBack={props.onBack}
+        onPreview={play}
+        onSelect={select}
+        onMore={() => load(true)}
+        onLoad={() => load(false)}
+        onDecide={() => {}}
+      />
+    </Show>
+  );
+}
 
 /** Root keys this composition by owner generation + route identity. It owns
  * normal App mounting/history/Back; this is the real feature composition. */
@@ -117,14 +308,15 @@ export function DanceProductionPage(props: {
   fetcher?: typeof fetch;
   resolveSongPostId?(songKey: string): string | null;
   onCreateDance?(postId: string): void;
+  onOpenQueue?(): void;
   onBack(): void;
   onSignIn(): void;
-  onReview(review: DanceReview): void;
+  onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
   onAccessLost(): void;
 }) {
   const route = props.route;
-  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: DanceReview }>();
+  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview }>();
   const [songKey, setSongKey] = createSignal(route.kind === "song" ? route.songKey : "");
   const [status, setStatus] = createSignal(route.kind === "post" ? "Loading dance…" : "Loading your recording…");
   const [denied, setDenied] = createSignal(false);
@@ -134,7 +326,7 @@ export function DanceProductionPage(props: {
     request.abort(); clear(); setDenied(true); setStatus("Sign in to view your recording."); props.onAccessLost();
   });
   onSettled(() => {
-    if (route.kind === "song") return;
+    if (route.kind === "song" || route.kind === "queue") return;
     if (route.kind === "post") {
       void props.producer.songKeyForPost(route.postId, request.signal).then(key => {
         if (!request.signal.aborted) setSongKey(key);
@@ -156,6 +348,16 @@ export function DanceProductionPage(props: {
     });
   });
   onCleanup(() => { unsubscribe(); request.abort(); clear(); });
+  if (route.kind === "queue") {
+    return (
+      <DanceOperatorQueueView
+        producer={props.producer}
+        onBack={props.onBack}
+        onSignIn={props.onSignIn}
+        onAccessLost={props.onAccessLost}
+      />
+    );
+  }
   if (route.kind === "song" || route.kind === "post") {
     const postIdForSong = () =>
       route.kind === "post"
@@ -212,6 +414,7 @@ export function DanceProductionPage(props: {
         const postId = postIdForSong();
         if (postId) props.onCreateDance!(postId);
       } : undefined}
+      onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
   }
   return <Show when={loaded()} fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>} keyed>
@@ -233,9 +436,10 @@ export function DanceProductionMount(props: {
   profile?: "private-v2";
   resolveSongPostId?(songKey: string): string | null;
   onCreateDance?(postId: string): void;
+  onOpenQueue?(): void;
   onBack(): void;
   onSignIn(): void;
-  onReview(review: DanceReview): void;
+  onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
   onAccessLost(): void;
 }) {
@@ -252,6 +456,7 @@ export function DanceProductionMount(props: {
     onCleanup(producer.dispose);
     return <DanceProductionPage producer={producer} communityId={owner.communityId} route={owner.route}
       resolveSongPostId={props.resolveSongPostId} onCreateDance={props.onCreateDance}
+      onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
       onManage={props.onManage} onAccessLost={props.onAccessLost} />;
   }}</Show>;

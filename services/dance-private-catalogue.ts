@@ -78,11 +78,17 @@ export function createDancePrivateCatalogue(input: {
   reads: PublicReadPorts;
   policy: DancePrivatePolicyV2;
   referenceAccess?: DanceReferenceAccess;
+  currentConfiguration?: () => Promise<CommunityConfig>;
+  operator?: (
+    actor: DancePrivateActor,
+  ) => Promise<{ allowed: boolean; fences: readonly DanceFence[] }>;
+  now?: () => number;
 }) {
   const { db } = input,
     config = structuredClone(input.config),
     policy = structuredClone(input.policy),
     store = new DanceStore(db);
+  const clockNow = async () => (input.now ? input.now() : store.now());
   const resources = createDanceSongResources({ ...input, config }),
     community = config.communityId;
   exact(object(policy), [
@@ -311,7 +317,7 @@ export function createDancePrivateCatalogue(input: {
         values: [lease.renewAt],
       });
     }
-    const now = await store.now(),
+    const now = await clockNow(),
       expiry = Math.min(
         now + policy.captureTtlMs,
         s.offer?.cutoffAtMs ?? Number.MAX_SAFE_INTEGER,
@@ -402,6 +408,22 @@ export function createDancePrivateCatalogue(input: {
       c,
     );
   }
+  async function operator(actor: DancePrivateActor) {
+    if (input.operator) return input.operator(actor);
+    const fences = [...(await context()), await account(actor)];
+    if (input.currentConfiguration) {
+      insist(
+        canonical(await input.currentConfiguration()) === canonical(config),
+        "dance_private_configuration_changed",
+        409,
+      );
+    }
+    const allowed =
+      "controller" in config &&
+      typeof config.controller === "string" &&
+      actor.wallet.toLowerCase() === config.controller.toLowerCase();
+    return { allowed, fences };
+  }
   async function list(
     actor: DancePrivateActor,
     songKey: string,
@@ -417,7 +439,8 @@ export function createDancePrivateCatalogue(input: {
       .all<{ reference_id: string; offer_id: string }>();
     insist(rows.results.length <= 20, "dance_private_catalogue_limit", 503);
     const choices = [],
-      fences = await context();
+      op = await operator(actor),
+      fences = [...op.fences];
     for (const row of rows.results) {
       const chosen = await resources.selected(
           songKey,
@@ -455,7 +478,7 @@ export function createDancePrivateCatalogue(input: {
         accountId: actor.accountId,
         choices,
         consent: structuredClone(policy.consent),
-        owner: false,
+        owner: op.allowed,
         cursor: null,
       },
       fences,
@@ -523,6 +546,10 @@ export function createDancePrivateCatalogue(input: {
   return {
     policyHash,
     hostReady,
+    context,
+    account,
+    operator,
+    now: input.now,
     select,
     current,
     mediaAccess,

@@ -178,9 +178,11 @@ export interface DanceMediaSubmissionReceipt {
   accountId: string;
   mediaId: string;
   bindingCommitment: string;
+  sealedAtMs?: number;
   trustedSubmittedAtMs: number;
   reviewDeadlineMs: number;
   mediaRevision: number;
+  showPubliclyIfPassed?: boolean;
 }
 export interface DanceMediaSubmissionPlan {
   beforeAcceptance: D1PreparedStatement[];
@@ -297,11 +299,11 @@ export interface DanceCanonicalEvidence {
   canonical: boolean;
   evidenceHash: string;
 }
-export interface DanceReview {
+export interface DanceReview<C = DanceCapture> {
   version: typeof DANCE_VERSION;
   reviewId: string;
   revision: number;
-  capture: DanceCapture;
+  capture: C;
   media: DanceMediaBinding;
   receipt: DanceMediaSubmissionReceipt;
   state: DanceState;
@@ -317,9 +319,33 @@ export interface DanceReceipt {
   state: DanceState;
   intentId: string | null;
 }
-export interface DanceQueue {
+export interface DanceQueue<C = DanceCapture> {
   version: typeof DANCE_VERSION;
-  items: DanceReview[];
+  items: DanceReview<C>[];
+  cursor: string | null;
+  skipped: { count: number; reasons: Record<string, number> };
+}
+/** Minimal blind operator projection for private-v2 review. Omits participant
+ * accountId, wallet, consent receipt, and future public video release choice. */
+export interface DanceOperatorReview {
+  version: "pirate.dance-operator-review/1";
+  reviewId: string;
+  revision: number;
+  communityId: string;
+  songKey: string;
+  songRevision: number;
+  audioSha256: string;
+  reference: null | { id: string; revision: number };
+  startSample: number;
+  durationSamples: number;
+  rubricText: string;
+  mediaId: string;
+  reviewDeadlineMs: number;
+  state: "awaiting_review";
+}
+export interface DanceOperatorQueue {
+  version: "pirate.dance-operator-queue/1";
+  items: DanceOperatorReview[];
   cursor: string | null;
   skipped: { count: number; reasons: Record<string, number> };
 }

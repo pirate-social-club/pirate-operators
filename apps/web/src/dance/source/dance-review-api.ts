@@ -1,5 +1,5 @@
-import type { DanceCapture } from "../capture.ts";
-import type { DanceReceipt, DanceReview } from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
+import type { DanceReceipt } from "../../../../../packages/dance/contracts.ts";
 import type { ReadyMedia } from "../../../../../packages/community-media/contracts.ts";
 import { assertCapture, type DanceCaptureTarget } from "./ports.ts";
 
@@ -12,8 +12,8 @@ export type DanceResult =
     }
   | {
       readonly kind: "review";
-      readonly state: DanceReview["state"];
-      readonly review: DanceReview;
+      readonly state: AnyDanceReview["state"];
+      readonly review: AnyDanceReview;
     }
   | {
       readonly kind: "receipt";
@@ -40,13 +40,23 @@ export function danceReviewEditable(result: DanceResult) {
   );
 }
 export function assertDanceReview(
-  review: DanceReview,
+  review: AnyDanceReview,
   scope: DanceCaptureTarget,
   capture?: DanceCapture,
 ) {
   assertCapture(review.capture, scope);
   const r = review.receipt,
     c = review.capture;
+  const isPrivateV2 =
+    c.version === "pirate.dance/2" && c.publication.kind === "private";
+  const deadlineValid = isPrivateV2
+    ? typeof r.sealedAtMs === "number" &&
+      Number.isSafeInteger(r.sealedAtMs) &&
+      r.sealedAtMs >= c.reservedAtMs &&
+      r.sealedAtMs <= r.trustedSubmittedAtMs &&
+      r.reviewDeadlineMs === r.sealedAtMs + 604800000 &&
+      typeof r.showPubliclyIfPassed === "boolean"
+    : r.reviewDeadlineMs === r.trustedSubmittedAtMs + 604800000;
   if (
     review.version !== "pirate.dance/1" ||
     review.reviewId !== c.captureId ||
@@ -57,7 +67,7 @@ export function assertDanceReview(
     !Number.isSafeInteger(r.trustedSubmittedAtMs) ||
     r.trustedSubmittedAtMs < c.reservedAtMs ||
     !Number.isSafeInteger(r.reviewDeadlineMs) ||
-    r.reviewDeadlineMs !== r.trustedSubmittedAtMs + 604800000 ||
+    !deadlineValid ||
     review.media.accountId !== scope.accountId ||
     review.media.songKey !== c.songKey ||
     review.media.songRevision !== c.songRevision ||
@@ -65,6 +75,13 @@ export function assertDanceReview(
     review.media.startSample !== c.startSample ||
     review.media.durationSamples !== c.durationSamples
   )
+    throw Error("dance_result_target_mismatch");
+  if (isPrivateV2) {
+    if (review.canonical !== null || review.decision !== null)
+      throw Error("dance_result_projection_invalid");
+    return;
+  }
+  if (c.version !== "pirate.dance/1")
     throw Error("dance_result_target_mismatch");
   if (
     review.canonical &&
