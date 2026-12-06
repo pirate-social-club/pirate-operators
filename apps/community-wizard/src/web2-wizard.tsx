@@ -78,8 +78,9 @@ export function Web2Wizard() {
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const continuation = () => Boolean(view()?.selection);
   const installRunning = () => view()?.observation?.state === "running";
-  const registrationConsumed = () =>
-    Boolean(view()?.enrollment?.operations.some((op) => op.kind === "registration" && op.state === "consumed"));
+  const operations = (kind: "registration" | "topup") =>
+    view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
+  const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
 
   const wallet = () => {
     const signingOrigin = view()?.signingOrigin;
@@ -118,13 +119,19 @@ export function Web2Wizard() {
   // A reloaded tab can attach while a long host operation is still running:
   // poll read-only state without issuing a second action.
   createEffect(
-    () => Boolean(view()?.busy && !busy()),
+    () => Boolean(view()?.busy && !busy() && !failure()),
     (poll) => {
       if (!poll) return;
       let cancelled = false;
       const timer = window.setInterval(() => {
         if (!cancelled && !busy())
-          void api.state().then((next) => !cancelled && setSnapshot(next)).catch(() => {});
+          void api
+            .state()
+            .then((next) => !cancelled && setSnapshot(next))
+            .catch((e: { status?: number }) => {
+              // An ended pairing cannot recover by polling; a dropped read can.
+              if (!cancelled && e?.status === 401) setFailure({ kind: "session-ended" });
+            });
       }, 1500);
       return () => {
         cancelled = true;
@@ -185,21 +192,16 @@ export function Web2Wizard() {
   };
 
   // Domain records -------------------------------------------------------
-  const apex = () => {
-    const labels = hostname().split(".");
-    return labels.length > 2 ? labels.slice(1).join(".") : hostname();
-  };
-  const relative = (name: string) => {
-    const bare = name.replace(/\.$/, "");
-    return bare === apex() ? "@" : bare.endsWith("." + apex()) ? bare.slice(0, -apex().length - 1) : bare;
-  };
+  // Full names only: the zone apex is not known (a host may sit several
+  // labels below it, or in a delegated zone), so no name is shortened.
+  const fullName = (name: string) => name.replace(/\.$/, "");
   const records = (): DnsRecordView[] => {
     const d = dns();
     if (!d?.challenge) return [];
     const list: DnsRecordView[] = [
       {
         type: "TXT",
-        name: relative(d.challenge.txtName),
+        name: fullName(d.challenge.txtName),
         value: d.challenge.value,
         error: d.control === "mismatch" ? "mismatch" : d.control === "expired" ? "changed" : undefined,
       },
@@ -207,7 +209,7 @@ export function Web2Wizard() {
     if (d.serverIpv4)
       list.push({
         type: "A",
-        name: relative(hostname()),
+        name: fullName(hostname()),
         value: d.serverIpv4,
         error:
           d.routing === "answers" && !d.routingAddresses.includes(d.serverIpv4) ? "points-elsewhere" : undefined,
@@ -324,9 +326,18 @@ export function Web2Wizard() {
     }
   }
 
+  /** How often a pending chain operation is observed again. */
+  const OBSERVE_MS = 3000;
   /** The page the continuation needs now, from the snapshot alone. */
   type Stage =
-    | { page: "wait"; kind: "resuming" | "preparing" | "installing" | "registering" | "activating"; auto?: [string, () => Promise<Web2Snapshot>] }
+    | {
+        page: "wait";
+        kind: "resuming" | "preparing" | "installing" | "registering" | "activating";
+        /** A step to run once, by key; with `every`, repeated after that many
+         * milliseconds while the page stays on this wait and the server is idle. */
+        auto?: [string, () => Promise<Web2Snapshot>, every?: number];
+      }
+    | { page: "stopped"; message: string }
     | { page: "approve"; kind: "register" | "install" | "publish"; approve: () => Promise<Web2Snapshot>; expired?: boolean }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
@@ -371,9 +382,25 @@ export function Web2Wizard() {
       if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
       return { page: "approve", kind: "install", approve: install };
     }
+    // Chain operations settle after their reply: keep observing them with
+    // read-only reconciles until they are consumed. A reverted one cannot
+    // settle by waiting.
+    const registration = operations("registration")[0];
+    // The service funds each recipient with its own top-up operation.
+    const topups = operations("topup");
+    const reverted = v.enrollment?.operations.find((op) => op.state === "reverted");
+    if (reverted) return { page: "stopped", message: `The ${reverted.kind} transaction reverted.` };
+    // The first reconcile may redeem (an effect); once the registration
+    // operation exists, reconcile is a status read and is repeated.
+    if (!registration) return { page: "wait", kind: "registering", auto: ["register", () => send("reconcile")] };
     if (!registrationConsumed())
-      return { page: "wait", kind: "registering", auto: ["register", () => send("reconcile")] };
-    if (v.fundingAvailable) return { page: "wait", kind: "registering", auto: ["topup", () => send("topup")] };
+      return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), OBSERVE_MS] };
+    // Funding is offered only where the policy grants an allowance; once its
+    // operation exists, only its confirmation is awaited.
+    if (v.fundingAvailable && !topups.length)
+      return { page: "wait", kind: "registering", auto: ["topup", () => send("topup")] };
+    if (topups.some((op) => op.state !== "consumed"))
+      return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), OBSERVE_MS] };
     if (!publishing) {
       const controller = v.selection!.controller;
       const prepare = () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
@@ -408,9 +435,17 @@ export function Web2Wizard() {
       return s.page === "wait" ? s.auto : undefined;
     },
     (auto) => {
-      if (!auto || attempted.has(auto[0])) return;
-      attempted.add(auto[0]);
-      void perform(auto[1]);
+      if (!auto) return;
+      const [key, run, every] = auto;
+      if (!attempted.has(key)) {
+        attempted.add(key);
+        void perform(run);
+        return;
+      }
+      if (!every) return;
+      // Each new snapshot re-arms the observation; leaving the wait cancels it.
+      const timer = window.setTimeout(() => void perform(run), every);
+      return () => window.clearTimeout(timer);
     },
   );
   function tryAgain() {
@@ -505,7 +540,6 @@ export function Web2Wizard() {
               </Match>
               <Match when={activeScreen() === "records"}>
                 <ConnectDomainPage
-                  apex={apex()}
                   checking={busy()}
                   domain={hostname()}
                   notice={dnsNotice()}
@@ -553,6 +587,13 @@ export function Web2Wizard() {
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage domain={new URL(view()!.selection!.origin).host} kind={s().kind} />}
+          </Match>
+          <Match when={stage().page === "stopped" && (stage() as Extract<Stage, { page: "stopped" }>)}>
+            {(s) => (
+              <div data-reason={s().message}>
+                <StatusPage kind="stopped" onAction={tryAgain} />
+              </div>
+            )}
           </Match>
           <Match when={stage().page === "cant-continue"}>
             <StatusPage kind="cant-continue" />

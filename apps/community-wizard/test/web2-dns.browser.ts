@@ -40,13 +40,15 @@ test("operator proves DNS control before enrollment, then saves storage with los
 
     // The exact TXT challenge and the routing record appear, unverified.
     await expect(heading("Connect your domain")).toBeVisible();
-    await expect(page.getByText("Add these records where you bought example.com.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Add these records where you manage your domain.", { exact: true })).toBeVisible();
     const first = (await f.state()).dns!.challenge!;
     expect(first.txtName).toBe("_pirate-challenge.songs.example.com");
     expect(first.value).toMatch(/^pirate-verify=[0-9a-f-]{36}$/);
     const txtCard = page.getByRole("region", { name: "TXT record" });
     const aCard = page.getByRole("region", { name: "A record" });
-    await expect(txtCard).toContainText("_pirate-challenge.songs");
+    // Full names as issued: the zone is unknown, so nothing is shortened.
+    await expect(txtCard).toContainText("_pirate-challenge.songs.example.com");
+    await expect(aCard).toContainText("songs.example.com");
     await expect(txtCard).toContainText(first.value);
     await expect(aCard).toContainText("203.0.113.10");
 
@@ -72,20 +74,24 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await page.getByRole("button", { name: "Change domain songs.example.com", exact: true }).click();
     await expect(heading("Add a domain")).toBeVisible();
     await expect(page.getByLabel("Domain")).toHaveValue("songs.example.com");
-    await page.getByLabel("Domain").fill("music.example.com");
+    await page.getByLabel("Domain").fill("listen.music.example.com");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your domain")).toBeVisible();
     const second = (await f.state()).dns!;
+    // A host two labels below its zone keeps its full names.
+    expect(second.challenge!.txtName).toBe("_pirate-challenge.listen.music.example.com");
+    await expect(txtCard.getByText("_pirate-challenge.listen.music.example.com", { exact: true })).toBeVisible();
+    await expect(aCard.getByText("listen.music.example.com", { exact: true })).toBeVisible();
     expect(second.control).not.toBe("verified");
     expect(second.challenge!.value).not.toBe(first.value);
     await expect(txtCard).toContainText(second.challenge!.value);
-    f.dnsAnswers.txt.set("_pirate-challenge.music.example.com", [first.value]);
+    f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [first.value]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
-    f.dnsAnswers.txt.set("_pirate-challenge.music.example.com", [second.challenge!.value]);
+    f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [second.challenge!.value]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
-    await expect(page.getByText("music.example.com", { exact: true })).toBeVisible();
+    await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
 
     // Storage with a lost save reply, still with no enrollment preparation.
     // The reconcile that follows is also lost, so setup stops; a refresh
@@ -118,7 +124,7 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await expect(heading("Connect your wallet")).toBeVisible();
     // The DNS proof survives the same refresh unchanged, read back on Addresses.
     await page.getByRole("button", { name: "Addresses", exact: true }).click();
-    await expect(page.getByText("music.example.com", { exact: true })).toBeVisible();
+    await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
     // One provider probe across the entire run: recovery reconciled the
     // original request instead of probing again.

@@ -135,8 +135,8 @@ export interface DnsRecordView {
 export interface ConnectDomainPageProps {
   /** The domain being connected, such as songs.example.com. */
   domain: string;
-  /** Where the operator bought it, such as example.com. */
-  apex: string;
+  /** Full record names as the server issues them. The zone is not known, so
+   * names are never shortened. */
   records: DnsRecordView[];
   notice?: "not-found" | "check-failed";
   checking?: boolean;
@@ -161,7 +161,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   return (
     <SetupShell step="addresses">
       <SetupHeading
-        line={`Add these records where you bought ${props.apex}.`}
+        line="Add these records where you manage your domain."
         onBack={props.onBack}
         title="Connect your domain"
       />

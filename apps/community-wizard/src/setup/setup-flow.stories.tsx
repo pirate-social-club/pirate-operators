@@ -10,7 +10,7 @@ import {
   StoragePage,
 } from "./setup-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
-import { apex, domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
+import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // One story per page of Paper's flow row, in order.
 const meta = {
@@ -31,7 +31,7 @@ export const AddDomain: Story = {
 };
 export const ConnectDomain: Story = {
   name: "connect-domain",
-  render: () => <ConnectDomainPage apex={apex} domain={domain} onBack={back} records={records} />,
+  render: () => <ConnectDomainPage domain={domain} onBack={back} records={records} />,
 };
 export const AddressesDomainAdded: Story = {
   name: "addresses-domain-added",
@@ -51,7 +51,7 @@ export const WalletWindow: Story = {
 };
 export const Register: Story = {
   name: "register",
-  render: () => <ApprovalPage kind="register" onBack={back} rows={registerRows} />,
+  render: () => <ApprovalPage kind="register" rows={registerRows} />,
 };
 export const InstallPreparing: Story = {
   name: "install-preparing",
@@ -59,22 +59,22 @@ export const InstallPreparing: Story = {
 };
 export const InstallApprove: Story = {
   name: "install-approve",
-  render: () => <ApprovalPage kind="install" onBack={back} rows={installRows} />,
+  render: () => <ApprovalPage kind="install" rows={installRows} />,
 };
 export const Installing: Story = {
   name: "installing",
-  render: () => <WaitPage current={2} domain={domain} elapsed="1:42" kind="installing" />,
+  render: () => <WaitPage domain={domain} kind="installing" />,
 };
 export const Registering: Story = {
   name: "registering",
-  render: () => <WaitPage current={2} domain={domain} elapsed="3:10" kind="registering" />,
+  render: () => <WaitPage domain={domain} kind="registering" />,
 };
 export const PublishApprove: Story = {
   name: "publish-approve",
-  render: () => <ApprovalPage kind="publish" onBack={back} rows={publishRows} />,
+  render: () => <ApprovalPage kind="publish" rows={publishRows} />,
 };
 export const Activating: Story = {
   name: "activating",
-  render: () => <WaitPage current={1} domain={domain} elapsed="0:48" kind="activating" />,
+  render: () => <WaitPage domain={domain} kind="activating" />,
 };
 export const Live: Story = { name: "live", render: () => <StatusPage domain={domain} kind="live" /> };

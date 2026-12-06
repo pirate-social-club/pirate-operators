@@ -202,14 +202,22 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect.poll(() => f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
     expect(signedTypes.filter((type) => type === "InstallationPlan")).toHaveLength(1);
     await expect.poll(async () => (await f.state()).busy).toBe(false);
-    await f.mine();
 
-    // Registration reconciles on its own; no gas top-up is offered in this
-    // policy, and owner publishing defaults to the connected wallet. A lost
-    // attachment reply stops setup until the retained attachment reconciles.
+    // The pending registration is observed on this page with read-only
+    // reconciles, with no further broadcast, until mining confirms it; no
+    // reload is needed. No gas top-up is offered in this policy, and owner
+    // publishing defaults to the connected wallet. A lost attachment reply
+    // stops setup until the retained attachment reconciles.
+    await expect(heading("Registering your community")).toBeVisible();
+    const reconcilePosts = () =>
+      requests.filter((r) => r.path === "/api/web2/reconcile" && r.method === "POST").length;
+    const observed = reconcilePosts();
+    await expect.poll(reconcilePosts, { timeout: 15000 }).toBeGreaterThanOrEqual(observed + 2);
+    expect(f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
     f.loseAttachmentReply("before");
-    await page.reload();
-    await expect(heading("Turn on publishing")).toBeVisible();
+    await f.mine();
+    await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
+    expect(f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
     await expect(page.getByText("Approval 3 of 3", { exact: true })).toBeVisible();
 
     // Storage stays reachable from the step list after enrollment and

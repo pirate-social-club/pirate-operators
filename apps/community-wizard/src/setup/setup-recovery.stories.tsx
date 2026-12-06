@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { AddDomainPage, ApprovalPage, CodePage, ConnectDomainPage, NamePage, StoragePage } from "./setup-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
-import { apex, domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
+import { domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // One story per page of Paper's recovery row, in order.
 const meta = {
@@ -25,28 +25,28 @@ export const AddDomainInvalid: Story = {
 };
 export const ConnectDomainNotFound: Story = {
   name: "connect-domain-not-found",
-  render: () => <ConnectDomainPage apex={apex} domain={domain} notice="not-found" onBack={back} records={records} />,
+  render: () => <ConnectDomainPage domain={domain} notice="not-found" onBack={back} records={records} />,
 };
 export const ConnectDomainMismatch: Story = {
   name: "connect-domain-mismatch",
-  render: () => <ConnectDomainPage apex={apex} domain={domain} onBack={back} records={withError(0, "mismatch")} />,
+  render: () => <ConnectDomainPage domain={domain} onBack={back} records={withError(0, "mismatch")} />,
 };
 export const ConnectDomainCheckFailed: Story = {
   name: "connect-domain-check-failed",
   render: () => (
-    <ConnectDomainPage apex={apex} domain={domain} notice="check-failed" onBack={back} records={records} />
+    <ConnectDomainPage domain={domain} notice="check-failed" onBack={back} records={records} />
   ),
 };
 export const ConnectDomainValueChanged: Story = {
   name: "connect-domain-value-changed",
   render: () => (
-    <ConnectDomainPage apex={apex} domain={domain} onBack={back} records={withError(0, "changed", "p3Wn8sTe5Jd1")} />
+    <ConnectDomainPage domain={domain} onBack={back} records={withError(0, "changed", "p3Wn8sTe5Jd1")} />
   ),
 };
 export const ConnectDomainPointsElsewhere: Story = {
   name: "connect-domain-points-elsewhere",
   render: () => (
-    <ConnectDomainPage apex={apex} domain={domain} onBack={back} records={withError(1, "points-elsewhere")} />
+    <ConnectDomainPage domain={domain} onBack={back} records={withError(1, "points-elsewhere")} />
   ),
 };
 export const KeyRejected: Story = {
@@ -63,11 +63,11 @@ export const StorageSavedNotChecked: Story = {
 };
 export const ApprovalNotFinished: Story = {
   name: "approval-not-finished",
-  render: () => <ApprovalPage error="not-finished" kind="register" onBack={back} rows={registerRows} />,
+  render: () => <ApprovalPage error="not-finished" kind="register" rows={registerRows} />,
 };
 export const PopupBlocked: Story = {
   name: "popup-blocked",
-  render: () => <ApprovalPage error="popup-blocked" kind="register" onBack={back} rows={registerRows} />,
+  render: () => <ApprovalPage error="popup-blocked" kind="register" rows={registerRows} />,
 };
 export const WrongWallet: Story = {
   name: "wrong-wallet",
@@ -75,14 +75,13 @@ export const WrongWallet: Story = {
     <ApprovalPage
       error="wrong-wallet"
       kind="register"
-      onBack={back}
       rows={[...registerRows, { label: "Wallet", value: "0xfa17…14b1" }]}
     />
   ),
 };
 export const PublishApprovalExpired: Story = {
   name: "publish-approval-expired",
-  render: () => <ApprovalPage error="expired" kind="publish" onBack={back} rows={publishRows} />,
+  render: () => <ApprovalPage error="expired" kind="publish" rows={publishRows} />,
 };
 export const Stopped: Story = { name: "stopped", render: () => <StatusPage kind="stopped" /> };
 export const CodeWrong: Story = {
