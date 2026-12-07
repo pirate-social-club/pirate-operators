@@ -267,11 +267,12 @@ test("installed setup requires verified speech key, then paired operator connect
     );
     await checkLayout("telegram-cleanup-pending");
 
-    // Restore provider and click "Retry cleanup" -> clears cleanupPending and deletes bot 1 webhook.
+    // Restore provider and click "Retry cleanup" -> clears cleanupPending,
+    // deletes bot 1 webhook, and returns to the live page.
     f.telegram.deleteWebhookUnavailable = false;
     await page.getByRole("button", { name: "Retry cleanup", exact: true }).click();
-    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeEnabled();
+    await expect(heading("Your community is live")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
     expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
     expect(f.telegram.webhooks.has("9121969577")).toBe(false);
     expect(f.telegram.webhooks.has("9221969588")).toBe(true);
