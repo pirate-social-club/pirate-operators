@@ -57,8 +57,18 @@ export function decrypt(value: unknown, key: Buffer): string {
   }
 }
 
+export interface VeryEndpoints {
+  bridge: string;
+  verifier: string;
+}
+
 // Injection is for offline tests only. The CLI never accepts endpoint overrides.
-export function hostedProvider(fetcher: typeof fetch = fetch): Provider {
+export function hostedProvider(
+  fetcher: typeof fetch = fetch,
+  endpoints?: VeryEndpoints,
+): Provider {
+  const bridge = endpoints?.bridge ?? BRIDGE;
+  const verifier = endpoints?.verifier ?? VERIFIER;
   async function request(
     url: string,
     body?: unknown,
@@ -104,7 +114,7 @@ export function hostedProvider(fetcher: typeof fetch = fetch): Provider {
         idpQuery: JSON.stringify(queryFor(scope, binding, expiresAt)),
       };
       const result = await request(
-        `${BRIDGE}/sessions`,
+        `${bridge}/sessions`,
         encrypt(JSON.stringify(launch), key),
       );
       if (
@@ -116,7 +126,7 @@ export function hostedProvider(fetcher: typeof fetch = fetch): Provider {
     },
     async poll(session, key) {
       const result = await request(
-        `${BRIDGE}/session/${encodeURIComponent(session.id)}`,
+        `${bridge}/session/${encodeURIComponent(session.id)}`,
       );
       if (
         ["initialized", "pending", "received", "processing"].includes(
@@ -128,7 +138,7 @@ export function hostedProvider(fetcher: typeof fetch = fetch): Provider {
       return decrypt(result.response, key);
     },
     async verify(proof) {
-      const result = await request(VERIFIER, { proof });
+      const result = await request(verifier, { proof });
       if (result.status !== "valid") throw new Error("verifier_rejected");
     },
   };

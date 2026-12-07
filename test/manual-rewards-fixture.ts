@@ -39,21 +39,20 @@ export async function manualRewardsFixture(
   const profile = { ...rewardTestProfile, ...overrides };
   const runtime = await communityRuntime();
   try {
-    const sql = await readFile(
-      new URL(
-        "../apps/community-wizard/infra/migrations/0011_manual_rewards.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    await runtime.db.batch(
-      sql
-        .replace(/--[^\n]*/g, "")
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => runtime.db.prepare(s)),
-    );
+    for (const file of [
+      "../apps/community-wizard/infra/migrations/0011_manual_rewards.sql",
+      "../apps/community-wizard/infra/migrations/0024_reward_claim_expiry.sql",
+    ]) {
+      const sql = await readFile(new URL(file, import.meta.url), "utf8");
+      await runtime.db.batch(
+        sql
+          .replace(/--[^\n]*/g, "")
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => runtime.db.prepare(s)),
+      );
+    }
     const principals = [
       { accountId: "learner_01", wallet: `0x${"55".repeat(20)}` },
       { accountId: "learner_02", wallet: `0x${"66".repeat(20)}` },

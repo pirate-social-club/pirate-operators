@@ -23,6 +23,7 @@ import { publishedStateRepairHash } from "./published-state.ts";
 import {
   MANAGED_OWNER_PUBLISHING_MIGRATION,
   OWNER_PUBLISHING_MIGRATION,
+  REWARD_CLAIM_EXPIRY_MIGRATION,
 } from "./package-migrations.ts";
 
 /** Shared account profile schema; this is not an optional publishing right. */
@@ -211,17 +212,24 @@ export function assertPublishingApplicationUpgrade(
   const before = migrations(previous),
     after = migrations(next),
     core = (names: string[]) =>
-      names.filter((m) => m !== COMMUNITY_PROFILE_MIGRATION),
+      names.filter(
+        (m) =>
+          m !== COMMUNITY_PROFILE_MIGRATION &&
+          m !== REWARD_CLAIM_EXPIRY_MIGRATION,
+      ),
     beforeCore = core(before),
     afterCore = core(after);
   // Alchemy detects applied records by name/hash, not by ordinal prefix.
-  // Only this exact shared schema may be inserted alongside the owner step;
-  // every existing migration, including profile19, must remain in order.
+  // Only these exact shared/rewards migrations may be inserted alongside the
+  // owner step; every existing migration, including profile19 and expiry24,
+  // must remain in order.
   insist(
     canonical(before) === canonical([...before].sort()) &&
       canonical(after) === canonical([...after].sort()) &&
       (!before.includes(COMMUNITY_PROFILE_MIGRATION) ||
-        after.includes(COMMUNITY_PROFILE_MIGRATION)),
+        after.includes(COMMUNITY_PROFILE_MIGRATION)) &&
+      (!before.includes(REWARD_CLAIM_EXPIRY_MIGRATION) ||
+        after.includes(REWARD_CLAIM_EXPIRY_MIGRATION)),
     "owner_publishing_migrations_changed",
     409,
   );
