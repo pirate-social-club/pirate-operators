@@ -85,6 +85,12 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     const recorded=await readPrivateJSON<{id:string;key:string}>(join(config.resourceDirectory,evidenceId(spec.key)+".json"));
     assert(recorded.id===row.Id && recorded.key===spec.key,"original_resource_binding_changed");return row;
   }
+  async function inspectStateRootWriters(signal:AbortSignal) {
+    const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    return rows
+      .filter(row=>row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r))))
+      .map(row=>({id:String(row.Id),name:String(row.Name)}));
+  }
   async function inspect(signal:AbortSignal) {
     const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     for(const row of rows) {
@@ -98,7 +104,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return {fingerprint,resources,platform:platform(),architecture:arch()};
   }
   return {
-    config,command,inspect,
+    config,command,inspect,inspectStateRootWriters,
     async inspectHost(signal:AbortSignal) {
       const result=await inspect(signal),operatingSystem=await readFile("/etc/os-release","utf8"),engine=await daemon(signal);
       // Distribution branding is evidence, not an application capability. The

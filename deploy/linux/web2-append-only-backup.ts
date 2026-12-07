@@ -711,6 +711,163 @@ export async function collectObjectStorageInventory(
  * trial-restore the backup into a SEPARATE temporary directory to verify
  * per-file SQLite integrity and application-DB consistency BEFORE advancing
  * past backed_up. */
+export async function cleanupStaleBackupStagingDirectories(
+  rootDir: string,
+  namePrefix?: string,
+): Promise<string[]> {
+  let entries;
+  try {
+    await privateDirectory(rootDir);
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw err;
+  }
+  const removed: string[] = [];
+  for (const entry of entries) {
+    const matchesStaging = namePrefix
+      ? entry.name.startsWith(`.staging-${namePrefix}-`) ||
+        entry.name.startsWith(`.trial-restore-${namePrefix}-`)
+      : entry.name.startsWith(".staging-") ||
+        entry.name.startsWith(".trial-restore-");
+    if (!matchesStaging) continue;
+    const full = join(rootDir, entry.name);
+    const st = await lstat(full);
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    await rm(full, { recursive: true, force: true });
+    removed.push(entry.name);
+  }
+  if (removed.length > 0) {
+    await syncDirectory(rootDir);
+  }
+  return removed.sort();
+}
+
+export interface QueueRestoreCompatibilityReport {
+  compatible: boolean;
+  sqliteFilesChecked: number;
+  pendingMessages: number;
+  deadMessages: number;
+}
+
+/** Inspect stateRoots.jobs BEFORE restore mutates DB or control files.
+ * Restore rewinds only stateRoots.database and never rewinds Durable Object
+ * queue roots; therefore restore is allowed only when stateRoots.jobs contains
+ * zero pending/dead cross-generation queue entries (idle or empty queue) and
+ * refuses fail-closed when pending/dead or unrecognized queue state exists. */
+export async function inspectQueueStateForRestore(
+  jobsRoot: string,
+): Promise<QueueRestoreCompatibilityReport> {
+  let relFiles: string[];
+  try {
+    relFiles = await collectRegularFilesSorted(jobsRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return {
+        compatible: true,
+        sqliteFilesChecked: 0,
+        pendingMessages: 0,
+        deadMessages: 0,
+      };
+    }
+    throw err;
+  }
+  const sqliteFiles = relFiles.filter(isSqliteMainFile);
+  let pendingMessages = 0;
+  let deadMessages = 0;
+  for (const relPath of sqliteFiles) {
+    const full = join(jobsRoot, relPath);
+    const db = new DatabaseSync(full, { readOnly: true });
+    try {
+      const integrity = db.prepare("PRAGMA integrity_check").all() as Array<{
+        integrity_check: string;
+      }>;
+      insist(
+        integrity.length === 1 && integrity[0]?.integrity_check === "ok",
+        "web2_restore_queue_state_incompatible",
+        409,
+      );
+      const tables = (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      if (tables.length === 0) continue;
+      // Standard workerd / Miniflare Durable Object SQLite tables (_cf_KV, _cf_METADATA, etc.)
+      if (tables.includes("_cf_KV")) {
+        const kvRows = db
+          .prepare("SELECT key, value FROM _cf_KV")
+          .all() as Array<{ key: string; value: Uint8Array | string | null }>;
+        for (const row of kvRows) {
+          const k = String(row.key);
+          if (k === "identity") continue;
+          if (k === "stats") {
+            let parsed: { pending?: number; dead?: number } | null = null;
+            try {
+              const rawText =
+                typeof row.value === "string"
+                  ? row.value
+                  : row.value instanceof Uint8Array
+                    ? new TextDecoder("utf-8", { fatal: false }).decode(row.value)
+                    : "";
+              if (rawText.trim().startsWith("{")) {
+                parsed = JSON.parse(rawText) as {
+                  pending?: number;
+                  dead?: number;
+                };
+              }
+            } catch {
+              parsed = null;
+            }
+            if (parsed) {
+              const p = Number(parsed.pending ?? 0);
+              const d = Number(parsed.dead ?? 0);
+              if (p > 0 || d > 0) {
+                pendingMessages += p;
+                deadMessages += d;
+                insist(false, "web2_restore_queue_state_incompatible", 409);
+              }
+            }
+            continue;
+          }
+          if (
+            k.startsWith("t:") ||
+            k.startsWith("m:") ||
+            k.startsWith("d:") ||
+            k.startsWith("dead:")
+          ) {
+            pendingMessages++;
+            insist(false, "web2_restore_queue_state_incompatible", 409);
+          }
+        }
+        continue;
+      }
+      // Unrecognized custom queue schema: fail closed if any table contains rows.
+      for (const table of tables) {
+        const safeName = `"${table.replace(/"/g, '""')}"`;
+        const row = db
+          .prepare(`SELECT COUNT(*) AS c FROM ${safeName}`)
+          .get() as { c: number };
+        insist(
+          Number(row.c) === 0,
+          "web2_restore_queue_state_incompatible",
+          409,
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return {
+    compatible: true,
+    sqliteFilesChecked: sqliteFiles.length,
+    pendingMessages,
+    deadMessages,
+  };
+}
+
 export async function createAndVerifyPreMigrationBackup(options: {
   backupsRoot: string;
   backupDirName: string;
@@ -743,6 +900,10 @@ export async function createAndVerifyPreMigrationBackup(options: {
   manifest: Web2PreMigrationBackupManifest;
 }> {
   await ensurePrivateDir(options.backupsRoot);
+  await cleanupStaleBackupStagingDirectories(
+    options.backupsRoot,
+    options.backupDirName,
+  );
   const backupDir = join(options.backupsRoot, options.backupDirName);
   const stagingDir = join(
     options.backupsRoot,
@@ -1145,6 +1306,11 @@ export async function preserveSuccessorStateForRestore(options: {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
   }
 
+  await ensurePrivateDir(options.preservedRoot);
+  await cleanupStaleBackupStagingDirectories(
+    options.preservedRoot,
+    options.restoreId,
+  );
   const stagingDir = join(
     options.preservedRoot,
     `.staging-${options.restoreId}-${randomBytes(6).toString("hex")}`,

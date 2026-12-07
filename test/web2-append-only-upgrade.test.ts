@@ -17,6 +17,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   chmod,
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -35,7 +36,9 @@ import {
   validateAppendOnlyMigrationTransition,
 } from "../deploy/linux/web2-append-only-migrations.ts";
 import {
+  cleanupStaleBackupStagingDirectories,
   createAndVerifyPreMigrationBackup,
+  inspectQueueStateForRestore,
   verifyAppendOnlySchemaEquivalence,
   verifyPreMigrationBackupArchive,
   type MigrationPlanDocument,
@@ -684,8 +687,50 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
         .run();
       const walStat = await lstat(appDbPath + "-wal");
       assert(walStat.size > 0, "expected non-empty active WAL file");
-    } finally {
+
+      // Capture a true crash image WHILE the writer connection is still open so
+      // WAL-only rows remain uncheckpointed in -wal (not yet in the main file!).
+      const liveMainPath = join(workDir, "live-main-only.sqlite");
+      await copyFile(appDbPath, liveMainPath);
+      const mainOnlyDb = new DatabaseSync(liveMainPath, { readOnly: true });
+      try {
+        const mainOnlyAccounts = (
+          mainOnlyDb.prepare("SELECT count(*) AS c FROM community_accounts").get() as {
+            c: number;
+          }
+        ).c;
+        assert.equal(
+          mainOnlyAccounts,
+          0,
+          "WAL-only rows must not exist in main file before checkpoint",
+        );
+      } finally {
+        mainOnlyDb.close();
+      }
+      const crashCopyDir = join(workDir, "crash-db-copy");
+      await mkdir(crashCopyDir, { recursive: true, mode: 0o700 });
+      await copyFile(appDbPath, join(crashCopyDir, "app-d1.sqlite"));
+      await copyFile(appDbPath + "-wal", join(crashCopyDir, "app-d1.sqlite-wal"));
+      try {
+        await copyFile(appDbPath + "-shm", join(crashCopyDir, "app-d1.sqlite-shm"));
+      } catch {
+        /* shm is optional on crash image */
+      }
       appDb.close();
+      // Replace dbRoot/app-d1.sqlite* with the exact uncheckpointed crash image!
+      await rm(appDbPath + "-wal", { force: true });
+      await rm(appDbPath + "-shm", { force: true });
+      await copyFile(join(crashCopyDir, "app-d1.sqlite"), appDbPath);
+      await copyFile(join(crashCopyDir, "app-d1.sqlite-wal"), appDbPath + "-wal");
+      const crashWalStat = await lstat(appDbPath + "-wal");
+      assert(crashWalStat.size > 0, "crash image must retain active -wal frames");
+    } catch (err) {
+      try {
+        appDb.close();
+      } catch {
+        /* already closed */
+      }
+      throw err;
     }
 
     const auxDb = new DatabaseSync(auxDbPath);
@@ -937,6 +982,85 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
       /web2_restore_pre_upgrade_object_missing_or_changed/,
     );
     await writeFile(blobPath, savedBlob);
+
+    // Stale staging directory cleanup removes .staging-* / .trial-restore-* while preserving completed backups.
+    const staleStage = join(backupsRoot, ".staging-wal-inst-1-gen1-to-gen2-deadbeef");
+    const staleTrial = join(backupsRoot, ".trial-restore-wal-inst-1-gen1-to-gen2-cafebabe");
+    await mkdir(staleStage, { recursive: true, mode: 0o700 });
+    await mkdir(staleTrial, { recursive: true, mode: 0o700 });
+    const removed = await cleanupStaleBackupStagingDirectories(
+      backupsRoot,
+      "wal-inst-1-gen1-to-gen2",
+    );
+    assert.deepEqual(removed, [
+      ".staging-wal-inst-1-gen1-to-gen2-deadbeef",
+      ".trial-restore-wal-inst-1-gen1-to-gen2-cafebabe",
+    ]);
+    await lstat(created.manifestPath);
+
+    // Cross-generation queue state compatibility check (stateRoots.jobs):
+    const jobsRoot = join(workDir, "state/jobs");
+    await mkdir(jobsRoot, { recursive: true, mode: 0o700 });
+    const queueDbPath = join(jobsRoot, "queue.sqlite");
+    const qDb = new DatabaseSync(queueDbPath);
+    try {
+      qDb.exec("CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB);");
+      qDb
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("identity", JSON.stringify({ version: 1, scope: durableScope }));
+      qDb
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run(
+          "stats",
+          JSON.stringify({ pending: 0, dead: 0, bytes: 0, pendingBytes: 0 }),
+        );
+    } finally {
+      qDb.close();
+    }
+    const idleReport = await inspectQueueStateForRestore(jobsRoot);
+    assert.equal(idleReport.compatible, true);
+    assert.equal(idleReport.sqliteFilesChecked, 1);
+    assert.equal(idleReport.pendingMessages, 0);
+
+    // Enqueue a cross-generation Dance job -> restore must refuse before mutation!
+    const qDb2 = new DatabaseSync(queueDbPath);
+    try {
+      qDb2
+        .prepare("UPDATE _cf_KV SET value=? WHERE key='stats'")
+        .run(
+          JSON.stringify({ pending: 1, dead: 0, bytes: 64, pendingBytes: 64 }),
+        );
+      qDb2
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("t:0000001796600000:dance-job-1", "dance-job-1");
+      qDb2
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run(
+          "m:dance-job-1",
+          JSON.stringify({ kind: "community-media/1", captureId: "cap-1" }),
+        );
+    } finally {
+      qDb2.close();
+    }
+    await assert.rejects(
+      () => inspectQueueStateForRestore(jobsRoot),
+      /web2_restore_queue_state_incompatible/,
+    );
+
+    // Unrecognized non-empty SQLite schema in jobsRoot also fails closed.
+    const unknownJobsRoot = join(workDir, "state/jobs-unknown");
+    await mkdir(unknownJobsRoot, { recursive: true, mode: 0o700 });
+    const uDb = new DatabaseSync(join(unknownJobsRoot, "custom.sqlite"));
+    try {
+      uDb.exec("CREATE TABLE custom_jobs(id TEXT PRIMARY KEY);");
+      uDb.exec("INSERT INTO custom_jobs VALUES('j1');");
+    } finally {
+      uDb.close();
+    }
+    await assert.rejects(
+      () => inspectQueueStateForRestore(unknownJobsRoot),
+      /web2_restore_queue_state_incompatible/,
+    );
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

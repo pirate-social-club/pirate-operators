@@ -59,6 +59,7 @@ import {
   CONTAINER_STOP_BUDGET_MS,
   createLocalController,
 } from "./local-target-controller.ts";
+import { createMaintenanceGuard } from "./maintenance-guard.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
   selectWeb2PrivateDance,
@@ -70,7 +71,9 @@ import {
   type MigrationPlanEntry,
 } from "./web2-append-only-migrations.ts";
 import {
+  cleanupStaleBackupStagingDirectories,
   createAndVerifyPreMigrationBackup,
+  inspectQueueStateForRestore,
   preserveSuccessorStateForRestore,
   swapDatabaseDirectoryAtomically,
   verifyAppendOnlySchemaEquivalence,
@@ -3201,6 +3204,9 @@ export async function rollbackStoppedWeb2Upgrade(
   }
 
   // Only remove transient staging/backup files and journal (LAST) AFTER the prior container is confirmed running.
+  await cleanupStaleBackupStagingDirectories(
+    join(priorPolicy.target.maintenanceDirectory, "backups"),
+  );
   await cleanupStagingFiles(planDirectory, [
     stagedPath,
     stagedBoundPath,
@@ -4204,6 +4210,128 @@ export async function restoreWeb2PreMigrationBackup(
     priorPolicy.origin,
   );
 
+  // Require and authenticate exact successor custody BEFORE any restore
+  // mutation whenever the backup or durable upgrade state names a successor
+  // generation. A missing or mismatched successorPolicy MUST fail closed with
+  // zero changes to DB, control files, restore journal, or containers.
+  const upgradeRecord = await optionalWeb2Record<Web2NativeUpgrade>(upgradePath);
+  const successorExpected =
+    verifiedBackup.manifest.targetGeneration >
+      verifiedBackup.manifest.previousGeneration ||
+    upgradeCompleted !== null ||
+    upgradeJournal !== null ||
+    upgradeRecord !== null;
+  if (successorExpected) {
+    insist(
+      inputs.successorPolicy !== undefined && successorPolicy !== undefined,
+      "web2_restore_successor_policy_required",
+      409,
+    );
+    const successorPolicyDigest = canonicalDigest(inputs.successorPolicy);
+    insist(
+      successorPolicyDigest === verifiedBackup.manifest.successorPolicyDigest &&
+        successorPolicy.installationId === priorPolicy.installationId &&
+        successorPolicy.graph.durableScope === priorPolicy.graph.durableScope &&
+        successorPolicy.generation === verifiedBackup.manifest.targetGeneration,
+      "web2_restore_successor_policy_mismatch",
+      409,
+    );
+  }
+
+  // Inspect ALL writers of stateRoots and verify cross-generation queue
+  // compatibility BEFORE writing web2-restore-journal.json or mutating any
+  // file, database, or container, and revalidate at swap and start boundaries.
+  const priorContainerNames = new Set(
+    priorPolicy.target.containers.map((c) => "/" + c.name),
+  );
+  const successorContainerNames = new Set(
+    (successorPolicy?.target.containers ?? []).map((c) => "/" + c.name),
+  );
+  const assertRestoreWriters = async (
+    boundary: "preflight" | "before_swap" | "before_start",
+  ) => {
+    const priorController = await createLocalController(
+      priorPolicy.target,
+      lease,
+    );
+    try {
+      const writers = await priorController.inspectStateRootWriters(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      for (const writer of writers) {
+        const allowed =
+          priorContainerNames.has(writer.name) ||
+          (boundary !== "before_start" &&
+            successorContainerNames.has(writer.name));
+        insist(allowed, "unregistered_state_writer", 409);
+      }
+      const priorStates = await priorController.inspectRollbackSafety(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      if (boundary === "before_swap") {
+        insist(
+          priorStates.every((r) => r.actual?.State.Running !== true),
+          "web2_restore_writer_still_running",
+          409,
+        );
+      }
+    } finally {
+      await priorController.dispose();
+    }
+    if (successorPolicy) {
+      const succController = await createLocalController(
+        successorPolicy.target,
+        lease,
+      );
+      try {
+        const succWriters = await succController.inspectStateRootWriters(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        for (const writer of succWriters) {
+          const allowed =
+            priorContainerNames.has(writer.name) ||
+            (boundary !== "before_start" &&
+              successorContainerNames.has(writer.name));
+          insist(allowed, "unregistered_state_writer", 409);
+        }
+        const succStates = await succController.inspectRollbackSafety(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        if (boundary === "before_swap") {
+          insist(
+            succStates.every((r) => r.actual?.State.Running !== true),
+            "web2_restore_writer_still_running",
+            409,
+          );
+        }
+        if (boundary === "before_start") {
+          insist(
+            succStates.every((r) => r.actual === null),
+            "web2_restore_successor_still_present",
+            409,
+          );
+        }
+      } finally {
+        await succController.dispose();
+      }
+    }
+  };
+
+  if (
+    !restoreJournal ||
+    RESTORE_PHASE_ORDER[restoreJournal.phase] <
+      RESTORE_PHASE_ORDER.removing_successor
+  ) {
+    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+  }
+  await assertRestoreWriters(
+    restoreJournal &&
+      RESTORE_PHASE_ORDER[restoreJournal.phase] >=
+        RESTORE_PHASE_ORDER.starting_predecessor
+      ? "before_start"
+      : "preflight",
+  );
+
   if (restoreJournal) {
     insist(
       restoreJournal.schema === "pirate.web2-pre-migration-restore-journal/1" &&
@@ -4267,18 +4395,30 @@ export async function restoreWeb2PreMigrationBackup(
     }
   };
 
-  // Phase 1: stop any running successor (or prior) container under maintenance guard.
-  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
-    await checkLive();
-    if (restoreJournal.phase !== "stopping_successor") {
-      await advanceRestore("stopping_successor");
-    } else {
+  const maintenanceGuard = await createMaintenanceGuard(
+    priorPolicy.target.maintenanceDirectory,
+    lease,
+  );
+  let maintenanceGuardEntered = false;
+  const ensureRestoreStopFenceHeld = async () => {
+    if (!maintenanceGuardEntered) {
       await reclaimMaintenanceGuardForRetry(
         priorPolicy.target.maintenanceDirectory,
         lease,
       );
+      await maintenanceGuard.enterMaintenance();
+      maintenanceGuardEntered = true;
     }
-    let stoppedSuccessor = false;
+    await maintenanceGuard.assertMaintenanceHeld();
+  };
+
+  // Phase 1: enter persistent stop fence and stop any running successor (or prior) container.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
+    await checkLive();
+    if (restoreJournal.phase !== "stopping_successor") {
+      await advanceRestore("stopping_successor");
+    }
+    await ensureRestoreStopFenceHeld();
     if (successorPolicy) {
       const succController = await createLocalController(
         successorPolicy.target,
@@ -4288,18 +4428,17 @@ export async function restoreWeb2PreMigrationBackup(
         const safeInspect = await succController.inspectRollbackSafety(
           signal ?? AbortSignal.timeout(45_000),
         );
-        if (safeInspect.some((r) => r.actual !== null)) {
+        if (safeInspect.some((r) => r.actual?.State.Running === true)) {
           await succController.stop(
             signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
             checkLive,
           );
-          stoppedSuccessor = true;
         }
       } finally {
         await succController.dispose();
       }
     }
-    if (!stoppedSuccessor) {
+    {
       const priorController = await createLocalController(
         priorPolicy.target,
         lease,
@@ -4318,6 +4457,8 @@ export async function restoreWeb2PreMigrationBackup(
         await priorController.dispose();
       }
     }
+    await assertRestoreWriters("before_swap");
+    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
     await advanceRestore("preserving_successor");
   }
 
@@ -4325,6 +4466,9 @@ export async function restoreWeb2PreMigrationBackup(
   // object-storage diff BEFORE replacing stateRoots.database.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.swapping_database) {
     await checkLive();
+    await ensureRestoreStopFenceHeld();
+    await assertRestoreWriters("before_swap");
+    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
     const controlFilesToSnapshot: Array<{ label: string; path: string }> = [
       { label: "host-admission", path: priorPolicy.currentAdmissionFile },
       { label: "web2-launch", path: launchPath },
@@ -4369,9 +4513,13 @@ export async function restoreWeb2PreMigrationBackup(
     });
   }
 
-  // Phase 3: atomically swap stateRoots.database from verified backup.
+  // Phase 3: revalidate stop fence, state-root writers, and queue state, then
+  // atomically swap stateRoots.database from verified backup.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.removing_successor) {
     await checkLive();
+    await ensureRestoreStopFenceHeld();
+    await assertRestoreWriters("before_swap");
+    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
     await swapDatabaseDirectoryAtomically({
       backupDir: verifiedBackup.backupDir,
       manifest: verifiedBackup.manifest,
@@ -4385,6 +4533,8 @@ export async function restoreWeb2PreMigrationBackup(
   // Phase 4: remove stopped successor container if present.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.restoring_control_files) {
     await checkLive();
+    await ensureRestoreStopFenceHeld();
+    await assertRestoreWriters("before_swap");
     if (successorPolicy) {
       const succController = await createLocalController(
         successorPolicy.target,
@@ -4411,6 +4561,8 @@ export async function restoreWeb2PreMigrationBackup(
   // files bottom-up while RETAINING recovery/upgrade records until readback passes!
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.starting_predecessor) {
     await checkLive();
+    await ensureRestoreStopFenceHeld();
+    await assertRestoreWriters("before_start");
     const restoreOrder: Array<PreservedControlFileRecord["key"]> = [
       "hostAdmission",
       "web2Launch",
@@ -4458,9 +4610,19 @@ export async function restoreWeb2PreMigrationBackup(
     await advanceRestore("starting_predecessor");
   }
 
-  // Phase 6: release maintenance guard and recreate/start prior gen-1 container.
+  // Phase 6: revalidate writer exclusion, stop fence, and restored control
+  // files, then release maintenance guard and recreate/start prior gen-1 container.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
     await checkLive();
+    await assertRestoreWriters("before_start");
+    for (const ctrl of verifiedBackup.manifest.preservedControlFiles) {
+      const onDisk = await readFile(ctrl.originalPath);
+      insist(
+        onDisk.byteLength === ctrl.size && hash(onDisk) === ctrl.sha256,
+        "web2_restore_control_file_verify_failed",
+        409,
+      );
+    }
     await releaseMaintenanceGuard(
       priorPolicy.target.maintenanceDirectory,
       signal ?? AbortSignal.timeout(15_000),

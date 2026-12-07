@@ -6511,7 +6511,114 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     /ENOENT/,
   );
 
-  // --- Part A: Interrupt append-only upgrade at backed_up, inspect status, and roll back cleanly ---
+  // --- Part A0: Interrupt append-only upgrade DURING backing_up leaving a stale
+  //     .staging-* directory -> rollback cleans stale staging and restarts untouched gen-1;
+  //     then interrupt DURING backing_up again and prove forward retry cleans stale staging! ---
+  const backupsDir = join(f.dirs.maintenance, "backups");
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(
+        () =>
+          executeWeb2StatePreservingUpgrade({
+            lease: ctrl.lease,
+            trust: f.trust,
+            chain: f.chain,
+            now: Date.now,
+            priorPolicy: f.priorPolicy,
+            successorBootstrap: f.gen2Bootstrap,
+            successorPolicy: f.successorPolicy,
+            controllerApproval: f.gen2Approval,
+            serviceConfigurationFile: serviceConfigPath,
+            readback: {
+              sessionCookieFile,
+              expectedSessionAuthorId: f.gen1Session.authorId,
+              expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+              timeoutMs: 25_000,
+            },
+            onPhasePersisted: async (phase) => {
+              if (phase === "backing_up") {
+                await mkdir(join(backupsDir, ".staging-killed-backing-up-1"), {
+                  recursive: true,
+                  mode: 0o700,
+                });
+                throw new Error("injected_crash_during_backing_up");
+              }
+            },
+            signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+            signApplicationRelease: async (body) =>
+              signRecord(body, f.trust, f.signingKey),
+            signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
+            signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+          }),
+        /injected_crash_during_backing_up/,
+      );
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+  await lstat(join(backupsDir, ".staging-killed-backing-up-1"));
+  const rbFromBackingUp = await runOperatorCli(appendCliPath, "rollback");
+  assert.equal(rbFromBackingUp.exitCode, 0, rbFromBackingUp.stderr);
+  assert.equal(JSON.parse(rbFromBackingUp.stdout.trim()).rolledBack, true);
+  await assert.rejects(
+    () => lstat(join(backupsDir, ".staging-killed-backing-up-1")),
+    /ENOENT/,
+  );
+
+  // Interrupt during backing_up again leaving a stale .staging-* dir matching the backup name,
+  // then advance via forward retry to backed_up and verify stale staging was cleaned!
+  let staleForwardStagingDir = "";
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(
+        () =>
+          executeWeb2StatePreservingUpgrade({
+            lease: ctrl.lease,
+            trust: f.trust,
+            chain: f.chain,
+            now: Date.now,
+            priorPolicy: f.priorPolicy,
+            successorBootstrap: f.gen2Bootstrap,
+            successorPolicy: f.successorPolicy,
+            controllerApproval: f.gen2Approval,
+            serviceConfigurationFile: serviceConfigPath,
+            readback: {
+              sessionCookieFile,
+              expectedSessionAuthorId: f.gen1Session.authorId,
+              expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+              timeoutMs: 25_000,
+            },
+            onPhasePersisted: async (phase, j) => {
+              if (phase === "backing_up") {
+                const dirName = `${f.installationId}-gen1-to-gen2-${j.upgradeDigest!.slice(0, 16)}`;
+                staleForwardStagingDir = join(
+                  backupsDir,
+                  `.staging-${dirName}-crashed`,
+                );
+                await mkdir(staleForwardStagingDir, {
+                  recursive: true,
+                  mode: 0o700,
+                });
+                throw new Error("injected_crash_during_backing_up_forward");
+              }
+            },
+            signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+            signApplicationRelease: async (body) =>
+              signRecord(body, f.trust, f.signingKey),
+            signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
+            signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+          }),
+        /injected_crash_during_backing_up_forward/,
+      );
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+  await lstat(staleForwardStagingDir);
+
+  // --- Part A: Forward retry from backing_up cleans stale staging, reaches backed_up, and rolls back cleanly ---
   {
     const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
     try {
@@ -6550,6 +6657,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       await ctrl.closeControl();
     }
   }
+  await assert.rejects(() => lstat(staleForwardStagingDir), /ENOENT/);
   const statusAtBackedUp = await inspectWeb2UpgradeStatus({
     trust: f.trust,
     priorPolicy: f.priorPolicy,
@@ -6686,13 +6794,193 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     }
   }
 
-  // --- Part D: Mismatched backup digest refused before any restore mutation ---
+  // --- Part D: Pre-mutation restore refusals (ZERO effects on DB, control files, journal, containers!) ---
+  const verifyGen2UntouchedAfterRefusedRestore = async () => {
+    // No restore journal written!
+    await assert.rejects(
+      () => lstat(join(f.dirs.plan, "web2-restore-journal.json")),
+      /ENOENT/,
+    );
+    // Boot entry still selects gen-2!
+    const stillBootGen2 = await resolveWeb2ServiceBootCommand(serviceConfigPath);
+    assert.equal(stillBootGen2.releaseRoot, f.dirs.gen2Release);
+    // gen-2 container is STILL running!
+    const dState = await f.docker.readState();
+    const g2Container = Object.values(dState.containers).find(
+      (c) => c.Name === "/" + f.successorPolicy.body.target.containers[0]!.name,
+    );
+    assert(g2Container?.State.Running === true, "gen-2 must remain running after refused restore");
+    // Live DB STILL has 21 migrations and Dance revision 2!
+    const backupManifest = await readPrivateJSON<{
+      applicationDatabaseRelPath: string;
+    }>(completedReceipt.backupManifestPath!);
+    const checkSql = new DatabaseSync(
+      join(f.dirs.database, backupManifest.applicationDatabaseRelPath),
+      { readOnly: true },
+    );
+    try {
+      const migCount = (
+        checkSql
+          .prepare("SELECT count(*) AS c FROM _pirate_linux_migrations")
+          .get() as { c: number }
+      ).c;
+      assert.equal(migCount, 21);
+      const rev = (
+        checkSql
+          .prepare("SELECT revision FROM dance_host_context WHERE community_id=?")
+          .get(f.input.config.communityId) as { revision: number }
+      ).revision;
+      assert.equal(rev, 2);
+    } finally {
+      checkSql.close();
+    }
+  };
+
+  // D1: Mismatched backup digest refused before any restore mutation.
   const badDigestRes = await runOperatorCli(appendCliPath, "restore-backup", [
     "--expected-manifest-sha256",
     "0".repeat(64),
   ]);
   assert.notEqual(badDigestRes.exitCode, 0);
   assert.match(badDigestRes.stderr, /web2_restore_backup_binding_mismatch/);
+  await verifyGen2UntouchedAfterRefusedRestore();
+
+  // D2 (A2 regression): Omitting successorPolicy while gen-2 is running MUST
+  // refuse pre-mutation with ZERO effects on DB, control files, journal, or gen-2!
+  const restoreWithoutSuccessorPath = join(f.root, "restore-no-successor-cli.json");
+  {
+    const baseCfg = JSON.parse(await readFile(appendCliPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    delete baseCfg.successorPolicy;
+    await writeFile(
+      restoreWithoutSuccessorPath,
+      JSON.stringify(baseCfg, null, 2) + "\n",
+      { mode: 0o600 },
+    );
+  }
+  const missingSuccRes = await runOperatorCli(
+    restoreWithoutSuccessorPath,
+    "restore-backup",
+  );
+  assert.notEqual(missingSuccRes.exitCode, 0);
+  assert.match(missingSuccRes.stderr, /web2_restore_successor_policy_required/);
+  await verifyGen2UntouchedAfterRefusedRestore();
+
+  // D3: Wrong/mismatched successorPolicy refused with ZERO effects!
+  const restoreWrongSuccessorPath = join(f.root, "restore-wrong-successor-cli.json");
+  {
+    const baseCfg = JSON.parse(await readFile(appendCliPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    baseCfg.successorPolicy = f.priorPolicy;
+    await writeFile(
+      restoreWrongSuccessorPath,
+      JSON.stringify(baseCfg, null, 2) + "\n",
+      { mode: 0o600 },
+    );
+  }
+  const wrongSuccRes = await runOperatorCli(
+    restoreWrongSuccessorPath,
+    "restore-backup",
+  );
+  assert.notEqual(wrongSuccRes.exitCode, 0);
+  assert.match(wrongSuccRes.stderr, /web2_restore_successor_policy_mismatch/);
+  await verifyGen2UntouchedAfterRefusedRestore();
+
+  // D4: Unknown/unregistered container mounting stateRoots.database RW refused with ZERO effects!
+  const rogueContainerId = "e".repeat(64);
+  {
+    const dState = await f.docker.readState();
+    dState.containers.push({
+      Id: rogueContainerId,
+      Name: "/rogue-unknown-writer",
+      Image: "sha256:" + "9".repeat(64),
+      Config: {
+        Image: "sha256:" + "9".repeat(64),
+        Entrypoint: ["/bin/true"],
+        Cmd: [],
+        User: "1000:1000",
+        Hostname: "rogue-unknown-writer",
+        Labels: {},
+      },
+      HostConfig: {
+        Privileged: false,
+        ReadonlyRootfs: true,
+        PidMode: "",
+        RestartPolicy: { Name: "no" },
+        CapDrop: ["ALL"],
+        NetworkMode: "none",
+      },
+      Mounts: [
+        {
+          Source: f.dirs.database,
+          Destination: "/var/lib/pirate/database",
+          RW: true,
+        },
+      ],
+      State: {
+        Status: "running",
+        Running: true,
+        Pid: 0,
+        ExitCode: 0,
+        StartedAt: new Date().toISOString(),
+        FinishedAt: "0001-01-01T00:00:00Z",
+      },
+    } as unknown as StubContainerRecord);
+    await f.docker.writeState(dState);
+  }
+  try {
+    const rogueRes = await runOperatorCli(appendCliPath, "restore-backup");
+    assert.notEqual(rogueRes.exitCode, 0);
+    assert.match(rogueRes.stderr, /unregistered_state_writer/);
+    await verifyGen2UntouchedAfterRefusedRestore();
+  } finally {
+    const dState = await f.docker.readState();
+    dState.containers = dState.containers.filter(
+      (c) => c.Id !== rogueContainerId,
+    );
+    await f.docker.writeState(dState);
+  }
+
+  // D5: Non-empty cross-generation stateRoots.jobs refuses with ZERO effects;
+  //     idle/empty PersistentQueue state is accepted!
+  const jobsQueueSqlite = join(f.dirs.jobs, "queue.sqlite");
+  {
+    const qSql = new DatabaseSync(jobsQueueSqlite);
+    try {
+      qSql.exec("CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB);");
+      qSql
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("identity", JSON.stringify({ version: 1, scope: f.durableScope }));
+      qSql
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("stats", JSON.stringify({ pending: 1, dead: 0, bytes: 64, pendingBytes: 64 }));
+      qSql
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("t:0000001796600000:dance-job-1", "dance-job-1");
+    } finally {
+      qSql.close();
+    }
+  }
+  const dirtyQueueRes = await runOperatorCli(appendCliPath, "restore-backup");
+  assert.notEqual(dirtyQueueRes.exitCode, 0);
+  assert.match(dirtyQueueRes.stderr, /web2_restore_queue_state_incompatible/);
+  await verifyGen2UntouchedAfterRefusedRestore();
+  // Drain queue to idle state (pending: 0, dead: 0) so supported restore proceeds cleanly.
+  {
+    const qSql = new DatabaseSync(jobsQueueSqlite);
+    try {
+      qSql.prepare("DELETE FROM _cf_KV WHERE key LIKE 't:%'").run();
+      qSql
+        .prepare("UPDATE _cf_KV SET value=? WHERE key='stats'")
+        .run(JSON.stringify({ pending: 0, dead: 0, bytes: 0, pendingBytes: 0 }));
+    } finally {
+      qSql.close();
+    }
+  }
 
   // --- Part E: Interrupted restore across EVERY critical restore journal boundary ---
   const runInterruptedRestore = async (opts: {
