@@ -4,10 +4,10 @@ import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.t
 
 // The packaged browser rehearsal for community-owned DNS verification. The
 // operator starts with the community name and custom hostname — before any
-// wallet connection or enrollment preparation — sees the exact TXT challenge
-// and routing records, exercises a wrong TXT value, retries successfully, and
-// watches a hostname change invalidate the old proof. Then they continue to
-// media storage and repeat the lost-reply recovery, still without enrollment.
+// wallet connection or enrollment preparation — sees the exact TXT and A
+// records, exercises a missing and a wrong TXT value, retries successfully,
+// and watches a hostname change invalidate the old proof. Then they continue
+// to media storage and recover a lost save reply, still without enrollment.
 test("operator proves DNS control before enrollment, then saves storage with lost-reply recovery", async ({
   page,
   context,
@@ -22,108 +22,83 @@ test("operator proves DNS control before enrollment, then saves storage with los
       { name: "wizard_fixture", value: "paired", url: f.origin },
     ]);
     await page.goto(f.origin + "/?setup=linux-web2");
-    await expect(
-      page.getByRole("heading", { name: "Name your community" }),
-    ).toBeVisible();
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    await expect(heading("Name your community")).toBeVisible();
 
-    // Before anything else: media storage is not reachable — it unlocks only
+    // Before anything else: media storage is not reachable; it unlocks only
     // after control is verified.
-    await expect(
-      page.getByRole("heading", { name: "Connect media storage" }),
-    ).toHaveCount(0);
+    await expect(heading("Connect storage")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Storage", exact: true })).toHaveCount(0);
 
-    // Community name first as a browser draft, then the custom hostname on
-    // the address screen, where the draft is fixed context rather than input.
+    // The community name first, as a browser draft, then the hostname.
     await page.getByLabel("Community name").fill("Harbor Lights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Addresses and names" }),
-    ).toBeVisible();
-    await page.getByTestId("hub-web-address").getByRole("button", { name: "Set up" }).click();
-    const dnsSection = page.getByTestId("dns-section");
-    await expect(page.getByTestId("dns-fixed-name")).toHaveText("Community: Harbor Lights");
-    await dnsSection
-      .getByLabel("Community web address", { exact: true })
-      .fill("songs.example.com");
-    await page
-      .getByRole("button", { name: "Show DNS records", exact: true })
-      .click();
+    await expect(heading("Addresses")).toBeVisible();
+    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await page.getByLabel("Domain").fill("songs.example.com");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
 
-    // The exact TXT challenge and routing instructions appear, in the
-    // unresolved state: nothing verified yet.
-    await expect(
-      page.getByRole("heading", { name: "Verify domain control" }),
-    ).toBeVisible();
-    const txtName = await page.getByLabel("TXT record name").inputValue();
-    expect(txtName).toBe("_pirate-challenge.songs.example.com");
-    const txtValue = await page.getByLabel("TXT value").inputValue();
-    expect(txtValue).toMatch(/^pirate-verify=[0-9a-f-]{36}$/);
-    await expect(page.getByTestId("dns-routing")).toBeVisible();
+    // The exact TXT challenge and the routing record appear, unverified.
+    await expect(heading("Connect your domain")).toBeVisible();
+    await expect(page.getByText("Add these records where you manage your domain.", { exact: true })).toBeVisible();
+    const first = (await f.state()).dns!.challenge!;
+    expect(first.txtName).toBe("_pirate-challenge.songs.example.com");
+    expect(first.value).toMatch(/^pirate-verify=[0-9a-f-]{36}$/);
+    const txtCard = page.getByRole("region", { name: "TXT record" });
+    const aCard = page.getByRole("region", { name: "A record" });
+    // Full names as issued: the zone is unknown, so nothing is shortened.
+    await expect(txtCard).toContainText("_pirate-challenge.songs.example.com");
+    await expect(aCard).toContainText("songs.example.com");
+    await expect(txtCard).toContainText(first.value);
+    await expect(aCard).toContainText("203.0.113.10");
 
-    // A wrong TXT value at the right name: the check reports a mismatch,
+    // A wrong TXT value at the right name reports a mismatch on that record,
     // never a verification.
-    f.dnsAnswers.txt.set(txtName, ["pirate-verify=previous-code"]);
-    await page
-      .getByRole("button", { name: "Check the TXT record", exact: true })
-      .click();
-    await expect(page.getByTestId("dns-mismatch")).toBeVisible();
-    await expect(page.getByTestId("dns-verified")).toHaveCount(0);
+    f.dnsAnswers.txt.set(first.txtName, ["pirate-verify=previous-code"]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
+    await expect(heading("Connect your domain")).toBeVisible();
+    expect((await f.state()).dns?.control).toBe("mismatch");
 
-    // Correcting the record and retrying verifies the proof. Routing keeps
-    // its own status throughout.
-    f.dnsAnswers.txt.set(txtName, [txtValue]);
+    // Correcting the record verifies the proof and returns to Addresses with
+    // a tick. Routing is only observed here and checked during installation.
+    f.dnsAnswers.txt.set(first.txtName, [first.value]);
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
-    await page
-      .getByRole("button", { name: "Check the TXT record", exact: true })
-      .click();
-    await expect(page.getByTestId("dns-verified")).toBeVisible();
-    await expect(
-      page.getByText("The TXT record confirms you control songs.example.com."),
-    ).toBeVisible();
-    await page.getByTestId("dns-routing").getByText("Route traffic").click();
-    await expect(page.getByLabel("server IPv4 address")).toHaveValue("203.0.113.10");
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading("Addresses")).toBeVisible();
+    await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
+    expect((await f.state()).dns?.control).toBe("verified");
 
+    // Changing the hostname invalidates the old proof: a fresh code appears
+    // and the old hostname's correct value cannot verify the new one.
+    await page.getByRole("button", { name: "Change domain songs.example.com", exact: true }).click();
+    await expect(heading("Add a domain")).toBeVisible();
+    await expect(page.getByLabel("Domain")).toHaveValue("songs.example.com");
+    await page.getByLabel("Domain").fill("listen.music.example.com");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading("Connect your domain")).toBeVisible();
+    const second = (await f.state()).dns!;
+    // A host two labels below its zone keeps its full names.
+    expect(second.challenge!.txtName).toBe("_pirate-challenge.listen.music.example.com");
+    await expect(txtCard.getByText("_pirate-challenge.listen.music.example.com", { exact: true })).toBeVisible();
+    await expect(aCard.getByText("listen.music.example.com", { exact: true })).toBeVisible();
+    expect(second.control).not.toBe("verified");
+    expect(second.challenge!.value).not.toBe(first.value);
+    await expect(txtCard).toContainText(second.challenge!.value);
+    f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [first.value]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
+    f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [second.challenge!.value]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading("Addresses")).toBeVisible();
+    await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
 
-    // Changing the hostname invalidates the old proof: the challenge form
-    // returns with a fresh code and the verified card is gone.
-    await page
-      .getByRole("button", { name: "Change address", exact: true })
-      .first()
-      .click();
-    await dnsSection
-      .getByLabel("Community web address", { exact: true })
-      .fill("music.example.com");
-    await page
-      .getByRole("button", { name: "Show DNS records", exact: true })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: "Verify domain control" }),
-    ).toBeVisible();
-    await expect(page.getByTestId("dns-verified")).toHaveCount(0);
-    const newTxtValue = await page.getByLabel("TXT value").inputValue();
-    expect(newTxtValue).not.toBe(txtValue);
-    // Even publishing the old hostname's correct value cannot verify the new
-    // hostname: the proof binds the exact name.
-    f.dnsAnswers.txt.set("_pirate-challenge.music.example.com", [txtValue]);
-    await page
-      .getByRole("button", { name: "Check the TXT record", exact: true })
-      .click();
-    await expect(page.getByTestId("dns-mismatch")).toBeVisible();
-    // The correct new value verifies.
-    f.dnsAnswers.txt.set("_pirate-challenge.music.example.com", [newTxtValue]);
-    await page
-      .getByRole("button", { name: "Check the TXT record", exact: true })
-      .click();
-    await expect(page.getByTestId("dns-verified")).toBeVisible();
-
-    // Continue to storage through the hub and repeat the lost-reply recovery,
-    // still with no enrollment preparation anywhere in the run.
-    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
-    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Connect media storage" }),
-    ).toBeVisible();
-    const field = page.getByLabel("Filebase IPFS RPC API token");
+    // Storage with a lost save reply, still with no enrollment preparation.
+    // The reconcile that follows is also lost, so setup stops; a refresh
+    // recovers the original save by its retained request id.
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    const field = page.getByLabel("Filebase key");
     await field.fill("token-alpha");
     f.filebase.accepted.set("token-alpha", 3);
     const probesBefore = f.filebase.calls.length;
@@ -137,50 +112,30 @@ test("operator proves DNS control before enrollment, then saves storage with los
       },
       { times: 1 },
     );
-    const lostSaveReply = page.waitForEvent("requestfailed", {
-      predicate: (request) => new URL(request.url()).pathname === "/api/web2/storage-save",
-    });
-    await page
-      .getByRole("button", { name: "Check and save token", exact: true })
-      .click();
-    // The reply is lost: the interrupted step offers recovery immediately,
-    // without a refresh and without the token input.
-    await expect(
-      page.getByRole("button", { name: "Check saved token", exact: true }),
-    ).toBeVisible();
-    await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
-
-    // Refresh after the client sees the lost reply and the original save has
-    // finished. The retained non-secret request id must still recover it.
-    await lostSaveReply;
+    await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(page.getByLabel("Filebase key")).toHaveCount(0);
     await expect.poll(async () => {
       const state = await f.state();
       return { generation: state.mediaStorage?.generation, busy: state.busy };
     }).toEqual({ generation: 1, busy: false });
     await page.reload();
-    await expect(
-      page.getByRole("button", { name: "Check saved token", exact: true }),
-    ).toBeVisible();
-    // The DNS proof survives the same refresh unchanged, read back on the hub.
-    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
-    await expect(page.getByTestId("hub-web-address")).toContainText("Domain control verified");
-    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "Check saved token", exact: true }),
-    ).toBeVisible();
-
-    await page
-      .getByRole("button", { name: "Check saved token", exact: true })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: "Token saved" }),
-    ).toBeVisible();
-    // One provider probe across the entire run: the recovery reconciled the
+    await expect(heading("Connect your wallet")).toBeVisible();
+    // Filebase alone reached the wallet. Speech has no verified step here
+    // yet, so the step list must not offer it, let alone mark it done.
+    const steps = page.getByRole("navigation", { name: "Setup steps" });
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Addresses$/, /^Storage$/, /^4Approve$/]);
+    await expect(steps.getByText("Speech", { exact: true })).toHaveCount(0);
+    // The DNS proof survives the same refresh unchanged, read back on Addresses.
+    await page.getByRole("button", { name: "Addresses", exact: true }).click();
+    await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
+    await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
+    // One provider probe across the entire run: recovery reconciled the
     // original request instead of probing again.
     expect(f.filebase.calls.length).toBe(probesBefore + 1);
-    // The token is nowhere in the page.
-    const body = await page.content();
-    expect(body).not.toContain("token-alpha");
+    expect(await f.preparationCount()).toBe(0);
+    expect(await page.content()).not.toContain("token-alpha");
   } finally {
     await f.close();
     process.chdir(previous);

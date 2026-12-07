@@ -54,15 +54,18 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     // The composed entry derives the earliest incomplete step: with DNS already
     // verified this is media storage, so the wallet screen is reached through
     // the same normal linear path an operator takes.
-    await expect(page.getByRole("heading",{name:"Connect media storage"})).toBeVisible();
+    const heading=(name:string)=>page.getByRole("heading",{level:1,name,exact:true});
+    const notFinished=page.getByText("Approval didn’t finish. Try again.",{exact:true});
+    // No account is accepted while the page still asks to connect and nothing
+    // has been prepared.
+    const stillUnconnected=async()=>{await expect(heading("Connect your wallet")).toBeVisible();expect(await f.preparationCount()).toBe(0);};
+    await expect(heading("Connect storage")).toBeVisible();
     f.filebase.accepted.set("token-alpha",3);
-    await page.getByLabel("Filebase IPFS RPC API token").fill("token-alpha");
-    await page.getByRole("button",{name:"Check and save token",exact:true}).click();
-    await expect(page.getByRole("heading",{name:"Token saved",exact:true})).toBeVisible();
-    await page.getByRole("button",{name:"Continue setup",exact:true}).click();
-    await expect(page.getByRole("heading",{name:"Connect your controller wallet"})).toBeVisible();
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button",{name:"Save",exact:true}).click();
+    await expect(heading("Connect your wallet")).toBeVisible();
     const open=async(label:string)=>{const event=page.waitForEvent("popup");await page.getByRole("button",{name:label,exact:true}).click();return event;};
-    let popup=await open("Connect MOSS");
+    let popup=await open("Connect wallet");
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);
     await expect(popup.getByRole("button",{name:/Connect MOSS|Review and sign|Approve/})).toHaveCount(0);
     await expect(popup.locator("pre")).toHaveCount(0);
@@ -71,9 +74,9 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     // signature may be accepted. Closing restores an explicit retry.
     await popup.goto("https://foreign.fixture.example/");
     await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address,network:"testnet"},target);},{message:original,target:f.origin,address:f.prepareInput.controller});
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue("");
-    await popup.close();await expect(page.getByRole("alert")).toContainText(/cancelled|closed/);
-    popup=await open("Connect MOSS");
+    await stillUnconnected();
+    await popup.close();await expect(notFinished).toBeVisible();
+    popup=await open("Connect wallet");
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);
     await expect(popup.getByRole("button",{name:/Connect MOSS|Review and sign|Approve/})).toHaveCount(0);
     await expect(popup.locator("pre")).toHaveCount(0);
@@ -84,27 +87,30 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     await foreign.evaluate(({message,target,address})=>{window.opener.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:current,target:f.origin,address:f.prepareInput.controller});
     await foreign.close();
     await popup.evaluate(({message,target,address})=>{window.opener.postMessage({...message as object,kind:"response",status:"connected",address},target);},{message:original,target:f.origin,address:f.prepareInput.controller});
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue("");
+    await stillUnconnected();
     await expect.poll(()=>popup.evaluate(()=>Boolean((window as unknown as {fixtureRequest:unknown}).fixtureRequest))).toBe(true);
     await expect(popup.getByRole("button",{name:/Connect MOSS|Review and sign|Approve/})).toHaveCount(0);
     await expect(popup.locator("pre")).toHaveCount(0);
     await popup.evaluate(({target,address})=>{const r=(window as unknown as {fixtureRequest:Record<string,unknown>}).fixtureRequest;
       window.opener.postMessage({...r,kind:"response",status:"connected",requestDigest:"0x"+"ab".repeat(32),address,network:"testnet"},target);},{target:f.origin,address:f.prepareInput.controller});
-    await expect(page.getByRole("alert")).toContainText(/protocol|request/);
+    await expect(notFinished).toBeVisible();await stillUnconnected();
     // Native transport starts automatically; no helper approval gate. Cancelling
     // this pending request cannot accept a later native callback or auto-retry.
-    popup=await open("Connect MOSS");
+    popup=await open("Connect wallet");
     await expect.poll(()=>connectsByPage.get(popup)??0).toBe(1);
     await popup.getByRole("button",{name:"Cancel",exact:true}).click();
-    await expect(page.getByRole("alert")).toContainText("cancelled");
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue("");
+    await expect(notFinished).toBeVisible();
+    await stillUnconnected();
     releaseConnections();
     await expect.poll(()=>completedConnections).toBe(connectCalls);
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue("");
-    popup=await open("Connect MOSS");
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue(f.prepareInput.controller);
+    await stillUnconnected();
+    popup=await open("Connect wallet");
+    // Connecting prepares enrollment for exactly this account, once, with no
+    // chain effect.
+    await expect(heading("Register your community")).toBeVisible();
     await expect.poll(()=>connectsByPage.get(popup)??0).toBe(2);
-    expect(f.broadcasts()).toBe(0);expect(await f.preparationCount()).toBe(0);
+    expect(f.broadcasts()).toBe(0);expect(await f.preparationCount()).toBe(1);
+    expect((await f.state()).selection?.controller.toLowerCase()).toBe(f.prepareInput.controller.toLowerCase());
     // Hold the native response again so the real outer deadline, rather than
     // a custom helper approval button, controls the unanswered request.
     connectAllowed=false;
@@ -120,7 +126,7 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     await page.addScriptTag({url:f.origin+"/fixture-timeout.js",type:"module"});
     const timed=page.waitForEvent("popup");await page.getByRole("button",{name:"Timed connection",exact:true}).click();const timedPopup=await timed;
     await expect(page.locator("#timed-result")).toHaveText("web2_wallet_window_timeout");expect(timedPopup.isClosed()).toBe(true);
-    await expect(page.getByLabel("Owner wallet",{exact:true})).toHaveValue(f.prepareInput.controller);
+    await expect(heading("Register your community")).toBeVisible();expect(await f.preparationCount()).toBe(1);
     await page.screenshot({path:info.outputPath("https-window-connected.png"),fullPage:true});
     await info.attach("boundary-evidence.json",{body:JSON.stringify({controller:f.prepareInput.controller,foreignOriginRefused:true,foreignSourceRefused:true,oldNonceRefused:true,boundedTimeout:true,wrongDigestRefused:true,oldRequestUnchanged:true,automaticNativeConnect:true,helperApprovalRequired:false,cancelledLateNativeReplyRefused:true,effects:f.broadcasts(),scope:"controlled SDK transport; no real MOSS/passkeys"}),contentType:"application/json"});
   } finally {releasePending();await f.close();process.chdir(previous);}

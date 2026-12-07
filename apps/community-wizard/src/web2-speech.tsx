@@ -1,16 +1,14 @@
-import { createSignal, Match, Show, Switch } from "solid-js";
-import type {
-  Web2ActionView,
-  Web2WizardView,
-} from "../server/web2-setup.ts";
+import { createSignal, Show } from "solid-js";
+import type { Web2ActionView, Web2WizardView } from "../server/web2-setup.ts";
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
+import { SpeechKeySection, type SpeechKeyError, type SpeechKeyState } from "./setup/setup-pages.tsx";
 
-/** Community ElevenLabs speech key section of the paired operator setup.
- * Retains only the non-secret request id in sessionStorage before submit so
- * an interrupted save reconciles without re-entering the API key. */
+/** Community ElevenLabs speech key on the storage step of the paired operator
+ * setup. Only the non-secret request id is kept in sessionStorage, before the
+ * key is sent, so an interrupted save is checked without entering the key
+ * again. The key is optional: a failure here stays in this section, and
+ * setup continues with storage. */
 const PENDING_KEY = "pirate.web2-speech-save-request";
-
-type Step = "entry" | "replace" | "revoked" | "interrupted" | "saved";
 
 export function retainPendingSpeechRequest(id: string) {
   sessionStorage.setItem(PENDING_KEY, id);
@@ -25,17 +23,17 @@ export function clearPendingSpeechRequest() {
 export function Web2SpeechSection(props: {
   view: () => (Web2WizardView & Partial<Web2ActionView>) | undefined;
   locked: () => boolean;
+  /** Sends one speech action. Null when it did not complete; the caller has
+   * already refreshed state, or ended the session if pairing ended. */
   act: (
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
   ) => Promise<Web2SpeechOutcome | null>;
 }) {
   const [replacing, setReplacing] = createSignal(false);
-  const [entryError, setEntryError] = createSignal("");
-  const [stillMissing, setStillMissing] = createSignal(false);
-  const [pending, setPending] = createSignal<string | null>(
-    pendingSpeechRequest(),
-  );
+  const [value, setValue] = createSignal("");
+  const [error, setError] = createSignal<SpeechKeyError>();
+  const [pending, setPending] = createSignal(pendingSpeechRequest());
   const retain = (id: string) => {
     retainPendingSpeechRequest(id);
     setPending(id);
@@ -44,17 +42,16 @@ export function Web2SpeechSection(props: {
     clearPendingSpeechRequest();
     setPending(null);
   };
-  let input: HTMLInputElement | undefined;
 
   const speech = () => props.view()?.speechCredential;
-  const step = (): Step => {
+  const declined = () => speech()?.state === "saved" && speech()?.observation?.outcome === "declined";
+  const state = (): SpeechKeyState => {
     if (pending()) return "interrupted";
     if (replacing()) return "replace";
-    const state = speech();
-    if (!state || state.state === "empty") return "entry";
-    if (state.observation?.outcome === "declined") return "revoked";
+    if (speech()?.state !== "saved" || declined()) return "entry";
     return "saved";
   };
+  const shown = () => error() ?? (state() === "entry" && declined() ? "revoked" : undefined);
 
   function requestId(): string {
     const bytes = new Uint8Array(16);
@@ -62,173 +59,66 @@ export function Web2SpeechSection(props: {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
-  async function submit(event: SubmitEvent) {
-    event.preventDefault();
-    setEntryError("");
-    setStillMissing(false);
-    const current = step();
-    if (current === "interrupted") {
-      const id = pending();
-      if (!id) return;
-      const outcome = await props.act("speech-reconcile", { requestId: id });
-      if (!outcome) return;
-      if (outcome.state === "saved") {
-        clearPending();
-        setReplacing(false);
-      } else {
-        setStillMissing(true);
-      }
-      return;
-    }
-    if (!input) return;
-    const apiKey = input.value.trim();
-    if (!apiKey) {
-      input.setCustomValidity("Enter your ElevenLabs API key.");
-      input.reportValidity();
-      return;
-    }
-    input.setCustomValidity("");
+  async function save() {
+    setError(undefined);
+    const apiKey = value().trim();
+    if (!apiKey) return setError("empty");
     const id = requestId();
     retain(id);
-    const baseGeneration =
-      speech()?.state === "saved" ? (speech()?.generation ?? null) : null;
-    input.value = "";
-    const outcome = await props.act("speech-save", {
-      apiKey,
-      requestId: id,
-      baseGeneration,
-    });
-    if (!outcome) return;
-    if (outcome.state === "saved") {
+    const current = speech();
+    const baseGeneration = current?.state === "saved" ? (current.generation ?? null) : null;
+    setValue("");
+    const outcome = await props.act("speech-save", { apiKey, requestId: id, baseGeneration });
+    // Unknown result: the retained id stays, so Check finds out whether it landed.
+    if (!outcome) return setError("unreachable");
+    clearPending();
+    if (outcome.state === "saved") setReplacing(false);
+    else setError(outcome.state === "declined" ? "declined" : "unchecked");
+  }
+
+  async function check() {
+    setError(undefined);
+    const id = pending();
+    if (id) {
+      const outcome = await props.act("speech-reconcile", { requestId: id });
+      if (!outcome) return setError("unreachable");
+      if (outcome.state !== "saved") return setError("not-saved");
       clearPending();
       setReplacing(false);
       return;
     }
-    clearPending();
-    setEntryError(
-      outcome.state === "declined"
-        ? "ElevenLabs declined this API key. Check that the key is active."
-        : "We could not verify this API key. Your entry was not saved.",
-    );
+    const outcome = await props.act("speech-check", {});
+    if (!outcome) return setError("unreachable");
+    // A declined key shows through the saved observation as "revoked".
+    if (outcome.state === "unavailable") setError("check-failed");
   }
 
   return (
-    <Show when={speech() !== null && speech() !== undefined}>
-      <section class="media-storage" aria-label="Speech provider">
-        <h2>Connect ElevenLabs speech key</h2>
-        <p>
-          Supply your community ElevenLabs API key for Study spoken answers,
-          song lyric alignment, and live Karaoke transcription.
-        </p>
-        <Switch>
-          <Match when={step() === "interrupted"}>
-            <form onSubmit={(e) => void submit(e)}>
-              <p>
-                The previous ElevenLabs key save did not finish cleanly. Check
-                whether it landed before entering the key again.
-              </p>
-              <Show when={stillMissing()}>
-                <p role="alert">
-                  No saved generation matched that request. You can check again
-                  or enter the key again.
-                </p>
-              </Show>
-              <button type="submit" disabled={props.locked()}>
-                Check saved key
-              </button>
-              <button
-                type="button"
-                disabled={props.locked()}
-                onClick={() => {
-                  clearPending();
-                  setStillMissing(false);
-                }}
-              >
-                Enter key again
-              </button>
-            </form>
-          </Match>
-          <Match when={step() === "saved"}>
-            <div>
-              <p data-testid="speech-credential-status">
-                ElevenLabs API key saved (generation {speech()!.generation}).
-              </p>
-              <button
-                type="button"
-                disabled={props.locked()}
-                onClick={() => void props.act("speech-check", {})}
-              >
-                Verify key
-              </button>
-              <button
-                type="button"
-                disabled={props.locked()}
-                onClick={() => {
-                  setEntryError("");
-                  setReplacing(true);
-                }}
-              >
-                Replace key
-              </button>
-            </div>
-          </Match>
-          <Match when={step() === "revoked"}>
-            <form onSubmit={(e) => void submit(e)}>
-              <p role="alert">
-                The stored ElevenLabs API key (generation{" "}
-                {speech()!.generation}) was declined on verification. Enter a
-                replacement key.
-              </p>
-              <label for="web2-elevenlabs-key">ElevenLabs API key</label>
-              <input
-                id="web2-elevenlabs-key"
-                ref={input}
-                type="password"
-                autocomplete="off"
-                disabled={props.locked()}
-              />
-              <Show when={entryError()}>
-                <p role="alert">{entryError()}</p>
-              </Show>
-              <button type="submit" disabled={props.locked()}>
-                Verify and replace key
-              </button>
-            </form>
-          </Match>
-          <Match when={step() === "entry" || step() === "replace"}>
-            <form onSubmit={(e) => void submit(e)}>
-              <label for="web2-elevenlabs-key">ElevenLabs API key</label>
-              <input
-                id="web2-elevenlabs-key"
-                ref={input}
-                type="password"
-                autocomplete="off"
-                disabled={props.locked()}
-              />
-              <Show when={entryError()}>
-                <p role="alert">{entryError()}</p>
-              </Show>
-              <button type="submit" disabled={props.locked()}>
-                {step() === "replace"
-                  ? "Verify and replace key"
-                  : "Verify and save key"}
-              </button>
-              <Show when={step() === "replace"}>
-                <button
-                  type="button"
-                  disabled={props.locked()}
-                  onClick={() => {
-                    setEntryError("");
-                    setReplacing(false);
-                  }}
-                >
-                  Cancel
-                </button>
-              </Show>
-            </form>
-          </Match>
-        </Switch>
-      </section>
+    <Show when={speech()}>
+      <SpeechKeySection
+        busy={props.locked()}
+        error={shown()}
+        onCancel={() => {
+          // An abandoned draft is dropped, not kept for the next Replace.
+          setValue("");
+          setError(undefined);
+          if (pending()) clearPending();
+          else setReplacing(false);
+        }}
+        onCheck={() => void check()}
+        onInput={(next) => {
+          setValue(next);
+          setError(undefined);
+        }}
+        onReplace={() => {
+          setValue("");
+          setError(undefined);
+          setReplacing(true);
+        }}
+        onSave={() => void save()}
+        state={state()}
+        value={value()}
+      />
     </Show>
   );
 }

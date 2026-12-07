@@ -1,0 +1,4 @@
+/* The original Wizard stylesheet, layered under the shared kit's utilities so
+   the Linux and Cloudflare modes keep their look while Community setup renders
+   the kit (see setup/setup.css for the layer order). */
+@import "./style.css" layer(legacy);

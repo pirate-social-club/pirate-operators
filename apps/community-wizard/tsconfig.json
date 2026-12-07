@@ -10,7 +10,8 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "jsx": "preserve",
-    "jsxImportSource": "@solidjs/web"
+    "jsxImportSource": "@solidjs/web",
+    "paths": { "@/*": ["./node_modules/@pirate/web-solid-ui/src/*"] }
   },
-  "include": ["src", "server", "test", "infra/alchemy.run.ts", "*.ts"]
+  "include": ["src", "server", "test", "infra/alchemy.run.ts", "*.ts", ".storybook"]
 }

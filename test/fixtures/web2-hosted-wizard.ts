@@ -75,6 +75,7 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
+import type { CommunitySpeechCredential } from "../../deploy/linux/community-speech-credential.ts";
 import {
   startManagedKeyAgent,
   createManagedKeyClient,
@@ -88,6 +89,39 @@ import {
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
+
+/** Speech vault double with the calls the Wizard makes; no key is kept. */
+function fixtureSpeechCredential(): CommunitySpeechCredential {
+  const saved = new Map<string, number>();
+  let active: { generation: number; savedAt: number } | null = null;
+  const vault = {
+    async checkAndSave(input: { requestId: string; apiKey: string; baseGeneration: number | null }) {
+      if (input.apiKey.startsWith("declined")) return { state: "declined" as const };
+      const generation = (active?.generation ?? 0) + 1;
+      active = { generation, savedAt: Date.now() };
+      saved.set(input.requestId, generation);
+      return { state: "saved" as const, generation, recovered: false };
+    },
+    async reconcile({ requestId }: { requestId: string }) {
+      const generation = saved.get(requestId);
+      return generation ? { state: "saved" as const, generation } : { state: "not-saved" as const };
+    },
+    async status() {
+      if (!active) return null;
+      const checkedAt = active.savedAt;
+      return {
+        ...active,
+        check: { responseSha256: "0".repeat(64), checkedAt },
+        observation: { outcome: "ok" as const, checkedAt },
+      };
+    },
+    async recheckActive() {
+      return active ? { state: "ok" as const } : { state: "missing" as const };
+    },
+    dispose() {},
+  };
+  return vault as unknown as CommunitySpeechCredential;
+}
 
 export async function hostedWizardFixture(
   options: {
@@ -104,6 +138,10 @@ export async function hostedWizardFixture(
     scriptedInstallation?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
+    /** An in-memory community speech key vault (PR #136's Wizard step). A key
+     * starting with "declined" is refused; any other key saves the next
+     * generation. */
+    speech?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -158,6 +196,9 @@ export async function hostedWizardFixture(
   let origin = "",
     csrf = "",
     dropRedeem = false,
+    dropTopup = false,
+    redeemLostBeforeDelivery = 0,
+    redeemDeliveries = 0,
     dropPrepare = false,
     changePrepare = false;
   const origins: string[] = [];
@@ -365,6 +406,11 @@ export async function hostedWizardFixture(
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
       hostedCalls++;
+      if (request.url.endsWith("/redeem") && redeemLostBeforeDelivery > 0) {
+        redeemLostBeforeDelivery--;
+        throw Error("redeem lost before reaching the service");
+      }
+      if (request.url.endsWith("/redeem")) redeemDeliveries++;
       if (refuseHostedStatus && request.url.endsWith("/status"))
         return Response.json({error:"origin_not_admitted"}, {status:403});
       if (request.url.endsWith("/status") && nextStatusGate) {
@@ -381,6 +427,10 @@ export async function hostedWizardFixture(
       if (request.url.endsWith("/redeem") && dropRedeem) {
         dropRedeem = false;
         throw Error("real handler completed; acknowledgement lost");
+      }
+      if (request.url.endsWith("/initial-topup") && dropTopup) {
+        dropTopup = false;
+        throw Error("real funding completed; acknowledgement lost");
       }
       if (request.url.endsWith("/prepare") && dropPrepare && response.ok) {
         dropPrepare = false;
@@ -496,6 +546,9 @@ export async function hostedWizardFixture(
     // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
     let scriptedRetired = false, scriptedSuccessorDrift: "generation" | "digest" | "target" | null = null;
     let scriptedStatusUnavailable = false;
+    // Slow start: apply and this many later status reads report "starting".
+    // A lost apply reply: the host applies, then the reply never arrives.
+    let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false;
     let fixtureNow: number | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
       now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
@@ -560,14 +613,17 @@ export async function hostedWizardFixture(
         async apply(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          scriptedApplies++;
           if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
           running=true;
-          return {...selection,installationId:plan.installationId,state:"running" as const};
+          if(scriptedLoseApplyReply){scriptedLoseApplyReply=false;throw Error("scripted installation apply reply lost");}
+          return {...selection,installationId:plan.installationId,state:scriptedStartingReads>0?"starting" as const:"running" as const};
         },
         async status(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if (scriptedStatusUnavailable) return {...selection, installationId:plan.installationId, state:"unavailable" as const};
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          if(running&&scriptedStartingReads>0){scriptedStartingReads--;return {...selection,installationId:plan.installationId,state:"starting" as const};}
           return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
         },
         ...(options.checkPublishingActivation
@@ -599,6 +655,7 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
+      speechCredential: options.speech ? fixtureSpeechCredential() : undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
@@ -907,6 +964,11 @@ export async function hostedWizardFixture(
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
+      /** The next apply and the following `reads` status reads report starting. */
+      startSlowly:(reads:number)=>{scriptedStartingReads=reads;},
+      /** The next successful apply takes effect, then its reply is lost. */
+      loseNextApplyReply:()=>{scriptedLoseApplyReply=true;},
+      applies:()=>scriptedApplies,
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
       async advanceChainClock(timestamp: number) {
@@ -937,6 +999,16 @@ export async function hostedWizardFixture(
       prepareResponse: () => post("prepare", prepareInput),
       dropRedeemReply: () => {
         dropRedeem = true;
+      },
+      /** The next `times` redeem requests are lost before reaching the service. */
+      loseRedeemBeforeDelivery: (times = 1) => {
+        redeemLostBeforeDelivery = times;
+      },
+      /** Redeem requests the hosted service actually received. */
+      redeemDeliveries: () => redeemDeliveries,
+      /** The funding service runs for real; its acknowledgement to the runner is lost. */
+      dropTopupReply: () => {
+        dropTopup = true;
       },
       dropPrepareReply: () => {
         dropPrepare = true;
