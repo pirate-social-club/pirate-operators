@@ -146,9 +146,11 @@ export async function createProductionWeb2BootstrapInputs(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph.installationId === cfg.installationId,
     "production_install_binding_changed");
-  const telegramWizardManaged = web2TelegramPolicyIsWizardManaged(
+  const wizardManagedTelegram = web2TelegramPolicyIsWizardManaged(
     bindingPolicy.telegram,
-  );
+  )
+    ? bindingPolicy.telegram
+    : undefined;
   if (bindingPolicy.telegram) {
     validateWeb2TelegramPolicy(bindingPolicy.telegram);
     if (
@@ -485,11 +487,11 @@ export async function createProductionWeb2BootstrapInputs(
         keyGeneration: cfg.speech.keyGeneration,
         ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
       },
-      ...(telegramWizardManaged
+      ...(wizardManagedTelegram
         ? {
             communityTelegram: {
-              ...(bindingPolicy.telegram.apiOrigin
-                ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+              ...(wizardManagedTelegram.apiOrigin
+                ? { apiOrigin: wizardManagedTelegram.apiOrigin }
                 : {}),
               ...(proofSeam.telegramTransport
                 ? { transport: proofSeam.telegramTransport }
@@ -525,15 +527,15 @@ export async function createProductionWeb2BootstrapInputs(
             ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
           });
         assert(
-          telegramWizardManaged || !input.telegram,
+          wizardManagedTelegram || !input.telegram,
           "web2_telegram_wizard_managed_policy_required",
         );
-        const telegram = telegramWizardManaged
+        const telegram = wizardManagedTelegram
           ? (input.telegram ??
             await openCommunityTelegramSetup({
               stateRoot: input.directory,
-              ...(bindingPolicy.telegram.apiOrigin
-                ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+              ...(wizardManagedTelegram.apiOrigin
+                ? { apiOrigin: wizardManagedTelegram.apiOrigin }
                 : {}),
               ...(proofSeam.telegramTransport
                 ? { transport: proofSeam.telegramTransport }
