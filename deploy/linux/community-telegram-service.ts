@@ -64,7 +64,15 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
     const noStore = { "cache-control": "no-store" };
 
     if (request.method === "GET" && url.pathname === "/v1/active") {
-      const view = await input.setup.read();
+      let view;
+      try {
+        view = await input.setup.read();
+      } catch {
+        return Response.json(
+          { error: "telegram_proxy_unavailable" },
+          { status: 503, headers: noStore },
+        );
+      }
       if (
         view.state !== "connected" ||
         !view.botId ||

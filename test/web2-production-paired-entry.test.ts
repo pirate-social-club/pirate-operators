@@ -2113,3 +2113,268 @@ test("community-telegram-service binds credentials to immutable generation files
   assert(stormResults.some((r) => r.kind === "verify-b1" && r.status === 200));
   assert(stormResults.some((r) => r.kind === "verify-b2" && r.status === 200));
 });
+
+test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and completes acknowledged updates without another webhook while staying idle on 404 disconnect", async (t) => {
+  const previous = process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+  process.env.CLOUDFLARE_CF_FETCH_ENABLED = "false";
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+    else process.env.CLOUDFLARE_CF_FETCH_ENABLED = previous;
+  });
+  const evidence = await mkdtemp(join(tmpdir(), "tg-alarm-recovery-"));
+  const services = await managedServicesFixture({ evidenceDirectory: evidence });
+  t.after(async () => {
+    await services.close();
+  });
+
+  // 1. Direct DO alarm contract: 404 keeps disconnect idle; 503 and fetch throws re-arm and throw.
+  const { TelegramSignupFreeStateImplementation } = await import("../services/community-application.ts");
+  const makeAlarmStorage = () => {
+    let scheduled: number | null = null;
+    const storage = {
+      async getAlarm() {
+        return scheduled;
+      },
+      async setAlarm(at: number) {
+        scheduled = at;
+      },
+      async transaction<T>(fn: (tx: { getAlarm(): Promise<number | null>; setAlarm(at: number): Promise<void> }) => Promise<T>) {
+        return fn(storage);
+      },
+    };
+    return storage;
+  };
+
+  const storage404 = makeAlarmStorage();
+  const disconnectedDo = new TelegramSignupFreeStateImplementation(
+    { storage: storage404 } as unknown as DurableObjectState,
+    {
+      COMMUNITY_TELEGRAM_SERVICE: {
+        async fetch() {
+          return Response.json({ error: "telegram_not_connected" }, { status: 404 });
+        },
+      },
+    } as never,
+  );
+  await disconnectedDo.alarm();
+  assert.equal(await storage404.getAlarm(), null, "confirmed 404 disconnect must stay idle with zero new alarms");
+
+  const storage503 = makeAlarmStorage();
+  const unavailable503Do = new TelegramSignupFreeStateImplementation(
+    { storage: storage503 } as unknown as DurableObjectState,
+    {
+      COMMUNITY_TELEGRAM_SERVICE: {
+        async fetch() {
+          return Response.json({ error: "telegram_proxy_unavailable" }, { status: 503 });
+        },
+      },
+    } as never,
+  );
+  await assert.rejects(unavailable503Do.alarm(), /telegram_active_unavailable/);
+  const armed503 = await storage503.getAlarm();
+  assert(typeof armed503 === "number" && armed503 > 0, "transient 503 must re-arm durable alarm");
+
+  const storageThrow = makeAlarmStorage();
+  const unavailableThrowDo = new TelegramSignupFreeStateImplementation(
+    { storage: storageThrow } as unknown as DurableObjectState,
+    {
+      COMMUNITY_TELEGRAM_SERVICE: {
+        async fetch() {
+          throw new Error("socket_temporarily_closed");
+        },
+      },
+    } as never,
+  );
+  await assert.rejects(unavailableThrowDo.alarm(), /socket_temporarily_closed/);
+  const armedThrow = await storageThrow.getAlarm();
+  assert(typeof armedThrow === "number" && armedThrow > 0, "lookup throw must re-arm durable alarm");
+
+  // 2. End-to-end Miniflare DO recovery: guest /start is acknowledged (200),
+  //    /v1/active returns 503 on the first two alarm ticks, then recovers to 200
+  //    and drains the acknowledged update without a second webhook.
+  const botId = "9511969501";
+  const botToken = `${botId}:AlarmRecoveryBot_0123456789abcdef`;
+  let webhookSecret = "";
+  const deliveredCalls: Array<{ method: string; token: string }> = [];
+  const telegramTransport: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const match = /^\/bot([^/]+)\/([A-Za-z0-9_]+)$/.exec(url.pathname);
+    assert(match);
+    const [, token, method] = match;
+    assert.equal(token, botToken);
+    const rawBody =
+      init?.body instanceof Uint8Array
+        ? new TextDecoder().decode(init.body)
+        : typeof init?.body === "string"
+          ? init.body
+          : "";
+    const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    if (method === "getMe") {
+      return Response.json({ ok: true, result: { id: Number(botId), is_bot: true, username: "alarmrecoverybot" } });
+    }
+    if (method === "setWebhook") {
+      webhookSecret = String(parsed.secret_token ?? "");
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "deleteWebhook") {
+      webhookSecret = "";
+      return Response.json({ ok: true, result: true });
+    }
+    deliveredCalls.push({ method: method!, token: token! });
+    return Response.json({ ok: true, result: { message_id: deliveredCalls.length } });
+  };
+
+  const setup = await createWeb2TelegramSetup({
+    directory: join(evidence, "telegram-bot"),
+    transport: telegramTransport,
+  });
+  const deployment = services.registration.deployment;
+  await setup.act(
+    "telegram-connect",
+    { botToken, requestId: "9".repeat(32), baseGeneration: 0 },
+    { origin: deployment.origin },
+  );
+  assert(webhookSecret.length >= 32);
+  const proxyDispatch = communityTelegramService({ setup, transport: telegramTransport });
+
+  let failActiveRemaining = 2;
+  let active503Observed = 0;
+  let active200Observed = 0;
+  const appBundle = await build({
+    stdin: {
+      contents: `
+        import { TelegramSignupFreeStateImplementation } from "./services/community-application.ts";
+        export default {
+          fetch(req, env) {
+            const url = new URL(req.url);
+            if (url.pathname === "/api/telegram/webhook" && !url.search) {
+              return env.TELEGRAM_SIGNUP_FREE.getByName("alarm-recovery").fetch(req);
+            }
+            return new Response("not_found", { status: 404 });
+          },
+        };
+        export class TelegramSignupFreeState extends TelegramSignupFreeStateImplementation {}
+      `,
+      resolveDir: process.cwd(),
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    external: ["node:*"],
+    logLevel: "silent",
+  });
+
+  const worker = new Miniflare({
+    name: "linux-telegram-alarm-recovery",
+    modules: true,
+    script: appBundle.outputFiles[0]!.text,
+    compatibilityDate: "2026-08-06",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: { DB: "alarm-recovery-db" },
+    d1Persist: join(evidence, "alarm-d1"),
+    r2Buckets: ["MEDIA"],
+    durableObjects: {
+      TELEGRAM_SIGNUP_FREE: { className: "TelegramSignupFreeState", useSQLite: true },
+    },
+    durableObjectsPersist: join(evidence, "alarm-do"),
+    bindings: {
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      TELEGRAM_WIZARD_MANAGED: "1",
+    },
+    serviceBindings: {
+      COMMUNITY_PIN_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+      MANAGED_RELEASE_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+      COMMUNITY_SPEECH_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+      COMMUNITY_TELEGRAM_SERVICE: async (request: MiniflareRequest) => {
+        const url = new URL(request.url);
+        if (request.method === "GET" && url.pathname === "/v1/active" && failActiveRemaining > 0) {
+          failActiveRemaining -= 1;
+          active503Observed += 1;
+          return MiniflareResponse.json({ error: "telegram_proxy_unavailable" }, { status: 503 });
+        }
+        const res = await proxyDispatch(
+          new Request(request.url, {
+            method: request.method,
+            headers: Object.fromEntries(request.headers),
+            body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+          }),
+        );
+        if (request.method === "GET" && url.pathname === "/v1/active" && res.status === 200) {
+          active200Observed += 1;
+        }
+        return new MiniflareResponse(await res.arrayBuffer(), {
+          status: res.status,
+          headers: Object.fromEntries(res.headers),
+        });
+      },
+    },
+    outboundService: async (request: MiniflareRequest) => {
+      const url = new URL(request.url);
+      const allowedOrigins = [
+        new URL(deployment.rpcUrl).origin,
+        ...deployment.ipfsGateways.map((gateway) => new URL(gateway).origin),
+      ];
+      if (allowedOrigins.includes(url.origin)) {
+        const result = await fetch(request.url, {
+          method: request.method,
+          headers: Object.fromEntries(request.headers),
+          body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+        });
+        return new MiniflareResponse(await result.arrayBuffer(), {
+          status: result.status,
+          headers: Object.fromEntries(result.headers),
+        });
+      }
+      return new MiniflareResponse("unexpected", { status: 502 });
+    },
+  });
+  try {
+    const db = await worker.getD1Database("DB");
+    const migrationNames = (await readdir("apps/community-wizard/infra/migrations"))
+      .filter((n) => n.endsWith(".sql"))
+      .sort();
+    for (const name of migrationNames) {
+      const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
+      await db.exec(migration.replace(/--[^\n]*/g, "").replace(/\r?\n/g, " "));
+    }
+
+    // Send ONE guest /start webhook; no second webhook is ever sent.
+    const ack = await worker.dispatchFetch(deployment.origin + "/api/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": webhookSecret,
+      },
+      body: JSON.stringify({
+        update_id: 101,
+        message: {
+          message_id: 101,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 90001, type: "private" },
+          from: { id: 90001, is_bot: false, first_name: "Guest" },
+          text: "/start",
+        },
+      }),
+    });
+    assert.equal(ack.status, 200, await ack.clone().text());
+
+    // Wait for both 503 alarm failures AND automatic post-recovery delivery without another webhook.
+    const deadline = Date.now() + 15_000;
+    while (
+      Date.now() < deadline &&
+      !deliveredCalls.some((c) => c.method === "sendMessage")
+    ) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(active503Observed, 2, "must have observed both transient 503 /v1/active failures");
+    assert(active200Observed >= 1, "must have recovered via re-armed alarm without another webhook");
+    assert(
+      deliveredCalls.some((c) => c.method === "sendMessage" && c.token === botToken),
+      "acknowledged /start update must complete delivery after transient /v1/active 503 recovery",
+    );
+  } finally {
+    await worker.dispose();
+  }
+});

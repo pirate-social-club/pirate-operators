@@ -42,6 +42,7 @@ export interface Web2TelegramBotView {
     username: string;
   };
   cleanupPending?: boolean;
+  cleanupCustodyMissing?: boolean;
   connectedAt?: number;
   disconnectedAt?: number;
 }
@@ -96,6 +97,7 @@ export type Web2TelegramOutcome =
       username: string;
       generation: number;
       webhookDeleted: false;
+      custodyMissing?: boolean;
     };
 
 interface StagedCandidate {
@@ -109,6 +111,9 @@ interface StagedCandidate {
 interface PendingCleanup {
   generation: number;
   botId: string;
+  /** True when the generation token file was missing on disk so remote
+   * `deleteWebhook` could not be issued or confirmed. */
+  custodyMissing?: boolean;
 }
 
 interface PersistedTelegramState {
@@ -131,6 +136,9 @@ interface PersistedTelegramState {
   /** True during `disconnecting` when active deletion completed only via
    * provider 401/404 (token already revoked) rather than `deleteWebhook: true`. */
   activeWebhookRevoked?: boolean;
+  /** True during `disconnecting` when no active generation token file exists on
+   * disk, leaving remote webhook deletion unconfirmed while local delivery stays off. */
+  activeCustodyMissing?: boolean;
   pendingCandidate?: StagedCandidate;
   /** Legacy single-entry field tolerated on load and normalized into `pendingCleanups`. */
   pendingCleanup?: PendingCleanup;
@@ -495,6 +503,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     const deletedBots = new Set<string>();
     const remaining: PendingCleanup[] = [];
     const unlinkGenerations: number[] = [];
+    let stateChanged = false;
 
     for (const entry of ordered) {
       if (skipBotIds?.has(entry.botId)) {
@@ -509,7 +518,15 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         generationTokenPath(entry.generation),
       );
       if (!retiring) {
-        unlinkGenerations.push(entry.generation);
+        // Never treat missing local token custody as confirmed remote deletion.
+        // Retain the unresolved entry so cleanupPending stays true until another
+        // generation for the same bot confirms deleteWebhook or custody returns.
+        if (!entry.custodyMissing) stateChanged = true;
+        remaining.push({
+          generation: entry.generation,
+          botId: entry.botId,
+          custodyMissing: true,
+        });
         continue;
       }
       let result: "ok" | "declined" | "unavailable";
@@ -519,21 +536,31 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         retiring.fill(0);
       }
       if (result === "unavailable") {
-        remaining.push(entry);
+        if (entry.custodyMissing) stateChanged = true;
+        remaining.push({ generation: entry.generation, botId: entry.botId });
       } else {
         if (result === "ok") deletedBots.add(entry.botId);
         unlinkGenerations.push(entry.generation);
       }
     }
 
-    if (unlinkGenerations.length === 0) return state;
+    const finalRemaining: PendingCleanup[] = [];
+    for (const entry of remaining) {
+      if (!skipBotIds?.has(entry.botId) && deletedBots.has(entry.botId)) {
+        unlinkGenerations.push(entry.generation);
+      } else {
+        finalRemaining.push(entry);
+      }
+    }
+
+    if (unlinkGenerations.length === 0 && !stateChanged) return state;
 
     const cleaned: PersistedTelegramState = {
       ...state,
-      ...(remaining.length > 0 ? { pendingCleanups: remaining } : {}),
+      ...(finalRemaining.length > 0 ? { pendingCleanups: finalRemaining } : {}),
       updatedAt: clock(),
     };
-    if (remaining.length === 0) delete cleaned.pendingCleanups;
+    if (finalRemaining.length === 0) delete cleaned.pendingCleanups;
     await saveState(cleaned);
     for (const gen of unlinkGenerations) {
       await removeGenerationFiles(gen);
@@ -670,6 +697,13 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     );
   }
 
+  function hasCleanupCustodyMissing(state: PersistedTelegramState): boolean {
+    return (
+      Boolean(state.activeCustodyMissing) ||
+      Boolean(state.pendingCleanups?.some((entry) => entry.custodyMissing))
+    );
+  }
+
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
     if (state.state === "disconnected" && state.pendingCandidate) {
       return {
@@ -678,6 +712,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         botId: state.pendingCandidate.botId,
         username: state.pendingCandidate.username,
         ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
+        ...(hasCleanupCustodyMissing(state) ? { cleanupCustodyMissing: true } : {}),
       };
     }
     return {
@@ -694,6 +729,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           }
         : {}),
       ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
+      ...(hasCleanupCustodyMissing(state) ? { cleanupCustodyMissing: true } : {}),
       ...(state.connectedAt !== undefined
         ? { connectedAt: state.connectedAt }
         : {}),
@@ -1119,7 +1155,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           sawUnavailable = true;
           break;
         }
-        if (sawOk || !foundAnyToken) {
+        if (sawOk) {
           activeDeleted = true;
           activeRevoked = false;
         } else if (!sawUnavailable && sawDeclined) {
@@ -1131,15 +1167,38 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             ...drained,
             activeWebhookDeleted: true,
             ...(activeRevoked ? { activeWebhookRevoked: true } : {}),
+            activeCustodyMissing: undefined,
             sameBotBackupGenerations: undefined,
             updatedAt: clock(),
           };
+          delete updated.activeCustodyMissing;
           delete updated.sameBotBackupGenerations;
           await saveState(updated);
           for (const gen of activeGenerations) {
             await removeGenerationFiles(gen);
           }
           drained = updated;
+        } else if (!foundAnyToken) {
+          // Local token custody is missing: keep local delivery disabled under
+          // state "disconnecting" and report unresolved remote webhook cleanup.
+          if (!drained.activeCustodyMissing) {
+            const missing: PersistedTelegramState = {
+              ...drained,
+              activeCustodyMissing: true,
+              updatedAt: clock(),
+            };
+            await saveState(missing);
+            drained = missing;
+          }
+        } else if (drained.activeCustodyMissing) {
+          const restored: PersistedTelegramState = {
+            ...drained,
+            activeCustodyMissing: undefined,
+            updatedAt: clock(),
+          };
+          delete restored.activeCustodyMissing;
+          await saveState(restored);
+          drained = restored;
         }
       }
 
@@ -1154,6 +1213,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           username: drained.username!,
           generation: drained.generation,
           webhookDeleted: false,
+          ...(hasCleanupCustodyMissing(drained) ? { custodyMissing: true } : {}),
         };
       }
 

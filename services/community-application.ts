@@ -20,6 +20,7 @@ import {
   telegramSelectedPostCatalog,
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
+import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
@@ -2706,16 +2707,46 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
+  private async rearmUnavailableAlarm() {
+    const schedule = telegramAlarmScheduler(this.ctx.storage);
+    await schedule(Date.now() + 1000);
+  }
   async alarm() {
     if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
-      const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
-        new Request("https://telegram.internal/v1/active", { method: "GET" }),
-      );
-      if (!active.ok) return;
-      const body = (await active.json()) as {
-        botId: string;
-        generation: number;
-      };
+      let active: Response;
+      try {
+        active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+          new Request("https://telegram.internal/v1/active", { method: "GET" }),
+        );
+      } catch (error) {
+        await this.rearmUnavailableAlarm();
+        throw error;
+      }
+      if (active.status === 404) return;
+      if (!active.ok) {
+        await this.rearmUnavailableAlarm();
+        throw new TelegramError("telegram_active_unavailable", 503);
+      }
+      let body: { botId?: unknown; generation?: unknown };
+      try {
+        body = (await active.json()) as {
+          botId?: unknown;
+          generation?: unknown;
+        };
+      } catch (error) {
+        await this.rearmUnavailableAlarm();
+        throw error;
+      }
+      if (
+        typeof body.botId !== "string" ||
+        body.botId.length === 0 ||
+        typeof body.generation !== "number" ||
+        !Number.isSafeInteger(body.generation) ||
+        body.generation <= 0
+      ) {
+        await this.rearmUnavailableAlarm();
+        throw new TelegramError("telegram_active_unavailable", 503);
+      }
       const entry = this.composeDynamic(body.botId, body.generation);
       await (await entry.mount).alarm();
       return;

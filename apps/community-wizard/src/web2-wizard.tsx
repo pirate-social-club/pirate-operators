@@ -504,7 +504,8 @@ export function Web2Wizard() {
     if (chosen !== "auto") return chosen;
     const tg = telegram();
     if (tg?.state === "disconnecting") return "bot";
-    if (tg?.state === "connected" && tg.cleanupPending && telegramCleanupAutoTried()) return "bot";
+    if (tg?.state === "connected" && tg.cleanupPending && (telegramCleanupAutoTried() || tg.cleanupCustodyMissing))
+      return "bot";
     if (tg && (tg.state === "pending" || tg.pendingReplacement || pendingTelegram())) return "connect";
     return "live";
   };
@@ -522,6 +523,7 @@ export function Web2Wizard() {
           stage().page === "live" &&
           telegram()?.state === "connected" &&
           telegram()?.cleanupPending &&
+          !telegram()?.cleanupCustodyMissing &&
           !telegram()?.pendingReplacement &&
           !telegramCleanupAutoTried() &&
           !busy() &&
@@ -611,7 +613,11 @@ export function Web2Wizard() {
       return;
     }
     if (outcome.state === "unconfirmed") {
-      setTelegramDisconnectError("Couldn’t disconnect from Telegram. Try again.");
+      setTelegramDisconnectError(
+        outcome.action === "telegram-disconnect" && outcome.custodyMissing
+          ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
+          : "Couldn’t disconnect from Telegram. Try again.",
+      );
       return;
     }
     if (outcome.state === "disconnected") {
@@ -1288,11 +1294,18 @@ export function Web2Wizard() {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      cleanupMessage={
+                        telegram()?.cleanupCustodyMissing
+                          ? "A previous bot’s token file is missing on this server, so its webhook couldn’t be removed automatically. Restore it to retry, or revoke that bot in @BotFather."
+                          : undefined
+                      }
                       cleanupPending={Boolean(telegram()?.cleanupPending)}
                       disconnectError={
                         telegramDisconnectError() ??
                         (telegram()?.state === "disconnecting"
-                          ? "Couldn’t disconnect from Telegram. Try again."
+                          ? telegram()?.cleanupCustodyMissing
+                            ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
+                            : "Couldn’t disconnect from Telegram. Try again."
                           : undefined)
                       }
                       disconnecting={busy()}

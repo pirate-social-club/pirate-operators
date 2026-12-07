@@ -83,6 +83,8 @@ export interface TelegramBotPageProps {
   disconnectError?: string;
   /** Shown when a retired bot's webhook deletion still needs confirmation. */
   cleanupPending?: boolean;
+  /** Optional override for the cleanup alert text (for example when token custody is missing). */
+  cleanupMessage?: string;
   onRetryCleanup?: () => void;
 }
 
@@ -93,7 +95,7 @@ export function TelegramBotPage(props: TelegramBotPageProps) {
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
       <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show when={!props.disconnectError && props.cleanupPending}>
-        <SetupAlert>Previous bot webhook wasn’t removed yet. Try again.</SetupAlert>
+        <SetupAlert>{props.cleanupMessage ?? "Previous bot webhook wasn’t removed yet. Try again."}</SetupAlert>
       </Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Show when={!props.disconnectError && props.cleanupPending && props.onRetryCleanup}>

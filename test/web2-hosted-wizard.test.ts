@@ -1409,3 +1409,135 @@ test("uncertain Telegram replacement candidates reconcile webhook cleanup before
     await f3.close();
   }
 });
+
+test("missing Telegram generation token custody disables local delivery without claiming remote webhook deletion on disconnect or cleanup", async () => {
+  const botAToken = "9611969577:MissingCustodyBotA_0123456789abcdef";
+  const botBToken = "9621969588:MissingCustodyBotB_0123456789abcdef";
+
+  const driveToLive = async (f: Awaited<ReturnType<typeof hostedWizardFixture>>) => {
+    await f.prepare();
+    await f.send("authorize", { signature: await f.sign((await f.state()).challenge!) });
+    await f.install();
+    await f.mine();
+    await f.send("reconcile", {});
+    const pub = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+    await f.send("publishing-authorize", {
+      signature: await f.sign(pub.publishing!.typedData),
+      requestDigest: pub.publishing!.requestDigest,
+      reviewed: true,
+    });
+    await f.send("publishing-attach", {});
+  };
+
+  // 1. Connected bot restored with its generation token file missing:
+  //    Disconnect must disable local delivery, issue zero deleteWebhook calls,
+  //    NEVER return webhookDeleted: true or state: "disconnected", and preserve
+  //    unresolved disconnecting/cleanupPending/cleanupCustodyMissing across restart.
+  const f1 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  f1.telegram.bots.set(botAToken, { id: "9611969577", username: "missing_alpha" });
+  try {
+    await driveToLive(f1);
+    const connected = await f1.send("telegram-connect", {
+      botToken: botAToken,
+      requestId: "a".repeat(32),
+      baseGeneration: 0,
+    });
+    assert.equal(connected.telegram?.state, "connected");
+    assert.equal(connected.telegram?.generation, 1);
+    assert.equal(f1.telegram.webhooks.has("9611969577"), true);
+
+    const gen1Path = f1.telegramDirectory + "/bot-token-g1.secret";
+    const savedToken = await readFile(gen1Path, "utf8");
+    await unlink(gen1Path);
+    await f1.restart();
+
+    const callsBefore = f1.telegram.calls.filter((c) => c.method === "deleteWebhook").length;
+    const disc = await f1.send("telegram-disconnect", { baseGeneration: 1 });
+    assert.equal(disc.outcome?.action, "telegram-disconnect");
+    assert.equal(disc.outcome?.state, "unconfirmed");
+    assert.equal(disc.outcome?.webhookDeleted, false);
+    assert.equal((disc.outcome as { custodyMissing?: boolean }).custodyMissing, true);
+    assert.equal(disc.telegram?.state, "disconnecting");
+    assert.equal(disc.telegram?.cleanupPending, true);
+    assert.equal(disc.telegram?.cleanupCustodyMissing, true);
+    assert.equal(f1.telegram.calls.filter((c) => c.method === "deleteWebhook").length, callsBefore);
+    assert.equal(f1.telegram.webhooks.has("9611969577"), true);
+    // Local delivery files are immediately removed.
+    await assert.rejects(lstat(f1.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+    await assert.rejects(lstat(f1.telegramDirectory + "/webhook-secret.secret"), /ENOENT/);
+
+    // State stays unresolved across restart until custody is restored.
+    await f1.restart();
+    const afterRestart = await f1.state();
+    assert.equal(afterRestart.telegram?.state, "disconnecting");
+    assert.equal(afterRestart.telegram?.cleanupPending, true);
+    assert.equal(afterRestart.telegram?.cleanupCustodyMissing, true);
+    await assert.rejects(lstat(f1.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+
+    // Restoring the missing generation token allows Disconnect retry to confirm remote deletion.
+    await writeFile(gen1Path, savedToken, { mode: 0o600 });
+    const settled = await f1.send("telegram-disconnect", { baseGeneration: 1 });
+    assert.equal(settled.outcome?.action, "telegram-disconnect");
+    assert.equal(settled.outcome?.state, "disconnected");
+    assert.equal(settled.outcome?.webhookDeleted, true);
+    assert.equal(settled.telegram?.state, "disconnected");
+    assert.equal(settled.telegram?.cleanupPending, undefined);
+    assert.equal(settled.telegram?.cleanupCustodyMissing, undefined);
+    assert.equal(f1.telegram.webhooks.has("9611969577"), false);
+  } finally {
+    await f1.close();
+  }
+
+  // 2. drainPendingCleanups with a retired generation's token file missing:
+  //    Must keep the entry unresolved (cleanupPending: true, cleanupCustodyMissing: true)
+  //    across telegram-check and restart rather than dropping it as settled.
+  const f2 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  f2.telegram.bots.set(botAToken, { id: "9611969577", username: "missing_alpha" });
+  f2.telegram.bots.set(botBToken, { id: "9621969588", username: "missing_beta" });
+  try {
+    await driveToLive(f2);
+    await f2.send("telegram-connect", { botToken: botAToken, requestId: "b".repeat(32), baseGeneration: 0 });
+    const gen1Path = f2.telegramDirectory + "/bot-token-g1.secret";
+    const savedGen1 = await readFile(gen1Path, "utf8");
+
+    // Promote B while A's deleteWebhook fails once so gen 1 stays in pendingCleanups.
+    f2.telegram.deleteWebhookFailOnce = true;
+    const promoted = await f2.send("telegram-connect", {
+      botToken: botBToken,
+      requestId: "c".repeat(32),
+      baseGeneration: 1,
+    });
+    assert.equal(promoted.telegram?.state, "connected");
+    assert.equal(promoted.telegram?.generation, 2);
+    assert.equal(promoted.telegram?.cleanupPending, true);
+    assert.equal(f2.telegram.webhooks.has("9611969577"), true);
+
+    // Lose gen 1's token file before retrying cleanup.
+    await unlink(gen1Path);
+    await f2.restart();
+
+    const checked = await f2.send("telegram-check", {});
+    assert.equal(checked.outcome?.action, "telegram-check");
+    assert.equal(checked.outcome?.state, "connected");
+    assert.equal((checked.outcome as { cleanupPending?: boolean }).cleanupPending, true);
+    assert.equal(checked.telegram?.state, "connected");
+    assert.equal(checked.telegram?.cleanupPending, true);
+    assert.equal(checked.telegram?.cleanupCustodyMissing, true);
+    assert.equal(f2.telegram.webhooks.has("9611969577"), true);
+
+    await f2.restart();
+    const restarted = await f2.state();
+    assert.equal(restarted.telegram?.cleanupPending, true);
+    assert.equal(restarted.telegram?.cleanupCustodyMissing, true);
+
+    // Restoring gen 1's token lets telegram-check finish deleting A's webhook.
+    await writeFile(gen1Path, savedGen1, { mode: 0o600 });
+    const cleaned = await f2.send("telegram-check", {});
+    assert.equal(cleaned.telegram?.cleanupPending, undefined);
+    assert.equal(cleaned.telegram?.cleanupCustodyMissing, undefined);
+    assert.equal(f2.telegram.webhooks.has("9611969577"), false);
+    assert.equal(f2.telegram.webhooks.has("9621969588"), true);
+  } finally {
+    await f2.close();
+  }
+});
