@@ -27,6 +27,7 @@ import { RewardOffers, offerView } from "../packages/rewards/offers.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
+  REWARD_CLAIM_EXPIRY_MS,
   isRewardCreditExpired,
   rewardAddress,
   rewardId,
@@ -242,8 +243,12 @@ export async function rewardsCommunityApi(
           `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.settled_at AS offer_settled_at
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
-           WHERE c.program_id=? AND c.paid_atomic='0' ORDER BY c.credit_id LIMIT 5001`,
+           WHERE c.program_id=? AND c.paid_atomic='0'
+             AND NOT (c.claim_state='unclaimed' AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?)
+           ORDER BY c.credit_id LIMIT 5001`,
           store.program,
+          REWARD_CLAIM_EXPIRY_MS,
+          checkedAt,
         )
         .all<{
           amount_atomic: string;

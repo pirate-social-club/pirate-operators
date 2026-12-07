@@ -1107,15 +1107,27 @@ async function communityFetchBusiness(
               };
             })()
           : undefined;
+      const verification =
+        ports.rewards?.verification ??
+        (web2 && profile.mode === "simulated"
+          ? simulatedVeryEndpoints
+            ? rewardVeryProvider(fetch, simulatedVeryEndpoints)
+            : {
+                async open() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
+                async subject() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
+              }
+          : rewardVeryProvider(fetch));
       const result = await rewardsCommunityApi(
         request,
         {
           db: env.DB,
           profile,
           chain: ports.rewards?.chain ?? rewardChain(),
-          verification:
-            ports.rewards?.verification ??
-            rewardVeryProvider(fetch, simulatedVeryEndpoints),
+          verification,
           sources,
           now: ports.now,
           confirmedCutoffTimestamp:

@@ -397,8 +397,53 @@ test(
         rewards: {
           profile: rewardProfileConfig,
           simulatedPrizeUsdcAtomic: "10000000",
+          simulatedVeryBridgeUrl: "https://very-bridge.test/api/v1",
+          simulatedVeryVerifierUrl: "https://very-verify.test/api/v1/verify",
         },
       });
+      // Release builder must refuse omitting simulated Very endpoints on offline Web2 rewards.
+      assert.throws(
+        () =>
+          buildWeb2PrivatePracticeReleaseBindings({
+            deployment,
+            learning: {
+              study: true,
+              karaoke: true,
+              profile: {
+                schema: "pirate.study-private-runtime/5",
+                version: 5,
+                chainId: 6343,
+                communityId,
+                sourceChainId: 6343,
+                contract: studyContract,
+                releaseHash: ("0x" + "cc".repeat(32)) as Hex,
+                speechPolicyHash: digest(speechAdmission),
+              },
+              speechAdmission,
+              speechBudget: { service: "operator", className: "SpeechBudget" },
+              karaokeOperator: {
+                service: "operator",
+                address: karaokeOpAccount.address,
+                origin,
+                communityAddress: postsContract,
+                paymentChainId: 6343,
+                signatureChainId: 6343,
+                paymentToken: tokenAddress,
+                rpcUrl: "http://127.0.0.1:8545",
+                signerKeyFile: "/tmp/offline-signer.key",
+                quoteValidFrom: quoteFrom,
+                quoteValidUntil: quoteFrom + 3600,
+              },
+            },
+            rewards: {
+              profile: rewardProfileConfig,
+              simulatedPrizeUsdcAtomic: "10000000",
+            } as unknown as Parameters<
+              typeof buildWeb2PrivatePracticeReleaseBindings
+            >[0]["rewards"],
+          }),
+        /web2_simulated_very_endpoints_invalid/,
+      );
       const bindingTexts = Object.fromEntries(
         release.applicationBindings
           .filter((b): b is { name: string; text: string } => "text" in b)
@@ -686,6 +731,46 @@ test(
         assert.equal(page.items.length, 1);
         assert.equal(page.items[0]!.amount_atomic, "5000000");
         assert.equal(page.items[0]!.claim.status, "unclaimed");
+      }
+
+      // Offline Web2 simulated rewards without an injected verification provider and with
+      // both simulated Very URLs omitted must refuse verification with HTTP 503 and zero
+      // outbound calls (never falling through to hosted bridge.very.org / verify.very.org).
+      const envWithoutVeryUrls: CommunityEnv = { ...env };
+      delete envWithoutVeryUrls.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL;
+      delete envWithoutVeryUrls.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL;
+      const portsWithoutVerification = {
+        ...basePorts,
+        now: () => now,
+      };
+      const originalFetch = globalThis.fetch;
+      let outboundFetchCalls = 0;
+      globalThis.fetch = (async () => {
+        outboundFetchCalls += 1;
+        throw new Error("unexpected_outbound_fetch");
+      }) as typeof globalThis.fetch;
+      try {
+        const refuseIntentRes = await communityFetch(
+          new Request(`${origin}/api/rewards/claim-verification-intents`, {
+            method: "POST",
+            headers: {
+              origin,
+              cookie: singerA.cookie,
+              "x-csrf-token": singerA.csrf,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({}),
+          }),
+          envWithoutVeryUrls,
+          portsWithoutVerification,
+        );
+        assert.equal(refuseIntentRes.status, 503);
+        assert.deepEqual(await refuseIntentRes.json(), {
+          error: "web2_simulated_very_endpoints_required",
+        });
+        assert.equal(outboundFetchCalls, 0);
+      } finally {
+        globalThis.fetch = originalFetch;
       }
     } finally {
       await dispose();

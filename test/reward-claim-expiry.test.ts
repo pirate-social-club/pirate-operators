@@ -592,3 +592,114 @@ test("subject_conflict on an active credit never resurrects an already-expired c
     await f.dispose();
   }
 });
+
+test("operator overview excludes expired credits before the 5000-row liability cap while still bounding active liabilities", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const context = {
+      communityId: rewardHash(601) as `0x${string}`,
+      origin: "https://community.example",
+      chainId: 6343,
+      controller: rewardTestProfile.operatorWallet,
+    };
+    const singer = f.principals[0]!;
+    const operator = f.principals[2]!;
+    const opToken = "d".repeat(64);
+    await f.db
+      .prepare(
+        "INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES(?,?,?,?,?,?,?)",
+      )
+      .bind(
+        hashText(opToken),
+        context.communityId,
+        context.origin,
+        operator.accountId,
+        "binding_2",
+        "csrf_op_cap",
+        Date.now() + 365 * 24 * 60 * 60 * 1000,
+      )
+      .run();
+    const ports = {
+      db: f.db,
+      profile: rewardTestProfile,
+      chain: f.chain,
+      verification: f.provider,
+      sources: f.sources,
+      now: f.now,
+      songs: async () => [{ songKey: rewardHash(602), title: "Cap song" }],
+    };
+    async function operatorOverview() {
+      try {
+        return (await rewardsCommunityApi(
+          new Request(`${context.origin}/api/operator/rewards`, {
+            method: "GET",
+            headers: { cookie: `__Host-community_session=${opToken}` },
+          }),
+          ports,
+          context,
+          new Headers(),
+        ))!;
+      } catch (error) {
+        if (error instanceof CommunityError)
+          return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    }
+
+    // Settle an offer for two singers, then verify and accept only singer 0 (555000 atomic units)
+    // and insert 5,001 additional unclaimed credits on that settled offer.
+    await f.settle("offer_cap_01", "41");
+    const offer = await f.store.offer("offer_cap_01");
+    const settledAt = offer.settled_at!;
+    const s0Credits = await f.store.credits(singer.accountId);
+    assert.equal(s0Credits.length, 1);
+    const intent = await f.claims.intent(singer);
+    f.subjects.set("provider_1", "9001");
+    assert.equal((await f.claims.readIntent(singer, intent.intent_id)).state, "verified");
+    assert.equal(
+      (await f.claims.claim(singer, s0Credits[0]!.credit_id)).outcome,
+      "accepted",
+    );
+
+    await f.db.batch([
+      f.db.prepare(
+        `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 5001)
+         INSERT INTO community_accounts(account_id, author_id, created_at)
+         SELECT printf('acct_stale_%05d', n), printf('author_stale_%05d', n), 1 FROM seq`,
+      ),
+      f.db
+        .prepare(
+          `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 5001)
+           INSERT INTO reward_credits(credit_id, program_id, offer_id, account_id, wallet, amount_atomic, paid_atomic, claim_state)
+           SELECT printf('000_cred_stale_%05d', n), ?, 'offer_cap_01', printf('acct_stale_%05d', n),
+                  printf('0x%040x', n + 1000), '100000', '0', 'unclaimed' FROM seq`,
+        )
+        .bind(f.store.program),
+    ]);
+
+    // Before expiry, 5,002+ active unpaid credits must still fail closed with 409 reward_operator_page_limit.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 1000);
+    const activeCapRes = await operatorOverview();
+    assert.equal(activeCapRes.status, 409);
+    assert.deepEqual(await activeCapRes.json(), {
+      error: "reward_operator_page_limit",
+    });
+
+    // After 30 days from settled_at, expired unclaimed credits are filtered in SQL before LIMIT,
+    // so the operator overview succeeds and reports the 555000 accepted payable liability accurately.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
+    const expiredRes = await operatorOverview();
+    assert.equal(expiredRes.status, 200, await expiredRes.clone().text());
+    const overview = (await expiredRes.json()) as {
+      liabilities: Record<string, string>;
+    };
+    assert.deepEqual(overview.liabilities, {
+      total: "555000",
+      unclaimed: "0",
+      held: "0",
+      accepted: "555000",
+    });
+  } finally {
+    await f.dispose();
+  }
+});
