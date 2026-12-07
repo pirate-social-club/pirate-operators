@@ -32,6 +32,7 @@ import { Miniflare } from "miniflare";
 import {
   createPublicClient,
   createWalletClient,
+  custom,
   encodeAbiParameters,
   http,
   keccak256,
@@ -61,9 +62,12 @@ import {
   createManagedKeyClient,
   startManagedKeyAgent,
 } from "../deploy/linux/managed-key-channel.ts";
-import { createCommunitySpeechCredential } from "../deploy/linux/community-speech-credential.ts";
+import type { AddressInfo } from "node:net";
+import { openCommunitySpeechVault } from "../deploy/linux/community-speech-bootstrap.ts";
 import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
-import { createWeb2SpeechSetup } from "../apps/community-wizard/server/web2-speech-setup.ts";
+import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
+import type { Web2ActionView, Web2WizardView } from "../apps/community-wizard/server/web2-setup.ts";
+import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
 import {
   canonical,
@@ -106,8 +110,13 @@ import {
   dancePolicyHash,
   danceSourceHash,
   danceSubmissionId,
+  decodeDanceRegistration,
   type DanceDomain,
 } from "../packages/dance-chain/v2/wire.ts";
+import type {
+  PublicKaraokeResultsPage,
+  PublicStudyResultsPage,
+} from "../services/learning-public-readback.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import type {
   StudyLesson,
@@ -628,8 +637,8 @@ async function deployWeb2ContractsOnAnvil(
       policyHash,
       withdrawalEpoch,
       nonce: hashText(nonceLabel),
-      issuedAt: tSec,
-      validAfter: tSec,
+      issuedAt: tSec - 60n,
+      validAfter: tSec - 60n,
       expiresAt: tSec + 14n * 86_400n,
       submitBefore: tSec + 600n,
     };
@@ -1153,9 +1162,12 @@ test(
 
         for (const path of [
           "/api/study/lessons",
+          "/api/public/study/results",
           "/api/karaoke/attempt",
+          "/api/public/karaoke/results",
           `/api/public/posts/${chain.songPostId}/karaoke`,
           "/api/dance/catalogue",
+          "/api/public/dance/verdicts",
         ]) {
           const res = await communityFetch(
             new Request(`${ORIGIN}${path}`),
@@ -1221,12 +1233,17 @@ test(
       chain.lyricsManifest.lines as Array<{ text: string }>
     ).find((line) => !line.text.trim().startsWith("["))!.text;
 
-    // 4. Prove community-owned ElevenLabs API key vault + Wizard setup step
+    // 4. Prove community-owned ElevenLabs API key vault + installed Wizard HTTP
+    //    endpoints (/api/web2/state, /api/web2/speech-save, /api/web2/speech-reconcile,
+    //    /api/web2/speech-check) through openCommunitySpeechVault + createWeb2WizardRuntime
     //    against the offline ElevenLabs simulator (/v1/user).
-    const speechVaultDir = join(workDir, "speech-vault");
-    for (const sub of ["speech-op", "speech-keys", "speech-agent", "speech-cohort", "speech-vault"]) {
+    const wizardStateDir = join(workDir, "wizard-state");
+    const wizardDistDir = join(workDir, "wizard-dist");
+    const speechVaultDir = join(wizardStateDir, "community-speech-vault");
+    for (const sub of ["speech-op", "speech-keys", "speech-agent", "speech-cohort", "wizard-state", "wizard-dist"]) {
       await mkdir(join(workDir, sub), { mode: 0o700 });
     }
+    await writeFile(join(wizardDistDir, "index.html"), "<!doctype html><html></html>");
     const speechFrame = await processIdentity(process.pid);
     assert.ok(speechFrame);
     const lease = await acquireOperation(
@@ -1307,89 +1324,205 @@ test(
       });
     };
 
+    const wizardNotice = "Offline Linux Web2 launch wizard test.";
+    const wizardPolicy = parsePolicyDocument(
+      policyDocument({
+        schema: "pirate.hosted-enrollment-policy/1",
+        pilotId: "launch-offline-pilot",
+        serviceOrigin: "https://registrar.pirate.invalid",
+        deployment: {
+          schema: chain.deployment.directoryProfile.schema,
+          chainId: chain.deployment.directoryProfile.chainId,
+          directory: chain.deployment.directoryProfile.directory,
+          directoryCodeHash: chain.deployment.directoryProfile.directoryCodeHash,
+          directoryAbiSha256: chain.deployment.directoryProfile.directoryAbiSha256,
+          sourceCommit: chain.deployment.directoryProfile.sourceCommit,
+          deploymentBlock: BigInt(chain.deployment.directoryProfile.deploymentBlock),
+        },
+        registrar: registrarAccount.address.toLowerCase() as Address,
+        funder: registrarAccount.address.toLowerCase() as Address,
+        registrarRevision: "1",
+        noticeSha256: hashText(wizardNotice),
+        inviteMaxSeconds: 3600,
+        challengeSeconds: 600,
+        maxSafeBlockAgeSeconds: 3600,
+        broadcastRetrySeconds: 60,
+        maxBroadcastAttempts: 3,
+        registrationGas: "1000000",
+        topupGas: "100000",
+        maxFeePerGas: "1000000000",
+        maxPriorityFeePerGas: "100000000",
+        extraFeeCeiling: "0",
+        extraFeeField: "none",
+        globalCeiling: "1000000000000000000",
+        communityCeiling: "100000000000000000",
+        recipientCeiling: "50000000000000000",
+        controllerInitialWei: "10000000000000000",
+        publisherInitialWei: "10000000000000000",
+      }),
+    );
+
+    const startWizardHttp = async () => {
+      const vault = await openCommunitySpeechVault({
+        stateRoot: wizardStateDir,
+        lease,
+        channel: keyClient,
+        keyRef: "speech-master-key",
+        keyGeneration: 1,
+        installationId: chain.installationId,
+        send: fakeElevenLabsProbe,
+      });
+      const runtime = await createWeb2WizardRuntime({
+        directory: wizardStateDir,
+        dist: wizardDistDir,
+        custody: { assertHeld: () => lease.assertHeld() },
+        authorization: {
+          authorize: async (req) => {
+            assert.equal(req.headers["x-wizard-pair"], "installed-operator-session");
+          },
+        },
+        policy: wizardPolicy,
+        notice: wizardNotice,
+        deployment: {
+          rpcUrl: chain.deployment.rpcUrl,
+          posts: chain.deployment.posts,
+          ipfsGateways: chain.deployment.ipfsGateways,
+          freshness: chain.deployment.freshness,
+          postingPeriod: chain.deployment.postingPeriod,
+          managedOrigin: chain.deployment.managedOrigin,
+        },
+        configuration: {
+          operatorPayments: "0x0000000000000000000000000000000000000000",
+          signingKeyId: chain.config.feed.signingKeyId,
+          policies: chain.config.policies,
+        },
+        pinConfiguration: async () => {},
+        speechCredential: vault,
+        hostInstallationId: chain.installationId,
+        signingOrigin: "https://account.megaeth.com",
+      });
+      await new Promise<void>((resolve, reject) => {
+        runtime.server.once("error", reject);
+        runtime.server.listen(0, "127.0.0.1", () => {
+          runtime.server.removeListener("error", reject);
+          resolve();
+        });
+      });
+      const port = (runtime.server.address() as AddressInfo).port;
+      const origin = `http://127.0.0.1:${port}`;
+      const getState = async () => {
+        const res = await fetch(`${origin}/api/web2/state`, {
+          headers: { "x-wizard-pair": "installed-operator-session" },
+        });
+        assert.equal(res.status, 200, await res.clone().text());
+        return (await res.json()) as { csrf: string; view: Web2WizardView };
+      };
+      const postAction = async (
+        csrf: string,
+        action: "speech-save" | "speech-reconcile" | "speech-check",
+        body: Record<string, unknown>,
+      ) => {
+        const res = await fetch(`${origin}/api/web2/${action}`, {
+          method: "POST",
+          headers: {
+            origin,
+            "x-wizard-token": csrf,
+            "x-wizard-pair": "installed-operator-session",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200, await res.clone().text());
+        return (await res.json()) as { csrf: string; view: Web2ActionView };
+      };
+      return {
+        vault,
+        runtime,
+        getState,
+        postAction,
+        close: async () => {
+          await runtime.close();
+          vault.dispose();
+        },
+      };
+    };
+
     let resolvedSpeechApiKey: string;
     try {
-      const vault1 = await createCommunitySpeechCredential({
-        directory: speechVaultDir,
-        lease,
-        channel: keyClient,
-        keyRef: "speech-master-key",
-        keyGeneration: 1,
-        installationId: chain.installationId,
-        send: fakeElevenLabsProbe,
-      });
-      const wizardSpeech1 = createWeb2SpeechSetup({ speech: vault1 });
-      assert.deepEqual(await wizardSpeech1.read(), { state: "empty" });
+      const wiz1 = await startWizardHttp();
+      try {
+        const initial = await wiz1.getState();
+        assert.deepEqual(initial.view.speechCredential, { state: "empty" });
 
-      // Invalid API key is declined and commits nothing.
-      const declined = await wizardSpeech1.act("speech-save", {
-        apiKey: "wrong-elevenlabs-key",
-        requestId: "11".repeat(16),
-        baseGeneration: null,
-      });
-      assert.deepEqual(declined, { action: "speech-save", state: "declined" });
-      assert.deepEqual(await wizardSpeech1.read(), { state: "empty" });
+        // Invalid API key is declined over HTTP and commits nothing.
+        const declined = await wiz1.postAction(initial.csrf, "speech-save", {
+          apiKey: "wrong-elevenlabs-key",
+          requestId: "11".repeat(16),
+          baseGeneration: null,
+        });
+        assert.deepEqual(declined.view.outcome, {
+          action: "speech-save",
+          state: "declined",
+        });
+        assert.deepEqual(declined.view.speechCredential, { state: "empty" });
 
-      // Valid API key verifies against fake ElevenLabs and saves generation 1.
-      const saveReqId = "22".repeat(16);
-      const saved = await wizardSpeech1.act("speech-save", {
-        apiKey: SIM_API_KEY,
-        requestId: saveReqId,
-        baseGeneration: null,
-      });
-      assert.deepEqual(saved, {
-        action: "speech-save",
-        state: "saved",
-        generation: 1,
-        recovered: false,
-      });
+        // Valid API key verifies against fake ElevenLabs and saves generation 1.
+        const saveReqId = "22".repeat(16);
+        const saved = await wiz1.postAction(declined.csrf, "speech-save", {
+          apiKey: SIM_API_KEY,
+          requestId: saveReqId,
+          baseGeneration: null,
+        });
+        assert.deepEqual(saved.view.outcome, {
+          action: "speech-save",
+          state: "saved",
+          generation: 1,
+          recovered: false,
+        });
+        assert.equal(saved.view.speechCredential?.state, "saved");
+        assert.equal(saved.view.speechCredential?.generation, 1);
 
-      // Confirm plaintext API key never appears in vault files or Wizard view.
-      const view = await wizardSpeech1.read();
-      assert.equal(view?.state, "saved");
-      assert.equal(view?.generation, 1);
-      assert.equal(JSON.stringify(view).includes(SIM_API_KEY), false);
-      for (const file of await readdir(speechVaultDir)) {
-        const raw = await readFile(join(speechVaultDir, file), "utf8");
-        assert.equal(raw.includes(SIM_API_KEY), false, `secret leaked in ${file}`);
+        // Confirm plaintext API key never appears in HTTP responses or vault files.
+        assert.equal(JSON.stringify(saved).includes(SIM_API_KEY), false);
+        for (const file of await readdir(speechVaultDir)) {
+          const raw = await readFile(join(speechVaultDir, file), "utf8");
+          assert.equal(raw.includes(SIM_API_KEY), false, `secret leaked in ${file}`);
+        }
+
+        // Lost-reply reconcile recovers generation 1 by requestId over HTTP.
+        const reconciled = await wiz1.postAction(saved.csrf, "speech-reconcile", {
+          requestId: saveReqId,
+        });
+        assert.deepEqual(reconciled.view.outcome, {
+          action: "speech-reconcile",
+          state: "saved",
+          generation: 1,
+        });
+
+        // Recheck active credential over HTTP before restarting Wizard.
+        const checked = await wiz1.postAction(reconciled.csrf, "speech-check", {});
+        assert.deepEqual(checked.view.outcome, {
+          action: "speech-check",
+          state: "ok",
+        });
+      } finally {
+        await wiz1.close();
       }
 
-      // Lost-reply reconcile recovers generation 1 by requestId without re-entering key.
-      const reconciled = await wizardSpeech1.act("speech-reconcile", {
-        requestId: saveReqId,
-      });
-      assert.deepEqual(reconciled, {
-        action: "speech-reconcile",
-        state: "saved",
-        generation: 1,
-      });
+      // Restart the installed Wizard HTTP runtime and verify state recovery + server-side key use.
+      const wiz2 = await startWizardHttp();
+      try {
+        const restarted = await wiz2.getState();
+        assert.equal(restarted.view.speechCredential?.state, "saved");
+        assert.equal(restarted.view.speechCredential?.generation, 1);
+        assert.equal(restarted.view.speechCredential?.observation?.outcome, "ok");
+        assert.equal(JSON.stringify(restarted).includes(SIM_API_KEY), false);
 
-      // Recheck active credential and verify restart readback from disk.
-      assert.deepEqual(await wizardSpeech1.act("speech-check", {}), {
-        action: "speech-check",
-        state: "ok",
-      });
-      vault1.dispose();
-
-      const vault2 = await createCommunitySpeechCredential({
-        directory: speechVaultDir,
-        lease,
-        channel: keyClient,
-        keyRef: "speech-master-key",
-        keyGeneration: 1,
-        installationId: chain.installationId,
-        send: fakeElevenLabsProbe,
-      });
-      const wizardSpeech2 = createWeb2SpeechSetup({ speech: vault2 });
-      const restartedView = await wizardSpeech2.read();
-      assert.equal(restartedView?.state, "saved");
-      assert.equal(restartedView?.generation, 1);
-      assert.equal(restartedView?.observation?.outcome, "ok");
-
-      // Resolve key server-side from the encrypted vault for runtime wiring.
-      resolvedSpeechApiKey = await vault2.useApiKey(async (k) => k);
-      assert.equal(resolvedSpeechApiKey, SIM_API_KEY);
-      vault2.dispose();
+        resolvedSpeechApiKey = await wiz2.vault.useApiKey(async (k) => k);
+        assert.equal(resolvedSpeechApiKey, SIM_API_KEY);
+      } finally {
+        await wiz2.close();
+      }
     } finally {
       await probeMf.dispose();
     }
@@ -1570,24 +1703,45 @@ test(
       const operatorOrigin = (await mf.ready).origin;
 
       const jobs: PrivateMediaJob[] = [];
-      const verdictPublisher = createCanonicalChainVerdictPublisher({
-        source: chain.publicationSource,
-        sourcePin: chain.danceSourcePin,
-        client: anvil.client,
-        walletClient: chain.publisherWallet,
-        publisherAccount,
-        songPostIdForKey: (key) =>
-          key === chain.songKey ? chain.songPostId : null,
-        grantIdFor: (kind, wallet) => {
-          const found = chain.grants.get(`${kind}:${wallet.toLowerCase()}`);
-          assert.ok(found, `missing on-chain grant for ${kind}:${wallet}`);
-          return found;
-        },
+      let safeBlockLag = 0;
+      const lagAwareClient = createPublicClient({
+        cacheTime: 0,
+        transport: custom({
+          async request({ method, params }) {
+            if (
+              method === "eth_getBlockByNumber" &&
+              params?.[0] === "safe"
+            ) {
+              const latestHex = (await anvil.rpc("eth_blockNumber", [])) as Hex;
+              const target = BigInt(latestHex) - BigInt(safeBlockLag);
+              return anvil.rpc("eth_getBlockByNumber", [
+                `0x${(target > 0n ? target : 0n).toString(16)}`,
+                Boolean(params[1]),
+              ]);
+            }
+            return anvil.rpc(method, Array.isArray(params) ? params : []);
+          },
+        }),
       });
-      assert.equal(verdictPublisher.mode, "canonical-chain/1");
+
+      const danceSourceJson = JSON.stringify({
+        schema: "pirate.dance-canonical-source/2",
+        domain: {
+          chainId: chain.publicationSource.domain.chainId.toString(),
+          verifier: chain.publicationSource.domain.verifier,
+          communityId: chain.publicationSource.domain.communityId,
+        },
+        pin: {
+          ...chain.publicationSource.pin,
+          deploymentBlock: chain.publicationSource.pin.deploymentBlock.toString(),
+        },
+        sourceHash: chain.publicationSource.sourceHash,
+        capturePolicy: chain.publicationSource.capturePolicy,
+        capturePolicyRuntimeHash: chain.publicationSource.capturePolicyRuntimeHash,
+      });
 
       const publicReads: NonNullable<CommunityDependencies["publicReads"]> = {
-        client: anvil.client,
+        client: lagAwareClient,
         profile: {
           address: chain.posts.address,
           runtimeCodeHash: chain.deployment.posts.runtimeCodeHash,
@@ -1688,11 +1842,9 @@ test(
         KARAOKE_PAYMENT_TOKEN: "0x0000000000000000000000000000000000000001",
         KARAOKE_RPC_URL: anvil.rpcUrl,
         KARAOKE_SIGNATURE_CHAIN_ID: String(CHAIN_ID),
-        DANCE_PRIVATE_V2_INPUTS: {
-          policy: chain.dancePolicy,
-          renderer,
-          verdictPublisher,
-        },
+        DANCE_PRIVATE_V2_POLICY_JSON: JSON.stringify(chain.dancePolicy),
+        DANCE_PRIVATE_V2_SOURCE_JSON: danceSourceJson,
+        DANCE_PRIVATE_V2_RENDERER: renderer,
       };
 
       const ports: CommunityDependencies = {
@@ -1942,7 +2094,17 @@ test(
         }
       }
 
-      return { mf, db, env, ports, call, drainJobs };
+      return {
+        mf,
+        db,
+        env,
+        ports,
+        call,
+        drainJobs,
+        setSafeBlockLag: (lag: number) => {
+          safeBlockLag = lag;
+        },
+      };
     }
 
     // Boot fresh installed runtime (Phase 1).
@@ -1975,7 +2137,8 @@ test(
       const simEnv: CommunityEnv = {
         ...rt.env,
         DANCE_PRIVATE_V2_INPUTS: {
-          ...rt.env.DANCE_PRIVATE_V2_INPUTS!,
+          policy: chain.dancePolicy,
+          renderer: rt.env.DANCE_PRIVATE_V2_RENDERER!,
           verdictPublisher: simPublisher,
         },
       };
@@ -2409,6 +2572,12 @@ test(
       "ready",
       `media not ready after drain: ${JSON.stringify(mediaStateAfterDrain)}`,
     );
+    assert.equal(typeof mediaStateAfterDrain.sealedAt, "number");
+    const uploadSealedAtMs = mediaStateAfterDrain.sealedAt!;
+
+    // Delay Submit past upload seal to prove the 7-day review deadline stays
+    // anchored to server upload seal in both the receipt and on-chain registration.
+    await new Promise((r) => setTimeout(r, 1200));
 
     const submitDanceRes = await rt.call("/api/dance/reviews", {
       method: "POST",
@@ -2431,13 +2600,33 @@ test(
     );
     const danceReceipt = (await submitDanceRes.json()) as DanceReceipt;
     assert.equal(danceReceipt.reviewId, danceCapture.captureId);
+    const reviewRowAfterSubmit = await rt.db
+      .prepare("SELECT receipt_json FROM dance_reviews WHERE review_id=?")
+      .bind(danceCapture.captureId)
+      .first<{ receipt_json: string }>();
+    assert.ok(reviewRowAfterSubmit?.receipt_json);
+    const storedDanceReceipt = JSON.parse(reviewRowAfterSubmit.receipt_json) as {
+      sealedAtMs: number;
+      trustedSubmittedAtMs: number;
+      reviewDeadlineMs: number;
+    };
+    assert.equal(storedDanceReceipt.sealedAtMs, uploadSealedAtMs);
+    assert.ok(
+      storedDanceReceipt.trustedSubmittedAtMs >= uploadSealedAtMs + 1000,
+      `expected delayed submit after seal: ${JSON.stringify(storedDanceReceipt)}`,
+    );
+    assert.equal(
+      storedDanceReceipt.reviewDeadlineMs,
+      uploadSealedAtMs + 604_800_000,
+      "receipt reviewDeadlineMs must be 7 days from upload seal",
+    );
 
-    // Advance anvil clock so chain block timestamp >= trustedSubmittedAtMs.
+    // Advance anvil clock so chain block timestamp >= trustedSubmittedAtMs and >= decision time.
     const latestBlock = await anvil.client.getBlock({ blockTag: "latest" });
     const targetBlockTs = Math.max(
       Number(latestBlock.timestamp) + 2,
       clockSec + 2,
-      Math.ceil(Date.now() / 1000) + 2,
+      Math.ceil(Date.now() / 1000) + 5,
     );
     await anvil.rpc("evm_setNextBlockTimestamp", [targetBlockTs]);
     await anvil.rpc("evm_mine", []);
@@ -2455,6 +2644,55 @@ test(
       "Dance submission appears in authorized second-operator queue",
     );
 
+    const verdictRequestBody = JSON.stringify({
+      commandId: "cmd-launch-verdict-1",
+      revision: 1,
+      verdict: "pass",
+      consentVersion: chain.dancePolicy.reviewerConsent!.version,
+    });
+
+    // 11a. Pending safe finality: when safe head lags behind the mined block,
+    //      the canonical publisher must NOT return canonical:true/finality:safe
+    //      or publish the verdict publicly; it fails retryably with 503.
+    rt.setSafeBlockLag(1);
+    const pendingFinalityRes = await rt.call(
+      `/api/dance/reviews/${danceCapture.captureId}/verdict`,
+      {
+        method: "POST",
+        headers: {
+          ...danceHeaders(reviewer),
+          "content-type": "application/json",
+        },
+        body: verdictRequestBody,
+      },
+    );
+    assert.equal(
+      pendingFinalityRes.status,
+      503,
+      await pendingFinalityRes.clone().text(),
+    );
+    assert.deepEqual(await pendingFinalityRes.json(), {
+      error: "dance_verdict_finality_pending",
+    });
+
+    const unconfirmedPublicRes = await rt.call(
+      `/api/public/dance/verdicts?wallet=${encodeURIComponent(learner.wallet)}`,
+    );
+    assert.equal(unconfirmedPublicRes.status, 200);
+    assert.equal(
+      ((await unconfirmedPublicRes.json()) as DancePublicVerdictsPage).items.length,
+      0,
+      "unconfirmed verdict must not appear on /api/public/dance/verdicts before safe finality",
+    );
+
+    // 11b. Advance chain time and let safe head catch up, then replay the exact
+    //      same verdict command: replay must reuse the original immutable
+    //      intentAcceptedAtMs/commandHash with zero duplicate transaction.
+    const blockBeforeReplay = await anvil.client.getBlockNumber();
+    await anvil.rpc("evm_increaseTime", [10]);
+    await anvil.rpc("evm_mine", []);
+    rt.setSafeBlockLag(0);
+
     const verdictRes = await rt.call(
       `/api/dance/reviews/${danceCapture.captureId}/verdict`,
       {
@@ -2463,36 +2701,117 @@ test(
           ...danceHeaders(reviewer),
           "content-type": "application/json",
         },
-        body: JSON.stringify({
-          commandId: "cmd-launch-verdict-1",
-          revision: 1,
-          verdict: "pass",
-          consentVersion: chain.dancePolicy.reviewerConsent!.version,
-        }),
+        body: verdictRequestBody,
       },
     );
     assert.equal(verdictRes.status, 200, await verdictRes.clone().text());
     const committedVerdict = (await verdictRes.json()) as DanceReceipt;
     assert.equal(committedVerdict.reviewId, danceCapture.captureId);
     assert.equal(committedVerdict.commandId, "cmd-launch-verdict-1");
+    assert.equal(
+      await anvil.client.getBlockNumber(),
+      blockBeforeReplay + 1n,
+      "idempotent replay after finality must not mine a second transaction",
+    );
 
-    // Verify verdict directly on DanceVerdictsV2 on real local anvil!
+    // Verify verdict AND exact seal-anchored reviewDeadlineMs directly on DanceVerdictsV2 on anvil!
     const expectedSubId = danceSubmissionId(
       chain.publicationSource.domain,
       learnerAccount.address.toLowerCase() as Address,
       danceCapture.captureId as Hex,
     );
-    const onChainVerdict = await anvil.client.readContract({
-      address: chain.dance.address,
-      abi: danceVerdictsAbi,
-      functionName: "verdicts",
-      args: [expectedSubId],
-    });
+    const [onChainVerdict, onChainReg] = await Promise.all([
+      anvil.client.readContract({
+        address: chain.dance.address,
+        abi: danceVerdictsAbi,
+        functionName: "verdicts",
+        args: [expectedSubId],
+      }),
+      anvil.client.readContract({
+        address: chain.dance.address,
+        abi: danceVerdictsAbi,
+        functionName: "registrationOf",
+        args: [expectedSubId],
+      }),
+    ]);
     assert.equal(onChainVerdict[5], 1, "on-chain DanceVerdictsV2 category must be PASS (1)");
     assert.equal(
       onChainVerdict[3].toLowerCase(),
       reviewer.wallet,
       "on-chain DanceVerdictsV2 reviewer wallet must match second operator",
+    );
+    const decodedReg = decodeDanceRegistration(
+      chain.publicationSource.domain,
+      onChainReg[0],
+      onChainReg[1],
+      onChainReg[2],
+    );
+    assert.equal(
+      decodedReg.submission.reviewDeadlineMs,
+      BigInt(storedDanceReceipt.reviewDeadlineMs),
+      "on-chain DanceVerdictsV2 reviewDeadlineMs must equal seal-anchored receipt deadline",
+    );
+    assert.equal(
+      decodedReg.submission.trustedSubmittedAtMs,
+      BigInt(storedDanceReceipt.trustedSubmittedAtMs),
+      "on-chain DanceVerdictsV2 trustedSubmittedAtMs must equal receipt submit time",
+    );
+
+    // 11c. Verify canonical publisher refuses policy hash mismatches without overwriting them.
+    const mismatchPublisher = createCanonicalChainVerdictPublisher({
+      source: chain.publicationSource,
+      sourcePin: chain.danceSourcePin,
+      client: anvil.client,
+      walletClient: chain.publisherWallet,
+      publisherAccount,
+      songPostIdForKey: (key) => (key === chain.songKey ? chain.songPostId : null),
+    });
+    const savedReviewRow = await rt.db
+      .prepare(
+        `SELECT c.capture_json, k.consent_json, r.receipt_json, r.media_json,
+                d.command_id, d.preimage_json, d.local_integrity_hash
+         FROM dance_captures c
+         JOIN dance_consents k ON k.capture_id=c.capture_id
+         JOIN dance_reviews r ON r.review_id=c.capture_id
+         JOIN dance_decision_intents d ON d.review_id=c.capture_id
+         WHERE r.review_id=?`,
+      )
+      .bind(danceCapture.captureId)
+      .first<{
+        capture_json: string;
+        consent_json: string;
+        receipt_json: string;
+        media_json: string;
+        command_id: string;
+        preimage_json: string;
+        local_integrity_hash: string;
+      }>();
+    assert.ok(savedReviewRow);
+    const tamperedCapture = {
+      ...JSON.parse(savedReviewRow.capture_json),
+      consent: JSON.parse(savedReviewRow.consent_json),
+      rulesHash: hashText("tampered-rules-document"),
+    };
+    await assert.rejects(
+      () =>
+        mismatchPublisher.publish({
+          review: {
+            reviewId: danceCapture.captureId,
+            capture: tamperedCapture,
+            receipt: JSON.parse(savedReviewRow.receipt_json),
+            media: JSON.parse(savedReviewRow.media_json),
+          } as never,
+          intent: {
+            intentId: savedReviewRow.command_id,
+            commandId: savedReviewRow.command_id,
+            preimage: JSON.parse(savedReviewRow.preimage_json),
+            localIntegrityHash: savedReviewRow.local_integrity_hash,
+          },
+          verdict: "pass",
+          committedAtMs: Date.now(),
+        }),
+      (err: { code?: string; status?: number }) =>
+        err?.code === "dance_policy_mismatch" && err?.status === 409,
     );
 
     // 12. Restart runtime cleanly against the same persistent D1 + R2 + DO + anvil
@@ -2503,7 +2822,7 @@ test(
     rt = await bootInstalledRuntime("restarted");
     disposed = false;
 
-    // 12a. Study readback after restart.
+    // 12a. Study readback after restart (signed-in AND signed-out public readback).
     const studyAfterRestartRes = await rt.call(
       `/api/study/lessons/${studyLessonId}`,
       {
@@ -2522,7 +2841,32 @@ test(
     assert.equal(studyAfterRestart.lessonId, studyLessonId);
     assert.equal(studyAfterRestart.progress.firstPassCorrect, 1);
 
-    // 12b. Karaoke readback after restart (attempt result + history).
+    const publicStudyRes = await rt.call(
+      `/api/public/study/results?wallet=${encodeURIComponent(learner.wallet)}&postId=${encodeURIComponent(chain.songPostId)}`,
+    );
+    assert.equal(
+      publicStudyRes.status,
+      200,
+      await publicStudyRes.clone().text(),
+    );
+    const publicStudyText = await publicStudyRes.clone().text();
+    assert.equal(publicStudyText.includes(learner.accountId), false);
+    assert.equal(publicStudyText.includes("heardTranscript"), false);
+    const publicStudy = JSON.parse(publicStudyText) as PublicStudyResultsPage;
+    assert.equal(publicStudy.schema, "pirate.public-study-results/1");
+    assert.ok(
+      publicStudy.items.some(
+        (item) =>
+          item.lessonId === studyLessonId &&
+          item.wallet === learner.wallet &&
+          item.postId === chain.songPostId &&
+          item.progress.firstPassCorrect === 1 &&
+          item.assessedAttempts.some((a) => a.correct),
+      ),
+      `signed-out /api/public/study/results missing Study result after restart: ${publicStudyText}`,
+    );
+
+    // 12b. Karaoke readback after restart (signed-in attempt + history AND signed-out public readback).
     const karaokeAfterRestartRes = await rt.call(
       `/api/karaoke/attempt?postId=${chain.songPostId}`,
       {
@@ -2554,6 +2898,32 @@ test(
       true,
     );
     assert.equal(karaokeAfterRestart.record.consent, null);
+
+    const publicKaraokeRes = await rt.call(
+      `/api/public/karaoke/results?wallet=${encodeURIComponent(learner.wallet)}&postId=${encodeURIComponent(chain.songPostId)}`,
+    );
+    assert.equal(
+      publicKaraokeRes.status,
+      200,
+      await publicKaraokeRes.clone().text(),
+    );
+    const publicKaraokeText = await publicKaraokeRes.clone().text();
+    assert.equal(publicKaraokeText.includes(learner.accountId), false);
+    assert.equal(publicKaraokeText.includes("sessionKey"), false);
+    const publicKaraoke = JSON.parse(publicKaraokeText) as PublicKaraokeResultsPage;
+    assert.equal(publicKaraoke.schema, "pirate.public-karaoke-results/1");
+    assert.ok(
+      publicKaraoke.items.some(
+        (item) =>
+          item.ticketId === ticketId &&
+          item.wallet === learner.wallet &&
+          item.postId === chain.songPostId &&
+          item.status === "completed" &&
+          item.lines.length > 0 &&
+          item.lines.every((l) => l.status === "assessed" && (l.scoreBps ?? 0) >= 8000),
+      ),
+      `signed-out /api/public/karaoke/results missing Karaoke result after restart: ${publicKaraokeText}`,
+    );
 
     const historyAfterRestartRes = await rt.call("/api/karaoke/history", {
       method: "POST",

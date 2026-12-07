@@ -17,7 +17,12 @@ import {
   type AuthorityRecoveryPorts,
 } from "../packages/community-setup/authority-recovery.ts";
 import { privateKeyToAccount } from "viem/accounts";
-import { BaseError, ContractFunctionRevertedError, keccak256, type Hex } from "viem";
+import { BaseError, ContractFunctionRevertedError, keccak256, type Address, type Hex } from "viem";
+import {
+  readPublicKaraokeResults,
+  readPublicStudyResults,
+} from "./learning-public-readback.ts";
+import { createCanonicalChainVerdictPublisherFromEnv } from "./dance-canonical-verdict-publisher.ts";
 import {
   installationReadbackMessage,
   installationReadbackTypedData,
@@ -200,6 +205,11 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** In-process Root composition for Web2 private-v2 Dance; requires matching
    * COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON activities.dance.policyHash. */
   DANCE_PRIVATE_V2_INPUTS?: DancePrivatePracticeRuntimeInputs;
+  /** Serializable Worker bindings for installed Linux/Worker Web2 private-v2 Dance. */
+  DANCE_PRIVATE_V2_POLICY_JSON?: string;
+  DANCE_PRIVATE_V2_SOURCE_JSON?: string;
+  DANCE_PRIVATE_V2_RENDERER?: Pick<Fetcher, "fetch">;
+  DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
@@ -329,6 +339,54 @@ function deploymentProfile(env:CommunityEnv) {
 /** Verified public configuration documents for this warm isolate only; chain
  * reads and stored-row checks stay per request. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
+  return Boolean(
+    env.DANCE_PRIVATE_V2_INPUTS ||
+      (env.DANCE_PRIVATE_V2_POLICY_JSON &&
+        env.DANCE_PRIVATE_V2_SOURCE_JSON &&
+        env.DANCE_PRIVATE_V2_RENDERER),
+  );
+}
+function resolveWeb2PrivateDanceV2Inputs(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  publicReads: PublicReadPorts,
+  communityId: string,
+): DancePrivatePracticeRuntimeInputs | null {
+  if (env.DANCE_PRIVATE_V2_INPUTS) return env.DANCE_PRIVATE_V2_INPUTS;
+  if (
+    !env.DANCE_PRIVATE_V2_POLICY_JSON ||
+    !env.DANCE_PRIVATE_V2_SOURCE_JSON ||
+    !env.DANCE_PRIVATE_V2_RENDERER
+  )
+    return null;
+  let policy: DancePrivatePolicyV2;
+  try {
+    policy = JSON.parse(env.DANCE_PRIVATE_V2_POLICY_JSON) as DancePrivatePolicyV2;
+  } catch {
+    insist(false, "dance_private_v2_runtime_required", 503);
+  }
+  const publisherKey = (env.DANCE_PUBLISHER_PRIVATE_KEY ??
+    env.COMMUNITY_PUBLISHER_PRIVATE_KEY) as string;
+  insist(
+    /^0x[0-9a-fA-F]{64}$/.test(publisherKey),
+    "dance_private_v2_runtime_required",
+    503,
+  );
+  const verdictPublisher = createCanonicalChainVerdictPublisherFromEnv({
+    sourceJson: env.DANCE_PRIVATE_V2_SOURCE_JSON,
+    publisherPrivateKey: publisherKey as Hex,
+    rpcUrl: deployment.rpcUrl,
+    client: publicReads.client,
+    db: env.DB,
+    communityId,
+  });
+  return {
+    policy,
+    renderer: env.DANCE_PRIVATE_V2_RENDERER,
+    verdictPublisher,
+  };
+}
 function web2PrivateDanceV2Factory(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
@@ -337,7 +395,12 @@ function web2PrivateDanceV2Factory(
   freshConfig: () => Promise<CommunityConfig>,
 ) {
   return async (config: CommunityConfig) => {
-    const selectedInputs = env.DANCE_PRIVATE_V2_INPUTS;
+    const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
+      env,
+      deployment,
+      publicReads,
+      config.communityId,
+    );
     const currentProfile = communityPrivatePractice(env, deployment);
     insist(
       selectedInputs &&
@@ -466,7 +529,7 @@ function dependencies(
             currentConfiguration: async () => (await readHistory()).at(-1)!,
             publicReads: ordinaryPublicReads,
           })
-        : privatePractice?.activities.dance && env.DANCE_PRIVATE_V2_INPUTS
+        : privatePractice?.activities.dance && hasWeb2PrivateDanceV2Bindings(env)
           ? web2PrivateDanceV2Factory(
               env,
               deployment,
@@ -590,15 +653,16 @@ function web2ExcludedPath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
     ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
     "/api/rewards", "/api/operator/rewards", "/api/operator/song-alignment", "/api/community/join",
+    "/api/public/study/results", "/api/public/karaoke/results", "/api/public/dance/verdicts",
     "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
 }
 function danceProductionAllows(env: CommunityEnv, path: string) {
   return !!env.DANCE_PRODUCTION_INPUTS &&
-    ["/api/dance", "/api/media"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+    ["/api/dance", "/api/media", "/api/public/dance/verdicts"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
 }
 function privateKaraokePath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
-    ["/api/karaoke", "/karaoke", "/api/operator/song-alignment"].some(
+    ["/api/karaoke", "/karaoke", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
       (prefix) => path === prefix || path.startsWith(prefix + "/"),
     );
 }
@@ -618,7 +682,7 @@ async function communityFetchBusiness(
     web2 &&
     !env.DANCE_PRODUCTION_INPUTS &&
     privatePractice?.activities.dance &&
-    env.DANCE_PRIVATE_V2_INPUTS
+    hasWeb2PrivateDanceV2Bindings(env)
   ) {
     const resolvedReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
@@ -648,7 +712,7 @@ async function communityFetchBusiness(
       web2 &&
       !danceProduction &&
       !!privatePractice?.activities.dance &&
-      (hasProvidedDance || !!env.DANCE_PRIVATE_V2_INPUTS) &&
+      (hasProvidedDance || hasWeb2PrivateDanceV2Bindings(env)) &&
       (url.pathname === "/api/public/dance/verdicts" ||
         ["/api/dance", "/api/media"].some(
           (prefix) =>
@@ -671,7 +735,7 @@ async function communityFetchBusiness(
     // Explicit selection cannot route unfinished private Karaoke/Dance into
     // their historical public handlers when no private runtime is installed.
     if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && privatePracticeAllows(privatePractice,url.pathname) &&
-      !["/api/study","/study"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
+      !["/api/study","/study","/api/public/study/results"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
     const policy = !web2 && learningPolicyPage(
       url.pathname,
@@ -1314,7 +1378,7 @@ async function communityFetchBusiness(
         (!web2 ||
           hasProvidedDance ||
           env.DANCE_PRODUCTION_INPUTS !== undefined ||
-          (!!privatePractice?.activities.dance && !!env.DANCE_PRIVATE_V2_INPUTS))
+          (!!privatePractice?.activities.dance && hasWeb2PrivateDanceV2Bindings(env)))
       ) {
         try {
           const runtime = await ports.privateDance(config);
@@ -1383,6 +1447,41 @@ async function communityFetchBusiness(
         policyVersion: config.policies.admission.version,
       };
       return reply(capabilities);
+    }
+    if (url.pathname === "/api/public/study/results") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      if (web2) requirePrivateStudy(env, config, privatePractice);
+      return reply(
+        await readPublicStudyResults({
+          db: env.DB,
+          communityId: config.communityId,
+          wallet: url.searchParams.get("wallet"),
+          postId: url.searchParams.get("postId"),
+        }),
+      );
+    }
+    if (url.pathname === "/api/public/karaoke/results") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      if (web2) requirePrivateKaraoke(env, config, privatePractice);
+      insist(
+        env.KARAOKE_OPERATOR_ADDRESS &&
+          /^0x[0-9a-fA-F]{40}$/.test(env.KARAOKE_OPERATOR_ADDRESS),
+        "karaoke_unavailable",
+        503,
+      );
+      const sigChainId = Number(
+        env.KARAOKE_SIGNATURE_CHAIN_ID ?? env.KARAOKE_PAYMENT_CHAIN_ID ?? config.chainId,
+      );
+      return reply(
+        await readPublicKaraokeResults({
+          db: env.DB,
+          communityId: config.communityId,
+          operatorAddress: env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address,
+          signatureChainId: sigChainId,
+          wallet: url.searchParams.get("wallet"),
+          postId: url.searchParams.get("postId"),
+        }),
+      );
     }
     if (request.method === "GET" && url.pathname === "/api/public/community")
       return reply({
@@ -1745,7 +1844,7 @@ export async function communityScheduled(
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
     }
-    if(privatePractice?.activities.dance && (provided?.privateDance || env.DANCE_PRIVATE_V2_INPUTS)) {
+    if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
       insist(ports.privateDance,"dance_private_v2_runtime_required",503);
       const runtime = await ports.privateDance(config);
       insist(
@@ -1888,7 +1987,7 @@ export async function communityQueue(
     isWeb2Deployment(deployment) &&
     !env.DANCE_PRODUCTION_INPUTS &&
     queuePractice?.activities.dance &&
-    env.DANCE_PRIVATE_V2_INPUTS
+    hasWeb2PrivateDanceV2Bindings(env)
   ) {
     const resolvedReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
@@ -1927,7 +2026,7 @@ export async function communityQueue(
         const web2PrivateDance =
           isWeb2Deployment(deployment) &&
           !!communityPrivatePractice(env, deployment)?.activities.dance &&
-          (!!provided?.privateDance || !!env.DANCE_PRIVATE_V2_INPUTS);
+          (!!provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env));
         insist(
           !isWeb2Deployment(deployment) ||
             !!env.DANCE_PRODUCTION_INPUTS ||

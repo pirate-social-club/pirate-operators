@@ -515,6 +515,10 @@ export async function karaokeAttempt(
     }
     await settleTicket(env, store, wallet, ticketId, true);
     await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
+    await store.set(
+      `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
+      { postId, result },
+    );
   }
   insist(result, "karaoke_result_pending", 409);
   const record = await call<{

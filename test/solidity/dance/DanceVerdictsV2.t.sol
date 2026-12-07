@@ -561,4 +561,36 @@ contract DanceVerdictsV2Test is DanceV2Fixture {
         source.runtimeCodeHash = bytes32(uint256(26));
         require(Wire.sourceHash(d, source) == 0x201fee527872f0ad873918fbf89ddd330c5d259b633d727e7b58886ffe014170);
     }
+
+    function testDelayedSubmissionPreservesSealAnchoredReviewDeadline() public {
+        bytes32 captureId = keccak256("delayed-submit-seal-deadline");
+        bytes32 recording = keccak256("delayed-submit-recording");
+        Wire.RegisterSubmission memory p = registration(captureId, recording, 0, 0);
+        // Upload sealed 1000ms after capture reservation; Submit happens 2000ms after capture reservation.
+        uint64 sealedAtMs = p.capture.reservedAtMs + 1000;
+        p.submission.reviewDeadlineMs = sealedAtMs + REVIEW_MS;
+        p.submission.mediaExpiresAtMs = p.submission.reviewDeadlineMs;
+        // Re-register with seal-anchored reviewDeadlineMs < trustedSubmittedAtMs + REVIEW_MS.
+        submit(p);
+        (, bytes memory subAbi,) = dance.registrationOf(p.submission.submissionId);
+        Wire.Submission memory stored = abi.decode(subAbi, (Wire.Submission));
+        require(stored.reviewDeadlineMs == sealedAtMs + REVIEW_MS);
+        require(stored.trustedSubmittedAtMs == p.submission.trustedSubmittedAtMs);
+
+        // Extending deadline beyond trustedSubmittedAtMs + REVIEW_MS must still revert.
+        Wire.RegisterSubmission memory tooLate =
+            registration(keccak256("too-late-deadline"), keccak256("rec-too-late"), 0, 0);
+        tooLate.submission.reviewDeadlineMs = tooLate.submission.trustedSubmittedAtMs + REVIEW_MS + 1;
+        tooLate.submission.mediaExpiresAtMs = tooLate.submission.reviewDeadlineMs;
+        vm.expectRevert(DanceCapturePolicyV2.InvalidWindow.selector);
+        submit(tooLate);
+
+        // Shortening deadline before reservedAtMs + REVIEW_MS must still revert.
+        Wire.RegisterSubmission memory tooEarly =
+            registration(keccak256("too-early-deadline"), keccak256("rec-too-early"), 0, 0);
+        tooEarly.submission.reviewDeadlineMs = tooEarly.capture.reservedAtMs + REVIEW_MS - 1;
+        tooEarly.submission.mediaExpiresAtMs = tooEarly.submission.reviewDeadlineMs;
+        vm.expectRevert(DanceCapturePolicyV2.InvalidWindow.selector);
+        submit(tooEarly);
+    }
 }

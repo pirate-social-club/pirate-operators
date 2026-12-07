@@ -99,13 +99,20 @@ export function privatePracticeAllows(
   if (!profile) return false;
   return !!(
     (profile.activities.study &&
-      ["/api/study", "/study"].some((p) => within(path, p))) ||
+      ["/api/study", "/study", "/api/public/study/results"].some((p) =>
+        within(path, p),
+      )) ||
     (profile.activities.dance &&
-      ["/api/dance", "/api/media"].some((p) => within(path, p))) ||
+      ["/api/dance", "/api/media", "/api/public/dance/verdicts"].some((p) =>
+        within(path, p),
+      )) ||
     (profile.activities.karaoke &&
       (/^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
-        ["/api/karaoke", "/karaoke", "/api/operator/song-alignment"].some((p) =>
-          within(path, p),
-        )))
+        [
+          "/api/karaoke",
+          "/karaoke",
+          "/api/operator/song-alignment",
+          "/api/public/karaoke/results",
+        ].some((p) => within(path, p))))
   );
 }

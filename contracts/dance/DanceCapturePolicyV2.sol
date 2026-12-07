@@ -268,7 +268,10 @@ contract DanceCapturePolicyV2 {
         if (
             !_validMs(sub.trustedSubmittedAtMs) || sub.trustedSubmittedAtMs > nowMs
                 || sub.trustedSubmittedAtMs > MAX_SAFE_MS - REVIEW_WINDOW_MS
-                || sub.reviewDeadlineMs != sub.trustedSubmittedAtMs + REVIEW_WINDOW_MS || nowMs >= sub.reviewDeadlineMs
+                || !_validMs(sub.reviewDeadlineMs) || sub.reviewDeadlineMs <= sub.trustedSubmittedAtMs
+                || sub.reviewDeadlineMs > sub.trustedSubmittedAtMs + REVIEW_WINDOW_MS
+                || sub.reviewDeadlineMs < p.capture.reservedAtMs + REVIEW_WINDOW_MS
+                || nowMs >= sub.reviewDeadlineMs
                 || !_validMs(sub.mediaExpiresAtMs) || sub.mediaExpiresAtMs < sub.reviewDeadlineMs
         ) revert InvalidWindow();
         bytes32 binding =

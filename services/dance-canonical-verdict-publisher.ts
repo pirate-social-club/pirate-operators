@@ -1,11 +1,18 @@
 /** Real canonical-chain DanceVerdictsV2 verdict publisher ("canonical-chain/1").
  *
  * Publishes private-v2 Dance verdicts directly to a deployed DanceVerdictsV2
- * contract via Viem PublicClient + WalletClient (local anvil or MegaETH), waits
- * for canonical receipts, extracts the authentic VerdictCommittedV2 event log,
- * and returns DanceCanonicalEvidence verified by rewardDanceV2Reader. */
+ * contract via Viem PublicClient + WalletClient (local anvil or MegaETH),
+ * verifies the committed VerdictCommittedV2 event against a canonical block at
+ * or below the safe head using verifyCanonicalDanceVerdictV2Log, refuses policy
+ * hash mismatches, preserves the exact seal-anchored review deadline and
+ * recorded reviewer decision timestamp across retries, and returns
+ * DanceCanonicalEvidence verified by the canonical V2 reader. */
 import {
+  createWalletClient,
   decodeEventLog,
+  http,
+  keccak256,
+  stringToHex,
   zeroHash,
   type Account,
   type Address,
@@ -13,17 +20,21 @@ import {
   type PublicClient,
   type WalletClient,
 } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import {
   bytes32,
   hashJson,
   insist,
+  object,
 } from "../packages/community/common.ts";
 import {
   DANCE_SOURCE,
   type DanceCanonicalEvidence,
   type DanceSourcePin,
 } from "../packages/dance/contracts.ts";
+import type { DanceLog } from "../packages/dance-chain/reader.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
+import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
 import {
   danceAccountCommitment,
   danceCaptureHash,
@@ -35,6 +46,7 @@ import {
   danceRecordingReplay,
   danceReviewerConsent,
   danceSingletonId,
+  danceSourceHash,
   danceSubmissionHash,
   danceSubmissionId,
   type DanceConsent as WireDanceConsent,
@@ -45,6 +57,17 @@ import {
   wireCaptureFromPrivateV2,
   type DancePrivateVerdictPublisher,
 } from "./dance-private-verdict-publisher.ts";
+import { verifyCanonicalDanceVerdictV2Log } from "./reward-dance-v2-reader.ts";
+
+const REVIEW_WINDOW_MS = 604_800_000;
+const LEARNER_PURPOSE_HASH = keccak256(stringToHex("dance-verdict"));
+const REVIEWER_PURPOSE_HASH = keccak256(
+  stringToHex("dance-review-attribution"),
+);
+
+const PUBLICATION_GRANTED_EVENT = learningResultsV5Abi.find(
+  (entry) => entry.type === "event" && entry.name === "PublicationGranted",
+)!;
 
 export interface CanonicalChainVerdictPublisherInputs {
   source: DancePublicationSourceV2;
@@ -52,12 +75,213 @@ export interface CanonicalChainVerdictPublisherInputs {
   client: PublicClient;
   walletClient: WalletClient;
   publisherAccount: Account;
-  songPostIdForKey(songKey: string): Hex | null;
-  grantIdFor(kind: "learner" | "reviewer", wallet: Address): Promise<Hex> | Hex;
+  songPostIdForKey(songKey: string): Promise<Hex | null> | Hex | null;
+  /** Optional grant resolver; defaults to live LearningResultsV5 on-chain lookup. */
+  grantIdFor?(
+    kind: "learner" | "reviewer",
+    wallet: Address,
+    atSeconds: bigint,
+  ): Promise<Hex> | Hex;
 }
 
 const same = (a: string | null | undefined, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+
+const address = (v: unknown): Address => {
+  insist(
+    typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v),
+    "dance_canonical_source_invalid",
+    503,
+  );
+  return v.toLowerCase() as Address;
+};
+
+const bigintString = (v: unknown): bigint => {
+  insist(
+    (typeof v === "string" && /^[0-9]+$/.test(v)) ||
+      (typeof v === "number" && Number.isSafeInteger(v) && v >= 0),
+    "dance_canonical_source_invalid",
+    503,
+  );
+  return BigInt(v);
+};
+
+/** Parses serializable Worker env JSON into verified DancePublicationSourceV2
+ * and DanceSourcePin for packaged Linux/Worker construction. */
+export function parseCanonicalDanceSourceV2(rawJson: string): {
+  source: DancePublicationSourceV2;
+  sourcePin: DanceSourcePin;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    insist(false, "dance_canonical_source_invalid", 503);
+  }
+  const root = object(parsed);
+  insist(
+    root.schema === "pirate.dance-canonical-source/2",
+    "dance_canonical_source_invalid",
+    503,
+  );
+  const d = object(root.domain);
+  const p = object(root.pin);
+  const domain = {
+    chainId: bigintString(d.chainId),
+    verifier: address(d.verifier),
+    communityId: bytes32(d.communityId),
+  };
+  const pin = {
+    directory: address(p.directory),
+    directoryRuntimeHash: bytes32(p.directoryRuntimeHash),
+    consentRegistry: address(p.consentRegistry),
+    consentRegistryRuntimeHash: bytes32(p.consentRegistryRuntimeHash),
+    posts: address(p.posts),
+    postsRuntimeHash: bytes32(p.postsRuntimeHash),
+    executionRule: bytes32(p.executionRule),
+    learnerConsentPolicyHash: bytes32(p.learnerConsentPolicyHash),
+    reviewerConsentPolicyHash: bytes32(p.reviewerConsentPolicyHash),
+    publicityPolicyHash: bytes32(p.publicityPolicyHash),
+    rulesSha256: bytes32(p.rulesSha256),
+    termsSha256: bytes32(p.termsSha256),
+    rubricSha256: bytes32(p.rubricSha256),
+    mediaPolicySha256: bytes32(p.mediaPolicySha256),
+    deploymentBlock: bigintString(p.deploymentBlock),
+    runtimeCodeHash: bytes32(p.runtimeCodeHash),
+  };
+  const sourceHash = danceSourceHash(domain, pin);
+  insist(
+    root.sourceHash === undefined || same(String(root.sourceHash), sourceHash),
+    "dance_canonical_source_invalid",
+    503,
+  );
+  const source: DancePublicationSourceV2 = {
+    version: 2,
+    domain,
+    pin,
+    sourceHash,
+    capturePolicy: address(root.capturePolicy),
+    capturePolicyRuntimeHash: bytes32(root.capturePolicyRuntimeHash),
+  };
+  const sourcePin: DanceSourcePin = {
+    chainId: Number(domain.chainId),
+    address: domain.verifier,
+    runtimeCodeHash: pin.runtimeCodeHash,
+    fromBlock: pin.deploymentBlock.toString(),
+    communityId: domain.communityId,
+    publisher: pin.directory,
+    policyHash: pin.publicityPolicyHash,
+    sourceHash,
+  };
+  return { source, sourcePin };
+}
+
+/** Creates a canonical-chain verdict publisher from Worker bindings (D1,
+ * PublicClient, RPC URL, publisher private key, and serialized source JSON). */
+export function createCanonicalChainVerdictPublisherFromEnv(input: {
+  sourceJson: string;
+  publisherPrivateKey: Hex;
+  rpcUrl: string;
+  client: PublicClient;
+  db: D1Database;
+  communityId: string;
+}) {
+  const { source, sourcePin } = parseCanonicalDanceSourceV2(input.sourceJson);
+  insist(
+    same(source.domain.communityId, input.communityId),
+    "dance_canonical_source_invalid",
+    503,
+  );
+  const publisherAccount = privateKeyToAccount(input.publisherPrivateKey);
+  const walletClient = createWalletClient({
+    account: publisherAccount,
+    transport: http(input.rpcUrl, { retryCount: 0 }),
+  });
+  return createCanonicalChainVerdictPublisher({
+    source,
+    sourcePin,
+    client: input.client,
+    walletClient,
+    publisherAccount,
+    songPostIdForKey: async (songKey) => {
+      const row = await input.db
+        .prepare(
+          "SELECT post_id FROM dance_host_song_keys WHERE community_id=? AND song_key=?",
+        )
+        .bind(input.communityId, bytes32(songKey))
+        .first<{ post_id: Hex }>();
+      return row?.post_id ?? null;
+    },
+  });
+}
+
+async function resolvePublicationGrantFromChain(input: {
+  client: PublicClient;
+  source: DancePublicationSourceV2;
+  kind: "learner" | "reviewer";
+  wallet: Address;
+  atSeconds: bigint;
+}): Promise<Hex> {
+  const { client, source, kind, wallet, atSeconds } = input;
+  const purposeHash =
+    kind === "learner" ? LEARNER_PURPOSE_HASH : REVIEWER_PURPOSE_HASH;
+  const expectedPolicy =
+    kind === "learner"
+      ? source.pin.learnerConsentPolicyHash
+      : source.pin.reviewerConsentPolicyHash;
+  const logs = await client.getLogs({
+    address: source.pin.consentRegistry,
+    event: PUBLICATION_GRANTED_EVENT,
+    args: { learner: wallet, purposeHash },
+    fromBlock: 0n,
+    toBlock: "latest",
+  });
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const id = logs[i]?.args.grantId;
+    if (!id) continue;
+    const [allowed] = await client.readContract({
+      address: source.pin.consentRegistry,
+      abi: learningResultsV5Abi,
+      functionName: "checkGrant",
+      args: [
+        id,
+        wallet,
+        purposeHash,
+        source.domain.verifier,
+        expectedPolicy,
+        atSeconds,
+      ],
+    });
+    if (allowed) return id;
+  }
+  insist(false, "dance_publication_grant_missing", 403);
+}
+
+function toDanceLog(entry: {
+  address: Address;
+  blockNumber: bigint | null;
+  blockHash: Hex | null;
+  transactionHash: Hex | null;
+  transactionIndex: number | null;
+  logIndex: number | null;
+  removed?: boolean;
+  data: Hex;
+  topics: readonly Hex[];
+}): DanceLog {
+  return {
+    address: entry.address,
+    blockNumber: entry.blockNumber,
+    blockHash: entry.blockHash,
+    transactionHash: entry.transactionHash,
+    transactionIndex: entry.transactionIndex,
+    logIndex: entry.logIndex,
+    removed: Boolean(entry.removed),
+    data: entry.data,
+    topics: (entry.topics.length > 0
+      ? [entry.topics[0]!, ...entry.topics.slice(1)]
+      : []) as DanceLog["topics"],
+  };
+}
 
 export function createCanonicalChainVerdictPublisher(
   input: CanonicalChainVerdictPublisherInputs,
@@ -72,10 +296,19 @@ export function createCanonicalChainVerdictPublisher(
     walletClient,
     publisherAccount,
     songPostIdForKey,
-    grantIdFor,
   } = input;
   const domain = source.domain;
   const verifier = domain.verifier;
+  const resolveGrant =
+    input.grantIdFor ??
+    ((kind: "learner" | "reviewer", wallet: Address, atSeconds: bigint) =>
+      resolvePublicationGrantFromChain({
+        client,
+        source,
+        kind,
+        wallet,
+        atSeconds,
+      }));
 
   async function sendCommand(data: Hex) {
     const txHash = await walletClient.sendTransaction({
@@ -166,8 +399,20 @@ export function createCanonicalChainVerdictPublisher(
     publicationSource: source,
     client,
     async publish({ review, intent, verdict }) {
-      const postId = songPostIdForKey(review.capture.songKey);
+      const postId = await songPostIdForKey(review.capture.songKey);
       insist(postId, "dance_song_post_not_found", 503);
+
+      // Verify the receipt's 7-day review deadline stays anchored to server upload seal.
+      insist(
+        typeof review.receipt.sealedAtMs === "number" &&
+          Number.isSafeInteger(review.receipt.sealedAtMs) &&
+          review.receipt.reviewDeadlineMs ===
+            review.receipt.sealedAtMs + REVIEW_WINDOW_MS &&
+          review.receipt.trustedSubmittedAtMs >= review.receipt.sealedAtMs &&
+          review.receipt.trustedSubmittedAtMs < review.receipt.reviewDeadlineMs,
+        "dance_review_window_invalid",
+        409,
+      );
 
       const [
         ownerCtx,
@@ -230,22 +475,66 @@ export function createCanonicalChainVerdictPublisher(
         songPostId: postId,
       });
 
+      // Refuse any mismatch between accepted capture/consent policy hashes and
+      // the pinned/on-chain policy — never overwrite captured hashes with chain reads.
+      const consent = review.capture.consent;
+      insist(consent && consent.accepted === true, "dance_consent_invalid", 409);
+      insist(
+        same(baseCapture.rulesSha256, source.pin.rulesSha256) &&
+          same(baseCapture.rulesSha256, rulesSha256) &&
+          same(baseCapture.termsSha256, source.pin.termsSha256) &&
+          same(baseCapture.termsSha256, termsSha256) &&
+          same(baseCapture.rubricSha256, source.pin.rubricSha256) &&
+          same(baseCapture.rubricSha256, rubricSha256) &&
+          same(baseCapture.mediaPolicySha256, source.pin.mediaPolicySha256) &&
+          same(baseCapture.mediaPolicySha256, mediaPolicySha256) &&
+          same(consent.termsHash, baseCapture.termsSha256) &&
+          same(consent.publicityPolicyHash, source.pin.publicityPolicyHash) &&
+          same(consent.publicityPolicyHash, publicityPolicyHash),
+        "dance_policy_mismatch",
+        409,
+      );
+
+      const reviewer = intent.preimage.reviewer;
+      insist(
+        reviewer.consentAccepted === true &&
+          typeof reviewer.consentVersion === "string" &&
+          /^[a-zA-Z0-9_:-]{1,128}$/.test(reviewer.consentVersion) &&
+          same(reviewer.publicityPolicyHash, source.pin.publicityPolicyHash) &&
+          same(reviewer.publicityPolicyHash, publicityPolicyHash) &&
+          (!intent.preimage.reviewerDisclosure ||
+            (intent.preimage.reviewerDisclosure.version ===
+              reviewer.consentVersion &&
+              same(
+                intent.preimage.reviewerDisclosure.publicityPolicyHash,
+                reviewer.publicityPolicyHash,
+              ))),
+        "dance_reviewer_consent_invalid",
+        409,
+      );
+
+      const trustedSubmittedAtMs = BigInt(review.receipt.trustedSubmittedAtMs);
+      const reviewDeadlineMs = BigInt(review.receipt.reviewDeadlineMs);
+      const intentAcceptedAtMs = BigInt(intent.preimage.intentAcceptedAtMs);
+      insist(
+        intentAcceptedAtMs >= trustedSubmittedAtMs &&
+          intentAcceptedAtMs < reviewDeadlineMs,
+        "dance_intent_window_invalid",
+        409,
+      );
+
       const learnerIdentity = await ensureIdentityBound(
         baseCapture.accountCommitment,
         baseCapture.learner,
         ownerEpoch,
         configRevision,
       );
-      const learnerGrantId = await grantIdFor("learner", baseCapture.learner);
-
-      const reviewer = intent.preimage.reviewer;
-      insist(
-        reviewer.consentAccepted === true &&
-          typeof reviewer.consentVersion === "string" &&
-          /^[a-zA-Z0-9_:-]{1,128}$/.test(reviewer.consentVersion),
-        "dance_reviewer_consent_invalid",
-        409,
+      const learnerGrantId = await resolveGrant(
+        "learner",
+        baseCapture.learner,
+        baseCapture.reservedAtMs / 1000n,
       );
+
       const reviewerWallet = reviewer.wallet.toLowerCase() as Address;
       const reviewerAccountCommitment = danceAccountCommitment(
         domain,
@@ -258,27 +547,27 @@ export function createCanonicalChainVerdictPublisher(
         ownerEpoch,
         configRevision,
       );
-      const reviewerGrantId = await grantIdFor("reviewer", reviewerWallet);
+      const reviewerGrantId = await resolveGrant(
+        "reviewer",
+        reviewerWallet,
+        intentAcceptedAtMs / 1000n,
+      );
 
+      // Preserve the dancer's accepted policy hashes from baseCapture/consent.
       const wireCapture = {
         ...baseCapture,
         identityEpoch: learnerIdentity.identityEpoch,
         groupId: learnerIdentity.groupId,
         groupEpoch: learnerIdentity.groupEpoch,
         publicationGrantId: learnerGrantId,
-        rulesSha256,
-        termsSha256,
-        rubricSha256,
-        mediaPolicySha256,
       };
       const captureHash = danceCaptureHash(domain, wireCapture);
-      const consent = review.capture.consent!;
       const wireConsent: WireDanceConsent = {
         accepted: true,
         acceptedAtMs: BigInt(consent.acceptedAtMs),
         captureHash,
-        termsSha256,
-        publicityPolicyHash,
+        termsSha256: consent.termsHash as Hex,
+        publicityPolicyHash: consent.publicityPolicyHash as Hex,
       };
       const mediaIdCommit = danceMediaId(domain, review.receipt.mediaId);
       const recordingSha = bytes32(review.media.recordingSha256);
@@ -289,12 +578,6 @@ export function createCanonicalChainVerdictPublisher(
         BigInt(review.receipt.mediaRevision),
         recordingSha,
       );
-      const trustedSubmittedAtMs = BigInt(review.receipt.trustedSubmittedAtMs);
-      const canonicalReviewDeadlineMs = trustedSubmittedAtMs + 604_800_000n;
-      const mediaExpiresAtMs =
-        BigInt(review.receipt.reviewDeadlineMs) >= canonicalReviewDeadlineMs
-          ? BigInt(review.receipt.reviewDeadlineMs)
-          : canonicalReviewDeadlineMs;
       const wireSubmission: WireDanceSubmission = {
         submissionId: danceSubmissionId(
           domain,
@@ -313,45 +596,14 @@ export function createCanonicalChainVerdictPublisher(
           mediaBindingHash,
         ),
         trustedSubmittedAtMs,
-        reviewDeadlineMs: canonicalReviewDeadlineMs,
-        mediaExpiresAtMs,
+        reviewDeadlineMs,
+        mediaExpiresAtMs: reviewDeadlineMs,
       };
       const submissionHash = danceSubmissionHash(domain, wireSubmission);
 
-      // Register submission on chain if not already registered.
-      const existingMedia = await client.readContract({
-        address: verifier,
-        abi: danceVerdictsAbi,
-        functionName: "media",
-        args: [wireSubmission.submissionId],
-      });
-      if (existingMedia[0] === 0n) {
-        const registerCommandId = hashJson({
-          schema: "pirate.dance-v2-register-submission/1",
-          reviewId: review.reviewId,
-          submissionId: wireSubmission.submissionId,
-        });
-        const regCmd = danceCommand(
-          domain,
-          "registerSubmission",
-          publisherAccount.address,
-          registerCommandId,
-          {
-            expectedOwnerEpoch: ownerEpoch,
-            expectedConfigurationRevision: configRevision,
-            expectedRulesEpoch: 0n,
-            expectedMediaEpoch: 0n,
-            capture: wireCapture,
-            consent: wireConsent,
-            submission: wireSubmission,
-            recordingSha256: recordingSha,
-          },
-        );
-        await sendCommand(regCmd.data);
-      }
-
-      // Resolve reviewer role epoch on chain (owner wallet uses ownerEpoch;
-      // granted reviewer uses reviewerRoles(reviewerWallet).epoch).
+      // Build the immutable verdict command from the recorded decision timestamp
+      // (never clamping intentAcceptedAtMs to chain time).
+      const category = verdict === "pass" ? 1 : 2;
       let reviewerRoleEpoch = ownerEpoch;
       if (!same(ownerWallet, reviewerWallet)) {
         const [roleEpoch, roleOwnerEpoch, , roleActive] =
@@ -369,22 +621,11 @@ export function createCanonicalChainVerdictPublisher(
         reviewerRoleEpoch = roleEpoch;
       }
 
-      const category = verdict === "pass" ? 1 : 2;
-      const latestBlock = await client.getBlock({ blockTag: "latest" });
-      const chainNowMs = latestBlock.timestamp * 1000n;
-      const rawIntentMs = BigInt(intent.preimage.intentAcceptedAtMs);
-      const intentAcceptedAtMs =
-        rawIntentMs < wireSubmission.trustedSubmittedAtMs
-          ? wireSubmission.trustedSubmittedAtMs
-          : rawIntentMs > chainNowMs
-            ? chainNowMs
-            : rawIntentMs;
-
       const reviewerConsentHash = danceReviewerConsent(
         domain,
         reviewerAccountCommitment,
         reviewerWallet,
-        publicityPolicyHash,
+        reviewer.publicityPolicyHash as Hex,
         intentAcceptedAtMs,
       );
       const commitCommandId = hashJson({
@@ -417,27 +658,22 @@ export function createCanonicalChainVerdictPublisher(
         },
       );
 
-      // Check for an already-committed verdict (idempotent retry or conflict).
+      // Check for an already-committed verdict (idempotent replay or conflict).
       const priorVerdict = await client.readContract({
         address: verifier,
         abi: danceVerdictsAbi,
         functionName: "verdicts",
         args: [wireSubmission.submissionId],
       });
-      let receiptLogs: readonly {
-        address: Address;
-        blockNumber: bigint;
-        blockHash: Hex;
-        transactionHash: Hex;
-        transactionIndex: number;
-        logIndex: number;
-        removed: boolean;
-        data: Hex;
-        topics: readonly Hex[];
-      }[];
+
+      let candidateLogs: DanceLog[];
       if (priorVerdict[5] !== 0) {
         insist(
-          same(priorVerdict[0], commitCmd.hash),
+          same(priorVerdict[0], commitCmd.hash) &&
+            same(priorVerdict[1], submissionHash) &&
+            same(priorVerdict[2], reviewerAccountCommitment) &&
+            same(priorVerdict[3], reviewerWallet) &&
+            priorVerdict[5] === category,
           "dance_verdict_conflict",
           409,
         );
@@ -446,35 +682,56 @@ export function createCanonicalChainVerdictPublisher(
           fromBlock: source.pin.deploymentBlock,
           toBlock: "latest",
         });
-        receiptLogs = existingLogs.map((l) => ({
-          address: l.address,
-          blockNumber: l.blockNumber!,
-          blockHash: l.blockHash!,
-          transactionHash: l.transactionHash!,
-          transactionIndex: l.transactionIndex!,
-          logIndex: l.logIndex!,
-          removed: Boolean(l.removed),
-          data: l.data,
-          topics: l.topics,
-        }));
+        candidateLogs = existingLogs.map(toDanceLog);
       } else {
+        // Wait for chain time to reach the recorded submission and decision times
+        // rather than mutating/clamping timestamps.
+        const latestBlock = await client.getBlock({ blockTag: "latest" });
+        const chainNowMs = latestBlock.timestamp * 1000n;
+        insist(
+          chainNowMs >= trustedSubmittedAtMs && chainNowMs >= intentAcceptedAtMs,
+          "dance_chain_time_pending",
+          503,
+        );
+
+        const existingMedia = await client.readContract({
+          address: verifier,
+          abi: danceVerdictsAbi,
+          functionName: "media",
+          args: [wireSubmission.submissionId],
+        });
+        if (existingMedia[0] === 0n) {
+          const registerCommandId = hashJson({
+            schema: "pirate.dance-v2-register-submission/1",
+            reviewId: review.reviewId,
+            submissionId: wireSubmission.submissionId,
+          });
+          const regCmd = danceCommand(
+            domain,
+            "registerSubmission",
+            publisherAccount.address,
+            registerCommandId,
+            {
+              expectedOwnerEpoch: ownerEpoch,
+              expectedConfigurationRevision: configRevision,
+              expectedRulesEpoch: 0n,
+              expectedMediaEpoch: 0n,
+              capture: wireCapture,
+              consent: wireConsent,
+              submission: wireSubmission,
+              recordingSha256: recordingSha,
+            },
+          );
+          await sendCommand(regCmd.data);
+        }
+
         const receipt = await sendCommand(commitCmd.data);
-        receiptLogs = receipt.logs.map((l) => ({
-          address: l.address,
-          blockNumber: l.blockNumber,
-          blockHash: l.blockHash,
-          transactionHash: l.transactionHash,
-          transactionIndex: l.transactionIndex,
-          logIndex: l.logIndex,
-          removed: Boolean(l.removed),
-          data: l.data,
-          topics: l.topics,
-        }));
+        candidateLogs = receipt.logs.map(toDanceLog);
       }
 
-      let matchedLog: (typeof receiptLogs)[number] | undefined;
-      let committedAtSeconds: bigint | undefined;
-      for (const entry of receiptLogs) {
+      // Locate the exact VerdictCommittedV2 log matching submissionId AND commandId.
+      let matchedLog: DanceLog | undefined;
+      for (const entry of candidateLogs) {
         if (!same(entry.address, verifier)) continue;
         try {
           const decoded = decodeEventLog({
@@ -484,36 +741,52 @@ export function createCanonicalChainVerdictPublisher(
           });
           if (
             decoded.eventName === "VerdictCommittedV2" &&
-            same(decoded.args.submissionId, wireSubmission.submissionId)
+            same(decoded.args.submissionId, wireSubmission.submissionId) &&
+            same(decoded.args.commandId, commitCommandId)
           ) {
             matchedLog = entry;
-            committedAtSeconds = decoded.args.verdict.committedAtSeconds;
             break;
           }
         } catch {
           // Ignore non-VerdictCommittedV2 logs (e.g. CommandCommitted).
         }
       }
-      insist(
-        matchedLog && !matchedLog.removed && committedAtSeconds !== undefined,
-        "dance_canonical_verdict_log_missing",
-        503,
-      );
+      insist(matchedLog, "dance_canonical_verdict_log_missing", 503);
 
-      const evidenceHash = hashJson({
-        schema: "pirate.dance-reward-event/2",
-        chainId: domain.chainId.toString(),
-        verifier: verifier.toLowerCase(),
-        communityId: domain.communityId.toLowerCase(),
-        sourceHash: source.sourceHash.toLowerCase(),
-        blockNumber: matchedLog.blockNumber.toString(),
-        blockHash: matchedLog.blockHash.toLowerCase(),
-        transactionHash: matchedLog.transactionHash.toLowerCase(),
-        transactionIndex: matchedLog.transactionIndex,
-        logIndex: matchedLog.logIndex,
-        data: matchedLog.data.toLowerCase(),
-        topics: matchedLog.topics.map((t) => t.toLowerCase()),
+      // Verify the exact VerdictCommittedV2 event against a canonical block at
+      // or below the safe head using the shared canonical V2 verifier (throws
+      // retryable 503 dance_verdict_finality_pending while blockNumber > safe).
+      const verified = await verifyCanonicalDanceVerdictV2Log({
+        source,
+        client,
+        log: matchedLog,
       });
+      const eventArgs = verified.args;
+      insist(
+        same(eventArgs.submissionId, wireSubmission.submissionId) &&
+          same(eventArgs.commandId, commitCommandId) &&
+          same(eventArgs.learner, wireCapture.learner) &&
+          same(
+            eventArgs.learnerAccountCommitment,
+            wireCapture.accountCommitment,
+          ) &&
+          same(eventArgs.sourceHash, source.sourceHash) &&
+          same(eventArgs.verdict.commandHash, commitCmd.hash) &&
+          same(eventArgs.verdict.submissionHash, submissionHash) &&
+          same(
+            eventArgs.verdict.reviewerAccountCommitment,
+            reviewerAccountCommitment,
+          ) &&
+          same(eventArgs.verdict.reviewerWallet, reviewerWallet) &&
+          eventArgs.verdict.category === category &&
+          same(eventArgs.learnerPublicationGrantId, learnerGrantId) &&
+          same(eventArgs.reviewerPublicationGrantId, reviewerGrantId) &&
+          eventArgs.configurationRevision === configRevision &&
+          verified.submission.reviewDeadlineMs === reviewDeadlineMs &&
+          verified.submission.trustedSubmittedAtMs === trustedSubmittedAtMs,
+        "dance_canonical_verdict_mismatch",
+        409,
+      );
 
       const evidence: DanceCanonicalEvidence = {
         version: DANCE_SOURCE,
@@ -525,16 +798,16 @@ export function createCanonicalChainVerdictPublisher(
         submissionHash,
         source: sourcePin,
         verdict,
-        committedAtSeconds: committedAtSeconds.toString(),
-        transactionHash: matchedLog.transactionHash,
-        transactionIndex: matchedLog.transactionIndex,
-        logIndex: matchedLog.logIndex,
-        blockNumber: matchedLog.blockNumber.toString(),
-        blockHash: matchedLog.blockHash,
+        committedAtSeconds: eventArgs.verdict.committedAtSeconds.toString(),
+        transactionHash: matchedLog.transactionHash!,
+        transactionIndex: matchedLog.transactionIndex!,
+        logIndex: matchedLog.logIndex!,
+        blockNumber: matchedLog.blockNumber!.toString(),
+        blockHash: matchedLog.blockHash!,
         removed: false,
         finality: "safe",
         canonical: true,
-        evidenceHash,
+        evidenceHash: verified.evidenceHash,
       };
       return evidence;
     },
