@@ -88,6 +88,10 @@ test("the optional speech key saves, declines and recovers on the storage step w
     // its field has no required mark and its action is secondary.
     await expect(heading("Connect storage")).toBeVisible();
     const speech = page.getByRole("region", { name: "ElevenLabs key" });
+    const speechSaves: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "POST" && r.url().endsWith("/api/web2/speech-save")) speechSaves.push(r.url());
+    });
     const key = speech.getByLabel("API key");
     await expect(key).toHaveAttribute("type", "password");
     await expect(key).not.toHaveAttribute("required", "");
@@ -175,9 +179,23 @@ test("the optional speech key saves, declines and recovers on the storage step w
     const state = await f.state();
     expect([state.mediaStorage?.generation, state.speechCredential?.generation]).toEqual([1, 1]);
 
-    // Back on storage from the step list, the saved key can be replaced.
+    // Back on storage from the step list, the saved key can be replaced. An
+    // abandoned replacement draft is dropped: Cancel, then Replace again,
+    // opens an empty field, with nothing sent and the vault unchanged.
     await page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: "Storage", exact: true }).click();
     await expect(speech.getByText("Key saved", { exact: true })).toBeVisible();
+    const saves = () => speechSaves.length;
+    const savesBeforeDraft = saves();
+    await speech.getByRole("button", { name: "Replace", exact: true }).click();
+    await speech.getByLabel("API key").fill("sk_fixture_speech_abandoned");
+    await speech.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(speech.getByText("Key saved", { exact: true })).toBeVisible();
+    await speech.getByRole("button", { name: "Replace", exact: true }).click();
+    await expect(speech.getByLabel("API key")).toHaveValue("");
+    expect(saves()).toBe(savesBeforeDraft);
+    expect((await f.state()).speechCredential?.generation).toBe(1);
+    expect((await page.content()).includes("sk_fixture_speech_abandoned")).toBe(false);
+    await speech.getByRole("button", { name: "Cancel", exact: true }).click();
     await speech.getByRole("button", { name: "Replace", exact: true }).click();
     await speech.getByLabel("API key").fill("sk_fixture_speech_beta");
     await speech.getByRole("button", { name: "Save key", exact: true }).click();

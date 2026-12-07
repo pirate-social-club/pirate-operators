@@ -99,6 +99,8 @@ export function Web2SpeechSection(props: {
         busy={props.locked()}
         error={shown()}
         onCancel={() => {
+          // An abandoned draft is dropped, not kept for the next Replace.
+          setValue("");
           setError(undefined);
           if (pending()) clearPending();
           else setReplacing(false);
@@ -109,6 +111,7 @@ export function Web2SpeechSection(props: {
           setError(undefined);
         }}
         onReplace={() => {
+          setValue("");
           setError(undefined);
           setReplacing(true);
         }}

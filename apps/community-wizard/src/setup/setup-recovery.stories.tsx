@@ -73,7 +73,7 @@ export const SpeechKeyDeclined: Story = {
   name: "speech-key-declined",
   render: () => (
     <StoragePage onBack={back} value="">
-      <SpeechKeySection error="declined" state="entry" value="sk_3f9a7c2e1b8d4a6f0e5c" />
+      <SpeechKeySection error="declined" state="entry" value="" />
     </StoragePage>
   ),
 };
