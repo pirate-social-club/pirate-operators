@@ -236,17 +236,47 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.reload();
     await expect(heading("Connect Telegram")).toBeVisible();
     await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    // Simulate previous-bot webhook deletion temporarily unavailable during
+    // recovered promotion so cleanupPending stays true across reload: the UI
+    // runs its bounded automatic retry, surfaces "Retry cleanup" while still
+    // unavailable, and clears cleanupPending when retried after recovery.
+    f.telegram.deleteWebhookUnavailable = true;
     await page.getByRole("button", { name: "Check again", exact: true }).click();
 
-    await expect(heading("Your community is live")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
+    await expect(heading("Telegram")).toBeVisible();
+    await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
+    await expect(page.getByText("Previous bot webhook wasn’t removed yet. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
     expect((await f.state()).telegram?.username).toBe("@harbornightsbot");
     expect((await f.state()).telegram?.generation).toBe(2);
+    expect((await f.state()).telegram?.cleanupPending).toBe(true);
     expect((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim()).toBe(bot2Token);
-    expect(f.telegram.calls.some((c) => c.method === "deleteWebhook" && c.botId === "9121969577")).toBe(true);
     expect((await page.content()).includes(bot2Token)).toBe(false);
 
-    // Reload preserves replaced @harbornightsbot.
+    // Reload while deleteWebhook is still unavailable: bounded auto-retry runs
+    // once and keeps TelegramBotPage with "Retry cleanup" surfaced.
+    const deleteCallsBeforeReload = f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length;
+    await page.reload();
+    await expect(heading("Telegram")).toBeVisible();
+    await expect(page.getByText("Previous bot webhook wasn’t removed yet. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await expect.poll(() => f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length).toBe(
+      deleteCallsBeforeReload + 1,
+    );
+    await checkLayout("telegram-cleanup-pending");
+
+    // Restore provider and click "Retry cleanup" -> clears cleanupPending and deletes bot 1 webhook.
+    f.telegram.deleteWebhookUnavailable = false;
+    await page.getByRole("button", { name: "Retry cleanup", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Retry cleanup", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeEnabled();
+    expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
+    expect(f.telegram.webhooks.has("9121969577")).toBe(false);
+    expect(f.telegram.webhooks.has("9221969588")).toBe(true);
+
+    // Reload preserves replaced @harbornightsbot on the live page.
     await page.reload();
     await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
 

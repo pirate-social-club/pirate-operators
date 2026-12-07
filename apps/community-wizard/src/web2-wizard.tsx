@@ -100,6 +100,7 @@ export function Web2Wizard() {
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError>();
   const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
+  const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
   const [installing, setInstalling] = createSignal(false);
@@ -481,9 +482,35 @@ export function Web2Wizard() {
     if (chosen !== "auto") return chosen;
     const tg = telegram();
     if (tg?.state === "disconnecting") return "bot";
+    if (tg?.state === "connected" && tg.cleanupPending && telegramCleanupAutoTried()) return "bot";
     if (tg && (tg.state === "pending" || tg.pendingReplacement || pendingTelegram())) return "connect";
     return "live";
   };
+  async function retryTelegramCleanup() {
+    setTelegramError(undefined);
+    await telegramAct("telegram-check", {});
+  }
+  // Bounded automatic cleanup retry once per page load when a confirmed
+  // replacement still has a retired bot webhook awaiting deletion.
+  createEffect(
+    () =>
+      Boolean(
+        snapshot() &&
+          continuation() &&
+          stage().page === "live" &&
+          telegram()?.state === "connected" &&
+          telegram()?.cleanupPending &&
+          !telegram()?.pendingReplacement &&
+          !telegramCleanupAutoTried() &&
+          !busy() &&
+          !failure(),
+      ),
+    (shouldRetry) => {
+      if (!shouldRetry) return;
+      setTelegramCleanupAutoTried(true);
+      void telegramAct("telegram-check", {});
+    },
+  );
   const telegramPageError = (): TelegramError | undefined => {
     const tg = telegram();
     const unconfirmed = Boolean(pendingTelegram() || tg?.state === "pending" || tg?.pendingReplacement);
@@ -503,7 +530,12 @@ export function Web2Wizard() {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
         setTelegramReplacing(false);
-        setTelegramScreen("live");
+        if (outcome.cleanupPending) {
+          setTelegramCleanupAutoTried(true);
+          setTelegramScreen("bot");
+        } else {
+          setTelegramScreen("live");
+        }
       } else if (outcome.state === "not-saved") {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
@@ -533,7 +565,12 @@ export function Web2Wizard() {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
-      setTelegramScreen("live");
+      if (outcome.cleanupPending) {
+        setTelegramCleanupAutoTried(true);
+        setTelegramScreen("bot");
+      } else {
+        setTelegramScreen("live");
+      }
       return;
     }
     if (outcome.state === "unconfirmed") return;
@@ -1179,6 +1216,7 @@ export function Web2Wizard() {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      cleanupPending={Boolean(telegram()?.cleanupPending)}
                       disconnectError={
                         telegramDisconnectError() ??
                         (telegram()?.state === "disconnecting"
@@ -1199,6 +1237,7 @@ export function Web2Wizard() {
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}
+                      onRetryCleanup={() => void retryTelegramCleanup()}
                       username={username()}
                     />
                   )}

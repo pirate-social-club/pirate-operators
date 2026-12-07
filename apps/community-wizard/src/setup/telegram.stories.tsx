@@ -61,3 +61,14 @@ export const TelegramDisconnectError: Story = {
     />
   ),
 };
+export const TelegramCleanupPending: Story = {
+  name: "telegram-cleanup-pending",
+  render: () => (
+    <TelegramBotPage
+      cleanupPending
+      onBack={back}
+      onRetryCleanup={back}
+      username={bot}
+    />
+  ),
+};

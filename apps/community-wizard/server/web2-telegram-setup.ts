@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { open, mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { exact, insist } from "../../../packages/community/common.ts";
 import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
@@ -21,16 +21,17 @@ import {
  * from different generations.
  *
  * Replacements stage generation `N` separately without touching the active
- * generation `M` until `setWebhook` succeeds. Promoting `N` records `M` under
- * `pendingCleanup` in the same atomic `state.json` commit, so old-webhook
- * deletion runs on both uninterrupted and recovered paths and retries across
- * restarts until Telegram confirms deletion (or reports the old token revoked).
+ * generation `M` until `setWebhook` succeeds. Every uncertain staged candidate
+ * whose `setWebhook` may already have applied on Telegram is preserved and
+ * reconciled via `pendingCleanups` before being superseded by a different bot
+ * or discarded on disconnect, while same-bot rotations never delete a bot's
+ * own active or newly registered webhook.
  *
  * Disconnect immediately removes active delivery files (`bot-token.secret` and
- * `webhook-secret.secret`) to disable local delivery while retaining the
- * private generation token `bot-token-g<N>.secret` under state `disconnecting`
- * (`cleanupPending: true`) until `deleteWebhook` confirms. No secret ever
- * appears in `state.json`, views, or outcomes. */
+ * `webhook-secret.secret`) to disable local delivery while retaining private
+ * per-generation retry custody under state `disconnecting` (`cleanupPending:
+ * true`) until every active and uncertain candidate webhook deletion confirms.
+ * No secret ever appears in `state.json`, views, or outcomes. */
 export interface Web2TelegramBotView {
   state: "disconnected" | "pending" | "connected" | "disconnecting";
   generation: number;
@@ -114,12 +115,26 @@ interface PersistedTelegramState {
   schema: "pirate.web2-telegram-setup/1";
   state: "disconnected" | "connected" | "disconnecting";
   generation: number;
+  /** Monotonic high-water mark so an abandoned generation number is never reused. */
+  lastAllocatedGeneration?: number;
   botId?: string;
   username?: string;
   requestId?: string;
   webhookUrl?: string;
+  /** Additional generations held for the currently active bot (e.g. an
+   * uncertain same-bot token rotation) whose credentials stay available until
+   * that bot is retired or disconnected. */
+  sameBotBackupGenerations?: number[];
+  /** True during `disconnecting` once the active bot's own webhook deletion
+   * has confirmed, while another uncertain candidate's cleanup is still retrying. */
+  activeWebhookDeleted?: boolean;
+  /** True during `disconnecting` when active deletion completed only via
+   * provider 401/404 (token already revoked) rather than `deleteWebhook: true`. */
+  activeWebhookRevoked?: boolean;
   pendingCandidate?: StagedCandidate;
+  /** Legacy single-entry field tolerated on load and normalized into `pendingCleanups`. */
   pendingCleanup?: PendingCleanup;
+  pendingCleanups?: PendingCleanup[];
   connectedAt?: number;
   disconnectedAt?: number;
   updatedAt: number;
@@ -142,6 +157,31 @@ function generationTokenName(generation: number): string {
 
 function generationSecretName(generation: number): string {
   return `webhook-secret-g${generation}.secret`;
+}
+
+function dedupeCleanups(entries: PendingCleanup[]): PendingCleanup[] {
+  const seen = new Set<number>();
+  const ordered: PendingCleanup[] = [];
+  for (const entry of entries) {
+    if (seen.has(entry.generation)) continue;
+    seen.add(entry.generation);
+    ordered.push(entry);
+  }
+  return ordered;
+}
+
+function highestGeneration(state: PersistedTelegramState): number {
+  let max = Math.max(state.generation, state.lastAllocatedGeneration ?? 0);
+  if (state.pendingCandidate && state.pendingCandidate.generation > max) {
+    max = state.pendingCandidate.generation;
+  }
+  for (const gen of state.sameBotBackupGenerations ?? []) {
+    if (gen > max) max = gen;
+  }
+  for (const entry of state.pendingCleanups ?? []) {
+    if (entry.generation > max) max = entry.generation;
+  }
+  return max;
 }
 
 async function writePrivateAtomic(
@@ -269,6 +309,13 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         "web2_telegram_state_corrupt",
         503,
       );
+      const merged = dedupeCleanups([
+        ...(parsed.pendingCleanups ?? []),
+        ...(parsed.pendingCleanup ? [parsed.pendingCleanup] : []),
+      ]);
+      delete parsed.pendingCleanup;
+      if (merged.length > 0) parsed.pendingCleanups = merged;
+      else delete parsed.pendingCleanups;
       return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -284,10 +331,23 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   async function saveState(next: PersistedTelegramState): Promise<void> {
+    const normalized: PersistedTelegramState = { ...next };
+    delete normalized.pendingCleanup;
+    if (normalized.pendingCleanups && normalized.pendingCleanups.length > 0) {
+      normalized.pendingCleanups = dedupeCleanups(normalized.pendingCleanups);
+    } else {
+      delete normalized.pendingCleanups;
+    }
+    if (
+      !normalized.sameBotBackupGenerations ||
+      normalized.sameBotBackupGenerations.length === 0
+    ) {
+      delete normalized.sameBotBackupGenerations;
+    }
     await writePrivateAtomic(
       input.directory,
       "state.json",
-      JSON.stringify(next, null, 2) + "\n",
+      JSON.stringify(normalized, null, 2) + "\n",
     );
   }
 
@@ -391,43 +451,66 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     return "unavailable";
   }
 
-  /** Retries deleting a retired bot's webhook after a replacement. Commits the
-   * cleared state before unlinking the retired generation's secret files once
-   * Telegram confirms deletion or reports the retired token revoked. */
-  async function drainPendingCleanup(
+  /** Retries deleting every retired or superseded bot webhook in
+   * `pendingCleanups` (skipping any `skipBotId`, e.g. when a bot is currently
+   * active or being re-connected). Entries are tried newest-first per botId;
+   * once `deleteWebhook` returns `ok` for a botId, all remaining entries for
+   * that botId are satisfied and their secret files are removed after the
+   * atomic `state.json` commit. */
+  async function drainPendingCleanups(
     state: PersistedTelegramState,
+    skipBotIds?: ReadonlySet<string>,
   ): Promise<PersistedTelegramState> {
-    const cleanup = state.pendingCleanup;
-    if (!cleanup) return state;
-    const retiring = await readOptionalSecret(
-      generationTokenPath(cleanup.generation),
-    );
-    if (!retiring) {
-      const cleaned: PersistedTelegramState = {
-        ...state,
-        pendingCleanup: undefined,
-        updatedAt: clock(),
-      };
-      delete cleaned.pendingCleanup;
-      await saveState(cleaned);
-      await removeGenerationFiles(cleanup.generation);
-      return cleaned;
+    const entries = state.pendingCleanups;
+    if (!entries || entries.length === 0) return state;
+
+    const ordered = [...entries].sort((a, b) => b.generation - a.generation);
+    const deletedBots = new Set<string>();
+    const remaining: PendingCleanup[] = [];
+    const unlinkGenerations: number[] = [];
+
+    for (const entry of ordered) {
+      if (skipBotIds?.has(entry.botId)) {
+        remaining.push(entry);
+        continue;
+      }
+      if (deletedBots.has(entry.botId)) {
+        unlinkGenerations.push(entry.generation);
+        continue;
+      }
+      const retiring = await readOptionalSecret(
+        generationTokenPath(entry.generation),
+      );
+      if (!retiring) {
+        unlinkGenerations.push(entry.generation);
+        continue;
+      }
+      let result: "ok" | "declined" | "unavailable";
+      try {
+        result = await deleteWebhook(retiring.toString("utf8"));
+      } finally {
+        retiring.fill(0);
+      }
+      if (result === "unavailable") {
+        remaining.push(entry);
+      } else {
+        if (result === "ok") deletedBots.add(entry.botId);
+        unlinkGenerations.push(entry.generation);
+      }
     }
-    let result: "ok" | "declined" | "unavailable";
-    try {
-      result = await deleteWebhook(retiring.toString("utf8"));
-    } finally {
-      retiring.fill(0);
-    }
-    if (result === "unavailable") return state;
+
+    if (unlinkGenerations.length === 0) return state;
+
     const cleaned: PersistedTelegramState = {
       ...state,
-      pendingCleanup: undefined,
+      ...(remaining.length > 0 ? { pendingCleanups: remaining } : {}),
       updatedAt: clock(),
     };
-    delete cleaned.pendingCleanup;
+    if (remaining.length === 0) delete cleaned.pendingCleanups;
     await saveState(cleaned);
-    await removeGenerationFiles(cleanup.generation);
+    for (const gen of unlinkGenerations) {
+      await removeGenerationFiles(gen);
+    }
     return cleaned;
   }
 
@@ -494,43 +577,70 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     }
 
     // Webhook is confirmed on the candidate generation. Switch active
-    // generation and record any distinct prior bot's cleanup in a single atomic
+    // generation and record any distinct prior bot's cleanup (including any
+    // same-bot backup generations held for that prior bot) in a single atomic
     // state.json commit before updating active delivery files.
-    const retiringPrior: PendingCleanup | undefined =
-      current.state === "connected" &&
-      current.generation > 0 &&
-      current.botId &&
-      current.botId !== candidate.botId
-        ? { generation: current.generation, botId: current.botId }
-        : current.pendingCleanup;
-    const supersededSameBotGeneration =
-      current.state === "connected" &&
-      current.generation > 0 &&
-      current.generation !== candidate.generation &&
-      current.botId === candidate.botId
-        ? current.generation
-        : null;
+    const nextCleanups: PendingCleanup[] = [];
+    const unlinkImmediately: number[] = [];
+    for (const existing of current.pendingCleanups ?? []) {
+      if (existing.botId === candidate.botId) {
+        // Re-connecting a bot that had a pending retired entry: its freshly
+        // confirmed setWebhook supersedes that cleanup without deleting it.
+        if (existing.generation !== candidate.generation) {
+          unlinkImmediately.push(existing.generation);
+        }
+      } else {
+        nextCleanups.push(existing);
+      }
+    }
+
+    if (current.state === "connected" && current.generation > 0 && current.botId) {
+      const priorGens = [
+        ...(current.sameBotBackupGenerations ?? []),
+        current.generation,
+      ].filter((g) => g !== candidate.generation);
+      if (current.botId !== candidate.botId) {
+        for (const gen of priorGens) {
+          nextCleanups.push({ generation: gen, botId: current.botId });
+        }
+      } else {
+        unlinkImmediately.push(...priorGens);
+      }
+    }
 
     const connectedAt = clock();
     let promoted: PersistedTelegramState = {
       schema: "pirate.web2-telegram-setup/1",
       state: "connected",
       generation: candidate.generation,
+      lastAllocatedGeneration: Math.max(
+        highestGeneration(current),
+        candidate.generation,
+      ),
       botId: candidate.botId,
       username: candidate.username,
       requestId: candidate.requestId,
       webhookUrl,
-      ...(retiringPrior ? { pendingCleanup: retiringPrior } : {}),
+      ...(nextCleanups.length > 0
+        ? { pendingCleanups: dedupeCleanups(nextCleanups) }
+        : {}),
       connectedAt,
       updatedAt: connectedAt,
     };
     await saveState(promoted);
     await syncActiveDeliveryFiles(promoted);
-    if (supersededSameBotGeneration !== null) {
-      await removeGenerationFiles(supersededSameBotGeneration);
+    for (const gen of new Set(unlinkImmediately)) {
+      await removeGenerationFiles(gen);
     }
-    promoted = await drainPendingCleanup(promoted);
+    promoted = await drainPendingCleanups(promoted, new Set([candidate.botId]));
     return { state: "connected", persisted: promoted };
+  }
+
+  function hasCleanupPending(state: PersistedTelegramState): boolean {
+    return (
+      state.state === "disconnecting" ||
+      Boolean(state.pendingCleanups && state.pendingCleanups.length > 0)
+    );
   }
 
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
@@ -540,7 +650,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         generation: state.generation,
         botId: state.pendingCandidate.botId,
         username: state.pendingCandidate.username,
-        ...(state.pendingCleanup ? { cleanupPending: true } : {}),
+        ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
       };
     }
     return {
@@ -556,9 +666,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             },
           }
         : {}),
-      ...(state.state === "disconnecting" || state.pendingCleanup
-        ? { cleanupPending: true }
-        : {}),
+      ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
       ...(state.connectedAt !== undefined
         ? { connectedAt: state.connectedAt }
         : {}),
@@ -610,7 +718,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         current.botId &&
         current.username
       ) {
-        current = await drainPendingCleanup(current);
+        current = await drainPendingCleanups(current, new Set([current.botId]));
         return {
           action,
           state: "connected",
@@ -618,7 +726,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           username: current.username!,
           generation: current.generation,
           recovered: true,
-          cleanupPending: Boolean(current.pendingCleanup),
+          cleanupPending: hasCleanupPending(current),
         };
       }
 
@@ -633,7 +741,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             username: promoted.persisted.username!,
             generation: promoted.persisted.generation,
             recovered: true,
-            cleanupPending: Boolean(promoted.persisted.pendingCleanup),
+            cleanupPending: hasCleanupPending(promoted.persisted),
           };
         }
         if (promoted.state === "unconfirmed") {
@@ -656,30 +764,81 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         409,
       );
 
-      // Drain any prior retired bot cleanup before starting a fresh connect/replace.
-      if (current.pendingCleanup) {
-        current = await drainPendingCleanup(current);
-        insist(
-          !current.pendingCleanup,
-          "web2_telegram_cleanup_pending",
-          503,
-        );
-      }
-
+      // Verify the incoming token before disturbing active or uncertain staged state.
       const botToken = body.botToken.trim();
       const verified = await verifyBotToken(botToken);
       if (verified.state === "declined") return { action, state: "declined" };
       if (verified.state === "unavailable")
         return { action, state: "unavailable" };
 
+      // Reconcile any uncertain staged candidate before superseding it so a
+      // candidate whose setWebhook already landed on Telegram is never unlinked
+      // without deleting its webhook. Preserve the same-bot cases safely:
+      // - If the staged candidate is the SAME bot as the incoming bot C, C's
+      //   setWebhook will supersede it without calling deleteWebhook.
+      // - If the staged candidate is the SAME bot as the currently active bot A
+      //   (and C is a different bot), retain its generation under
+      //   sameBotBackupGenerations so active A's webhook stays live until C
+      //   confirms, and then gets retired cleanly alongside A.
+      // - Otherwise, move the distinct uncertain candidate into pendingCleanups
+      //   and drain it before staging C.
+      let unlinkAfterStage: number | null = null;
+      const activeBotId =
+        current.state === "connected" ? current.botId : undefined;
+      if (current.pendingCandidate) {
+        const stagedPrev = current.pendingCandidate;
+        if (stagedPrev.botId === verified.botId) {
+          unlinkAfterStage = stagedPrev.generation;
+        } else if (activeBotId && stagedPrev.botId === activeBotId) {
+          const backups = Array.from(
+            new Set([
+              ...(current.sameBotBackupGenerations ?? []),
+              stagedPrev.generation,
+            ]),
+          );
+          const preserved: PersistedTelegramState = {
+            ...current,
+            sameBotBackupGenerations: backups,
+            pendingCandidate: undefined,
+            updatedAt: clock(),
+          };
+          delete preserved.pendingCandidate;
+          await saveState(preserved);
+          current = preserved;
+        } else {
+          const queued: PersistedTelegramState = {
+            ...current,
+            pendingCandidate: undefined,
+            pendingCleanups: dedupeCleanups([
+              ...(current.pendingCleanups ?? []),
+              { generation: stagedPrev.generation, botId: stagedPrev.botId },
+            ]),
+            updatedAt: clock(),
+          };
+          delete queued.pendingCandidate;
+          await saveState(queued);
+          current = queued;
+        }
+      }
+
+      // Drain any retired/superseded bots other than the active bot or incoming
+      // bot C. If remote cleanup cannot be confirmed right now, leave those
+      // entries durably in pendingCleanups and report unavailable rather than
+      // stranding them or overwriting their credentials.
+      if (current.pendingCleanups && current.pendingCleanups.length > 0) {
+        const keepLive = new Set<string>([verified.botId]);
+        if (activeBotId) keepLive.add(activeBotId);
+        current = await drainPendingCleanups(current, keepLive);
+        const blocking = (current.pendingCleanups ?? []).filter(
+          (entry) => !keepLive.has(entry.botId),
+        );
+        if (blocking.length > 0) {
+          return { action, state: "unavailable" };
+        }
+      }
+
       const webhookSecret = randomBytes(32).toString("base64url");
-      const abandonedCandidateGeneration =
-        current.pendingCandidate?.generation ?? null;
-      const nextGeneration =
-        Math.max(
-          current.generation,
-          current.pendingCandidate?.generation ?? 0,
-        ) + 1;
+      const nextGeneration = highestGeneration(current) + 1;
       const now = clock();
 
       // Stage candidate in its own generation files; active generation files
@@ -696,6 +855,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       );
       const staged: PersistedTelegramState = {
         ...current,
+        lastAllocatedGeneration: nextGeneration,
         pendingCandidate: {
           generation: nextGeneration,
           botId: verified.botId,
@@ -706,8 +866,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         updatedAt: now,
       };
       await saveState(staged);
-      if (abandonedCandidateGeneration !== null) {
-        await removeGenerationFiles(abandonedCandidateGeneration);
+      if (unlinkAfterStage !== null) {
+        await removeGenerationFiles(unlinkAfterStage);
       }
 
       const promoted = await promotePendingCandidate(staged, webhookUrl);
@@ -719,7 +879,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           username: promoted.persisted.username!,
           generation: promoted.persisted.generation,
           recovered: false,
-          cleanupPending: Boolean(promoted.persisted.pendingCleanup),
+          cleanupPending: hasCleanupPending(promoted.persisted),
         };
       }
       if (promoted.state === "declined") {
@@ -760,14 +920,17 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             current.botId &&
             current.username
           ) {
-            current = await drainPendingCleanup(current);
+            current = await drainPendingCleanups(
+              current,
+              new Set([current.botId]),
+            );
             return {
               action,
               state: "connected",
               botId: current.botId!,
               username: current.username!,
               generation: current.generation,
-              cleanupPending: Boolean(current.pendingCleanup),
+              cleanupPending: hasCleanupPending(current),
             };
           }
           return { action, state: "not-saved" };
@@ -788,7 +951,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             botId: promoted.persisted.botId!,
             username: promoted.persisted.username!,
             generation: promoted.persisted.generation,
-            cleanupPending: Boolean(promoted.persisted.pendingCleanup),
+            cleanupPending: hasCleanupPending(promoted.persisted),
           };
         }
         if (promoted.state === "unconfirmed") {
@@ -814,19 +977,19 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         !current.botId ||
         !current.username
       ) {
-        if (current.pendingCleanup) {
-          current = await drainPendingCleanup(current);
+        if (current.pendingCleanups && current.pendingCleanups.length > 0) {
+          current = await drainPendingCleanups(current);
         }
         return { action, state: "not-saved" };
       }
-      current = await drainPendingCleanup(current);
+      current = await drainPendingCleanups(current, new Set([current.botId]));
       return {
         action,
         state: "connected",
         botId: current.botId!,
         username: current.username!,
         generation: current.generation,
-        cleanupPending: Boolean(current.pendingCleanup),
+        cleanupPending: hasCleanupPending(current),
       };
     }
 
@@ -848,39 +1011,115 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         409,
       );
 
-      const abandonedCandidateGeneration =
-        current.pendingCandidate?.generation ?? null;
+      // Preserve any uncertain staged candidate before disconnecting:
+      // - Distinct botId -> enqueue in pendingCleanups so its webhook is deleted.
+      // - Same botId as active bot -> hold in sameBotBackupGenerations so its
+      //   newer token is tried first for deleting the active bot's webhook.
+      const nextCleanups = [...(current.pendingCleanups ?? [])];
+      const nextBackups = [...(current.sameBotBackupGenerations ?? [])];
+      if (current.pendingCandidate) {
+        const stagedPrev = current.pendingCandidate;
+        if (current.botId && stagedPrev.botId === current.botId) {
+          nextBackups.push(stagedPrev.generation);
+        } else {
+          nextCleanups.push({
+            generation: stagedPrev.generation,
+            botId: stagedPrev.botId,
+          });
+        }
+      }
+
       const disconnectingState: PersistedTelegramState = {
         ...current,
         state: "disconnecting",
         pendingCandidate: undefined,
+        ...(nextBackups.length > 0
+          ? { sameBotBackupGenerations: Array.from(new Set(nextBackups)) }
+          : {}),
+        ...(nextCleanups.length > 0
+          ? { pendingCleanups: dedupeCleanups(nextCleanups) }
+          : {}),
         updatedAt: clock(),
       };
       delete disconnectingState.pendingCandidate;
       // Atomic commit to disconnecting and immediate removal of active delivery
-      // files disables local webhook delivery right away while keeping the
-      // generation's private retry credential on disk until deleteWebhook confirms.
+      // files disables local webhook delivery right away while retaining all
+      // private generation tokens until every remote deleteWebhook confirms.
       await saveState(disconnectingState);
       await syncActiveDeliveryFiles(disconnectingState);
-      if (abandonedCandidateGeneration !== null) {
-        await removeGenerationFiles(abandonedCandidateGeneration);
-      }
 
-      const drained = await drainPendingCleanup(disconnectingState);
-
-      const tokenBuf = await readOptionalSecret(
-        generationTokenPath(drained.generation),
+      // Drain every distinct retired or uncertain candidate bot's webhook first.
+      let drained = await drainPendingCleanups(
+        disconnectingState,
+        disconnectingState.botId ? new Set([disconnectingState.botId]) : undefined,
       );
-      let deleteResult: "ok" | "declined" | "unavailable" = "ok";
-      try {
-        if (tokenBuf) {
-          deleteResult = await deleteWebhook(tokenBuf.toString("utf8"));
+
+      // Delete the active bot's own webhook (trying newest token generation
+      // first when a same-bot rotation was staged) unless already confirmed on
+      // an earlier retry attempt.
+      let activeDeleted = Boolean(drained.activeWebhookDeleted);
+      let activeRevoked = Boolean(drained.activeWebhookRevoked);
+      const activeGenerations = Array.from(
+        new Set([
+          ...(drained.sameBotBackupGenerations ?? []),
+          drained.generation,
+        ]),
+      ).sort((a, b) => b - a);
+
+      if (!activeDeleted) {
+        let sawUnavailable = false;
+        let sawOk = false;
+        let sawDeclined = false;
+        let foundAnyToken = false;
+        for (const gen of activeGenerations) {
+          const tokenBuf = await readOptionalSecret(generationTokenPath(gen));
+          if (!tokenBuf) continue;
+          foundAnyToken = true;
+          let res: "ok" | "declined" | "unavailable";
+          try {
+            res = await deleteWebhook(tokenBuf.toString("utf8"));
+          } finally {
+            tokenBuf.fill(0);
+          }
+          if (res === "ok") {
+            sawOk = true;
+            break;
+          }
+          if (res === "declined") {
+            sawDeclined = true;
+            continue;
+          }
+          sawUnavailable = true;
+          break;
         }
-      } finally {
-        tokenBuf?.fill(0);
+        if (sawOk || !foundAnyToken) {
+          activeDeleted = true;
+          activeRevoked = false;
+        } else if (!sawUnavailable && sawDeclined) {
+          activeDeleted = true;
+          activeRevoked = true;
+        }
+        if (activeDeleted) {
+          const updated: PersistedTelegramState = {
+            ...drained,
+            activeWebhookDeleted: true,
+            ...(activeRevoked ? { activeWebhookRevoked: true } : {}),
+            sameBotBackupGenerations: undefined,
+            updatedAt: clock(),
+          };
+          delete updated.sameBotBackupGenerations;
+          await saveState(updated);
+          for (const gen of activeGenerations) {
+            await removeGenerationFiles(gen);
+          }
+          drained = updated;
+        }
       }
 
-      if (deleteResult === "unavailable") {
+      const remainingDistinct = (drained.pendingCleanups ?? []).filter(
+        (entry) => entry.botId !== drained.botId,
+      );
+      if (!activeDeleted || remainingDistinct.length > 0) {
         return {
           action,
           state: "unconfirmed",
@@ -891,25 +1130,28 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         };
       }
 
+      const sameBotLeftovers = (drained.pendingCleanups ?? []).filter(
+        (entry) => entry.botId === drained.botId,
+      );
       const now = clock();
       const next: PersistedTelegramState = {
         schema: "pirate.web2-telegram-setup/1",
         state: "disconnected",
-        generation: drained.generation,
-        ...(drained.pendingCleanup
-          ? { pendingCleanup: drained.pendingCleanup }
-          : {}),
+        generation: highestGeneration(drained),
+        lastAllocatedGeneration: highestGeneration(drained),
         disconnectedAt: now,
         updatedAt: now,
       };
       await saveState(next);
       await syncActiveDeliveryFiles(next);
-      await removeGenerationFiles(drained.generation);
+      for (const entry of sameBotLeftovers) {
+        await removeGenerationFiles(entry.generation);
+      }
       return {
         action,
         state: "disconnected",
-        generation: drained.generation,
-        webhookDeleted: deleteResult === "ok",
+        generation: next.generation,
+        webhookDeleted: !activeRevoked,
       };
     }
 

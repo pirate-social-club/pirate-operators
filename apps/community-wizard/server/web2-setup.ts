@@ -295,14 +295,18 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
-  async function requireVerifiedSpeech() {
-    insist(input.speechCredential, "speech_credential_unavailable", 503);
+  async function hasVerifiedSpeech(): Promise<boolean> {
+    if (!input.speechCredential) return false;
     speechCache = await speech.read();
     const definitive =
       speechCache?.definitiveObservation?.outcome ??
       speechCache?.observation?.outcome;
+    return speechCache?.state === "saved" && definitive === "ok";
+  }
+  async function requireVerifiedSpeech() {
+    insist(input.speechCredential, "speech_credential_unavailable", 503);
     insist(
-      speechCache?.state === "saved" && definitive === "ok",
+      await hasVerifiedSpeech(),
       "web2_speech_credential_required",
       409,
     );
@@ -664,6 +668,7 @@ export async function createWeb2Setup(
           );
           journal.recipientProofs = proofs;
         }
+        if (action === "topup") await requireVerifiedSpeech();
         if (action === "topup" && !journal.recipientProofs) {
           insist(
             input.publisherProof && serverPublisher,
@@ -710,17 +715,23 @@ export async function createWeb2Setup(
         }
         if (action === "topup")
           insist(journal.recipientProofs, "recipient_proofs_required", 409);
-        journal.revision++;
-        // A failed status read cannot settle or hide an earlier unknown effect.
-        if (action !== "reconcile" || !journal.pending) journal.pending = action;
-        journal.phase = "pending";
-        await save();
         const reconcileFirstRegistration =
           action === "reconcile" &&
           !ambiguousBefore &&
           journal.observation?.state === "running" &&
           journal.installationCommitment !== null &&
           !journal.enrollment?.operations.some((op) => op.kind === "registration");
+        if (
+          reconcileFirstRegistration ||
+          (action === "redeem" && !ambiguousBefore && !hasRegistration())
+        ) {
+          await requireVerifiedSpeech();
+        }
+        journal.revision++;
+        // A failed status read cannot settle or hide an earlier unknown effect.
+        if (action !== "reconcile" || !journal.pending) journal.pending = action;
+        journal.phase = "pending";
+        await save();
         if (reconcileFirstRegistration) {
           // This reconcile redeems: store the registration marker first.
           journal.pending = "redeem";
@@ -884,7 +895,8 @@ export async function createWeb2Setup(
               !ambiguousBefore &&
               !journal.enrollment?.operations.some(
                 (op) => op.kind === "registration",
-              )
+              ) &&
+              (action === "install" || (await hasVerifiedSpeech()))
             ) {
               insist(
                 journal.prepared &&

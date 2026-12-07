@@ -81,6 +81,9 @@ export interface TelegramBotPageProps {
   disconnecting?: boolean;
   /** Shown when Telegram could not confirm disconnecting; retry stays available. */
   disconnectError?: string;
+  /** Shown when a retired bot's webhook deletion still needs confirmation. */
+  cleanupPending?: boolean;
+  onRetryCleanup?: () => void;
 }
 
 /** The connected bot: try it in Telegram, replace it, or disconnect it. */
@@ -89,13 +92,29 @@ export function TelegramBotPage(props: TelegramBotPageProps) {
     <SetupShell>
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
       <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
+      <Show when={!props.disconnectError && props.cleanupPending}>
+        <SetupAlert>Previous bot webhook wasn’t removed yet. Try again.</SetupAlert>
+      </Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
+        <Show when={!props.disconnectError && props.cleanupPending && props.onRetryCleanup}>
+          {(retry) => (
+            <Button
+              class="px-6"
+              loading={props.disconnecting}
+              onClick={retry()}
+              size="lg"
+              variant="outline"
+            >
+              Retry cleanup
+            </Button>
+          )}
+        </Show>
         <Button class="px-6" loading={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
           Disconnect
         </Button>
         <Button
           class="px-6"
-          disabled={props.disconnecting || Boolean(props.disconnectError)}
+          disabled={props.disconnecting || Boolean(props.disconnectError) || Boolean(props.cleanupPending)}
           onClick={props.onReplace}
           size="lg"
           variant="outline"

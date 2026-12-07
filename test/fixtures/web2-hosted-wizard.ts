@@ -538,9 +538,11 @@ export async function hostedWizardFixture(
     };
     const telegram = {
       bots: new Map<string, { id: string; username: string }>(),
+      webhooks: new Map<string, string>(),
       getMeUnavailable: false,
       setWebhookUnavailable: false,
       setWebhookFailOnce: false,
+      setWebhookApplyThenLoseOnce: false,
       deleteWebhookUnavailable: false,
       deleteWebhookFailOnce: false,
       calls: [] as Array<{
@@ -574,6 +576,13 @@ export async function hostedWizardFixture(
         );
       }
       if (method === "setWebhook") {
+        if (telegram.setWebhookApplyThenLoseOnce) {
+          telegram.setWebhookApplyThenLoseOnce = false;
+          if (bot && typeof body.url === "string") {
+            telegram.webhooks.set(bot.id, body.url);
+          }
+          throw new Error("simulated lost reply after provider applied setWebhook");
+        }
         if (telegram.setWebhookFailOnce) {
           telegram.setWebhookFailOnce = false;
           return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
@@ -582,6 +591,9 @@ export async function hostedWizardFixture(
           return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
         if (!bot)
           return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        if (typeof body.url === "string") {
+          telegram.webhooks.set(bot.id, body.url);
+        }
         return new Response(JSON.stringify({ ok: true, result: true }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -596,6 +608,7 @@ export async function hostedWizardFixture(
           return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
         if (!bot)
           return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        telegram.webhooks.delete(bot.id);
         return new Response(JSON.stringify({ ok: true, result: true }), {
           status: 200,
           headers: { "content-type": "application/json" },
