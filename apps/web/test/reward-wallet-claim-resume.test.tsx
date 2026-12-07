@@ -1,0 +1,343 @@
+// @vitest-environment jsdom
+import { render } from "@solidjs/web";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { LiveRewardWallet } from "../src/live/rewards.tsx";
+import type {
+  ClaimOutcome,
+  RewardCredit,
+  RewardWalletView,
+  VerificationIntent,
+} from "../../../packages/rewards/contracts.ts";
+import type { RewardsData } from "../src/live/rewards-data.ts";
+import type { RewardReadLifetime } from "../src/wallet/private-reward-scope.ts";
+
+const disposers: Array<() => void> = [];
+
+function mount(view: () => any) {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const dispose = render(view, host);
+  disposers.push(() => {
+    dispose();
+    host.remove();
+  });
+  return host;
+}
+
+const accountId = "11111111-1111-4111-8111-111111111111";
+const otherAccountId = "22222222-2222-4222-8222-222222222222";
+const address = `0x${"55".repeat(20)}`;
+const token = `0x${"11".repeat(20)}`;
+
+function makeView(
+  overrides: Partial<RewardWalletView> & { accountId?: string } = {},
+): RewardWalletView {
+  return {
+    schema: "pirate.learner-wallet/1",
+    accountId,
+    address,
+    chainId: 6343,
+    token,
+    decimals: 6,
+    balanceAtomic: "0",
+    operator: false,
+    practiceOnly: true,
+    drawings: [],
+    ...overrides,
+  } as RewardWalletView;
+}
+
+function makeCredit(accepted: boolean): RewardCredit {
+  return {
+    credit_id: "credit_0001",
+    offer_id: "offer_0001",
+    account_id: accountId,
+    chain_id: 6343,
+    token_address: token,
+    token_decimals: 6,
+    amount_atomic: "180000",
+    paid_atomic: "0",
+    payment_id: null,
+    claim: {
+      status: accepted ? "accepted" : "unclaimed",
+      payout_status: "awaiting_payment",
+    },
+  };
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, "", "/wallet");
+  vi.spyOn(window, "open").mockReturnValue(null);
+  if (typeof window.matchMedia !== "function") {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+});
+
+afterEach(() => {
+  while (disposers.length) disposers.pop()!();
+  window.history.replaceState(null, "", "/wallet");
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
+  test("superseded post-verify credits read abort never reschedules poll, restores ?claim=, or replays claim on reload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let verified = false;
+    let accepted = false;
+    let pollCalls = 0;
+    let claimCalls = 0;
+    let creditsAfterVerify = 0;
+    let abortedReads = 0;
+
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async (_expectedOwner, lifetime?: RewardReadLifetime) => {
+        if (verified) {
+          creditsAfterVerify += 1;
+          if (creditsAfterVerify === 1) {
+            return await new Promise<RewardCredit[]>((_resolve, reject) => {
+              const abort = () => {
+                abortedReads += 1;
+                reject(new DOMException("The operation was aborted.", "AbortError"));
+              };
+              if (lifetime?.signal.aborted) abort();
+              else lifetime?.signal.addEventListener("abort", abort, { once: true });
+            });
+          }
+        }
+        return [makeCredit(accepted)];
+      },
+      claim: async (): Promise<{ outcome: ClaimOutcome; credit: RewardCredit }> => {
+        claimCalls += 1;
+        if (verified) accepted = true;
+        return {
+          outcome: verified ? "accepted" : "verification_missing",
+          credit: makeCredit(accepted),
+        };
+      },
+      intent: async (): Promise<VerificationIntent> => ({
+        intent_id: "intent_0001",
+        state: "pending",
+        expires_at: Date.now() + 300_000,
+        launch_url: "https://verify.example/palm?intent=intent_0001",
+      }),
+      poll: async (): Promise<VerificationIntent> => {
+        pollCalls += 1;
+        return {
+          intent_id: "intent_0001",
+          state: verified ? "verified" : "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: verified ? null : "https://verify.example/palm?intent=intent_0001",
+        };
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-race" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claimCalls).toBe(1);
+
+    const scanBtn = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    ).find((b) => b.textContent?.trim() === "Scan palm")!;
+    scanBtn.click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+
+    // Flip verifier to verified and advance to the scheduled 3s poll.
+    verified = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => {
+      expect(claimCalls).toBe(2);
+      expect(abortedReads).toBe(1);
+    });
+
+    // Claim resumed once, superseded the delayed post-verify credits read, and settled cleanly.
+    expect(claimCalls).toBe(2);
+    expect(abortedReads).toBe(1);
+    expect(pollCalls).toBe(2);
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    expect(host.textContent).not.toContain("Verification is still pending");
+
+    // Advancing well past multiple poll intervals must NOT schedule another poll or restore ?claim=.
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(pollCalls).toBe(2);
+    expect(claimCalls).toBe(2);
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(host.textContent).not.toContain("Verification is still pending");
+
+    // Full reload at the current URL must keep claim count at 2 (zero extra claim POST).
+    while (disposers.length) disposers.pop()!();
+    const reloaded = mount(() => (
+      <LiveRewardWallet csrf="csrf-race-reload" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloaded.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    expect(claimCalls).toBe(2);
+    expect(pollCalls).toBe(2);
+    expect(location.pathname + location.search).toBe("/wallet");
+  });
+
+  test("post-verify 401 and account change still fail closed while genuine poll errors keep retry budget", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let mode: "poll-503" | "verify-401" | "verify-account-change" = "poll-503";
+    let pollCalls = 0;
+    let accountChanged = 0;
+    let verified = false;
+
+    const makeData = (): RewardsData => ({
+      wallet: async () => {
+        if (verified && mode === "verify-401") {
+          throw Object.assign(Error("Unauthorized"), { status: 401 });
+        }
+        if (verified && mode === "verify-account-change") {
+          return makeView({ accountId: otherAccountId });
+        }
+        return makeView();
+      },
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({
+        outcome: "verification_missing",
+        credit: makeCredit(false),
+      }),
+      intent: async () => ({
+        intent_id: "intent_0002",
+        state: "pending",
+        expires_at: Date.now() + 300_000,
+        launch_url: "https://verify.example/palm?intent=intent_0002",
+      }),
+      poll: async () => {
+        pollCalls += 1;
+        if (mode === "poll-503" && pollCalls >= 2) {
+          throw Error("Verifier timeout");
+        }
+        return {
+          intent_id: "intent_0002",
+          state: verified ? "verified" : "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: verified ? null : "https://verify.example/palm?intent=intent_0002",
+        };
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    });
+
+    // 1. Genuine data.poll() failure keeps 5-failure retry budget and Check palm scan button.
+    const host1 = mount(() => (
+      <LiveRewardWallet csrf="csrf-1" onExit={() => {}} data={makeData()} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host1.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    expect(pollCalls).toBe(6);
+    expect(document.body.textContent).toContain("Check palm scan");
+
+    // 2. Post-verify 401 on refreshWallet masks wallet via loseAuthority().
+    while (disposers.length) disposers.pop()!();
+    window.history.replaceState(null, "", "/wallet");
+    mode = "verify-401";
+    pollCalls = 0;
+    verified = false;
+    const host2 = mount(() => (
+      <LiveRewardWallet csrf="csrf-2" onExit={() => {}} data={makeData()} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host2.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+    verified = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => {
+      expect(host2.querySelector("[data-wallet-hub]")).toBeNull();
+    });
+    expect(host2.textContent).toContain("Sign in again");
+    expect(location.pathname + location.search).toBe("/wallet");
+
+    // 3. Post-verify account change triggers onAccountChanged and masks wallet.
+    while (disposers.length) disposers.pop()!();
+    window.history.replaceState(null, "", "/wallet");
+    mode = "verify-account-change";
+    pollCalls = 0;
+    verified = false;
+    const host3 = mount(() => (
+      <LiveRewardWallet
+        csrf="csrf-3"
+        onExit={() => {}}
+        onAccountChanged={() => {
+          accountChanged += 1;
+        }}
+        data={makeData()}
+      />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host3.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+    verified = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => {
+      expect(accountChanged).toBe(1);
+    });
+    expect(host3.querySelector("[data-wallet-hub]")).toBeNull();
+    expect(location.pathname + location.search).toBe("/wallet");
+  });
+});
