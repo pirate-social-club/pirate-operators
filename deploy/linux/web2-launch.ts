@@ -28,6 +28,10 @@ import {
   syncDirectory,
 } from "./backend-state.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
+import {
+  verifyWeb2TelegramSecretCustody,
+  web2TelegramUsesSpeechService,
+} from "./web2-telegram-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
   authenticateWeb2InstallEnrollment,
@@ -74,7 +78,13 @@ async function privateReady(socketPath: string) {
     try {
       return await new Promise<Record<string, unknown>>((resolve, reject) => {
         const req = request(
-          { socketPath, path: "/initialize", method: "POST", timeout: 2000 },
+          {
+            socketPath,
+            path: "/initialize",
+            method: "POST",
+            agent: false,
+            timeout: Math.max(2000, Math.min(15000, deadline - Date.now())),
+          },
           (res) => {
             let body = "";
             res.on("data", (chunk) => {
@@ -266,6 +276,7 @@ export async function runWeb2Native(configPath: string) {
   await current();
   for (const root of Object.values(graph.stateRoots))
     await privateDirectory(root);
+  await verifyWeb2TelegramSecretCustody(graph);
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
@@ -304,9 +315,10 @@ export async function runWeb2Native(configPath: string) {
     const bootId = randomBytes(32).toString("hex"),
       socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
-    const communitySpeech = graph.applicationBindings.some(
-      (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-    );
+    const communitySpeech =
+      graph.applicationBindings.some(
+        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+      ) || web2TelegramUsesSpeechService(graph);
     await writeExclusive(
       file,
       renderFullNativeConfig(

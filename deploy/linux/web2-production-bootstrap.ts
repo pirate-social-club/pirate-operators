@@ -28,6 +28,7 @@ import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
+import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
@@ -128,6 +129,16 @@ export async function createProductionWeb2BootstrapInputs(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph.installationId === cfg.installationId,
     "production_install_binding_changed");
+  if (bindingPolicy.telegram) {
+    validateWeb2TelegramPolicy(bindingPolicy.telegram);
+    if (
+      bindingPolicy.telegram.enabled &&
+      (bindingPolicy.telegram.speech?.mode ?? "community-speech-service") ===
+        "community-speech-service"
+    ) {
+      assert(cfg.speech, "web2_telegram_community_speech_required");
+    }
+  }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
