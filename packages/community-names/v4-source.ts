@@ -1,0 +1,420 @@
+// Independently owned V4 source & safe-block bytecode verifier.
+// Provenance: adapted from pirate-social-club/pirate-registry commit
+// a5393f1c5ae89e0775cd4564e4d7f1340fb282c6 (packages/resolver/src/{evm,shared-v4-source}.ts)
+// pinned against v4-registry-artifact.json; no workspace link back to pirate-registry.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import {
+  bytesToHex,
+  createPublicClient,
+  decodeFunctionResult,
+  encodeAbiParameters,
+  encodeDeployData,
+  encodeFunctionData,
+  getAddress,
+  getContractAddress,
+  hexToBytes,
+  http,
+  keccak256,
+  stringToHex,
+  type Abi,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
+import { requireNonzeroAddress, requireNonzeroBytes32, requireV4, V4RegistryError } from "./v4-codec.ts";
+
+export interface OwnedV4Artifact {
+  schema: "pirate.shared-registry-v4-owned-artifact/1";
+  provenance: { repository: string; commit: string; note: string };
+  protocolVersion: 4;
+  build: {
+    sourceSha256: string;
+    abiSha256: string;
+    initCodeSha256: string;
+    runtimeTemplateSha256: string;
+    initCodeBytes: number;
+    constructorArgsBytes: number;
+    completeInitCodeBytes: number;
+    runtimeBytes: number;
+  };
+  immutables: {
+    paymentTokenOffsets: readonly number[];
+    domainSeparatorOffset: number;
+    chainIdOffset: number;
+    verifyingContractOffset: number;
+    hashedNameOffset: number;
+    hashedVersionOffset: number;
+  };
+  sizes: {
+    runtimeBytes: number;
+    megaEthMaxRuntimeBytes: number;
+    runtimeMarginBytes: number;
+    creationCodeBytes: number;
+    constructorArgsBytes: number;
+    completeInitCodeBytes: number;
+    megaEthMaxInitCodeBytes: number;
+    initCodeMarginBytes: number;
+    ethereumEip170Bytes: number;
+    exceedsEthereumEip170: boolean;
+    deltaVsEthereumEip170Bytes: number;
+  };
+  initCode: Hex;
+  abi: Abi;
+}
+
+const rawArtifact = JSON.parse(
+  readFileSync(new URL("./v4-registry-artifact.json", import.meta.url), "utf8"),
+) as OwnedV4Artifact;
+
+export const v4RegistryArtifact: Readonly<OwnedV4Artifact> = Object.freeze(rawArtifact);
+export const sharedRegistryV4Build = Object.freeze({ ...rawArtifact.build });
+export const sharedRegistryV4Immutables = Object.freeze({
+  ...rawArtifact.immutables,
+  paymentTokenOffsets: Object.freeze([...rawArtifact.immutables.paymentTokenOffsets]),
+});
+export const sharedRegistryV4Sizes = Object.freeze({ ...rawArtifact.sizes });
+export const sharedRegistryV4Abi: Abi = rawArtifact.abi;
+export const sharedRegistryV4InitCode: Hex = rawArtifact.initCode;
+
+export type V4ChainId = 31337 | 6343 | 4326;
+export type BlockTag = "safe" | "finalized";
+
+export interface PinnedBlock {
+  tag: BlockTag;
+  number: bigint;
+  hash: Hex;
+  timestamp: bigint;
+}
+
+export interface SharedRegistrySourceV4 {
+  schema: "pirate.shared-registry-source/4";
+  protocolVersion: 4;
+  sourceCommit: string;
+  sourceSha256: string;
+  abiSha256: string;
+  chainId: V4ChainId;
+  registry: Address;
+  runtimeCodeHash: Hex;
+  deployment: { blockNumber: string; blockHash: Hex; transactionHash: Hex };
+  constructor: { admin: Address; paymentToken: Address; treasury: Address };
+}
+
+export interface SharedV4SourceOptions {
+  source: unknown;
+  expectedSourceSha256: string;
+  rpcUrl: string;
+  maxAgeSeconds: number;
+  abi?: Abi;
+  initCode?: Hex;
+  now?: () => bigint;
+}
+
+const sha256Hex = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** Resolves a block tag once and pins every read to that canonical block hash (EIP-1898). */
+export class PinnedV4Reader {
+  readonly client: PublicClient;
+  readonly block: PinnedBlock;
+  readonly rpcUrl: string;
+
+  private constructor(client: PublicClient, block: PinnedBlock, rpcUrl: string) {
+    this.client = client;
+    this.block = block;
+    this.rpcUrl = rpcUrl;
+  }
+
+  static async open(rpcUrl: string, tag: BlockTag, expectedChainId: bigint): Promise<PinnedV4Reader> {
+    const client = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
+    let chainId: number;
+    let raw: { number: Hex; hash: Hex; timestamp: Hex } | null;
+    try {
+      chainId = await client.getChainId();
+      raw = (await client.request({ method: "eth_getBlockByNumber", params: [tag, false] } as never)) as typeof raw;
+    } catch (error) {
+      throw new V4RegistryError("rpc_error", `${rpcUrl}: ${(error as Error).message}`);
+    }
+    requireV4(
+      BigInt(chainId) === expectedChainId,
+      "chain_mismatch",
+      `RPC reports chain ${chainId}, source names ${expectedChainId}`,
+    );
+    requireV4(raw !== null, "rpc_error", `${rpcUrl} returned no ${tag} block`);
+    const block: PinnedBlock = { tag, number: BigInt(raw.number), hash: raw.hash, timestamp: BigInt(raw.timestamp) };
+    return new PinnedV4Reader(client, block, rpcUrl);
+  }
+
+  private get blockIdentifier() {
+    return { blockHash: this.block.hash, requireCanonical: true };
+  }
+
+  private async request<T>(method: string, params: unknown[]): Promise<T> {
+    try {
+      return (await this.client.request({ method, params } as never)) as T;
+    } catch (error) {
+      const message = (error as Error).message;
+      const code = (error as { code?: number }).code ?? (error as { cause?: { code?: number } }).cause?.code;
+      if (code === -32602 || /requireCanonical|invalid (params|argument)/i.test(message)) {
+        throw new V4RegistryError("rpc_unsupported", `${this.rpcUrl} rejected EIP-1898 block hash read: ${message}`);
+      }
+      throw new V4RegistryError("rpc_error", `${method} at block ${this.block.hash}: ${message}`);
+    }
+  }
+
+  getCode(address: Address): Promise<Hex> {
+    return this.request<Hex>("eth_getCode", [address, this.blockIdentifier]);
+  }
+
+  async read<const TAbi extends Abi>(address: Address, abi: TAbi, functionName: string, args: readonly unknown[] = []) {
+    const data = encodeFunctionData({ abi, functionName, args } as never);
+    const result = await this.request<Hex>("eth_call", [{ to: address, data }, this.blockIdentifier]);
+    return decodeFunctionResult({ abi, functionName, data: result } as never) as unknown;
+  }
+}
+
+function exactObjectFields(value: unknown, expected: readonly string[]): Record<string, unknown> {
+  requireV4(value !== null && typeof value === "object" && !Array.isArray(value), "source_invalid", "expected object");
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row);
+  requireV4(
+    keys.length === expected.length && expected.every((key) => Object.hasOwn(row, key)),
+    "source_invalid",
+    "unexpected or missing V4 source field",
+  );
+  return row;
+}
+
+export function parseSharedRegistrySourceV4(value: unknown): SharedRegistrySourceV4 {
+  const row = exactObjectFields(value, [
+    "schema", "protocolVersion", "sourceCommit", "sourceSha256", "abiSha256",
+    "chainId", "registry", "runtimeCodeHash", "deployment", "constructor",
+  ]);
+  const { sourceSha256, abiSha256 } = sharedRegistryV4Build;
+  requireV4(
+    row.schema === "pirate.shared-registry-source/4" &&
+      row.protocolVersion === 4 &&
+      typeof row.sourceCommit === "string" &&
+      /^[0-9a-f]{40}$/.test(row.sourceCommit) &&
+      row.sourceSha256 === sourceSha256 &&
+      row.abiSha256 === abiSha256,
+    "source_invalid",
+    "unselected V4 release",
+  );
+  requireV4(
+    row.chainId === 31337 || row.chainId === 6343 || row.chainId === 4326,
+    "chain_not_allowed",
+    "unsupported V4 chain",
+  );
+  const deployment = exactObjectFields(row.deployment, ["blockNumber", "blockHash", "transactionHash"]);
+  const blockNumber = deployment.blockNumber;
+  requireV4(
+    typeof blockNumber === "string" &&
+      /^(0|[1-9][0-9]{0,19})$/.test(blockNumber) &&
+      BigInt(blockNumber) <= 0xffffffffffffffffn,
+    "source_invalid",
+    "invalid deployment block",
+  );
+  const ctor = exactObjectFields(row.constructor, ["admin", "paymentToken", "treasury"]);
+  requireNonzeroBytes32(row.runtimeCodeHash, "source_invalid");
+  requireNonzeroBytes32(deployment.blockHash, "source_invalid");
+  requireNonzeroBytes32(deployment.transactionHash, "source_invalid");
+  return {
+    schema: "pirate.shared-registry-source/4",
+    protocolVersion: 4,
+    sourceCommit: row.sourceCommit,
+    sourceSha256,
+    abiSha256,
+    chainId: row.chainId,
+    registry: requireNonzeroAddress(row.registry, "source_invalid"),
+    runtimeCodeHash: row.runtimeCodeHash,
+    deployment: {
+      blockNumber,
+      blockHash: deployment.blockHash,
+      transactionHash: deployment.transactionHash,
+    },
+    constructor: {
+      admin: requireNonzeroAddress(ctor.admin, "source_invalid"),
+      paymentToken: requireNonzeroAddress(ctor.paymentToken, "source_invalid"),
+      treasury: requireNonzeroAddress(ctor.treasury, "source_invalid"),
+    },
+  };
+}
+
+export function sharedSourceSha256V4(value: unknown): string {
+  return sha256Hex(JSON.stringify(parseSharedRegistrySourceV4(value)));
+}
+
+function verifyRuntimeBytecode(code: Hex, source: SharedRegistrySourceV4): void {
+  requireV4(
+    typeof code === "string" &&
+      code.length === 2 + 2 * sharedRegistryV4Build.runtimeBytes &&
+      /^0x[0-9a-fA-F]+$/.test(code) &&
+      keccak256(code) === source.runtimeCodeHash,
+    "code_mismatch",
+    "V4 deployed runtime differs",
+  );
+  const data = hexToBytes(code);
+  const addressWord = (addr: Address) => encodeAbiParameters([{ type: "address" }], [addr]);
+  const chainWord = encodeAbiParameters([{ type: "uint256" }], [BigInt(source.chainId)]);
+  const nameHash = keccak256(stringToHex("PirateSharedNames"));
+  const versionHash = keccak256(stringToHex("4"));
+  const domainHash = keccak256(
+    encodeAbiParameters(
+      [{ type: "bytes32" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }, { type: "address" }],
+      [
+        keccak256(stringToHex("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")),
+        nameHash,
+        versionHash,
+        BigInt(source.chainId),
+        source.registry,
+      ],
+    ),
+  );
+  const maskWord = (offset: number, expected: Hex) => {
+    requireV4(
+      bytesToHex(data.subarray(offset, offset + 32)) === expected.toLowerCase(),
+      "code_mismatch",
+      "V4 immutable value differs from deployment",
+    );
+    data.fill(0, offset, offset + 32);
+  };
+  for (const offset of sharedRegistryV4Immutables.paymentTokenOffsets) {
+    maskWord(offset, addressWord(source.constructor.paymentToken));
+  }
+  maskWord(sharedRegistryV4Immutables.verifyingContractOffset, addressWord(source.registry));
+  maskWord(sharedRegistryV4Immutables.chainIdOffset, chainWord);
+  maskWord(sharedRegistryV4Immutables.domainSeparatorOffset, domainHash);
+  maskWord(sharedRegistryV4Immutables.hashedNameOffset, nameHash);
+  maskWord(sharedRegistryV4Immutables.hashedVersionOffset, versionHash);
+  requireV4(
+    sha256Hex(data) === sharedRegistryV4Build.runtimeTemplateSha256,
+    "code_mismatch",
+    "runtime differs outside V4 immutables",
+  );
+}
+
+export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
+  const source = parseSharedRegistrySourceV4(options.source);
+  Object.freeze(source.deployment);
+  Object.freeze(source.constructor);
+  Object.freeze(source);
+  const selectionSha256 = sha256Hex(JSON.stringify(source));
+  requireV4(selectionSha256 === options.expectedSourceSha256, "source_mismatch", "selected V4 profile differs");
+  const abi = structuredClone(options.abi ?? sharedRegistryV4Abi);
+  requireV4(sha256Hex(JSON.stringify(abi)) === source.abiSha256, "abi_mismatch", "compiled V4 ABI differs");
+  const initCode = options.initCode ?? sharedRegistryV4InitCode;
+  requireV4(
+    typeof initCode === "string" &&
+      initCode.length === 2 + 2 * sharedRegistryV4Build.initCodeBytes &&
+      /^0x[0-9a-f]+$/.test(initCode) &&
+      sha256Hex(hexToBytes(initCode)) === sharedRegistryV4Build.initCodeSha256,
+    "source_mismatch",
+    "compiled V4 creation code differs",
+  );
+  const calldata = encodeDeployData({
+    abi,
+    bytecode: initCode,
+    args: [source.constructor.admin, source.constructor.paymentToken, source.constructor.treasury],
+  });
+  const maxAge = options.maxAgeSeconds;
+  requireV4(Number.isSafeInteger(maxAge) && maxAge > 0 && maxAge <= 5400, "source_invalid", "invalid V4 safe-block age");
+  const now = options.now ?? (() => BigInt(Math.floor(Date.now() / 1000)));
+  const reader = await PinnedV4Reader.open(options.rpcUrl, "safe", BigInt(source.chainId));
+  Object.freeze(reader.block);
+  requireNonzeroBytes32(reader.block.hash, "source_unconfirmed");
+  let last = reader.block.timestamp;
+  const checkTime = () => {
+    const current = now();
+    requireV4(typeof current === "bigint" && current >= last, "clock_skew", "clock precedes V4 safe block");
+    requireV4(current - reader.block.timestamp <= BigInt(maxAge), "stale_state", "V4 safe block expired");
+    last = current;
+    return current;
+  };
+  checkTime();
+  const blockNumber = BigInt(source.deployment.blockNumber);
+  requireV4(blockNumber <= reader.block.number, "source_unconfirmed", "V4 deployment newer than safe block");
+  const { registry, deployment } = source;
+  const [code, version, token, block, tx, receipt] = await Promise.all([
+    reader.getCode(registry),
+    reader.read(registry, abi, "PROTOCOL_VERSION"),
+    reader.read(registry, abi, "paymentToken"),
+    reader.client.getBlock({ blockNumber }),
+    reader.client.getTransaction({ hash: deployment.transactionHash }),
+    reader.client.getTransactionReceipt({ hash: deployment.transactionHash }),
+  ]);
+  checkTime();
+  verifyRuntimeBytecode(code, source);
+  requireV4(
+    version === 4 && typeof token === "string" && getAddress(token) === source.constructor.paymentToken,
+    "source_mismatch",
+    "V4 protocol version or renewal token differs",
+  );
+  requireV4(
+    block.number === blockNumber &&
+      block.hash === deployment.blockHash &&
+      tx.hash === deployment.transactionHash &&
+      tx.blockHash === block.hash &&
+      tx.blockNumber === blockNumber &&
+      tx.to === null &&
+      tx.value === 0n &&
+      tx.input === calldata &&
+      typeof tx.from === "string" &&
+      Number.isSafeInteger(tx.nonce) &&
+      tx.nonce >= 0 &&
+      getContractAddress({ from: tx.from, nonce: BigInt(tx.nonce) }) === registry &&
+      receipt.status === "success" &&
+      receipt.transactionHash === deployment.transactionHash &&
+      receipt.blockNumber === blockNumber &&
+      receipt.blockHash === block.hash &&
+      typeof receipt.contractAddress === "string" &&
+      getAddress(receipt.contractAddress) === registry,
+    "deployment_mismatch",
+    "V4 deployment transaction or receipt differs",
+  );
+  const finish = async () => {
+    checkTime();
+    const [chainId, safe, confirmed, creation, currentCode] = await Promise.all([
+      reader.client.getChainId(),
+      reader.client.getBlock({ blockNumber: reader.block.number }),
+      reader.client.getBlock({ blockTag: "safe" }),
+      reader.client.getBlock({ blockNumber }),
+      reader.getCode(registry),
+    ]);
+    requireV4(
+      chainId === source.chainId &&
+        safe.number === reader.block.number &&
+        safe.hash === reader.block.hash &&
+        safe.timestamp === reader.block.timestamp &&
+        confirmed.number !== null &&
+        confirmed.hash !== null &&
+        confirmed.number >= safe.number &&
+        confirmed.timestamp >= safe.timestamp &&
+        (confirmed.number !== safe.number || (confirmed.hash === safe.hash && confirmed.timestamp === safe.timestamp)) &&
+        creation.number === blockNumber &&
+        creation.hash === deployment.blockHash,
+      "source_unconfirmed",
+      "V4 source block is no longer canonical",
+    );
+    requireV4(keccak256(currentCode) === source.runtimeCodeHash, "code_mismatch", "V4 code changed");
+    checkTime();
+  };
+  await finish();
+  return {
+    source,
+    abi,
+    reader,
+    selectionSha256,
+    checkTime,
+    finish,
+    preparationSource: Object.freeze({
+      schema: "pirate.shared-registry-v4-preparation/1" as const,
+      protocolVersion: 4 as const,
+      chainId: source.chainId,
+      registry,
+      sourceCommit: source.sourceCommit,
+      sourceSha256: source.sourceSha256,
+      abiSha256: source.abiSha256,
+      runtimeCodeHash: source.runtimeCodeHash,
+    }),
+  };
+}
