@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeAbiParameters, encodeEventTopics, keccak256, type Hex, type PublicClient } from "viem";
+import { encodeAbiParameters, encodeEventTopics, HttpRequestError, keccak256, type Hex, type PublicClient } from "viem";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { directoryAbi } from "../packages/community/directory-wire.ts";
 import { publicSongs } from "../services/community-public.ts";
-import { authenticatedRegistrationBlock } from "../services/community-registration-block.ts";
+import {
+  authenticatedRegistrationBlock,
+  isRegistrationAnchorFallbackAllowed,
+} from "../services/community-registration-block.ts";
 import type { PostsProfile } from "../packages/community/post-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 
@@ -615,7 +618,63 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
       /directory_not_confirmed/,
     );
 
-    // 6. Unclassified non-availability error fails closed instead of silently falling back
+    // 6. Real viem HttpRequestError with explicit non-transient status (400/401/403/404),
+    // including wrapped causes, fails closed while 429 and 503 allow fallback
+    for (const status of [400, 401, 403, 404]) {
+      const httpErr = new HttpRequestError({
+        url: "https://rpc.example",
+        status,
+        details: "HTTP client error",
+      });
+      assert.equal(
+        isRegistrationAnchorFallbackAllowed(httpErr),
+        false,
+        `HttpRequestError(${status}) must fail closed`,
+      );
+      assert.equal(
+        isRegistrationAnchorFallbackAllowed(
+          new Error("RPC request timed out", { cause: httpErr }),
+        ),
+        false,
+        `wrapped HttpRequestError(${status}) must fail closed`,
+      );
+      await assert.rejects(
+        publicSongs(db, config, {
+          client,
+          profile,
+          registrationBlock: async () => {
+            throw httpErr;
+          },
+        }),
+        HttpRequestError,
+      );
+    }
+    for (const status of [429, 503]) {
+      const transientHttp = new HttpRequestError({
+        url: "https://rpc.example",
+        status,
+        details: status === 429 ? "Too Many Requests" : "Service Unavailable",
+      });
+      assert.equal(
+        isRegistrationAnchorFallbackAllowed(transientHttp),
+        true,
+        `HttpRequestError(${status}) must allow fallback`,
+      );
+    }
+    assert.equal(
+      isRegistrationAnchorFallbackAllowed(
+        new HttpRequestError({
+          url: "https://rpc.example",
+          cause: Object.assign(new Error("connect ECONNREFUSED"), {
+            code: "ECONNREFUSED",
+          }),
+        }),
+      ),
+      true,
+      "network-level HttpRequestError without HTTP status must allow fallback",
+    );
+
+    // 7. Unclassified non-availability error fails closed instead of silently falling back
     await assert.rejects(
       publicSongs(db, config, {
         client,
@@ -636,6 +695,24 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
       null,
       "fail-closed anchor refusals must never persist a chain_scan_state cursor",
     );
+
+    // Confirm real HttpRequestError(429) and HttpRequestError(503) actually fall back cleanly
+    for (const status of [429, 503]) {
+      await db.prepare("DELETE FROM chain_scan_state").run();
+      const recovered = await publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: async () => {
+          throw new HttpRequestError({
+            url: "https://rpc.example",
+            status,
+            details:
+              status === 429 ? "Too Many Requests" : "Service Unavailable",
+          });
+        },
+      });
+      assert.deepEqual(recovered, []);
+    }
   } finally {
     await dispose();
   }

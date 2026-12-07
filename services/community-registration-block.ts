@@ -14,7 +14,6 @@ const AVAILABILITY_HTTP_STATUSES = new Set([
 ]);
 const AVAILABILITY_RPC_CODES = new Set([-32005, -32002, -32603, 4900, 4901]);
 const AVAILABILITY_ERROR_NAMES = new Set([
-  "HttpRequestError",
   "TimeoutError",
   "WebSocketRequestError",
   "LimitExceededRpcError",
@@ -47,9 +46,10 @@ class RegistrationScanBudgetExceeded extends Error {}
  * `removed_configuration_event`, `configuration_history_missing`,
  * `directory_code_changed`, `configuration_history_conflict`,
  * `directory_cache_provenance_changed`, `directory_cache_event_changed`, and
- * `directory_not_confirmed`) and every unclassified error fails closed. Only
- * positively identified scan-budget or RPC/transport availability failures may
- * fall back to the old scan.
+ * `directory_not_confirmed`), every explicit non-transient HTTP status (such as
+ * 400, 401, 403, 404 anywhere in the cause chain), and every unclassified error
+ * fails closed. Only positively identified scan-budget or transient RPC/transport
+ * availability failures may fall back to the old scan.
  */
 export function isRegistrationAnchorFallbackAllowed(error: unknown): boolean {
   if (error instanceof RegistrationScanBudgetExceeded) return true;
@@ -60,16 +60,16 @@ export function isRegistrationAnchorFallbackAllowed(error: unknown): boolean {
     seen.add(current);
     if (current instanceof CommunityError) return false;
     const record = current as Record<string, unknown>;
-    if (
-      typeof record.name === "string" &&
-      AVAILABILITY_ERROR_NAMES.has(record.name)
-    ) {
+    if (typeof record.status === "number") {
+      const transientStatus =
+        AVAILABILITY_HTTP_STATUSES.has(record.status) ||
+        (record.status >= 500 && record.status <= 599);
+      if (!transientStatus) return false;
       matchedAvailability = true;
     }
     if (
-      typeof record.status === "number" &&
-      (AVAILABILITY_HTTP_STATUSES.has(record.status) ||
-        (record.status >= 500 && record.status <= 599))
+      typeof record.name === "string" &&
+      AVAILABILITY_ERROR_NAMES.has(record.name)
     ) {
       matchedAvailability = true;
     }
