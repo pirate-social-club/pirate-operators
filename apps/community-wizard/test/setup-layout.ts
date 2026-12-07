@@ -1,9 +1,10 @@
 // Layout probe for setup pages, shared by the Storybook check and the
 // installed-route browser tests. Evaluated in the page; returns problems.
-// At phone width every heading, review value and action must sit inside the
+// At every width each heading, review value and action must sit inside the
 // viewport with no horizontal scrolling, and review values must not be cut
-// off. At desktop width the step rail stays a 280 px column beside the page.
-export function setupLayoutProblems({ desktop }: { desktop: boolean }): string[] {
+// off. From the lg breakpoint (1024 px) the step rail is a 280 px column
+// beside the page; below it the steps sit above the page.
+export function setupLayoutProblems({ rail }: { rail: boolean }): string[] {
   const width = innerWidth;
   const height = innerHeight;
   const problems: string[] = [];
@@ -28,8 +29,10 @@ export function setupLayoutProblems({ desktop }: { desktop: boolean }): string[]
   if (nav) {
     for (const item of nav.querySelectorAll("li")) inside(item, "step");
     const r = nav.getBoundingClientRect();
-    if (desktop && (Math.round(r.width) !== 280 || r.height < 400))
-      problems.push(`desktop step rail is ${Math.round(r.width)}x${Math.round(r.height)}, not a 280 px column`);
+    if (rail && (Math.round(r.width) !== 280 || r.height < 400))
+      problems.push(`step rail is ${Math.round(r.width)}x${Math.round(r.height)}, not a 280 px column`);
+    if (!rail && Math.round(r.width) !== width)
+      problems.push(`compact steps are ${Math.round(r.width)} px wide, not the full ${width}`);
   }
   return problems;
 }

@@ -79,19 +79,22 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     const stopped = page.locator("[data-reason]");
     // Each installed page is kept as evidence for comparison with Storybook.
     const shot = (name: string) => page.screenshot({ path: info.outputPath(`installed-${name}.png`) });
-    // Each step page at phone and desktop width: headings, full review
-    // values, actions and the step list inside the view with no horizontal
-    // scrolling, the desktop rail kept, and the same finished steps reachable.
+    // Each step page at desktop width, both sides of the lg breakpoint and
+    // phone width: headings, full review values, actions and the step list
+    // inside the view with no horizontal scrolling, the rail from 1024 px,
+    // and the same finished steps reachable at every width.
     const layout = async (name: string) => {
       const size = page.viewportSize();
       const steps = page.getByRole("navigation", { name: "Setup steps" }).getByRole("button");
       await page.setViewportSize({ width: 1440, height: 900 });
-      expect(await page.evaluate(setupLayoutProblems, { desktop: true }), `${name} at 1440`).toEqual([]);
+      expect(await page.evaluate(setupLayoutProblems, { rail: true }), `${name} at 1440`).toEqual([]);
       const desktopSteps = await steps.allTextContents();
-      await page.setViewportSize({ width: 390, height: 844 });
-      expect(await page.evaluate(setupLayoutProblems, { desktop: false }), `${name} at 390`).toEqual([]);
-      expect(await steps.allTextContents(), `${name} finished steps at 390`).toEqual(desktopSteps);
-      for (const step of await steps.all()) await expect(step).toBeInViewport({ ratio: 1 });
+      for (const [width, height, rail] of [[1024, 900, true], [1023, 900, false], [390, 844, false]] as const) {
+        await page.setViewportSize({ width, height });
+        expect(await page.evaluate(setupLayoutProblems, { rail }), `${name} at ${width}`).toEqual([]);
+        expect(await steps.allTextContents(), `${name} finished steps at ${width}`).toEqual(desktopSteps);
+        for (const step of await steps.all()) await expect(step).toBeInViewport({ ratio: 1 });
+      }
       await page.screenshot({ path: info.outputPath(`installed-${name}-390.png`) });
       if (size) await page.setViewportSize(size);
     };

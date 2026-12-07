@@ -1,5 +1,6 @@
-// Checks every Wizard setup story in a built Storybook at phone (390x844)
-// and desktop (1440x900) width with the shared layout probe.
+// Checks every Wizard setup story in a built Storybook with the shared layout
+// probe at phone width (390x844), at tablet widths (768, 820), on both
+// sides of the lg breakpoint (1023 and 1024) and at desktop width (1440).
 // Usage: node test/setup-layout-stories.ts <storybook-static-dir>
 // Plain node (type stripping), not tsx: tsx adds __name helpers to the probe
 // function, which do not exist in the page it is evaluated in.
@@ -30,14 +31,21 @@ const stories = (Object.values(index.entries) as Entry[]).filter((e) => e.type =
 const browser = await chromium.launch();
 const failures: string[] = [];
 try {
-  const sizes = [["390", { width: 390, height: 844 }, false], ["1440", { width: 1440, height: 900 }, true]] as const;
-  for (const [label, viewport, desktop] of sizes) {
+  const sizes = [
+    ["390", { width: 390, height: 844 }, false],
+    ["768", { width: 768, height: 900 }, false],
+    ["820", { width: 820, height: 900 }, false],
+    ["1023", { width: 1023, height: 900 }, false],
+    ["1024", { width: 1024, height: 900 }, true],
+    ["1440", { width: 1440, height: 900 }, true],
+  ] as const;
+  for (const [label, viewport, rail] of sizes) {
     const page = await browser.newPage({ viewport, colorScheme: "dark" });
     for (const story of stories) {
       await page.goto(`${origin}/iframe.html?id=${story.id}&viewMode=story`);
       await page.waitForSelector("#storybook-root > *", { timeout: 15000 });
       await page.evaluate(() => document.fonts.ready);
-      for (const problem of await page.evaluate(setupLayoutProblems, { desktop }))
+      for (const problem of await page.evaluate(setupLayoutProblems, { rail }))
         failures.push(`${label} ${story.title} / ${story.name}: ${problem}`);
     }
     await page.close();
@@ -46,7 +54,7 @@ try {
   await browser.close();
   server.close();
 }
-console.log(`${stories.length} setup stories checked at 390 and 1440`);
+console.log(`${stories.length} setup stories checked at 390, 768, 820, 1023, 1024 and 1440`);
 if (failures.length) {
   console.log(failures.join("\n"));
   process.exitCode = 1;
