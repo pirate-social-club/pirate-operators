@@ -26,6 +26,9 @@ type Story = StoryObj<typeof meta>;
 export const WithSongs: Story = {};
 export const LongTitle: Story = { args: { scenario: "community-long-title" } };
 export const Loading: Story = { args: { scenario: "community-loading" } };
+export const InitialLoadUnavailable: Story = {
+  args: { scenario: "community-initial-error" },
+};
 export const FeedUnavailable: Story = {
   args: { scenario: "community-error" },
 };

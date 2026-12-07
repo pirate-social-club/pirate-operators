@@ -433,14 +433,16 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
       },
     } as unknown as PublicClient;
 
-    // Transient RPC failure falls back to unclamped Posts deployment block and persists cursor
+    // Transient RPC availability failure falls back to unclamped Posts deployment block and persists cursor
     let anchorCalls = 0;
     const songs = await publicSongs(db, config, {
       client,
       profile,
       registrationBlock: async () => {
         anchorCalls++;
-        throw new Error("rpc_timeout");
+        throw Object.assign(new Error("RPC request timed out"), {
+          name: "TimeoutError",
+        });
       },
     });
     assert.deepEqual(songs, []);
@@ -472,9 +474,104 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
       toBlock: nextHead,
     });
 
-    // Clear cursor and verify provenance refusal still fails closed
+    // Clear cursor and verify bounded incomplete scan (maxPages budget exceeded)
+    // cleanly returns undefined and uses the unclamped fallback
     await db.prepare("DELETE FROM chain_scan_state").run();
+    const dirProfile = {
+      chainId: 6343 as const,
+      directory: config.directory,
+      registry: "0x2222222222222222222222222222222222222222" as const,
+      communityId,
+      deploymentBlock: 1_000_000n,
+      directoryCodeHash: keccak256(postsCode),
+    };
+    const budgetSongs = await publicSongs(db, config, {
+      client,
+      profile,
+      registrationBlock: () =>
+        authenticatedRegistrationBlock({
+          client: {
+            async getLogs({
+              fromBlock,
+              toBlock,
+            }: {
+              fromBlock: bigint;
+              toBlock: bigint;
+            }) {
+              if (toBlock - fromBlock > 9_999n) {
+                throw new Error("block range is too wide (limited to 10000 blocks)");
+              }
+              return [];
+            },
+          } as unknown as PublicClient,
+          profile: dirProfile,
+          through: headBlock,
+          maxPages: 2,
+        }),
+    });
+    assert.deepEqual(budgetSongs, []);
+
+    // Clear cursor and verify ALL protocol/integrity/unclassified failures fail closed:
     const { CommunityError } = await import("../packages/community/common.ts");
+
+    // 1. removed_configuration_event thrown by real configurationLogPages via authenticatedRegistrationBlock
+    await db.prepare("DELETE FROM chain_scan_state").run();
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: () =>
+          authenticatedRegistrationBlock({
+            client: {
+              async getLogs() {
+                return [
+                  {
+                    args: {
+                      communityId,
+                      revision: 1n,
+                      controller: config.controller,
+                      publisher: config.publisher,
+                      operatorPayments: config.operatorPayments,
+                      learningRecords: config.learningRecords,
+                      sha256Digest: ("0x" + "11".repeat(32)) as Hex,
+                      uri: "ipfs://bafkreifc2yn3rmqyexqzynj7fudqgdf73k3bmhwj7birrk7w7rqcgcerqy",
+                    },
+                    blockNumber: headBlock - 10n,
+                    blockHash: ("0x" + "71".repeat(32)) as Hex,
+                    transactionHash: ("0x" + "81".repeat(32)) as Hex,
+                    logIndex: 0,
+                    removed: true,
+                  },
+                ];
+              },
+            } as unknown as PublicClient,
+            profile: { ...dirProfile, deploymentBlock: headBlock - 100n },
+            through: headBlock,
+          }),
+      }),
+      /removed_configuration_event/,
+    );
+
+    // 2. Completed scan returning configuration_history_missing fails closed (distinct from incomplete budget scan)
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: () =>
+          authenticatedRegistrationBlock({
+            client: {
+              async getLogs() {
+                return [];
+              },
+            } as unknown as PublicClient,
+            profile: { ...dirProfile, deploymentBlock: headBlock - 100n },
+            through: headBlock,
+          }),
+      }),
+      /configuration_history_missing/,
+    );
+
+    // 3. Provenance refusal (directory_code_changed) fails closed
     await assert.rejects(
       publicSongs(db, config, {
         client,
@@ -484,6 +581,60 @@ test("publicSongs falls back to unclamped profile on transient registrationBlock
         },
       }),
       /directory_code_changed/,
+    );
+
+    // 4. Wrapped CommunityError inside a generic transport-looking wrapper still fails closed
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: async () => {
+          throw new Error("RPC timed out", {
+            cause: new CommunityError("removed_configuration_event", 503),
+          });
+        },
+      }),
+      /RPC timed out/,
+    );
+
+    // 5. directory_not_confirmed thrown by real authenticatedRegistrationBlock (head <= deploymentBlock) fails closed
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: () =>
+          authenticatedRegistrationBlock({
+            client: {
+              async getBlockNumber() {
+                return dirProfile.deploymentBlock;
+              },
+            } as unknown as PublicClient,
+            profile: dirProfile,
+          }),
+      }),
+      /directory_not_confirmed/,
+    );
+
+    // 6. Unclassified non-availability error fails closed instead of silently falling back
+    await assert.rejects(
+      publicSongs(db, config, {
+        client,
+        profile,
+        registrationBlock: async () => {
+          throw new Error("unexpected_log_decoder_failure");
+        },
+      }),
+      /unexpected_log_decoder_failure/,
+    );
+
+    // None of the fail-closed refusals above may persist a chain_scan_state cursor
+    const persistedCursor = await db
+      .prepare("SELECT next_block FROM chain_scan_state")
+      .first<{ next_block: string }>();
+    assert.equal(
+      persistedCursor,
+      null,
+      "fail-closed anchor refusals must never persist a chain_scan_state cursor",
     );
   } finally {
     await dispose();

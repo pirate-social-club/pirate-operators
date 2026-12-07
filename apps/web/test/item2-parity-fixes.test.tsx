@@ -4,6 +4,7 @@ import { ActivityStatusShell } from "../src/ui/activity-status-shell.tsx";
 import { WalletWinnings } from "../src/wallet/established/wallet-winnings.tsx";
 import { VeryClaimPresentation } from "../src/wallet/established/very-claim-presentation.tsx";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
+import { CommunityPageShell } from "../src/shell/reference/community-page-shell.tsx";
 import {
   turnOffPublicResults,
   turnOnPublicResults,
@@ -269,5 +270,41 @@ describe("Item 2 Paper and copy parity fixes", () => {
     for (const m of messages) {
       expect(m).not.toMatch(/\bMOSS\b/i);
     }
+  });
+
+  test("retires unresolved community header skeleton on settled initial error while preserving resolved community header on posts error", () => {
+    const unresolvedHost = mount(() => (
+      <CommunityPageShell
+        community={{ id: "c-1", name: "", posts: [] }}
+        feed={() => ({ kind: "error" })}
+        feedErrorDescription="The community is temporarily unavailable. Please try again."
+        onRetry={() => {}}
+      />
+    ));
+    expect(unresolvedHost.querySelector("[data-community-avatar-loading]")).toBeNull();
+    expect(unresolvedHost.querySelector("[data-community-banner]")).toBeNull();
+    expect(unresolvedHost.querySelector("[data-community-tabs]")).toBeNull();
+    expect(unresolvedHost.querySelector("h1")?.textContent).toBe(
+      "Couldn’t load this community",
+    );
+    expect(unresolvedHost.textContent).toContain(
+      "The community is temporarily unavailable. Please try again.",
+    );
+
+    const resolvedHost = mount(() => (
+      <CommunityPageShell
+        community={{ id: "c-1", name: "Harbor Collective", posts: [] }}
+        feed={() => ({ kind: "error" })}
+        onRetry={() => {}}
+      />
+    ));
+    expect(resolvedHost.querySelector("[data-community-banner]")).not.toBeNull();
+    expect(resolvedHost.querySelector("[data-community-tabs]")).not.toBeNull();
+    expect(resolvedHost.querySelector("h1")?.textContent).toBe(
+      "Harbor Collective",
+    );
+    expect(resolvedHost.textContent).toContain(
+      "Community posts are temporarily unavailable.",
+    );
   });
 });

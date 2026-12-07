@@ -70,6 +70,7 @@ export interface CommunityPageShellProps {
    * chrome stays rendered while the region it belongs to waits.
    */
   feed?: () => CommunityFeed;
+  feedErrorDescription?: string;
   onRetry?: () => void;
   /**
    * True while the viewer's session or membership is still settling. Controls
@@ -423,6 +424,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
   };
   // Keep this owned subtree stable for SSR hydration key allocation.
   const sortControl = () => undefined;
+  const unresolvedHeaderFailure = () =>
+    !props.composer &&
+    community().name.trim().length === 0 &&
+    feed().kind === "error";
 
   return (
     <div
@@ -430,13 +435,45 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       data-community-page
       data-composing={props.composer ? "true" : undefined}
     >
-      {/* On a phone, writing is the whole screen: the banner and the community
-          header give way to the composer's own action bar. Desktop keeps them
-          beside the form, as accepted on 2026-10-07. */}
-      <div
-        class={props.composer ? "max-md:hidden" : "contents"}
-        data-community-chrome
+      <Show
+        when={!unresolvedHeaderFailure()}
+        fallback={
+          <main
+            aria-label="Community feed"
+            class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-12 md:px-8"
+          >
+            <Card>
+              <CardContent class="p-6">
+                <ErrorState
+                  error
+                  headingLevel="h1"
+                  title="Couldn’t load this community"
+                  description={
+                    props.feedErrorDescription ??
+                    "Check your connection or try again in a moment."
+                  }
+                  tone="retryable"
+                  primaryAction={
+                    props.onRetry
+                      ? {
+                          label: "Try again",
+                          onClick: props.onRetry,
+                        }
+                      : undefined
+                  }
+                />
+              </CardContent>
+            </Card>
+          </main>
+        }
       >
+        {/* On a phone, writing is the whole screen: the banner and the community
+            header give way to the composer's own action bar. Desktop keeps them
+            beside the form, as accepted on 2026-10-07. */}
+        <div
+          class={props.composer ? "max-md:hidden" : "contents"}
+          data-community-chrome
+        >
         <CommunityBanner
           community={community()}
           manage={
@@ -715,7 +752,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                                 <ErrorState
                                   error
                                   title="Community posts are temporarily unavailable."
-                                  description="Check your connection or try again in a moment."
+                                  description={
+                                    props.feedErrorDescription ??
+                                    "Check your connection or try again in a moment."
+                                  }
                                   tone="retryable"
                                   primaryAction={
                                     props.onRetry
@@ -820,6 +860,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           </div>
         </aside>
       </div>
+      </Show>
     </div>
   );
 }

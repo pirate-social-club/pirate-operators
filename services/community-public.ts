@@ -17,7 +17,7 @@ import {
 } from "../packages/community/post-index.ts";
 import type { PostsProfile } from "../packages/community/post-chain.ts";
 import {
-  isRegistrationProvenanceError,
+  isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
 } from "./community-registration-block.ts";
 
@@ -58,9 +58,10 @@ export async function publicSongs(
       try {
         anchor = await ports.registrationBlock();
       } catch (error) {
-        // Provenance refusals always fail closed; transient anchor lookup errors
-        // fall back to scanning from the unclamped Posts deployment block.
-        if (isRegistrationProvenanceError(error)) throw error;
+        // Protocol, integrity, and unclassified errors fail closed; only
+        // positively identified availability or scan-budget failures fall back
+        // to scanning from the unclamped Posts deployment block.
+        if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
       }
       indexProfile = postsIndexProfile(ports.profile, anchor);
     }

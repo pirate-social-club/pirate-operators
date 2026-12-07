@@ -7,12 +7,12 @@ import {
 import { publicationStep } from "../packages/community/publication.ts";
 import {
   loadJob,
-  resumeUncertainJob,
+  jobSteps,
   isPublicationStep,
   type PublicationJob,
   type PublicationStep,
 } from "../packages/community/publication-store.ts";
-import { CommunityError, insist } from "../packages/community/common.ts";
+import { insist, object } from "../packages/community/common.ts";
 
 const CATALOG_PENDING_WAKE_DELAY_SECONDS = 15;
 // Cron recovery grace window for catalog_pending uncertain jobs. Longer than the
@@ -60,6 +60,88 @@ export function nextJobWakeDelay(
   return null;
 }
 
+/**
+ * Wrap the D1 handle passed to publicationStep without modifying
+ * packages/community/publication-store.ts (pinned into managed Workers):
+ * - When expectedRevision is provided, atomically enforces `AND revision=?`
+ *   inside leaseJob's `UPDATE ... RETURNING *` statement.
+ * - Observes `UPDATE publication_jobs ... revision=revision+1` `.run()` so
+ *   only the worker whose own lease actually committed the revision bump
+ *   schedules the successor wake.
+ */
+function wrapPublicationStepDb(
+  db: D1Database,
+  expectedRevision: number | undefined,
+  onTransitionCommitted: () => void,
+): D1Database {
+  const wrap = <T extends object>(target: T): T =>
+    new Proxy(target, {
+      get(obj, prop) {
+        if (prop === "withSession") {
+          return (...args: unknown[]) =>
+            wrap(
+              (obj as unknown as D1Database).withSession(
+                ...(args as [string?]),
+              ),
+            );
+        }
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const isLeaseUpdate =
+              expectedRevision !== undefined &&
+              sql.includes("UPDATE publication_jobs SET lease_token=?") &&
+              sql.includes("RETURNING *");
+            const isRevisionCommit =
+              sql.includes("UPDATE publication_jobs SET") &&
+              sql.includes("revision=revision+1");
+            if (!isLeaseUpdate && !isRevisionCommit) {
+              return (obj as unknown as D1Database).prepare(sql);
+            }
+            const preparedSql = isLeaseUpdate
+              ? (() => {
+                  const returningIndex = sql.lastIndexOf("RETURNING *");
+                  return (
+                    sql.slice(0, returningIndex) +
+                    "AND revision=? " +
+                    sql.slice(returningIndex)
+                  );
+                })()
+              : sql;
+            const stmt = (obj as unknown as D1Database).prepare(preparedSql);
+            const wrapStmt = (targetStmt: D1PreparedStatement): D1PreparedStatement =>
+              new Proxy(targetStmt, {
+                get(sObj, sProp) {
+                  if (sProp === "bind") {
+                    return (...params: unknown[]) =>
+                      wrapStmt(
+                        isLeaseUpdate
+                          ? sObj.bind(...params, expectedRevision)
+                          : sObj.bind(...params),
+                      );
+                  }
+                  if (sProp === "run" && isRevisionCommit) {
+                    return async () => {
+                      const result = await sObj.run();
+                      if (result.meta?.changes === 1) {
+                        onTransitionCommitted();
+                      }
+                      return result;
+                    };
+                  }
+                  const val = Reflect.get(sObj, sProp, sObj);
+                  return typeof val === "function" ? val.bind(sObj) : val;
+                },
+              });
+            return wrapStmt(stmt);
+          };
+        }
+        const val = Reflect.get(obj, prop, obj);
+        return typeof val === "function" ? val.bind(obj) : val;
+      },
+    });
+  return wrap(db);
+}
+
 export async function runCommunityJob(
   ports: FirstSongDriverPorts,
   jobs: PublicationWakeQueue,
@@ -67,13 +149,13 @@ export async function runCommunityJob(
   expectedRevision?: number,
 ) {
   insist(/^[A-Za-z0-9:_-]{1,128}$/.test(id), "invalid_job_identity", 400);
+  const fencedRevision =
+    expectedRevision !== undefined && Number.isSafeInteger(expectedRevision)
+      ? expectedRevision
+      : undefined;
   const now = ports.clock?.now() ?? Date.now();
   const saved = await loadJob(ports.db, id);
-  if (
-    expectedRevision !== undefined &&
-    Number.isSafeInteger(expectedRevision) &&
-    saved.revision !== expectedRevision
-  ) {
+  if (fencedRevision !== undefined && saved.revision !== fencedRevision) {
     // Stale or duplicate wake for an already-superseded job revision.
     return saved.phase;
   }
@@ -83,35 +165,54 @@ export async function runCommunityJob(
       .bind(saved.submission_id)
       .first<{ account_id: string }>();
     insist(owner, "publication_owner_unavailable", 503);
-    let resumePhase: string | undefined;
-    try {
-      const parsed = JSON.parse(saved.progress_json) as { resumePhase?: unknown };
-      if (typeof parsed.resumePhase === "string") resumePhase = parsed.resumePhase;
-    } catch {
-      // resumeUncertainJob validates progress_json below.
-    }
-    if (resumePhase === "admission") {
+    const progress = object(JSON.parse(saved.progress_json));
+    insist(
+      typeof progress.resumePhase === "string" &&
+        isPublicationStep(progress.resumePhase) &&
+        jobSteps(saved).includes(progress.resumePhase),
+      "job_not_reconcilable",
+      409,
+    );
+    const resumeRevision = fencedRevision ?? saved.revision;
+    if (progress.resumePhase === "admission") {
+      const live = await loadJob(ports.db, id);
+      if (live.phase !== "uncertain" || live.revision !== resumeRevision) {
+        return live.phase;
+      }
       await resumeFirstSongAdmission(ports, id);
     }
-    try {
-      await resumeUncertainJob(ports.db, id, owner.account_id, now);
-    } catch (error) {
+    // Atomically compare the expected revision when resuming from uncertain so a
+    // delayed duplicate delivery paused before owner lookup cannot resume a newer revision.
+    const changed = await ports.db
+      .prepare(
+        `UPDATE publication_jobs SET phase=?,due_at=?,error_code=NULL,updated_at=?
+         WHERE job_id=? AND phase='uncertain' AND revision=? AND EXISTS(
+           SELECT 1 FROM media_submissions WHERE submission_id=publication_jobs.submission_id AND account_id=?)`,
+      )
+      .bind(
+        progress.resumePhase,
+        now,
+        now,
+        id,
+        resumeRevision,
+        owner.account_id,
+      )
+      .run();
+    if (changed.meta.changes !== 1) {
+      const current = await loadJob(ports.db, id);
       if (
-        error instanceof CommunityError &&
-        error.code === "job_not_reconcilable" &&
-        error.status === 409
+        current.phase !== "uncertain" ||
+        current.revision !== resumeRevision
       ) {
-        const current = await loadJob(ports.db, id);
-        if (current.phase !== "uncertain" || current.revision !== saved.revision) {
-          // Another concurrent wake already claimed or advanced this job.
-          return current.phase;
-        }
+        // Another wake already claimed or superseded this revision.
+        return current.phase;
       }
-      throw error;
+      insist(false, "job_not_reconcilable", 409);
     }
   }
   const baseDriver = firstSongDriver(ports);
   let leasedJob: PublicationJob | null = null;
+  let committedTransition = false;
   const trackedDriver = {
     ...baseDriver,
     request(job: PublicationJob, step: PublicationStep) {
@@ -119,20 +220,30 @@ export async function runCommunityJob(
       return baseDriver.request(job, step);
     },
   };
+  const stepDb = wrapPublicationStepDb(ports.db, fencedRevision, () => {
+    committedTransition = true;
+  });
   const phase = await Effect.runPromise(
-    publicationStep(ports.db, id, trackedDriver, ports.clock),
+    publicationStep(stepDb, id, trackedDriver, ports.clock),
   );
-  if (!leasedJob) {
+  if (!leasedJob || !committedTransition) {
     return phase;
   }
   const activeJob: PublicationJob = leasedJob;
+  // Both parkJob and advanceJob increment revision by exactly 1 under lease_token.
+  // Bind follow-up wake scheduling strictly to the exact revision this winner wrote.
+  const writtenRevision = activeJob.revision + 1;
   const after = await ports.db
     .withSession("first-primary")
-    .prepare("SELECT error_code, revision FROM publication_jobs WHERE job_id=?")
-    .bind(id)
-    .first<{ error_code: string | null; revision: number }>();
-  const errorCode = phase === "uncertain" ? (after?.error_code ?? null) : null;
-  const nextRevision = after?.revision ?? null;
+    .prepare(
+      "SELECT phase, error_code, revision FROM publication_jobs WHERE job_id=? AND revision=?",
+    )
+    .bind(id, writtenRevision)
+    .first<{ phase: string; error_code: string | null; revision: number }>();
+  if (!after || after.phase !== phase) {
+    return phase;
+  }
+  const errorCode = phase === "uncertain" ? (after.error_code ?? null) : null;
   const delaySeconds = nextJobWakeDelay(
     activeJob.phase,
     phase,
@@ -140,23 +251,28 @@ export async function runCommunityJob(
     true,
   );
   if (delaySeconds !== null) {
-    if (nextRevision === null || nextRevision <= activeJob.revision) {
-      return phase;
-    }
     if (phase === "uncertain" && errorCode === "catalog_pending") {
       const stepNow = ports.clock?.now() ?? Date.now();
       const claimed = await ports.db
         .prepare(
           `UPDATE publication_jobs SET due_at=?
-           WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=?`,
+           WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=? AND due_at<=?`,
         )
-        .bind(stepNow + CATALOG_PENDING_RECOVERY_GRACE_MS, id, nextRevision)
+        .bind(
+          stepNow + CATALOG_PENDING_RECOVERY_GRACE_MS,
+          id,
+          writtenRevision,
+          stepNow,
+        )
         .run();
       if (claimed.meta.changes !== 1) {
         return phase;
       }
       try {
-        await jobs.send({ jobId: id, revision: nextRevision }, { delaySeconds });
+        await jobs.send(
+          { jobId: id, revision: writtenRevision },
+          { delaySeconds },
+        );
       } catch (error) {
         // Release the grace window if enqueueing failed so maintenance cron recovers promptly.
         await ports.db
@@ -164,7 +280,7 @@ export async function runCommunityJob(
             `UPDATE publication_jobs SET due_at=?
              WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=?`,
           )
-          .bind(stepNow, id, nextRevision)
+          .bind(stepNow, id, writtenRevision)
           .run()
           .catch(() => {});
         throw error;
@@ -172,7 +288,7 @@ export async function runCommunityJob(
       return phase;
     }
     await jobs.send(
-      { jobId: id, revision: nextRevision },
+      { jobId: id, revision: writtenRevision },
       delaySeconds > 0 ? { delaySeconds } : undefined,
     );
   }

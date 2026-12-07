@@ -1342,3 +1342,93 @@ test("persistent deferred chunk outage avoids reload loops and keeps ordinary co
     await srv.close();
   }
 });
+
+for (const viewport of [
+  { name: "phone", width: 390, height: 844 },
+  { name: "desktop", width: 1280, height: 900 },
+]) {
+  test(`initial feed failure retires unresolved header skeleton without duplicate banners, then retries to recovery (${viewport.name})`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({
+      width: viewport.width,
+      height: viewport.height,
+    });
+    const srv = await startFirstListenServer();
+    let communityAttempts = 0;
+    let releaseRetry!: () => void;
+    let markRetrySeen!: () => void;
+    const retrySeen = new Promise<void>((resolve) => {
+      markRetrySeen = resolve;
+    });
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    await page.route("**/api/public/community", async (route) => {
+      communityAttempts++;
+      if (communityAttempts === 1) {
+        return route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          headers: { "cache-control": "no-store" },
+          body: JSON.stringify({ error: "public_unavailable" }),
+        });
+      }
+      if (communityAttempts === 2) {
+        markRetrySeen();
+        await retryGate;
+        return route.continue();
+      }
+      return route.continue();
+    });
+
+    try {
+      // 1. Settled initial failure: ONE actionable error card (h1), zero duplicate
+      // .live-status banners, and zero unresolved header skeleton / banner / tabs.
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByRole("heading", {
+          level: 1,
+          name: "Couldn’t load this community",
+        }),
+      ).toBeVisible({ timeout: 5000 });
+      await expect(page.locator(".live-status")).toHaveCount(0);
+      await expect(page.locator("[data-community-avatar-loading]")).toHaveCount(
+        0,
+      );
+      await expect(page.locator("[data-community-banner]")).toHaveCount(0);
+      await expect(page.locator("[data-community-tabs]")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Try again", exact: true }),
+      ).toHaveCount(1);
+
+      // 2. Pending retry: clicking Try again clears the error card into a clean
+      // loading state while the retry request is held in flight.
+      await page
+        .getByRole("button", { name: "Try again", exact: true })
+        .click();
+      await retrySeen;
+      await expect(page.getByText("Loading community posts…")).toBeVisible({
+        timeout: 5000,
+      });
+      await expect(
+        page.getByRole("heading", { name: "Couldn’t load this community" }),
+      ).toHaveCount(0);
+      await expect(page.locator(".live-status")).toHaveCount(0);
+
+      // 3. Recovered: releasing retry renders the full resolved community header,
+      // tabs, and playable song card with zero error banners.
+      releaseRetry();
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Harbor Sound" }),
+      ).toBeVisible({ timeout: 5000 });
+      await expect(page.locator("[data-community-banner]")).toBeVisible();
+      await expect(page.locator("[data-community-tabs]")).toBeVisible();
+      await expect(page.locator("[data-community-post]")).toHaveCount(1);
+      await expect(page.locator(".live-status")).toHaveCount(0);
+    } finally {
+      await srv.close();
+    }
+  });
+}

@@ -50,6 +50,7 @@ export interface CommunityPagesProps {
   settling: boolean;
   busy: boolean;
   error: boolean;
+  feedErrorMessage?: string | null;
   study: boolean;
   karaoke?: boolean;
   publisher: boolean;
@@ -202,6 +203,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? { kind: "ready", posts: posts() }
               : { kind: props.error ? "error" : "loading" }
           }
+          feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
           onCreatePost={
             canPost() && (!membership() || membership()!.joined)

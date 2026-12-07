@@ -17,6 +17,7 @@ import type { AppView } from "../src/shell/routing.ts";
 export const shellCompositionCases = [
   "community-empty",
   "community-loading",
+  "community-initial-error",
   "community-error",
   "community-song",
   "community-long-title",
@@ -108,6 +109,7 @@ export function ShellCompositionPreview(props: {
     [
       "community-empty",
       "community-loading",
+      "community-initial-error",
       "community-error",
       "community-song",
       "community-long-title",
@@ -149,6 +151,7 @@ export function ShellCompositionPreview(props: {
   const currentFeed = (): CommunityFeed | null => {
     if (
       props.scenario === "community-loading" ||
+      props.scenario === "community-initial-error" ||
       props.scenario === "community-error"
     )
       return null;
@@ -161,7 +164,10 @@ export function ShellCompositionPreview(props: {
     return feed;
   };
   const communityName = () =>
-    props.scenario === "community-loading" ? "" : "Fixture Community";
+    props.scenario === "community-loading" ||
+    props.scenario === "community-initial-error"
+      ? ""
+      : "Fixture Community";
   const songOnlyWeb2 = () =>
     props.scenario === "community-long-title" ||
     props.scenario === "song-detail-web2-long-title";
@@ -198,7 +204,8 @@ export function ShellCompositionPreview(props: {
           hash={view() === "song" ? detailHash() : `#/${view()}`}
           name={communityName()}
           description={
-            props.scenario === "community-loading"
+            props.scenario === "community-loading" ||
+            props.scenario === "community-initial-error"
               ? undefined
               : "Songs released by this community."
           }
@@ -207,7 +214,15 @@ export function ShellCompositionPreview(props: {
           session={session()}
           settling={false}
           busy={false}
-          error={props.scenario === "community-error"}
+          error={
+            props.scenario === "community-error" ||
+            props.scenario === "community-initial-error"
+          }
+          feedErrorMessage={
+            props.scenario === "community-initial-error"
+              ? "The community is temporarily unavailable. Please try again."
+              : null
+          }
           study={!songOnlyWeb2()}
           karaoke={!songOnlyWeb2()}
           publisher={props.scenario === "community-publisher"}

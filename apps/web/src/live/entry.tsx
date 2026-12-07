@@ -147,6 +147,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       title: string;
     } | null>(null),
     [status, setStatus] = createSignal(""),
+    [statusError, setStatusError] = createSignal(false),
+    [loadError, setLoadError] = createSignal<string | null>(null),
     [error, setError] = createSignal(false),
     [bootPending, setBootPending] = createSignal(true);
   // Practice deep links hold their loading state until the community resolves
@@ -382,6 +384,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setHistoryGeneration(value => value + 1);
     setSession(null);
     joinIntent++; membership.sync();
+    setStatusError(false);
     setStatus("Sign in to do this dance.");
   }
   function pauseFeed() {
@@ -876,11 +879,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setBootPending(true);
     setPublicRefreshing(true);
     setError(false);
+    setLoadError(null);
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
     try {
       await loadPublicCommunity(gen);
-      if (gen === bootGeneration && options.clearStatusOnSuccess) setStatus("");
+      if (gen === bootGeneration && options.clearStatusOnSuccess) {
+        setStatus("");
+        setStatusError(false);
+      }
     } catch (failure) {
       if (gen === bootGeneration) {
         if (failure instanceof IdentityValidationError) {
@@ -888,7 +895,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           clearScopedState({ clearPublic: true, clearCapabilities: true });
         }
         setError(true);
-        setStatus(
+        setLoadError(
           failure instanceof Error
             ? failure.message
             : "The community is temporarily unavailable. Please try again.",
@@ -912,11 +919,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   async function run(action: () => Promise<void>) {
     if (busy()) return;
     setBusy(true);
-    setError(false);
+    setStatusError(false);
     try {
       await action();
     } catch (failure) {
-      setError(true);
+      setStatusError(true);
       setStatus(
         failure instanceof Error
           ? failure.message
@@ -1761,27 +1768,38 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         </div>
       </Show>
       <Show when={!walletPage && !practiceOpen()}>
-        <Show
-          when={
-            status() && !(view() === "publish" && composerBootstrapFailed())
-          }
-        >
+        <Show when={status()}>
           <p
-            class={`live-status${error() ? " live-error" : ""}`}
+            class={`live-status${statusError() ? " live-error" : ""}`}
             role="status"
             aria-live="polite"
           >
             {status()}
           </p>
         </Show>
-        <Show when={error() && feed()}>
-          <Button
-            variant="outline"
-            disabled={publicRefreshing() || busy()}
-            onClick={() => void refresh({ clearStatusOnSuccess: true })}
+        <Show
+          when={
+            loadError() &&
+            !(view() === "home" && !feed() && !bootPending()) &&
+            !(view() === "publish" && composerBootstrapFailed())
+          }
+        >
+          <p
+            class="live-status live-error"
+            role="status"
+            aria-live="polite"
           >
-            Try again
-          </Button>
+            {loadError()}
+          </p>
+          <Show when={feed()}>
+            <Button
+              variant="outline"
+              disabled={publicRefreshing() || busy()}
+              onClick={() => void refresh({ clearStatusOnSuccess: true })}
+            >
+              Try again
+            </Button>
+          </Show>
         </Show>
         <Show when={routeNotice()}>
           <p role="status" class="px-5 py-3 text-sm">
@@ -1842,6 +1860,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               settling={settling()}
               busy={busy()}
               error={error()}
+              feedErrorMessage={loadError()}
               study={Boolean(boot() && capabilities()?.study === true)}
               karaoke={Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false)}
               publisher={canPublishSong()}

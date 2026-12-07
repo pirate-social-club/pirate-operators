@@ -459,3 +459,386 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
     await f.dispose();
   }
 });
+
+test("paused duplicate wakes cannot resume, lease, or schedule past their expected revision, while unversioned entry still works", async () => {
+  const signer = privateKeyToAccount(`0x${"75".repeat(32)}`);
+  const namespace = hashText("wake-interleaving-catalog");
+  const publicProfile = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace,
+    origin: "https://recognition.example",
+    signer: signer.address.toLowerCase(),
+    providerBindingSha256: hashText("binding-interleaving"),
+  };
+  const recognition: RecognitionProfile = {
+    ...publicProfile,
+    sha256: hashJson(publicProfile),
+  };
+  let providerPolls: number = 0;
+  let recognitionReady = false;
+  let readyJobId: string | null = null;
+  let f!: Awaited<ReturnType<typeof catalogCommunityFixture>>;
+  f = await catalogCommunityFixture(recognition, async (request) => {
+    providerPolls++;
+    if (recognitionReady && readyJobId) {
+      const wire = JSON.parse(await request.text()) as Record<string, unknown>;
+      const { intent } = await readCanonicalIntent(f.canonicalPorts, readyJobId);
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const receipt = await signReservation(signer, {
+        schema: "pirate.recognition-reservation-receipt/1",
+        purpose: "accepted_intent",
+        namespace: recognition.namespace,
+        profileSha256: recognition.sha256,
+        communityId: intent.communityId,
+        configurationRevision: intent.configurationRevision,
+        requestSha256: hashJson(wire),
+        intentSha256: hashJson(intent),
+        reservationId: reservationId(intent),
+        recordingId: "0x" + "dd".repeat(32),
+        state: "ready",
+        recordingState: "ready",
+        postingSha256: null,
+        publicationSha256: null,
+        issuedAt,
+        expiresAt: issuedAt + 45,
+      });
+      return Response.json({ receipt });
+    }
+    return Response.json({ error: "catalog_pending" }, { status: 503 });
+  });
+  try {
+    let now = Date.now() + 10_000;
+    await f.community.db
+      .prepare(
+        "INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)",
+      )
+      .bind(f.session.binding_id, f.session.account_id, f.session.wallet, now)
+      .run();
+    const ports: FirstSongDriverPorts = {
+      ...f.ports,
+      clock: { now: () => now },
+    };
+    const row = await reserveOwnerSubmission(
+      f.community.db,
+      f.session,
+      f.profile,
+      f.authorization,
+      {
+        title: "Interleaving Wake Song",
+        language: "en",
+        lyrics: f.managed.lyrics,
+        original: true,
+        acceptedPolicy: CATALOG_OWNER_POLICY_VERSION,
+        rating: "general",
+        terms: { revision: 1, allowsDerivatives: false },
+        audioSha256: sha256(f.managed.audio),
+        audioBytes: f.managed.audio.length,
+      },
+      "interleaving-wake-key-1234",
+      now,
+    );
+    await uploadAudio(
+      f.community.db,
+      f.community.media,
+      f.session.account_id,
+      row.submission_id,
+      new Request(f.configuration.app.origin + "/api/uploads/audio", {
+        method: "PUT",
+        headers: { "content-type": "audio/mpeg" },
+        body: f.managed.audio,
+      }),
+    );
+    for (const slot of ["instrumental", "vocals"] as const) {
+      await reserveStem(
+        f.community.db,
+        f.session.account_id,
+        row.submission_id,
+        slot,
+        { sha256: sha256(f.managed.audio), byteLength: f.managed.audio.length },
+      );
+      await uploadStem(
+        f.community.db,
+        f.community.media,
+        f.session.account_id,
+        row.submission_id,
+        slot,
+        new Request(f.configuration.app.origin + "/fixture", {
+          method: "PUT",
+          headers: { "content-type": "audio/mpeg" },
+          body: f.managed.audio,
+        }),
+      );
+    }
+    const sealed = await sealSubmission(
+      f.community.db,
+      f.community.media,
+      f.session,
+      f.profile,
+      row.submission_id,
+      now,
+      f.authorization,
+    );
+
+    const pending: Array<{
+      jobId: string;
+      revision?: number;
+      deliverAt: number;
+    }> = [];
+    const jobs = {
+      async send(
+        msg: { jobId: string; revision?: number },
+        options?: QueueSendOptions,
+      ) {
+        pending.push({
+          jobId: msg.jobId,
+          revision: msg.revision,
+          deliverAt: now + (options?.delaySeconds ?? 0) * 1000,
+        });
+      },
+    };
+
+    const interceptOnce = (
+      baseDb: D1Database,
+      matchSql: string,
+      method: "first" | "run",
+    ) => {
+      let armed = true;
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const wrap = <T extends object>(target: T): T =>
+        new Proxy(target, {
+          get(obj, prop) {
+            if (prop === "withSession") {
+              return (...args: unknown[]) =>
+                wrap(
+                  (obj as unknown as D1Database).withSession(
+                    ...(args as [string?]),
+                  ),
+                );
+            }
+            if (prop === "prepare") {
+              return (sql: string) => {
+                const stmt = (obj as unknown as D1Database).prepare(sql);
+                if (!armed || !sql.includes(matchSql)) return stmt;
+                const wrapStmt = (
+                  s: D1PreparedStatement,
+                ): D1PreparedStatement =>
+                  new Proxy(s, {
+                    get(sObj, sProp) {
+                      if (sProp === "bind") {
+                        return (...params: unknown[]) =>
+                          wrapStmt(sObj.bind(...params));
+                      }
+                      if (sProp === method) {
+                        return async () => {
+                          if (armed) {
+                            armed = false;
+                            entered.resolve();
+                            await resume.promise;
+                          }
+                          return (
+                            sObj[method] as () => Promise<unknown>
+                          ).call(sObj);
+                        };
+                      }
+                      const val = Reflect.get(sObj, sProp, sObj);
+                      return typeof val === "function" ? val.bind(sObj) : val;
+                    },
+                  });
+                return wrapStmt(stmt);
+              };
+            }
+            const val = Reflect.get(obj, prop, obj);
+            return typeof val === "function" ? val.bind(obj) : val;
+          },
+        });
+      return { db: wrap(baseDb), entered: entered.promise, release: resume.resolve };
+    };
+
+    // 0. Legacy unversioned initial run enters uncertain / catalog_pending with revision 2
+    assert.equal(await runCommunityJob(ports, jobs, sealed.jobId), "uncertain");
+    assert.equal(providerPolls, 1);
+    assert.equal(pending.length, 1);
+
+    // 1. Interleaving A: duplicate paused after initial revision check and before owner lookup.
+    // Winner polls once and schedules revision N+1; releasing the old wake must poll 0 times
+    // and leave only the single successor wake [N+1].
+    const wake1 = pending.shift()!;
+    now = wake1.deliverAt;
+    const ownerPause = interceptOnce(
+      ports.db,
+      "SELECT account_id FROM media_submissions",
+      "first",
+    );
+    const delayedOwnerWake = runCommunityJob(
+      { ...ports, db: ownerPause.db },
+      jobs,
+      wake1.jobId,
+      wake1.revision,
+    );
+    await ownerPause.entered;
+    await runCommunityJob(ports, jobs, wake1.jobId, wake1.revision);
+    const pollsAfterWinner1: number = providerPolls;
+    assert.equal(pollsAfterWinner1, 2);
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake1.revision! + 1],
+    );
+    ownerPause.release();
+    await delayedOwnerWake;
+    assert.equal(
+      providerPolls,
+      pollsAfterWinner1,
+      "delayed duplicate paused before owner lookup must not poll again",
+    );
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake1.revision! + 1],
+      "delayed duplicate paused before owner lookup must not enqueue another wake",
+    );
+
+    // 2. Interleaving B: duplicate paused right before leaseJob UPDATE ... RETURNING *.
+    // Winner runs (via legacy unversioned entry on the resumed active phase) and bumps revision;
+    // releasing the paused versioned wake must fail atomic lease revision fence with 0 polls / 0 wakes.
+    const wake2 = pending.shift()!;
+    now = wake2.deliverAt;
+    const leasePause = interceptOnce(
+      ports.db,
+      "UPDATE publication_jobs SET lease_token=?",
+      "first",
+    );
+    const delayedLeaseWake = runCommunityJob(
+      { ...ports, db: leasePause.db },
+      jobs,
+      wake2.jobId,
+      wake2.revision,
+    );
+    await leasePause.entered;
+    // Job is now resumed in catalog_reserve at wake2.revision; an unversioned wake steps it cleanly.
+    await runCommunityJob(ports, jobs, wake2.jobId);
+    const pollsAfterWinner2: number = providerPolls;
+    assert.equal(pollsAfterWinner2, 3);
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake2.revision! + 1],
+    );
+    leasePause.release();
+    await delayedLeaseWake;
+    assert.equal(
+      providerPolls,
+      pollsAfterWinner2,
+      "delayed duplicate paused before leaseJob must not steal later revision",
+    );
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake2.revision! + 1],
+    );
+
+    // 3. Interleaving C: winner commits writtenRevision (R -> R+1) and pauses right before
+    // successor scheduling; another wake already advances R+1 -> R+2. Releasing winner #1 must
+    // neither touch due_at nor enqueue a stale successor wake.
+    const wake3 = pending.shift()!;
+    now = wake3.deliverAt;
+    const schedulePause = interceptOnce(
+      ports.db,
+      "SELECT phase, error_code, revision FROM publication_jobs WHERE job_id=? AND revision=?",
+      "first",
+    );
+    const delayedScheduleWinner = runCommunityJob(
+      { ...ports, db: schedulePause.db },
+      jobs,
+      wake3.jobId,
+      wake3.revision,
+    );
+    await schedulePause.entered;
+    assert.equal(providerPolls, 4);
+    // Advance the job from R+1 -> R+2 while winner #1 is paused before scheduling R+1.
+    now += 15_000;
+    await runCommunityJob(ports, jobs, wake3.jobId, wake3.revision! + 1);
+    assert.equal(providerPolls, 5);
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake3.revision! + 2],
+    );
+    schedulePause.release();
+    await delayedScheduleWinner;
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [wake3.revision! + 2],
+      "paused winner whose writtenRevision was already superseded must not schedule a duplicate wake",
+    );
+
+    // 4. Legacy unversioned entry on uncertain job still works end-to-end.
+    pending.length = 0;
+    now += 15_000;
+    assert.equal(await runCommunityJob(ports, jobs, sealed.jobId), "uncertain");
+    assert.equal(providerPolls, 6);
+    assert.equal(pending.length, 1);
+
+    // 5. Interleaving D: delayed duplicate delivery of an ALREADY-ACTIVE phase (pin_audio).
+    // Advance catalog_reserve -> pin_audio first, then hold one duplicate wake right before
+    // leaseJob while a second wake advances pin_audio -> pin_lyrics. Releasing the stale
+    // pin_audio wake must fail leaseJob's atomic revision fence without executing pin_lyrics.
+    recognitionReady = true;
+    readyJobId = sealed.jobId;
+    const readyWake = pending.shift()!;
+    now = readyWake.deliverAt;
+    assert.equal(
+      await runCommunityJob(ports, jobs, readyWake.jobId, readyWake.revision),
+      "pin_audio",
+    );
+    assert.equal(pending.length, 1);
+    const activeWake = pending.shift()!;
+    assert.equal(activeWake.deliverAt, now);
+
+    const activeLeasePause = interceptOnce(
+      ports.db,
+      "UPDATE publication_jobs SET lease_token=?",
+      "first",
+    );
+    const delayedActiveWake = runCommunityJob(
+      { ...ports, db: activeLeasePause.db },
+      jobs,
+      activeWake.jobId,
+      activeWake.revision,
+    );
+    await activeLeasePause.entered;
+    // Winner executes pin_audio -> pin_lyrics and schedules [activeWake.revision + 1].
+    const winnerActivePhase = await runCommunityJob(
+      ports,
+      jobs,
+      activeWake.jobId,
+      activeWake.revision,
+    );
+    assert.equal(winnerActivePhase, "pin_lyrics");
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [activeWake.revision! + 1],
+    );
+
+    activeLeasePause.release();
+    const delayedActivePhase = await delayedActiveWake;
+    assert.equal(delayedActivePhase, "pin_lyrics");
+    const rowAfterActiveRace = await f.community.db
+      .prepare("SELECT phase, revision FROM publication_jobs WHERE job_id=?")
+      .bind(sealed.jobId)
+      .first<{ phase: string; revision: number }>();
+    assert.equal(
+      rowAfterActiveRace?.phase,
+      "pin_lyrics",
+      "delayed active-phase wake must not advance pin_lyrics",
+    );
+    assert.equal(
+      rowAfterActiveRace?.revision,
+      activeWake.revision! + 1,
+      "delayed active-phase wake must not bump revision past pin_lyrics",
+    );
+    assert.deepEqual(
+      pending.map((w) => w.revision),
+      [activeWake.revision! + 1],
+      "delayed active-phase wake must not enqueue any extra wake",
+    );
+  } finally {
+    await f.dispose();
+  }
+});

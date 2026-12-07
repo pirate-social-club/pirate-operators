@@ -9,21 +9,93 @@ import type { ConfigurationEvidence } from "../packages/community/directory-chec
 import type { PostsProfile } from "../packages/community/post-chain.ts";
 import type { Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
 
-const PROVENANCE_ERROR_CODES = new Set([
-  "directory_code_changed",
-  "configuration_history_conflict",
-  "directory_cache_provenance_changed",
-  "directory_cache_event_changed",
-  "wrong_application_chain",
-  "wrong_directory_profile",
-  "shared_binding_changed",
-  "invalid_directory_configuration",
+const AVAILABILITY_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 522, 524,
 ]);
+const AVAILABILITY_RPC_CODES = new Set([-32005, -32002, -32603, 4900, 4901]);
+const AVAILABILITY_ERROR_NAMES = new Set([
+  "HttpRequestError",
+  "TimeoutError",
+  "WebSocketRequestError",
+  "LimitExceededRpcError",
+  "ResourceUnavailableRpcError",
+  "InternalRpcError",
+  "AbortError",
+]);
+const AVAILABILITY_NODE_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+const AVAILABILITY_OR_BUDGET_MESSAGE =
+  /(?:^|[^a-z])(?:timed?\s*out|timeout|too many requests|rate[ -]?limit|quota|service unavailable|bad gateway|gateway timeout|temporarily unavailable|rpc unavailable|network error|connection refused|connection reset|socket hang up|econnrefused|econnreset|etimedout|too many (?:logs|results)|block (?:range|span) (?:is )?(?:too (?:wide|large)|exceed|limited)|response(?: body)?(?: size)? (?:is )?too large|size limit exceeded)(?:$|[^a-z])/i;
 
 class RegistrationScanBudgetExceeded extends Error {}
 
-export function isRegistrationProvenanceError(error: unknown): boolean {
-  return error instanceof CommunityError && PROVENANCE_ERROR_CODES.has(error.code);
+/**
+ * Strict positive allowlist for falling back from registration-block anchoring
+ * to the unclamped Posts deployment block. Every CommunityError (including
+ * `removed_configuration_event`, `configuration_history_missing`,
+ * `directory_code_changed`, `configuration_history_conflict`,
+ * `directory_cache_provenance_changed`, `directory_cache_event_changed`, and
+ * `directory_not_confirmed`) and every unclassified error fails closed. Only
+ * positively identified scan-budget or RPC/transport availability failures may
+ * fall back to the old scan.
+ */
+export function isRegistrationAnchorFallbackAllowed(error: unknown): boolean {
+  if (error instanceof RegistrationScanBudgetExceeded) return true;
+  const seen = new Set<object>();
+  let current: unknown = error;
+  let matchedAvailability = false;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof CommunityError) return false;
+    const record = current as Record<string, unknown>;
+    if (
+      typeof record.name === "string" &&
+      AVAILABILITY_ERROR_NAMES.has(record.name)
+    ) {
+      matchedAvailability = true;
+    }
+    if (
+      typeof record.status === "number" &&
+      (AVAILABILITY_HTTP_STATUSES.has(record.status) ||
+        (record.status >= 500 && record.status <= 599))
+    ) {
+      matchedAvailability = true;
+    }
+    if (
+      typeof record.code === "number" &&
+      AVAILABILITY_RPC_CODES.has(record.code)
+    ) {
+      matchedAvailability = true;
+    }
+    if (
+      typeof record.code === "string" &&
+      AVAILABILITY_NODE_CODES.has(record.code)
+    ) {
+      matchedAvailability = true;
+    }
+    for (const field of [record.shortMessage, record.details, record.message]) {
+      if (
+        typeof field === "string" &&
+        AVAILABILITY_OR_BUDGET_MESSAGE.test(field)
+      ) {
+        matchedAvailability = true;
+      }
+    }
+    current = record.cause;
+  }
+  return matchedAvailability;
 }
 
 /**
