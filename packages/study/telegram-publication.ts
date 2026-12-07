@@ -100,7 +100,18 @@ export function telegramStudyFence(value: unknown): TelegramStudyFence {
 /** This request goes only to the configured internal service binding. No
  * client can supply a resolver endpoint. Outages leave the result pending. */
 export async function resolveTelegramStudyFence(
-  service: Pick<Fetcher, "fetch"> | undefined,
+  service:
+    | {
+        fetch(
+          input: string,
+          init?: {
+            method?: string;
+            headers?: Record<string, string>;
+            body?: string;
+          },
+        ): Promise<{ ok: boolean; json(): Promise<unknown> }>;
+      }
+    | undefined,
   fence: TelegramStudyFence,
   context: TelegramStudyContext,
 ) {

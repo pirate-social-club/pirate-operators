@@ -9,6 +9,8 @@ import {
 } from "./web2-api.ts";
 import { Web2StorageSection, pendingRequest } from "./web2-storage.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
+import { Web2SpeechSection } from "./web2-speech.tsx";
+import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import { Web2DnsSection } from "./web2-dns.tsx";
 // The brand mark asset is copied with provenance from the approved
 // community-setup preview design system (@pirate/web-solid-ui
@@ -235,7 +237,29 @@ export function Web2Wizard() {
     await perform(
       async () => {
         const snap = await send(action, input);
-        outcome = snap.view.outcome;
+        const reply = snap.view.outcome;
+        if (reply && reply.action.startsWith("storage-")) {
+          outcome = reply as Web2StorageOutcome;
+        }
+        return snap;
+      },
+      false,
+      "storage",
+    );
+    return outcome ?? null;
+  }
+  async function speechAct(
+    action: "speech-save" | "speech-check" | "speech-reconcile",
+    input: Record<string, unknown>,
+  ): Promise<Web2SpeechOutcome | null> {
+    let outcome: Web2SpeechOutcome | undefined;
+    await perform(
+      async () => {
+        const snap = await send(action, input);
+        const reply = snap.view.outcome;
+        if (reply && reply.action.startsWith("speech-")) {
+          outcome = reply as Web2SpeechOutcome;
+        }
         return snap;
       },
       false,
@@ -492,6 +516,11 @@ export function Web2Wizard() {
                 locked={locked}
                 act={(action, input) => storageAct(action, input)}
               />
+              <Web2SpeechSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => speechAct(action, input)}
+              />
             </Match>
             <Match when={!continuation() && activeScreen() === "wallet"}>
               <h1 tabindex="-1">Connect your controller wallet</h1>
@@ -609,6 +638,11 @@ export function Web2Wizard() {
                 view={() => view()}
                 locked={locked}
                 act={(action, input) => storageAct(action, input)}
+              />
+              <Web2SpeechSection
+                view={() => view()}
+                locked={locked}
+                act={(action, input) => speechAct(action, input)}
               />
             </Match>
             <Match when={continuation()}>

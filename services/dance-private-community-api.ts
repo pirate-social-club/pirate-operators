@@ -114,15 +114,50 @@ export async function dancePrivateCommunityApi(
   }
   const song = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})$/.exec(url.pathname);
   if (song) {
-    insist(request.method === "GET", "method_not_allowed", 405);
-    return reply({
-      version: "pirate.dance-song-key/1",
-      communityId: context.communityId,
-      accountId: session.actor.accountId,
-      postId: song[1],
-      songKey: catalogue.songKeyForPost(song[1]),
-      bindingOnly: true,
-    });
+    if (request.method === "GET") {
+      return reply({
+        version: "pirate.dance-song-key/1",
+        communityId: context.communityId,
+        accountId: session.actor.accountId,
+        postId: song[1],
+        songKey: catalogue.songKeyForPost(song[1]),
+        bindingOnly: true,
+      });
+    }
+    insist(request.method === "POST", "method_not_allowed", 405);
+    const rawBody = await request.text();
+    let bodyObj: Record<string, unknown> = {};
+    if (rawBody.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        throw new CommunityError("invalid_json", 400);
+      }
+      bodyObj = object(parsed);
+      for (const key of Object.keys(bodyObj)) {
+        insist(
+          key === "startSample" || key === "durationSamples",
+          "invalid_fields",
+          400,
+        );
+      }
+    }
+    const startSample =
+      bodyObj.startSample === undefined
+        ? undefined
+        : integer(bodyObj.startSample, 0, Number.MAX_SAFE_INTEGER);
+    const durationSamples =
+      bodyObj.durationSamples === undefined
+        ? undefined
+        : integer(bodyObj.durationSamples, 1, Number.MAX_SAFE_INTEGER);
+    await session.check();
+    const selected = await catalogue.selectPublishedSong(
+      session.actor,
+      song[1]!,
+      { startSample, durationSamples, sessionFences: session.fences },
+    );
+    return reply(selected.body, selected.fences);
   }
   if (url.pathname === "/api/dance/catalogue") {
     insist(request.method === "GET", "method_not_allowed", 405);

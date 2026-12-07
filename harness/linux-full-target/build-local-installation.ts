@@ -13,11 +13,13 @@ import {acquireOperation,privateDirectory,hash,type OperationLease} from "../../
 import {runOwnedCommand} from "../../deploy/linux/backend-command.ts";
 import {communityMigrations} from "../package-migrations.ts";
 import {selectWeb2PrivateDance} from "../../deploy/linux/web2-initialization.ts";
+import {web2PrivatePracticeActorModules,type Web2PrivatePracticeActivityFlags} from "../../deploy/linux/web2-private-practice-release.ts";
 import {object} from "../../packages/community/common.ts";
 import {buildCompleteLinuxArtifacts} from "./build-complete-artifacts.ts";
 
 export interface CandidateBuildOptions {
  profile?:"web2-first-song/1";
+ privatePractice?:Web2PrivatePracticeActivityFlags;
  sourceRoot:string;head:string;tree:string;outputDirectory:string;installationId:string;operationId:string;
  hostPidNamespace:string;backend:string;assets:string;wizardDist:string;
  workerd:string;workerdSha256:string;schema:string;schemaSha256:string;
@@ -206,6 +208,14 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
    assert(typeof row.source==="string" && tracked.includes(row.source) && /\.(ts|js|mjs)$/.test(row.source) && typeof row.output==="string" && /^[A-Za-z0-9_.-]+$/.test(row.output),"selected_actor_source_required");
    assert(!reserved.has(row.output) && !actorOutputs.has(row.output),"actor_cannot_replace_owning_handler_or_native_module");actorOutputs.add(row.output);
    return {source:row.source,output:row.output};});
+  if(o.privatePractice){
+   assert(o.profile==="web2-first-song/1","web2_private_practice_requires_web2_profile");
+   assert(!o.privatePractice.dance || migrations.privateDance===true,"web2_private_dance_migrations_required");
+   for(const mod of web2PrivatePracticeActorModules(o.privatePractice)){
+    assert(tracked.includes(mod.source),"selected_actor_source_required");
+    if(!actorOutputs.has(mod.output)){actorModules.push(mod);actorOutputs.add(mod.output);}
+   }
+  }
   const pins=object(JSON.parse((await bytes(join(root,"deploy/linux/backend-pins.json"))).body.toString("utf8")));
   const miniflare=join(root,"node_modules/miniflare"),mf=object(JSON.parse((await bytes(join(miniflare,"package.json"))).body.toString()));
   assert(mf.version===pins.miniflareVersion,"selected_miniflare_version_changed");
@@ -233,7 +243,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await writeFile(join(o.outputDirectory,"build-inputs.json"),inventoryBytes,{flag:"wx",mode:0o600});
   await lease.record("inputs-pinned",{inventorySha256,inventoryPath:join(o.outputDirectory,"build-inputs.json")});
   await lease.assertHeld();abort.signal.throwIfAborted();
-  const built=await buildCompleteLinuxArtifacts({...(o.profile?{profile:o.profile}:{}),sourceRoot:root,assetDirectory:inside(root,assets),output:join(o.outputDirectory,"release"),rawOutputDirectory:compilerRaw,lease,
+  const built=await buildCompleteLinuxArtifacts({...(o.profile?{profile:o.profile}:{}),...(o.privatePractice?{privatePractice:o.privatePractice}:{}),sourceRoot:root,assetDirectory:inside(root,assets),output:join(o.outputDirectory,"release"),rawOutputDirectory:compilerRaw,lease,
    migrations,node:node.source,nodeSha256:node.sha256,esbuildCLI:esbuildCLI.source,esbuildCLISha256:esbuildCLI.sha256,
    esbuildNative:esbuildNative.source,esbuildNativeSha256:esbuildNative.sha256,signal:abort.signal,environment:env,
    backendModules:selectedBackend,toolchainModules:selectedToolchain.map(row=>({...row,executable:row.output.endsWith("/bin/esbuild")})),wizardFiles,
@@ -257,13 +267,19 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
 }
 if(process.argv[1] && await realpath(process.argv[1])===fileURLToPath(import.meta.url)){
  const names=["source-root","head","tree","output-directory","installation-id","operation-id","host-pid-namespace",
-  "backend","assets","wizard-dist","workerd","workerd-sha256","schema","schema-sha256","migrations-file","actors-file","seconds","profile"];
+  "backend","assets","wizard-dist","workerd","workerd-sha256","schema","schema-sha256","migrations-file","actors-file","seconds","profile","private-practice-activities"];
  const options=Object.fromEntries(names.map(name=>[name,{type:"string" as const}]));
  const {values}=parseArgs({options,strict:true,allowPositionals:false});
  const get=(name:string)=>{const value=values[name];assert(typeof value==="string" && value.length,"required_build_argument: --"+name);return value;};
  try{const profile=values.profile;
   assert(profile===undefined || profile==="web2-first-song/1","unknown_linux_build_profile");
-  const result=await buildLocalInstallationCandidate({...(profile?{profile}:{}),sourceRoot:get("source-root"),head:get("head"),tree:get("tree"),outputDirectory:get("output-directory"),
+  let privatePractice:Web2PrivatePracticeActivityFlags|undefined;
+  if(values["private-practice-activities"]!==undefined){
+   const parts=values["private-practice-activities"].split(",").map(s=>s.trim()).filter(Boolean);
+   assert(parts.length>0 && parts.every(p=>p==="study" || p==="karaoke" || p==="dance"),"invalid_private_practice_activities");
+   privatePractice={study:parts.includes("study"),karaoke:parts.includes("karaoke"),dance:parts.includes("dance")};
+  }
+  const result=await buildLocalInstallationCandidate({...(profile?{profile}:{}),...(privatePractice?{privatePractice}:{}),sourceRoot:get("source-root"),head:get("head"),tree:get("tree"),outputDirectory:get("output-directory"),
   installationId:get("installation-id"),operationId:get("operation-id"),hostPidNamespace:get("host-pid-namespace"),backend:get("backend"),assets:get("assets"),
   wizardDist:get("wizard-dist"),workerd:get("workerd"),workerdSha256:get("workerd-sha256"),schema:get("schema"),schemaSha256:get("schema-sha256"),
   migrationsFile:get("migrations-file"),actorsFile:get("actors-file"),seconds:Number(get("seconds"))});

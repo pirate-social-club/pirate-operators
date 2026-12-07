@@ -41,6 +41,27 @@ export class StudySpeechError extends Error {
     this.outcome = outcome;
   }
 }
+export interface StudySpeechServiceBinding {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+/** Transcriber routed through the host's private COMMUNITY_SPEECH_SERVICE
+ * socket so ElevenLabs credentials stay inside the encrypted host vault. */
+export function makeStudySpeechServiceTranscriber(
+  service: StudySpeechServiceBinding,
+  timeoutMs = 20000,
+): StudyTranscriber {
+  return makeStudyTranscriber(
+    "host-managed-speech-vault",
+    async (input, init) => {
+      const headers = new Headers(init?.headers);
+      headers.delete("xi-api-key");
+      return service.fetch(input, { ...init, headers });
+    },
+    timeoutMs,
+  );
+}
+
 export function makeStudyTranscriber(
   apiKey: string,
   transport: typeof fetch = fetch,
