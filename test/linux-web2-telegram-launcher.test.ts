@@ -64,6 +64,7 @@ import {
   type Web2TelegramPolicySelection,
 } from "../deploy/linux/web2-telegram-release.ts";
 import { buildCompleteLinuxArtifacts } from "../harness/linux-full-target/build-complete-artifacts.ts";
+import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
@@ -1009,27 +1010,18 @@ test(
       canonicalSourceRoot,
       "apps/community-wizard/infra/migrations",
     );
-    const baseMigrations = [
-      "0001_setup.sql",
-      "0002_first_song.sql",
-      "0003_publication_journal.sql",
-      "0004_creator_connection.sql",
-      "0005_input_capabilities.sql",
-      "0006_song_stems.sql",
-      "0007_owner_curated.sql",
-      "0008_karaoke.sql",
-      "0009_study.sql",
-      "0010_study_retention.sql",
-      "0011_manual_rewards.sql",
-      "0012_owner_budget_windows.sql",
-      "0013_learning_authorization.sql",
-      "0014_reward_closure_snapshots.sql",
-      "0015_community_media.sql",
-      "0016_dance.sql",
-      "0017_dance_canonical_controls.sql",
-      "0018_learning_authority.sql",
-      "0019_community_profiles.sql",
-    ];
+    const migrationSelection = {
+      rewards: true,
+      ownerPublishing: true,
+      v4: true,
+      rewardClosure: true,
+      media: true,
+      dance: true,
+    };
+    const baseMigrations = communityMigrations(
+      await readdir(migrationDir),
+      migrationSelection,
+    );
     const split = await execFileAsync("/usr/bin/python3", [
       "-B",
       join(canonicalSourceRoot, "deploy/linux/split-migrations.py"),
@@ -1127,14 +1119,7 @@ test(
       output: releaseRoot,
       rawOutputDirectory: rawOutputDir,
       lease,
-      migrations: {
-        rewards: true,
-        ownerPublishing: true,
-        v4: true,
-        rewardClosure: true,
-        media: true,
-        dance: true,
-      },
+      migrations: migrationSelection,
       node: nodeExecPath,
       nodeSha256: await shaFile(nodeExecPath),
       esbuildCLI: esbuildCLIPath,
