@@ -16,7 +16,9 @@ import {
   DANCE_PRIVATE_MEDIA_POLICY,
   type DanceConsentPolicy,
   type DanceFence,
+  type DanceReviewerConsentPolicy,
 } from "../packages/dance/contracts.ts";
+import { danceId } from "../packages/dance/validation.ts";
 import type { PrivateCaptureV2 } from "../packages/dance/capture-v2.ts";
 import { DanceStore, DANCE_DB_NOW } from "../packages/dance/store.ts";
 import {
@@ -30,6 +32,8 @@ import { hashJson } from "../packages/community/common.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
+import { preparePrivateDanceState } from "./dance-private-practice-state.ts";
+import { projectPublishedSongDanceSelection } from "./dance-reference-selection.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import type {
   DanceReferenceAccess,
@@ -43,6 +47,7 @@ export interface DancePrivatePolicyV2 {
   mediaEpoch: number;
   captureTtlMs: number;
   consent: DanceConsentPolicy;
+  reviewerConsent?: DanceReviewerConsentPolicy;
   rulesDocument: string;
   rubricText: string;
   mediaPolicyDocument: string;
@@ -78,11 +83,18 @@ export function createDancePrivateCatalogue(input: {
   reads: PublicReadPorts;
   policy: DancePrivatePolicyV2;
   referenceAccess?: DanceReferenceAccess;
+  currentConfiguration?: () => Promise<CommunityConfig>;
+  current?: () => void | Promise<void>;
+  operator?: (
+    actor: DancePrivateActor,
+  ) => Promise<{ allowed: boolean; fences: readonly DanceFence[] }>;
+  now?: () => number;
 }) {
   const { db } = input,
     config = structuredClone(input.config),
     policy = structuredClone(input.policy),
     store = new DanceStore(db);
+  const clockNow = async () => (input.now ? input.now() : store.now());
   const resources = createDanceSongResources({ ...input, config }),
     community = config.communityId;
   exact(object(policy), [
@@ -92,6 +104,7 @@ export function createDancePrivateCatalogue(input: {
     "mediaEpoch",
     "captureTtlMs",
     "consent",
+    ...(Object.hasOwn(policy, "reviewerConsent") ? ["reviewerConsent"] : []),
     "rulesDocument",
     "rubricText",
     "mediaPolicyDocument",
@@ -128,6 +141,36 @@ export function createDancePrivateCatalogue(input: {
   );
   bytes32(policy.consent.termsHash);
   bytes32(policy.consent.publicityPolicyHash);
+  let reviewerConsent: DanceReviewerConsentPolicy | null = null;
+  if (policy.reviewerConsent !== undefined) {
+    const rc = object(policy.reviewerConsent);
+    exact(rc, [
+      "version",
+      "publicityPolicyHash",
+      "termsHash",
+      "text",
+      "admission",
+    ]);
+    const version = danceId(rc.version);
+    const publicityPolicyHash = bytes32(rc.publicityPolicyHash);
+    const termsHash = bytes32(rc.termsHash);
+    insist(
+      typeof rc.text === "string" &&
+        rc.text.trim().length > 0 &&
+        rc.text.length <= 4096 &&
+        hashText(rc.text) === termsHash &&
+        (rc.admission === "admitted" || rc.admission === "review_pending"),
+      "dance_private_policy_unavailable",
+      503,
+    );
+    reviewerConsent = Object.freeze({
+      version,
+      publicityPolicyHash,
+      termsHash,
+      text: rc.text,
+      admission: rc.admission,
+    });
+  }
   const policyJson = canonical(policy);
   async function context() {
     const row = await db
@@ -311,7 +354,7 @@ export function createDancePrivateCatalogue(input: {
         values: [lease.renewAt],
       });
     }
-    const now = await store.now(),
+    const now = await clockNow(),
       expiry = Math.min(
         now + policy.captureTtlMs,
         s.offer?.cutoffAtMs ?? Number.MAX_SAFE_INTEGER,
@@ -402,6 +445,22 @@ export function createDancePrivateCatalogue(input: {
       c,
     );
   }
+  async function operator(actor: DancePrivateActor) {
+    if (input.operator) return input.operator(actor);
+    const fences = [...(await context()), await account(actor)];
+    if (input.currentConfiguration) {
+      insist(
+        canonical(await input.currentConfiguration()) === canonical(config),
+        "dance_private_configuration_changed",
+        409,
+      );
+    }
+    const allowed =
+      "controller" in config &&
+      typeof config.controller === "string" &&
+      actor.wallet.toLowerCase() === config.controller.toLowerCase();
+    return { allowed, fences };
+  }
   async function list(
     actor: DancePrivateActor,
     songKey: string,
@@ -417,7 +476,8 @@ export function createDancePrivateCatalogue(input: {
       .all<{ reference_id: string; offer_id: string }>();
     insist(rows.results.length <= 20, "dance_private_catalogue_limit", 503);
     const choices = [],
-      fences = await context();
+      op = await operator(actor),
+      fences = [...op.fences];
     for (const row of rows.results) {
       const chosen = await resources.selected(
           songKey,
@@ -455,7 +515,7 @@ export function createDancePrivateCatalogue(input: {
         accountId: actor.accountId,
         choices,
         consent: structuredClone(policy.consent),
-        owner: false,
+        owner: op.allowed,
         cursor: null,
       },
       fences,
@@ -510,10 +570,119 @@ export function createDancePrivateCatalogue(input: {
       title: published.title,
     };
   }
+  async function releaseSourceFences(c: PrivateCaptureV2): Promise<DanceFence[]> {
+    const selected = await resources.selected(
+      c.songKey,
+      c.reference?.id ?? null,
+      c.offer?.offerId ?? null,
+    );
+    const s = selected.song;
+    insist(
+      s.songRevision === c.songRevision &&
+        s.manifestSha256 === c.manifestSha256 &&
+        s.audioSha256 === c.audioSha256,
+      "dance_publication_changed",
+      409,
+    );
+    const published = await resources.publication(c.songKey, s);
+    return [...(await context()), selected.fence, published.fence];
+  }
+  const policyHash = hashJson(policy);
+  async function selectPublishedSong(
+    actor: DancePrivateActor,
+    postId: string,
+    options: {
+      startSample?: number;
+      durationSamples?: number;
+      sessionFences?: readonly DanceFence[];
+      probe?: Parameters<typeof projectPublishedSongDanceSelection>[0]["probe"];
+    } = {},
+  ) {
+    bytes32(postId);
+    const actorFence = await account(actor);
+    const authorityFences: DanceFence[] = [
+      ...(options.sessionFences ?? []),
+      actorFence,
+    ];
+    const checkCurrent = async () => {
+      await input.current?.();
+      if (input.currentConfiguration) {
+        insist(
+          canonical(await input.currentConfiguration()) === canonical(config),
+          "dance_private_configuration_changed",
+          409,
+        );
+      }
+    };
+    await checkCurrent();
+    const isController =
+      "controller" in config &&
+      typeof config.controller === "string" &&
+      actor.wallet.toLowerCase() === config.controller.toLowerCase();
+    insist(isController, "dance_song_selection_forbidden", 403);
+    await preparePrivateDanceState({
+      db,
+      config,
+      policy,
+      policyHash,
+      extraFences: authorityFences,
+      current: checkCurrent,
+    });
+    const projected = await projectPublishedSongDanceSelection({
+      db,
+      config,
+      reads: input.reads,
+      currentConfiguration:
+        input.currentConfiguration ?? (async () => structuredClone(config)),
+      postId,
+      startSample: options.startSample,
+      durationSamples: options.durationSamples,
+      extraFences: authorityFences,
+      probe: options.probe,
+    });
+    const ctxRow = await db
+      .prepare(
+        "SELECT revision FROM dance_host_context WHERE community_id=?",
+      )
+      .bind(community)
+      .first<{ revision: number }>();
+    insist(ctxRow, "dance_host_context_missing", 503);
+    return {
+      body: {
+        version: "pirate.dance-song-selection/1" as const,
+        communityId: community,
+        accountId: actor.accountId,
+        postId,
+        songKey: projected.songKey,
+        contextRevision: ctxRow.revision,
+        selectionRevision: projected.revision,
+        selected: projected.selected,
+      },
+      fences: [...(await context()), actorFence],
+    };
+  }
+  async function hostReady() {
+    try {
+      const fences = await context();
+      await store.assert(fences);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return {
+    policyHash,
+    reviewerConsent,
+    hostReady,
+    selectPublishedSong,
+    context,
+    account,
+    operator,
+    now: input.now,
     select,
     current,
     mediaAccess,
+    releaseSourceFences,
     list,
     guide,
     active,

@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { fn } from "storybook/test";
+import { Show } from "solid-js";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import { NotificationsPage } from "./notifications-page.tsx";
 import {
   createCommunityShellStoryClient,
   type CommunityShellStoryState,
@@ -13,14 +14,21 @@ function ShellRouteFixture(props: CommunityShellStoryState) {
       {...client.snapshot()}
       onSignIn={() => void client.signIn()}
     >
-      <main class="mx-auto max-w-3xl p-6">
-        <h1 class="text-2xl font-semibold">Community feed fixture</h1>
-        <p class="mt-3 text-muted-foreground">
-          Presentation fixture inside the production community shell.
-          Navigation destinations are real app links; this story does not
-          exercise routing or load a community.
-        </p>
-      </main>
+      <Show
+        when={client.snapshot().view === "notifications"}
+        fallback={
+          <main class="mx-auto max-w-3xl p-6">
+            <h1 class="text-2xl font-semibold">Community feed fixture</h1>
+            <p class="mt-3 text-muted-foreground">
+              Presentation fixture inside the production community shell.
+              Navigation destinations are real app links; this story does not
+              exercise routing or load a community.
+            </p>
+          </main>
+        }
+      >
+        <NotificationsPage />
+      </Show>
     </CommunityAppShell>
   );
 }
@@ -30,8 +38,8 @@ const meta = {
   tags: ["screen"],
   component: ShellRouteFixture,
   args: {
-    name: "Catalog community",
-    communityId: "catalog-community",
+    name: "Harbor Collective",
+    communityId: "harbor-collective",
     view: "home",
     walletPage: false,
     rewards: true,
@@ -40,7 +48,7 @@ const meta = {
     ready: true,
     busy: false,
     canSignIn: true,
-    accountSeed: "catalog-preview",
+    accountHandle: "harbor.8s28",
   },
   render: (args) => <ShellRouteFixture {...args} />,
   parameters: {
@@ -48,7 +56,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Renders the production CommunityAppShell from a story-only session/community client boundary. Account and readiness values come from the client snapshot, not shell props in the story body. No SDK, credentials, network or service runs. Navigation links are not clicked; this is shell coverage, not complete route parity.",
+          "Renders the production CommunityAppShell from a story-only session/community client boundary matching Paper `Parts/Shell/AppSidebar`, `Parts/Shell/AppShellChrome`, and `Screens/Shell/Notifications`.",
       },
     },
   },
@@ -59,5 +67,8 @@ type Story = StoryObj<typeof meta>;
 
 export const Anonymous: Story = {};
 export const SignedIn: Story = { args: { signedIn: true } };
+export const NotificationsEmpty: Story = {
+  args: { signedIn: true, view: "notifications" },
+};
 export const ResolvingSession: Story = { args: { ready: false } };
 export const Busy: Story = { args: { busy: true } };

@@ -19,9 +19,19 @@ export interface InstalledWeb2ManagedServiceInputs {
   serviceTrust: TrustAnchor;
   registration: SignedRecord<ManagedPublishingRegistration>;
   publisherPolicy: unknown;
+  /** Exact managed service profile hash, when provisioning carries it. */
+  managedProfileHash?: string;
+  managedProfileGeneration?: number;
 }
 function installedBody(input: InstalledWeb2ManagedServiceInputs) {
-  const body = structuredClone(input); exact(object(body), ["schema", "installationId", "serviceTrust", "registration", "publisherPolicy"]);
+  const body = structuredClone(input); exact(object(body), ["schema", "installationId", "serviceTrust", "registration", "publisherPolicy",
+    ...(Object.hasOwn(body, "managedProfileHash") ? ["managedProfileHash"] : []),
+    ...(Object.hasOwn(body, "managedProfileGeneration") ? ["managedProfileGeneration"] : [])]);
+  if (Object.hasOwn(body, "managedProfileHash"))
+    insist(typeof body.managedProfileHash === "string" && /^0x[0-9a-f]{64}$/.test(body.managedProfileHash), "managed_installed_profile_hash_invalid", 409);
+  if (Object.hasOwn(body, "managedProfileGeneration"))
+    insist(body.managedProfileHash && Number.isSafeInteger(body.managedProfileGeneration) && body.managedProfileGeneration! > 0,
+      "managed_installed_profile_generation_invalid", 409);
   exact(object(body.serviceTrust), ["keyId", "spki"]);
   insist(body.schema === "pirate.linux-web2-managed-service-inputs/1", "managed_installed_inputs_unavailable", 503);
   const r = authenticatedManagedRegistration(body.registration, body.serviceTrust), policy = parsePolicyDocument(body.publisherPolicy);

@@ -5,28 +5,51 @@ import {
 } from "./community-post-composer.tsx";
 import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
 import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
-import { Button, FormNote } from "../design-system.ts";
+import { Button, ErrorState } from "../design-system.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
   CATALOG_RELEASE_POLICY,
-  requiresDeclaredRating,
   songCapability,
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
 import { LiveBroadcastFlow } from "./live-broadcast.tsx";
 import { browserLivePorts } from "./live-host-ports.ts";
+import { createBrowserMediaStorage } from "./community-browser-storage.ts";
+import { communityHttp } from "./community-http.ts";
+import { createCommunityVideoPorts } from "./community-video-ports.ts";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
 } from "./community-composer-scope.ts";
 import type { CommunityComposerRuntime } from "./community-composer-runtime.ts";
+import type { VideoComposerPorts } from "./video-flow.ts";
+import type { MediaDanceIntent } from "../../../../packages/community-media/contracts.ts";
 export type { CommunityHostContext } from "./community-contracts.ts";
+
+export interface ComposerUnavailableState {
+  readonly tone: "blocked" | "retryable";
+  readonly title: string;
+  readonly description: string;
+  readonly actionLabel?: string;
+  readonly onAction?: () => void;
+  readonly actionDisabled?: boolean;
+}
 
 interface ViewProps {
   open: boolean;
+  /** Disposable or capability-gated ordinary video mount. */
+  video?: VideoComposerPorts;
+  videoEnabled?: boolean;
+  initialVideo?: {
+    readonly song?: { readonly postId: string; readonly communityId?: string };
+    readonly danceIntent?: MediaDanceIntent;
+  };
+  onMediaPosted?: () => void;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
+  /** Route-level bootstrap or profile failure when the community host is unavailable. */
+  unavailable?: () => ComposerUnavailableState | null;
 }
 export type CommunityComposerHostProps = ViewProps &
   (
@@ -52,12 +75,67 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
       <Show
         when={scope.runtime()}
         keyed
-        fallback={<FormNote>{scope.status()}</FormNote>}
+        fallback={
+          <Show
+            when={scope.loading()}
+            fallback={
+              <Show
+                when={props.unavailable?.()}
+                fallback={
+                  <div class="mx-auto max-w-xl px-5 py-8">
+                    <ErrorState
+                      error
+                      headingLevel="h1"
+                      tone="blocked"
+                      title="Can’t open composer"
+                      description={scope.status() ?? undefined}
+                    />
+                  </div>
+                }
+              >
+                {(failure) => (
+                  <div class="mx-auto max-w-xl px-5 py-8">
+                    <ErrorState
+                      error
+                      headingLevel="h1"
+                      tone={failure().tone}
+                      title={failure().title}
+                      description={failure().description}
+                      primaryAction={
+                        failure().actionLabel && failure().onAction
+                          ? {
+                              label: failure().actionLabel!,
+                              onClick: failure().onAction,
+                              disabled: failure().actionDisabled,
+                            }
+                          : undefined
+                      }
+                    />
+                  </div>
+                )}
+              </Show>
+            }
+          >
+            <div class="px-5 py-8" role="status">
+              <p class="text-sm text-muted-foreground">{scope.status()}</p>
+            </div>
+          </Show>
+        }
       >
         {(runtime) => (
           <Show
             when={!runtime.fault()}
-            fallback={<FormNote>{runtime.fault()}</FormNote>}
+            fallback={
+              <div class="mx-auto max-w-xl px-5 py-8">
+                <ErrorState
+                  error
+                  headingLevel="h1"
+                  tone="blocked"
+                  title="Can’t continue this release"
+                  description={runtime.fault()!}
+                />
+              </div>
+            }
           >
             <CommunityHostView {...props} runtime={runtime} />
           </Show>
@@ -109,14 +187,9 @@ function CommunityHostView(
   const issue = () =>
     !capability().allowed
       ? capability().reason
-      : !r.consent()
-        ? "Accept the community release policy before uploading."
-        : requiresDeclaredRating(policy()) && !r.rating()
-          ? "Declare the release rating before uploading."
-          : policy() === CATALOG_RELEASE_POLICY &&
-              r.allowsDerivatives() === null
-            ? "Choose whether derivative use is allowed before uploading."
-            : "";
+      : policy() === CATALOG_RELEASE_POLICY && r.allowsDerivatives() === null
+        ? "Choose whether derivative use is allowed before uploading."
+        : "";
   const flow = {
     get prepared() {
       return (
@@ -130,6 +203,15 @@ function CommunityHostView(
     },
     get locked() {
       return r.busy() || !!r.record()?.jobId;
+    },
+    get uploading() {
+      return r.uploading();
+    },
+    get uploadProgress() {
+      return r.uploadProgress();
+    },
+    onStopUpload: () => {
+      r.stopUpload();
     },
     get audioPrepared() {
       return !!r.record()?.master;
@@ -156,8 +238,6 @@ function CommunityHostView(
           file: r.song().primaryAudioUpload!,
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
-          originalConsent: r.consent(),
-          rating: r.rating(),
           allowsDerivatives: r.allowsDerivatives(),
         });
         return lease.active();
@@ -201,15 +281,6 @@ function CommunityHostView(
         error: r.error(),
       };
     },
-    mediaStatus: () => (
-      <>
-        <Show when={r.busy()}>
-          <Button variant="outline" onClick={r.stopUpload}>
-            Stop upload
-          </Button>
-        </Show>
-      </>
-    ),
   };
   const port: SongComposerPort = {
     owner: r.observer,
@@ -232,6 +303,11 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: r.publish,
+    resume: (id) => {
+      void r.resume(id).catch(() => {});
+    },
+    resuming: () => r.busy(),
+    resumeError: () => r.error(),
     render: (events) => (
       <CommunitySongComposer
         {...composer}
@@ -239,10 +315,6 @@ function CommunityHostView(
         release={{
           authorized: () => capability().allowed,
           policy,
-          consent: r.consent,
-          onConsent: r.setConsent,
-          rating: r.rating,
-          onRating: r.setRating,
           allowsDerivatives: r.allowsDerivatives,
           onAllowsDerivatives: r.setAllowsDerivatives,
           language: () =>
@@ -276,9 +348,47 @@ function CommunityHostView(
   const liveHost = () => r.active() && owner.current.session.liveHost === true;
   const close = (open: boolean) => {
     const current = lease.active();
-    if (!open) lease.close();
+    if (!open) {
+      lease.close();
+      if (current) props.onMediaPosted?.();
+    }
     if (current) props.onOpenChange(open);
   };
+  const showingPostedSong = () => {
+    const id = r.selectedId();
+    return Boolean(
+      id && r.items().some((item) => item.submissionId === id),
+    );
+  };
+  const showFallbackResume = () =>
+    !showingPostedSong() &&
+    r.record()?.job?.phase === "uncertain" &&
+    r.record()?.job?.resumable === true;
+  const showStartAnother = () =>
+    Boolean(
+      r.record()?.job &&
+        ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
+        !r.record()?.pending &&
+        capability().allowed,
+    );
+  const client = mediaClient(() => {
+    owner.assert();
+    return owner.current.session.csrf;
+  });
+  const video =
+    props.video ??
+    (props.videoEnabled
+      ? createCommunityVideoPorts({
+          owner,
+          http: communityHttp(owner),
+          media: client,
+          storage: createBrowserMediaStorage({
+            accountId: owner.accountId,
+            communityId: owner.communityId,
+            signal: owner.signal,
+          }),
+        }).ports
+      : undefined);
   return (
     <>
       <Show
@@ -301,12 +411,17 @@ function CommunityHostView(
         onOpenChange={close}
         community={context.community}
         accountId={owner.accountId}
-        client={mediaClient(() => {
-          owner.assert();
-          return owner.current.session.csrf;
-        })}
+        client={client}
         song={port}
-        initialMode="song"
+        video={video}
+        initialMode={
+          video && props.initialVideo
+            ? "video"
+            : video && !r.selectedId() && !r.record()
+              ? "text"
+              : "song"
+        }
+        initialVideo={props.initialVideo}
         isCurrent={lease.active}
         initialSongSubmissionId={r.selectedId()}
         draftVersion={r.draftVersion()}
@@ -324,17 +439,9 @@ function CommunityHostView(
           ports={livePorts()}
         />
       </Show>
-      <Show when={!liveOpen()}>
-        <>
-          <FormNote>
-            Text, images, collaborator splits and public video posting are
-            unavailable here.
-          </FormNote>
-          <Show
-            when={
-              r.record()?.job?.phase === "uncertain" && r.record()?.job?.resumable
-            }
-          >
+      <Show when={!liveOpen() && (showFallbackResume() || showStartAnother())}>
+        <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
+          <Show when={showFallbackResume()}>
             <Button
               disabled={r.busy()}
               variant="outline"
@@ -346,14 +453,7 @@ function CommunityHostView(
               Check and resume
             </Button>
           </Show>
-          <Show
-            when={
-              r.record()?.job &&
-              ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-              !r.record()?.pending &&
-              capability().allowed
-            }
-          >
+          <Show when={showStartAnother()}>
             <Button
               disabled={r.busy()}
               variant="outline"
@@ -364,7 +464,7 @@ function CommunityHostView(
               Start another release
             </Button>
           </Show>
-        </>
+        </div>
       </Show>
     </>
   );

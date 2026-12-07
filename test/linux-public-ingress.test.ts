@@ -8,11 +8,64 @@ import {
   type ProcessIdentity,
 } from "../deploy/linux/backend-state.ts";
 import {
+  INSTALLATION_INGRESS_WAIT_MS,
+  REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS,
+  REGISTERED_INDEX_CATCHUP_WAIT_MS,
+  REGISTERED_INGRESS_WAIT_MS,
+  renderPublicIngress,
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
+  type CommunityIngressWaitObservation,
 } from "../deploy/linux/public-ingress.ts";
+import {
+  publishingActivationAdmissionBufferMs,
+  publishingActivationStartAdmissionBufferMs,
+} from "../deploy/linux/web2-local-installation.ts";
+import { web2RequestTimeoutMs } from "../packages/community-setup/web2-request-timeout.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
+
+test("public ACME requires an explicit issuer and accepts an optional contact", () => {
+  const tls = {
+    kind: "public-acme",
+    directory: "https://acme-v02.api.letsencrypt.org/directory",
+  };
+  const input = {
+    schema: "pirate.linux-public-ingress/1",
+    origin: "https://community.example",
+    upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example",
+    upstreamCaFile: "/config/root.pem",
+    upstreamCaSha256: "0".repeat(64),
+    executable: "/tools/caddy",
+    executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile",
+    dataDirectory: "/state/caddy",
+    httpPort: 80,
+    httpsPort: 443,
+    tls,
+  };
+  const withoutContact = renderPublicIngress(input);
+  assert(withoutContact.includes(`\n  acme_ca "${tls.directory}"\n`));
+  assert.doesNotMatch(withoutContact, /\n  email /);
+  const contact = "operator@example.com";
+  const withContact = renderPublicIngress({
+    ...input,
+    tls: { ...tls, email: contact },
+  });
+  assert.equal(withContact, withoutContact.replace(
+    `acme_ca "${tls.directory}"`,
+    `acme_ca "${tls.directory}"\n  email "${contact}"`,
+  ));
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, email: "" } }),
+    /explicit_acme_issuer_required/,
+  );
+  assert.throws(
+    () => renderPublicIngress({ ...input, tls: { ...tls, directory: "http://acme.example" } }),
+    /explicit_acme_issuer_required/,
+  );
+});
 
 // The native launcher verifies and initializes real storage after Docker start.
 // Its TLS listener must become ready without repeating any installation action.
@@ -23,13 +76,26 @@ test("native startup waits for the exact HTTPS community and refuses changed aut
   try {
     f.setCommunityResponse(503);
     const ready = setTimeout(() => f.setCommunityResponse(200, communityId), 500);
-    try { await waitForCommunityIngress(f.ingress, communityId, current); }
+    let readyObs: CommunityIngressWaitObservation | undefined;
+    try { readyObs = await waitForCommunityIngress(f.ingress, communityId, current); }
     finally { clearTimeout(ready); }
+    assert(readyObs);
+    assert.equal(readyObs.outcome, "ready");
+    assert(readyObs.retryable.applicationBootPending >= 1);
+    assert.equal(readyObs.last?.class, "ready");
+    assert.equal(readyObs.last?.httpStatus, 200);
+    assert.equal(readyObs.last?.tlsEstablished, true);
     assert(f.requests() >= 2);
     assert(refreshes >= 3, "authority is checked during waiting and after success");
     const observedReadyRequests = f.requests();
     f.setCommunityResponse(200, "0x" + "43".repeat(32));
-    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current), /actual_application_community_changed/);
+    let mismatchObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current, undefined, { observe: (o) => { mismatchObs = o; } }), /actual_application_community_changed/);
+    assert(mismatchObs);
+    assert.equal(mismatchObs.outcome, "error");
+    assert.equal(mismatchObs.last?.class, "nonretryable");
+    assert.equal(mismatchObs.last?.httpStatus, 200);
+    assert.equal(mismatchObs.last?.tlsEstablished, true);
     assert.equal(f.requests(), observedReadyRequests + 1, "a different community is never retried");
     f.setCommunityResponse(403);
     const beforeDenied = f.requests();
@@ -46,10 +112,32 @@ test("native startup waits for the exact HTTPS community and refuses changed aut
     f.setCommunityResponse(200, communityId);
     f.replaceUpstreamTrust(false);
     const beforeBadTrust = f.requests();
-    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current));
+    let tlsObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, current, undefined, { observe: (o) => { tlsObs = o; } }));
+    assert(tlsObs);
+    assert.equal(tlsObs.outcome, "error");
+    assert.equal(tlsObs.last?.class, "nonretryable");
+    assert.equal(tlsObs.last?.httpStatus, null);
+    assert.equal(tlsObs.last?.tlsEstablished, false);
     assert.equal(f.requests(), beforeBadTrust, "an untrusted TLS peer never reaches the application");
+    f.replaceUpstreamTrust(true);
+    f.setApplicationHandler(() => {});
+    let silentObs: CommunityIngressWaitObservation | undefined;
+    let silentChecks = 0;
+    await assert.rejects(waitForCommunityIngress(f.ingress, communityId, async () => {
+      await current();
+      if (++silentChecks === 2) throw Error("silent_upstream_probe_complete");
+    }, undefined, { observe: (o) => { silentObs = o; } }), /silent_upstream_probe_complete/);
+    assert(silentObs);
+    assert.equal(silentObs.outcome, "error");
+    assert.equal(silentObs.retryable.silentUpstream, 1);
+    assert.equal(silentObs.last?.class, "silent_upstream");
+    assert.equal(silentObs.last?.socketTimeoutObserved, true);
+    assert.equal(silentObs.last?.tlsEstablished, true);
+    assert.equal(silentObs.last?.httpStatus, null);
+    assert(silentObs.elapsedMs >= 5000 && silentObs.elapsedMs < 10000);
     await mkdir(".local/linux-web2-installation", { recursive: true });
-    await writeFile(".local/linux-web2-installation/startup-readiness.json", JSON.stringify({ realTLS: true, observedReadyRequests, identityMismatchRefused: true, authorizationRefused: true, revokedWhileWaiting: true, untrustedTLSRefused: true, installationActionsRepeated: 0, scope: "HTTPS protocol fixture, not installed journey acceptance" }) + "\n");
+    await writeFile(".local/linux-web2-installation/startup-readiness.json", JSON.stringify({ realTLS: true, observedReadyRequests, identityMismatchRefused: true, authorizationRefused: true, revokedWhileWaiting: true, untrustedTLSRefused: true, silentUpstreamClassified: true, ingressWaitDiagnostic: { ready: readyObs, identityMismatch: mismatchObs, untrustedTLS: tlsObs, silentUpstream: silentObs }, installationActionsRepeated: 0, scope: "HTTPS protocol fixture, not installed journey acceptance" }) + "\n");
   } finally { await f.close(); }
 });
 
@@ -258,5 +346,201 @@ test("Web2 ingress bounds cleanup when the actual owned child cannot handle SIGT
     } finally {
       await f.close();
     }
+  }
+});
+
+test("registered ingress distinguishes healthy public_index_catching_up from failed startup and aligns outer and admission budgets", { timeout: 30000 }, async () => {
+  // 1. Explicit outer-request and host-admission budget alignment checks.
+  assert.equal(REGISTERED_INGRESS_WAIT_MS, 60_000);
+  assert.equal(REGISTERED_INDEX_CATCHUP_WAIT_MS, 180_000);
+  assert.equal(REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS, 15_000);
+  assert.ok(REGISTERED_INGRESS_WAIT_MS < REGISTERED_INDEX_CATCHUP_WAIT_MS);
+  assert.ok(REGISTERED_INDEX_CATCHUP_WAIT_MS <= INSTALLATION_INGRESS_WAIT_MS);
+  assert.ok(
+    REGISTERED_INDEX_CATCHUP_WAIT_MS >= 120_000,
+    "catch-up ceiling must comfortably cover observed ~75s MegaETH scan plus growth",
+  );
+  assert.ok(
+    publishingActivationStartAdmissionBufferMs(false) <=
+      web2RequestTimeoutMs("POST", "/api/web2/install"),
+    "registered start admission buffer must fit inside POST /api/web2/install timeout",
+  );
+  assert.ok(
+    publishingActivationAdmissionBufferMs(false) <=
+      web2RequestTimeoutMs("POST", "/api/web2/publishing-reconcile"),
+    "registered full restart admission buffer must fit inside POST /api/web2/publishing-reconcile timeout",
+  );
+  assert.ok(
+    publishingActivationAdmissionBufferMs(false) <=
+      web2RequestTimeoutMs("POST", "/api/web2/publishing-attach"),
+    "registered full restart admission buffer must fit inside POST /api/web2/publishing-attach timeout",
+  );
+
+  const f = await ingressFixture();
+  const communityId = "0x" + "55".repeat(32);
+  const current = async () => { await f.lease.assertHeld(); };
+  try {
+    // 2. Healthy public_index_catching_up extends cleanly past startupWaitMs
+    //    (including a slow chunk exceeding initial probeTimeoutMs) and becomes ready.
+    let catchUpChunks = 0;
+    f.setApplicationHandler((_req, res) => {
+      catchUpChunks++;
+      if (catchUpChunks <= 4) {
+        const delayMs = catchUpChunks === 3 ? 450 : 120;
+        setTimeout(() => {
+          res.statusCode = 503;
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ error: "public_index_catching_up" }));
+        }, delayMs);
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ communityId }));
+    });
+    let catchUpObs: CommunityIngressWaitObservation | undefined;
+    await waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+      observe: (o) => { catchUpObs = o; },
+      waitBudget: {
+        startupWaitMs: 600,
+        catchUpWaitMs: 3_000,
+        probeTimeoutMs: 300,
+        catchUpProbeTimeoutMs: 1_200,
+      },
+    });
+    assert(catchUpObs);
+    assert.equal(catchUpObs.outcome, "ready");
+    assert.equal(catchUpObs.retryable.publicIndexCatchingUp, 4);
+    assert.equal(catchUpObs.retryable.applicationBootPending, 0);
+    assert.equal(catchUpObs.retryable.silentUpstream, 0);
+    assert.ok(
+      catchUpObs.elapsedMs > 600,
+      `expected healthy catch-up to exceed startupWaitMs (600ms), got ${catchUpObs.elapsedMs}ms`,
+    );
+
+    // 3. Generic 503 failed startup NEVER unlocks the catch-up ceiling and fails closed at startupWaitMs.
+    f.setApplicationHandler((_req, res) => {
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "community_authority_unavailable" }));
+    });
+    let genericObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(
+      waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+        observe: (o) => { genericObs = o; },
+        waitBudget: { startupWaitMs: 600, catchUpWaitMs: 3_000, probeTimeoutMs: 300 },
+      }),
+    );
+    assert(genericObs);
+    assert.equal(genericObs.outcome, "deadline_exceeded");
+    assert.equal(genericObs.retryable.publicIndexCatchingUp, 0);
+    assert.ok(genericObs.retryable.applicationBootPending >= 1);
+    assert.equal(genericObs.last?.class, "application_boot_pending");
+    assert.ok(
+      genericObs.elapsedMs < 1_500,
+      `generic 503 startup failure must not inherit catchUpWaitMs, got ${genericObs.elapsedMs}ms`,
+    );
+
+    // 4. Regression mid-catch-up (starts catching up, then fails with generic 503)
+    //    fails closed within startupWaitMs of the regression instead of lingering until catchUpWaitMs.
+    let regCalls = 0;
+    f.setApplicationHandler((_req, res) => {
+      regCalls++;
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: regCalls === 1 ? "public_index_catching_up" : "application_crashed",
+        }),
+      );
+    });
+    let regObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(
+      waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+        observe: (o) => { regObs = o; },
+        waitBudget: { startupWaitMs: 600, catchUpWaitMs: 4_000, probeTimeoutMs: 300 },
+      }),
+    );
+    assert(regObs);
+    assert.equal(regObs.outcome, "deadline_exceeded");
+    assert.equal(regObs.retryable.publicIndexCatchingUp, 1);
+    assert.ok(regObs.retryable.applicationBootPending >= 1);
+    assert.equal(regObs.last?.class, "application_boot_pending");
+    assert.ok(
+      regObs.elapsedMs < 1_800,
+      `mid-catch-up crash must fail promptly after startupWaitMs, got ${regObs.elapsedMs}ms`,
+    );
+
+    // 5. Stalled catch-up (public_index_catching_up forever) fails closed at bounded catchUpWaitMs.
+    f.setApplicationHandler((_req, res) => {
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "public_index_catching_up" }));
+    });
+    let stallObs: CommunityIngressWaitObservation | undefined;
+    await assert.rejects(
+      waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+        observe: (o) => { stallObs = o; },
+        waitBudget: { startupWaitMs: 400, catchUpWaitMs: 1_200, probeTimeoutMs: 300 },
+      }),
+    );
+    assert(stallObs);
+    assert.equal(stallObs.outcome, "deadline_exceeded");
+    assert.ok(stallObs.retryable.publicIndexCatchingUp >= 2);
+    assert.equal(stallObs.last?.class, "public_index_catching_up");
+    assert.ok(
+      stallObs.elapsedMs >= 1_100 && stallObs.elapsedMs < 2_200,
+      `stalled catch-up must stop at catchUpWaitMs (1200ms), got ${stallObs.elapsedMs}ms`,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("waitForCommunityIngress reuses keep-alive TLS sockets without leaking secureConnect listeners", { timeout: 20000 }, async () => {
+  const f = await ingressFixture();
+  const communityId = "0x" + "66".repeat(32);
+  const current = async () => { await f.lease.assertHeld(); };
+  const warnings: Error[] = [];
+  const onWarning = (warning: Error) => {
+    if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+  };
+  process.on("warning", onWarning);
+  try {
+    let calls = 0;
+    f.setApplicationHandler((_req, res) => {
+      calls++;
+      res.setHeader("connection", "keep-alive");
+      res.setHeader("content-type", "application/json");
+      if (calls <= 15) {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "public_index_catching_up" }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ communityId }));
+    });
+    let obs: CommunityIngressWaitObservation | undefined;
+    await waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+      observe: (o) => { obs = o; },
+      waitBudget: {
+        startupWaitMs: 10_000,
+        catchUpWaitMs: 15_000,
+        probeTimeoutMs: 2_000,
+        catchUpProbeTimeoutMs: 2_000,
+      },
+    });
+    assert(obs);
+    assert.equal(obs.outcome, "ready");
+    assert.equal(obs.retryable.publicIndexCatchingUp, 15);
+    assert.equal(obs.last?.tlsEstablished, true);
+    assert.equal(
+      warnings.length,
+      0,
+      `expected zero MaxListenersExceededWarning events across 15 keep-alive retries, got: ${warnings.map((w) => w.message).join("; ")}`,
+    );
+  } finally {
+    process.off("warning", onWarning);
+    await f.close();
   }
 });

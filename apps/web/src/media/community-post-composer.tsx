@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type {
   MediaCapability,
+  MediaDanceIntent,
   ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 import type { MediaClient } from "./client.ts";
@@ -40,6 +41,9 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
+  readonly resume?: (submissionId: string) => void;
+  readonly resuming?: () => boolean;
+  readonly resumeError?: () => string | null;
   readonly chooseFile: (file: File) => void;
   readonly unresolved: () => boolean;
   /** Owned backend-specific composition; defaults to the preserved reference. */
@@ -62,7 +66,11 @@ export interface CommunityPostComposerProps {
   readonly onMediaReady?: (media: ReadyMedia) => void;
   readonly onTextPublished?: (href: string) => void;
   readonly onCloseRefused?: () => void;
-  readonly initialMode?: "text" | "song";
+  readonly initialMode?: "text" | "song" | "video";
+  readonly initialVideo?: {
+    readonly song?: { readonly postId: string; readonly communityId?: string };
+    readonly danceIntent?: MediaDanceIntent;
+  };
   readonly initialSongSubmissionId?: string;
   readonly draftVersion?: number;
   /** Captured host generation, including changes before reactive cleanup. */
@@ -100,6 +108,8 @@ export function CommunityPostComposer(props: CommunityPostComposerProps) {
           props.accountId,
           props.community.id,
           props.draftVersion ?? 0,
+          props.initialMode ?? "text",
+          props.initialVideo ?? null,
         ])
       }
       keyed
@@ -272,6 +282,9 @@ function ComposerSession(props: CommunityPostComposerProps) {
           onClose={close}
           onCheck={props.song!.owner.check}
           onRetry={props.song!.owner.retry}
+          onResume={props.song?.resume}
+          resuming={props.song?.resuming?.()}
+          resumeError={props.song?.resumeError?.()}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}
           onDismiss={(id) => {
@@ -295,6 +308,7 @@ function CommunityVideoSession(
     communityId: props.community.id,
     client: props.client,
     ports: props.video,
+    danceIntent: props.initialVideo?.danceIntent,
     onExit: props.onExit,
     onMediaReady: props.onMediaReady,
   });
@@ -305,6 +319,7 @@ function CommunityVideoSession(
       onExit={props.onExit}
       songReader={props.video.songReader}
       songPicker={props.video.songPicker}
+      initialSong={props.initialVideo?.song}
       createGuideAudio={props.video.device?.createGuideAudio}
     />
   );

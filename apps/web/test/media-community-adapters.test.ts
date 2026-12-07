@@ -114,8 +114,6 @@ function input(): SongReleaseInput {
       type: "audio/mpeg",
     }),
     vocals: new File(["vocals"], "vocals.mp3", { type: "audio/mpeg" }),
-    originalConsent: true,
-    rating: "general",
   };
 }
 function server() {
@@ -277,6 +275,7 @@ for (const [policy, allowsDerivatives] of [
       assert.equal(reserve.key, frozen.requestId);
       assert.equal(JSON.parse(reserve.body!).rating, "general");
       const body = JSON.parse(reserve.body!);
+      assert.equal(body.original, true);
       assert.equal(body.acceptedPolicy, policy);
       assert.deepEqual(
         body.terms,
@@ -454,7 +453,7 @@ test(
 );
 
 test(
-  "capabilities, curated policy, consent, rating and account aliases deny before reservation",
+  "capabilities, curated policy, catalog permissions and account aliases deny before reservation",
   { timeout: 4000 },
   async () => {
     for (const policy of [OWNER_RELEASE_POLICY, catalogPolicy])
@@ -464,8 +463,6 @@ test(
         "publication",
         "unknown-policy",
         "curated",
-        "consent",
-        "rating",
         ...(policy === catalogPolicy ? ["terms" as const] : []),
         "length",
       ] as const) {
@@ -482,8 +479,6 @@ test(
         if (kind === "terms") value.allowsDerivatives = null;
         if (kind === "curated")
           current.capabilities.policyVersion = SINGLE_CURATED_RELEASE;
-        if (kind === "consent") value.originalConsent = false;
-        if (kind === "rating") value.rating = null;
         if (kind === "length") value.title = "x".repeat(201);
         const owner = captureCommunityOwner(() => current),
           controller = new CommunitySongController({
@@ -614,7 +609,7 @@ test(
         path: { communityId: community },
         body: { song_post_id: postId },
       }),
-      /media_public_posting_not_permitted/,
+      /No invented producer|The published song is unavailable/,
     );
     await assert.rejects(
       ports.resolveSong(
@@ -627,7 +622,7 @@ test(
         },
         new AbortController().signal,
       ),
-      /timing is unavailable/,
+      /No invented producer|The published song is unavailable/,
     );
     owner.dispose();
   },

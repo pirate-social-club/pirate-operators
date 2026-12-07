@@ -141,7 +141,10 @@ export async function serveV4(
         mirrors: [],
       });
     if (path === "/api/public/community")
-      return json({ name: "V4 Study fixture" });
+      return json({
+        communityId: song.communityId,
+        name: "V4 Study fixture",
+      });
     if (path === "/api/capabilities")
       return json({
         schema: "pirate.community-capabilities/1",

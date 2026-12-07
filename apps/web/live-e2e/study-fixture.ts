@@ -152,7 +152,10 @@ export async function serveStudy(
         mirrors: [],
       });
     if (path === "/api/public/community")
-      return json({ name: "Study browser fixture" });
+      return json({
+        communityId: song.communityId,
+        name: "Study browser fixture",
+      });
     if (path === "/api/capabilities")
       return json({
         schema: "pirate.community-capabilities/1",

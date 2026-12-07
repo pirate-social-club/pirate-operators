@@ -173,7 +173,7 @@ test("actual fresh packaged Alchemy entry refuses absent and incompatible profil
 
 
 // v4: installed Alchemy resources + actual Effect Config resolution, no cloud provider.
-test("selected Alchemy profiles resolve required redacted bindings while fresh catalog defers only OpenAI", async () => {
+test("selected Alchemy profiles keep community Filebase custody outside the managed Worker", async () => {
   const { managedPackageEntryBoundaryFixture } = await import("./fixtures/managed-first-song-services.ts"), f = await managedPackageEntryBoundaryFixture();
   try {
     const fresh = await f.collectSelectedProfile("managed-web2", ["OPENAI_API_KEY"]);
@@ -183,11 +183,19 @@ test("selected Alchemy profiles resolve required redacted bindings while fresh c
     assert.deepEqual(app.secrets, ["ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "FILEBASE_IPFS_TOKEN", "MODERATION_SIGNER_PRIVATE_KEY"]);
     assert.equal(app.env.includes("OPENAI_API_KEY"), false);
     assert.equal(fresh.config.allRedacted, true);
+    const communityPins = await f.collectSelectedProfile("managed-web2", ["OPENAI_API_KEY", "FILEBASE_IPFS_TOKEN"]);
+    assert.equal(communityPins.config.ok, true, communityPins.config.error);
+    assert.equal(communityPins.config.allRedacted, true);
+    assert.deepEqual(communityPins.resources.map(r => r.id), fresh.resources.map(r => r.id));
+    assert.deepEqual(communityPins.resources.find(r => r.id === "App")!.secrets,
+      app.secrets.filter(name => name !== "FILEBASE_IPFS_TOKEN"));
     const noSigner = await f.collectSelectedProfile("managed-web2", ["OPENAI_API_KEY", "MODERATION_SIGNER_PRIVATE_KEY"]);
     assert.equal(noSigner.config.ok, false); assert.match(noSigner.config.error!, /MODERATION_SIGNER_PRIVATE_KEY/);
     for (const profile of ["historical-owner", "historical-registered"] as const) {
       const historical = await f.collectSelectedProfile(profile, ["OPENAI_API_KEY"]);
       assert.equal(historical.config.ok, false); assert.match(historical.config.error!, /OPENAI_API_KEY/);
+      const noFilebase = await f.collectSelectedProfile(profile, ["FILEBASE_IPFS_TOKEN"]);
+      assert.equal(noFilebase.config.ok, false); assert.match(noFilebase.config.error!, /FILEBASE_IPFS_TOKEN/);
       const complete = await f.collectSelectedProfile(profile, []);
       assert.equal(complete.config.ok, true, complete.config.error); assert.equal(complete.config.allRedacted, true);
       assert.deepEqual(complete.resources.map(r => r.id), ["App", "Consumer", "Database", "Jobs", "Media"]);

@@ -13,7 +13,7 @@ import { expectInsideLearningActivityColumn, expectLearningActivityFrame, learni
 const unavailable = { name: "Karaoke unavailable", level: 1, exact: true } as const;
 const overlay = (page: Page) => page.locator(".live-karaoke-overlay");
 
-async function failureMain(page: Page, description: string) {
+async function failureMain(page: Page) {
   const activity = overlay(page);
   await expect(activity).toBeVisible();
   await expect(activity.getByRole("main")).toHaveCount(1);
@@ -21,7 +21,10 @@ async function failureMain(page: Page, description: string) {
   await expect(main).toBeVisible();
   await expectLearningActivityFrame(main);
   await expect(main.getByRole("heading", unavailable)).toBeVisible();
-  await expect(main.getByText(description, { exact: true })).toBeVisible();
+  await expect(main.getByRole("alert")).toHaveText("Karaoke unavailable");
+  await expect(
+    main.getByText(/scorable lyrics|could not complete/),
+  ).toHaveCount(0);
 
   // Inspect semantic ancestors of this failure main, not a document-wide main
   // count: an inactive background shell is not this route's page landmark.
@@ -169,17 +172,14 @@ for (const viewport of [
       url.searchParams.delete("study");
       url.searchParams.set("sing", postId);
       await page.goto(url.href);
-      const description = mode === "empty"
-        ? "This song does not have scorable lyrics yet."
-        : "This step could not complete. Retry the same step.";
-      let main = await failureMain(page, description);
+      let main = await failureMain(page);
       expect(songReads).toEqual([songPath]);
       expect(attemptReads).toEqual([]);
       await expectAccount(page, accounts.first, state.privateIds.first);
 
       await retryByKeyboard(page, main);
       await expect.poll(() => songReads.length).toBe(2);
-      main = await failureMain(page, description);
+      main = await failureMain(page);
       expect(songReads).toEqual([songPath, songPath]);
       expect(attemptReads).toEqual([]);
 
@@ -200,7 +200,7 @@ for (const viewport of [
       ).toBeVisible();
       await page.getByRole("navigation", { name: "Song activities" })
         .getByRole("link", { name: "Karaoke", exact: true }).click();
-      main = await failureMain(page, description);
+      main = await failureMain(page);
       expect(songReads).toEqual([songPath, songPath, songPath]);
       ready = true;
       await retryByKeyboard(page, main);
@@ -215,7 +215,7 @@ for (const viewport of [
       await expect(lyric).toBeVisible();
       await expectLearningActivityFrame(practice);
       await expectInsideLearningActivityColumn(practice, lyric);
-      const startAction = practice.getByRole("button", { name: "Start karaoke", exact: true });
+      const startAction = practice.getByRole("button", { name: "Start", exact: true });
       await expectInsideLearningActivityColumn(practice, startAction);
       await expect(lyric).toMatchAriaSnapshot("- paragraph: Fixture timing");
       await expect(startAction).toBeEnabled();
@@ -224,13 +224,12 @@ for (const viewport of [
       await expectAccount(page, accounts.first, state.privateIds.first);
 
       const exit = practice.getByRole("button", { name: "Exit karaoke", exact: true });
+      await expect(exit).toHaveAttribute("data-exit-icon", "close");
+      const ltrExitBox = (await exit.boundingBox())!;
       await page.evaluate(() => { document.documentElement.dir = "rtl"; });
       await expectLearningActivityFrame(practice);
-      const mirrored = await exit.locator("svg").first().evaluate((element) => {
-        const style = getComputedStyle(element);
-        return style.transform.includes("matrix(-1") || style.scale.trim().startsWith("-1");
-      });
-      expect(mirrored).toBe(true);
+      const rtlExitBox = (await exit.boundingBox())!;
+      expect(rtlExitBox.x).toBeGreaterThan(ltrExitBox.x);
       await page.evaluate(() => { document.documentElement.dir = "ltr"; });
 
       await page.setViewportSize({ width: viewport.width, height: 420 });

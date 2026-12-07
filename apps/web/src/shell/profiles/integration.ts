@@ -12,6 +12,7 @@ export function createCommunityProfileIntegration(options: {
   communityId: () => string;
   identity: () => ProfileIdentity | null;
   ready: () => boolean;
+  skipAnonymousOwnerRead?: boolean;
   client?: (communityId: string) => ProfileClient;
 }) {
   const [state, setState] = createSignal<ProfileControllerState>({
@@ -67,6 +68,10 @@ export function createCommunityProfileIntegration(options: {
       }
       if (isServer) return;
       active.sync();
+      if (options.skipAnonymousOwnerRead && !options.identity()) {
+        publish({ view: { kind: "anonymous" }, mutation: "idle" });
+        return;
+      }
       void active.load();
     },
   );

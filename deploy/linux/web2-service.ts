@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { realpath } from "node:fs/promises";
-import { relative, isAbsolute } from "node:path";
+import { relative, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   canonicalDigest,
@@ -17,6 +17,9 @@ import {
   installedExecutionPaths,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
+import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
+import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
+import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import {
   startPairedOperator,
@@ -24,10 +27,15 @@ import {
   type PairedOperatorRuntime,
   type PairedOperatorInputs,
 } from "./bootstrap-local-target.ts";
+import {
+  forwardingOutput,
+  sshForwardingHint,
+} from "./operator-forwarding.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Installation,
+  type LinuxWeb2Observation,
 } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
   createWeb2Installation,
@@ -35,8 +43,15 @@ import {
 } from "./web2-local-installation.ts";
 import {
   createWeb2RuntimeBinder,
+  optionalWeb2Record,
   type Web2RuntimeBindingInputs,
+  type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
+
+import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
+import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
 
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
@@ -47,6 +62,8 @@ export interface Web2LocalInstallationConfiguration {
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
+  communityStorage?: CommunityPackageStorage;
+  communitySpeech?: CommunityPackageSpeech;
   /** Release only the foreground control lock after its listeners have stopped.
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
@@ -54,19 +71,47 @@ export interface Web2BootstrapInputs {
     directory: string;
     dist: string;
     installation: LinuxWeb2Installation;
+    mediaStorage?: CommunityMediaStorage;
+    speechCredential?: CommunitySpeechCredential;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
-/** The public four-method port is available before enrollment exists. Only its
+/** A successor opens its consumed original to select the retired predecessor. Once it
+ * has bound a runtime, require the saved selection before inspecting that
+ * runtime: restoring a binding can itself materialize missing host records. */
+export async function resumeWithWeb2Journal(
+  wizardDirectory: string,
+  policy: Pick<Web2RuntimeBindingPolicy, "bindingDirectory" | "retiredBindingPolicyFile" | "retiredBindingPolicyDigest">,
+  resume: (journal: Journal | null) => Promise<void>,
+) {
+  const recovery = requiresWeb2RecoveryOriginal(policy);
+  const journal = recovery ? await readConsumedWeb2Original(wizardDirectory)
+    : await optionalWeb2Record<Journal>(join(wizardDirectory, "web2-wizard-original.json"));
+  if (!journal)
+    assert(!await optionalWeb2Record(join(wizardDirectory, "web2-wizard-initialized.json")), "web2_original_missing");
+  if (recovery && !journal?.installationReselection) {
+    assert(!await optionalWeb2Record(join(policy.bindingDirectory, "web2-bound-runtime.json")),
+      "web2_installation_reselection_required");
+    return;
+  }
+  await resume(journal);
+}
+/** The setup port is available before enrollment exists. Only its
  * prepare method may bind the real persisted enrollment to a strict runtime. */
 export async function createWeb2BootstrapInstallation(
   inputs: Web2RuntimeBindingInputs,
+  wizardDirectory: string,
   signal?: AbortSignal,
 ) {
-  const binder = await createWeb2RuntimeBinder(inputs);
+  const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
+  const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
+  const binder = await createWeb2RuntimeBinder(inputs, wizardDirectory);
   let installation: Web2InstalledService | undefined,
     closed = false,
-    busy = false;
+    busy = false,
+    inFlightActivation:
+      | { key: string; promise: Promise<LinuxWeb2Observation> }
+      | undefined;
   let idle = Promise.resolve(),
     finish: () => void = () => {};
   async function exclusive<T>(action: () => Promise<T>) {
@@ -83,10 +128,20 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   const port: LinuxWeb2Installation = {
-    prepare: (value) =>
+    checkRegisteredApproval: (selection, commitment) =>
+      exclusive(async () => {
+        assert(installation?.checkRegisteredApproval && await binder.retained(), "original_web2_runtime_unavailable");
+        await installation.checkRegisteredApproval(selection, commitment);
+      }),
+    checkReselection: (draft, prior, commitment) =>
+      exclusive(async () => {
+        assert(!installation, "original_web2_runtime_still_attached");
+        return binder.checkReselection(draft, prior, commitment);
+      }),
+    prepare: (value, reselection) =>
       exclusive(async () => {
         const draft = linuxWeb2DraftFrom(value);
-        const host = await binder.bind(draft);
+        const host = await binder.bind(draft, reselection);
         installation ??= await createWeb2Installation(host, signal);
         return installation.prepare(draft);
       }),
@@ -96,6 +151,26 @@ export async function createWeb2BootstrapInstallation(
         assert(await binder.retained(),"original_web2_runtime_unavailable");
         return installation.apply(selection);
       }),
+    checkPublishingActivation: (selection) =>
+      exclusive(async () => {
+        assert(installation?.checkPublishingActivation, "original_web2_runtime_unavailable");
+        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        return installation.checkPublishingActivation(selection);
+      }),
+    activatePublishing: (selection, activationDigest) => {
+      const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
+      if (inFlightActivation && inFlightActivation.key === key)
+        return inFlightActivation.promise;
+      const run = exclusive(async () => {
+        assert(installation?.activatePublishing, "original_web2_runtime_unavailable");
+        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        return installation.activatePublishing(selection, activationDigest);
+      }).finally(() => {
+        if (inFlightActivation?.key === key) inFlightActivation = undefined;
+      });
+      inFlightActivation = { key, promise: run };
+      return run;
+    },
     status: (selection) =>
       exclusive(async () => {
         assert(installation, "original_web2_runtime_unavailable");
@@ -110,13 +185,27 @@ export async function createWeb2BootstrapInstallation(
   };
   return {
     port,
-    async resumeOriginal() {
-      const host = await binder.retained();
+    resumeOriginal: () => resumeWithWeb2Journal(wizardDirectory, recoveryPolicy, async (journal) => {
+      const fence = journal?.installationReselection;
+      const host = await binder.retained(fence);
       if (host) {
         installation = await createWeb2Installation(host, signal);
+        if (fence) {
+          // A completed prepare or interrupted binding does not approve a start.
+          // If an intent exists the Wizard must retain approval for this exact successor.
+          const intent = await optionalWeb2Record<{planId: string; planDigest: string}>(join(host.planDirectory, "web2-start-intent.json"));
+          if (!intent) return;
+          const plan = journal.installPlan;
+          assert(plan && plan.planDigest !== fence.previousPlanDigest &&
+            canonicalDigest(plan.binding) === canonicalDigest(fence.binding) &&
+            plan.planId === intent.planId && plan.planDigest === intent.planDigest &&
+            installation.checkRegisteredApproval, "web2_installation_context_changed");
+          await installation.checkRegisteredApproval({planId: plan.planId, planDigest: plan.planDigest},
+            parseInstallationPlanCommitment(journal.installationCommitment));
+        }
         await installation.resumeOriginal();
       }
-    },
+    }),
     async shutdownService() {
       closed = true;
       await idle;
@@ -209,11 +298,21 @@ export async function launchWeb2LocalInstallation(
   await verifyWeb2BootstrapRelease(config.release, config.trust);
   const installation = await createWeb2BootstrapInstallation(
       inputs.binding,
+      runtime.wizardDirectory,
       signal,
     ),
     secret = randomBytes(32);
+  let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
+  let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   try {
-    await installation.resumeOriginal();
+    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
+    if (inputs.communitySpeech) {
+      speech = await openInstalledCommunitySpeech(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communitySpeech,
+      );
+    }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
       frontPort: runtime.frontPort,
@@ -222,12 +321,15 @@ export async function launchWeb2LocalInstallation(
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
       assertHeld: () => inputs.binding.lease.assertHeld(),
+      beforeListen: () => installation.resumeOriginal(),
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
+          ...(storage ? {mediaStorage:storage.vault} : {}),
+          ...(speech ? {speechCredential:speech.vault} : {}),
         }),
     });
     const pairingCode = secret.toString("base64url");
@@ -244,12 +346,15 @@ export async function launchWeb2LocalInstallation(
     return {
       origin: paired.origin + "/?setup=linux-web2",
       pairingCode,
+      ...(speech ? { speechCredential: speech.vault } : {}),
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
           // Stop explicit service ingress first; closing only setup never does so.
           await installation.shutdownService();
           await closeSetup();
+          await speech?.close();
+          await storage?.close();
           await inputs.closeControl();
         })().catch((error) => {
           serviceStop = undefined;
@@ -261,6 +366,8 @@ export async function launchWeb2LocalInstallation(
     const cleanup = async () => {
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
+      await speech?.close();
+      await storage?.close();
       await inputs.closeControl();
     };
     try {
@@ -316,14 +423,15 @@ export async function runWeb2Service(configurationFile: string) {
       );
       owner = session;
       if (cancellation.signal.aborted) stop();
-      else
+      else {
+        const port = Number(new URL(session.origin).port);
         process.stdout.write(
-          "Open " +
-            session.origin +
-            "\nPrivate pairing code: " +
-            session.pairingCode +
-            "\n",
+          forwardingOutput(
+            sshForwardingHint(port, process.env),
+            session.pairingCode,
+          ),
         );
+      }
     } catch (error) {
       if (!(error instanceof Web2ServiceStartupFailure)) throw error;
       owner = error;

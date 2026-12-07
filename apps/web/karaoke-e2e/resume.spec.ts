@@ -85,7 +85,7 @@ async function openPublishedKaraoke(page: Page) {
   expect(postId).toMatch(/^0x[0-9a-f]{64}$/i);
   if (new URL(page.url()).hash !== `#song-${postId}`) {
     if (new URL(page.url()).hash && new URL(page.url()).hash !== "#/")
-      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("link", { name: "For You", exact: true }).click();
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
     const feed = await (await page.request.get("/api/feed")).json();
@@ -129,7 +129,7 @@ test("Karaoke refresh restores the song and reuses the server take without a new
     (await operator()).attempts.map((attempt) => attempt.attemptId),
   );
   await page
-    .getByRole("button", { name: "Start karaoke", exact: true })
+    .getByRole("button", { name: "Start", exact: true })
     .click();
   await expect(page.locator(".karaoke-stage-rating")).toBeVisible({
     timeout: 30000,
@@ -142,10 +142,10 @@ test("Karaoke refresh restores the song and reuses the server take without a new
   await page.reload();
   // Route restoration is automatic; no second Sing tap after refresh.
   await expect(
-    page.getByRole("button", { name: "Start karaoke", exact: true }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible({ timeout: 20000 });
   await page
-    .getByRole("button", { name: "Start karaoke", exact: true })
+    .getByRole("button", { name: "Start", exact: true })
     .click();
   await expect(page.getByRole("region", { name: "Results" })).toBeVisible({
     timeout: 90000,

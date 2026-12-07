@@ -1,12 +1,13 @@
 import { requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { keccak256, parseTransaction } from "viem";
+import { keccak256 } from "viem";
 import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
-import { bindWeb2RegistrationTransaction, observeWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
+import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { authenticatedManagedRegistration, managedDigest, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
@@ -16,11 +17,14 @@ import { sharedRecognitionRuntime, type RecognitionWake } from "./shared-recogni
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import type { Hex } from "viem";
 
+/** Verified public configuration documents for this warm isolate only. */
+const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+
 /** Reads genuine original registration, current canonical config and pinned Posts
  * code. An admission hash alone is never independent external evidence. */
 export async function readPinnedManagedCommunity(input: ManagedPublishingRegistration) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
-    plan = parsePlan(r.registrationOriginal.plan), tx = parseTransaction(r.registrationOriginal.rawTransaction),
+    plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
     client = megaethReadClient(undefined, d.rpcUrl);
   insist(plan.profile.chainId === 6343 && canonical({ ...plan.profile, deploymentBlock: String(plan.profile.deploymentBlock) }) === canonical(d.directoryProfile) &&
     hashJson(plan.config) === r.configurationSha256 && tx.type === "eip1559" && tx.nonce !== undefined && tx.gas !== undefined &&
@@ -29,18 +33,25 @@ export async function readPinnedManagedCommunity(input: ManagedPublishingRegistr
     nonce: tx.nonce, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
   insist(original.transactionHash === r.registrationOriginal.transactionHash, "managed_registration_original_changed", 409);
-  const observed = await observeWeb2Registration(client, original);
-  insist(observed.status === "consumed", "managed_registration_not_safe", 503);
-  const read = await readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-    maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d));
+  const [observedResult, readResult] = await Promise.allSettled([
+    observeWeb2Registration(client, original),
+    readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes),
+  ]);
+  if (observedResult.status === "rejected") throw observedResult.reason;
+  insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);
+  if (readResult.status === "rejected") throw readResult.reason;
+  const read = readResult.value;
   insist(read.eligibility.status === "available", "managed_canonical_unavailable", 503);
   const c = read.config, s = r.scope;
   insist(c.chainId === 6343 && c.installationId === s.installationId && c.communityId === s.communityId &&
     c.controller === s.controller && c.publisher === s.publisher && c.app.origin === s.origin &&
     c.postsContract === s.postsContract && canonical(c.policies.admission) === canonical(s.policy) &&
     hashJson(c) === r.configurationSha256, "managed_canonical_scope_changed", 409);
-  const code = await client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
-    safe = await client.getBlock({ blockNumber: read.blockNumber });
+  const [code, safe] = await Promise.all([
+    client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
+    client.getBlock({ blockNumber: read.blockNumber }),
+  ]);
   insist(code && keccak256(code) === d.posts.runtimeCodeHash && read.blockNumber >= BigInt(d.posts.deploymentBlock) &&
     safe.hash === read.blockHash && safe.timestamp <= BigInt(Math.floor(Date.now() / 1000)) &&
     BigInt(Math.floor(Date.now() / 1000)) - safe.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);
@@ -108,7 +119,8 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     env.JOBS && typeof env.JOBS.send === "function" && typeof env.MANAGED_PUBLISHING_CONFIGURATION_JSON === "string" &&
     env.MANAGED_PUBLISHING_CONFIGURATION_JSON.length <= 1024 * 1024, "recognition_installation_inputs_unavailable", 503);
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
-    admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>();
+    admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
+    grants = new Map<string, { validFrom: number; expiresAt: number }>();
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -129,6 +141,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
     };
+    grants.set(r.scope.communityId, { validFrom: r.grant.validFrom, expiresAt: r.grant.expiresAt });
     const client = megaethReadClient(undefined, d.rpcUrl);
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
@@ -136,7 +149,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
-    catalogToken, communities, quotas: c.quotas, journal: c.journal,
+    catalogToken, communities, grants, quotas: c.quotas, journal: c.journal,
     async cancellation() { throw new Error("recognition_cancellation_not_supported"); },
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });

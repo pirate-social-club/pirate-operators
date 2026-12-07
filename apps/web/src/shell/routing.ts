@@ -2,9 +2,11 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 export type AppView =
   | "home"
   | "songs"
+  | "notifications"
   | "account"
   | "publish"
   | "settings"
+  | "telegram"
   | "song"
   | "missing";
 export type ActivityRoute =
@@ -18,7 +20,14 @@ export function appView(hash: string): AppView {
   if (hash.startsWith("#song-")) return "song";
   const view = hash.slice(2);
   return hash.startsWith("#/") &&
-    ["songs", "account", "publish", "settings"].includes(view)
+    [
+      "songs",
+      "notifications",
+      "account",
+      "publish",
+      "settings",
+      "telegram",
+    ].includes(view)
     ? (view as AppView)
     : "missing";
 }
@@ -90,7 +99,9 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
-      /^#\/(?:songs|account|publish|settings|join)?$/.test(target.hash) ||
+      /^#\/(?:songs|notifications|account|publish|settings|telegram|join)?$/.test(
+        target.hash,
+      ) ||
       target.hash.startsWith("#song-") ||
       target.hash.startsWith("#profile-")
     )
@@ -139,6 +150,15 @@ export function danceRoute(url: URL): DanceRoute {
       return { kind: "invalid" };
     return { kind: "dance", route: { kind: "post", postId: query[0]! } };
   }
+  const queueMatch = /^\/dance\/([^/]+)\/queue$/.exec(url.pathname);
+  if (queueMatch) {
+    let community: string;
+    try { community = decodeURIComponent(queueMatch[1]!); }
+    catch { return { kind: "invalid" }; }
+    if (!community || community.length > 1024 || /[\u0000-\u001f\u007f]/u.test(community))
+      return { kind: "invalid" };
+    return { kind: "dance", communityId: community, route: { kind: "queue" } };
+  }
   const match = /^\/dance\/([^/]+)\/(songs|posts|reviews)\/([^/]+)(\/recording)?$/.exec(url.pathname);
   if (!match) return { kind: "invalid" };
   let community: string, id: string;
@@ -156,11 +176,15 @@ export function danceRoute(url: URL): DanceRoute {
 export function danceUrl(current: URL, communityId: string, route: DanceProductionRoute): URL {
   if (!communityId || communityId.length > 1024 || /[\u0000-\u001f\u007f]/u.test(communityId))
     throw Error("dance_community_required");
+  const url = new URL(current);
+  clearActivityQuery(url);
+  if (route.kind === "queue") {
+    url.pathname = "/dance/" + encodeURIComponent(communityId) + "/queue";
+    return url;
+  }
   const id = route.kind === "song" ? route.songKey : route.kind === "post" ? route.postId : route.reviewId;
   if ((route.kind === "song" || route.kind === "post") ? !digest(id) : !reviewId(id))
     throw Error("dance_route_invalid");
-  const url = new URL(current);
-  clearActivityQuery(url);
   const collection = route.kind === "song" ? "songs" : route.kind === "post" ? "posts" : "reviews";
   url.pathname = "/dance/" + encodeURIComponent(communityId) + "/" + collection + "/" +
     encodeURIComponent(id) + (route.kind === "review" ? "/recording" : "");

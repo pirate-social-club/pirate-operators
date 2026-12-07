@@ -7,7 +7,7 @@ import {
   type PublicClient,
 } from "viem";
 import { canonical, hashText, insist, object } from "./common.ts";
-import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
+import { fetchPublicIpfs, type IpfsTransport, type PublicIpfsCache } from "./ipfs.ts";
 import {
   authenticateConfigurationLog,
   type ConfigurationLog,
@@ -164,6 +164,8 @@ export async function readWeb2Community(
   profile: Web2DirectoryProfile,
   policy: Web2EligibilityPolicy,
   send?: IpfsTransport,
+  /** Verified configuration bytes only; every chain read stays live. */
+  cache?: PublicIpfsCache,
 ) {
   const p = validateWeb2Profile(profile);
   // Own the policy before awaits; a concurrent caller cannot replace it midway.
@@ -326,6 +328,7 @@ export async function readWeb2Community(
         log.args.sha256Digest,
         65536,
         send,
+        cache,
       );
       const document = new TextDecoder("utf-8", {
           fatal: true,

@@ -18,7 +18,7 @@ test("packaged hosted prepare reaches the real factory and installed Alchemy D1 
     const rows = await f.db.prepare("SELECT * FROM __alchemy_migrations ORDER BY id").all();
     assert.equal(rows.results.length, 1);
     assert.equal(rows.results[0]!.name, "0001_hosted_enrollment.sql");
-    assert.equal(rows.results[0]!.hash, "6f217ee3545c6f6c96a4ffc8e633246e43ff7b0c85e802341a653e9f93f403ce");
+    assert.equal(rows.results[0]!.hash, "c78eaa3599c8601ca0170b4b7566a54bb62149db4e9e7a1668014440099b74c7");
     const before = await f.db.prepare("SELECT * FROM hosted_preparations").all();
     await f.worker.repeatMigrations();
     assert.deepEqual((await f.db.prepare("SELECT * FROM hosted_preparations").all()).results, before.results);
@@ -33,7 +33,7 @@ test("packaged registration and initial topup retain exact originals through key
     assert(f.worker);
     const p = await f.prepare(await f.invite());
     f.state.dropSend = 1;
-    assert.equal((await f.post("/redeem", p.auth)).status, 200);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
     const original = (await allOperations(f.db, p.e.id))[0]!;
     assert(original.raw && original.tx_hash);
     assert.equal(keccak256(original.raw), original.tx_hash);
@@ -75,16 +75,16 @@ test("packaged effect keys are lazy and missing or wrong roles cannot replace re
     await f.worker.restart({ registrar: null, funder: null });
     const p = await f.prepare(await f.invite());
     assert.equal((await f.post("/status", p.auth)).status, 200);
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     const before = await allOperations(f.db, p.e.id);
     assert.equal(before.length, 1); assert.equal(before[0]!.raw, null);
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart({ registrar: `0x${"01".repeat(32)}`, funder: null });
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     assert.deepEqual(await allOperations(f.db, p.e.id), before);
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart();
-    assert.equal((await f.post("/redeem", p.auth)).status, 200);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
     assert.equal((await allOperations(f.db, p.e.id))[0]!.nonce, before[0]!.nonce);
     await f.worker.evidence("lazy-role-refusals", { preservedNonce: before[0]!.nonce, sends: f.state.sendCount });
   } finally { await f.close(); }
@@ -194,7 +194,7 @@ test("D1 rejects protected metadata mutation while packaged originals and counte
   try {
     assert(f.worker); await f.worker.restart({ registrar: null, funder: null });
     const i = await f.invite(), p = await f.prepare(i);
-    assert.equal((await f.post("/redeem", p.auth)).status, 503);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
     const original = await allOperations(f.db, p.e.id),
       schema = (await f.db.prepare("SELECT name,type,sql FROM sqlite_master ORDER BY name").all()).results,
       budgets = (await f.db.prepare("SELECT * FROM spending_budgets ORDER BY scope,period,asset").all()).results;
@@ -222,7 +222,7 @@ test("public hosted signer ports refuse known local fixture keys before any sign
     const key = `0x${"a".padStart(64, "0")}` as const, account = privateKeyToAccount(key);
     const policy = { ...policyDocument(f.policy), registrar: account.address.toLowerCase(), funder: account.address.toLowerCase(), deployment: { ...policyDocument(f.policy).deployment, chainId: 6343 } };
     const configuration = canonical({ schema: "pirate.hosted-community-runtime/1", policy, rpcUrl: "https://never-contacted.invalid/", configurationGateway: "https://never-contacted.invalid/ipfs/",
-      schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations: [{ name: "0001_hosted_enrollment.sql", hash: "6f217ee3545c6f6c96a4ffc8e633246e43ff7b0c85e802341a653e9f93f403ce" }] } });
+      schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations: [{ name: "0001_hosted_enrollment.sql", hash: "c78eaa3599c8601ca0170b4b7566a54bb62149db4e9e7a1668014440099b74c7" }] } });
     for (const selected of [key, "0x" + key.slice(2).toUpperCase()]) {
       const r = configuredHostedRuntime({ DB: f.db, HOSTED_COMMUNITY_PROFILE: "hosted-enrollment", HOSTED_COMMUNITY_CONFIGURATION_JSON: configuration,
         HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(configuration), HOSTED_REGISTRAR_PRIVATE_KEY: selected, HOSTED_FUNDER_PRIVATE_KEY: selected });

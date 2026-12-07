@@ -106,9 +106,14 @@ export function parseTelegramUpdate(
     const voice = object(message.voice),
       reply = message.reply_to_message;
     if (
+      reply?.from?.is_bot === true &&
+      telegramId(reply.from.id) !== scope.botId
+    ) {
+      telegramCheck(false, "telegram_voice_wrong_bot", 403);
+    }
+    if (
       !reply ||
       reply.from?.is_bot !== true ||
-      telegramId(reply.from.id) !== scope.botId ||
       !Number.isSafeInteger(voice.duration) ||
       voice.duration < 1 ||
       voice.duration > 60 ||

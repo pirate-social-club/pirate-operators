@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { keccak256 } from "viem";
 import { canonical } from "../packages/community/common.ts";
 import { web2DirectoryFixture, a } from "./fixtures/web2-directory.ts";
+import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import {
   readWeb2Community,
   evaluateWeb2Eligibility,
@@ -249,4 +250,38 @@ test("Web2 reader returns the exact latest authenticated document and event for 
       }),
     TypeError,
   );
+});
+
+// Failure cases: a warm read skipping a live chain check, cached bytes that
+// fail the digest or root CID being used, and a warm cache masking refused
+// chain authority.
+test("verified configuration bytes are reused by URI and digest while every chain read stays live", async () => {
+  const f = await web2DirectoryFixture(2), cache = memoryIpfsCache({ entries: 8, bytes: 65536 * 4 });
+  let fetched = 0;
+  const transport = async (request: Request) => { fetched++; return f.transport(request); };
+  const cold = await readWeb2Community(f.client, f.profile, f.policy, transport, cache),
+    receipts = f.state.queries.length, logs = f.state.logRanges.length, contracts = f.state.contractReadBlocks.length;
+  assert.equal(fetched, 2, "one gateway read per history entry when cold");
+  const warm = await readWeb2Community(f.client, f.profile, f.policy, transport, cache);
+  assert.equal(fetched, 2, "no gateway read when warm");
+  assert.deepEqual(warm.config, cold.config);
+  assert.deepEqual([f.state.queries.length, f.state.logRanges.length, f.state.contractReadBlocks.length],
+    [receipts * 2, logs * 2, contracts * 2], "receipts, logs and contract reads repeat in full");
+  const tampered = { read: async () => new TextEncoder().encode("{}") as Uint8Array<ArrayBuffer>, write: async () => {} };
+  assert.deepEqual((await readWeb2Community(f.client, f.profile, f.policy, transport, tampered)).config, cold.config);
+  assert.equal(fetched, 4, "bytes failing verification are never used");
+  f.state.receiptMissing = true;
+  await assert.rejects(readWeb2Community(f.client, f.profile, f.policy, transport, cache));
+  assert.equal(fetched, 4);
+});
+
+test("a new configuration revision is a new URI, read from the gateway once", async () => {
+  const f = await web2DirectoryFixture(2), cache = memoryIpfsCache({ entries: 8, bytes: 65536 * 4 }), urls: string[] = [];
+  const [older, newer] = f.records;
+  await cache.write(older!.pin.uri, older!.pin.sha256, older!.bytes);
+  const transport = async (request: Request) => { urls.push(request.url); return f.transport(request); };
+  const read = await readWeb2Community(f.client, f.profile, f.policy, transport, cache);
+  assert.equal(read.config.configurationRevision, 2);
+  assert.equal(urls.length, 1);
+  assert.ok(urls[0]!.endsWith(newer!.pin.uri.slice(7)));
 });

@@ -11,12 +11,16 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import { Button, IconArrowLeft, IconButton, Type } from "../design-system.ts";
+import {
+  Button,
+  IconArrowLeft,
+  IconButton,
+  IconCaretRight,
+  Type,
+} from "../design-system.ts";
 import { privateAccessLost } from "../client.ts";
-import type {
-  DanceConsentPolicy,
-  DanceReview,
-} from "../../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview } from "../capture.ts";
+import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";
 import { DanceRecorderPanel } from "./dance-recorder-panel.tsx";
 import type { createDanceRecorder } from "./dance-recorder.ts";
 import { VideoPlayer } from "./platform/video-player.tsx";
@@ -38,6 +42,18 @@ import {
   type DanceSourcePorts,
 } from "./ports.ts";
 
+function danceVerdictToneClass(result: DanceResult): string {
+  if (result.kind === "review" && result.review.canonical?.canonical) {
+    return result.review.canonical.verdict === "pass"
+      ? "text-success"
+      : "text-destructive-text";
+  }
+  if (result.kind === "review" && result.review.state === "expired") {
+    return "text-white/75";
+  }
+  return "text-white";
+}
+
 export interface DanceSongPageProps {
   /** A host may explicitly present reference browsing without posting. */
   readonly browseOnly?: boolean;
@@ -52,13 +68,20 @@ export interface DanceSongPageProps {
     current: () => DanceScope | null,
   ) => DanceSourcePorts;
   readonly recorder?: typeof createDanceRecorder;
+  readonly canCreateDance?: (
+    songKey: string,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  readonly onCreateDance?: () => void;
+  readonly onOpenQueue?: () => void;
   readonly onBack: () => void;
   readonly onSignIn: () => void;
-  readonly onReview?: (review: DanceReview) => void;
+  readonly onReview?: (review: AnyDanceReview) => void;
 }
 type Ready = {
   account: DanceAccount;
   choices: readonly DanceReferenceChoice[];
+  canCreate: boolean;
   consent: DanceConsentPolicy;
   owner: boolean;
   cursor: string | null;
@@ -74,7 +97,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
     null,
   );
   const [detail, setDetail] = createSignal<{
-    latest: DanceReview | null;
+    latest: AnyDanceReview | null;
   } | null>(null);
   const [recording, setRecording] = createSignal<DanceSourcePorts | null>(null);
   const [busy, setBusy] = createSignal(false),
@@ -138,10 +161,15 @@ export function DanceSongPage(props: DanceSongPageProps) {
       }
       if (!account.accountId || !account.sessionKey || !account.profileLabel)
         throw Error("dance_owner_account_required");
-      const options = await props.catalogue.options(
-        { communityId: community, songKey: song, accountId: account.accountId },
-        pending.signal,
-      );
+      const [options, canCreate] = await Promise.all([
+        props.catalogue.options(
+          { communityId: community, songKey: song, accountId: account.accountId },
+          pending.signal,
+        ),
+        props.canCreateDance && props.onCreateDance
+          ? props.canCreateDance(song, pending.signal).catch(() => false)
+          : Promise.resolve(false),
+      ]);
       if (!owns()) return;
       const fresh = props.account.current();
       if (
@@ -165,6 +193,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
       setValue({
         account,
         choices: options.choices,
+        canCreate: Boolean(canCreate),
         consent: options.consent,
         owner: options.owner,
         cursor: options.cursor,
@@ -414,8 +443,25 @@ export function DanceSongPage(props: DanceSongPageProps) {
         {(shown) => (
           <>
             <Show when={!recording()}>
+              <Show when={shown.owner && props.onOpenQueue}>
+                <div class="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
+                  <p class="text-sm text-foreground">
+                    You review recordings for this community.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    data-dance-open-queue
+                    onClick={() => props.onOpenQueue?.()}
+                  >
+                    Review recordings
+                  </Button>
+                </div>
+              </Show>
               <Show
-                when={shown.choices.length > 0}
+                when={
+                  shown.choices.length > 0 ||
+                  (shown.canCreate && !!props.onCreateDance && postingAllowed())
+                }
                 fallback={<p>No dances are available for this song yet.</p>}
               >
                 <div
@@ -423,6 +469,23 @@ export function DanceSongPage(props: DanceSongPageProps) {
                   role="group"
                   aria-label="Dances for this song"
                 >
+                  <Show
+                    when={
+                      shown.canCreate &&
+                      !!props.onCreateDance &&
+                      postingAllowed()
+                    }
+                  >
+                    <button
+                      type="button"
+                      class="relative flex aspect-[177/300] items-center justify-center overflow-hidden rounded-lg border border-border bg-card p-3 text-center text-sm font-medium text-foreground"
+                      onClick={() => props.onCreateDance?.()}
+                      aria-label="New dance"
+                      data-dance-new
+                    >
+                      New dance
+                    </button>
+                  </Show>
                   <For each={shown.choices}>
                     {(target, index) => (
                       <button
@@ -446,6 +509,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
                     )}
                   </For>
                 </div>
+                <Show when={shown.choices.length === 0}>
+                  <p>No dances are available for this song yet.</p>
+                </Show>
               </Show>
               <Show when={shown.cursor}>
                 <Button
@@ -507,7 +573,8 @@ export function DanceSongPage(props: DanceSongPageProps) {
                               <Show when={latest()} keyed>
                                 {(result) => (
                                   <a
-                                    class="rounded-lg border border-white/30 p-3 underline"
+                                    data-dance-verdict-pill
+                                    class="flex h-12 items-center justify-between rounded-lg bg-black/55 px-4 text-sm no-underline backdrop-blur-sm transition-colors hover:bg-black/65 focus-visible:outline-2 focus-visible:outline-white"
                                     href={danceReviewPath(
                                       props.communityId,
                                       detail()!.latest!.reviewId,
@@ -519,7 +586,20 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       }
                                     }}
                                   >
-                                    {danceResultPresentation(result).title}
+                                    <span class="text-white/75">
+                                      Your video
+                                    </span>
+                                    <span class="inline-flex items-center gap-1 font-semibold">
+                                      <span
+                                        class={danceVerdictToneClass(result)}
+                                      >
+                                        {danceResultPresentation(result).title}
+                                      </span>
+                                      <IconCaretRight
+                                        aria-hidden="true"
+                                        class="size-4 text-white/70"
+                                      />
+                                    </span>
                                   </a>
                                 )}
                               </Show>
@@ -559,9 +639,21 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                 }
                               >
                                 <p>You review recordings for this community.</p>
-                                <a class="underline" href="/operator">
-                                  Review recordings
-                                </a>
+                                <Show
+                                  when={props.onOpenQueue}
+                                  fallback={
+                                    <a class="underline" href="/operator">
+                                      Review recordings
+                                    </a>
+                                  }
+                                >
+                                  <Button
+                                    variant="secondary"
+                                    onClick={() => props.onOpenQueue?.()}
+                                  >
+                                    Review recordings
+                                  </Button>
+                                </Show>
                               </Show>
                             </>
                           )}

@@ -1,4 +1,5 @@
 import type {
+  CanonicalVideoSongFacts,
   MediaActor,
   MediaCapability,
   MediaDurationPolicy,
@@ -19,6 +20,8 @@ export interface CommunityMediaPorts {
   now(): number;
   active(actor: MediaActor): Promise<boolean>;
   song(key: string, revision: number): Promise<PublishedMediaSong>;
+  /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
+  songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
   /** Must deny unless an explicit owner-selected policy admits this account. */
   publicPosting(
     actor: MediaActor,
@@ -40,5 +43,7 @@ export interface CommunityMediaPorts {
   quota?: MediaQuota;
   /** Frozen by community/Dance admission, never selected by the browser. */
   privateReviewPolicy?: MediaDurationPolicy;
+  /** Invoked when a public-feed record with danceIntent === "new_choreography" becomes ready. */
+  onRoutineReady?(media: MediaRecord): Promise<void>;
   enqueue(id: string): Promise<void>;
 }

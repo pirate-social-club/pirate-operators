@@ -14,6 +14,7 @@ export interface ActivityStatusShellProps {
   mainLabel?: string;
   label?: string;
   tone?: ErrorStateTone;
+  error?: boolean;
   status?: string;
   notice?: string;
   onExit?: () => void;
@@ -72,13 +73,15 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
               status={props.status}
               title={props.title}
               tone={props.tone}
+              error={props.error}
+              centered
               headingLevel={props.asMain ? "h1" : "h2"}
             />
           }
         >
           <div class="flex flex-col items-center gap-3 text-center" role="status">
-            <Type as={props.asMain ? "h1" : "h2"} variant="h3">{props.title}</Type>
             <Spinner class="size-5" decorative />
+            <Type as={props.asMain ? "h1" : "h2"} variant="h3">{props.title}</Type>
           </div>
         </Show>
         <Show when={props.notice}>

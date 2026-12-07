@@ -57,7 +57,6 @@ export function StudyPage(props: StudyPageProps) {
       fallback={
         <StudyAuthRequiredState
           title="Sign in to study"
-          description="Study packs follow the song's community. Sign in to pick up your lesson and streak."
           onConnect={props.onConnect}
           onExit={props.onExit}
         />
@@ -143,7 +142,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const enroll = () => {
     if (!props.wallet)
       return Promise.reject(
-        new Error("Connect your MOSS account to continue Study."),
+        new Error("Sign in to continue Study."),
       );
     return ensureStudyEnrollment({
       active: current,

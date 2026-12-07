@@ -21,7 +21,8 @@ export async function sendAlignment(input: {
   vocalSha256: `0x${string}`;
   durationMs: number;
   lyrics: LyricManifest;
-  apiKey: string;
+  apiKey?: string;
+  managedCredential?: boolean;
   deadline: number;
   authorize(): Promise<void>;
   received(receipt: ProviderResponse): Promise<void>;
@@ -47,20 +48,26 @@ export async function sendAlignment(input: {
     "alignment_duration_mismatch",
     409,
   );
-  insist(
-    /^[\x21-\x7e]{16,16384}$/.test(input.apiKey),
-    "alignment_key_unavailable",
-    503,
-  );
+  if (!input.managedCredential) {
+    insist(
+      typeof input.apiKey === "string" &&
+        /^[\x21-\x7e]{16,16384}$/.test(input.apiKey),
+      "alignment_key_unavailable",
+      503,
+    );
+  }
   insist(Date.now() < input.deadline, "alignment_window_expired", 409);
   const multipart = alignmentMultipart(input.vocal, lyrics.sourceText);
+  const headers: Record<string, string> = {
+    "content-type": multipart.contentType,
+  };
+  if (!input.managedCredential) {
+    headers["xi-api-key"] = input.apiKey!;
+  }
   const request = new Request("https://api.elevenlabs.io/v1/forced-alignment", {
     method: "POST",
     redirect: "manual",
-    headers: {
-      "xi-api-key": input.apiKey,
-      "content-type": multipart.contentType,
-    },
+    headers,
     body: multipart.body,
     signal: AbortSignal.timeout(Math.max(1, input.deadline - Date.now())),
   });

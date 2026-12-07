@@ -15,8 +15,6 @@ async function composerCase(root: HTMLElement, policy: string) {
   let prepareCalls = 0,
     posted = 0,
     finish!: (value: boolean) => void;
-  const [consent, setConsent] = createSignal(false),
-    [rating, setRating] = createSignal<"general" | "adult" | null>(null);
   const [allowsDerivatives, setAllowsDerivatives] = createSignal<
     boolean | null
   >(null);
@@ -39,16 +37,12 @@ async function composerCase(root: HTMLElement, policy: string) {
         release={{
           authorized: () => true,
           policy: () => policy,
-          consent,
-          onConsent: setConsent,
-          rating,
-          onRating: setRating,
           allowsDerivatives,
           onAllowsDerivatives: setAllowsDerivatives,
           language: () => "en",
           issue: () =>
-            !consent() || !rating() || (catalog && allowsDerivatives() === null)
-              ? "Consent, rating and a derivative choice are required"
+            catalog && allowsDerivatives() === null
+              ? "Choose the required release settings"
               : "",
         }}
         songFlowRuntime={{
@@ -90,23 +84,23 @@ async function composerCase(root: HTMLElement, policy: string) {
     check(
       root.textContent?.includes("Release policy") &&
         Number(prepareCalls) === 0,
-      "uploaded before backend consent",
+      "uploaded before selecting release settings",
     );
     const checkbox = root.querySelector<HTMLInputElement>(
       'input[type="checkbox"]',
     );
-    check(checkbox, "actual policy checkbox absent");
-    checkbox.click();
-    await settle();
-    button("Next")!.click();
-    await settle();
-    check(Number(prepareCalls) === 0, "missing declared rating started upload");
-    const general = root.querySelector<HTMLInputElement>(
-      'input[type="radio"][value="general"]',
+    check(!checkbox, "unexpected release acknowledgement checkbox");
+    check(
+      !root.textContent?.includes(policy),
+      "raw policy identifier leaked on Release policy step",
     );
-    check(general, "actual declared rating producer absent");
-    general.click();
-    await settle();
+    for (const path of ["/terms", "/privacy"])
+      check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
+    check(!root.querySelector('[aria-label="Declared release rating"]'), "unexpected age selector");
+    check(
+      !root.textContent?.includes("Collaborator credits and royalty splits are unavailable"),
+      "permanent unsupported-feature copy remained on Release policy step",
+    );
     if (catalog) {
       button("Next")!.click();
       await settle();
@@ -147,6 +141,7 @@ async function composerCase(root: HTMLElement, policy: string) {
         !root.textContent?.includes("Remix and sell"),
       "backend review claims unsupported licensing",
     );
+    check(!root.textContent?.includes("Declared rating"), "unexpected age on Review");
     if (catalog)
       check(
         root.textContent?.includes("Not allowed"),
@@ -159,7 +154,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     return {
       cases: [
         "source step composition",
-        "consent before prepare",
+        "release choices before prepare",
         "same-call duplicate guard",
         "failed prepare stays",
         "prepared review submits",

@@ -41,11 +41,47 @@ export class StudySpeechError extends Error {
     this.outcome = outcome;
   }
 }
+export interface StudySpeechServiceBinding {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+/** Transcriber routed through the host's private COMMUNITY_SPEECH_SERVICE
+ * socket so ElevenLabs credentials stay inside the encrypted host vault. */
+export function makeStudySpeechServiceTranscriber(
+  service: StudySpeechServiceBinding,
+  timeoutMs = 20000,
+): StudyTranscriber {
+  return makeStudyTranscriber(
+    "host-managed-speech-vault",
+    async (input, init) => {
+      const headers = new Headers(init?.headers);
+      headers.delete("xi-api-key");
+      return service.fetch(input, { ...init, headers });
+    },
+    timeoutMs,
+  );
+}
+
 export function makeStudyTranscriber(
   apiKey: string,
   transport: typeof fetch = fetch,
   timeoutMs = 20000,
+  endpoint: string = STUDY_SPEECH_ENDPOINT,
 ): StudyTranscriber {
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(endpoint || STUDY_SPEECH_ENDPOINT);
+  } catch {
+    throw new StudySpeechError("speech_not_configured", "known_failed");
+  }
+  if (
+    parsedEndpoint.protocol !== "https:" ||
+    parsedEndpoint.username ||
+    parsedEndpoint.password
+  ) {
+    throw new StudySpeechError("speech_not_configured", "known_failed");
+  }
+  const targetEndpoint = parsedEndpoint.href;
   return {
     providerRetention: "stored",
     async transcribe(audio, contentType, language) {
@@ -71,7 +107,7 @@ export function makeStudyTranscriber(
         form.append("timestamps_granularity", "none");
         if (language !== "und")
           form.append("language_code", language.split("-")[0]);
-        const response = await transport(STUDY_SPEECH_ENDPOINT, {
+        const response = await transport(targetEndpoint, {
           method: "POST",
           headers: { "xi-api-key": apiKey },
           body: form,

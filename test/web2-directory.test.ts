@@ -63,6 +63,19 @@ async function original(policies?: Parameters<typeof web2DirectoryFixture>[2]) {
   return { f, plan, raw, operation };
 }
 
+test("Web2 registration accepts a canonical zero priority fee only for an expected zero tip", async () => {
+  const { f, plan } = await original();
+  const zero = { ...limits, maxPriorityFeePerGas: 0n };
+  const raw = await account.signTransaction({
+    type: "eip1559", chainId: 31337, to: plan.profile.directory,
+    data: plan.data, value: 0n, ...zero,
+  });
+  const operation = await bindWeb2RegistrationTransaction(plan, raw, zero);
+  f.state.originalHash = operation.transactionHash;
+  assert.equal((await observeWeb2Registration(f.client, operation)).status, "consumed");
+  await assert.rejects(bindWeb2RegistrationTransaction(plan, raw, limits), /transaction_mismatch/);
+});
+
 // Current-main join risks: /3 schema confusion, stripped recognition pins,
 // unsupported policy/pin combinations, tampered commitments and role aliasing.
 // Exercise real parsers, signed registration/recovery and authenticated replay.

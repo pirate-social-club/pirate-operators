@@ -1,10 +1,13 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityScheduled,
+  TelegramSignupFreeStateImplementation,
+  web2PublishingActivationEnvironment,
   type CommunityEnv,
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
-import { canonical, insist } from "../packages/community/common.ts";
+import { canonical, CommunityError, insist } from "../packages/community/common.ts";
+import { TelegramError } from "../packages/telegram/contracts.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 
@@ -15,8 +18,11 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
   if(isWeb2Deployment(deployment)){
     const original=await web2ApplicationOriginal(env);
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
-    const digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
-    return {...env,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
+    const activated=await web2PublishingActivationEnvironment(env,original),
+      digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
+    if (activated.WEB2_PUBLISHING_ATTACHMENT_JSON)
+      insist(activated.COMMUNITY_PIN_SERVICE, "community_pin_service_unavailable", 503);
+    return {...activated,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
       const row=await env.DB.withSession("first-primary").prepare(`SELECT a.account_id
         FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
         JOIN application_identity i ON i.id=1 AND i.community_id=? AND i.community_origin=?
@@ -40,8 +46,13 @@ export default {
         status: 503, headers: { "cache-control": "no-store" },
       });
     }
-    const bound=await installedOriginal(env,deployment);
-    return await communityFetch(request, bound);
+    try {
+      const bound=await installedOriginal(env,deployment);
+      return await communityFetch(request, bound);
+    } catch(error) {
+      if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+      throw error;
+    }
   },
   async queue(batch, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
@@ -54,3 +65,41 @@ export default {
     await communityScheduled(bound);
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
+
+/** Exported Durable Object class for the installed Linux workerd runtime.
+ * Enforces the installed community original binding before handling any
+ * Telegram webhook delivery or SQLite alarm tick. */
+export class TelegramSignupFreeState {
+  private readonly ctx: DurableObjectState;
+  private readonly env: LinuxCommunityEnv;
+  private implementation?: TelegramSignupFreeStateImplementation;
+  constructor(ctx: DurableObjectState, env: LinuxCommunityEnv) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  private async ready() {
+    const deployment = readCommunityDeploymentProfile(
+      this.env.COMMUNITY_DEPLOYMENT_PROFILE_JSON,
+    );
+    const bound = await installedOriginal(this.env, deployment);
+    return (this.implementation ??= new TelegramSignupFreeStateImplementation(
+      this.ctx,
+      bound,
+    ));
+  }
+  async fetch(request: Request): Promise<Response> {
+    try {
+      return await (await this.ready()).fetch(request);
+    } catch (error) {
+      if (error instanceof CommunityError || error instanceof TelegramError)
+        return Response.json(
+          { error: error.code },
+          { status: error.status, headers: { "cache-control": "no-store" } },
+        );
+      throw error;
+    }
+  }
+  async alarm(): Promise<void> {
+    await (await this.ready()).alarm();
+  }
+}

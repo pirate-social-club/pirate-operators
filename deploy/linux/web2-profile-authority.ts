@@ -14,6 +14,7 @@ import {
 } from "../../packages/community/common.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
+  directoryV3Abi,
   parseWeb2ProfileDocument,
   web2ProfileDocument,
 } from "../../packages/community/web2-directory.ts";
@@ -23,7 +24,13 @@ import {
   observeWeb2Registration,
   prepareWeb2Registration,
 } from "../../packages/community/web2-registration-chain.ts";
-import type { IpfsTransport } from "../../packages/community/ipfs.ts";
+import {
+  enrollmentDocument,
+  enrollmentTypedData,
+  parseEnrollment,
+} from "../../packages/community/hosted-enrollment.ts";
+import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";
+import type { IpfsTransport, PublicIpfsCache } from "../../packages/community/ipfs.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
@@ -51,9 +58,17 @@ export interface Web2HostAdmission {
   draftDigest: string;
   revokedPlanIds: string[];
 }
+export interface Web2PrivatePracticeRevisionBinding {
+  /** Exact selected LearningResultsV5 contract bound into the installed release. */
+  learningContract: Address;
+  /** Optional exact configuration revision pinned by Dance policy (rev >= 2). */
+  configurationRevision?: number;
+}
 export interface Web2ChainAuthority {
   client: PublicClient;
   send: IpfsTransport;
+  /** Verified configuration bytes only; every chain read stays live. */
+  cache?: PublicIpfsCache;
   now: () => bigint;
   maxSafeBlockAgeSeconds: bigint;
   /** Exact installed source/deployment allowlist, independent of the draft. */
@@ -63,6 +78,11 @@ export interface Web2ChainAuthority {
   >;
   registrar: Address;
   registrarRevision: bigint;
+  /** Present only for explicit opt-in private-practice releases where the
+   * community has legitimately advanced to rev >= 2 binding the exact selected
+   * LearningResultsV5 contract and approved current principals while preserving
+   * rev 1 registration history and immutable origin/posts identity. */
+  privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
 }
 export interface Web2EnrollmentEvidence {
   schema: "pirate.linux-web2-enrollment-evidence/1";
@@ -75,6 +95,24 @@ export interface Web2EnrollmentEvidence {
   configurationRevision: number;
   configurationSha256: string;
 }
+/** Controller-authorized pre-registration installation authority. The genuine
+ * enrollment document and its controller signature live in the draft; this
+ * evidence records the verification outcome at one explicit safe block. */
+export interface Web2InstallationAuthorizationEvidence {
+  schema: "pirate.linux-web2-installation-authorization/1";
+  enrollmentId: Hex;
+  controller: Address;
+  enrollmentSha256: string;
+  expiresAt: string;
+  safeBlock: string;
+  safeBlockHash: Hex;
+  observedAt: string;
+  configurationRevision: number;
+  configurationSha256: string;
+}
+export type Web2InstallEnrollment =
+  | Web2EnrollmentEvidence
+  | Web2InstallationAuthorizationEvidence;
 export interface Web2InstallPlan {
   schema: "pirate.linux-web2-install-plan/1";
   planId: string;
@@ -88,7 +126,7 @@ export interface Web2InstallPlan {
   publishingAttachmentDigest?: Hex;
   targetDigest: string;
   hostFingerprint: string;
-  enrollment: Web2EnrollmentEvidence;
+  enrollment: Web2InstallEnrollment;
   registrationAuthority: {
     registrar: Address;
     registrarRevision: string;
@@ -99,10 +137,46 @@ export interface Web2InstallPlan {
 export function ownWeb2ChainAuthority(
   input: Web2ChainAuthority,
 ): Readonly<Web2ChainAuthority> {
+  const zeroAddress = "0x0000000000000000000000000000000000000000";
+  const privatePracticeRevision = input.privatePracticeRevision
+    ? (() => {
+        const raw = input.privatePracticeRevision as unknown as Record<
+          string,
+          unknown
+        >;
+        assert(
+          !("controller" in raw) && !("publisher" in raw),
+          "private_practice_principal_rotation_unsupported",
+        );
+        const learningContract = address(
+          input.privatePracticeRevision.learningContract,
+        );
+        assert(
+          learningContract !== zeroAddress,
+          "explicit_private_practice_learning_contract_required",
+        );
+        const configurationRevision =
+          input.privatePracticeRevision.configurationRevision;
+        if (configurationRevision !== undefined) {
+          assert(
+            Number.isSafeInteger(configurationRevision) &&
+              configurationRevision >= 2,
+            "explicit_private_practice_revision_invalid",
+          );
+        }
+        return Object.freeze({
+          learningContract,
+          ...(configurationRevision !== undefined
+            ? { configurationRevision }
+            : {}),
+        });
+      })()
+    : undefined;
   const result = {
     ...input,
     deployment: structuredClone(input.deployment),
     registrar: address(input.registrar),
+    ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
   };
   assert(typeof result.now === "function" && typeof result.send === "function");
   assert(
@@ -125,6 +199,7 @@ export function ownWeb2ChainAuthority(
 export async function authenticateWeb2Enrollment(
   input: Web2ChainAuthority,
   value: unknown,
+  onRegistration?: (raw: Hex) => void,
 ): Promise<Web2EnrollmentEvidence> {
   const authority = ownWeb2ChainAuthority(input),
     draft = linuxWeb2DraftFrom(value);
@@ -142,8 +217,15 @@ export async function authenticateWeb2Enrollment(
   );
   const original = draft.enrollment.operations.find(
     (op) => op.kind === "registration",
-  )!;
-  const expectedHash = original.transactionHash!;
+  );
+  insist(
+    original &&
+      original.state === "consumed" &&
+      original.transactionHash &&
+      original.receipt !== null,
+    "registration_not_confirmed",
+  );
+  const expectedHash = original.transactionHash;
   const tx = await authority.client.getTransaction({ hash: expectedHash });
   insist(
     tx.type === "eip1559" &&
@@ -186,21 +268,28 @@ export async function authenticateWeb2Enrollment(
     maxFeePerGas: tx.maxFeePerGas,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
-  const observed = await observeWeb2Registration(authority.client, operation);
+  const [observedOutcome, currentOutcome] = await Promise.allSettled([
+    observeWeb2Registration(authority.client, operation),
+    readWeb2Community(
+      authority.client,
+      p,
+      {
+        now: authority.now,
+        maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds,
+      },
+      authority.send,
+      authority.cache,
+    ),
+  ]);
+  if (observedOutcome.status === "rejected") throw observedOutcome.reason;
+  const observed = observedOutcome.value;
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
     503,
   );
-  const current = await readWeb2Community(
-    authority.client,
-    p,
-    {
-      now: authority.now,
-      maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds,
-    },
-    authority.send,
-  );
+  if (currentOutcome.status === "rejected") throw currentOutcome.reason;
+  const current = currentOutcome.value;
   // An unlisted community is installable. Unavailable evidence is not authority.
   insist(
     current.eligibility.status === "available",
@@ -208,17 +297,35 @@ export async function authenticateWeb2Enrollment(
     503,
   );
   const c = current.config;
-  insist(
-    canonical(c) === canonical(draft.configuration) &&
+  const rev1 = current.history[0];
+  const zeroAddress = "0x0000000000000000000000000000000000000000";
+  const ppRev = authority.privatePracticeRevision;
+  const validCurrent = ppRev
+    ? Boolean(
+        rev1 &&
+          canonical(rev1) === canonical(draft.configuration) &&
+          rev1.configurationRevision === 1 &&
+          rev1.learningRecords === zeroAddress &&
+          c.configurationRevision >= 2 &&
+          (ppRev.configurationRevision === undefined ||
+            c.configurationRevision === ppRev.configurationRevision) &&
+          c.communityId === draft.configuration.communityId &&
+          c.controller === draft.configuration.controller &&
+          c.publisher === draft.configuration.publisher &&
+          c.operatorPayments === draft.configuration.operatorPayments &&
+          c.app.origin === draft.origin &&
+          c.postsContract === draft.configuration.postsContract &&
+          c.learningRecords.toLowerCase() ===
+            ppRev.learningContract.toLowerCase(),
+      )
+    : canonical(c) === canonical(draft.configuration) &&
       c.configurationRevision === draft.configuration.configurationRevision &&
       c.controller === draft.configuration.controller &&
       c.publisher === draft.configuration.publisher &&
       c.app.origin === draft.origin &&
       c.postsContract === draft.configuration.postsContract &&
-      c.learningRecords === "0x0000000000000000000000000000000000000000",
-    "install_current_authority_changed",
-    409,
-  );
+      c.learningRecords === zeroAddress;
+  insist(validCurrent, "install_current_authority_changed", 409);
   const code = await authority.client.getCode({
     address: draft.deployment.posts.address,
     blockNumber: current.blockNumber,
@@ -248,6 +355,7 @@ export async function authenticateWeb2Enrollment(
     "install_authority_expired_during_read",
     503,
   );
+  onRegistration?.(raw);
   return {
     schema: "pirate.linux-web2-enrollment-evidence/1",
     transactionHash: expectedHash,
@@ -259,6 +367,185 @@ export async function authenticateWeb2Enrollment(
     configurationRevision: c.configurationRevision,
     configurationSha256: canonicalDigest(c),
   };
+}
+
+/** Pre-registration installation authority: the controller's genuine signature
+ * over the exact enrollment the operator approved. The enrollment commits to
+ * the same registration plan the draft carries, so installing before the
+ * receipt exists never changes what registration will later bind on-chain.
+ * This never replaces chain evidence; once registration is consumed the
+ * original transaction path in authenticateWeb2Enrollment remains authoritative. */
+export async function authenticateWeb2InstallationAuthorization(
+  input: Web2ChainAuthority,
+  value: unknown,
+): Promise<Web2InstallationAuthorizationEvidence> {
+  const authority = ownWeb2ChainAuthority(input),
+    draft = linuxWeb2DraftFrom(value);
+  insist(draft.authorization !== undefined, "registration_not_confirmed");
+  const enrollment = parseEnrollment(draft.authorization.enrollment);
+  const p = parseWeb2ProfileDocument(draft.enrollment.profile);
+  const {
+    communityId: _community,
+    communityKey: _key,
+    installationId: _install,
+    ...deployment
+  } = draft.enrollment.profile;
+  insist(
+    canonical(deployment) === canonical(authority.deployment),
+    "unadmitted_install_deployment",
+    503,
+  );
+  const plan = prepareWeb2Registration(
+    p,
+    draft.configuration,
+    draft.enrollment.configurationUri,
+    authority.registrar,
+    authority.registrarRevision,
+  );
+  insist(
+    enrollment.id === draft.enrollment.enrollmentId &&
+      enrollment.plan.commitment === plan.commitment &&
+      enrollment.plan.registrar === authority.registrar &&
+      enrollment.plan.registrarRevision === authority.registrarRevision &&
+      canonical(enrollment.plan.config) === canonical(draft.configuration) &&
+      enrollment.plan.uri === draft.enrollment.configurationUri,
+    "install_enrollment_authorization_changed",
+    409,
+  );
+  const controller = address(draft.configuration.controller);
+  insist(
+    enrollment.plan.config.controller === controller,
+    "install_enrollment_authorization_changed",
+    409,
+  );
+  insist(
+    (await authority.client.getChainId()) === p.chainId,
+    "wrong_application_chain",
+    503,
+  );
+  const block = await authority.client.getBlock({ blockTag: "safe" });
+  const now = authority.now();
+  insist(
+    block.number !== null &&
+      block.hash !== null &&
+      block.timestamp <= now &&
+      now - block.timestamp <= authority.maxSafeBlockAgeSeconds,
+    "install_safe_view_unavailable",
+    503,
+  );
+  insist(
+    BigInt(enrollment.expiresAt) > now,
+    "install_enrollment_authorization_expired",
+    503,
+  );
+  const code = await authority.client.getCode({
+    address: draft.deployment.posts.address,
+    blockNumber: block.number,
+  });
+  insist(
+    code &&
+      keccak256(code) === draft.deployment.posts.runtimeCodeHash &&
+      block.number >= BigInt(draft.deployment.posts.deploymentBlock),
+    "install_posts_source_changed",
+    503,
+  );
+  const valid = await verifyAccountTypedData(authority.client, {
+    data: enrollmentTypedData(enrollment),
+    address: controller,
+    signature: draft.authorization.controllerSignature,
+    blockNumber: block.number,
+  });
+  insist(
+    (await authority.client.getBlock({ blockNumber: block.number })).hash ===
+      block.hash,
+    "install_chain_reorganized",
+    503,
+  );
+  insist(valid, "controller_proof_invalid", 403);
+  return {
+    schema: "pirate.linux-web2-installation-authorization/1",
+    enrollmentId: enrollment.id,
+    controller,
+    enrollmentSha256: canonicalDigest(enrollmentDocument(enrollment)),
+    expiresAt: String(enrollment.expiresAt),
+    safeBlock: String(block.number),
+    safeBlockHash: block.hash,
+    observedAt: String(now),
+    configurationRevision: draft.configuration.configurationRevision,
+    configurationSha256: canonicalDigest(draft.configuration),
+  };
+}
+
+/** Select the authority evidence appropriate to this exact draft. A consumed
+ * registration keeps the stronger chain-transaction path; before that receipt
+ * exists the controller-signed enrollment is the only admitted authority. */
+export async function authenticateWeb2InstallEnrollment(
+  input: Web2ChainAuthority,
+  value: unknown,
+  onRegistration?: (raw: Hex) => void,
+): Promise<Web2InstallEnrollment> {
+  const draft = linuxWeb2DraftFrom(value);
+  const original = draft.enrollment.operations.find(
+    (op) => op.kind === "registration",
+  );
+  if (
+    original &&
+    original.state === "consumed" &&
+    original.transactionHash &&
+    original.receipt !== null
+  )
+    return authenticateWeb2Enrollment(input, draft, onRegistration);
+  // A Wizard can stop after registration lands but before its hosted receipt is
+  // saved. The signed installation original must not be rewritten for that
+  // recovery case. Rediscover the community's exact binding event through the
+  // safe chain view, then use its transaction hash only as a lookup: the normal
+  // enrollment authenticator still reconstructs and validates the transaction,
+  // receipt, registration events, safe block and current Directory binding.
+  if (draft.authorization !== undefined) {
+    const authority = ownWeb2ChainAuthority(input),
+      profile = parseWeb2ProfileDocument(draft.enrollment.profile),
+      event = directoryV3Abi.find(
+        (row) => row.type === "event" && row.name === "CommunityBound",
+      );
+    assert(event, "directory_binding_event_unavailable");
+    const safe = await authority.client.getBlock({ blockTag: "safe" });
+    insist(
+      safe.number !== null && safe.hash !== null,
+      "install_safe_view_unavailable",
+      503,
+    );
+    const logs = await authority.client.getLogs({
+      address: profile.directory,
+      event,
+      args: { communityId: profile.communityId },
+      fromBlock: profile.deploymentBlock,
+      toBlock: safe.number,
+      strict: true,
+    });
+    insist(logs.length <= 1, "ambiguous_install_registration", 503);
+    const discovered = logs[0]?.transactionHash;
+    if (discovered) {
+      const recovered = linuxWeb2DraftFrom({
+        ...draft,
+        enrollment: {
+          ...draft.enrollment,
+          operations: [
+            ...draft.enrollment.operations.filter(
+              (op) => op.kind !== "registration",
+            ),
+            {
+              kind: "registration",
+              state: "consumed",
+              transactionHash: discovered,
+              receipt: { discovered: true },
+            },
+          ],
+        },
+      });
+      return authenticateWeb2Enrollment(input, recovered, onRegistration);
+    }
+  }
+  return authenticateWeb2InstallationAuthorization(input, draft);
 }
 
 export async function readWeb2HostAdmission(input: {

@@ -85,7 +85,7 @@ async function openPublishedKaraoke(page: Page) {
   expect(postId).toMatch(/^0x[0-9a-f]{64}$/i);
   if (new URL(page.url()).hash !== `#song-${postId}`) {
     if (new URL(page.url()).hash && new URL(page.url()).hash !== "#/")
-      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("link", { name: "For You", exact: true }).click();
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
     const feed = await (await page.request.get("/api/feed")).json();
@@ -159,7 +159,7 @@ test("scoring releases the microphone while the outro plays to its natural end",
   await connectLearner(page, 9);
   await openPublishedKaraoke(page);
   await page
-    .getByRole("button", { name: "Start karaoke", exact: true })
+    .getByRole("button", { name: "Start", exact: true })
     .click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect.poll(() => closed, { timeout: 40000 }).toBe(true);

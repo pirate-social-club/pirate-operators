@@ -1,6 +1,6 @@
 import type { OwnerVerification } from "../community/owner-authorization-verifier.ts";
 import {
-  canonicalPath,
+  canonicalPath, communityPinSourcePath,
   signCanonicalRequest,
   readCanonicalBytes,
   verifyCanonicalResponse,
@@ -9,9 +9,11 @@ import {
 } from "./canonical-protocol.ts";
 import { sha256 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
+import { withUpstreamStatus } from "./failure-diagnostics.ts";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashJson,
   insist,
@@ -25,6 +27,7 @@ import { requireOwnerIdentity } from "../community/owner-authorization.ts";
 import { recognitionRequestTypes } from "./authorization.ts";
 import type { ReleaseContext } from "../release/authority.ts";
 import { acceptedIntent, reservationId } from "./intent.ts";
+import { recognitionWindow } from "./canonical-intent.ts";
 import {
   verifyReservation,
   type ReservationReceipt,
@@ -37,10 +40,12 @@ import {
   type CanonicalChainInputs,
 } from "./canonical-chain.ts";
 import type {
+  CanonicalAttemptObserver,
   CanonicalCommunity,
   CanonicalSnapshot,
   CanonicalSource,
 } from "./canonical-community.ts";
+import type { AcceptedIntent } from "./intent.ts";
 import { requireSameCanonicalSource } from "./canonical-community.ts";
 
 async function snapshot(
@@ -120,10 +125,12 @@ async function snapshot(
     title: text(v.title, 200),
     lyrics: text(v.lyrics, 256 * 1024),
     ownerAuthorization: v.ownerAuthorization,
+    ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
   };
 }
 export interface CanonicalClientInputs {
-  signer: PrivateKeyAccount;
+  source?: "community-pinner";
+  signer: Pick<PrivateKeyAccount, "address" | "signTypedData">;
   chain: CanonicalChainInputs;
   /** Independently selected registry/chain reader, never learned from a response. */
   currentConfiguration(): Promise<CommunityConfig>;
@@ -136,213 +143,314 @@ export function canonicalCommunityClient(
     intent: import("./intent.ts").AcceptedIntent,
   ): Promise<ReservationReceipt>;
 } {
-  const call = async (
-    action: CanonicalAction,
-    body: Record<string, unknown>,
-    signal?: AbortSignal,
-  ) => {
-    const config = await inputs.currentConfiguration(),
-      wire = await signCanonicalRequest(inputs.signer, config, action, body),
-      deadline = AbortSignal.any([
-        AbortSignal.timeout(30000),
-        ...(signal ? [signal] : []),
-      ]);
-    const response = await (inputs.transport ?? fetch)(
-      new Request(config.app.origin + canonicalPath, {
-        method: "POST",
-        redirect: "manual",
-        signal: deadline,
-        headers: { "content-type": "application/json" },
-        body: canonical(wire),
-      }),
-    );
-    insist(response.ok, "canonical_community_unavailable", 503);
-    insist(
-      response.headers.get("content-type") ===
-        (action === "audio" ? "application/octet-stream" : "application/json"),
-      "canonical_response_invalid",
-      503,
-    );
-    const bytes = await readCanonicalBytes(
-      response,
-      action === "audio" ? 25 * 1024 * 1024 : 1024 * 1024,
-      deadline,
-    );
-    await verifyCanonicalResponse(
-      JSON.parse(response.headers.get("x-pirate-canonical-receipt") ?? "null"),
-      wire,
-      config,
-      bytes,
-    );
-    insist(
-      canonical(await inputs.currentConfiguration()) === canonical(config),
-      "canonical_authority_changed",
-      403,
-    );
-    deadline.throwIfAborted();
+  const buildClient = (options?: {
+    openingConfig?: CommunityConfig;
+    observer?: CanonicalAttemptObserver;
+    sourceCache?: Map<string, AcceptedIntent>;
+  }): CanonicalCommunity & {
+    ready(
+      intent: import("./intent.ts").AcceptedIntent,
+    ): Promise<ReservationReceipt>;
+  } => {
+    const openingConfig = options?.openingConfig;
+    const observer = options?.observer;
+    const sourceCache = options?.sourceCache;
+    const readFreshConfig = async () => {
+      const started = Date.now();
+      try {
+        return await inputs.currentConfiguration();
+      } finally {
+        observer?.onConfigurationRead?.(Date.now() - started, true);
+      }
+    };
+    const currentConfig = openingConfig
+      ? async () => openingConfig
+      : readFreshConfig;
+    const ownerVerification: OwnerVerification | undefined =
+      inputs.chain.ownerVerification
+        ? {
+            ...inputs.chain.ownerVerification,
+            currentConfiguration: currentConfig,
+          }
+        : undefined;
+    const attemptChain: CanonicalChainInputs = ownerVerification
+      ? { ...inputs.chain, ownerVerification }
+      : inputs.chain;
+    const call = async (
+      action: CanonicalAction,
+      body: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => {
+      const config = await currentConfig(),
+        wire = await signCanonicalRequest(inputs.signer, config, action, body),
+        deadline = AbortSignal.any([
+          AbortSignal.timeout(30000),
+          ...(signal ? [signal] : []),
+        ]);
+      const hostStarted = Date.now();
+      let response: Response;
+      let bytes: Uint8Array<ArrayBuffer>;
+      try {
+        response = await (inputs.transport ?? fetch)(
+          new Request(config.app.origin + (inputs.source ? communityPinSourcePath : canonicalPath), {
+            method: "POST",
+            redirect: "manual",
+            signal: deadline,
+            headers: { "content-type": "application/json" },
+            body: canonical(wire),
+          }),
+        );
+        if (!response.ok) {
+          // Not awaited: a cancellation that never settles must not hold the error.
+          response.body?.cancel().catch(() => {});
+          throw withUpstreamStatus(
+            new CommunityError("canonical_community_unavailable", 503),
+            response.status,
+          );
+        }
+        insist(
+          response.headers.get("content-type") ===
+            (action === "audio" ? "application/octet-stream" : "application/json"),
+          "canonical_response_invalid",
+          503,
+        );
+        bytes = await readCanonicalBytes(
+          response,
+          action === "audio" ? 25 * 1024 * 1024 : 1024 * 1024,
+          deadline,
+        );
+      } finally {
+        observer?.onHostCall?.(action, Date.now() - hostStarted);
+      }
+      await verifyCanonicalResponse(
+        JSON.parse(response.headers.get("x-pirate-canonical-receipt") ?? "null"),
+        wire,
+        config,
+        bytes,
+      );
+      if (!openingConfig) {
+        insist(
+          canonical(await readFreshConfig()) === canonical(config),
+          "canonical_authority_changed",
+          403,
+        );
+      }
+      deadline.throwIfAborted();
+      return {
+        config,
+        wire,
+        data:
+          action === "audio"
+            ? bytes
+            : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+      };
+    };
+    const sourceBody = (p: CanonicalSource) => {
+      requireFirstSongRevision(p.publicationRevision);
+      return { source: p };
+    };
     return {
-      config,
-      wire,
-      data:
-        action === "audio"
-          ? bytes
-          : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+      currentConfiguration: currentConfig,
+      async beginAttempt(nextObserver) {
+        const started = Date.now();
+        let opening: CommunityConfig;
+        try {
+          opening = await inputs.currentConfiguration();
+        } finally {
+          nextObserver?.onConfigurationRead?.(Date.now() - started, true);
+        }
+        const community = buildClient({
+          openingConfig: opening,
+          observer: nextObserver,
+          sourceCache: new Map(),
+        });
+        return {
+          config: opening,
+          community,
+          async verifyFreshAuthority() {
+            const recheckStarted = Date.now();
+            let fresh: CommunityConfig;
+            try {
+              fresh = await inputs.currentConfiguration();
+            } finally {
+              nextObserver?.onConfigurationRead?.(
+                Date.now() - recheckStarted,
+                true,
+              );
+            }
+            insist(
+              canonical(fresh) === canonical(opening),
+              "canonical_authority_changed",
+              403,
+            );
+            return fresh;
+          },
+        };
+      },
+      async read(jobId) {
+        const r = await call("read", { jobId }),
+          value = await snapshot(r.data, r.config, ownerVerification);
+        insist(value.intent.jobId === jobId, "canonical_snapshot_changed", 409);
+        return value;
+      },
+      async source(p) {
+        const key = sourceCache ? canonical(p) : undefined;
+        if (key && sourceCache!.has(key)) return sourceCache!.get(key)!;
+        const response = await call("source", sourceBody(p)),
+          value = await snapshot(response.data, response.config, ownerVerification);
+        const accepted = requireSameCanonicalSource(value.intent, p);
+        if (key) sourceCache!.set(key, accepted);
+        return accepted;
+      },
+      async posting(p, claimed) {
+        requireFirstSongRevision(p.publicationRevision);
+        const response = await call("posting", { intent: p, posting: claimed }),
+          value = canonicalPostingBinding(response.data);
+        insist(
+          canonical(value) === canonical(claimed),
+          "canonical_posting_invalid",
+          409,
+        );
+        await canonicalPostingInput(p, value, response.config);
+        return value;
+      },
+      async publication(p, claimed) {
+        requireFirstSongRevision(p.publicationRevision);
+        const response = await call("publication", {
+            intent: p,
+            posting: claimed,
+          }),
+          witness = await independentCanonicalPublication(
+            response.data,
+            response.config,
+            attemptChain,
+          );
+        insist(
+          canonical(witness.intent) === canonical(p) &&
+            canonical(witness.posting) === canonical(claimed),
+          "recognition_intent_changed",
+          409,
+        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) ===
+              canonical(response.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
+        return witness.publication;
+      },
+      async findPublication(postId, revision) {
+        requireFirstSongRevision(revision);
+        const r = await call("find_publication", { postId, revision });
+        if (r.data === null) return null;
+        const value = (
+          await independentCanonicalPublication(r.data, r.config, attemptChain)
+        ).publication;
+        insist(
+          value.communityId === r.config.communityId &&
+            value.postId === postId &&
+            value.publicationRevision === revision,
+          "canonical_publication_changed",
+          409,
+        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) === canonical(r.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
+        return value;
+      },
+      async audio(p, signal) {
+        const bytes = (await call("audio", sourceBody(p), signal))
+          .data as Uint8Array<ArrayBuffer>;
+        insist(
+          bytes.byteLength === p.audioBytes && sha256(bytes) === p.audioSha256,
+          "recognition_audio_changed",
+          409,
+        );
+        return bytes;
+      },
+      async authorize(p, operationId) {
+        const response = await call("authorize", { ...sourceBody(p), operationId }),
+          data = object(response.data);
+        exact(data, ["authorized", "validFrom", "expiresAt"]);
+        insist(data.authorized === true, "canonical_response_invalid", 503);
+        return recognitionWindow(data);
+      },
+      async ready(p) {
+        requireFirstSongRevision(p.publicationRevision);
+        const response = await call("ready", { intent: p }),
+          data = object(response.data);
+        exact(data, ["request", "receipt"]);
+        const request = object(data.request),
+          a = object(request.authorization),
+          body = object(request.body),
+          profile = canonicalAuthority(response.config);
+        exact(request, ["authorization", "body", "signature"]);
+        exact(body, ["jobId"]);
+        exact(
+          a,
+          recognitionRequestTypes.RecognitionRequest.map((f) => f.name),
+        );
+        insist(
+          a.action === "intent_status" &&
+            a.nonce === response.wire.payload.nonce &&
+            a.namespace === profile.namespace &&
+            a.profileSha256 === profile.sha256 &&
+            a.communityId === p.communityId &&
+            a.communityOrigin === p.communityOrigin &&
+            a.serviceOrigin === profile.origin &&
+            a.configurationRevision === p.configurationRevision &&
+            a.publisher === response.config.publisher &&
+            a.bodySha256 === hashJson(body) &&
+            body.jobId === p.jobId,
+          "recognition_reservation_scope_mismatch",
+          403,
+        );
+        const r = await verifyReservation(
+          data.receipt,
+          profile,
+          {
+            purpose: "accepted_intent",
+            namespace: profile.namespace,
+            profileSha256: profile.sha256,
+            communityId: p.communityId,
+            configurationRevision: p.configurationRevision,
+            intentSha256: hashJson(p),
+            reservationId: reservationId(p),
+            requestSha256: hashJson(request),
+          },
+          Math.floor(Date.now() / 1000),
+        );
+        insist(
+          r.intentSha256 === hashJson(p) &&
+            r.reservationId === reservationId(p) &&
+            r.communityId === p.communityId &&
+            r.configurationRevision === p.configurationRevision &&
+            r.profileSha256 === p.profileSha256 &&
+            r.namespace === p.namespace &&
+            ["ready", "committing", "committed"].includes(r.state) &&
+            r.recordingState === "ready" &&
+            r.recordingId &&
+            r.expiresAt > Math.floor(Date.now() / 1000),
+          "catalog_pending",
+          503,
+        );
+        if (!openingConfig) {
+          insist(
+            canonical(await readFreshConfig()) ===
+              canonical(response.config),
+            "canonical_authority_changed",
+            403,
+          );
+        }
+        return r;
+      },
     };
   };
-  const sourceBody = (p: CanonicalSource) => {
-    requireFirstSongRevision(p.publicationRevision);
-    return { source: p };
-  };
-  return {
-    currentConfiguration: () => inputs.currentConfiguration(),
-    async read(jobId) {
-      const r = await call("read", { jobId }),
-        value = await snapshot(r.data, r.config, inputs.chain.ownerVerification);
-      insist(value.intent.jobId === jobId, "canonical_snapshot_changed", 409);
-      return value;
-    },
-    async source(p) {
-      const response = await call("source", sourceBody(p)),
-        value = await snapshot(response.data, response.config, inputs.chain.ownerVerification);
-      return requireSameCanonicalSource(value.intent, p);
-    },
-    async posting(p, claimed) {
-      requireFirstSongRevision(p.publicationRevision);
-      const response = await call("posting", { intent: p, posting: claimed }),
-        value = canonicalPostingBinding(response.data);
-      insist(
-        canonical(value) === canonical(claimed),
-        "canonical_posting_invalid",
-        409,
-      );
-      await canonicalPostingInput(p, value, response.config);
-      return value;
-    },
-    async publication(p, claimed) {
-      requireFirstSongRevision(p.publicationRevision);
-      const response = await call("publication", {
-          intent: p,
-          posting: claimed,
-        }),
-        witness = await independentCanonicalPublication(
-          response.data,
-          response.config,
-          inputs.chain,
-        );
-      insist(
-        canonical(witness.intent) === canonical(p) &&
-          canonical(witness.posting) === canonical(claimed),
-        "recognition_intent_changed",
-        409,
-      );
-      insist(
-        canonical(await inputs.currentConfiguration()) ===
-          canonical(response.config),
-        "canonical_authority_changed",
-        403,
-      );
-      return witness.publication;
-    },
-    async findPublication(postId, revision) {
-      requireFirstSongRevision(revision);
-      const r = await call("find_publication", { postId, revision });
-      if (r.data === null) return null;
-      const value = (
-        await independentCanonicalPublication(r.data, r.config, inputs.chain)
-      ).publication;
-      insist(
-        value.communityId === r.config.communityId &&
-          value.postId === postId &&
-          value.publicationRevision === revision,
-        "canonical_publication_changed",
-        409,
-      );
-      insist(
-        canonical(await inputs.currentConfiguration()) === canonical(r.config),
-        "canonical_authority_changed",
-        403,
-      );
-      return value;
-    },
-    async audio(p, signal) {
-      const bytes = (await call("audio", sourceBody(p), signal))
-        .data as Uint8Array<ArrayBuffer>;
-      insist(
-        bytes.byteLength === p.audioBytes && sha256(bytes) === p.audioSha256,
-        "recognition_audio_changed",
-        409,
-      );
-      return bytes;
-    },
-    async authorize(p, operationId) {
-      await call("authorize", { ...sourceBody(p), operationId });
-    },
-    async ready(p) {
-      requireFirstSongRevision(p.publicationRevision);
-      const response = await call("ready", { intent: p }),
-        data = object(response.data);
-      exact(data, ["request", "receipt"]);
-      const request = object(data.request),
-        a = object(request.authorization),
-        body = object(request.body),
-        profile = canonicalAuthority(response.config);
-      exact(request, ["authorization", "body", "signature"]);
-      exact(body, ["jobId"]);
-      exact(
-        a,
-        recognitionRequestTypes.RecognitionRequest.map((f) => f.name),
-      );
-      insist(
-        a.action === "intent_status" &&
-          a.nonce === response.wire.payload.nonce &&
-          a.namespace === profile.namespace &&
-          a.profileSha256 === profile.sha256 &&
-          a.communityId === p.communityId &&
-          a.communityOrigin === p.communityOrigin &&
-          a.serviceOrigin === profile.origin &&
-          a.configurationRevision === p.configurationRevision &&
-          a.publisher === response.config.publisher &&
-          a.bodySha256 === hashJson(body) &&
-          body.jobId === p.jobId,
-        "recognition_reservation_scope_mismatch",
-        403,
-      );
-      const r = await verifyReservation(
-        data.receipt,
-        profile,
-        {
-          purpose: "accepted_intent",
-          namespace: profile.namespace,
-          profileSha256: profile.sha256,
-          communityId: p.communityId,
-          configurationRevision: p.configurationRevision,
-          intentSha256: hashJson(p),
-          reservationId: reservationId(p),
-          requestSha256: hashJson(request),
-        },
-        Math.floor(Date.now() / 1000),
-      );
-      insist(
-        r.intentSha256 === hashJson(p) &&
-          r.reservationId === reservationId(p) &&
-          r.communityId === p.communityId &&
-          r.configurationRevision === p.configurationRevision &&
-          r.profileSha256 === p.profileSha256 &&
-          r.namespace === p.namespace &&
-          ["ready", "committing", "committed"].includes(r.state) &&
-          r.recordingState === "ready" &&
-          r.recordingId &&
-          r.expiresAt > Math.floor(Date.now() / 1000),
-        "catalog_pending",
-        503,
-      );
-      insist(
-        canonical(await inputs.currentConfiguration()) ===
-          canonical(response.config),
-        "canonical_authority_changed",
-        403,
-      );
-      return r;
-    },
-  };
+  return buildClient();
 }

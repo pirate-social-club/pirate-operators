@@ -621,9 +621,9 @@ function karaoke(api: ReturnType<typeof http>) {
       );
       capture.controls.abort("fixture_connection_lost");
       api.finished();
-      await press(node, "Start karaoke");
+      await press(node, "Start");
       await vi.waitFor(() => expect(node.textContent).toContain("Great work!"));
-      expect(node.textContent).toContain("Publication status: pending.");
+      expect(node.textContent).toContain("Your result is saved but not published yet.");
       expect(actions).not.toBeNull();
     },
   };
@@ -634,7 +634,7 @@ function karaokeMasked(app: ReturnType<typeof karaoke>) {
   expect(app.node.textContent).not.toContain("Private scored line");
   expect(app.node.querySelector("audio")).toBeNull();
   expect(
-    app.node.querySelector('[aria-label="Result publication"]'),
+    app.node.querySelector("[data-karaoke-publication]"),
   ).toBeNull();
   expect(app.action()).toBeNull();
 }
@@ -646,7 +646,7 @@ for (const status of [401, 403])
     await vi.waitFor(() =>
       expect(app.capture().readyFor("original-ticket")).toBe(true),
     );
-    await press(app.node, "Start karaoke");
+    await press(app.node, "Start");
     await vi.waitFor(() => expect(app.sockets).toHaveLength(1));
     app.sockets[0]!.ready();
     await vi.waitFor(() =>
@@ -736,7 +736,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   api.fail("attempt", json({ error: "temporary_outage" }, 503));
   await press(app.node, "Check again");
   await vi.waitFor(() =>
-    expect(app.node.textContent).toContain("Your result is still unavailable"),
+    expect(app.node.textContent).toContain("Couldn't check right now."),
   );
   expect(app.node.textContent).toContain("Great work!");
   expect(app.action()).not.toBeNull();
@@ -744,7 +744,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   await press(app.node, "Check again");
   await vi.waitFor(() =>
     expect(app.node.textContent).not.toContain(
-      "Your result is still unavailable",
+      "Couldn't check right now.",
     ),
   );
   expect(app.node.textContent).toContain("Great work!");
@@ -876,7 +876,7 @@ for (const status of [401, 403])
       app = karaoke(api);
     await app.result();
     expect(app.node.textContent).toContain("Great work!");
-    expect(app.node.textContent).toContain("Publication status: pending.");
+    expect(app.node.textContent).toContain("Your result is saved but not published yet.");
     const oldAction = app.action();
     expect(oldAction).not.toBeNull();
     const queued = holdNextTicketPreflight();

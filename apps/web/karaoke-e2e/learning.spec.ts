@@ -86,7 +86,7 @@ async function openPublishedKaraoke(page: Page) {
   expect(postId).toMatch(/^0x[0-9a-f]{64}$/i);
   if (new URL(page.url()).hash !== `#song-${postId}`) {
     if (new URL(page.url()).hash && new URL(page.url()).hash !== "#/")
-      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("link", { name: "For You", exact: true }).click();
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
     const feed = await (await page.request.get("/api/feed")).json();
@@ -118,7 +118,10 @@ async function openLearningSettings(page: Page) {
   const document = await documentOwner(page);
   const rawSearch = await rawFragmentContext(page);
   expect(new URL(page.url()).search).toBe(rawSearch);
-  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  if ((page.viewportSize()?.width ?? 1280) < 768)
+    await page.getByRole("button", { name: "Profile", exact: true }).first().click();
+  else
+    await page.getByRole("link", { name: "Profile", exact: true }).click();
   expect(new URL(page.url()).search).toBe(rawSearch);
   expect(await documentOwner(page)).toBe(document);
   expect(new URL(page.url()).search).toMatch(/[?&]filter=a%20b(?:&|$)/);
@@ -207,7 +210,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
   await capture("loading");
   releaseSong();
   await expect(
-    page.getByRole("button", { name: "Start karaoke" }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   await capture("ready");
   const records = async () =>
@@ -218,7 +221,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
     }[];
   for (let run = 1; run <= 2; run++) {
     const activityDocument = await documentOwner(page);
-    await page.getByRole("button", { name: "Start karaoke" }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.locator(".karaoke-stage-rating")).toBeVisible({
       timeout: 25000,
@@ -241,12 +244,49 @@ test("one enrollment sponsors repeated terminal publications and history export"
         name: /^(Save your score|Publish score|Save result)$/,
       }),
     ).toHaveCount(0);
+    // Results publication (workspace_owner answer, December 3): plain words,
+    // "Check again" only while the status is unresolved, and no panel without
+    // a publication record. The local operator publishes on its own tick, so
+    // right after the take the record may not exist yet, may be pending, may
+    // be on chain awaiting confirmation, or may already be published. Each sample is read in one pass so a status
+    // that changes between reads cannot pass half-checked.
+    const publicationShown = () =>
+      results.evaluate((region) => {
+        const panel = region.querySelector("[data-karaoke-publication]");
+        if (!panel) return "none";
+        const state = panel.getAttribute("data-karaoke-publication");
+        const words = panel.querySelector('[role="status"]')?.textContent;
+        const check = [...panel.querySelectorAll("button")].some(
+          (button) =>
+            button.textContent?.trim() === "Check again" && !button.disabled,
+        );
+        if (
+          state === "pending" &&
+          words === "Your result is saved but not published yet." &&
+          check
+        )
+          return "pending";
+        if (
+          state === "confirming" &&
+          words === "Publication is awaiting confirmation." &&
+          check
+        )
+          return "confirming";
+        if (state === "published" && words === "Your result is published." && !check)
+          return "published";
+        return `inconsistent: ${state} / ${words} / ${check}`;
+      });
+    let shown = "";
+    await expect
+      .poll(async () => (shown = await publicationShown()))
+      .toMatch(/^(none|pending|confirming|published)$/);
+    test.info().annotations.push({
+      type: "publication panel",
+      description: `take ${run}: ${shown}`,
+    });
     await expect(
-      results.getByRole("button", { name: "Check again", exact: true }),
-    ).toBeEnabled();
-    await expect(
-      results.getByRole("heading", { name: "Result publication", exact: true }),
-    ).toBeVisible();
+      results.getByText(/Publication status|Result publication/),
+    ).toHaveCount(0);
     if (run === 1) await capture("completion");
     await expect(
       page.getByRole("button", { name: "Sing again", exact: true }),
@@ -299,7 +339,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
       await assertLearnerSession(page);
       await openPublishedKaraoke(page);
       await expect(
-        page.getByRole("button", { name: "Start karaoke" }),
+        page.getByRole("button", { name: "Start", exact: true }),
       ).toBeVisible();
       await expect(page.getByRole("region", { name: "Results" })).toHaveCount(
         0,
@@ -428,7 +468,7 @@ test("persistent missing feedback stops after one automatic recovery and can ret
   await page.goto("/?learner=7");
   await connectLearner(page, 7);
   await openPublishedKaraoke(page);
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect
     .poll(() =>
@@ -451,15 +491,11 @@ test("persistent missing feedback stops after one automatic recovery and can ret
     .toBe(2);
   await page.waitForTimeout(500);
   await page.clock.fastForward(11000);
-  await expect(page.getByRole("alert").locator("p")).toHaveText(
-    "Live scoring isn't responding. Playback stopped. Press Start karaoke to try again.",
-    { timeout: 35000 },
-  );
+  await expect(page.getByRole("alert")).toHaveText("Scoring stopped", {
+    timeout: 35000,
+  });
   await expect(
-    page.getByRole("alert").getByRole("button", {
-      name: "Check status",
-      exact: true,
-    }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeVisible();
   expect(
     await page
@@ -494,7 +530,7 @@ test("persistent missing feedback stops after one automatic recovery and can ret
     latest: null,
   };
   suppressFeedback = false;
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Try again" }).click();
   await expect
     .poll(
       async () =>
@@ -591,7 +627,7 @@ test("missing feedback recovers automatically on the same ticket and provider st
   await page.goto("/?learner=5");
   await connectLearner(page, 5);
   await openPublishedKaraoke(page);
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect.poll(() => connections, { timeout: 20000 }).toBe(2);
   await expect(page.locator(".karaoke-stage-rating")).toBeVisible({
@@ -682,20 +718,13 @@ test("a rejected ready cursor leaves a visible retry instead of a permanent star
   await page.goto("/?learner=6");
   await connectLearner(page, 6);
   await openPublishedKaraoke(page);
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page.getByRole("alert").locator("p")).toHaveText(
-    "Scoring could not connect. Try starting your take again.",
-    { timeout: 20000 },
-  );
+  await expect(page.getByRole("alert")).toHaveText("Couldn't connect scoring", {
+    timeout: 20000,
+  });
   await expect(
-    page.getByRole("alert").getByRole("button", {
-      name: "Check status",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Start karaoke" }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeEnabled();
   await expect(page.getByRole("button", { name: "Start singing" })).toHaveCount(
     0,
@@ -774,7 +803,7 @@ test("reload with delayed audio metadata preserves position and shows fresh late
   await connectLearner(page, 8);
   await openPublishedKaraoke(page);
   await page
-    .getByRole("button", { name: "Start karaoke", exact: true })
+    .getByRole("button", { name: "Start", exact: true })
     .click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect.poll(() => feedbackCount, { timeout: 30000 }).toBeGreaterThan(2);
@@ -803,7 +832,7 @@ test("reload with delayed audio metadata preserves position and shows fresh late
     await assertLearnerSession(page);
     await expect(page).toHaveURL(/[?&]sing=/);
     await page
-      .getByRole("button", { name: "Start karaoke", exact: true })
+      .getByRole("button", { name: "Start", exact: true })
       .click();
     await expect.poll(() => restored, { timeout: 10000 }).toBe(true);
     expect(

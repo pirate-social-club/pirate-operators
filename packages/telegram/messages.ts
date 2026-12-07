@@ -17,7 +17,13 @@ export type TelegramNativeMessage =
       editMessageId?: number;
       promptKey?: string;
     }
-  | { kind: "voice"; audio: TelegramPublicAudio; promptKey?: string }
+  | {
+      kind: "voice";
+      audio: TelegramPublicAudio;
+      caption?: string;
+      forceReply?: boolean;
+      promptKey?: string;
+    }
   | { kind: "song"; audio: TelegramPublicAudio; title: string }
   | {
       kind: "document";

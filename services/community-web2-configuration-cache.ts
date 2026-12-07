@@ -1,7 +1,7 @@
 import type { PublicClient } from "viem";
 import { canonical, insist } from "../packages/community/common.ts";
 import { ensureCommunityIdentity } from "../packages/community/accounts.ts";
-import type { IpfsTransport } from "../packages/community/ipfs.ts";
+import type { IpfsTransport, PublicIpfsCache } from "../packages/community/ipfs.ts";
 import type { Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
 import {
   readWeb2Community,
@@ -18,6 +18,7 @@ export async function readAndCacheWeb2Configuration(input: {
   profile: Web2DirectoryProfile;
   policy: Web2EligibilityPolicy;
   transport?: IpfsTransport;
+  cache?: PublicIpfsCache;
   origin: string;
 }) {
   const origin = input.origin;
@@ -26,6 +27,7 @@ export async function readAndCacheWeb2Configuration(input: {
     input.profile,
     input.policy,
     input.transport,
+    input.cache,
   );
   insist(
     read.eligibility.status === "available",

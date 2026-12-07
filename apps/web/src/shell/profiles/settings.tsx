@@ -1,8 +1,19 @@
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Avatar, Button, Card, CardContent, Type } from "../../design-system.ts";
+import {
+  Avatar,
+  Button,
+  IconArrowLeft,
+  IconButton,
+  IconCaretRight,
+  Type,
+} from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 const publicHref = (id: string) => "/#profile-" + id;
-/** Exact AccountPage frame/action lifecycle @ c7; services are actual host ports. */
+
+const settingsRowClass =
+  "flex min-h-14 w-full items-center justify-between gap-3 py-3 text-start text-base leading-6 text-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50";
+
+/** Flat settings list matching Paper EHX-0 with only backed host actions. */
 export function CommunityAccountSettings(
   props: CommunityAccountProps & { profile?: boolean },
 ) {
@@ -57,25 +68,47 @@ export function CommunityAccountSettings(
   };
   return (
     <main
-      class="mx-auto flex w-full max-w-2xl flex-col gap-5 px-4 py-8"
+      class="mx-auto flex w-full max-w-[640px] flex-col pb-24 md:pb-12 md:pt-4"
       data-route-path={props.profile ? "/me" : "/settings"}
     >
-      <Type as="h1" variant="h1">
-        {props.profile ? "Profile" : "Settings"}
-      </Type>
-      <Card>
-        <CardContent class="flex flex-col gap-4 p-5">
-          <Show
-            when={owner()}
-            fallback={
-              <>
-                <Type>
-                  {props.integration.state().view.kind === "anonymous"
-                    ? "Sign in to manage your profiles."
-                    : props.integration.state().view.kind === "unavailable"
-                      ? "Your account could not be checked."
-                      : "Checking your account…"}
-                </Type>
+      <Show
+        when={!props.profile}
+        fallback={
+          <header class="px-5 pb-4 pt-6">
+            <Type as="h1" variant="h1">
+              Profile
+            </Type>
+          </header>
+        }
+      >
+        <header class="flex h-14 items-center justify-between px-4">
+          <IconButton
+            aria-label="Back"
+            variant="ghost"
+            onClick={() => props.navigate("/#/account")}
+          >
+            <IconArrowLeft class="size-5 rtl:rotate-180" />
+          </IconButton>
+          <Type as="h1" variant="h3">
+            Settings
+          </Type>
+          <span aria-hidden="true" class="size-10 shrink-0" />
+        </header>
+      </Show>
+
+      <div class="flex flex-col px-5">
+        <Show
+          when={owner()}
+          fallback={
+            <div class="flex flex-col gap-4 py-4">
+              <Type class="text-muted-foreground">
+                {props.integration.state().view.kind === "anonymous"
+                  ? "Sign in to manage your profile."
+                  : props.integration.state().view.kind === "unavailable"
+                    ? "Your account could not be checked."
+                    : "Checking your account…"}
+              </Type>
+              <div class="flex flex-wrap items-center gap-3">
                 <Show
                   when={
                     props.integration.state().view.kind === "anonymous" &&
@@ -83,7 +116,6 @@ export function CommunityAccountSettings(
                   }
                 >
                   <Button
-                    class="self-start"
                     disabled={pending()}
                     onClick={() =>
                       void run(props.signIn, "Sign in could not be completed.")
@@ -96,7 +128,6 @@ export function CommunityAccountSettings(
                   when={props.integration.state().view.kind === "unavailable"}
                 >
                   <Button
-                    class="self-start"
                     variant="outline"
                     onClick={() => void props.integration.controller()?.load()}
                   >
@@ -110,7 +141,6 @@ export function CommunityAccountSettings(
                   }
                 >
                   <Button
-                    class="self-start"
                     variant="ghost"
                     disabled={pending()}
                     onClick={() =>
@@ -126,54 +156,84 @@ export function CommunityAccountSettings(
                       : "Sign out"}
                   </Button>
                 </Show>
-              </>
-            }
-          >
+              </div>
+              <Show when={error()}>
+                <Type role="alert" class="text-destructive-text">
+                  {error()}
+                </Type>
+              </Show>
+            </div>
+          }
+        >
+          {(value) => (
+            <div class="flex items-center gap-3 pb-4 pt-2">
+              <Avatar
+                fallback={value().profile.displayName ?? "Profile"}
+                src={value().profile.avatarRef ?? undefined}
+                fallbackSeed={value().profile.displayName ?? "Profile"}
+              />
+              <div class="min-w-0">
+                <Type as="p" variant="body-strong" class="truncate">
+                  {value().profile.displayName ?? "Profile"}
+                </Type>
+              </div>
+            </div>
+          )}
+        </Show>
+
+        <div
+          data-settings-list
+          class="flex flex-col divide-y divide-border-soft border-t border-border-soft"
+        >
+          <Show when={owner()}>
             {(value) => (
               <>
-                <div class="flex items-center gap-3">
-                  <Avatar
-                    fallback={value().profile.displayName ?? "Profile"}
-                    src={value().profile.avatarRef ?? undefined}
-                    fallbackSeed={value().profile.displayName ?? "Profile"}
+                <button
+                  type="button"
+                  class={settingsRowClass}
+                  onClick={() =>
+                    props.navigate(publicHref(value().profile.authorId))
+                  }
+                >
+                  <span>View profile</span>
+                  <IconCaretRight
+                    aria-hidden="true"
+                    class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                   />
-                  <div class="min-w-0">
-                    <Type as="p" variant="body-strong">
-                      {value().profile.displayName ?? "Profile"}
-                    </Type>
-                  </div>
-                </div>
-                <div class="flex flex-wrap gap-2">
-                  <Button
-                    variant="outline"
-                    onClick={() =>
-                      props.navigate(publicHref(value().profile.authorId))
-                    }
+                </button>
+                <Show when={props.walletAvailable}>
+                  <button
+                    type="button"
+                    class={settingsRowClass}
+                    onClick={() => props.navigate("/wallet")}
                   >
-                    View profile
-                  </Button>
-                  <Show when={props.walletAvailable}>
-                    <Button
-                      variant="outline"
-                      onClick={() => props.navigate("/wallet")}
-                    >
-                      Wallet
-                    </Button>
-                  </Show>
-                  <Show when={props.canChooseName}>
-                    <Button
-                      variant="outline"
-                      onClick={() => props.chooseName?.()}
-                    >
-                      Choose your name
-                    </Button>
-                  </Show>
-                  {props.services?.telegram?.()}
-                </div>
+                    <span>Wallet</span>
+                    <IconCaretRight
+                      aria-hidden="true"
+                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
+                    />
+                  </button>
+                </Show>
+                <Show when={props.canChooseName}>
+                  <button
+                    type="button"
+                    class={settingsRowClass}
+                    onClick={() => props.chooseName?.()}
+                  >
+                    <span>Choose your name</span>
+                    <IconCaretRight
+                      aria-hidden="true"
+                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
+                    />
+                  </button>
+                </Show>
+                <Show when={props.services?.telegram}>
+                  <div class="py-3">{props.services?.telegram?.()}</div>
+                </Show>
                 <Show when={props.services?.privateHistory}>
-                  <Button
-                    class="self-start"
-                    variant="outline"
+                  <button
+                    type="button"
+                    class={settingsRowClass}
                     disabled={pending()}
                     onClick={() =>
                       void run(
@@ -183,72 +243,91 @@ export function CommunityAccountSettings(
                       )
                     }
                   >
-                    Download private history
-                  </Button>
+                    <span>Download private history</span>
+                  </button>
                 </Show>
-                {props.services?.publicResults?.()}
-                <Button
-                  class="self-start"
-                  variant="ghost"
-                  disabled={pending()}
-                  onClick={() =>
-                    void run(
-                      props.logout,
-                      "Sign out failed. Please try again.",
-                      "sign-out",
-                    )
-                  }
-                >
-                  {pending() && pendingAction() === "sign-out"
-                    ? "Signing out…"
-                    : "Sign out"}
-                </Button>
+                <Show when={props.services?.publicResults}>
+                  <div class="py-3">{props.services?.publicResults?.()}</div>
+                </Show>
+                <Show when={props.services?.recordings}>
+                  <div class="py-3">{props.services?.recordings?.()}</div>
+                </Show>
               </>
             )}
           </Show>
 
-          <Show when={error()}>
-            <Type role="alert">{error()}</Type>
-          </Show>
-        </CardContent>
-      </Card>
-      <Show when={owner() && props.services?.recordings}>
-        <Card>
-          <CardContent class="p-5">
-            {props.services?.recordings?.()}
-          </CardContent>
-        </Card>
-      </Show>
-      <Card>
-        <CardContent class="flex flex-col gap-2 p-5">
-          <Type as="h2" variant="h3">
-            Community documents
-          </Type>
           <nav
             aria-label="Community documents"
-            class="flex flex-col items-start gap-2 py-1 text-sm text-muted-foreground"
+            class="flex flex-col divide-y divide-border-soft"
           >
-            <a href="/terms" target="_blank" rel="noopener">
+            <a
+              class={settingsRowClass}
+              href="/terms"
+              target="_blank"
+              rel="noopener"
+            >
               Terms
             </a>
-            <a href="/privacy" target="_blank" rel="noopener">
+            <a
+              class={settingsRowClass}
+              href="/privacy"
+              target="_blank"
+              rel="noopener"
+            >
               Privacy
             </a>
             <Show when={props.learningPolicy}>
               {(policy) => (
                 <>
-                  <a href={policy().termsUrl} target="_blank" rel="noopener">
+                  <a
+                    class={settingsRowClass}
+                    href={policy().termsUrl}
+                    target="_blank"
+                    rel="noopener"
+                  >
                     Learning terms
                   </a>
-                  <a href={policy().privacyUrl} target="_blank" rel="noopener">
+                  <a
+                    class={settingsRowClass}
+                    href={policy().privacyUrl}
+                    target="_blank"
+                    rel="noopener"
+                  >
                     Learning privacy
                   </a>
                 </>
               )}
             </Show>
           </nav>
-        </CardContent>
-      </Card>
+
+          <Show when={owner()}>
+            <button
+              type="button"
+              class={settingsRowClass}
+              disabled={pending()}
+              onClick={() =>
+                void run(
+                  props.logout,
+                  "Sign out failed. Please try again.",
+                  "sign-out",
+                )
+              }
+            >
+              <span>
+                {pending() && pendingAction() === "sign-out"
+                  ? "Signing out…"
+                  : "Sign out"}
+              </span>
+            </button>
+          </Show>
+        </div>
+
+        <Show when={owner() && error()}>
+          <Type role="alert" class="pt-3 text-destructive-text">
+            {error()}
+          </Type>
+        </Show>
+      </div>
     </main>
   );
 }

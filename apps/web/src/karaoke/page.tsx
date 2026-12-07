@@ -8,7 +8,7 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import {
   karaokeStageLinesOf,
   type KaraokeTimedLine,
@@ -19,7 +19,6 @@ import type {
   KaraokeLineFeedback as LineFeedback,
 } from "../api-contract.ts";
 import { useKaraokeCapture } from "./use-karaoke-capture.ts";
-import { Button } from "../design-system.ts";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { deriveKaraokeFeedback } from "./scoring-feedback.ts";
 import { ScoringResponseWatch } from "./scoring-response-watch.ts";
@@ -108,7 +107,7 @@ export function KaraokePage(props: KaraokePageProps) {
         <ActivityStatusShell
           title="Sign in to sing"
           description="This song is available to everyone, but recording a scored take requires an account."
-          exitIcon="back"
+          exitIcon="close"
           exitLabel="Back"
           onExit={props.onExit}
           asMain
@@ -164,6 +163,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     [finished, setFinished] = createSignal<Finished | null>(null),
     [notice, setNotice] = createSignal<string | null>(null),
     [startError, setStartError] = createSignal<string | null>(null),
+    [resultPhase, setResultPhase] = createSignal<"checking" | "unavailable" | null>(null),
+    [resultError, setResultError] = createSignal<string | null>(null),
     [startPhase, setStartPhase] = createSignal<"idle" | "checking" | "unknown">("idle"),
     [restoredRatingKey, setRestoredRatingKey] = createSignal<string | null>(
       null,
@@ -178,6 +179,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       elapsedMs: number;
       at: number;
     } | null>(null);
+  // A prop expression is re-read on every clock tick; mapping the song there
+  // rebuilt every word span twenty times a second. Map it once per song.
+  const stageLines = createMemo(() => karaokeStageLinesOf(song()?.lines ?? []));
   const bought = new Set<string>();
   let attemptStart: unknown = null,
     playback: HTMLAudioElement | null = null,
@@ -260,6 +264,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setFeedback(null);
     setResume(null);
     setNotice(null);
+    setResultError(null);
+    setResultPhase(null);
     setStartError(message ?? null);
   }
   async function recoverUnknownStart() {
@@ -288,7 +294,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     }
     if (!isCurrentOwner()) return;
     if (last !== "error" && last.state === "none") {
-      returnToStart("Karaoke didn't start. Try again.");
+      returnToStart("Karaoke didn't start");
       return;
     }
     setStartPhase("unknown");
@@ -308,6 +314,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   function apply(view: AttemptView) {
     if (!isCurrentOwner()) return;
     if (view.state === "open") {
+      setResultError(null);
       setTake({
         ticketId: view.ticket.body.ticketId,
         socketUrl: view.socketUrl,
@@ -318,6 +325,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       if (view.elapsedMs !== null)
         setResume({ elapsedMs: view.elapsedMs, at: performance.now() });
     } else if (view.state === "finished") {
+      setResultError(null);
+      setResultPhase(null);
       setResume(null);
       setStarting(false);
       setTake(null);
@@ -338,6 +347,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setLoaded(false);
     setNotice(null);
     setStartError(null);
+    setResultError(null);
+    setResultPhase(null);
     setStartPhase("idle");
     try {
       const loaded = await port.song();
@@ -415,7 +426,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           }
         } else
           stopFailedScoring(
-            "The scoring connection stopped. Press Start karaoke to try again.",
+            "Scoring stopped",
           );
       }
     },
@@ -439,14 +450,14 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       )
         return null;
       return state.micError?.code === "permission_denied"
-        ? "Microphone access is blocked. Allow microphone access in your browser and try again."
+        ? "Microphone access is blocked"
         : state.micError?.code === "no_device"
-          ? "No microphone is available. Connect a microphone and try again."
+          ? "No microphone found"
           : state.micError
-            ? "Audio capture could not start. Refresh Karaoke and try again."
+            ? "Couldn't start audio capture"
             : state.error?.code === "karaoke_audio_closed"
-              ? "Audio stopped. Refresh Karaoke before starting another take."
-              : "Scoring could not connect. Try starting your take again.";
+              ? "Audio stopped"
+              : "Couldn't connect scoring";
     },
     (message) => {
       if (message) {
@@ -480,7 +491,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         }
       }
       stopFailedScoring(
-        "Live scoring isn't responding. Playback stopped. Press Start karaoke to try again.",
+        "Scoring stopped",
       );
     }
   }
@@ -589,6 +600,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   async function start(fromMs: number) {
     if (!isCurrentOwner() || starting()) return;
     setStartError(null);
+    setNotice(null);
+    setResultError(null);
+    setResultPhase(null);
     setPlayingOutro(false);
     finishing = undefined;
     cancelPlaybackPosition?.();
@@ -649,7 +663,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           if (!enrollment.active) {
             validateEnrollment(enrollment);
             if (!props.wallet)
-              throw new Error("Connect your MOSS account to continue Karaoke.");
+              throw new Error("Sign in to continue Karaoke.");
             const signature = await props.wallet.signConsent(enrollment);
             if (!isCurrentOwner()) return;
             const accepted = await post<{ state: string }>(
@@ -771,14 +785,13 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       if (!ticketId) return;
       cancelPlaybackPosition?.();
       await capture.controls.noteFinish(atMs);
+      if (isCurrentOwner()) setResultPhase("checking");
       const confirmed = await refreshUntil(
         (view) => view.state === "finished",
         ticketId,
       );
-      if (!confirmed && isCurrentOwner())
-        setNotice(
-          "Your take ended, but its result has not been confirmed. Check the same take again.",
-        );
+      if (!isCurrentOwner()) return;
+      setResultPhase(confirmed ? null : "unavailable");
     })());
   }
   async function downloadHistory(ticketId: string) {
@@ -811,21 +824,26 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             ? value.result.body.ticketId
             : null;
       if (expected && actual !== expected) {
-        setNotice(
-          "This take's result is still unavailable. Your saved take has not been replaced.",
-        );
+        if (finished()) setResultError("Couldn't check right now.");
+        else setResultPhase("unavailable");
         return;
       }
       apply(value);
       setStartPhase("idle");
-      setNotice(null);
+      if (value.state === "finished") {
+        setResultPhase(null);
+        setResultError(null);
+        setNotice(null);
+      } else if (!finished() && resultPhase() !== null) {
+        setResultPhase("unavailable");
+      } else {
+        setResultError(null);
+      }
     } catch (error) {
       if (isCurrentOwner()) {
         if (isLearningAuthorityLoss(error)) loseAuthority(error);
-        else
-          setNotice(
-            "Your result is still unavailable. Check the same take again.",
-          );
+        else if (finished()) setResultError("Couldn't check right now.");
+        else setResultPhase("unavailable");
       }
     }
   }
@@ -836,7 +854,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         <ActivityStatusShell
           title="Sign in to sing"
           description={authMessage()}
-          exitIcon="back"
+          exitIcon="close"
           exitLabel="Back"
           onExit={props.onExit}
           asMain
@@ -854,7 +872,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             <ActivityStatusShell
               title="Loading karaoke…"
               loading
-              exitIcon="back"
+              exitIcon="close"
               exitLabel="Back"
               onExit={props.onExit}
               asMain
@@ -867,11 +885,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             fallback={
               <ActivityStatusShell
                 title="Karaoke unavailable"
-                description={
-                  notice() ?? "Karaoke couldn't be loaded for this song."
-                }
                 tone="retryable"
-                exitIcon="back"
+                error
+                exitIcon="close"
                 exitLabel="Back"
                 onExit={props.onExit}
                 asMain
@@ -890,20 +906,21 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       when={startPhase() === "checking"}
                       fallback={
                         <ActivityStatusShell
-                          title="Couldn't start karaoke"
-                          description="Go back and try again in a minute."
-                          tone="blocked"
-                          exitIcon="back"
+                          title="Couldn't check if Karaoke started"
+                          tone="uncertain"
+                          error
+                          exitIcon="close"
                           exitLabel="Exit karaoke"
                           onExit={props.onExit}
-                          primaryAction={{ label: "Back", onClick: () => returnToStart() }}
+                          primaryAction={{ label: "Check again", onClick: () => void recoverUnknownStart() }}
+                          secondaryAction={{ label: "Back", onClick: () => returnToStart() }}
                         />
                       }
                     >
                       <ActivityStatusShell
                         title="Starting karaoke…"
                         loading
-                        exitIcon="back"
+                        exitIcon="close"
                         exitLabel="Exit karaoke"
                         onExit={props.onExit}
                       />
@@ -916,28 +933,35 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   rewardSlot={
                     <>
                       <KaraokeCompletionStatus
-                        state={finished()?.record.publication?.state ?? null}
+                        publication={finished()?.record.publication ?? null}
+                        error={finished() ? resultError() : null}
                         onCheck={() => void checkResult()}
                       />
                       {props.rewardSlot}
                     </>
                   }
                   instrumentalAudioUrl={port.playbackUrl()}
-                  lines={karaokeStageLinesOf(timed().lines)}
+                  lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
                   singingStatus={singingStatus()}
                   summary={finished()?.result.presentation ?? null}
                   startError={startError() ?? undefined}
-                  statusSlot={notice() && song() && startPhase() === "idle" && (take() || finished()) ? (
-                    <div role="alert" class="rounded-lg bg-card p-4 text-center">
-                      <p>{notice()}</p>
-                      <Show when={song() && !starting()}>
-                        <Button variant="secondary" onClick={() => void checkResult()}>
-                          Check status
-                        </Button>
-                      </Show>
-                    </div>
-                  ) : undefined}
+                  centeredStatus={
+                    resultPhase() === "checking"
+                      ? { title: "Checking your result…", loading: true }
+                      : resultPhase() === "unavailable"
+                        ? { title: "Couldn't get your result", tone: "retryable", error: true }
+                        : notice() && !finished() && take()
+                          ? { title: notice()!, tone: "retryable", error: true }
+                          : undefined
+                  }
+                  centeredStatusAction={
+                    resultPhase() === "unavailable"
+                      ? { label: "Check again", onClick: () => void checkResult() }
+                      : notice() && !finished() && take()
+                        ? { label: "Try again", armsPlayback: true }
+                        : undefined
+                  }
                   bestCombo={
                     finished()?.result.presentation?.bestCombo ??
                     currentFeedback().bestCombo

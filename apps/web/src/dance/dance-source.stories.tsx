@@ -128,7 +128,24 @@ export const UnknownSubmission = {
   },
 };
 export const PermissionRefused = { render: render("permission") };
+export const NoCamera = { render: render("no_camera") };
+export const CameraBusy = { render: render("camera_busy") };
 export const AlreadyWaiting = { render: render("pending") };
+export const SubmittedReview = { render: render("submitted_review") };
+export const PassedVerdict = {
+  render: render("passed_verdict"),
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    (await button(root, "Open Dance 1 · 8.013 s")).click();
+    for (let n = 0; n < 300; n++) {
+      const pill = root.querySelector("[data-dance-verdict-pill]");
+      if (pill && pill.textContent?.includes("Passed")) return;
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+    }
+    throw new globalThis.Error("Expected Passed verdict bar on selected dance");
+  },
+};
 export const OwnerCannotRecord = { render: render("owner") };
 export const SlowProcessing = { render: render("slow") };
 export const OfflineThenReconnect = { render: render("offline") };

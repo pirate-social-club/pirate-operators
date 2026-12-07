@@ -11,6 +11,13 @@ import {
   type Web2CommunityConfig,
 } from "../community/web2-config-manifest.ts";
 import {
+  enrollmentDocument,
+  parseEnrollment,
+  signature,
+} from "../community/hosted-enrollment.ts";
+import type { Web2InstallationPlanCommitment } from "../community/web2-installation-commitment.ts";
+import type { Web2InstallationReadbackBinding } from "../community/web2-installation-readback.ts";
+import {
   isWeb2Deployment,
   validateCommunityDeploymentProfile,
   type Web2CommunityDeploymentProfile,
@@ -39,6 +46,14 @@ export interface LinuxWeb2Draft {
   deployment: Web2CommunityDeploymentProfile;
   enrollment: HostedEnrollmentStatus;
   configuration: Web2CommunityConfig;
+  /** Controller-authorized enrollment evidence for pre-registration installation.
+   * Carries the full enrollment document and the controller's signature over its
+   * typed data. Absent on the original chain-first flow; required when no
+   * registration operation is consumed yet. Never grants authority by itself. */
+  authorization?: {
+    enrollment: unknown;
+    controllerSignature: Hex;
+  };
 }
 export interface LinuxWeb2PlanSelection {
   planId: string;
@@ -46,13 +61,16 @@ export interface LinuxWeb2PlanSelection {
 }
 export interface LinuxWeb2PlanSummary extends LinuxWeb2PlanSelection {
   installationId: string;
+  binding: Web2InstallationReadbackBinding;
   summary: {
     communityId: Hex;
     origin: string;
     name: string;
     controller: string;
     publisher: string;
-    registrationTransaction: Hex;
+    /** Null while installation precedes registration; exact registration
+     * transaction hash once the original operation is consumed. */
+    registrationTransaction: Hex | null;
     verifiedListing: false;
     namesEnabled: false;
     learningEnabled: false;
@@ -65,9 +83,35 @@ export interface LinuxWeb2Observation extends LinuxWeb2PlanSelection {
   /** An unavailable observation is not a license to recreate resources. */
   reason?: string;
 }
+export interface LinuxWeb2Successor {
+  policyDigest: string;
+  binding: Web2InstallationReadbackBinding;
+}
+export interface LinuxWeb2Reselection extends LinuxWeb2Successor {
+  previousPlanDigest: string;
+  previousGeneration: number;
+  registrationTransaction: Hex;
+}
 export interface LinuxWeb2Installation {
-  prepare(value: unknown): Promise<LinuxWeb2PlanSummary>;
+  /** Only the bootstrap owner can inspect the unbound target after retirement. */
+  checkReselection?(
+    draft: LinuxWeb2Draft,
+    prior: LinuxWeb2PlanSummary,
+    commitment: Web2InstallationPlanCommitment,
+  ): Promise<LinuxWeb2Successor>;
+  /** Validate approval against the exact signed host plan before the Wizard retains it. */
+  checkRegisteredApproval?(selection: LinuxWeb2PlanSelection, commitment: Web2InstallationPlanCommitment): Promise<void>;
+  prepare(value: unknown, reselection?: LinuxWeb2Reselection): Promise<LinuxWeb2PlanSummary>;
   apply(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
+  /** Read-only check before a new managed grant attach on an already-installed
+   * community: verifies enough host admission remains to restart and verify. */
+  checkPublishingActivation?(selection: LinuxWeb2PlanSelection): Promise<void>;
+  /** Restart a running installed service so it loads a newly written publishing
+   * activation and verify /api/capabilities over the local HTTPS ingress. */
+  activatePublishing?(
+    selection: LinuxWeb2PlanSelection,
+    activationDigest: string,
+  ): Promise<LinuxWeb2Observation>;
   status(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
   close(): Promise<void>;
 }
@@ -146,14 +190,16 @@ export function hostedEnrollmentStatusFrom(
 /** Closed owned values, before any await. This decoder grants no authority. */
 export function linuxWeb2DraftFrom(value: unknown): LinuxWeb2Draft {
   const row = object(structuredClone(value));
-  exact(row, [
+  const keys = [
     "schema",
     "name",
     "origin",
     "deployment",
     "enrollment",
     "configuration",
-  ]);
+  ];
+  if (Object.hasOwn(row, "authorization")) keys.push("authorization");
+  exact(row, keys);
   insist(
     row.schema === "pirate.linux-web2-draft/1",
     "explicit_web2_installation_required",
@@ -184,16 +230,20 @@ export function linuxWeb2DraftFrom(value: unknown): LinuxWeb2Draft {
       "0x0000000000000000000000000000000000000000",
     "first_song_learning_disabled",
   );
-  const original = enrollment.operations.find(
-    (op) => op.kind === "registration",
-  );
-  insist(
-    original &&
-      original.state === "consumed" &&
-      original.transactionHash &&
-      original.receipt !== null,
-    "registration_not_confirmed",
-  );
+  let authorization: LinuxWeb2Draft["authorization"];
+  if (Object.hasOwn(row, "authorization")) {
+    const proof = object(row.authorization);
+    exact(proof, ["enrollment", "controllerSignature"]);
+    const document = parseEnrollment(proof.enrollment);
+    insist(
+      document.id === enrollment.enrollmentId,
+      "enrollment_deployment_changed",
+    );
+    authorization = {
+      enrollment: enrollmentDocument(document),
+      controllerSignature: signature(proof.controllerSignature),
+    };
+  }
   return {
     schema: row.schema,
     name,
@@ -201,5 +251,6 @@ export function linuxWeb2DraftFrom(value: unknown): LinuxWeb2Draft {
     deployment,
     enrollment,
     configuration,
+    ...(authorization ? { authorization } : {}),
   };
 }

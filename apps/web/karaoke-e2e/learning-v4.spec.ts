@@ -85,7 +85,7 @@ async function openPublishedKaraoke(page: Page) {
   expect(postId).toMatch(/^0x[0-9a-f]{64}$/i);
   if (new URL(page.url()).hash !== `#song-${postId}`) {
     if (new URL(page.url()).hash && new URL(page.url()).hash !== "#/")
-      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("link", { name: "For You", exact: true }).click();
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
     const feed = await (await page.request.get("/api/feed")).json();
@@ -185,7 +185,7 @@ test("a V4 take starts with no signature request and no policy link on the exerc
   // One sign-in, which is also the permission.
   expect(signatures).toEqual(["SignIn"]);
   await openPublishedKaraoke(page);
-  await expect(page.getByRole("button", { name: "Start karaoke" })).toBeVisible(
+  await expect(page.getByRole("button", { name: "Start", exact: true })).toBeVisible(
     { timeout: 30000 },
   );
   const surface = page.locator(".live-karaoke-overlay");
@@ -195,7 +195,7 @@ test("a V4 take starts with no signature request and no policy link on the exerc
     page.getByRole("navigation", { name: "Karaoke policies" }),
   ).toHaveCount(0);
   await expect(surface.getByRole("link")).toHaveCount(0);
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.locator(".karaoke-stage-rating")).toBeVisible({
     timeout: 30000,

@@ -5,6 +5,7 @@ import { Match, Show, Switch, createMemo } from "solid-js";
 import {
   Button,
   Card,
+  FormNote,
   IconButton,
   IconCheckCircle,
   IconClock,
@@ -57,6 +58,9 @@ export interface PostedSongProps {
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
   readonly onRetry: (submissionId: string) => void;
+  readonly onResume?: (submissionId: string) => void;
+  readonly resuming?: boolean;
+  readonly resumeError?: string | null;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -98,6 +102,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       : "A moderator will check this song.";
   };
 
+  const reconcilingDetail = () => {
+    const current = view();
+    return current.status === "reconciling" &&
+      current.reasonCode === "catalog_pending"
+      ? "Catalog confirmation is still pending. You can leave this page or check status now."
+      : "A publishing step has not confirmed yet. You can leave this page or check status now.";
+  };
+
   const header = () => (
     <header
       class={
@@ -131,14 +143,16 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     detail: string,
     tone: "status" | "alert",
   ) => (
-    <div class="flex flex-col items-center gap-3 text-center" role={tone}>
+    <div class="flex flex-col items-center gap-4 text-center" role={tone}>
       {icon}
-      <Type as="h3" variant="h3">
-        {heading}
-      </Type>
-      <Type class="text-muted-foreground" variant="caption">
-        {detail}
-      </Type>
+      <div class="flex flex-col items-center gap-1">
+        <Type as="h3" variant="h3">
+          {heading}
+        </Type>
+        <Type class="text-muted-foreground" variant="body">
+          {detail}
+        </Type>
+      </div>
     </div>
   );
 
@@ -161,7 +175,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       <Switch>
         <Match when={view().status === "published"}>
           {state(
-            <IconCheckCircle aria-hidden="true" class="size-10 text-success" />,
+            <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
             "Published",
             title(),
             "status",
@@ -171,7 +185,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           {state(
             <IconWarningCircle
               aria-hidden="true"
-              class="size-10 text-destructive-text"
+              class="size-14 text-destructive-text"
             />,
             "Couldn't process this song",
             "Nothing was published.",
@@ -182,26 +196,77 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           {state(
             <IconClock
               aria-hidden="true"
-              class="size-10 text-muted-foreground"
+              class="size-14 text-muted-foreground"
             />,
             "Waiting for review",
             reviewDetail(),
             "status",
           )}
         </Match>
+        <Match
+          when={
+            view().status === "reconciling" &&
+            (view() as Extract<typeof view extends () => infer V ? V : never, { status: "reconciling" }>).resumable === true
+          }
+        >
+          <div
+            aria-busy="false"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
+            role="status"
+          >
+            <IconClock
+              aria-hidden="true"
+              class="size-14 text-muted-foreground"
+            />
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Waiting for confirmation
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                {reconcilingDetail()}
+              </Type>
+            </div>
+            <Show when={props.resumeError}>
+              {(message) => (
+                <div role="alert" class="mt-1">
+                  <FormNote tone="warning">{message()}</FormNote>
+                </div>
+              )}
+            </Show>
+          </div>
+        </Match>
+        <Match when={view().status === "reconciling"}>
+          <div
+            aria-busy="true"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
+            role="status"
+          >
+            <Spinner class="size-14 text-primary" decorative size="lg" />
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Confirming publication
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                Checking the community feed. You can leave this page.
+              </Type>
+            </div>
+          </div>
+        </Match>
         <Match when={true}>
           <div
             aria-busy="true"
-            class="flex flex-col items-center gap-3 text-center"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
             role="status"
           >
-            <Spinner class="size-10 text-primary" decorative size="lg" />
-            <Type as="h3" variant="h3">
-              Processing your song
-            </Type>
-            <Type class="text-muted-foreground" variant="caption">
-              You can leave this page.
-            </Type>
+            <Spinner class="size-14 text-primary" decorative size="lg" />
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Processing your song
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                You can leave this page.
+              </Type>
+            </div>
             <Show when={props.item.slow}>
               <Type class="text-muted-foreground" variant="caption">
                 Checking on this song is taking longer than usual. Still trying.
@@ -250,6 +315,25 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           type="button"
         >
           Try again
+        </Button>
+      );
+    }
+    if (
+      current.status === "reconciling" &&
+      current.resumable === true &&
+      props.onResume
+    ) {
+      return (
+        <Button
+          class={phone() ? "h-12 w-full" : "min-w-40"}
+          disabled={props.resuming === true || props.item.rerunning}
+          loading={props.resuming === true || props.item.rerunning}
+          onClick={() => props.onResume?.(props.item.submissionId)}
+          size="lg"
+          type="button"
+          variant="outline"
+        >
+          Check and resume
         </Button>
       );
     }

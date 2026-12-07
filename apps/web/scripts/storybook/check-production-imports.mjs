@@ -11,9 +11,11 @@ const codePattern = /\.[cm]?[jt]sx?$/u;
 // is explicit and traversed, rather than exempted by its filename.
 const supportPaths = [
   "src/study/studying-story-fixtures.ts",
+  "src/study/studying-mounted-story-fixtures.ts",
   "src/karaoke/story-fixtures.ts",
   "src/test-support/activity-frame-geometry.ts",
   "src/shell/community-shell-story-client.ts",
+  "src/telegram/guest-trial-fixtures.ts",
   "src/wallet/wallet-story-fixtures.ts",
   "src/wallet/reward-operator-story-fixtures.ts",
   "test/dance-story-fixtures.tsx",
@@ -21,6 +23,8 @@ const supportPaths = [
   "test/dance-async-resize-story-fixtures.tsx",
   "test/dance-source-fixtures.ts",
   "test/dance-command-storage.ts",
+  "test/profile-composition-inputs.tsx",
+  "test/shell-composition-inputs.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

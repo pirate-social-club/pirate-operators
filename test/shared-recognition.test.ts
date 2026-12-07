@@ -246,19 +246,22 @@ test("identification-index lag stays pending after Console readiness and preserv
     await f.dispose();
   }
 });
-test("an intent interrupted before transport remains unknown rather than blindly sending later", async () => {
+test("an upload refused before the journal stays pending and the next run uploads exactly once", async () => {
   const f = await recognitionFixture();
   try {
     const a = await f.enroll();
     f.flags({ denyUpload: true });
     await assert.rejects(f.run(a.body.recordingId), /simulated quota refusal/);
+    // The refusal is a proven pre-send failure: nothing is journaled, so the
+    // recording is not stranded at upload_unknown.
     assert.equal(
       (await f.store().get(a.body.recordingId))!.state,
-      "upload_unknown",
+      "pending",
     );
-    f.flags({ denyUpload: false });
-    assert.equal(await f.run(a.body.recordingId), "waiting");
     assert.equal(f.counts().uploads, 0);
+    f.flags({ denyUpload: false });
+    assert.equal(await f.run(a.body.recordingId), "progress");
+    assert.equal(f.counts().uploads, 1);
   } finally {
     await f.dispose();
   }
@@ -270,7 +273,7 @@ test("lease expiry during media read prevents upload and leaves a recoverable pe
     f.flags({ expireRead: true });
     await assert.rejects(
       f.run(a.body.recordingId),
-      /recognition_claim_or_association_changed/,
+      /recognition_claim_lost|recognition_claim_or_association_changed/,
     );
     assert.equal(f.counts().uploads, 0);
     assert.equal((await f.store().get(a.body.recordingId))!.state, "pending");

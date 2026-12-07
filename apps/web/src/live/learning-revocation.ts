@@ -29,7 +29,7 @@ export async function stopPublicEnrollment(ports: Ports): Promise<string> {
   for (const [index, grant] of initial.grants.entries()) {
     if (grant.revocationPending) continue;
     ports.status(
-      `Confirm stopping public enrollment ${index + 1} of ${initial.grants.length} in MOSS.`,
+      `Confirm stopping public enrollment ${index + 1} of ${initial.grants.length}.`,
     );
     const request = await ports.request(grant.target);
     if (

@@ -12,6 +12,7 @@ import { identifyMp3, type AcrCredentials } from "../moderation/acrcloud.ts";
 import {
   providerFetch,
   providerJson,
+  type ProviderDeadlineTimer,
   type ProviderResponse,
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
@@ -30,13 +31,14 @@ export interface VerificationOptions {
   }>;
   received(recording: Recording, receipt: ProviderResponse): Promise<void>;
   transport?: ProviderTransport;
+  timer?: ProviderDeadlineTimer;
 }
 /** Reads all retained candidates from the persisted provider response, independent
  * of the V1 summary parser that intentionally exposes only its first candidate. */
 export function catalogVerification(
   options: VerificationOptions,
 ): EnrollmentDependencies["verify"] {
-  return async (r, p, signal, beforeSend) => {
+  return async (r, p, signal, dispatch) => {
     const sample = await options.sample(p, signal);
     insist(
       sample.canonicalAudioSha256 === r.audio_sha256 &&
@@ -46,6 +48,10 @@ export function catalogVerification(
     );
     signal.throwIfAborted();
     let receipt: ProviderResponse | undefined;
+    // The dispatch checks (claim, quota, authorization and source) run after
+    // the request is signed; the journal follows them, and the provider
+    // deadline is armed after the journal, immediately before the transport
+    // call. Caller cancellation aborts the same send.
     await identifyMp3(
       sample.bytes,
       options.credentials,
@@ -53,16 +59,15 @@ export function catalogVerification(
         await options.received(r, value);
         receipt = value;
       },
+      options.transport ?? providerFetch,
+      undefined,
       {
-        async request(request) {
-          await beforeSend();
-          signal.throwIfAborted();
-          return (options.transport ?? providerFetch).request(
-            new Request(request, {
-              signal: AbortSignal.any([request.signal, signal]),
-            }),
-          );
-        },
+        signal,
+        timer: options.timer,
+        before: dispatch.before,
+        commit: dispatch.commit,
+        handoff: dispatch.handoff,
+        release: dispatch.release,
       },
     );
     insist(receipt, "recognition_verification_receipt_missing", 503);

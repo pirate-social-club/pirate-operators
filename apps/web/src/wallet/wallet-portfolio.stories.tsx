@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import {
@@ -7,6 +8,19 @@ import {
 } from "./wallet-story-fixtures.ts";
 
 function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
+  const initialUrl =
+    typeof location === "undefined"
+      ? null
+      : `${location.pathname}${location.search}${location.hash}`;
+  onCleanup(() => {
+    if (
+      initialUrl &&
+      typeof location !== "undefined" &&
+      location.pathname === "/verify/very"
+    ) {
+      history.replaceState(null, "", initialUrl);
+    }
+  });
   return (
     <div class="min-h-screen bg-background p-6 text-foreground">
       <LiveRewardWallet
@@ -71,5 +85,91 @@ export const Receive: Story = {
     await expect(
       await within(canvasElement.ownerDocument.body).findByRole("dialog"),
     ).toBeVisible();
+  },
+};
+
+export const MegapotShares: Story = {
+  args: { scenario: "megapot-shares" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("group", { name: "Pool winnings" }),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText(/Drawing pending\. A prize is not guaranteed\./),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText(/Eligibility is still being checked\./),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText(/Lottery winnings recorded\./),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText(/This drawing had no prize\./),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText(/You did not qualify for this drawing\./),
+    ).toBeVisible();
+  },
+};
+
+export const ClaimableWinnings: Story = {
+  args: { scenario: "claimable" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("button", { name: "Claim" }),
+    ).toBeEnabled();
+    await expect(canvas.getByText("Held for you")).toBeVisible();
+    await expect(canvas.getByText("Claimed")).toBeVisible();
+    await expect(canvas.getByText("Sent to your wallet")).toBeVisible();
+    await expect(canvas.getByText("Held")).toBeVisible();
+  },
+};
+
+export const VerifyToClaim: Story = {
+  args: { scenario: "verify-claim" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await expect(
+      await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("button", { name: "Scan palm" }),
+    ).toBeEnabled();
+    await expect(
+      body.getByRole("button", { name: "Cancel" }),
+    ).toBeEnabled();
+    await expect(body.queryByText(/Waiting for Very/)).toBeNull();
+  },
+};
+
+export const ClaimWaiting: Story = {
+  args: { scenario: "verify-claim" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await userEvent.click(
+      await body.findByRole("button", { name: "Scan palm" }),
+    );
+    await expect(
+      await body.findByText("Scan with the Very app"),
+    ).toBeVisible();
+    await expect(
+      body.getByText(/Waiting for Very|Open Very to scan your palm/),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("link", { name: "Open Very" }),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("button", { name: "Cancel" }),
+    ).toBeEnabled();
   },
 };

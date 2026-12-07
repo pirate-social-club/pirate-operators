@@ -7,7 +7,10 @@ import {
   bytes32,
 } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
-import { localCanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import {
+  localCanonicalCommunity,
+  type CanonicalSnapshot,
+} from "../packages/recognition/canonical-community.ts";
 import {
   acceptedIntent,
   type AcceptedIntent,
@@ -17,7 +20,7 @@ import { verifiedPublication } from "../packages/recognition/model.ts";
 import { readCanonicalIntent } from "../packages/recognition/canonical-intent.ts";
 import {
   authorizeCanonicalRequest,
-  canonicalPath,
+  canonicalPath, communityPinSourcePath,
   canonicalResponse,
   canonicalRequestBody,
 } from "../packages/recognition/canonical-protocol.ts";
@@ -26,15 +29,21 @@ import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 
 /** Reverse service protocol. Only the current pinned managed signers may call
  * it. Browser cookies and owner signatures are not service authority. */
+/** The reader derives the owner window from the owner record it verifies
+ * itself, so the snapshot leaves without the host's copy of it. */
+function wireSnapshot({ ownerWindow: _ownerWindow, ...snapshot }: CanonicalSnapshot) {
+  return snapshot;
+}
 export async function communityCanonicalFetch(
   request: Request,
   ports: CatalogPublicationPorts,
+  sourceRole: "managed" | "community-pinner" = "managed",
 ) {
   const config = await ports.currentConfiguration(),
     url = new URL(request.url);
   insist(
     url.origin === config.app.origin &&
-      url.pathname === canonicalPath &&
+      url.pathname === (sourceRole === "managed" ? canonicalPath : communityPinSourcePath) &&
       !url.search &&
       request.method === "POST",
     "not_found",
@@ -42,13 +51,23 @@ export async function communityCanonicalFetch(
   );
   const wire = await authorizeCanonicalRequest(
       await canonicalRequestBody(request),
-      config,
+      config, undefined, sourceRole,
     ),
     body = wire.body;
-  const source = localCanonicalCommunity(ports);
+  const fixedConfig = async () => config;
+  const attemptPorts: CatalogPublicationPorts = Object.create(ports, {
+    currentConfiguration: { value: fixedConfig, enumerable: true },
+    ownerVerification: {
+      value: ports.ownerVerification
+        ? { ...ports.ownerVerification, currentConfiguration: fixedConfig }
+        : undefined,
+      enumerable: true,
+    },
+  });
+  const source = localCanonicalCommunity(attemptPorts);
   const readyEvidence = async (p: AcceptedIntent) => {
     await source.source(p);
-    const original = await readCanonicalIntent(ports, p.jobId),
+    const original = await readCanonicalIntent(attemptPorts, p.jobId),
       lease = original.input.job.lease_token,
       phase = original.input.job.phase;
     insist(
@@ -57,7 +76,7 @@ export async function communityCanonicalFetch(
       409,
     );
     const current = async () => {
-      const live = await readCanonicalIntent(ports, p.jobId);
+      const live = await readCanonicalIntent(attemptPorts, p.jobId);
       insist(
         canonical(live.intent) === canonical(p),
         "recognition_intent_changed",
@@ -97,12 +116,12 @@ export async function communityCanonicalFetch(
   switch (wire.payload.action) {
     case "read":
       exact(body, ["jobId"]);
-      result = await source.read(text(body.jobId, 128));
+      result = wireSnapshot(await source.read(text(body.jobId, 128)));
       break;
     case "source":
       exact(body, ["source"]);
-      result = await source.read(
-        (await source.source(publicationSource())).jobId,
+      result = wireSnapshot(
+        await source.read((await source.source(publicationSource())).jobId),
       );
       break;
     case "posting":
@@ -149,8 +168,13 @@ export async function communityCanonicalFetch(
       break;
     case "authorize":
       exact(body, ["source", "operationId"]);
-      await source.authorize(publicationSource(), bytes32(body.operationId));
-      result = { authorized: true };
+      result = {
+        authorized: true,
+        ...(await source.authorize(
+          publicationSource(),
+          bytes32(body.operationId),
+        )),
+      };
       break;
     case "ready":
       exact(body, ["intent"]);

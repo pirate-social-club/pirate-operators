@@ -1,29 +1,49 @@
 /** Serve only inventoried release assets; native disk listings are never public. */
+const HASHED_ASSET = /^app\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const NO_STORE_HEADERS = { 'cache-control': 'no-store' };
+
 export default {
   async fetch(request, env) {
-    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new Response(null, { status: 405, headers: NO_STORE_HEADERS });
+    }
     const path = new URL(request.url).pathname;
     const inventory = JSON.parse(env.ASSET_INDEX_JSON);
     let file = path.slice(1);
     if (!file) file = 'index.html';
-    if (!Object.hasOwn(inventory, file)) {
-      if (!request.headers.get('accept')?.includes('text/html')) return new Response(null, { status: 404 });
+    const directInventoried = Object.hasOwn(inventory, file);
+    if (!directInventoried) {
+      if (!request.headers.get('accept')?.includes('text/html')) {
+        return new Response(null, { status: 404, headers: NO_STORE_HEADERS });
+      }
       file = 'index.html';
     }
     const metadata = inventory[file];
     if (!metadata || !['text/html; charset=utf-8', 'text/css; charset=utf-8', 'text/javascript; charset=utf-8',
       'application/json', 'image/svg+xml', 'image/png', 'image/webp', 'image/jpeg', 'audio/mpeg',
-      'font/woff2', 'application/octet-stream'].includes(metadata.contentType))
-      return new Response(null, { status: 503 });
+      'font/woff2', 'application/octet-stream'].includes(metadata.contentType)) {
+      return new Response(null, { status: 503, headers: NO_STORE_HEADERS });
+    }
     const response = await env.FILES.fetch(new Request('http://release.invalid/' + file, {
       method: request.method,
     }));
-    if (!response.ok) return new Response(null, { status: 503 });
+    if (!response.ok) {
+      return new Response(null, { status: 503, headers: NO_STORE_HEADERS });
+    }
     const headers = new Headers(response.headers);
     headers.set('content-type', metadata.contentType);
     headers.set('x-content-type-options', 'nosniff');
     headers.set('etag', '"' + metadata.sha256 + '"');
-    headers.set('cache-control', 'no-cache');
+    const isImmutableHashedAsset =
+      directInventoried &&
+      response.status === 200 &&
+      HASHED_ASSET.test(file) &&
+      metadata.contentType !== 'text/html; charset=utf-8';
+    headers.set(
+      'cache-control',
+      isImmutableHashedAsset ? IMMUTABLE_CACHE_CONTROL : 'no-store',
+    );
     return new Response(response.body, { status: response.status, headers });
   },
 };
