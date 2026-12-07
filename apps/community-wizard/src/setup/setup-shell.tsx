@@ -65,13 +65,13 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
         {(step) => (
           // From lg (1024 px): the step rail beside the page, whose column can
           // shrink (min-w-0) where rail, padding and 560 px content exceed the
-          // width. Narrower: the same steps as a two-column grid above the
-          // page, so the page keeps the full width and finished steps stay
-          // reachable.
+          // width. Narrower: the same steps wrap across two compact rows above
+          // the page, so five steps keep full content width and tall recovery
+          // actions stay inside a 390x844 phone view.
           <div class="flex flex-1 flex-col lg:flex-row">
             <SetupRail step={step()} />
-            <main class="flex min-w-0 flex-1 px-5 pb-10 pt-7 lg:px-24 lg:py-[72px]">
-              <div class="flex w-[560px] min-w-0 max-w-full flex-col gap-7">{props.children}</div>
+            <main class="flex min-w-0 flex-1 px-5 pb-8 pt-5 lg:px-24 lg:py-[72px]">
+              <div class="flex w-[560px] min-w-0 max-w-full flex-col gap-5 lg:gap-7">{props.children}</div>
             </main>
           </div>
         )}
@@ -88,9 +88,9 @@ function SetupRail(props: { step: SetupStep }) {
   return (
     <nav
       aria-label="Setup steps"
-      class="shrink-0 border-b border-border-soft px-3 py-3 lg:w-[280px] lg:border-b-0 lg:border-e lg:px-6 lg:py-12"
+      class="shrink-0 border-b border-border-soft px-3 py-2.5 lg:w-[280px] lg:border-b-0 lg:border-e lg:px-6 lg:py-12"
     >
-      <ol class="grid grid-cols-2 gap-1 lg:flex lg:flex-col">
+      <ol class="flex flex-wrap gap-1 lg:flex-col">
         <For each={steps()}>
           {(step, index) => {
             const state = () =>
@@ -99,7 +99,7 @@ function SetupRail(props: { step: SetupStep }) {
               <li
                 aria-current={state() === "current" ? "step" : undefined}
                 class={cn(
-                  "flex min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-[15px] leading-5 lg:gap-3 lg:px-3 lg:py-2.5",
+                  "flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-sm leading-5 lg:gap-3 lg:px-3 lg:py-2.5 lg:text-[15px]",
                   state() === "current" && "bg-card font-semibold",
                   state() === "todo" && "text-muted-foreground",
                 )}
@@ -107,7 +107,7 @@ function SetupRail(props: { step: SetupStep }) {
                 <span
                   aria-hidden="true"
                   class={cn(
-                    "flex size-7 shrink-0 items-center justify-center rounded-full text-[13px] leading-4",
+                    "flex size-6 shrink-0 items-center justify-center rounded-full text-[13px] leading-4 lg:size-7",
                     state() === "done" && "bg-primary-subtle text-primary-text",
                     state() === "current" && "bg-primary font-semibold text-primary-foreground",
                     state() === "todo" && "border border-border font-medium",
