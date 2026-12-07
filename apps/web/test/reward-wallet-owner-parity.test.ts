@@ -89,6 +89,19 @@ test("unavailable balance stays unknown; exact sub-cent assets and source Receiv
     port.balance,
   );
   assert.equal(claimStep("subject_conflict").kind, "held");
+  assert.equal(claimStep("expired").kind, "unavailable");
+  // Expired credits drop completely from the wallet list (never rendered as Claimed or with a deadline).
+  const expiredCredit: RewardCredit = {
+    ...closedCredit,
+    credit_id: "credit_expired_001",
+    paid_atomic: "0",
+    payment_id: null,
+    claim: { status: "expired", payout_status: "awaiting_payment" },
+  };
+  assert.deepEqual(winningViews([expiredCredit]), []);
+  const mixed = winningViews([expiredCredit, closedCredit]);
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0]!.creditId, closedCredit.credit_id);
 });
 test("hosted MOSS is disjoint token-only navigation, with no guarded quote/prepare, fabricated record or standing permission", async () => {
   const requests: unknown[] = [];

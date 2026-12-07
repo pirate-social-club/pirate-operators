@@ -50,7 +50,13 @@ import {
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
-import { communityPrivatePractice, requirePrivateKaraoke, requirePrivateStudy } from "./community-private-practice.ts";
+import {
+  communityPrivatePractice,
+  requirePrivateKaraoke,
+  requirePrivateRewards,
+  requirePrivateStudy,
+} from "./community-private-practice.ts";
+import { web2SimulatedSongRewardSources } from "./web2-song-rewards.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
@@ -198,6 +204,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
   COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
+  WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
   REWARDS_RESULT_SUCCESSORS_JSON?: string;
@@ -840,11 +847,19 @@ async function communityFetchBusiness(
       !!env.SPEECH_ADMISSION_CONFIG &&
       !!env.SPEECH_BUDGET &&
       privateKaraokePath(url.pathname);
+    const privateRewardsRoute =
+      web2 &&
+      !!privatePractice?.activities.rewards &&
+      !!env.REWARDS_PROFILE_JSON &&
+      ["/api/rewards", "/api/operator/rewards"].some(
+        (prefix) =>
+          url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
+      );
     insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname) ||
       danceProduction, "feature_unavailable", 404);
     // Explicit selection cannot route unfinished private Karaoke/Dance into
     // their historical public handlers when no private runtime is installed.
-    if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && privatePracticeAllows(privatePractice,url.pathname) &&
+    if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && !privateRewardsRoute && privatePracticeAllows(privatePractice,url.pathname) &&
       !["/api/study","/study","/api/public/study/results"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
     const policy = !web2 && learningPolicyPage(
@@ -988,9 +1003,13 @@ async function communityFetchBusiness(
       url.pathname.startsWith("/api/rewards/") ||
       url.pathname.startsWith("/api/operator/rewards")
     ) {
-      insist(env.REWARDS_PROFILE_JSON, "rewards_not_configured", 503);
-      const profile = rewardProfile(env.REWARDS_PROFILE_JSON);
-      const config = await configuration();
+      const profile = web2
+        ? requirePrivateRewards(env, privatePractice)
+        : (() => {
+            insist(env.REWARDS_PROFILE_JSON, "rewards_not_configured", 503);
+            return rewardProfile(env.REWARDS_PROFILE_JSON);
+          })();
+      const config = await configuration(web2);
       const danceRaw = env.DANCE_REWARD_SOURCE_JSON;
       const danceHash = env.DANCE_REWARD_SOURCE_SELECTION_HASH;
       insist(
@@ -1018,8 +1037,28 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
+      const web2SimulatedSources =
+        web2 &&
+        profile.mode === "simulated" &&
+        privatePractice?.activities.karaoke &&
+        env.KARAOKE_OPERATOR_ADDRESS &&
+        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined
+          ? web2SimulatedSongRewardSources({
+              db: env.DB,
+              config,
+              profile,
+              operatorAddress: env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address,
+              signatureChainId: Number(
+                env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                  env.KARAOKE_PAYMENT_CHAIN_ID ??
+                  config.chainId,
+              ),
+              prizeUsdcAtomic: env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC,
+            })
+          : undefined;
       const sources =
         ports.rewards?.sources ??
+        web2SimulatedSources ??
         (profile.mode === "live-testnet" && env.REWARDS_RESULT_SOURCE_JSON
           ? liveRewardSources({
               db: env.DB,
@@ -1044,21 +1083,23 @@ async function communityFetchBusiness(
           now: ports.now,
           confirmedCutoffTimestamp:
             ports.rewards?.confirmedCutoffTimestamp ??
-            (ports.rewards
-              ? undefined
-              : () =>
-                  confirmedRewardTimestamp(
-                    {
-                      chainId: () => publicReads.client.getChainId(),
-                      safeTimestampSeconds: async () =>
-                        (
-                          await publicReads.client.getBlock({
-                            blockTag: "safe",
-                          })
-                        ).timestamp,
-                    },
-                    profile.chainId,
-                  )),
+            (web2 && profile.mode === "simulated"
+              ? () => Promise.resolve((ports.now ?? Date.now)())
+              : ports.rewards
+                ? undefined
+                : () =>
+                    confirmedRewardTimestamp(
+                      {
+                        chainId: () => publicReads.client.getChainId(),
+                        safeTimestampSeconds: async () =>
+                          (
+                            await publicReads.client.getBlock({
+                              blockTag: "safe",
+                            })
+                          ).timestamp,
+                      },
+                      profile.chainId,
+                    )),
           songs:
             ports.rewards?.songs ??
             (async () =>
@@ -1067,7 +1108,7 @@ async function communityFetchBusiness(
                   title: song.manifest.title,
                   postId: song.manifest.postId,
                   songKey: songKeyOf({
-                    chainId: 6343,
+                    chainId: config.chainId,
                     posts: config.postsContract,
                     communityId: config.communityId,
                     postId: bytes32(song.manifest.postId),
@@ -1477,6 +1518,11 @@ async function communityFetchBusiness(
         try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
         catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
       }
+      let privateRewards=false;
+      if(web2 && privatePractice?.activities.rewards) {
+        try { requirePrivateRewards(env,privatePractice); privateRewards=true; }
+        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
+      }
       let publicVideo = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
       if (
@@ -1518,7 +1564,7 @@ async function communityFetchBusiness(
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
-        ...(!web2 && env.REWARDS_PROFILE_JSON ? { rewards: true } : {}),
+        ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",

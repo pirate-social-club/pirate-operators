@@ -6,7 +6,13 @@ import type {
   VerificationIntent,
 } from "./contracts.ts";
 import { RewardStore, type CreditRow } from "./store.ts";
-import { rewardId, rewardProgramScope, rewardSubject } from "./validation.ts";
+import {
+  isRewardCreditExpired,
+  REWARD_CLAIM_EXPIRY_MS,
+  rewardId,
+  rewardProgramScope,
+  rewardSubject,
+} from "./validation.ts";
 
 interface IntentRow {
   intent_id: string;
@@ -35,7 +41,7 @@ export class RewardClaims {
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
       .statement(
-        `SELECT c.*,p.state AS payment_state FROM reward_credits c LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
+        `SELECT c.*,p.state AS payment_state,o.settled_at AS offer_settled_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
         this.store.program,
         rewardId(id),
         principal.accountId,
@@ -48,6 +54,11 @@ export class RewardClaims {
   async claim(principal: RewardPrincipal, id: string) {
     const outcome = await this.store.atomic(async () => {
       const row = await this.owned(principal, id);
+      insist(
+        !isRewardCreditExpired(row.claim_state, row.offer_settled_at, this.now()),
+        "reward_credit_expired",
+        410,
+      );
       if (row.claim_state !== "unclaimed")
         return {
           value:
@@ -84,20 +95,48 @@ export class RewardClaims {
     });
     return {
       outcome,
-      credit: this.store.creditView(await this.owned(principal, id)),
+      credit: this.store.creditView(await this.owned(principal, id), this.now()),
     };
   }
   async intent(principal: RewardPrincipal): Promise<VerificationIntent> {
     await this.expire();
+    const now = this.now();
     const eligible = await this.store
       .statement(
-        "SELECT 1 AS present FROM reward_credits WHERE program_id=? AND account_id=? AND wallet=? AND claim_state='unclaimed' LIMIT 1",
+        `SELECT 1 AS present
+         FROM reward_credits c
+         JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+         WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
+           AND c.claim_state='unclaimed'
+           AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+         LIMIT 1`,
         this.store.program,
         principal.accountId,
         principal.wallet,
+        REWARD_CLAIM_EXPIRY_MS,
+        now,
       )
       .first();
-    insist(eligible, "reward_claim_not_available", 409);
+    if (!eligible) {
+      const expired = await this.store
+        .statement(
+          `SELECT 1 AS present
+           FROM reward_credits c
+           JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+           WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
+             AND c.claim_state='unclaimed'
+             AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?
+           LIMIT 1`,
+          this.store.program,
+          principal.accountId,
+          principal.wallet,
+          REWARD_CLAIM_EXPIRY_MS,
+          now,
+        )
+        .first();
+      insist(!expired, "reward_credit_expired", 410);
+      insist(false, "reward_claim_not_available", 409);
+    }
     const intentId = crypto.randomUUID(),
       key = token(),
       challenge = BigInt(`0x${token().slice(0, 32)}`).toString(),
@@ -286,9 +325,18 @@ export class RewardClaims {
               ...(conflict
                 ? [
                     this.store.statement(
-                      "UPDATE reward_credits SET claim_state='subject_conflict' WHERE program_id=? AND account_id=? AND claim_state='unclaimed'",
+                      `UPDATE reward_credits SET claim_state='subject_conflict'
+                       WHERE program_id=? AND account_id=? AND claim_state='unclaimed'
+                         AND EXISTS (
+                           SELECT 1 FROM reward_offers o
+                           WHERE o.program_id=reward_credits.program_id
+                             AND o.offer_id=reward_credits.offer_id
+                             AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+                         )`,
                       this.store.program,
                       principal.accountId,
+                      REWARD_CLAIM_EXPIRY_MS,
+                      this.now(),
                     ),
                   ]
                 : []),

@@ -38,7 +38,8 @@ export type ClaimOutcome =
   | "accepted"
   | "verification_missing"
   | "verification_stale"
-  | "subject_conflict";
+  | "subject_conflict"
+  | "expired";
 export type PaymentState =
   | "prepared"
   | "awaiting_signature"
@@ -56,7 +57,7 @@ export interface RewardCredit {
   amount_atomic: string;
   paid_atomic: string;
   claim: {
-    status: "unclaimed" | "accepted" | "subject_conflict";
+    status: "unclaimed" | "accepted" | "subject_conflict" | "expired";
     payout_status: "awaiting_payment" | "sending" | "confirmed";
   };
   payment_id: string | null;
@@ -170,6 +171,7 @@ export interface RewardOffer extends RewardOfferInput {
   winningsUsdcAtomic: string | null;
   payoutAtomic: string | null;
   remainderAtomic: string | null;
+  settledAt?: number | null;
 }
 export interface VerificationIntent {
   intent_id: string;

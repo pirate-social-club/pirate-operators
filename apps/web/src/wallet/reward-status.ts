@@ -30,6 +30,10 @@ export function rewardSummary(view: RewardWalletView, credits: RewardCredit[]) {
     const amount = BigInt(credit.amount_atomic),
       paid = BigInt(credit.paid_atomic);
     if (paid > amount) throw Error("Invalid reward accounting.");
+    if (credit.claim.status === "expired") {
+      if (paid > 0n) throw Error("Invalid reward accounting.");
+      continue;
+    }
     const unpaid = amount - paid;
     earned += amount;
     pending += unpaid;

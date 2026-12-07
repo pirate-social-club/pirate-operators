@@ -1,5 +1,6 @@
 import { hashJson, insist, token } from "../community/common.ts";
 import { rewardProfileAncestors } from "./rehearsal.ts";
+import { isRewardCreditExpired } from "./validation.ts";
 import type {
   RewardsProfile,
   RewardPayment,
@@ -14,9 +15,10 @@ export interface CreditRow {
   wallet: string;
   amount_atomic: string;
   paid_atomic: string;
-  claim_state: RewardCredit["claim"]["status"];
+  claim_state: "unclaimed" | "accepted" | "subject_conflict";
   payment_id: string | null;
   payment_state: RewardPayment["state"] | null;
+  offer_settled_at?: number | null;
 }
 export interface OfferRow {
   offer_id: string;
@@ -34,6 +36,7 @@ export interface OfferRow {
   payout_atomic: string | null;
   remainder_atomic: string | null;
   settlement_evidence: string | null;
+  settled_at?: number | null;
 }
 export interface PaymentRow {
   payment_id: string;
@@ -178,7 +181,8 @@ export class RewardStore {
     limit = 100,
   ): Promise<CreditRow[]> {
     const rows = await this.statement(
-      `SELECT c.*,p.state AS payment_state FROM reward_credits c
+      `SELECT c.*,p.state AS payment_state,o.settled_at AS offer_settled_at FROM reward_credits c
+      JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
       LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
       WHERE c.program_id=? AND c.account_id=? AND c.credit_id>? ORDER BY c.credit_id LIMIT ?`,
       this.program,
@@ -188,7 +192,14 @@ export class RewardStore {
     ).all<CreditRow>();
     return rows.results;
   }
-  creditView(row: CreditRow): RewardCredit {
+  creditView(row: CreditRow, now: number = Date.now()): RewardCredit {
+    const status: RewardCredit["claim"]["status"] = isRewardCreditExpired(
+      row.claim_state,
+      row.offer_settled_at,
+      now,
+    )
+      ? "expired"
+      : row.claim_state;
     return {
       credit_id: row.credit_id,
       offer_id: row.offer_id,
@@ -199,7 +210,7 @@ export class RewardStore {
       amount_atomic: row.amount_atomic,
       paid_atomic: row.paid_atomic,
       claim: {
-        status: row.claim_state,
+        status,
         payout_status:
           row.payment_state === "confirmed"
             ? "confirmed"

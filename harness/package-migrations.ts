@@ -11,6 +11,7 @@ export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
 export const DANCE_PRIVATE_VERDICT_MIGRATION =
   "0023_dance_private_verdict_release.sql";
+export const REWARD_CLAIM_EXPIRY_MIGRATION = "0024_reward_claim_expiry.sql";
 export const LEARNING_AUTHORITY_MIGRATION = "0018_learning_authority.sql";
 export const REWARD_CLOSURE_MIGRATION = "0014_reward_closure_snapshots.sql";
 export const OWNER_PUBLISHING_MIGRATION = "0012_owner_budget_windows.sql";
@@ -34,11 +35,18 @@ export function communityMigrations(
     dance?: boolean;
     /** Fresh private stores, independent of V4 login/public result authority. */
     privateDance?: boolean;
+    /** 30-day reward claim expiry anchored to reward_offers.settled_at. */
+    rewardClaimExpiry?: boolean;
   },
 ) {
   insist(
     !selected.ownerPublishing || selected.rewards,
     "owner_publishing_rewards_selection_required",
+    409,
+  );
+  insist(
+    !selected.rewardClaimExpiry || selected.rewards,
+    "reward_claim_expiry_rewards_selection_required",
     409,
   );
   insist(
@@ -85,6 +93,9 @@ export function communityMigrations(
     .filter((p) => p !== DANCE_PRIVATE_MIGRATION || selected.privateDance)
     .filter(
       (p) => p !== DANCE_PRIVATE_VERDICT_MIGRATION || selected.privateDance,
+    )
+    .filter(
+      (p) => p !== REWARD_CLAIM_EXPIRY_MIGRATION || selected.rewardClaimExpiry,
     )
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(

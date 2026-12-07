@@ -91,6 +91,30 @@ test("wallet separates recorded earnings, pending/needed and available balance, 
       .pending,
     "9007199254740993",
   );
+  // Expired credits are excluded from earned, pending, claimable, held and awaiting totals.
+  assert.deepEqual(
+    rewardSummary(view, [
+      credit("expired", "expired", "50000", "0"),
+      credit("still_unclaimed", "unclaimed", "10000", "0"),
+    ]),
+    {
+      earned: "10000",
+      pending: "10000",
+      claimable: "10000",
+      held: "0",
+      awaiting: "0",
+    },
+  );
+  assert.deepEqual(rewardSummary(view, [credit("only_expired", "expired", "50000", "0")]), {
+    earned: "0",
+    pending: "0",
+    claimable: "0",
+    held: "0",
+    awaiting: "0",
+  });
+  assert.throws(() =>
+    rewardSummary(view, [credit("bad_expired", "expired", "10000", "1")]),
+  );
 });
 test("pending or unknown eligibility never reads as guaranteed winnings", () => {
   const drawing = {

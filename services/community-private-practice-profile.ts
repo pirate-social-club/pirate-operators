@@ -7,12 +7,17 @@ export interface PrivatePracticeScope {
 }
 type StudySelection = Readonly<{ kind: "private-v5"; profileHash: string }>;
 type DanceSelection = Readonly<{ kind: "private-v2"; policyHash: string }>;
+type RewardsSelection = Readonly<{
+  kind: "web2-song-rewards/1";
+  profileHash: string;
+}>;
 export interface PrivatePracticeProfile extends Readonly<PrivatePracticeScope> {
   readonly schema: "pirate.community-private-practice/1";
   readonly activities: Readonly<{
     study: StudySelection | null;
     karaoke: StudySelection | null;
     dance: DanceSelection | null;
+    rewards: RewardsSelection | null;
   }>;
 }
 const hash = (value: unknown): string => {
@@ -35,6 +40,11 @@ function activity(
   kind: "private-v2",
   key: "policyHash",
 ): DanceSelection | null;
+function activity(
+  value: unknown,
+  kind: "web2-song-rewards/1",
+  key: "profileHash",
+): RewardsSelection | null;
 function activity(value: unknown, kind: string, key: string) {
   if (value === null) return null;
   const row = object(value);
@@ -77,7 +87,12 @@ export function readPrivatePracticeProfile(
     503,
   );
   const selected = object(row.activities);
-  exact(selected, ["study", "karaoke", "dance"]);
+  exact(selected, [
+    "study",
+    "karaoke",
+    "dance",
+    ...(Object.hasOwn(selected, "rewards") ? ["rewards"] : []),
+  ]);
   return Object.freeze({
     schema: "pirate.community-private-practice/1",
     ...scope,
@@ -85,6 +100,9 @@ export function readPrivatePracticeProfile(
       study: activity(selected.study, "private-v5", "profileHash"),
       karaoke: activity(selected.karaoke, "private-v5", "profileHash"),
       dance: activity(selected.dance, "private-v2", "policyHash"),
+      rewards: Object.hasOwn(selected, "rewards")
+        ? activity(selected.rewards, "web2-song-rewards/1", "profileHash")
+        : null,
     }),
   });
 }
@@ -114,6 +132,8 @@ export function privatePracticeAllows(
           "/attempt",
           "/api/operator/song-alignment",
           "/api/public/karaoke/results",
-        ].some((p) => within(path, p))))
+        ].some((p) => within(path, p)))) ||
+    (profile.activities.rewards &&
+      ["/api/rewards", "/api/operator/rewards"].some((p) => within(path, p)))
   );
 }

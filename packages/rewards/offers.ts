@@ -64,6 +64,7 @@ export function offerView(row: OfferRow): RewardOffer {
     winningsUsdcAtomic: row.winnings_usdc_atomic,
     payoutAtomic: row.payout_atomic,
     remainderAtomic: row.remainder_atomic,
+    settledAt: row.settled_at ?? null,
   };
 }
 /** Exactly the attached input, so its hash can be compared with the stored one. */
@@ -294,6 +295,7 @@ export class RewardOffers {
           winningsUsdcAtomic: null,
           payoutAtomic: null,
           remainderAtomic: null,
+          settledAt: null,
         },
         statements: [
           insert,
@@ -522,6 +524,7 @@ export class RewardOffers {
       const share = entries.length ? payout / BigInt(entries.length) : 0n;
       const remainder = payout - share * BigInt(entries.length);
       const state: RewardOffer["state"] = usdc === 0n ? "no_prize" : "settled";
+      const settledAt = state === "settled" ? this.now() : null;
       return {
         value: {
           ...offerView(row),
@@ -529,15 +532,17 @@ export class RewardOffers {
           winningsUsdcAtomic: usdc.toString(),
           payoutAtomic: payout.toString(),
           remainderAtomic: remainder.toString(),
+          settledAt,
         },
         statements: [
           this.store.statement(
-            "UPDATE reward_offers SET state=?,winnings_usdc_atomic=?,payout_atomic=?,remainder_atomic=?,settlement_evidence=? WHERE program_id=? AND offer_id=?",
+            "UPDATE reward_offers SET state=?,winnings_usdc_atomic=?,payout_atomic=?,remainder_atomic=?,settlement_evidence=?,settled_at=? WHERE program_id=? AND offer_id=?",
             state,
             usdc.toString(),
             payout.toString(),
             remainder.toString(),
             JSON.stringify(observed),
+            settledAt,
             this.store.program,
             id,
           ),
