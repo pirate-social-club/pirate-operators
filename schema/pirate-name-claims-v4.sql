@@ -60,8 +60,34 @@ CREATE TABLE IF NOT EXISTS pirate_v4_claim_artifacts (
   created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0),
   PRIMARY KEY(request_id, kind),
   CHECK((kind='transaction' AND chain_id IS NOT NULL AND sender IS NOT NULL AND length(sender)=42 AND nonce IS NOT NULL AND length(nonce) BETWEEN 1 AND 20 AND nonce NOT GLOB '*[^0-9]*' AND transaction_hash IS NOT NULL) OR
-    (kind<>'transaction' AND chain_id IS NULL AND sender IS NULL AND nonce IS NULL AND transaction_hash IS NULL)),
-  UNIQUE(chain_id, sender, nonce)
+    (kind<>'transaction' AND chain_id IS NULL AND sender IS NULL AND nonce IS NULL AND transaction_hash IS NULL))
+);
+-- @statement
+-- Enforces strictly one active transaction reservation per (chain_id, sender, nonce).
+-- Only transitions via CAS when the prior holder is canonically confirmed
+-- expired-unconsumed with no on-chain receipt or mempool transaction.
+CREATE TABLE IF NOT EXISTS pirate_v4_active_nonces (
+  chain_id INTEGER NOT NULL CHECK(chain_id IN (31337,6343,4326)),
+  sender TEXT NOT NULL CHECK(length(sender)=42),
+  nonce TEXT NOT NULL CHECK(length(nonce) BETWEEN 1 AND 20 AND nonce NOT GLOB '*[^0-9]*'),
+  request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
+  transaction_hash TEXT NOT NULL UNIQUE CHECK(length(transaction_hash)=66 AND substr(transaction_hash,1,2)='0x'),
+  revision INTEGER NOT NULL CHECK(revision>=1),
+  updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0),
+  PRIMARY KEY(chain_id, sender, nonce)
+);
+-- @statement
+-- Append-only provenance for every expired unbroadcast nonce safely recovered by a later claim.
+CREATE TABLE IF NOT EXISTS pirate_v4_nonce_releases (
+  request_id TEXT NOT NULL PRIMARY KEY REFERENCES pirate_v4_claims(request_id),
+  chain_id INTEGER NOT NULL CHECK(chain_id IN (31337,6343,4326)),
+  sender TEXT NOT NULL CHECK(length(sender)=42),
+  nonce TEXT NOT NULL CHECK(length(nonce) BETWEEN 1 AND 20 AND nonce NOT GLOB '*[^0-9]*'),
+  prior_transaction_hash TEXT NOT NULL UNIQUE CHECK(length(prior_transaction_hash)=66 AND substr(prior_transaction_hash,1,2)='0x'),
+  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed')),
+  superseded_by_request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
+  evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
+  released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0)
 );
 -- @statement
 CREATE TABLE IF NOT EXISTS pirate_v4_claim_observations (
@@ -113,8 +139,16 @@ CREATE TRIGGER IF NOT EXISTS pirate_v4_artifacts_no_delete BEFORE DELETE ON pira
 -- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_artifacts_no_replace BEFORE INSERT ON pirate_v4_claim_artifacts WHEN EXISTS(
   SELECT 1 FROM pirate_v4_claim_artifacts a WHERE (a.request_id=NEW.request_id AND a.kind=NEW.kind) OR
-    a.transaction_hash=NEW.transaction_hash OR (a.chain_id=NEW.chain_id AND a.sender=NEW.sender AND a.nonce=NEW.nonce)
+    a.transaction_hash=NEW.transaction_hash
 ) BEGIN SELECT RAISE(ABORT,'v4_artifact_immutable'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_active_nonces_no_delete BEFORE DELETE ON pirate_v4_active_nonces BEGIN SELECT RAISE(ABORT,'v4_active_nonce_retained'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_active_nonces_revision BEFORE UPDATE ON pirate_v4_active_nonces WHEN NEW.chain_id<>OLD.chain_id OR NEW.sender<>OLD.sender OR NEW.nonce<>OLD.nonce OR NEW.revision<>OLD.revision+1 BEGIN SELECT RAISE(ABORT,'v4_active_nonce_revision'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_nonce_releases_no_update BEFORE UPDATE ON pirate_v4_nonce_releases BEGIN SELECT RAISE(ABORT,'v4_nonce_release_immutable'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_nonce_releases_no_delete BEFORE DELETE ON pirate_v4_nonce_releases BEGIN SELECT RAISE(ABORT,'v4_nonce_release_immutable'); END;
 -- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_obs_no_update BEFORE UPDATE ON pirate_v4_claim_observations BEGIN SELECT RAISE(ABORT,'v4_observation_immutable'); END;
 -- @statement

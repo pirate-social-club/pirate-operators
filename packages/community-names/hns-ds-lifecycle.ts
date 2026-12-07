@@ -6,6 +6,7 @@
 // against legacy reference specs hns-verification-flow.md,
 // hns-ds-delegation-lifecycle.md, and hns-authoritative-dns.md.
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { isIPv4, isIPv6 } from "node:net";
 import { encodeName } from "./v4-codec.ts";
 
 export type DelegationSecurityState = "unknown" | "unsecured" | "pending" | "secure" | "bogus" | "drifted";
@@ -94,22 +95,32 @@ export interface ParentChainObservation {
 
 export interface AuthoritativeZoneHealth {
   checkedAtSeconds: number;
+  /** Canonical zone name probed (e.g. "pirate."). */
+  probedZone: string;
+  /** Canonical IP addresses of delegated authoritative endpoints that ALL passed this probe. */
+  probedAddresses: string[];
   liveDnskeys: DnskeyRecord[];
+  /** Full DNSKEY identities whose cryptographic RRSIG over the DNSKEY RRset verified. */
+  verifiedDnskeySigners: DnskeyRecord[];
   /** Key tags in liveDnskeys whose cryptographic RRSIG over the DNSKEY RRset verified. */
   verifiedDnskeySigningKeyTags: number[];
+  /** Full DNSKEY identities whose cryptographic RRSIG over the SOA RRset verified. */
+  verifiedSoaSigners?: DnskeyRecord[];
   /** Key tags in liveDnskeys whose cryptographic RRSIG over the SOA RRset verified. */
   verifiedSoaKeyTags: number[];
-  /** Cryptographic verification status of any additional checked payload RRsets
+  /** Cryptographic verification status of required payload RRsets
    * (note: caller supplies requiredPayloads; wildcard/TLSA RRsets are only checked when supplied). */
   verifiedPayloadChecks?: Array<{ name: string; type: string; valid: boolean; keyTag?: number; reason?: string }>;
   /** True ONLY when cryptographic DNSKEY self-signature, SOA signature, and all supplied
-   * requiredPayloads signatures verify within temporal margins. */
+   * requiredPayloads signatures verify within temporal margins on every probed endpoint. */
   dnssecValid: boolean;
   detail?: string;
 }
 
 export interface DsLifecycleRecord {
   tld: string;
+  /** Intended Handshake network bound at creation; observation mismatches fail closed. */
+  network: "main" | "regtest";
   delegationSecurity: DelegationSecurityState;
   /** Stored separately from delegationSecurity; key rollover transitions are unsupported in Assignment 2. */
   rolloverState: KeyRolloverState;
@@ -117,6 +128,7 @@ export interface DsLifecycleRecord {
   authoritativeDnssecValid: boolean;
   lastParentObservationAtSeconds: number | null;
   lastParentChainHeight: number | null;
+  lastParentBlockHash: string | null;
   lastParentBlockTimeSeconds: number | null;
   lastZoneHealthCheckedAtSeconds: number | null;
   lastObservationProvider: string | null;
@@ -267,7 +279,7 @@ export function verifyRrsetRrsig(input: {
   expectedSignerZone: string;
   nowSeconds: number;
   minMarginSeconds: number;
-}): { valid: boolean; verifiedKeyTag?: number; reason?: string } {
+}): { valid: boolean; verifiedKeyTag?: number; verifiedDnskey?: DnskeyRecord; reason?: string } {
   const { rrsig } = input;
   const expectedSigner = input.expectedSignerZone.toLowerCase().replace(/\.$/, "") + ".";
   if (rrsig.typeCovered !== input.rrtype) return { valid: false, reason: "rrsig_type_mismatch" };
@@ -323,7 +335,7 @@ export function verifyRrsetRrsig(input: {
       } else {
         continue;
       }
-      if (ok) return { valid: true, verifiedKeyTag: rrsig.keyTag };
+      if (ok) return { valid: true, verifiedKeyTag: rrsig.keyTag, verifiedDnskey: { ...key } };
     } catch {
       continue;
     }
@@ -397,15 +409,52 @@ function selectDsEligibleKeys(keys: readonly DnskeyRecord[]): DnskeyRecord[] {
   return sepKeys.length > 0 ? sepKeys : eligible;
 }
 
-export function createInitialDsLifecycle(tld: string): DsLifecycleRecord {
+export function canonicalizeIpAddress(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (isIPv4(trimmed)) {
+    return trimmed
+      .split(".")
+      .map((part) => String(Number(part)))
+      .join(".");
+  }
+  if (!isIPv6(trimmed)) return null;
+  let working = trimmed.toLowerCase();
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes(".")) {
+    const v4Parts = working
+      .slice(lastColon + 1)
+      .split(".")
+      .map(Number);
+    if (v4Parts.length !== 4) return null;
+    const hi = ((v4Parts[0]! << 8) | v4Parts[1]!).toString(16);
+    const lo = ((v4Parts[2]! << 8) | v4Parts[3]!).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+  const groups = [...left, ...Array.from({ length: missing }, () => "0"), ...right];
+  return groups.map((g) => parseInt(g, 16).toString(16).padStart(4, "0")).join(":");
+}
+
+export function createInitialDsLifecycle(
+  tld: string,
+  network: "main" | "regtest" = "main",
+): DsLifecycleRecord {
   return {
     tld: tld.toLowerCase().replace(/\.$/, ""),
+    network,
     delegationSecurity: "unknown",
     rolloverState: "none",
     parentDsMatchesLiveDnskey: false,
     authoritativeDnssecValid: false,
     lastParentObservationAtSeconds: null,
     lastParentChainHeight: null,
+    lastParentBlockHash: null,
     lastParentBlockTimeSeconds: null,
     lastZoneHealthCheckedAtSeconds: null,
     lastObservationProvider: null,
@@ -454,7 +503,11 @@ export function markDsSubmissionPending(
   evidence: { kind: "txid" | "mempool" | "owner_acknowledged"; ref: string; recordedAtSeconds: number },
 ): DsLifecycleRecord {
   const next = structuredClone(state);
-  next.pendingEvidence = { ...evidence, priorSecurity: state.delegationSecurity };
+  const priorSecurity =
+    state.delegationSecurity === "pending"
+      ? (state.pendingEvidence?.priorSecurity ?? "unsecured")
+      : state.delegationSecurity;
+  next.pendingEvidence = { ...evidence, priorSecurity };
   if (next.delegationSecurity === "unknown" || next.delegationSecurity === "unsecured" || next.delegationSecurity === "drifted") {
     next.delegationSecurity = "pending";
     next.stateChangedAtSeconds = evidence.recordedAtSeconds;
@@ -471,34 +524,70 @@ export function recordObservationOutage(
   nowSeconds: number,
 ): DsLifecycleRecord {
   const next = structuredClone(state);
-  next.lastFailure = { stage, code, message, atSeconds: nowSeconds };
+  const safeAt = Number.isSafeInteger(nowSeconds) && nowSeconds > 0 ? nowSeconds : Math.floor(Date.now() / 1000);
+  next.lastFailure = { stage, code, message, atSeconds: safeAt };
   return next;
 }
 
 export interface ApplyObservationOptions {
   /** Reject observations whose chain tip block time is older than observedAtSeconds - maxTipAgeSeconds.
-   * Defaults to 3600s on mainnet; unset on regtest unless explicitly supplied. */
+   * Defaults to 10800s (3h) on mainnet; unset on regtest unless explicitly supplied. */
   maxTipAgeSeconds?: number;
   /** Maximum age for pending DS submission evidence before falling back to unsecured/drifted. Default 86400s. */
   maxPendingAgeSeconds?: number;
+  /** Resolved IP addresses of parent NS targets when the parent omits inline GLUE4/GLUE6/SYNTH4/SYNTH6. */
+  resolvedDelegatedAddresses?: readonly string[];
+}
+
+function sameDnskey(a: DnskeyRecord, b: DnskeyRecord): boolean {
+  return (
+    a.flags === b.flags &&
+    a.protocol === b.protocol &&
+    a.algorithm === b.algorithm &&
+    a.publicKeyBase64.replace(/\s+/g, "") === b.publicKeyBase64.replace(/\s+/g, "")
+  );
 }
 
 function dsMatchesIssuedEntry(entry: IssuedKeysetRecord, ds: DsRecord): boolean {
   if (entry.ds.some((hist) => sameDs(hist, ds))) return true;
-  // Also catch non-2/4 digest types referencing the exact issued keyTag + algorithm.
   return ds.digestType !== 2 && ds.digestType !== 4 && entry.keyTag === ds.keyTag && entry.algorithm === ds.algorithm;
 }
 
 /** Apply a completed Handshake parent observation + cryptographically verified zone health.
- * Validates TLD match, node catch-up, monotonic chain height, and tip recency; distinguishes
- * operator-side authority key failures from owner parent drift; and enforces cryptographic
- * DNSKEY/SOA/payload verification plus DS-matched key chain participation. */
+ * Validates intended network, TLD match, strict node sync, finite safe-integer height/timestamps,
+ * monotonic chain height, tip recency, delegated authority endpoint alignment, required payload
+ * verification, and full verifying DNSKEY identity against parent DS. Keeps unsupported rollover
+ * fail-closed and distinguishes unsupported owner DS digests from actual operator key loss. */
 export function applyParentAndZoneObservation(
   state: DsLifecycleRecord,
   parent: ParentChainObservation,
   zoneHealth: AuthoritativeZoneHealth,
   options: ApplyObservationOptions = {},
 ): DsLifecycleRecord {
+  const observedAtValid = Number.isSafeInteger(parent.observedAtSeconds) && parent.observedAtSeconds > 0;
+  const checkedAtValid = Number.isSafeInteger(zoneHealth.checkedAtSeconds) && zoneHealth.checkedAtSeconds > 0;
+  const heightValid = Number.isSafeInteger(parent.chainHeight) && parent.chainHeight >= 0;
+  const blockTimeValid = Number.isSafeInteger(parent.blockTimeSeconds) && parent.blockTimeSeconds > 0;
+  const blockHashValid = typeof parent.bestBlockHash === "string" && parent.bestBlockHash.trim().length > 0;
+  if (!observedAtValid || !checkedAtValid || !heightValid || !blockTimeValid || !blockHashValid) {
+    return recordObservationOutage(
+      state,
+      "observe_parent_ds",
+      "invalid_observation_fields",
+      "parent or zone health observation contains non-finite or invalid height, hash, or timestamp fields",
+      observedAtValid ? parent.observedAtSeconds : Math.floor(Date.now() / 1000),
+    );
+  }
+
+  if (parent.network !== state.network) {
+    return recordObservationOutage(
+      state,
+      "observe_parent_ds",
+      "network_mismatch",
+      `parent observation network ${parent.network} does not match tracked network ${state.network}`,
+      parent.observedAtSeconds,
+    );
+  }
   const observedTld = parent.tld.toLowerCase().replace(/\.$/, "");
   if (observedTld !== state.tld) {
     return recordObservationOutage(
@@ -509,17 +598,21 @@ export function applyParentAndZoneObservation(
       parent.observedAtSeconds,
     );
   }
-  const nodeSynced =
-    parent.synced !== false &&
-    (parent.network === "regtest" && parent.synced === true
-      ? true
-      : parent.verificationProgress === undefined || parent.verificationProgress >= 0.9999);
-  if (!nodeSynced) {
+
+  // Fail closed on missing sync evidence; derive regtest leniency strictly from state.network.
+  const progressOk =
+    state.network === "regtest"
+      ? parent.verificationProgress === undefined ||
+        (Number.isFinite(parent.verificationProgress) && parent.verificationProgress >= 0)
+      : typeof parent.verificationProgress === "number" &&
+        Number.isFinite(parent.verificationProgress) &&
+        parent.verificationProgress >= 0.9999;
+  if (parent.synced !== true || !progressOk) {
     return recordObservationOutage(
       state,
       "observe_parent_ds",
       "node_not_synced",
-      `observing HNS node is not synced (verificationProgress=${parent.verificationProgress ?? "unknown"})`,
+      `observing HNS node is not verified synced (synced=${String(parent.synced)}, verificationProgress=${String(parent.verificationProgress)})`,
       parent.observedAtSeconds,
     );
   }
@@ -532,18 +625,27 @@ export function applyParentAndZoneObservation(
       parent.observedAtSeconds,
     );
   }
+  if (options.maxTipAgeSeconds !== undefined && (!Number.isFinite(options.maxTipAgeSeconds) || options.maxTipAgeSeconds <= 0)) {
+    return recordObservationOutage(
+      state,
+      "observe_parent_ds",
+      "invalid_tip_age_policy",
+      `maxTipAgeSeconds must be a finite positive number, got ${String(options.maxTipAgeSeconds)}`,
+      parent.observedAtSeconds,
+    );
+  }
   const effectiveMaxTipAge =
-    options.maxTipAgeSeconds ?? (parent.network !== "regtest" ? 3600 : undefined);
+    options.maxTipAgeSeconds ?? (state.network !== "regtest" ? 10_800 : undefined);
   if (
     effectiveMaxTipAge !== undefined &&
-    Number.isFinite(effectiveMaxTipAge) &&
-    parent.observedAtSeconds - parent.blockTimeSeconds > effectiveMaxTipAge
+    (parent.observedAtSeconds - parent.blockTimeSeconds > effectiveMaxTipAge ||
+      parent.blockTimeSeconds - parent.observedAtSeconds > 7_200)
   ) {
     return recordObservationOutage(
       state,
       "observe_parent_ds",
       "stale_chain_tip",
-      `HNS node tip block time (${parent.blockTimeSeconds}) is older than allowed ${effectiveMaxTipAge}s`,
+      `HNS node tip block time (${parent.blockTimeSeconds}) falls outside allowed freshness window (${effectiveMaxTipAge}s)`,
       parent.observedAtSeconds,
     );
   }
@@ -553,23 +655,21 @@ export function applyParentAndZoneObservation(
   const eligibleLiveKeys = selectDsEligibleKeys(zoneHealth.liveDnskeys);
   const activeIssuedEntries = next.issuedKeysets.filter((k) => k.retiredAtSeconds === undefined);
 
-  // Only advertise DS values for keys tracked in issuedKeysets (or all eligible live keys if none recorded yet).
+  const isTrackedIssuedKey = (live: DnskeyRecord): boolean =>
+    activeIssuedEntries.some(
+      (issued) =>
+        issued.algorithm === live.algorithm &&
+        issued.publicKeyBase64.replace(/\s+/g, "") === live.publicKeyBase64.replace(/\s+/g, ""),
+    );
+
+  // When issuedKeysets is populated, ONLY tracked issued keys may advertise DS or qualify `secure`.
   const keysForExpectedDs =
-    next.issuedKeysets.length > 0
-      ? eligibleLiveKeys.filter((live) =>
-          next.issuedKeysets.some(
-            (issued) =>
-              issued.algorithm === live.algorithm &&
-              issued.publicKeyBase64 === live.publicKeyBase64 &&
-              issued.retiredAtSeconds === undefined,
-          ),
-        )
-      : eligibleLiveKeys;
+    next.issuedKeysets.length > 0 ? eligibleLiveKeys.filter(isTrackedIssuedKey) : eligibleLiveKeys;
+  const hasUntrackedLiveKey =
+    next.issuedKeysets.length > 0 && eligibleLiveKeys.some((live) => !isTrackedIssuedKey(live));
+  const hasMultipleLiveKeys = eligibleLiveKeys.length > 1;
+
   const liveExpected = keysForExpectedDs.flatMap((k) => [
-    computeDsFromDnskey(zone, k, 2),
-    computeDsFromDnskey(zone, k, 4),
-  ]);
-  const liveAllEligibleDs = eligibleLiveKeys.flatMap((k) => [
     computeDsFromDnskey(zone, k, 2),
     computeDsFromDnskey(zone, k, 4),
   ]);
@@ -579,7 +679,7 @@ export function applyParentAndZoneObservation(
     if (ds.digestType !== 2 && ds.digestType !== 4) {
       return { ...ds, classification: "unverifiable", matchesIssuedHistory };
     }
-    const matchesLive = liveAllEligibleDs.some((exp) => sameDs(exp, ds));
+    const matchesLive = liveExpected.some((exp) => sameDs(exp, ds));
     return {
       ...ds,
       classification: matchesLive ? "matching" : "orphaned",
@@ -589,23 +689,35 @@ export function applyParentAndZoneObservation(
 
   const matchingDsRecords = annotated.filter((d) => d.classification === "matching");
   const parentDsMatches = matchingDsRecords.length > 0;
-  const hasOrphanedIssuedDs = annotated.some((d) => d.classification === "orphaned" && d.matchesIssuedHistory);
-  const parentMatchesUnretiredIssued = parent.dsRecords.some((ds) =>
-    activeIssuedEntries.some((entry) => dsMatchesIssuedEntry(entry, ds)),
+
+  // Distinguish actual operator key loss (an unretired issued key is ABSENT from liveDnskeys while
+  // parent still holds its exact SHA-256/SHA-384 DS) from an owner publishing an unsupported DS digest
+  // (e.g. SHA-1) while our issued key IS still live on the authority!
+  const parentMatchesExactUnretiredIssued = parent.dsRecords.some((ds) =>
+    activeIssuedEntries.some((entry) => entry.ds.some((hist) => sameDs(hist, ds))),
   );
+  const parentMatchesMissingIssuedKey = activeIssuedEntries.some((entry) => {
+    const keyStillLive = eligibleLiveKeys.some(
+      (live) =>
+        live.algorithm === entry.algorithm &&
+        live.publicKeyBase64.replace(/\s+/g, "") === entry.publicKeyBase64.replace(/\s+/g, ""),
+    );
+    if (keyStillLive) return false;
+    return parent.dsRecords.some((ds) => entry.ds.some((hist) => sameDs(hist, ds)));
+  });
 
   // Operator-side authority key failure: authority returned no live DNSKEYs at all!
-  // Never misreport authority key loss as owner parent drift or wipe expectedDs.
   if (zoneHealth.liveDnskeys.length === 0) {
-    if (parentMatchesUnretiredIssued || state.delegationSecurity === "secure" || state.delegationSecurity === "bogus") {
+    if (parentMatchesExactUnretiredIssued || state.delegationSecurity === "secure" || state.delegationSecurity === "bogus") {
       next.delegationSecurity = "bogus";
       if (state.delegationSecurity !== "bogus") next.stateChangedAtSeconds = zoneHealth.checkedAtSeconds;
-      next.invariantAlarm = parentMatchesUnretiredIssued ? "authority_key_loss_under_active_parent_ds" : undefined;
+      next.invariantAlarm = parentMatchesExactUnretiredIssued ? "authority_key_loss_under_active_parent_ds" : undefined;
     }
     next.parentDsMatchesLiveDnskey = false;
     next.authoritativeDnssecValid = false;
     next.lastParentObservationAtSeconds = parent.observedAtSeconds;
     next.lastParentChainHeight = parent.chainHeight;
+    next.lastParentBlockHash = parent.bestBlockHash;
     next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
     next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
     next.lastObservationProvider = parent.provider;
@@ -619,15 +731,15 @@ export function applyParentAndZoneObservation(
     return next;
   }
 
-  // Operator-side key replacement under an intact parent DS anchor (parent still holds our unretired issued DS,
-  // but live authority no longer serves that key): classify as `bogus` + operator alarm, NOT owner `drifted`!
-  if (!parentDsMatches && parentMatchesUnretiredIssued) {
+  // Operator-side key replacement/loss under an intact exact parent DS anchor: `bogus` + operator alarm, NOT owner drift.
+  if (!parentDsMatches && parentMatchesMissingIssuedKey) {
     next.delegationSecurity = "bogus";
     if (state.delegationSecurity !== "bogus") next.stateChangedAtSeconds = zoneHealth.checkedAtSeconds;
     next.parentDsMatchesLiveDnskey = false;
     next.authoritativeDnssecValid = false;
     next.lastParentObservationAtSeconds = parent.observedAtSeconds;
     next.lastParentChainHeight = parent.chainHeight;
+    next.lastParentBlockHash = parent.bestBlockHash;
     next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
     next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
     next.lastObservationProvider = parent.provider;
@@ -636,7 +748,7 @@ export function applyParentAndZoneObservation(
     next.lastFailure = {
       stage: "check_authority_health",
       code: "authority_key_mismatch_against_issued_ds",
-      message: "parent still anchors an unretired issued DS that is absent from live authority DNSKEYs",
+      message: "parent still anchors an unretired issued DS whose key is absent from live authority DNSKEYs",
       atSeconds: zoneHealth.checkedAtSeconds,
     };
     return next;
@@ -644,29 +756,89 @@ export function applyParentAndZoneObservation(
 
   next.expectedDs = liveExpected;
 
-  // Condition 3 (chain participation): at least one DS-matched key MUST have
-  // cryptographically signed the live DNSKEY RRset (not merely be present in it).
-  const verifiedKeySet = new Set(zoneHealth.verifiedDnskeySigningKeyTags);
-  const matchedKeyParticipatesInChain = matchingDsRecords.some((ds) => verifiedKeySet.has(ds.keyTag));
-  const fullChainValid = zoneHealth.dnssecValid && zoneHealth.verifiedSoaKeyTags.length > 0 && matchedKeyParticipatesInChain;
+  // Bind full verifying DNSKEY identity (not 16-bit keyTag) directly to the matched parent DS!
+  const verifiedSigners = (zoneHealth.verifiedDnskeySigners ?? []).filter((signer) =>
+    keysForExpectedDs.some((allowed) => sameDnskey(allowed, signer)),
+  );
+  const verifiedSignerDs = verifiedSigners.flatMap((signer) => [
+    computeDsFromDnskey(zone, signer, 2),
+    computeDsFromDnskey(zone, signer, 4),
+  ]);
+  const matchedKeyParticipatesInChain = matchingDsRecords.some((ds) =>
+    verifiedSignerDs.some((vds) => sameDs(vds, ds)),
+  );
+
+  // Verify the health probe actually covered the delegated zone and every delegated parent endpoint!
+  const probedZoneMatches =
+    typeof zoneHealth.probedZone === "string" &&
+    zoneHealth.probedZone.toLowerCase().replace(/\.$/, "") + "." === zone;
+  const rawParentDelegatedIps = [
+    ...parent.glue4.map((g) => g.address),
+    ...(parent.glue6 ?? []).map((g) => g.address),
+    ...(parent.synth4 ?? []),
+    ...(parent.synth6 ?? []),
+  ];
+  const effectiveDelegatedRawIps =
+    rawParentDelegatedIps.length > 0
+      ? rawParentDelegatedIps
+      : [...(options.resolvedDelegatedAddresses ?? [])];
+  const canonicalDelegatedIps = effectiveDelegatedRawIps.map(canonicalizeIpAddress);
+  const canonicalProbedIps = new Set(
+    (zoneHealth.probedAddresses ?? [])
+      .map(canonicalizeIpAddress)
+      .filter((ip): ip is string => ip !== null),
+  );
+  const unparsedRecordsClear = Array.isArray(parent.unparsedRecordTypes)
+    ? parent.unparsedRecordTypes.length === 0
+    : false;
+  const delegatedAuthorityVerified =
+    probedZoneMatches &&
+    parent.rootExists &&
+    parent.nameState === "CLOSED" &&
+    unparsedRecordsClear &&
+    canonicalDelegatedIps.length > 0 &&
+    canonicalDelegatedIps.every((ip) => ip !== null && canonicalProbedIps.has(ip));
+
+  // Condition 4: require at least one cryptographically verified payload RRset alongside DNSKEY & SOA.
+  const requiredPayloadsVerified =
+    Array.isArray(zoneHealth.verifiedPayloadChecks) &&
+    zoneHealth.verifiedPayloadChecks.length > 0 &&
+    zoneHealth.verifiedPayloadChecks.every((c) => c.valid);
+
+  const rolloverClear = state.rolloverState === "none" && !hasUntrackedLiveKey && !hasMultipleLiveKeys;
+  const fullChainValid =
+    rolloverClear &&
+    delegatedAuthorityVerified &&
+    requiredPayloadsVerified &&
+    zoneHealth.dnssecValid &&
+    zoneHealth.verifiedSoaKeyTags.length > 0 &&
+    matchedKeyParticipatesInChain;
 
   next.invariantAlarm =
-    (next.rolloverState === "overlap" || next.rolloverState === "old_ds_removal_pending") && hasOrphanedIssuedDs
-      ? "orphaned_ds_during_rollover_overlap"
-      : next.issuedKeysets.length > 0 && liveExpected.length === 0
+    state.rolloverState !== "none"
+      ? "rollover_unsupported"
+      : hasUntrackedLiveKey
         ? "authority_untracked_live_key"
-        : undefined;
+        : hasMultipleLiveKeys
+          ? "multiple_live_keys_rollover_unsupported"
+          : undefined;
 
-  const maxPendingAge = options.maxPendingAgeSeconds ?? 86400;
+  const maxPendingAge =
+    options.maxPendingAgeSeconds !== undefined &&
+    Number.isFinite(options.maxPendingAgeSeconds) &&
+    options.maxPendingAgeSeconds > 0
+      ? options.maxPendingAgeSeconds
+      : 86_400;
   let nextSecurity: DelegationSecurityState;
   if (parentDsMatches) {
     nextSecurity = fullChainValid ? "secure" : "bogus";
-    next.pendingEvidence = undefined;
+    if (fullChainValid) next.pendingEvidence = undefined;
   } else if (state.delegationSecurity === "secure" || state.delegationSecurity === "bogus" || state.delegationSecurity === "drifted") {
     nextSecurity = "drifted";
   } else if (state.delegationSecurity === "pending" && state.pendingEvidence) {
     const pendingAge = parent.observedAtSeconds - state.pendingEvidence.recordedAtSeconds;
-    if (pendingAge >= 0 && pendingAge <= maxPendingAge) {
+    // A negative age means the acknowledgement arrived while an earlier observation was in flight: keep pending!
+    if (pendingAge <= maxPendingAge) {
       nextSecurity = "pending";
     } else {
       nextSecurity = state.pendingEvidence.priorSecurity === "drifted" ? "drifted" : "unsecured";
@@ -684,6 +856,7 @@ export function applyParentAndZoneObservation(
   next.authoritativeDnssecValid = parentDsMatches ? fullChainValid : zoneHealth.dnssecValid;
   next.lastParentObservationAtSeconds = parent.observedAtSeconds;
   next.lastParentChainHeight = parent.chainHeight;
+  next.lastParentBlockHash = parent.bestBlockHash;
   next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
   next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
   next.lastObservationProvider = parent.provider;
@@ -699,13 +872,16 @@ export function evaluateDsDelegationState(
   nowSeconds: number,
   maxObservationAgeSeconds: number,
 ): EvaluatedDsSecurityView {
+  const validClock = Number.isSafeInteger(nowSeconds) && nowSeconds > 0;
   const validWindow = Number.isFinite(maxObservationAgeSeconds) && maxObservationAgeSeconds > 0;
   const parentFresh =
+    validClock &&
     validWindow &&
     state.lastParentObservationAtSeconds !== null &&
     nowSeconds >= state.lastParentObservationAtSeconds &&
     nowSeconds - state.lastParentObservationAtSeconds <= maxObservationAgeSeconds;
   const zoneHealthFresh =
+    validClock &&
     validWindow &&
     state.lastZoneHealthCheckedAtSeconds !== null &&
     nowSeconds >= state.lastZoneHealthCheckedAtSeconds &&
@@ -713,6 +889,8 @@ export function evaluateDsDelegationState(
   const observationFresh = parentFresh && zoneHealthFresh;
   const secureDelegationVerified =
     state.delegationSecurity === "secure" &&
+    state.rolloverState === "none" &&
+    !state.invariantAlarm &&
     state.parentDsMatchesLiveDnskey &&
     state.authoritativeDnssecValid &&
     observationFresh;
@@ -738,7 +916,7 @@ export function evaluateDsDelegationState(
 export interface RetireCheckOptions {
   /** Operator glue IPv4/IPv6 addresses to compare against GLUE4, GLUE6, SYNTH4, SYNTH6. */
   pirateGlueAddresses?: readonly string[];
-  /** Current wall-clock time in seconds (required to verify freshness and cache window). */
+  /** Current wall-clock time in seconds. */
   nowSeconds: number;
   /** Maximum acceptable age of the parent observation in seconds. */
   maxObservationAgeSeconds: number;
@@ -748,72 +926,14 @@ export interface RetireCheckOptions {
   cacheWindowSeconds?: number;
 }
 
-/** Fail-closed retention invariant: a zone may NEVER be retired on a wrong-name, unsynced,
- * stale, missing-root, or unparsed-record observation, while any Pirate nameserver/glue or
- * any issued DS remains in the parent, or before the resolver referral cache window has elapsed.
- * Note: destructive zone retirement is explicitly unsupported in Assignment 2. */
+/** Destructive zone retirement is explicitly disabled and unsupported in Assignment 2.
+ * Always fails closed (returns false) so no caller can retire a managed zone without
+ * dedicated rollover/retirement continuity tracking. */
 export function canRetireManagedZone(
-  state: DsLifecycleRecord,
-  parent: ParentChainObservation,
-  pirateNameservers: readonly string[],
-  options?: RetireCheckOptions,
+  _state: DsLifecycleRecord,
+  _parent: ParentChainObservation,
+  _pirateNameservers: readonly string[],
+  _options?: RetireCheckOptions,
 ): boolean {
-  if (!options) return false;
-  if (parent.tld.toLowerCase().replace(/\.$/, "") !== state.tld) return false;
-  if (parent.synced === false) return false;
-  if (
-    !(parent.network === "regtest" && parent.synced === true) &&
-    parent.verificationProgress !== undefined &&
-    parent.verificationProgress < 0.9999
-  ) {
-    return false;
-  }
-  if (!parent.rootExists || parent.nameState !== "CLOSED") return false;
-  if (!Number.isFinite(options.maxObservationAgeSeconds) || options.maxObservationAgeSeconds <= 0) return false;
-  if (
-    options.nowSeconds < parent.observedAtSeconds ||
-    options.nowSeconds - parent.observedAtSeconds > options.maxObservationAgeSeconds
-  ) {
-    return false;
-  }
-  if ((parent.unparsedRecordTypes?.length ?? 0) > 0) return false;
-
-  const normalizedPirateNs = new Set(pirateNameservers.map((ns) => ns.toLowerCase().replace(/\.$/, "")));
-  const observedNsNames = [
-    ...parent.nsTargets,
-    ...parent.glue4.map((g) => g.ns),
-    ...(parent.glue6 ?? []).map((g) => g.ns),
-  ];
-  if (observedNsNames.some((ns) => normalizedPirateNs.has(ns.toLowerCase().replace(/\.$/, "")))) {
-    return false;
-  }
-
-  const normalizedPirateIps = new Set((options.pirateGlueAddresses ?? []).map((ip) => ip.trim().toLowerCase()));
-  if (normalizedPirateIps.size > 0) {
-    const observedIps = [
-      ...parent.glue4.map((g) => g.address),
-      ...(parent.glue6 ?? []).map((g) => g.address),
-      ...(parent.synth4 ?? []),
-      ...(parent.synth6 ?? []),
-    ];
-    if (observedIps.some((ip) => normalizedPirateIps.has(ip.trim().toLowerCase()))) {
-      return false;
-    }
-  }
-
-  const issuedDsStillInParent = parent.dsRecords.some((ds) =>
-    state.issuedKeysets.some((entry) => dsMatchesIssuedEntry(entry, ds)),
-  );
-  if (issuedDsStillInParent) return false;
-
-  const cacheWindow = options.cacheWindowSeconds ?? 21_600;
-  if (
-    options.removedSinceSeconds === undefined ||
-    !Number.isFinite(cacheWindow) ||
-    cacheWindow < 0 ||
-    options.nowSeconds - options.removedSinceSeconds < cacheWindow
-  ) {
-    return false;
-  }
-  return true;
+  return false;
 }

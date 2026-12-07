@@ -342,31 +342,16 @@ export class HsdRpcClient {
 
   async observeParent(tld: string, nowSeconds = Math.floor(Date.now() / 1000)): Promise<ParentChainObservation> {
     const normalized = tld.toLowerCase().replace(/\.$/, "");
-    const chainInfo = await this.node<{
+    type ChainInfo = {
       chain: string;
       blocks: number;
       bestblockhash: string;
       verificationprogress?: number;
       initialblockdownload?: boolean;
-    }>("getblockchaininfo");
-    if (chainInfo.chain !== this.config.expectedNetwork) {
-      throw new Error(`hsd network mismatch: expected ${this.config.expectedNetwork}, got ${chainInfo.chain}`);
-    }
-    const verificationProgress =
-      typeof chainInfo.verificationprogress === "number" ? chainInfo.verificationprogress : undefined;
-    const synced =
-      chainInfo.initialblockdownload === true
-        ? false
-        : verificationProgress !== undefined
-          ? verificationProgress >= 0.9999 || (chainInfo.chain === "regtest" && chainInfo.blocks > 0)
-          : chainInfo.chain === "regtest" && chainInfo.blocks > 0;
-    const header = await this.node<{ hash: string; height: number; time: number }>("getblockheader", [
-      chainInfo.bestblockhash,
-    ]);
-    const nameInfo = await this.node<{
-      info?: { state?: string; stats?: { renewalPeriodEnd?: number } } | null;
-    } | null>("getnameinfo", [normalized]);
-    const resource = await this.node<{
+    };
+    type HeaderInfo = { hash: string; height: number; time: number };
+    type NameInfo = { info?: { state?: string; stats?: { renewalPeriodEnd?: number } } | null } | null;
+    type ResourceInfo = {
       records?: Array<{
         type?: string;
         ns?: string;
@@ -377,7 +362,46 @@ export class HsdRpcClient {
         digestType?: number;
         digest?: string;
       }>;
-    } | null>("getnameresource", [normalized]);
+    } | null;
+
+    let chainInfo: ChainInfo | undefined;
+    let header: HeaderInfo | undefined;
+    let nameInfo: NameInfo = null;
+    let resource: ResourceInfo = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = await this.node<ChainInfo>("getblockchaininfo");
+      if (before.chain !== this.config.expectedNetwork) {
+        throw new Error(`hsd network mismatch: expected ${this.config.expectedNetwork}, got ${before.chain}`);
+      }
+      const hdr = await this.node<HeaderInfo>("getblockheader", [before.bestblockhash]);
+      const nInfo = await this.node<NameInfo>("getnameinfo", [normalized]);
+      const res = await this.node<ResourceInfo>("getnameresource", [normalized]);
+      const after = await this.node<ChainInfo>("getblockchaininfo");
+      if (
+        after.chain === before.chain &&
+        after.blocks === before.blocks &&
+        after.bestblockhash === before.bestblockhash &&
+        hdr.hash === before.bestblockhash &&
+        hdr.height === before.blocks
+      ) {
+        chainInfo = before;
+        header = hdr;
+        nameInfo = nInfo;
+        resource = res;
+        break;
+      }
+    }
+    if (!chainInfo || !header) {
+      throw new Error(`hsd tip changed during parent observation snapshot for ${normalized}`);
+    }
+    const verificationProgress =
+      typeof chainInfo.verificationprogress === "number" ? chainInfo.verificationprogress : undefined;
+    const synced =
+      chainInfo.initialblockdownload === true
+        ? false
+        : verificationProgress !== undefined
+          ? verificationProgress >= 0.9999 || (chainInfo.chain === "regtest" && chainInfo.blocks > 0)
+          : chainInfo.chain === "regtest" && chainInfo.blocks > 0;
 
     const state = nameInfo?.info?.state ?? "NONE";
     const renewalPeriodEnd =

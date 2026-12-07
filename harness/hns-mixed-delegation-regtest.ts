@@ -359,11 +359,17 @@ async function main() {
     assert.deepEqual(publish1.preservedDelegations, ["partner.pirate."]);
 
     // Observe DS lifecycle BEFORE anchoring DS in Handshake parent -> must be `unsecured`, `dsUpdateRequired=true`.
-    let lifecycle = recordIssuedKeyset(createInitialDsLifecycle("pirate"), "pirate.", publish1.dnskeys, Math.floor(Date.now() / 1000));
+    let lifecycle = recordIssuedKeyset(
+      createInitialDsLifecycle("pirate", "regtest"),
+      "pirate.",
+      publish1.dnskeys,
+      Math.floor(Date.now() / 1000),
+    );
     const parentBeforeDs = await hsd.observeParent("pirate");
     const zoneHealth1 = await probeAuthoritativeZoneHealth({
       host: "127.0.0.1",
       port: pdnsPirate.dnsPort,
+      delegatedAddress: pirateNsIp,
       zone: "pirate.",
       requiredPayloads: [
         { name: "member001.pirate.", type: "A" },
@@ -407,8 +413,12 @@ async function main() {
     const zoneHealth2 = await probeAuthoritativeZoneHealth({
       host: "127.0.0.1",
       port: pdnsPirate.dnsPort,
+      delegatedAddress: pirateNsIp,
       zone: "pirate.",
-      requiredPayloads: [{ name: "member001.pirate.", type: "A" }],
+      requiredPayloads: [
+        { name: "member001.pirate.", type: "A" },
+        { name: "member001.pirate.", type: "TXT" },
+      ],
     });
     assert.equal(zoneHealth2.dnssecValid, true, zoneHealth2.detail);
     lifecycle = applyParentAndZoneObservation(lifecycle, parentAfterDs, zoneHealth2);

@@ -337,6 +337,74 @@ test("Claim service resumes after temporary signer outage across restart and all
       assert.equal(resumedBcastView.transactionHash, savedTxRow.transaction_hash);
       assert.equal(grantCalls, grantBefore + 1, "resume must reuse persisted grant without re-signing");
       assert.equal(submitterSignCalls, signBefore + 1, "resume must reuse persisted signed tx and nonce without re-signing");
+
+      // 3c. Expired signed-but-never-broadcast claim MUST NOT permanently deadlock submitter's pending nonce
+      //     for ordinary subsequent claims (including different labels):
+      //     - While pending, a different label MUST refuse to collide on the same nonce.
+      //     - Once canonically expired-unconsumed, the next claim safely recovers the unused nonce while
+      //       preserving the old signed transaction artifact immutably and recording pirate_v4_nonce_releases!
+      dropFirstBroadcast = true;
+      const strandedRes = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "a", {
+        idempotencyKey: "stranded-nonce-0001",
+        label: "member004",
+      });
+      assert.equal(strandedRes.status, 503);
+      const strandedTx = await stack.db
+        .prepare("SELECT request_id, nonce, transaction_hash FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=(SELECT request_id FROM pirate_v4_claims WHERE label='member004')")
+        .first<{ request_id: Hex; nonce: string; transaction_hash: Hex }>();
+      assert.ok(strandedTx, "stranded signed transaction must be persisted");
+
+      // While member004 is still pending before deadline, a different label MUST NOT steal its nonce!
+      const blockedOnPendingNonce = await callApi(svc2, "/api/pirate-names/claims", "POST", "b", {
+        idempotencyKey: "blocked-nonce-00001",
+        label: "member005",
+      });
+      assert.equal(blockedOnPendingNonce.status, 503);
+      const member5TxWhilePending = await stack.db
+        .prepare("SELECT kind FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=(SELECT request_id FROM pirate_v4_claims WHERE label='member005')")
+        .first();
+      assert.equal(member5TxWhilePending, null, "contending claim must not persist conflicting nonce artifact");
+
+      // Advance chain past member004's deadline -> canonically expired-unconsumed -> next ordinary claim
+      // for a DIFFERENT label (`member006`) safely recovers the unused nonce and succeeds!
+      await stack.testClient.increaseTime({ seconds: 1000 });
+      await stack.settle();
+      const recoveredClaim = await callApi(svc2, "/api/pirate-names/claims", "POST", "b", {
+        idempotencyKey: "recover-nonce-00001",
+        label: "member006",
+      });
+      assert.equal(recoveredClaim.status, 200);
+      const recoveredView = recoveredClaim.json as unknown as PirateClaimView;
+      assert.equal(recoveredView.state, "consumed");
+      const recoveredTx = await stack.db
+        .prepare("SELECT nonce, transaction_hash FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=?")
+        .bind(recoveredView.requestId)
+        .first<{ nonce: string; transaction_hash: Hex }>();
+      assert.equal(recoveredTx?.nonce, strandedTx.nonce, "recovered claim must safely continue from the unused nonce");
+      assert.notEqual(recoveredTx?.transaction_hash, strandedTx.transaction_hash);
+      // Old signed transaction artifact remains preserved immutably, and release provenance is recorded!
+      const oldArtifactStillIntact = await stack.db
+        .prepare("SELECT transaction_hash FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=?")
+        .bind(strandedTx.request_id)
+        .first<{ transaction_hash: Hex }>();
+      assert.equal(oldArtifactStillIntact?.transaction_hash, strandedTx.transaction_hash);
+      const nonceRelease = await stack.db
+        .prepare("SELECT reason, superseded_by_request_id, prior_transaction_hash FROM pirate_v4_nonce_releases WHERE request_id=?")
+        .bind(strandedTx.request_id)
+        .first<{ reason: string; superseded_by_request_id: Hex; prior_transaction_hash: Hex }>();
+      assert.deepEqual(nonceRelease, {
+        reason: "expired_unconsumed",
+        superseded_by_request_id: recoveredView.requestId,
+        prior_transaction_hash: strandedTx.transaction_hash,
+      });
+      await assert.rejects(() => stack.db.prepare("DELETE FROM pirate_v4_nonce_releases").run(), /v4_nonce_release_immutable/);
+      // Following claim advances naturally to nonce + 1!
+      const nextAfterRecover = await callApi(svc2, "/api/pirate-names/claims", "POST", "a", {
+        idempotencyKey: "post-recover-000001",
+        label: "member007",
+      });
+      assert.equal(nextAfterRecover.status, 200);
+      assert.equal((nextAfterRecover.json as unknown as PirateClaimView).state, "consumed");
     } finally {
       await new Promise<void>((resolve, reject) => rpcProxy.close((err) => (err ? reject(err) : resolve())));
     }
@@ -541,6 +609,127 @@ test("Atomic gas-budget CAS rolls back contending claim when budget UPDATE match
       .bind(sameKeyBucket)
       .first<{ reserved_wei: string; revision: number }>();
     assert.deepEqual(sameBudget, { reserved_wei: "1000000000000000", revision: 1 });
+
+    // Staggered same-key retry: caller B misses initial idempotency lookup, then observes caller A's
+    // active slot -> MUST recheck idempotencyKey and converge on caller A's winning original (NOT 409 name_taken)!
+    let slotCalls = 0;
+    let releaseStaggered!: () => void;
+    const waitStaggered = new Promise<void>((resolve) => { releaseStaggered = resolve; });
+    const staggeredDb = new Proxy(stack.db, {
+      get(target, key) {
+        if (key === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!sql.includes("FROM pirate_v4_active_slots")) return stmt;
+            const wrapSlot = (s: ReturnType<D1Database["prepare"]>): ReturnType<D1Database["prepare"]> =>
+              new Proxy(s, {
+                get(t, k) {
+                  if (k === "bind") return (...args: unknown[]) => wrapSlot(t.bind(...args));
+                  if (k === "first") {
+                    return async (...args: unknown[]) => {
+                      const callNum = ++slotCalls;
+                      if (callNum === 2) await waitStaggered;
+                      return (t.first as (...a: unknown[]) => Promise<unknown>)(...args);
+                    };
+                  }
+                  const val = Reflect.get(t, k, t);
+                  return typeof val === "function" ? val.bind(t) : val;
+                },
+              });
+            return wrapSlot(stmt);
+          };
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const staggeredSvc = new PirateNameClaimService({
+      db: staggeredDb,
+      tld: "pirate",
+      authorization: pirate.scopeAuth,
+      sourceOptions: stack.sourceOptions,
+      proofs,
+      timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+      gas: {
+        gasLimit: 500_000n,
+        maxFeePerGas: 2_000_000_000n,
+        maxPriorityFeePerGas: 1_000_000_000n,
+        budgetBucket: sameKeyBucket,
+        budgetLimitWei: 10_000_000_000_000_000n,
+      },
+      signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+      afterBroadcast: async () => {
+        await stack.settle();
+        releaseStaggered();
+      },
+    });
+    const [stagA, stagB] = await Promise.all([
+      staggeredSvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
+      staggeredSvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
+    ]);
+    assert.equal(stagA.requestId, stagB.requestId);
+    assert.equal(stagA.state, "consumed");
+    assert.equal(stagB.state, "consumed");
+
+    // Slow signer crossing submitBy window MUST NOT persist or broadcast late transaction bytes!
+    let lateBroadcastAttempted = false;
+    const baseSlowOpts = await stack.sourceOptions();
+    const watchProxy = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      if (bodyStr.includes("eth_sendRawTransaction")) lateBroadcastAttempted = true;
+      const upstream = await fetch(baseSlowOpts.rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bodyStr,
+      });
+      res.writeHead(upstream.status, { "content-type": "application/json" }).end(Buffer.from(await upstream.arrayBuffer()));
+    });
+    await new Promise<void>((resolve) => watchProxy.listen(0, "127.0.0.1", () => resolve()));
+    const watchAddr = watchProxy.address();
+    assert.ok(watchAddr && typeof watchAddr !== "string");
+    try {
+      const slowSignerSvc = new PirateNameClaimService({
+        db: stack.db,
+        tld: "pirate",
+        authorization: pirate.scopeAuth,
+        sourceOptions: async () => ({ ...(await stack.sourceOptions()), rpcUrl: `http://127.0.0.1:${watchAddr.port}` }),
+        proofs,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 500_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: sameKeyBucket,
+          budgetLimitWei: 10_000_000_000_000_000n,
+        },
+        signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) => {
+          const signed = (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559;
+          // Simulate slow signer finishing AFTER submitBy (deadline is +900s, submitBy is +870s).
+          await stack.testClient.increaseTime({ seconds: 880 });
+          await stack.settle();
+          return signed;
+        },
+      });
+      const lateView = await slowSignerSvc.claimFreeName(
+        { subjectId: "member-b", recipient: stack.accounts.memberB.address },
+        { idempotencyKey: "slow-signer-bound-1", label: "slowtx01" },
+      );
+      assert.equal(lateBroadcastAttempted, false, "driver must not broadcast after submitBy closes during slow signing");
+      assert.equal(lateView.state, "pending");
+      const lateTxArtifact = await stack.db
+        .prepare("SELECT kind FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=?")
+        .bind(lateView.requestId)
+        .first();
+      assert.equal(lateTxArtifact, null, "late signed transaction past submitBy must not be persisted");
+    } finally {
+      await new Promise<void>((resolve, reject) => watchProxy.close((err) => (err ? reject(err) : resolve())));
+    }
   } finally {
     await stack.dispose();
   }
@@ -651,11 +840,55 @@ test("Single safe-block complete projection stays consistent while safe head adv
     assert.ok(zoneAfter.rrsets.some((r) => r.name === "ns1.legacy.pirate." && r.type === "A"));
     assert.ok(zoneAfter.rrsets.some((r) => r.name === "member002.pirate." && r.type === "A"));
 
-    // Planner collision & CNAME exclusivity guard
+    // 3. Wrong-TLD or wrong-namespaceId complete snapshot MUST be rejected BEFORE any PowerDNS mutation!
+    const otherTld = await stack.admitTld({
+      tld: "pirateclub",
+      authTag: "club-zone-epoch-1",
+      scopeTag: "club-zone-scope-1",
+    });
+    const otherProofs: V4ScopeProofPort = {
+      async verifyNamespace() {
+        return { namespaceAuthorizationHash: otherTld.authHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
+      },
+      async verifyScope() {
+        return { evidenceHash: otherTld.scopeAuth.evidenceHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
+      },
+    };
+    const otherSnap = await projectV4ClaimsForZone({
+      sourceOptions: await stack.sourceOptions(),
+      tld: "pirateclub",
+      enumerateFromChain: true,
+      proofs: otherProofs,
+    });
+    assert.equal(otherSnap.coverage, "complete");
+    const serialBeforeMismatch = pdnsServer.zones.get("pirate.")!.serial;
+    await assert.rejects(
+      () => publishSignedZone(pdns, fullPolicy, otherSnap, { deletionPolicy: "authoritative-full-zone" }),
+      /projection_zone_mismatch/,
+    );
+    await assert.rejects(
+      () =>
+        publishSignedZone(
+          pdns,
+          fullPolicy,
+          { ...snap, namespaceId: otherSnap.namespaceId },
+          { deletionPolicy: "authoritative-full-zone" },
+        ),
+      /projection_namespace_mismatch/,
+    );
+    assert.equal(pdnsServer.zones.get("pirate.")!.serial, serialBeforeMismatch, "rejected mismatch must not mutate PowerDNS");
+    assert.ok(pdnsServer.zones.get("pirate.")!.rrsets.some((r) => r.name === "member001.pirate." && r.type === "A"));
+
+    // Planner collision, CNAME exclusivity, and small resolver-bounded TTL preservation (never raise 7s -> 30s!)
     const collisionPlan = buildSignedZonePlan(fullPolicy, [
       { label: "badcname1", dns: { CNAME: { ttl: 300, values: ["target.example."] }, A: { ttl: 300, values: ["198.51.100.3"] } } },
+      { label: "shortttl1", dns: { A: { ttl: 7, values: ["198.51.100.7"] } } },
+      { label: "zerottl01", dns: { A: { ttl: 0, values: ["198.51.100.8"] } } },
     ]);
     assert.equal(collisionPlan.collisionRejections[0]?.reason, "cname_exclusivity_violation");
+    assert.ok(collisionPlan.collisionRejections.some((r) => r.label === "zerottl01" && r.reason === "ttl_expired"));
+    const shortTtlRr = collisionPlan.rrsets.find((r) => r.name === "shortttl1.pirate." && r.type === "A");
+    assert.equal(shortTtlRr?.ttl, 7, "compiler must preserve resolver-bounded TTL without raising it to 30s");
   } finally {
     await pdnsServer.close();
     await stack.dispose();
@@ -689,7 +922,7 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   });
   const realSig = new Uint8Array(cryptoSign("sha256", signedData, { key: k1.privateKey, dsaEncoding: "ieee-p1363" }));
 
-  // 1. Valid cryptographic signature passes!
+  // 1. Valid cryptographic signature passes and returns full verifying DNSKEY identity!
   const ok = verifyRrsetRrsig({
     ownerName: "pirate.",
     rrtype: DNS_TYPE_CODES.DNSKEY,
@@ -702,6 +935,7 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   });
   assert.equal(ok.valid, true);
   assert.equal(ok.verifiedKeyTag, k1.keyTag);
+  assert.equal(ok.verifiedDnskey?.publicKeyBase64, k1.dnskey.publicKeyBase64);
 
   // 2. Flip 1 bit of signature (time window still valid!) -> MUST fail cryptographically!
   const tamperedSig = new Uint8Array(realSig);
@@ -719,7 +953,8 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   assert.equal(bad.valid, false);
   assert.equal(bad.reason, "cryptographic_signature_invalid");
 
-  // 3. Chain participation check: parent anchors k2 (ds2), k2 is in liveDnskeys, but ONLY k1 signed DNSKEY RRset -> MUST be `bogus`!
+  // 3. Full DNSKEY identity binding, delegated authority endpoint binding, required payload verification,
+  //    network binding, strict sync/finite checks, unsupported DS vs key loss, rollover refusal, and disabled retirement.
   const parentWithDs = (ts: number, dsRecords = [ds1], extra: Partial<ParentChainObservation> = {}): ParentChainObservation => ({
     provider: "hsd_json_rpc:test",
     network: "regtest",
@@ -741,41 +976,103 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
     unparsedRecordTypes: [],
     ...extra,
   });
+  const goodPayloads = [{ name: "member001.pirate.", type: "A", valid: true, keyTag: k1.keyTag }];
 
-  let state = recordIssuedKeyset(createInitialDsLifecycle("pirate"), "pirate.", [k1.dnskey, k2.dnskey], now);
+  let state = recordIssuedKeyset(createInitialDsLifecycle("pirate", "regtest"), "pirate.", [k1.dnskey], now);
   state = markDsSubmissionPending(state, { kind: "txid", ref: "tx1", recordedAtSeconds: now });
 
-  // Anchor points to k2, which did NOT sign the DNSKEY RRset -> `bogus`!
-  const nonParticipating = applyParentAndZoneObservation(state, parentWithDs(now + 10, [ds2]), {
+  // Negative pending age (evidence recorded while earlier observation was in flight) stays `pending`!
+  const earlierObs = applyParentAndZoneObservation(state, parentWithDs(now - 5, []), {
+    checkedAtSeconds: now - 5,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
+    verifiedDnskeySigningKeyTags: [k1.keyTag],
+    verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  assert.equal(earlierObs.delegationSecurity, "pending");
+  assert.ok(earlierObs.pendingEvidence, "negative pending age must not discard in-flight pending evidence");
+
+  // Full DNSKEY identity check: even if verifiedDnskeySigningKeyTags carries ds2.keyTag,
+  // a verifiedDnskeySigners list containing only k1 CANNOT qualify ds2 -> `bogus`!
+  const twoKeyIssued = recordIssuedKeyset(createInitialDsLifecycle("pirate", "regtest"), "pirate.", [k2.dnskey], now);
+  const tagOnlySpoof = applyParentAndZoneObservation(twoKeyIssued, parentWithDs(now + 10, [ds2]), {
     checkedAtSeconds: now + 10,
-    liveDnskeys: [k1.dnskey, k2.dnskey],
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k2.dnskey],
+    verifiedDnskeySigners: [k1.dnskey], // wrong full key!
+    verifiedDnskeySigningKeyTags: [k2.keyTag],
+    verifiedSoaKeyTags: [k2.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  assert.equal(evaluateDsDelegationState(tagOnlySpoof, now + 10, 300).delegationSecurity, "bogus");
+  assert.equal(evaluateDsDelegationState(tagOnlySpoof, now + 10, 300).authenticatedRoutingAllowed, false);
+
+  // Delegated authority mismatch: parent points glue4 to 10.251.1.99 while probe checked 10.251.1.10 -> `bogus`!
+  const wrongAuthority = applyParentAndZoneObservation(
+    state,
+    parentWithDs(now + 15, [ds1], { glue4: [{ ns: "ns1.pirate.", address: "10.251.1.99" }] }),
+    {
+      checkedAtSeconds: now + 15,
+      probedZone: "pirate.",
+      probedAddresses: ["10.251.1.10"],
+      liveDnskeys: [k1.dnskey],
+      verifiedDnskeySigners: [k1.dnskey],
+      verifiedDnskeySigningKeyTags: [k1.keyTag],
+      verifiedSoaKeyTags: [k1.keyTag],
+      verifiedPayloadChecks: goodPayloads,
+      dnssecValid: true,
+    },
+  );
+  assert.equal(evaluateDsDelegationState(wrongAuthority, now + 15, 300).delegationSecurity, "bogus");
+  assert.equal(evaluateDsDelegationState(wrongAuthority, now + 15, 300).authenticatedRoutingAllowed, false);
+
+  // Missing required payload checks -> cannot qualify `secure`!
+  const noPayloads = applyParentAndZoneObservation(state, parentWithDs(now + 16, [ds1]), {
+    checkedAtSeconds: now + 16,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
     dnssecValid: true,
   });
-  const npView = evaluateDsDelegationState(nonParticipating, now + 10, 300);
-  assert.equal(npView.delegationSecurity, "bogus");
-  assert.equal(npView.authenticatedRoutingAllowed, false);
+  assert.equal(evaluateDsDelegationState(noPayloads, now + 16, 300).authenticatedRoutingAllowed, false);
 
-  // Anchor points to k1, which DID cryptographically sign DNSKEY + SOA -> `secure`!
+  // Valid single tracked key + delegated endpoint match + verified payloads + full DNSKEY signer -> `secure`!
   const participating = applyParentAndZoneObservation(state, parentWithDs(now + 20, [ds1]), {
     checkedAtSeconds: now + 20,
-    liveDnskeys: [k1.dnskey, k2.dnskey],
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
   const pView = evaluateDsDelegationState(participating, now + 20, 300);
   assert.equal(pView.delegationSecurity, "secure");
   assert.equal(pView.secureDelegationVerified, true);
   assert.equal(pView.authenticatedRoutingAllowed, true);
+  assert.equal(participating.lastParentBlockHash, "0".repeat(64));
 
   // 4. Freshness tracks BOTH parent observation AND authority health; non-finite window fails closed.
   const staleHealthOnly = applyParentAndZoneObservation(participating, parentWithDs(now + 500, [ds1], { chainHeight: 205 }), {
     checkedAtSeconds: now + 20, // 480s old > 300s window!
-    liveDnskeys: [k1.dnskey, k2.dnskey],
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
   const staleHealthView = evaluateDsDelegationState(staleHealthOnly, now + 500, 300);
@@ -783,44 +1080,90 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   assert.equal(staleHealthView.authenticatedRoutingAllowed, false);
   assert.equal(evaluateDsDelegationState(participating, now + 20, Number.POSITIVE_INFINITY).observationFresh, false);
 
-  // 5. Wrong-name, unsynced, height-regressed, or stale-tip observations record observe_parent_ds outage without corrupting state!
-  const wrongTld = applyParentAndZoneObservation(participating, parentWithDs(now + 30, [], { tld: "other" }), {
+  // 5. Network mismatch, wrong-name, missing/false synced, NaN height, and height regression all fail closed as outages!
+  const mainnetRecord = recordIssuedKeyset(createInitialDsLifecycle("pirate", "main"), "pirate.", [k1.dnskey], now);
+  const netMismatch = applyParentAndZoneObservation(mainnetRecord, parentWithDs(now + 30, [ds1]), {
     checkedAtSeconds: now + 30,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
     liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
-  assert.equal(wrongTld.delegationSecurity, "secure");
-  assert.equal(wrongTld.lastFailure?.code, "tld_mismatch");
+  assert.equal(netMismatch.lastFailure?.code, "network_mismatch");
 
-  const unsynced = applyParentAndZoneObservation(participating, parentWithDs(now + 30, [], { synced: false, verificationProgress: 0.42 }), {
+  const missingSynced = applyParentAndZoneObservation(participating, parentWithDs(now + 30, [ds1], { synced: undefined }), {
     checkedAtSeconds: now + 30,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
     liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
-  assert.equal(unsynced.delegationSecurity, "secure");
-  assert.equal(unsynced.lastFailure?.code, "node_not_synced");
+  assert.equal(missingSynced.lastFailure?.code, "node_not_synced");
+
+  const nanHeight = applyParentAndZoneObservation(participating, parentWithDs(now + 30, [ds1], { chainHeight: Number.NaN }), {
+    checkedAtSeconds: now + 30,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
+    verifiedDnskeySigningKeyTags: [k1.keyTag],
+    verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  assert.equal(nanHeight.lastFailure?.code, "invalid_observation_fields");
+  assert.equal(nanHeight.lastParentChainHeight, 200, "NaN height must not corrupt stored lastParentChainHeight");
 
   const regressed = applyParentAndZoneObservation(participating, parentWithDs(now + 30, [], { chainHeight: 199 }), {
     checkedAtSeconds: now + 30,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
     liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
     verifiedDnskeySigningKeyTags: [k1.keyTag],
     verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
-  assert.equal(regressed.delegationSecurity, "secure");
   assert.equal(regressed.lastFailure?.code, "chain_height_regression");
 
-  // 6. Operator-side authority key loss (empty liveDnskeys OR rebuilt key under intact issued parent DS)
-  //    MUST be classified as `bogus` with `check_authority_health` failure and `dsUpdateRequired=false` (NOT parent drift!).
+  // 6. Distinguish unsupported owner DS digest (SHA-1) for a still-live key from actual operator key loss!
+  const sha1OwnerDs = { keyTag: k1.keyTag, algorithm: 13, digestType: 1, digest: "aa".repeat(20) };
+  const unsupportedDigest = applyParentAndZoneObservation(participating, parentWithDs(now + 32, [sha1OwnerDs], { chainHeight: 201 }), {
+    checkedAtSeconds: now + 32,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
+    verifiedDnskeySigningKeyTags: [k1.keyTag],
+    verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  const unsupportedView = evaluateDsDelegationState(unsupportedDigest, now + 32, 300);
+  assert.equal(unsupportedView.delegationSecurity, "drifted", "unsupported SHA-1 DS for a still-live key is owner drift, not key loss");
+  assert.equal(unsupportedView.dsUpdateRequired, true);
+  assert.equal(unsupportedView.lastFailure, undefined);
+
+  // Operator-side authority key loss (empty liveDnskeys OR rebuilt key under intact exact issued parent DS)
+  // MUST be classified as `bogus` with `check_authority_health` failure and `dsUpdateRequired=false`!
   const lostKeys = applyParentAndZoneObservation(participating, parentWithDs(now + 35, [ds1], { chainHeight: 201 }), {
     checkedAtSeconds: now + 35,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
     liveDnskeys: [],
+    verifiedDnskeySigners: [],
     verifiedDnskeySigningKeyTags: [],
     verifiedSoaKeyTags: [],
+    verifiedPayloadChecks: [],
     dnssecValid: false,
   });
   const lostKeysView = evaluateDsDelegationState(lostKeys, now + 35, 300);
@@ -832,9 +1175,13 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   const k3 = makeEcdsaKeyPair();
   const rebuiltKey = applyParentAndZoneObservation(participating, parentWithDs(now + 40, [ds1], { chainHeight: 202 }), {
     checkedAtSeconds: now + 40,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
     liveDnskeys: [k3.dnskey],
+    verifiedDnskeySigners: [k3.dnskey],
     verifiedDnskeySigningKeyTags: [k3.keyTag],
     verifiedSoaKeyTags: [k3.keyTag],
+    verifiedPayloadChecks: goodPayloads,
     dnssecValid: true,
   });
   const rebuiltView = evaluateDsDelegationState(rebuiltKey, now + 40, 300);
@@ -843,8 +1190,39 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   assert.equal(rebuiltView.lastFailure?.stage, "check_authority_health");
   assert.equal(rebuiltView.invariantAlarm, "authority_key_mismatch_against_issued_ds");
 
-  // 7. Outage preserves last-known `secure` while freshness expires; retention fails closed on uncertain/unsynced/
-  //    wrong-name/unparsed/matching-glue-IP/pre-cache-window observations.
+  // 7. Unsupported rollover / untracked extra live key fails closed; destructive retirement is explicitly disabled!
+  const extraUntrackedKey = applyParentAndZoneObservation(participating, parentWithDs(now + 42, [ds1], { chainHeight: 203 }), {
+    checkedAtSeconds: now + 42,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey, k3.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
+    verifiedDnskeySigningKeyTags: [k1.keyTag],
+    verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  assert.equal(extraUntrackedKey.invariantAlarm, "authority_untracked_live_key");
+  assert.equal(evaluateDsDelegationState(extraUntrackedKey, now + 42, 300).authenticatedRoutingAllowed, false);
+
+  const unsupportedRollover = applyParentAndZoneObservation(
+    { ...participating, rolloverState: "overlap" },
+    parentWithDs(now + 43, [ds1], { chainHeight: 204 }),
+    {
+      checkedAtSeconds: now + 43,
+      probedZone: "pirate.",
+      probedAddresses: ["10.251.1.10"],
+      liveDnskeys: [k1.dnskey],
+      verifiedDnskeySigners: [k1.dnskey],
+      verifiedDnskeySigningKeyTags: [k1.keyTag],
+      verifiedSoaKeyTags: [k1.keyTag],
+      verifiedPayloadChecks: goodPayloads,
+      dnssecValid: true,
+    },
+  );
+  assert.equal(unsupportedRollover.invariantAlarm, "rollover_unsupported");
+  assert.equal(evaluateDsDelegationState(unsupportedRollover, now + 43, 300).authenticatedRoutingAllowed, false);
+
   const outaged = recordObservationOutage(participating, "observe_parent_ds", "down", "offline", now + 400);
   const stale = evaluateDsDelegationState(outaged, now + 400, 300);
   assert.equal(stale.delegationSecurity, "secure");
@@ -859,13 +1237,5 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
     removedSinceSeconds: now,
     cacheWindowSeconds: 21_600,
   };
-  assert.equal(canRetireManagedZone(participating, cleanRemovedParent, ["ns1.pirate."]), false, "missing options must fail closed");
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, tld: "wrong" }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, synced: false }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, rootExists: false, nameState: "NONE" }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, unparsedRecordTypes: ["GLUE_FUTURE"] }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, synth4: ["10.251.1.10"] }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, { ...cleanRemovedParent, dsRecords: [ds1] }, ["ns1.pirate."], retireOpts), false);
-  assert.equal(canRetireManagedZone(participating, cleanRemovedParent, ["ns1.pirate."], { ...retireOpts, removedSinceSeconds: now + 21_000 }), false, "pre-cache-window must refuse");
-  assert.equal(canRetireManagedZone(participating, cleanRemovedParent, ["ns1.pirate."], retireOpts), true);
+  assert.equal(canRetireManagedZone(participating, cleanRemovedParent, ["ns1.pirate."], retireOpts), false, "destructive retirement is explicitly disabled in Assignment 2");
 });

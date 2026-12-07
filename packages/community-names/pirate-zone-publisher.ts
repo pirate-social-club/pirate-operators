@@ -18,7 +18,7 @@ import {
 } from "./hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES, queryDnsUdp, type ParsedRrsig, type QueryDnsType } from "./hns-regtest-dns.ts";
 import { resolveSharedNamesV4, type V4NamespaceProofPort } from "./v4-claims.ts";
-import { isCanonicalSharedLabel, type DnsType } from "./v4-codec.ts";
+import { isCanonicalSharedLabel, sharedNamespaceIdFor, type DnsType } from "./v4-codec.ts";
 import type { PinnedBlock, SharedV4SourceOptions } from "./v4-source.ts";
 
 export interface ZoneRrset {
@@ -38,6 +38,8 @@ export interface DelegatedSubzoneSpec {
 
 export interface StaticZonePolicy {
   zone: string;
+  /** Optional explicit V4 namespaceId binding; defaults to sharedNamespaceIdFor(zone). */
+  expectedNamespaceId?: Hex;
   nameservers: string[];
   glue: Array<{ name: string; type: "A" | "AAAA"; address: string }>;
   extraStaticRrsets?: ZoneRrset[];
@@ -59,6 +61,7 @@ export interface RegistryClaimedRecordInput {
 
 export interface ZoneProjectionSnapshot {
   tld: string;
+  namespaceId?: Hex;
   coverage: "complete" | "partial";
   blockNumber: string;
   blockHash: Hex;
@@ -232,12 +235,18 @@ export function buildSignedZonePlan(
     }
     for (const type of dnsTypes) {
       const set = entry.dns[type]!;
+      const boundedTtl = Math.floor(set.ttl);
+      if (!Number.isFinite(boundedTtl) || boundedTtl <= 0) {
+        collisionRejections.push({ label, reason: "ttl_expired" });
+        continue;
+      }
       const records = set.values.map((val) => {
         if (type === "TXT") return formatTxtRecordContent(val);
         if (type === "CNAME") return normalizeFqdn(String(val));
         return String(val);
       });
-      addRrset({ name: owner, type, ttl: Math.max(30, Math.min(set.ttl, 86400)), records });
+      // Never raise a resolver-bounded TTL (e.g., 7s near expiry) above its remaining lifetime.
+      addRrset({ name: owner, type, ttl: Math.min(boundedTtl, 86400), records });
     }
     publishedClaimedLabels.push(label);
   }
@@ -276,6 +285,7 @@ export async function projectV4ClaimsForZone(options: {
   );
   return {
     tld: resolved.tld,
+    namespaceId: resolved.namespaceId,
     coverage: resolved.coverage,
     blockNumber: resolved.block.number.toString(),
     blockHash: resolved.block.hash,
@@ -417,11 +427,30 @@ export async function publishSignedZone(
   options: PublishZoneOptions = {},
 ): Promise<ZonePublishReceipt> {
   const zone = normalizeFqdn(policy.zone);
+  const policyTld = zone.slice(0, -1);
+  const expectedNamespaceId = (
+    policy.expectedNamespaceId ??
+    (isCanonicalSharedLabel(policyTld, 1) ? sharedNamespaceIdFor(policyTld) : undefined)
+  )?.toLowerCase();
+  if (isZoneProjectionSnapshot(input)) {
+    const snapshotZone = normalizeFqdn(input.tld);
+    if (snapshotZone !== zone) {
+      throw new Error(
+        `projection_zone_mismatch: snapshot tld ${snapshotZone} does not match policy zone ${zone}`,
+      );
+    }
+    if (input.namespaceId && expectedNamespaceId && input.namespaceId.toLowerCase() !== expectedNamespaceId) {
+      throw new Error(
+        `projection_namespace_mismatch: snapshot namespaceId ${input.namespaceId} does not match policy zone ${zone} (${expectedNamespaceId})`,
+      );
+    }
+  }
   const deletionPolicy = options.deletionPolicy ?? "managed-only";
   const snapshot: ZoneProjectionSnapshot = isZoneProjectionSnapshot(input)
     ? input
     : {
-        tld: zone.slice(0, -1),
+        tld: policyTld,
+        ...(expectedNamespaceId ? { namespaceId: expectedNamespaceId as Hex } : {}),
         coverage: "partial",
         blockNumber: "0",
         blockHash: `0x${"0".repeat(64)}`,
@@ -578,12 +607,17 @@ export async function publishSignedZone(
   };
 }
 
-/** Cryptographically verify authoritative DNSSEC health directly against a serving nameserver.
- * Validates DNSKEY self-signature, SOA signature, and optional required payload RRset signatures
- * using RFC 4034/4035 canonical wire construction and node:crypto verification (no time-window-only shortcuts). */
+/** Cryptographically verify authoritative DNSSEC health directly against serving nameserver endpoint(s).
+ * Validates DNSKEY self-signature, SOA signature, and required payload RRset signatures
+ * using RFC 4034/4035 canonical wire construction and node:crypto verification, retaining full
+ * verifying DNSKEY identities and the delegated endpoint addresses that passed. */
 export async function probeAuthoritativeZoneHealth(options: {
-  host: string;
-  port: number;
+  host?: string;
+  port?: number;
+  /** Delegated IP address represented by host/port (defaults to host; used when probing via local port-forward). */
+  delegatedAddress?: string;
+  /** Optional list of all delegated authoritative endpoints to probe; every endpoint must verify. */
+  endpoints?: Array<{ host: string; port: number; delegatedAddress?: string }>;
   zone: string;
   requiredPayloads?: Array<{ name: string; type: QueryDnsType }>;
   nowSeconds?: number;
@@ -592,115 +626,189 @@ export async function probeAuthoritativeZoneHealth(options: {
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const margin = options.minRrsigMarginSeconds ?? 3600;
   const zone = normalizeFqdn(options.zone);
-
-  const [dnskeyRes, soaRes] = await Promise.all([
-    queryDnsUdp({ host: options.host, port: options.port, name: zone, type: "DNSKEY", rd: false, dnssecOk: true }),
-    queryDnsUdp({ host: options.host, port: options.port, name: zone, type: "SOA", rd: false, dnssecOk: true }),
-  ]);
-
-  const dnskeyRrs = dnskeyRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.DNSKEY);
-  const liveDnskeys = dnskeyRrs
-    .filter((r) => r.decoded && typeof r.decoded === "object")
-    .map((r) => r.decoded as DnskeyRecord);
-  const dnskeySigs = dnskeyRes.answers
-    .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
-    .map((r) => r.decoded as ParsedRrsig)
-    .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.DNSKEY);
-
-  const verifiedDnskeySigningKeyTags: number[] = [];
-  for (const sig of dnskeySigs) {
-    const check = verifyRrsetRrsig({
-      ownerName: zone,
-      rrtype: DNS_TYPE_CODES.DNSKEY,
-      rrsetCanonicalRdatas: dnskeyRrs.map((r) => r.canonicalRdata),
-      rrsig: sig,
-      dnskeys: liveDnskeys,
-      expectedSignerZone: zone,
-      nowSeconds,
-      minMarginSeconds: margin,
-    });
-    if (check.valid && check.verifiedKeyTag !== undefined && !verifiedDnskeySigningKeyTags.includes(check.verifiedKeyTag)) {
-      verifiedDnskeySigningKeyTags.push(check.verifiedKeyTag);
-    }
+  const endpoints =
+    options.endpoints && options.endpoints.length > 0
+      ? options.endpoints
+      : options.host && options.port !== undefined
+        ? [{ host: options.host, port: options.port, delegatedAddress: options.delegatedAddress }]
+        : [];
+  if (endpoints.length === 0) {
+    throw new Error("probeAuthoritativeZoneHealth requires at least one authoritative endpoint");
   }
 
-  const soaRrs = soaRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.SOA);
-  const soaSigs = soaRes.answers
-    .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
-    .map((r) => r.decoded as ParsedRrsig)
-    .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.SOA);
+  const dnskeyId = (k: DnskeyRecord) =>
+    `${k.flags}|${k.protocol}|${k.algorithm}|${k.publicKeyBase64.replace(/\s+/g, "")}`;
 
-  const verifiedSoaKeyTags: number[] = [];
-  for (const sig of soaSigs) {
-    const check = verifyRrsetRrsig({
-      ownerName: zone,
-      rrtype: DNS_TYPE_CODES.SOA,
-      rrsetCanonicalRdatas: soaRrs.map((r) => r.canonicalRdata),
-      rrsig: sig,
-      dnskeys: liveDnskeys,
-      expectedSignerZone: zone,
-      nowSeconds,
-      minMarginSeconds: margin,
-    });
-    if (check.valid && check.verifiedKeyTag !== undefined && !verifiedSoaKeyTags.includes(check.verifiedKeyTag)) {
-      verifiedSoaKeyTags.push(check.verifiedKeyTag);
-    }
-  }
+  let combinedLiveDnskeys: DnskeyRecord[] | null = null;
+  let combinedVerifiedDnskeySigners: Map<string, DnskeyRecord> | null = null;
+  let combinedVerifiedSoaSigners: Map<string, DnskeyRecord> | null = null;
+  const allPayloadChecks: Array<{ name: string; type: string; valid: boolean; keyTag?: number; reason?: string }> = [];
+  const probedAddresses: string[] = [];
+  const endpointFailures: string[] = [];
+  let allEndpointsValid = true;
 
-  const verifiedPayloadChecks: Array<{ name: string; type: string; valid: boolean; keyTag?: number; reason?: string }> = [];
-  for (const payload of options.requiredPayloads ?? []) {
-    const owner = normalizeFqdn(payload.name);
-    const rrtype = DNS_TYPE_CODES[payload.type];
-    const res = await queryDnsUdp({ host: options.host, port: options.port, name: owner, type: payload.type, rd: false, dnssecOk: true });
-    const matchingRrs = res.answers.filter((r) => r.name === owner && r.type === rrtype);
-    const sigs = res.answers
-      .filter((r) => r.name === owner && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+  for (const endpoint of endpoints) {
+    const endpointLabel = endpoint.delegatedAddress ?? endpoint.host;
+    const [dnskeyRes, soaRes] = await Promise.all([
+      queryDnsUdp({ host: endpoint.host, port: endpoint.port, name: zone, type: "DNSKEY", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: endpoint.host, port: endpoint.port, name: zone, type: "SOA", rd: false, dnssecOk: true }),
+    ]);
+
+    const dnskeyRrs = dnskeyRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.DNSKEY);
+    const liveDnskeys = dnskeyRrs
+      .filter((r) => r.decoded && typeof r.decoded === "object")
+      .map((r) => r.decoded as DnskeyRecord);
+    const dnskeySigs = dnskeyRes.answers
+      .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
       .map((r) => r.decoded as ParsedRrsig)
-      .filter((sig) => sig.typeCovered === rrtype);
-    let passedKeyTag: number | undefined;
-    let lastReason = matchingRrs.length === 0 ? "rrset_missing" : sigs.length === 0 ? "rrsig_missing" : "verification_failed";
-    for (const sig of sigs) {
+      .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.DNSKEY);
+
+    const verifiedDnskeySigners = new Map<string, DnskeyRecord>();
+    for (const sig of dnskeySigs) {
       const check = verifyRrsetRrsig({
-        ownerName: owner,
-        rrtype,
-        rrsetCanonicalRdatas: matchingRrs.map((r) => r.canonicalRdata),
+        ownerName: zone,
+        rrtype: DNS_TYPE_CODES.DNSKEY,
+        rrsetCanonicalRdatas: dnskeyRrs.map((r) => r.canonicalRdata),
         rrsig: sig,
         dnskeys: liveDnskeys,
         expectedSignerZone: zone,
         nowSeconds,
         minMarginSeconds: margin,
       });
-      if (check.valid) {
-        passedKeyTag = check.verifiedKeyTag;
-        break;
+      if (check.valid && check.verifiedDnskey) {
+        verifiedDnskeySigners.set(dnskeyId(check.verifiedDnskey), check.verifiedDnskey);
       }
-      if (check.reason) lastReason = check.reason;
     }
-    verifiedPayloadChecks.push({
-      name: owner,
-      type: payload.type,
-      valid: res.rcode === "NOERROR" && passedKeyTag !== undefined,
-      ...(passedKeyTag !== undefined ? { keyTag: passedKeyTag } : { reason: lastReason }),
-    });
+
+    const soaRrs = soaRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.SOA);
+    const soaSigs = soaRes.answers
+      .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+      .map((r) => r.decoded as ParsedRrsig)
+      .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.SOA);
+
+    const verifiedSoaSigners = new Map<string, DnskeyRecord>();
+    for (const sig of soaSigs) {
+      const check = verifyRrsetRrsig({
+        ownerName: zone,
+        rrtype: DNS_TYPE_CODES.SOA,
+        rrsetCanonicalRdatas: soaRrs.map((r) => r.canonicalRdata),
+        rrsig: sig,
+        dnskeys: liveDnskeys,
+        expectedSignerZone: zone,
+        nowSeconds,
+        minMarginSeconds: margin,
+      });
+      if (check.valid && check.verifiedDnskey) {
+        verifiedSoaSigners.set(dnskeyId(check.verifiedDnskey), check.verifiedDnskey);
+      }
+    }
+
+    const endpointPayloadChecks: Array<{ name: string; type: string; valid: boolean; keyTag?: number; reason?: string }> = [];
+    for (const payload of options.requiredPayloads ?? []) {
+      const owner = normalizeFqdn(payload.name);
+      const rrtype = DNS_TYPE_CODES[payload.type];
+      const res = await queryDnsUdp({ host: endpoint.host, port: endpoint.port, name: owner, type: payload.type, rd: false, dnssecOk: true });
+      const matchingRrs = res.answers.filter((r) => r.name === owner && r.type === rrtype);
+      const sigs = res.answers
+        .filter((r) => r.name === owner && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+        .map((r) => r.decoded as ParsedRrsig)
+        .filter((sig) => sig.typeCovered === rrtype);
+      let passedKeyTag: number | undefined;
+      let lastReason = matchingRrs.length === 0 ? "rrset_missing" : sigs.length === 0 ? "rrsig_missing" : "verification_failed";
+      for (const sig of sigs) {
+        const check = verifyRrsetRrsig({
+          ownerName: owner,
+          rrtype,
+          rrsetCanonicalRdatas: matchingRrs.map((r) => r.canonicalRdata),
+          rrsig: sig,
+          dnskeys: liveDnskeys,
+          expectedSignerZone: zone,
+          nowSeconds,
+          minMarginSeconds: margin,
+        });
+        if (check.valid) {
+          passedKeyTag = check.verifiedKeyTag;
+          break;
+        }
+        if (check.reason) lastReason = check.reason;
+      }
+      endpointPayloadChecks.push({
+        name: owner,
+        type: payload.type,
+        valid: res.rcode === "NOERROR" && passedKeyTag !== undefined,
+        ...(passedKeyTag !== undefined ? { keyTag: passedKeyTag } : { reason: lastReason }),
+      });
+    }
+
+    const endpointValid =
+      dnskeyRes.rcode === "NOERROR" &&
+      soaRes.rcode === "NOERROR" &&
+      liveDnskeys.length > 0 &&
+      verifiedDnskeySigners.size > 0 &&
+      verifiedSoaSigners.size > 0 &&
+      endpointPayloadChecks.every((c) => c.valid);
+
+    if (endpointValid) {
+      probedAddresses.push(endpointLabel);
+    } else {
+      allEndpointsValid = false;
+      endpointFailures.push(
+        `${endpointLabel}(DNSKEY=${dnskeyRes.rcode},SOA=${soaRes.rcode},dnskeySigners=${verifiedDnskeySigners.size},soaSigners=${verifiedSoaSigners.size})`,
+      );
+    }
+
+    if (combinedLiveDnskeys === null) {
+      combinedLiveDnskeys = liveDnskeys;
+    } else {
+      const liveSet = new Set(liveDnskeys.map(dnskeyId));
+      combinedLiveDnskeys = combinedLiveDnskeys.filter((k) => liveSet.has(dnskeyId(k)));
+    }
+    if (combinedVerifiedDnskeySigners === null) {
+      combinedVerifiedDnskeySigners = verifiedDnskeySigners;
+    } else {
+      for (const id of Array.from(combinedVerifiedDnskeySigners.keys())) {
+        if (!verifiedDnskeySigners.has(id)) combinedVerifiedDnskeySigners.delete(id);
+      }
+    }
+    if (combinedVerifiedSoaSigners === null) {
+      combinedVerifiedSoaSigners = verifiedSoaSigners;
+    } else {
+      for (const id of Array.from(combinedVerifiedSoaSigners.keys())) {
+        if (!verifiedSoaSigners.has(id)) combinedVerifiedSoaSigners.delete(id);
+      }
+    }
+    allPayloadChecks.push(...endpointPayloadChecks);
   }
 
+  const finalLiveDnskeys = combinedLiveDnskeys ?? [];
+  const finalVerifiedDnskeySigners = Array.from(combinedVerifiedDnskeySigners?.values() ?? []);
+  const finalVerifiedSoaSigners = Array.from(combinedVerifiedSoaSigners?.values() ?? []);
+  const verifiedDnskeySigningKeyTags = Array.from(
+    new Set(finalVerifiedDnskeySigners.map((k) => computeDsFromDnskey(zone, k, 2).keyTag)),
+  ).sort((a, b) => a - b);
+  const verifiedSoaKeyTags = Array.from(
+    new Set(finalVerifiedSoaSigners.map((k) => computeDsFromDnskey(zone, k, 2).keyTag)),
+  ).sort((a, b) => a - b);
   const dnssecValid =
-    dnskeyRes.rcode === "NOERROR" &&
-    soaRes.rcode === "NOERROR" &&
-    liveDnskeys.length > 0 &&
-    verifiedDnskeySigningKeyTags.length > 0 &&
-    verifiedSoaKeyTags.length > 0 &&
-    verifiedPayloadChecks.every((c) => c.valid);
+    allEndpointsValid &&
+    finalLiveDnskeys.length > 0 &&
+    finalVerifiedDnskeySigners.length > 0 &&
+    finalVerifiedSoaSigners.length > 0 &&
+    allPayloadChecks.every((c) => c.valid);
 
   return {
     checkedAtSeconds: nowSeconds,
-    liveDnskeys,
-    verifiedDnskeySigningKeyTags: verifiedDnskeySigningKeyTags.sort((a, b) => a - b),
-    verifiedSoaKeyTags: verifiedSoaKeyTags.sort((a, b) => a - b),
-    ...(verifiedPayloadChecks.length > 0 ? { verifiedPayloadChecks } : {}),
+    probedZone: zone,
+    probedAddresses,
+    liveDnskeys: finalLiveDnskeys,
+    verifiedDnskeySigners: finalVerifiedDnskeySigners,
+    verifiedDnskeySigningKeyTags,
+    verifiedSoaSigners: finalVerifiedSoaSigners,
+    verifiedSoaKeyTags,
+    ...(allPayloadChecks.length > 0 ? { verifiedPayloadChecks: allPayloadChecks } : {}),
     dnssecValid,
     detail: dnssecValid
-      ? `cryptographically verified DNSKEY (keyTags=${verifiedDnskeySigningKeyTags.join(",")}), SOA (keyTags=${verifiedSoaKeyTags.join(",")}), and ${verifiedPayloadChecks.length} payload RRset(s)`
-      : `cryptographic DNSSEC verification failed (DNSKEY=${dnskeyRes.rcode}, SOA=${soaRes.rcode}, verifiedDnskeyTags=[${verifiedDnskeySigningKeyTags.join(",")}], verifiedSoaTags=[${verifiedSoaKeyTags.join(",")}], payloadFailures=${verifiedPayloadChecks.filter((c) => !c.valid).map((c) => `${c.name}/${c.type}:${c.reason}`).join(",")})`,
+      ? `cryptographically verified DNSKEY (keyTags=${verifiedDnskeySigningKeyTags.join(",")}), SOA (keyTags=${verifiedSoaKeyTags.join(",")}), and ${allPayloadChecks.length} payload check(s) across [${probedAddresses.join(",")}]`
+      : `cryptographic DNSSEC verification failed (${endpointFailures.join("; ")}, payloadFailures=${allPayloadChecks.filter((c) => !c.valid).map((c) => `${c.name}/${c.type}:${c.reason}`).join(",")})`,
   };
 }
