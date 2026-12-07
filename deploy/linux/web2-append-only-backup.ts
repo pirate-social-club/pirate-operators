@@ -49,6 +49,7 @@ export interface PreservedControlFileRecord {
     | "hostAdmission"
     | "web2Launch"
     | "web2BoundRuntime"
+    | "ingressCaddyfile"
     | "serviceBackend"
     | "serviceRuntimeProfile"
     | "serviceLocalInstallation";
@@ -1067,7 +1068,10 @@ export async function createAndVerifyPreMigrationBackup(options: {
         }
       }
       if (!exists) continue;
-      const backupRelPath = `control-files/${item.key}.json`;
+      const backupRelPath =
+        item.key === "ingressCaddyfile"
+          ? "control-files/ingressCaddyfile.caddyfile"
+          : `control-files/${item.key}.json`;
       const copied = await copyPrivateFileVerified(
         item.sourcePath,
         join(stagingDir, backupRelPath),
@@ -1458,7 +1462,10 @@ export async function preserveSuccessorStateForRestore(options: {
         if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
         throw err;
       }
-      const backupRelPath = `control-files/${item.label}.json`;
+      const backupRelPath =
+        item.label === "ingressCaddyfile"
+          ? "control-files/ingressCaddyfile.caddyfile"
+          : `control-files/${item.label}.json`;
       const copied = await copyPrivateFileVerified(
         item.path,
         join(stagingDir, backupRelPath),

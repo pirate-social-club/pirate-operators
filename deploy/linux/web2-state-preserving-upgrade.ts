@@ -71,7 +71,11 @@ import {
   validateWeb2TelegramPolicy,
 } from "./web2-telegram-release.ts";
 import { createMaintenanceGuard } from "./maintenance-guard.ts";
-import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
+import {
+  publicIngressFrom,
+  renderPublicIngress,
+  type PublicIngress,
+} from "./public-ingress.ts";
 import {
   selectWeb2PrivateDance,
   validateWeb2SchemaPlan,
@@ -299,13 +303,13 @@ const PHASE_ORDER: Record<Web2UpgradePhase, number> = {
   completed: 12,
 };
 
-async function writeAtomicPrivateJson(path: string, value: unknown) {
+async function writeAtomicPrivateBytes(path: string, bytes: Buffer) {
   await privateDirectory(dirname(path));
   const temporary = path + ".tmp-" + randomBytes(12).toString("hex");
   const file = await open(temporary, "wx", 0o600);
   try {
     try {
-      await file.writeFile(JSON.stringify(value) + "\n");
+      await file.writeFile(bytes);
       await file.sync();
     } finally {
       await file.close();
@@ -315,6 +319,27 @@ async function writeAtomicPrivateJson(path: string, value: unknown) {
   } finally {
     await rm(temporary, { force: true });
   }
+}
+
+async function optionalPrivateBytes(
+  path: string,
+  maxBytes = 256 * 1024,
+): Promise<Buffer | null> {
+  try {
+    const handle = await privateFile(path, maxBytes);
+    try {
+      return await handle.readFile();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function writeAtomicPrivateJson(path: string, value: unknown) {
+  await writeAtomicPrivateBytes(path, Buffer.from(JSON.stringify(value) + "\n"));
 }
 
 export function extractConfiguredMirrors(
@@ -1840,6 +1865,7 @@ export async function executeWeb2StatePreservingUpgrade(
     lease.installationId,
   );
 
+  const priorIngress = publicIngressFrom(priorPolicy.ingress);
   const ingress = publicIngressFrom(successorPolicy.ingress);
   assert(ingress.origin === successorPolicy.origin, "web2_upgrade_origin_mismatch");
   const targetDigest = web2TargetDigest(
@@ -1864,6 +1890,10 @@ export async function executeWeb2StatePreservingUpgrade(
     planDirectory,
     "web2-upgrade-prior-launch.json",
   );
+  const priorIngressBackupPath = join(
+    planDirectory,
+    "web2-upgrade-prior-ingress.caddyfile",
+  );
   const journalPath = join(planDirectory, "web2-upgrade-journal.json");
   const completedPath = join(planDirectory, "web2-upgrade-completed.json");
   const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
@@ -1884,6 +1914,7 @@ export async function executeWeb2StatePreservingUpgrade(
     stagedAdmissionPath,
     priorAdmissionBackupPath,
     priorLaunchBackupPath,
+    priorIngressBackupPath,
     journalPath,
   ];
 
@@ -2514,6 +2545,23 @@ export async function executeWeb2StatePreservingUpgrade(
       "web2-upgrade-prior-launch",
       existingLaunch,
     );
+    const priorIngressBytes = await optionalPrivateBytes(
+      priorIngress.configurationFile,
+    );
+    if (priorIngressBytes !== null) {
+      const existingIngressBackup = await optionalPrivateBytes(
+        priorIngressBackupPath,
+      );
+      if (existingIngressBackup !== null) {
+        insist(
+          existingIngressBackup.equals(priorIngressBytes),
+          "web2_upgrade_prior_ingress_backup_changed",
+          409,
+        );
+      } else {
+        await writeAtomicPrivateBytes(priorIngressBackupPath, priorIngressBytes);
+      }
+    }
     const graph = buildGraph();
     const releaseBody: FullRelease = {
       ...structuredClone(bootstrap),
@@ -2727,6 +2775,11 @@ export async function executeWeb2StatePreservingUpgrade(
           sourcePath: join(planDirectory, "web2-bound-runtime.json"),
           required: false,
         },
+        {
+          key: "ingressCaddyfile",
+          sourcePath: priorIngress.configurationFile,
+          required: false,
+        },
       ];
       if (serviceBootPromotion) {
         controlFilesToPreserve.push(
@@ -2871,6 +2924,18 @@ export async function executeWeb2StatePreservingUpgrade(
       upgradeDigest,
     };
     await writeAtomicPrivateJson(launchPath, launchConfig);
+    const existingIngressConfig = await optionalPrivateBytes(
+      ingress.configurationFile,
+    );
+    if (existingIngressConfig !== null) {
+      const renderedSuccessorIngress = Buffer.from(renderPublicIngress(ingress));
+      if (!existingIngressConfig.equals(renderedSuccessorIngress)) {
+        await writeAtomicPrivateBytes(
+          ingress.configurationFile,
+          renderedSuccessorIngress,
+        );
+      }
+    }
     await advance("committed", upgradeDigest);
     await lease.record("web2-upgrade-committed", {
       installationId: lease.installationId,
@@ -3021,6 +3086,11 @@ export async function rollbackStoppedWeb2Upgrade(
     planDirectory,
     "web2-upgrade-prior-launch.json",
   );
+  const priorIngressBackupPath = join(
+    planDirectory,
+    "web2-upgrade-prior-ingress.caddyfile",
+  );
+  const priorIngress = publicIngressFrom(priorPolicy.ingress);
   const launchPath = join(planDirectory, "web2-launch.json");
   const upgradePath = join(planDirectory, "web2-upgrade.json");
 
@@ -3257,6 +3327,15 @@ export async function rollbackStoppedWeb2Upgrade(
       );
       await writeAtomicPrivateJson(launchPath, priorLaunchBackup);
     }
+    const priorIngressBackup = await optionalPrivateBytes(
+      priorIngressBackupPath,
+    );
+    if (priorIngressBackup !== null) {
+      await writeAtomicPrivateBytes(
+        priorIngress.configurationFile,
+        priorIngressBackup,
+      );
+    }
     await rm(upgradePath, { force: true });
     await syncDirectory(planDirectory);
   }
@@ -3307,6 +3386,7 @@ export async function rollbackStoppedWeb2Upgrade(
     stagedAdmissionPath,
     priorAdmissionBackupPath,
     priorLaunchBackupPath,
+    priorIngressBackupPath,
     journalPath,
   ]);
   await lease.record("web2-upgrade-rolled-back", {
@@ -3396,6 +3476,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     join(planDirectory, "web2-upgrade-admission.json"),
     join(planDirectory, "web2-upgrade-prior-admission.json"),
     join(planDirectory, "web2-upgrade-prior-launch.json"),
+    join(planDirectory, "web2-upgrade-prior-ingress.caddyfile"),
     journalPath,
   ];
 
@@ -4891,6 +4972,7 @@ export async function restoreWeb2PreMigrationBackup(
     ];
     for (const ctrl of verifiedBackup.manifest.preservedControlFiles) {
       if (
+        ctrl.key === "ingressCaddyfile" ||
         ctrl.key === "serviceBackend" ||
         ctrl.key === "serviceRuntimeProfile" ||
         ctrl.key === "serviceLocalInstallation"
@@ -4995,6 +5077,7 @@ export async function restoreWeb2PreMigrationBackup(
       "hostAdmission",
       "web2Launch",
       "web2BoundRuntime",
+      "ingressCaddyfile",
       "serviceBackend",
       "serviceRuntimeProfile",
       "serviceLocalInstallation",
@@ -5164,6 +5247,7 @@ export async function restoreWeb2PreMigrationBackup(
     join(planDirectory, "web2-upgrade-admission.json"),
     join(planDirectory, "web2-upgrade-prior-admission.json"),
     join(planDirectory, "web2-upgrade-prior-launch.json"),
+    join(planDirectory, "web2-upgrade-prior-ingress.caddyfile"),
     restoreJournalPath,
   ]);
   await rm(initReceiptPath, { force: true }).catch(() => {});

@@ -72,7 +72,10 @@ import {
   startManagedKeyAgent,
   type Web2SigningAdmission,
 } from "../deploy/linux/managed-key-channel.ts";
-import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import {
+  renderPublicIngress,
+  type PublicIngress,
+} from "../deploy/linux/public-ingress.ts";
 import {
   upgradeWeb2Schema,
   type Web2SchemaPlan,
@@ -2603,6 +2606,16 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   const stagedPath = join(f.dirs.plan, "web2-upgrade-staged.json");
   const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+  const ingressConfigPath = f.priorPolicy.body.ingress.configurationFile;
+  const expectedSuccessorIngress = renderPublicIngress(
+    f.successorPolicy.body.ingress,
+  );
+  const legacyGen1Ingress = expectedSuccessorIngress.replace(
+    "  @compressible {\n    not path /api/public/posts/*/audio\n    not header Range *\n  }\n  handle {\n    encode @compressible zstd gzip\n",
+    "  handle {\n",
+  );
+  assert.notEqual(legacyGen1Ingress, expectedSuccessorIngress);
+  await writeFile(ingressConfigPath, legacyGen1Ingress, { mode: 0o600 });
 
   // --- Part A: Durable rollback across failed AND interrupted prior restart ---
   const st0 = await f.docker.readState();
@@ -2738,7 +2751,8 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   );
   assert.equal((await f.docker.readState()).containers.length, 1);
   assert.equal((await f.docker.readState()).containers[0]!.State.Status, "created");
-  // Confirm Stage 4 already overwrote launch config to generation 2 while preserving backups!
+  // Confirm Stage 4 already overwrote launch config to generation 2 and promoted
+  // ingress.Caddyfile to the successor render while preserving backups!
   assert.equal(
     (
       await readPrivateJSON<Web2LaunchConfiguration>(
@@ -2747,9 +2761,22 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
     ).minimumGeneration,
     2,
   );
+  assert.equal(
+    await readFile(ingressConfigPath, "utf8"),
+    expectedSuccessorIngress,
+  );
   const postCommitRollback = await runOperatorCli(f.cliConfigPath, "rollback");
   assert.equal(postCommitRollback.exitCode, 0, postCommitRollback.stderr);
   await assert.rejects(() => lstat(journalPath), /ENOENT/);
+  await assert.rejects(
+    () => lstat(join(f.dirs.plan, "web2-upgrade-prior-ingress.caddyfile")),
+    /ENOENT/,
+  );
+  assert.equal(
+    await readFile(ingressConfigPath, "utf8"),
+    legacyGen1Ingress,
+    "post-commit rollback must restore prior ingress.Caddyfile byte-for-byte",
+  );
   assert.equal(
     (
       await readPrivateJSON<Web2LaunchConfiguration>(
@@ -3011,6 +3038,11 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   assert.deepEqual(
     JSON.parse(boundary3Run.stdout.trim()) as Web2StatePreservingUpgradeOutcome,
     outcome,
+  );
+  assert.equal(
+    await readFile(ingressConfigPath, "utf8"),
+    expectedSuccessorIngress,
+    "completed upgrade must leave ingress.Caddyfile matching successor renderPublicIngress",
   );
   assert.deepEqual((await f.docker.readState()).counts, countsAtCompletion);
 });
@@ -6528,6 +6560,22 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     /ENOENT/,
   );
 
+  // Seed legacy pre-compression ingress.Caddyfile (as written by b427d02b) so
+  // upgrade promotion, pre-migration backup custody, and restore-backup byte-for-byte
+  // restoration are all proven on the append-only upgrade path.
+  const appendIngressConfigPath = f.priorPolicy.body.ingress.configurationFile;
+  const expectedAppendSuccessorIngress = renderPublicIngress(
+    f.successorPolicy.body.ingress,
+  );
+  const legacyAppendGen1Ingress = expectedAppendSuccessorIngress.replace(
+    "  @compressible {\n    not path /api/public/posts/*/audio\n    not header Range *\n  }\n  handle {\n    encode @compressible zstd gzip\n",
+    "  handle {\n",
+  );
+  assert.notEqual(legacyAppendGen1Ingress, expectedAppendSuccessorIngress);
+  await writeFile(appendIngressConfigPath, legacyAppendGen1Ingress, {
+    mode: 0o600,
+  });
+
   // --- Part A0: Interrupt append-only upgrade DURING backing_up leaving a stale
   //     .staging-* directory -> rollback cleans stale staging and restarts untouched gen-1;
   //     then interrupt DURING backing_up again and prove forward retry cleans stale staging! ---
@@ -6708,6 +6756,11 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     ],
   );
   assert(upgOutcome.backupManifestPath);
+  assert.equal(
+    await readFile(appendIngressConfigPath, "utf8"),
+    expectedAppendSuccessorIngress,
+    "append-only upgrade must promote ingress.Caddyfile for successor retainPublicIngress",
+  );
   assert(upgOutcome.backupManifestSha256);
 
   // Completed receipt binds durable backup manifest digest; boot entry promoted to gen-2.
@@ -7709,11 +7762,34 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   // Preserved successor snapshot retains rewound post-upgrade Dance DB rows!
   const preservedManifest = await readPrivateJSON<{
     databaseFiles: Array<{ backupRelPath: string; kind: string }>;
+    controlFiles: Array<{ label: string; backupRelPath: string; sha256: string }>;
   }>(
     join(
       restoreReceipt.preservedSuccessorDir,
       "web2-preserved-successor.json",
     ),
+  );
+  assert.equal(
+    await readFile(appendIngressConfigPath, "utf8"),
+    legacyAppendGen1Ingress,
+    "restore-backup must restore prior gen-1 ingress.Caddyfile byte-for-byte",
+  );
+  const preservedIngressEntry = preservedManifest.controlFiles.find(
+    (entry) => entry.label === "ingressCaddyfile",
+  );
+  assert(
+    preservedIngressEntry,
+    "preserved successor snapshot must record successor ingress.Caddyfile",
+  );
+  assert.equal(
+    await readFile(
+      join(
+        restoreReceipt.preservedSuccessorDir,
+        preservedIngressEntry.backupRelPath,
+      ),
+      "utf8",
+    ),
+    expectedAppendSuccessorIngress,
   );
   const preservedAppDb = preservedManifest.databaseFiles.find(
     (entry) => entry.kind === "sqlite",
