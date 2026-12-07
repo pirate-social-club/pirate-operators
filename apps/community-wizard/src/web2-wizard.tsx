@@ -76,6 +76,26 @@ const walletError = (code: string) =>
     code,
   );
 
+const PUBLISHING_OWNER_PREFIX = "pirate.web2.publishingOwner:";
+function readStoredOwner(communityId: string): string | null {
+  try {
+    return window.sessionStorage.getItem(PUBLISHING_OWNER_PREFIX + communityId);
+  } catch {
+    return null;
+  }
+}
+function writeStoredOwner(communityId: string, value: string): void {
+  try {
+    if (value) window.sessionStorage.setItem(PUBLISHING_OWNER_PREFIX + communityId, value);
+    else window.sessionStorage.removeItem(PUBLISHING_OWNER_PREFIX + communityId);
+  } catch {}
+}
+function clearStoredOwner(communityId: string): void {
+  try {
+    window.sessionStorage.removeItem(PUBLISHING_OWNER_PREFIX + communityId);
+  } catch {}
+}
+
 export function Web2Wizard() {
   const api = createWeb2WizardClient();
   const [snapshot, setSnapshot] = createSignal<Web2Snapshot>();
@@ -103,6 +123,8 @@ export function Web2Wizard() {
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
+  const [ownerDraft, setOwnerDraft] = createSignal<string | null>(null);
+  const [ownerError, setOwnerError] = createSignal<string>();
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
 
@@ -848,8 +870,30 @@ export function Web2Wizard() {
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     if (!publishing) {
       const controller = v.selection!.controller;
-      const prepare = () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
-      return { page: "wait", kind: "registering", auto: ["publishing-prepare", prepare] };
+      const communityId = v.selection!.communityId;
+      return {
+        page: "approve",
+        kind: "publish",
+        approve: async () => {
+          const raw = (ownerDraft() ?? readStoredOwner(communityId) ?? controller).trim();
+          const chosen = (raw || controller).toLowerCase();
+          if (!/^0x[0-9a-f]{40}$/.test(chosen) || /^0x0+$/.test(chosen)) {
+            setOwnerError("Enter a valid wallet address.");
+            return snapshot()!;
+          }
+          setOwnerError(undefined);
+          const prepared = await send("publishing-prepare", { ownerWallet: chosen, rolesReviewed: true });
+          clearStoredOwner(communityId);
+          setOwnerDraft(null);
+          const pub = prepared.view.publishing!;
+          const sig = await sign(pub.typedData, pub.requestDigest);
+          return api.send(
+            "publishing-authorize",
+            { signature: sig, requestDigest: pub.requestDigest, reviewed: true },
+            prepared,
+          );
+        },
+      };
     }
     if (!publishing.authorized)
       return {
@@ -984,7 +1028,13 @@ export function Web2Wizard() {
 
   const approvalRows = (kind: "register" | "install" | "publish") => {
     const v = view()!;
-    if (kind === "publish") return [{ label: "Publisher", value: "This server" }];
+    if (kind === "publish") {
+      const rows = [{ label: "Publisher", value: "This server" }];
+      if (v.publishing?.authorization.ownerWallet) {
+        rows.unshift({ label: "Owner", value: v.publishing.authorization.ownerWallet });
+      }
+      return rows;
+    }
     const rows = [
       { label: "Community", value: v.selection!.name },
       { label: "Address", value: new URL(v.selection!.origin).host },
@@ -1136,6 +1186,23 @@ export function Web2Wizard() {
                   setFailure(null);
                   void perform(s().approve);
                 }}
+                ownerField={
+                  s().kind === "publish" && !view()?.publishing && view()?.selection
+                    ? {
+                        value:
+                          ownerDraft() ??
+                          readStoredOwner(view()!.selection!.communityId) ??
+                          view()!.selection!.controller,
+                        error: ownerError(),
+                        onInput: (value) => {
+                          setOwnerDraft(value);
+                          setOwnerError(undefined);
+                          const cid = view()?.selection?.communityId;
+                          if (cid) writeStoredOwner(cid, value.trim());
+                        },
+                      }
+                    : undefined
+                }
                 rows={approvalRows(s().kind)}
               />
             )}

@@ -309,6 +309,12 @@ export interface ApprovalPageProps {
   kind: keyof typeof APPROVALS;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
   rows: { label: string; value: string }[];
+  /** Optional fresh-install publishing owner wallet selector before publishing-prepare runs. */
+  ownerField?: {
+    value: string;
+    onInput?: (value: string) => void;
+    error?: string;
+  };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
   onBack?: () => void;
@@ -331,6 +337,18 @@ export function ApprovalPage(props: ApprovalPageProps) {
           )}
         </For>
       </dl>
+      <Show when={props.ownerField}>
+        {(field) => (
+          <SetupField
+            error={field().error}
+            label="Publishing owner wallet"
+            note={field().error ? undefined : "Defaults to your connected wallet."}
+            onInput={field().onInput}
+            placeholder="0x…"
+            value={field().value}
+          />
+        )}
+      </Show>
       <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
     </SetupShell>
   );
