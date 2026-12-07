@@ -1,11 +1,13 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityScheduled,
+  TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { canonical, CommunityError, insist } from "../packages/community/common.ts";
+import { TelegramError } from "../packages/telegram/contracts.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 
@@ -63,3 +65,41 @@ export default {
     await communityScheduled(bound);
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
+
+/** Exported Durable Object class for the installed Linux workerd runtime.
+ * Enforces the installed community original binding before handling any
+ * Telegram webhook delivery or SQLite alarm tick. */
+export class TelegramSignupFreeState {
+  private readonly ctx: DurableObjectState;
+  private readonly env: LinuxCommunityEnv;
+  private implementation?: TelegramSignupFreeStateImplementation;
+  constructor(ctx: DurableObjectState, env: LinuxCommunityEnv) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  private async ready() {
+    const deployment = readCommunityDeploymentProfile(
+      this.env.COMMUNITY_DEPLOYMENT_PROFILE_JSON,
+    );
+    const bound = await installedOriginal(this.env, deployment);
+    return (this.implementation ??= new TelegramSignupFreeStateImplementation(
+      this.ctx,
+      bound,
+    ));
+  }
+  async fetch(request: Request): Promise<Response> {
+    try {
+      return await (await this.ready()).fetch(request);
+    } catch (error) {
+      if (error instanceof CommunityError || error instanceof TelegramError)
+        return Response.json(
+          { error: error.code },
+          { status: error.status, headers: { "cache-control": "no-store" } },
+        );
+      throw error;
+    }
+  }
+  async alarm(): Promise<void> {
+    await (await this.ready()).alarm();
+  }
+}
