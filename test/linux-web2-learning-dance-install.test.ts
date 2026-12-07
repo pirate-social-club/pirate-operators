@@ -21,15 +21,48 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { createServer as createNetServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { networkInterfaces, tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { build } from "esbuild";
+
+interface WsSocketLike {
+  readyState: number;
+  OPEN: number;
+  CLOSED: number;
+  send(data: string | Buffer): void;
+  close(): void;
+  terminate(): void;
+  on(event: string, listener: (...args: unknown[]) => void): void;
+  once(event: string, listener: (...args: unknown[]) => void): void;
+}
+interface WsServerLike {
+  clients: Set<WsSocketLike>;
+  handleUpgrade(
+    req: unknown,
+    socket: unknown,
+    head: unknown,
+    cb: (ws: WsSocketLike) => void,
+  ): void;
+  close(cb: () => void): void;
+}
+const { WebSocket: WsClient, WebSocketServer } = createRequire(
+  import.meta.url,
+)("ws") as {
+  WebSocket: new (
+    url: string,
+    options?: Record<string, unknown>,
+  ) => WsSocketLike;
+  WebSocketServer: new (options: { noServer: boolean }) => WsServerLike;
+};
 import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
 import {
   createPublicClient,
@@ -46,17 +79,19 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { buildCommunityArtifacts } from "../harness/community-artifacts.ts";
+import { buildCompleteLinuxArtifacts } from "../harness/linux-full-target/build-complete-artifacts.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   DEFAULT_ALIGNMENT,
   simulatedAlignment,
+  SimulatedScribeStream,
+  type SimulatedAlignment,
   type SimulatedStream,
 } from "../harness/karaoke-elevenlabs-simulator.ts";
-import { openAttempt, type Attempt } from "../harness/karaoke-client.ts";
 import { firstSongFixture } from "../harness/karaoke-live.ts";
 import { probeDanceSongAudio } from "../services/dance-song-projection.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import {
   acquireOperation,
   processIdentity,
@@ -66,17 +101,26 @@ import {
   startManagedKeyAgent,
 } from "../deploy/linux/managed-key-channel.ts";
 import type { AddressInfo } from "node:net";
-import { openCommunitySpeechVault } from "../deploy/linux/community-speech-bootstrap.ts";
-import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
 import {
-  fetchCommunitySpeechSocket,
-  listenCommunitySpeech,
-} from "../deploy/linux/community-speech-socket.ts";
+  openCommunitySpeechVault,
+  openInstalledCommunitySpeech,
+} from "../deploy/linux/community-speech-bootstrap.ts";
 import {
-  applyWeb2PrivatePracticeToGraph,
-  buildWeb2PrivatePracticeReleaseBindings,
+  web2PrivatePracticeMigrations,
+  type Web2PrivatePracticePolicySelection,
 } from "../deploy/linux/web2-private-practice-release.ts";
-import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
+import {
+  createWeb2RuntimeBinder,
+  web2TargetDigest,
+  type Web2RuntimeBindingPolicy,
+} from "../deploy/linux/web2-runtime-binding.ts";
+import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
+import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
 import type { Web2ActionView, Web2WizardView } from "../apps/community-wizard/server/web2-setup.ts";
@@ -101,8 +145,6 @@ import {
   web2ProfileDocument,
 } from "../packages/community/web2-directory.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
-import { communityMediaRender } from "../packages/community-media/processor-transport.ts";
-import { MediaRepository } from "../packages/community-media/repository.ts";
 import { sha256 as mediaSha256 } from "../packages/community-media/validation.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
@@ -525,6 +567,424 @@ async function callHttpsListener(
   });
 }
 
+const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
+
+async function ensureRfc1918Peer(): Promise<{
+  peer: string;
+  cleanup: () => Promise<void>;
+}> {
+  const all = Object.values(networkInterfaces()).flatMap((list) => list ?? []);
+  const external = all.find(
+    (entry) => entry.family === "IPv4" && !entry.internal && RFC1918_RE.test(entry.address),
+  );
+  if (external) return { peer: external.address, cleanup: async () => {} };
+  const internal = all.find(
+    (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
+  );
+  if (internal) return { peer: internal.address, cleanup: async () => {} };
+  // Inside CI's isolated `unshare --net` namespace only `lo` exists; attach a
+  // disposable RFC1918 alias on `lo` and remove it on cleanup so workerd's
+  // explicit private fixture peer invariant stays intact.
+  const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
+  const runIp = promisify(execFile);
+  await runIp("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
+  return {
+    peer,
+    cleanup: async () => {
+      await runIp("ip", ["addr", "del", `${peer}/32`, "dev", "lo"]).catch(
+        () => {},
+      );
+    },
+  };
+}
+
+async function pickFreePort(): Promise<number> {
+  const srv = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => resolve());
+  });
+  const port = (srv.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function restoreWritableDir(dir: string) {
+  try {
+    await chmod(dir, 0o700);
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const target = join(dir, entry.name);
+      if (entry.isDirectory()) await restoreWritableDir(target);
+      else await chmod(target, 0o600);
+    }
+  } catch {
+    // Best-effort cleanup if directory was partially created or already removed.
+  }
+}
+
+async function findSqliteFile(rootDir: string): Promise<string> {
+  const queue = [rootDir];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) queue.push(full);
+      else if (entry.name.endsWith(".sqlite")) return full;
+    }
+  }
+  throw new Error(`sqlite_file_not_found_under:${rootDir}`);
+}
+
+async function readSqliteRow<T>(
+  databaseRoot: string,
+  sql: string,
+  params: Array<string | number | null>,
+): Promise<T | undefined> {
+  const file = await findSqliteFile(databaseRoot);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare(sql).get(...params) as T | undefined;
+  } finally {
+    db.close();
+  }
+}
+
+async function startLocalExternalFixtures(options: {
+  peer: string;
+  rpcUpstreamUrl: string;
+  ipfsDocs: Map<string, Uint8Array>;
+  issuedSpeechTokens: Set<string>;
+  karaokeStreams: SimulatedStream[];
+  onRendererHit?: () => void;
+  onSpeechWsHit?: () => void;
+}) {
+  const wss = new WebSocketServer({ noServer: true });
+  let streamCursor = 0;
+
+  const server = createHttpServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url ?? "/", `http://${options.peer}`);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = Buffer.concat(chunks);
+
+      if (reqUrl.pathname.startsWith("/fixture/rpc")) {
+        const subPath = reqUrl.pathname.slice("/fixture/rpc".length) || "/";
+        const upstream = await fetch(
+          `${options.rpcUpstreamUrl}${subPath}${reqUrl.search}`,
+          {
+            method: req.method,
+            headers: {
+              "content-type":
+                (req.headers["content-type"] as string | undefined) ??
+                "application/json",
+            },
+            body:
+              req.method === "GET" || req.method === "HEAD" ? undefined : body,
+          },
+        );
+        const replyBytes = Buffer.from(await upstream.arrayBuffer());
+        res.writeHead(upstream.status, {
+          "content-type":
+            upstream.headers.get("content-type") ?? "application/json",
+          "content-length": String(replyBytes.byteLength),
+        });
+        res.end(replyBytes);
+        return;
+      }
+
+      if (reqUrl.pathname.startsWith("/fixture/ipfs")) {
+        const subPath = reqUrl.pathname.slice("/fixture/ipfs".length);
+        const cid = subPath.replace(/^\/ipfs\//, "");
+        const doc = options.ipfsDocs.get(cid);
+        if (!doc) {
+          res.writeHead(404);
+          res.end("not_found");
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-length": String(doc.byteLength),
+        });
+        res.end(Buffer.from(doc));
+        return;
+      }
+
+      if (reqUrl.pathname.startsWith("/fixture/renderer")) {
+        options.onRendererHit?.();
+        const ctxRaw = req.headers["x-media-render-context"];
+        const ctx = JSON.parse(
+          typeof ctxRaw === "string" ? ctxRaw : "{}",
+        ) as { durationSamples?: number };
+        const rendered = new Uint8Array(body);
+        const facts = {
+          sha256: await mediaSha256(rendered),
+          bytes: rendered.byteLength,
+          durationMs: (ctx.durationSamples ?? 48_000) / 48,
+          width: 320,
+          height: 240,
+          videoCodec: "h264",
+          audioCodec: "aac",
+        };
+        res.writeHead(200, {
+          "content-type": "video/mp4",
+          "x-media-facts": JSON.stringify(facts),
+          "content-length": String(rendered.byteLength),
+        });
+        res.end(Buffer.from(rendered));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("unknown_fixture_route");
+    } catch (error) {
+      res.writeHead(500);
+      res.end(error instanceof Error ? error.message : "fixture_error");
+    }
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const reqUrl = new URL(req.url ?? "/", `http://${options.peer}`);
+    if (!reqUrl.pathname.startsWith("/fixture/speech/")) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const token = reqUrl.searchParams.get("token");
+    if (!token || !options.issuedSpeechTokens.delete(token)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    options.onSpeechWsHit?.();
+    wss.handleUpgrade(req, socket, head, (ws: WsSocketLike) => {
+      const script =
+        options.karaokeStreams[streamCursor++] ??
+        options.karaokeStreams.at(-1) ?? { words: [] };
+      const params: Record<string, string> = {};
+      reqUrl.searchParams.forEach((v, k) => {
+        params[k] = v;
+      });
+      const stream = new SimulatedScribeStream(
+        script,
+        params,
+        (text) => {
+          if (ws.readyState === ws.OPEN) ws.send(text);
+        },
+        () => {
+          ws.terminate();
+        },
+      );
+      ws.on("message", (data: unknown) => {
+        stream.receive(
+          typeof data === "string"
+            ? data
+            : data instanceof Uint8Array
+              ? Buffer.from(data).toString("utf8")
+              : String(data),
+        );
+      });
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, options.peer, () => resolve());
+  });
+  const port = (server.address() as AddressInfo).port;
+  return {
+    peer: options.peer,
+    port,
+    routes: [
+      { origin: "https://rpc.test", upstream: `http://${options.peer}:${port}/fixture/rpc` },
+      { origin: "https://ipfs.test", upstream: `http://${options.peer}:${port}/fixture/ipfs` },
+      { origin: "https://speech.test", upstream: `http://${options.peer}:${port}/fixture/speech` },
+      { origin: "https://renderer.test", upstream: `http://${options.peer}:${port}/fixture/renderer` },
+    ],
+    close: async () => {
+      for (const client of wss.clients) client.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function openHttpsKaraokeSocket(
+  port: number,
+  origin: string,
+  ca: Buffer,
+  ticketId: string,
+  proof: string,
+) {
+  const url = new URL(origin);
+  const wsUrl = `wss://127.0.0.1:${port}/attempt?ticketId=${encodeURIComponent(ticketId)}&proof=${encodeURIComponent(proof)}`;
+  const ws = new WsClient(wsUrl, {
+    headers: { host: url.host },
+    ca,
+    servername: url.hostname,
+  });
+  const ready = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("karaoke_ws_ready_timeout")),
+      15_000,
+    );
+    ws.once("error", (err: unknown) => {
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    });
+    ws.once("message", (data: unknown) => {
+      clearTimeout(timer);
+      resolve(
+        JSON.parse(
+          typeof data === "string"
+            ? data
+            : data instanceof Uint8Array
+              ? Buffer.from(data).toString("utf8")
+              : String(data),
+        ) as Record<string, unknown>,
+      );
+    });
+  });
+  return {
+    ws,
+    ready,
+    sendJson: (payload: unknown) => ws.send(JSON.stringify(payload)),
+    close: () =>
+      new Promise<void>((resolve) => {
+        if (ws.readyState === ws.CLOSED) {
+          resolve();
+          return;
+        }
+        ws.once("close", () => resolve());
+        ws.close();
+      }),
+  };
+}
+
+async function seedPublishedSongInWorkerdRoots(options: {
+  workerdBin: string;
+  releaseRoot: string;
+  durableScope: string;
+  databaseRoot: string;
+  objectsRoot: string;
+  tempDir: string;
+  sqlStatements: Array<{ sql: string; params: Array<string | number | null> }>;
+  objects: Array<{ key: string; bytesBase64: string; sha256: string }>;
+}): Promise<Record<string, string>> {
+  const seedScriptPath = join(options.tempDir, "seed.mjs");
+  const seedCapnpPath = join(options.tempDir, "seed.capnp");
+  const seedSockPath = join(options.tempDir, "seed.sock");
+  await writeFile(
+    seedScriptPath,
+    `export default {
+  async fetch(request, env) {
+    const body = await request.json();
+    const etags = {};
+    for (const obj of body.objects) {
+      const raw = Uint8Array.from(atob(obj.bytesBase64), (c) => c.charCodeAt(0));
+      const put = await env.MEDIA.put(obj.key, raw, { customMetadata: { sha256: obj.sha256 } });
+      etags[obj.key] = put.etag;
+    }
+    const stmts = body.sqlStatements.map((item) => {
+      const params = item.params.map((p) =>
+        typeof p === "string" && p.startsWith("__ETAG__:") ? etags[p.slice(9)] : p
+      );
+      return env.DB.prepare(item.sql).bind(...params);
+    });
+    await env.DB.batch(stmts);
+    return Response.json({ ok: true, etags });
+  }
+};
+`,
+  );
+  const q = JSON.stringify;
+  const mod = (f: string) => join(options.releaseRoot, f);
+  const capnp = `using Workerd = import ${q(mod("workerd.capnp"))};
+const config :Workerd.Config = (
+  extensions = [(modules = [
+    (name = "miniflare:shared", esModule = embed ${q(mod("shared.worker.js"))}),
+    (name = "miniflare:zod", esModule = embed ${q(mod("zod.worker.js"))})
+  ])],
+  services = [
+    (name = "database-storage", disk = (path = ${q(options.databaseRoot)}, writable = true, allowDotfiles = true)),
+    (name = "object-storage", disk = (path = ${q(options.objectsRoot)}, writable = true, allowDotfiles = true)),
+    (name = "deny", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(mod("deny.worker.mjs"))})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat"])),
+    (name = "d1-backend", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(mod("database.worker.js"))})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat", "service_binding_extra_handlers", "experimental"], bindings = [], durableObjectNamespaces = [(className = "D1DatabaseObject", uniqueKey = ${q("database-v1-" + options.durableScope)}, enableSql = true)], durableObjectStorage = (localDisk = "database-storage"), globalOutbound = "deny")),
+    (name = "d1-entry", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(mod("object-entry.worker.js"))})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat", "service_binding_extra_handlers"], bindings = [(name = "MINIFLARE_NAMESPACE", text = ${q("database-" + options.durableScope)}), (name = "MINIFLARE_OBJECT", durableObjectNamespace = (serviceName = "d1-backend", className = "D1DatabaseObject"))], globalOutbound = "deny")),
+    (name = "media-backend", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(mod("bucket.worker.js"))})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat", "service_binding_extra_handlers", "experimental"], bindings = [(name = "MINIFLARE_BLOBS", service = "object-storage")], durableObjectNamespaces = [(className = "R2BucketObject", uniqueKey = ${q("objects-v1-" + options.durableScope)}, enableSql = true)], durableObjectStorage = (localDisk = "object-storage"), globalOutbound = "deny")),
+    (name = "media-entry", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(mod("object-entry.worker.js"))})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat", "service_binding_extra_handlers"], bindings = [(name = "MINIFLARE_NAMESPACE", text = ${q("objects-" + options.durableScope)}), (name = "MINIFLARE_OBJECT", durableObjectNamespace = (serviceName = "media-backend", className = "R2BucketObject"))], globalOutbound = "deny")),
+    (name = "seed", worker = (modules = [(name = "entry.mjs", esModule = embed ${q(seedScriptPath)})], compatibilityDate = "2026-08-06", compatibilityFlags = ["nodejs_compat", "service_binding_extra_handlers"], bindings = [(name = "DB", wrapped = (moduleName = "cloudflare-internal:d1-api", innerBindings = [(name = "fetcher", service = "d1-entry")])), (name = "MEDIA", r2Bucket = "media-entry")], globalOutbound = "deny"))
+  ],
+  sockets = [(name = "seed", address = ${q("unix:" + seedSockPath)}, http = (), service = "seed")]
+);
+`;
+  await writeFile(seedCapnpPath, capnp);
+  const child = spawn(
+    options.workerdBin,
+    ["serve", "--experimental", "--import-path", "/", seedCapnpPath],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (d) => {
+    stderr += String(d);
+  });
+  try {
+    const payload = Buffer.from(
+      JSON.stringify({
+        sqlStatements: options.sqlStatements,
+        objects: options.objects,
+      }),
+    );
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        const reply = await new Promise<{ status: number; body: string }>(
+          (resolve, reject) => {
+            const req = httpRequest(
+              {
+                socketPath: seedSockPath,
+                path: "/seed",
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "content-length": String(payload.byteLength),
+                },
+              },
+              (res) => {
+                let text = "";
+                res.on("data", (c) => (text += String(c)));
+                res.on("end", () =>
+                  resolve({ status: res.statusCode ?? 500, body: text }),
+                );
+              },
+            );
+            req.once("error", reject);
+            req.end(payload);
+          },
+        );
+        assert.equal(reply.status, 200, `seed failed: ${reply.body} ${stderr}`);
+        return (JSON.parse(reply.body) as { etags: Record<string, string> }).etags;
+      } catch (err) {
+        if (
+          (err as NodeJS.ErrnoException).code === "ENOENT" &&
+          Date.now() < deadline
+        ) {
+          await new Promise((r) => setTimeout(r, 50));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    });
+  }
+}
+
 async function deployWeb2ContractsOnAnvil(
   anvil: Awaited<ReturnType<typeof startLocalAnvil>>,
   endpoints: { rpcProxyUrl: string; ipfsGatewayUrl: string },
@@ -651,24 +1111,30 @@ async function deployWeb2ContractsOnAnvil(
   const configPin = await pinJson(configBody);
   const config = parseWeb2Configuration(configBody);
 
+  const directoryProfileForReg = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: CHAIN_ID,
+    directory: directory.address,
+    directoryCodeHash: dirCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "aef30d0cbcdd8f10dd884ffa988292561c7e8267",
+    deploymentBlock: directory.block,
+    communityKey,
+    communityId,
+    installationId,
+  });
+  const regPlan = prepareWeb2Registration(
+    parseWeb2ProfileDocument(directoryProfileForReg),
+    configRev1Body,
+    configRev1Pin.uri,
+    registrarAccount.address.toLowerCase() as Address,
+    1n,
+  );
   const originDigest = hashText(ORIGIN);
-  const regTx = await registrarWallet.writeContract({
-    address: directory.address,
-    abi: dirArt.abi,
-    functionName: "registerHostedCommunity",
-    args: [
-      { communityKey, installationId },
-      {
-        controller: controllerAccount.address,
-        publisher: publisherAccount.address,
-        operatorPayments: "0x0000000000000000000000000000000000000000",
-        learningRecords: "0x0000000000000000000000000000000000000000",
-        sha256Digest: configRev1Pin.sha256,
-        uri: configRev1Pin.uri,
-      },
-      originDigest,
-      1n,
-    ],
+  const regTx = await registrarWallet.sendTransaction({
+    to: regPlan.profile.directory,
+    data: regPlan.data,
+    type: "eip1559",
   });
   const regReceipt = await client.waitForTransactionReceipt({ hash: regTx });
   assert.equal(regReceipt.status, "success");
@@ -1255,7 +1721,7 @@ function makeWeb2Original(
 
 test(
   "fresh Linux Web2 install serves Study, Karaoke, and Dance with Wizard ElevenLabs key, local-chain Dance verdict publisher, and restart readback",
-  { timeout: 180_000 },
+  { timeout: 240_000 },
   async (t) => {
     const cleanups: Array<() => Promise<void> | void> = [];
     t.after(async () => {
@@ -1273,7 +1739,7 @@ test(
     cleanups.push(() => rm(workDir, { recursive: true, force: true }));
 
     // 1. Start local external-service fixtures (anvil + lag-aware RPC proxy +
-    //    local HTTP IPFS gateway + ephemeral TLS cert for community.example).
+    //    local HTTP IPFS gateway + local RFC1918 fixture server + ephemeral TLS cert).
     const anvilPort = 19_487;
     const anvil = await startLocalAnvil(anvilPort);
     cleanups.push(() => anvil.stop());
@@ -1290,8 +1756,8 @@ test(
     await writeFile(join(assetFixtureDir, "index.html"), "<!doctype html><html></html>");
 
     const chain = await deployWeb2ContractsOnAnvil(anvil, {
-      rpcProxyUrl: rpcProxy.url,
-      ipfsGatewayUrl: ipfsGateway.url,
+      rpcProxyUrl: "https://rpc.test",
+      ipfsGatewayUrl: "https://ipfs.test",
     });
     for (const [cid, bytes] of chain.ipfsDocs) ipfsDocs.set(cid, bytes);
     const nativeOriginal = makeWeb2Original(chain);
@@ -1299,12 +1765,6 @@ test(
     const web2Schema = await sourceWeb2SchemaPlan();
     const bootstrapScript = await bundleWorker(
       "deploy/linux/maintenance.bootstrap.mjs",
-    );
-    const operatorScript = await bundleWorker(
-      "services/karaoke-audio-runtime.ts",
-    );
-    const simulatorScript = await bundleWorker(
-      "harness/karaoke-elevenlabs-simulator.ts",
     );
 
     const baseSelection = {
@@ -1332,17 +1792,17 @@ test(
       assert.equal(baseArtifact.entrypoint, "services/linux-community.ts");
       const baseMigrations = await splitNumberedMigrations(baseSelection);
       const baseApplicationScript = Buffer.from(baseArtifact.bytes).toString("utf8");
-      const allowedExternalOrigins = new Set([
-        new URL(rpcProxy.url).origin,
-        new URL(ipfsGateway.url).origin,
-      ]);
       const forwardExternal = async (request: MiniflareRequest) => {
         const target = new URL(request.url);
-        assert.ok(
-          allowedExternalOrigins.has(target.origin),
-          `unexpected outbound origin: ${target.origin}`,
-        );
-        const upstream = await fetch(request.url, {
+        let mappedUrl: string;
+        if (target.origin === "https://rpc.test") {
+          mappedUrl = rpcProxy.url + target.pathname + target.search;
+        } else if (target.origin === "https://ipfs.test") {
+          mappedUrl = ipfsGateway.url + target.pathname + target.search;
+        } else {
+          throw new Error(`unexpected outbound origin: ${target.origin}`);
+        }
+        const upstream = await fetch(mappedUrl, {
           method: request.method,
           headers: Object.fromEntries(request.headers),
           body:
@@ -1433,6 +1893,7 @@ test(
           "/api/public/study/results",
           "/api/karaoke/attempt",
           "/api/public/karaoke/results",
+          "/attempt",
           `/api/public/posts/${chain.songPostId}/karaoke`,
           "/api/dance/catalogue",
           "/api/public/dance/verdicts",
@@ -1446,12 +1907,20 @@ test(
       }
     }
 
-    // 3. Prepare deterministic simulated alignment + expected Karaoke manifest +
-    //    fake microphone word stream + Study spoken transcript.
+    // 3. Prepare deterministic compact simulated alignment + expected Karaoke
+    //    manifest (~4.8s so real live-clock Karaoke finishes cleanly) + fake
+    //    microphone word stream + Study spoken transcript + local external fixture server.
+    const COMPACT_ALIGNMENT: SimulatedAlignment = {
+      ...DEFAULT_ALIGNMENT,
+      startMs: 200,
+      charMs: 3,
+      spaceMs: 2,
+      lineGapMs: 40,
+    };
     const expectedKaraokeManifest: KaraokeManifest = publishedKaraokeManifest(
       chain.lyricsManifest,
       alignmentResult(
-        simulatedAlignment(chain.lyricsManifest.sourceText, DEFAULT_ALIGNMENT),
+        simulatedAlignment(chain.lyricsManifest.sourceText, COMPACT_ALIGNMENT),
         chain.lyricsManifest,
         chain.audio.durationMs,
       ),
@@ -1469,6 +1938,61 @@ test(
     const firstStudyLineText = (
       chain.lyricsManifest.lines as Array<{ text: string }>
     ).find((line) => !line.text.trim().startsWith("["))!.text;
+
+    const issuedSpeechTokens = new Set<string>();
+    let rendererHits = 0;
+    let speechWsHits = 0;
+    let speechProxyHits = 0;
+    const { peer: fixturePeer, cleanup: cleanupPeer } = await ensureRfc1918Peer();
+    cleanups.push(cleanupPeer);
+    const externalFixtures = await startLocalExternalFixtures({
+      peer: fixturePeer,
+      rpcUpstreamUrl: rpcProxy.url,
+      ipfsDocs,
+      issuedSpeechTokens,
+      karaokeStreams: [karaokeStream],
+      onRendererHit: () => {
+        rendererHits++;
+      },
+      onSpeechWsHit: () => {
+        speechWsHits++;
+      },
+    });
+    cleanups.push(() => externalFixtures.close());
+
+    const fakeElevenLabsHttp = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      const key = request.headers.get("xi-api-key");
+      if (key !== SIM_API_KEY) {
+        return new Response(JSON.stringify({ detail: "invalid_api_key" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/user") {
+        return Response.json({ subscription: { tier: "offline-fixture" } });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/speech-to-text") {
+        speechProxyHits++;
+        return Response.json({ text: firstStudyLineText });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/forced-alignment") {
+        speechProxyHits++;
+        const form = await request.formData();
+        const text = String(form.get("text") ?? "");
+        return Response.json(simulatedAlignment(text, COMPACT_ALIGNMENT));
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/single-use-token/realtime_scribe"
+      ) {
+        speechProxyHits++;
+        const token = "sim_tok_" + randomBytes(12).toString("hex");
+        issuedSpeechTokens.add(token);
+        return Response.json({ token });
+      }
+      return new Response("not_found", { status: 404 });
+    };
 
     // 4. Prove community-owned ElevenLabs API key vault + installed Wizard HTTP
     //    endpoints (/api/web2/state, /api/web2/speech-save, /api/web2/speech-reconcile,
@@ -1534,42 +2058,7 @@ test(
     });
     cleanups.push(() => keyClient.dispose());
 
-    // Start standalone local external ElevenLabs HTTP+WS simulator on 127.0.0.1:0.
-    const elevenLabsMf = new Miniflare({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "elevenlabs",
-          modules: true,
-          script: simulatorScript,
-          compatibilityDate: "2026-07-30",
-          bindings: {
-            SIM_API_KEY,
-            SIM_STREAMS: JSON.stringify([karaokeStream]),
-            SIM_ALIGNMENT: JSON.stringify(DEFAULT_ALIGNMENT),
-            SIM_STUDY_TRANSCRIPTS: JSON.stringify([firstStudyLineText]),
-            RPC_ORIGIN: new URL(rpcProxy.url).origin,
-          },
-        },
-      ],
-    });
-    cleanups.push(() => elevenLabsMf.dispose());
-    const elevenLabsWorker = await elevenLabsMf.getWorker("elevenlabs");
-    const fakeElevenLabsProbe = async (request: Request) => {
-      const res = await elevenLabsWorker.fetch(request.url, {
-        method: request.method,
-        headers: Object.fromEntries(request.headers),
-        body:
-          request.method === "GET" || request.method === "HEAD"
-            ? undefined
-            : await request.arrayBuffer(),
-      });
-      return new Response(await res.arrayBuffer(), {
-        status: res.status,
-        headers: Object.fromEntries(res.headers),
-      });
-    };
+    const fakeElevenLabsProbe = fakeElevenLabsHttp;
 
     const wizardNotice = "Offline Linux Web2 launch wizard test.";
     const wizardPolicy = parsePolicyDocument(
@@ -1769,152 +2258,70 @@ test(
       }
     }
 
-    // 5. Supported Linux Web2 package/build/launch path selecting Study +
-    //    Karaoke + Dance via buildWeb2PrivatePracticeReleaseBindings +
-    //    applyWeb2PrivatePracticeToGraph + buildCommunityArtifacts(target:"linux")
-    //    + maintenance.bootstrap.mjs + real HTTPS listener + private host
-    //    speech-vault Unix socket (COMMUNITY_SPEECH_SERVICE).
-    const persistDir = join(workDir, "installed-community");
-    const secretsDir = join(workDir, "runtime-secrets");
-    // Unix domain socket paths must stay under 108 bytes even when TMPDIR is on codedrive.
-    const runtimeSockDir = await mkdtemp(join("/tmp", "pw2-sock-"));
-    cleanups.push(() => rm(runtimeSockDir, { recursive: true, force: true }));
-    await mkdir(secretsDir, { mode: 0o700 });
+    // 5. Supported Linux Web2 release build + graph policy binding + real
+    //    `web2-launch.ts` (`full-launch.mjs`) launch path selecting Study +
+    //    Karaoke + Dance via:
+    //      - `buildCompleteLinuxArtifacts({ profile: "web2-first-song/1", privatePractice })`
+    //      - `createWeb2RuntimeBinder` with `Web2RuntimeBindingPolicy.privatePractice`
+    //      - `openInstalledCommunitySpeech` (host Unix socket `community-speech.sock`)
+    //      - `node <releaseRoot>/full-launch.mjs <web2-launch.json>` spawning real `workerd`
+    const nativeSandbox = await mkdtemp(join("/tmp", "pw2-native-"));
+    cleanups.push(async () => {
+      await restoreWritableDir(nativeSandbox);
+      await rm(nativeSandbox, { recursive: true, force: true });
+    });
+    const runParent =
+      process.env.PIRATE_TEST_RUN_PARENT?.startsWith("/run/")
+        ? process.env.PIRATE_TEST_RUN_PARENT
+        : process.env.XDG_RUNTIME_DIR?.startsWith("/run/")
+          ? process.env.XDG_RUNTIME_DIR
+          : `/run/user/${process.getuid!()}`;
+    const privateRuntimeDirectory = await mkdtemp(join(runParent, "pw2-run-"));
+    await chmod(privateRuntimeDirectory, 0o700);
+    cleanups.push(() => rm(privateRuntimeDirectory, { recursive: true, force: true }));
+
+    const secretsDir = join(nativeSandbox, "secrets");
+    const planDir = join(nativeSandbox, "plan");
+    const maintenanceDir = join(nativeSandbox, "maintenance");
+    const stateBase = join(nativeSandbox, "state");
+    const rawOutputDir = join(nativeSandbox, "raw");
+    const releaseRoot = join(nativeSandbox, "release");
+    for (const dir of [
+      secretsDir,
+      planDir,
+      maintenanceDir,
+      stateBase,
+      rawOutputDir,
+      join(stateBase, "database"),
+      join(stateBase, "objects"),
+      join(stateBase, "jobs"),
+      join(stateBase, "scheduler"),
+      join(stateBase, "readiness"),
+      join(stateBase, "operator"),
+      join(stateBase, "dance-renderer"),
+    ]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    }
+
     const karaokeSignerKeyFile = join(secretsDir, "karaoke-signer.key");
+    const operatorKeyFile = join(secretsDir, "operator-signer.key");
     const dancePublisherKeyFile = join(secretsDir, "dance-publisher.key");
-    const readbackKeyFile = join(runtimeSockDir, "readback.key");
+    const readbackKeyFile = join(planDir, "readback.key");
+    const probePlanFile = join(planDir, "probe-plan.json");
+    const admissionFile = join(planDir, "web2-host-admission.json");
     await writeFile(karaokeSignerKeyFile, communityKaraokeSignerKey, { mode: 0o600 });
+    await writeFile(operatorKeyFile, operatorSignerKey, { mode: 0o600 });
     await writeFile(dancePublisherKeyFile, publisherKey, { mode: 0o600 });
     await writeFile(readbackKeyFile, randomBytes(32).toString("hex"), { mode: 0o600 });
-
-    const speechAdmissionPolicy = {
-      communityId: chain.communityId,
-      keyGeneration: "gen-1",
-      dailyUnits: 50,
-      websiteStudyReservedUnits: 10,
-      telegramTrialUnits: 0,
-    };
-    const studyPrivateProfile = {
-      schema: "pirate.study-private-runtime/5" as const,
-      version: 5 as const,
-      chainId: 6343 as const,
-      communityId: chain.communityId,
-      sourceChainId: 6343 as const,
-      contract: chain.learning.address,
-      releaseHash: digest({ release: "web2-learning-dance-install-20261207" }),
-      speechPolicyHash: digest(speechAdmissionPolicy),
-    };
-    const dancePolicyHash = hashJson(chain.dancePolicy);
-    const danceSource = {
-      schema: "pirate.dance-canonical-source/2" as const,
-      domain: {
-        chainId: chain.publicationSource.domain.chainId.toString(),
-        verifier: chain.publicationSource.domain.verifier,
-        communityId: chain.publicationSource.domain.communityId,
-      },
-      pin: {
-        ...chain.publicationSource.pin,
-        deploymentBlock: chain.publicationSource.pin.deploymentBlock.toString(),
-      },
-      sourceHash: chain.publicationSource.sourceHash,
-      capturePolicy: chain.publicationSource.capturePolicy,
-      capturePolicyRuntimeHash: chain.publicationSource.capturePolicyRuntimeHash,
-    };
-
-    const produced = buildWeb2PrivatePracticeReleaseBindings({
-      deployment: chain.deployment,
-      learning: {
-        study: true,
-        karaoke: true,
-        profile: studyPrivateProfile,
-        speechAdmission: speechAdmissionPolicy,
-        speechBudget: { service: "operator", className: "SpeechBudget" },
-        karaokeOperator: {
-          service: "operator",
-          address: operatorSignerAccount.address.toLowerCase() as Address,
-          origin: "http://127.0.0.1:8788",
-          communityAddress: controllerAccount.address.toLowerCase() as Address,
-          paymentChainId: CHAIN_ID,
-          signatureChainId: CHAIN_ID,
-          paymentToken: "0x0000000000000000000000000000000000000001" as Address,
-          rpcUrl: rpcProxy.url,
-          signerKeyFile: karaokeSignerKeyFile,
-        },
-      },
-      dance: {
-        policy: chain.dancePolicy,
-        source: danceSource,
-        rendererService: "dance-renderer",
-        publisherKeyFile: dancePublisherKeyFile,
-      },
-    });
-    assert.equal(produced.migrations.privateDance, true);
-    assert.equal(produced.communitySpeech, true);
-
-    const durableScope = "a".repeat(64);
-    const baseNativeGraph: NativeGraph = {
-      installationId: chain.installationId,
-      durableScope,
-      releaseRoot: "/opt/pirate/release",
-      schemaPath: "/opt/pirate/release/workerd.capnp",
-      stateRoots: {
-        database: "/var/lib/pirate/db",
-        objects: "/var/lib/pirate/objects",
-        jobs: "/var/lib/pirate/jobs",
-        scheduler: "/var/lib/pirate/scheduler",
-        readiness: "/var/lib/pirate/readiness",
-      },
-      socket: "/run/pirate/startup.sock",
-      applicationBindings: [],
-      actors: [],
-      requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
-      queueConfiguration: { scope: durableScope },
-      maintenanceConfiguration: { scope: durableScope },
-      directoryRuntimeBinding: JSON.stringify(chain.deployment),
-      allowedOrigins: [ORIGIN],
-      secretBindings: [],
-      listenAddress: "127.0.0.1:8443",
-      tls: { keyFile: tls.keyPath, certificateFile: tls.certPath },
-      migrationPlanFile: "/opt/pirate/release/migration-plan.json",
-      probePlanFile: "/opt/pirate/release/probe.json",
-      readbackKeyFile,
-    };
-    const { renderedConfig } = applyWeb2PrivatePracticeToGraph(
-      baseNativeGraph,
-      produced,
+    await writeFile(
+      probePlanFile,
+      JSON.stringify({ schema: "pirate.handler-readback-probe/1", paths: [] }) + "\n",
+      { mode: 0o600 },
     );
-    for (const tokenName of [
-      "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-      "STUDY_PRIVATE_V5_PROFILE",
-      "DANCE_PRIVATE_V2_POLICY_JSON",
-      "DANCE_PRIVATE_V2_SOURCE_JSON",
-      "DANCE_PRIVATE_V2_RENDERER",
-      "DANCE_PUBLISHER_PRIVATE_KEY",
-      "KARAOKE_SIGNER_PRIVATE_KEY",
-      "COMMUNITY_SPEECH_SERVICE",
-      "community-speech.sock",
-    ]) {
-      assert.ok(
-        renderedConfig.includes(tokenName),
-        `rendered Linux workerd config missing ${tokenName}`,
-      );
-    }
-    assert.equal(renderedConfig.includes("ELEVENLABS_API_KEY"), false);
 
-    // Build the actual Linux community Worker bundle (services/linux-community.ts).
-    const builtArtifact = await buildCommunityArtifacts({
-      sourceRoot: canonicalSourceRoot,
-      assetDirectory: assetFixtureDir,
-      target: "linux",
-      migrations: produced.migrations,
-    });
-    assert.equal(builtArtifact.entrypoint, "services/linux-community.ts");
-    const packagedApplicationScript = Buffer.from(builtArtifact.bytes).toString("utf8");
-
-    const combinedMigrations = await splitNumberedMigrations(produced.migrations);
-    assert.deepEqual(
-      combinedMigrations.map((m) => m.name),
-      builtArtifact.migrations,
+    const privatePracticeFlags = { study: true, karaoke: true, dance: true };
+    const combinedMigrations = await splitNumberedMigrations(
+      web2PrivatePracticeMigrations(privatePracticeFlags),
     );
     assert.deepEqual(
       combinedMigrations
@@ -1943,492 +2350,699 @@ test(
       ],
     );
 
-    const migrationPlan = {
-      schema: "pirate.linux-migration-plan/1",
-      qualificationOnly: true,
-      releaseSha256,
-      migrations: combinedMigrations,
+    // Prepare real installed artifacts through the maintained Linux release builder
+    // (`buildCompleteLinuxArtifacts`), using real `workerd` + `workerd.capnp` +
+    // miniflare workers from `node_modules` and `privatePractice` opt-in so
+    // `operator.mjs` and `dance-renderer.mjs` are bundled by the release builder.
+    const shaFile = async (filePath: string) =>
+      createHash("sha256").update(await readFile(filePath)).digest("hex");
+    const pins = JSON.parse(
+      await readFile(join(canonicalSourceRoot, "deploy/linux/backend-pins.json"), "utf8"),
+    ) as {
+      modules: Record<string, { path: string; sha256: string }>;
+      backendLicenseSha256: string;
+      workerdLicenseSha256: string;
+    };
+    const repoReq = createRequire(join(canonicalSourceRoot, "package.json"));
+    const mfPkgPath = repoReq.resolve("miniflare/package.json");
+    const mfReq = createRequire(mfPkgPath);
+    const mfWorkersDir = join(dirname(mfPkgPath), "dist/src/workers");
+    const nativeModules = await Promise.all(
+      Object.entries(pins.modules).map(async ([output, row]) => {
+        const path = await realpath(join(mfWorkersDir, row.path));
+        return { path, output, sha256: row.sha256 };
+      }),
+    );
+    const workerdPath = await realpath(
+      mfReq.resolve("@cloudflare/workerd-linux-64/bin/workerd"),
+    );
+    const workerdSchemaPath = await realpath(
+      mfReq.resolve("workerd/workerd.capnp"),
+    );
+    const esbuildCLIPath = await realpath(repoReq.resolve("esbuild/bin/esbuild"));
+    const esbuildNativePath = await realpath(
+      repoReq.resolve("@esbuild/linux-x64/bin/esbuild"),
+    );
+    const nodeExecPath = await realpath(process.execPath);
+    const tsxPkgPath = join(nativeSandbox, "tsx-package.json");
+    const tsxLoaderPath = join(nativeSandbox, "tsx-loader.mjs");
+    const stubBackendPath = join(nativeSandbox, "backend.ts");
+    await writeFile(
+      tsxPkgPath,
+      JSON.stringify({ name: "tsx", version: "4.20.6" }) + "\n",
+    );
+    await writeFile(tsxLoaderPath, "export {};\n");
+    await writeFile(stubBackendPath, "export {};\n");
+    const requiredBackendSources = [
+      "package.json",
+      "deploy/linux/local-install-main.ts",
+      "deploy/linux/local-installation.ts",
+      "deploy/linux/web2-local-installation.ts",
+      "deploy/linux/web2-launch.ts",
+      "deploy/linux/web2-service.ts",
+      "deploy/linux/web2-runtime-binding.ts",
+      "packages/community/web2-native-business-binding.ts",
+    ];
+    const backendModules = [
+      ...(await Promise.all(
+        requiredBackendSources.map(async (rel) => {
+          const source = await realpath(join(canonicalSourceRoot, rel));
+          return { source, output: `source/${rel}`, sha256: await shaFile(source) };
+        }),
+      )),
+      {
+        source: stubBackendPath,
+        output: "source/backend.ts",
+        sha256: await shaFile(stubBackendPath),
+      },
+    ];
+    const builtComplete = await buildCompleteLinuxArtifacts({
+      profile: "web2-first-song/1",
+      privatePractice: privatePracticeFlags,
+      sourceRoot: canonicalSourceRoot,
+      assetDirectory: assetFixtureDir,
+      output: releaseRoot,
+      rawOutputDirectory: rawOutputDir,
+      lease,
+      migrations: web2PrivatePracticeMigrations(privatePracticeFlags),
+      node: nodeExecPath,
+      nodeSha256: await shaFile(nodeExecPath),
+      esbuildCLI: esbuildCLIPath,
+      esbuildCLISha256: await shaFile(esbuildCLIPath),
+      esbuildNative: esbuildNativePath,
+      esbuildNativeSha256: await shaFile(esbuildNativePath),
+      signal: AbortSignal.timeout(120_000),
+      environment: {
+        HOME: process.env.HOME,
+        PATH: "/usr/bin:/bin",
+        TZ: "UTC",
+        TMPDIR: tmpdir(),
+      },
+      backendModules,
+      toolchainModules: [
+        {
+          source: tsxPkgPath,
+          output: "toolchain/node_modules/tsx/package.json",
+          sha256: await shaFile(tsxPkgPath),
+        },
+        {
+          source: tsxLoaderPath,
+          output: "toolchain/node_modules/tsx/dist/loader.mjs",
+          sha256: await shaFile(tsxLoaderPath),
+        },
+      ],
+      wizardFiles: [
+        {
+          source: join(wizardDistDir, "index.html"),
+          path: "index.html",
+          sha256: await shaFile(join(wizardDistDir, "index.html")),
+        },
+      ],
+      actorModules: [],
+      migrationPlan: combinedMigrations,
       web2Schema,
+      native: { path: workerdPath, sha256: await shaFile(workerdPath) },
+      schema: { path: workerdSchemaPath, sha256: await shaFile(workerdSchemaPath) },
+      licenses: [
+        {
+          path: join(canonicalSourceRoot, "deploy/linux/UPSTREAM-LICENSE-MIT"),
+          output: "licenses/UPSTREAM-LICENSE-MIT",
+          sha256: pins.backendLicenseSha256,
+        },
+        {
+          path: join(canonicalSourceRoot, "deploy/linux/WORKERD-LICENSE"),
+          output: "licenses/WORKERD-LICENSE",
+          sha256: pins.workerdLicenseSha256,
+        },
+      ],
+      nativeModules,
+    });
+    assert.ok(
+      Object.hasOwn(builtComplete.files, "operator.mjs") &&
+        Object.hasOwn(builtComplete.files, "dance-renderer.mjs") &&
+        Object.hasOwn(builtComplete.files, "application.mjs") &&
+        Object.hasOwn(builtComplete.files, "full-launch.mjs"),
+      "buildCompleteLinuxArtifacts must emit application, operator, dance-renderer, and full-launch bundles",
+    );
+
+    const danceSource = {
+      schema: "pirate.dance-canonical-source/2" as const,
+      domain: {
+        chainId: chain.publicationSource.domain.chainId.toString(),
+        verifier: chain.publicationSource.domain.verifier,
+        communityId: chain.publicationSource.domain.communityId,
+      },
+      pin: {
+        ...chain.publicationSource.pin,
+        deploymentBlock: chain.publicationSource.pin.deploymentBlock.toString(),
+      },
+      sourceHash: chain.publicationSource.sourceHash,
+      capturePolicy: chain.publicationSource.capturePolicy,
+      capturePolicyRuntimeHash: chain.publicationSource.capturePolicyRuntimeHash,
     };
 
-    const producedTextBindings: Record<string, string> = {};
-    for (const entry of produced.applicationBindings) {
-      if (entry.text !== undefined) producedTextBindings[entry.name] = entry.text;
-    }
-    const producedSecretBindings: Record<string, string> = {};
-    for (const secret of produced.secretBindings) {
-      producedSecretBindings[secret.name] = (
-        await readFile(secret.path, "utf8")
-      ).trim();
-    }
+    const durableScope = "a".repeat(64);
+    const httpsPort = await pickFreePort();
+    const { publicKey: releasePub, privateKey: releasePriv } =
+      generateKeyPairSync("ed25519");
+    const releaseTrust = {
+      keyId: createHash("sha256")
+        .update(releasePub.export({ format: "der", type: "spki" }))
+        .digest("hex"),
+      spki: releasePub.export({ format: "der", type: "spki" }).toString("base64"),
+    };
+    const releasePkcs8 = releasePriv.export({ format: "der", type: "pkcs8" });
 
-    let clockSec = Math.floor(Date.now() / 1000);
-    let speechProxyHits = 0;
+    const bootstrapBody: Web2BootstrapRelease = {
+      schema: "pirate.linux-web2-bootstrap-release/1",
+      sourceHead: "a".repeat(40),
+      sourceTree: "b".repeat(40),
+      root: releaseRoot,
+      sourceRoot: join(releaseRoot, "source"),
+      execution: builtComplete.execution,
+      files: builtComplete.files,
+      sourceHashes: builtComplete.sourceHashes,
+      artifactDigest: "0x" + canonicalDigest(builtComplete.files),
+      sourceDigest: "0x" + canonicalDigest(builtComplete.sourceHashes),
+      imageId: "sha256:" + "c".repeat(64),
+    };
+    const signedBootstrap = signRecord(bootstrapBody, releaseTrust, releasePkcs8);
 
-    async function bootInstalledRuntime(phase: "initial" | "restarted") {
-      // Open the host encrypted speech vault + private Unix socket listener.
-      // Only communitySpeechService calls vault.useApiKey on the host side.
-      const hostSpeechVault = await openCommunitySpeechVault({
-        stateRoot: wizardStateDir,
-        lease,
-        channel: keyClient,
-        keyRef: "speech-master-key",
-        keyGeneration: 1,
+    const nowSecForPolicy = Math.floor(Date.now() / 1000);
+    const privatePracticePolicy: Web2PrivatePracticePolicySelection = {
+      schema: "pirate.web2-private-practice-policy/1",
+      learning: {
+        study: true,
+        karaoke: true,
+        contract: chain.learning.address,
+        releaseHash: digest({ release: "web2-learning-dance-install-20261207" }),
+        speechAdmission: {
+          keyGeneration: "gen-1",
+          dailyUnits: 50,
+          websiteStudyReservedUnits: 10,
+          telegramTrialUnits: 0,
+        },
+        speechBudget: { service: "operator", className: "SpeechBudget" },
+        karaokeOperator: {
+          service: "operator",
+          stateRoot: join(stateBase, "operator"),
+          address: operatorSignerAccount.address.toLowerCase() as Address,
+          issuerAddress: communityKaraokeSignerAccount.address.toLowerCase() as Address,
+          origin: ORIGIN,
+          communityAddress: controllerAccount.address.toLowerCase() as Address,
+          paymentChainId: CHAIN_ID,
+          signatureChainId: CHAIN_ID,
+          paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+          paymentsContract: "0x0000000000000000000000000000000000000000" as Address,
+          rpcUrl: "https://rpc.test",
+          signerKeyFile: karaokeSignerKeyFile,
+          operatorKeyFile,
+          quoteValidFrom: nowSecForPolicy - 3600,
+          quoteValidUntil: nowSecForPolicy + 10_000_000,
+          cutoff: nowSecForPolicy + 10_000_000,
+          realtimeSpeechUrl: "wss://speech.test/v1/speech-to-text/realtime",
+        },
+      },
+      dance: {
+        policy: chain.dancePolicy,
+        source: danceSource,
+        rendererService: "dance-renderer",
+        rendererStateRoot: join(stateBase, "dance-renderer"),
+        rendererUpstreamUrl: "https://renderer.test/render",
+        publisherKeyFile: dancePublisherKeyFile,
+      },
+    };
+
+    const daemonId = "offline-native-daemon";
+    const dockerConfigDir = join(nativeSandbox, "docker-config");
+    const resourcesDir = join(nativeSandbox, "resources");
+    await mkdir(dockerConfigDir, { recursive: true, mode: 0o700 });
+    await mkdir(resourcesDir, { recursive: true, mode: 0o700 });
+    const dockerSocketPath = join(privateRuntimeDirectory, "docker-fixture.sock");
+    const dockerSocketServer = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      dockerSocketServer.once("error", reject);
+      dockerSocketServer.listen(dockerSocketPath, () => resolve());
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          dockerSocketServer.close(() => resolve());
+        }),
+    );
+    const fakeDockerPath = join(nativeSandbox, "fake-docker.mjs");
+    await writeFile(
+      fakeDockerPath,
+      `#!${process.execPath}
+import { hostname } from "node:os";
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
+const cmd = args.slice(i);
+if (cmd[0] === "info") {
+  process.stdout.write(JSON.stringify({
+    ID: ${JSON.stringify(daemonId)},
+    Name: hostname(),
+    OSType: "linux",
+    Architecture: "x86_64",
+    ServerVersion: "27.0.0-fixture",
+    KernelVersion: "6.8.0-fixture",
+    Driver: "overlay2",
+    CgroupVersion: "2",
+  }));
+} else if (cmd[0] === "container" && cmd[1] === "ls") {
+  process.stdout.write("");
+} else {
+  process.stderr.write("unsupported fake docker command: " + cmd.join(" ") + "\\n");
+  process.exit(1);
+}
+`,
+      { mode: 0o700 },
+    );
+    const fakeDockerResolved = await realpath(fakeDockerPath);
+    const fakeDockerSha256 = await shaFile(fakeDockerResolved);
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId: chain.installationId,
+      stateRoot: stateBase,
+    });
+    const dummyDigest = "e".repeat(64);
+    const bindingPolicyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: bootstrapBody.artifactDigest,
+      bootstrapSourceDigest: bootstrapBody.sourceDigest,
+      installationId: chain.installationId,
+      generation: 1,
+      issuedAt: Date.now() - 60_000,
+      expiresAt: Date.now() + 86_400_000,
+      origin: ORIGIN,
+      hostFingerprint,
+      graph: {
         installationId: chain.installationId,
-        send: fakeElevenLabsProbe,
-      });
-      let mfRef: Miniflare | undefined;
-      const speechDispatch = communitySpeechService({
-        vault: hostSpeechVault,
-        send: async (request: Request) => {
-          const elWorker = await mfRef!.getWorker("elevenlabs");
-          const res = await elWorker.fetch(request.url, {
-            method: request.method,
-            headers: Object.fromEntries(request.headers),
-            body:
-              request.method === "GET" || request.method === "HEAD"
-                ? undefined
-                : await request.arrayBuffer(),
-          });
-          return new Response(await res.arrayBuffer(), {
-            status: res.status,
-            headers: Object.fromEntries(res.headers),
-          });
+        durableScope,
+        releaseRoot,
+        schemaPath: join(releaseRoot, "workerd.capnp"),
+        stateRoots: {
+          configuration: planDir,
+          database: join(stateBase, "database"),
+          objects: join(stateBase, "objects"),
+          jobs: join(stateBase, "jobs"),
+          scheduler: join(stateBase, "scheduler"),
+          readiness: join(stateBase, "readiness"),
         },
-      });
-      const speechSocket = await listenCommunitySpeech(
+        socket: join(privateRuntimeDirectory, "control.sock"),
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [
+          "application",
+          "database",
+          "objects",
+          "jobs",
+          "scheduler",
+          "assets",
+        ],
+        queueConfiguration: {
+          version: 1,
+          scope: durableScope,
+          name: "community-jobs",
+          batchSize: 10,
+          maxAttempts: 5,
+          leaseMs: 30_000,
+          retryDelaySeconds: 1,
+          defaultDelaySeconds: 0,
+          maxEntries: 1000,
+          maxBytes: 16 * 1024 * 1024,
+        },
+        maintenanceConfiguration: {
+          version: 1,
+          scope: durableScope,
+          name: "community-maintenance",
+          intervalSeconds: 300,
+          retryDelaySeconds: 5,
+          leaseMs: 30_000,
+        },
+        allowedOrigins: [
+          ORIGIN,
+          "https://rpc.test",
+          "https://ipfs.test",
+          "https://speech.test",
+          "https://renderer.test",
+        ],
+        secretBindings: [
+          { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: dancePublisherKeyFile },
+        ],
+        listenAddress: `127.0.0.1:${httpsPort}`,
+        tls: { keyFile: tls.keyPath, certificateFile: tls.certPath },
+        migrationPlanFile: join(releaseRoot, "migration-plan.json"),
+        probePlanFile,
         readbackKeyFile,
-        async (req) => {
-          speechProxyHits++;
-          return speechDispatch(req);
+        fixtureTransport: {
+          schema: "pirate.linux-local-fixture-transport/1",
+          peer: fixturePeer,
+          routes: externalFixtures.routes,
         },
-      );
-      const speechServiceBinding = async (request: MiniflareRequest) => {
-        const res = await fetchCommunitySpeechSocket(
-          speechSocket.socketPath,
-          new Request(request.url, {
-            method: request.method,
-            headers: Object.fromEntries(request.headers),
-            body:
-              request.method === "GET" || request.method === "HEAD"
-                ? undefined
-                : await request.arrayBuffer(),
-          }),
-        );
-        return new MiniflareResponse(await res.arrayBuffer(), {
-          status: res.status,
-          headers: Object.fromEntries(res.headers),
-        });
-      };
+      },
+      privatePractice: privatePracticePolicy,
+      target: {
+        installationId: chain.installationId,
+        daemonId,
+        docker: fakeDockerResolved,
+        dockerSha256: fakeDockerSha256,
+        socket: await realpath(dockerSocketPath),
+        dockerConfig: dockerConfigDir,
+        stateRoot: stateBase,
+        maintenanceDirectory: maintenanceDir,
+        resourceDirectory: resourcesDir,
+        outputDirectory: rawOutputDir,
+        cwd: nativeSandbox,
+        environment: { HOME: process.env.HOME },
+        hostWriters: [],
+        allowedReadOnlyRoots: [releaseRoot],
+        allowedWritableRoots: [stateBase, planDir],
+        containers: [
+          {
+            key: "community",
+            name: "pirate-web2-community",
+            imageId: bootstrapBody.imageId,
+            configurationDigest: dummyDigest,
+            ingress: true,
+            user: "1000:1000",
+            argv: [process.execPath, join(releaseRoot, "full-launch.mjs"), join(planDir, "web2-launch.json")],
+            roles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
+            network: "pirate-offline",
+            mounts: [
+              { source: releaseRoot, target: "/opt/pirate/release", readOnly: true },
+              { source: stateBase, target: "/var/lib/pirate", readOnly: false },
+            ],
+            ports: [{ ip: "127.0.0.1", host: httpsPort, container: httpsPort }],
+          },
+        ],
+      },
+      ingress: {
+        schema: "pirate.linux-public-ingress/1",
+        origin: ORIGIN,
+        upstream: `https://127.0.0.1:${httpsPort}`,
+        upstreamServerName: new URL(ORIGIN).hostname,
+        upstreamCaFile: tls.certPath,
+        upstreamCaSha256: await shaFile(tls.certPath),
+        executable: "/usr/bin/caddy",
+        executableSha256: dummyDigest,
+        configurationFile: join(nativeSandbox, "Caddyfile"),
+        dataDirectory: join(nativeSandbox, "caddy"),
+        httpPort: 80,
+        httpsPort: 443,
+        tls: { kind: "local-fixture-ca" },
+      },
+      currentAdmissionFile: admissionFile,
+      bindingDirectory: planDir,
+      nativeRuntimeDirectory: privateRuntimeDirectory,
+    };
+    const signedBindingPolicy = signRecord(
+      bindingPolicyBody,
+      releaseTrust,
+      releasePkcs8,
+    );
 
-      const allowedAppExternal = new Set([
-        new URL(rpcProxy.url).origin,
-        new URL(ipfsGateway.url).origin,
-      ]);
-      const appOutbound = async (request: MiniflareRequest) => {
-        const target = new URL(request.url);
-        assert.ok(
-          allowedAppExternal.has(target.origin),
-          `application unexpected outbound origin: ${target.origin}`,
-        );
-        const upstream = await fetch(request.url, {
-          method: request.method,
-          headers: Object.fromEntries(request.headers),
-          body:
-            request.method === "GET" || request.method === "HEAD"
-              ? undefined
-              : await request.arrayBuffer(),
-        });
-        return new MiniflareResponse(await upstream.arrayBuffer(), {
-          status: upstream.status,
-          headers: Object.fromEntries(upstream.headers),
-        });
-      };
+    const {
+      communityId: _cid,
+      communityKey: _ckey,
+      installationId: _iid,
+      ...directoryDeployment
+    } = chain.deployment.directoryProfile;
+    const fixtureFetch: typeof fetch = (input, init) => {
+      const req = new Request(input, init);
+      const u = new URL(req.url);
+      const route = externalFixtures.routes.find((r) => r.origin === u.origin);
+      assert.ok(route, `unexpected fixture fetch origin: ${u.origin}`);
+      return fetch(new Request(route.upstream + u.pathname + u.search, req), {
+        redirect: "manual",
+      });
+    };
+    const binderChainClient = createPublicClient({
+      chain: web2ChainDef,
+      transport: http(chain.deployment.rpcUrl, {
+        retryCount: 0,
+        fetchFn: fixtureFetch,
+      }),
+      cacheTime: 0,
+    });
+    const binder = await createWeb2RuntimeBinder(
+      {
+        bootstrap: signedBootstrap,
+        trust: releaseTrust,
+        policy: signedBindingPolicy,
+        lease,
+        chain: {
+          client: binderChainClient,
+          send: communityIpfsTransport(chain.deployment, fixtureFetch),
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: 3600n,
+          deployment: directoryDeployment,
+          registrar: registrarAccount.address.toLowerCase() as Address,
+          registrarRevision: 1n,
+        },
+        now: () => Date.now(),
+        signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+        signApplicationRelease: async (body) =>
+          signRecord(body, releaseTrust, releasePkcs8),
+        signAdmission: async (body) =>
+          signRecord(body, releaseTrust, releasePkcs8),
+        signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+      },
+      wizardStateDir,
+    );
 
-      const mf = new Miniflare({
-        host: "127.0.0.1",
-        port: 0,
-        httpsKeyPath: tls.keyPath,
-        httpsCertPath: tls.certPath,
-        d1Persist: join(persistDir, "d1"),
-        r2Persist: join(persistDir, "r2"),
-        durableObjectsPersist: join(persistDir, "do"),
-        workers: [
+    const enrollmentId = hashText("web2-launch-enrollment-1");
+    const boundDraft = linuxWeb2DraftFrom({
+      schema: "pirate.linux-web2-draft/1",
+      name: chain.deployment.name,
+      origin: chain.deployment.origin,
+      deployment: chain.deployment,
+      enrollment: {
+        schema: "pirate.hosted-enrollment-status/1",
+        enrollmentId,
+        communityId: chain.deployment.directoryProfile.communityId,
+        installationId: chain.deployment.directoryProfile.installationId,
+        profile: chain.deployment.directoryProfile,
+        configurationUri: chain.configRev1Pin.uri,
+        operations: [
           {
-            name: "application",
-            modules: true,
-            script: packagedApplicationScript,
-            compatibilityDate: "2026-07-30",
-            compatibilityFlags: ["nodejs_compat"],
-            d1Databases: { DB: "web2-installed-db" },
-            r2Buckets: { MEDIA: "web2-installed-media" },
-            queueProducers: { JOBS: "community-jobs" },
-            queueConsumers: {
-              "community-jobs": { maxBatchSize: 1, maxBatchTimeout: 0 },
-            },
-            durableObjects: {
-              SPEECH_BUDGET: { className: "SpeechBudget", scriptName: "operator" },
-            },
-            bindings: {
-              ...producedTextBindings,
-              ...producedSecretBindings,
-              COMMUNITY_NAME: chain.deployment.name,
-              PLAN_ID: chain.deployment.planId,
-              APPLICATION_PROFILE_HASH: hashJson(chain.deployment),
-              MANAGED_PROFILE_HASH: hashText("managed-profile-fixture"),
-              COMMUNITY_PUBLISHER_PRIVATE_KEY: publisherKey,
-              COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(chain.deployment),
-              NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(nativeOriginal),
-            },
-            serviceBindings: {
-              ASSETS: async () => new MiniflareResponse("not_found", { status: 404 }),
-              COMMUNITY_SPEECH_SERVICE: speechServiceBinding,
-              KARAOKE_OPERATOR: "operator",
-              DANCE_PRIVATE_V2_RENDERER: async (request: MiniflareRequest) => {
-                const renderDb = await mfRef!.getD1Database("DB");
-                const mediaRepo = new MediaRepository(renderDb, chain.communityId);
-                const res = await communityMediaRender(
-                  new Request(request.url, {
-                    method: request.method,
-                    headers: Object.fromEntries(request.headers),
-                    body:
-                      request.method === "GET" || request.method === "HEAD"
-                        ? undefined
-                        : await request.arrayBuffer(),
-                  }),
-                  {
-                    render: async (source, mediaRow) => ({
-                      bytes: source,
-                      facts: {
-                        sha256: await mediaSha256(source),
-                        bytes: source.byteLength,
-                        durationMs: mediaRow.durationSamples / 48,
-                        width: 320,
-                        height: 240,
-                        videoCodec: "h264",
-                        audioCodec: "aac",
-                      },
-                    }),
-                  },
-                  {
-                    authorize: async () => true,
-                    current: async (_community, id) => mediaRepo.get(id),
-                    song: async () => ({
-                      communityId: chain.communityId,
-                      songKey: chain.songKey,
-                      songRevision: 1,
-                      audioSha256: chain.audioPin.sha256.slice(2),
-                      durationSamples: chain.audioProbe.samples,
-                      title: "Launch Community Song",
-                    }),
-                    now: () => Date.now(),
-                  },
-                );
-                return new MiniflareResponse(await res.arrayBuffer(), {
-                  status: res.status,
-                  headers: Object.fromEntries(res.headers),
-                });
-              },
-            },
-            outboundService: appOutbound,
-          },
-          {
-            name: "bootstrap",
-            modules: true,
-            script: bootstrapScript,
-            compatibilityDate: "2026-07-30",
-            compatibilityFlags: ["nodejs_compat"],
-            d1Databases: { DB: "web2-installed-db" },
-            r2Buckets: { MEDIA: "web2-installed-media" },
-            bindings: {
-              MIGRATION_PLAN_JSON: JSON.stringify(migrationPlan),
-              NATIVE_APPLICATION_ORIGINAL_JSON: nativeCanonical(nativeOriginal),
-            },
-          },
-          {
-            name: "operator",
-            modules: true,
-            script: operatorScript,
-            compatibilityDate: "2026-07-30",
-            compatibilityFlags: ["nodejs_compat"],
-            bindings: {
-              ROLE: "operator",
-              LOCAL_ONLY: "pirate-local-skeleton",
-              SERVICE_MODE: "internal",
-              HISTORY_RETENTION_DAYS: "30",
-              PRIVATE_KEY: operatorSignerKey,
-              ISSUER: communityKaraokeSignerAccount.address,
-              OPERATOR_ADDRESS: operatorSignerAccount.address,
-              COMMUNITY_ID: chain.communityId,
-              COMMUNITY_DOMAIN: new URL(ORIGIN).host,
-              CUTOFF: String(clockSec + 10_000_000),
-              INITIAL_NOW: String(clockSec),
-              QUOTE_VALID_FROM: String(clockSec - 3600),
-              QUOTE_VALID_UNTIL: String(clockSec + 10_000_000),
-              SIGNATURE_CHAIN_ID: String(CHAIN_ID),
-              RPC_URL: rpcProxy.url,
-              PAYMENT_CHAIN_ID: String(CHAIN_ID),
-              PAYMENT_TOKEN: "0x0000000000000000000000000000000000000001",
-              PAYMENTS_CONTRACT: "0x0000000000000000000000000000000000000000",
-              COMMUNITY_ADDRESS: controllerAccount.address,
-              STUDY_PRIVATE_V5_PROFILE: JSON.stringify(studyPrivateProfile),
-              SPEECH_ADMISSION_CONFIG: JSON.stringify(speechAdmissionPolicy),
-            },
-            serviceBindings: {
-              COMMUNITY_SPEECH_SERVICE: speechServiceBinding,
-            },
-            durableObjects: {
-              STATE: { className: "ServiceState", useSQLite: true },
-              SPEECH_BUDGET: { className: "SpeechBudget", useSQLite: true },
-            },
-            outboundService: "elevenlabs",
-          },
-          {
-            name: "elevenlabs",
-            modules: true,
-            script: simulatorScript,
-            compatibilityDate: "2026-07-30",
-            bindings: {
-              SIM_API_KEY,
-              SIM_STREAMS: JSON.stringify([karaokeStream]),
-              SIM_ALIGNMENT: JSON.stringify(DEFAULT_ALIGNMENT),
-              SIM_STUDY_TRANSCRIPTS: JSON.stringify([firstStudyLineText]),
-              RPC_ORIGIN: new URL(rpcProxy.url).origin,
+            kind: "registration",
+            state: "consumed",
+            transactionHash: chain.regTx,
+            receipt: {
+              blockNumber: chain.regReceipt.blockNumber.toString(),
+              status: "success",
             },
           },
         ],
-      });
-      mfRef = mf;
+      },
+      configuration: chain.configRev1,
+    });
+    const boundHost = await binder.bind(boundDraft);
+    const boundGraph = boundHost.release.body.graph;
 
-      const closeRuntime = async () => {
-        try {
-          await mf.dispose();
-        } finally {
-          await speechSocket.close();
-          hostSpeechVault.dispose();
-        }
-      };
+    // Verify the emitted FullRelease produced by createWeb2RuntimeBinder carries
+    // real operator + dance-renderer actor services, module & secret embeds, and
+    // COMMUNITY_SPEECH_SERVICE on both application and operator, with zero
+    // ELEVENLABS_API_KEY anywhere in the emitted graph or rendered workerd config.
+    const operatorActor = boundGraph.actors.find((a) => a.service === "operator");
+    const rendererActor = boundGraph.actors.find(
+      (a) => a.service === "dance-renderer",
+    );
+    assert.ok(operatorActor, "emitted FullRelease graph must include operator actor");
+    assert.ok(rendererActor, "emitted FullRelease graph must include dance-renderer actor");
+    assert.equal(operatorActor.module, "operator.mjs");
+    assert.equal(rendererActor.module, "dance-renderer.mjs");
+    assert.ok(
+      operatorActor.bindings.some(
+        (b) => b.name === "COMMUNITY_SPEECH_SERVICE" && b.service === "community-speech",
+      ),
+      "operator actor must bind COMMUNITY_SPEECH_SERVICE",
+    );
+    assert.ok(
+      operatorActor.bindings.some(
+        (b) => b.name === "PRIVATE_KEY" && b.file === operatorKeyFile,
+      ),
+      "operator actor must embed PRIVATE_KEY from file",
+    );
+    const renderedLaunchConfig = renderFullNativeConfig(
+      boundGraph,
+      "serve",
+      "1".repeat(64),
+      undefined,
+      boundGraph.socket,
+      true,
+      true,
+    );
+    assert.equal(renderedLaunchConfig.includes("ELEVENLABS_API_KEY"), false);
+    assert.equal(
+      (renderedLaunchConfig.match(/COMMUNITY_SPEECH_SERVICE/g) ?? []).length,
+      2,
+      "both application and operator must receive COMMUNITY_SPEECH_SERVICE",
+    );
 
-      // Run maintenance.bootstrap.mjs on both fresh start and restart to prove
-      // idempotent schema ledger + native original parity.
-      const bootstrapWorker = await mf.getWorker("bootstrap");
-      const initRes = await bootstrapWorker.fetch(
-        "http://bootstrap.local/initialize",
-        { method: "POST" },
+    // Persist web2-original.json and web2-launch.json exactly as web2-local-installation.ts writes them.
+    const targetDigest = web2TargetDigest(
+      bindingPolicyBody.target,
+      bindingPolicyBody.ingress,
+      bindingPolicyBody.nativeRuntimeDirectory,
+    );
+    const installPlanBody: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId: "web2-" + enrollmentId.slice(2),
+      installationId: chain.installationId,
+      durableScope,
+      generation: bindingPolicyBody.generation,
+      draft: boundDraft,
+      releaseArtifactDigest: boundHost.release.body.artifactDigest,
+      releaseSourceDigest: boundHost.release.body.sourceDigest,
+      targetDigest,
+      hostFingerprint,
+      enrollment: {
+        schema: "pirate.linux-web2-enrollment-evidence/1",
+        transactionHash: chain.regTx,
+        registrationBlock: chain.regReceipt.blockNumber.toString(),
+        registrationBlockHash: chain.regReceipt.blockHash,
+        safeBlock: chain.rev2Receipt.blockNumber.toString(),
+        safeBlockHash: chain.rev2Receipt.blockHash,
+        observedAt: String(Math.floor(Date.now() / 1000)),
+        configurationRevision: chain.config.configurationRevision,
+        configurationSha256: canonicalDigest(chain.config),
+      },
+      registrationAuthority: {
+        registrar: registrarAccount.address.toLowerCase() as Address,
+        registrarRevision: "1",
+        maxSafeBlockAgeSeconds: "3600",
+      },
+    };
+    const signedPlan = signRecord(installPlanBody, releaseTrust, releasePkcs8);
+    await writeFile(
+      join(planDir, "web2-original.json"),
+      JSON.stringify(signedPlan) + "\n",
+      { mode: 0o600 },
+    );
+    const launchConfig: Web2LaunchConfiguration = {
+      schema: "pirate.linux-web2-launch/1",
+      release: boundHost.release,
+      applicationRelease: signRecord(
+        web2ApplicationReleaseBody(boundHost.release.body),
+        releaseTrust,
+        releasePkcs8,
+      ),
+      trust: releaseTrust,
+      currentAdmissionFile: admissionFile,
+      minimumGeneration: bindingPolicyBody.generation,
+      privateRuntimeDirectory,
+      maintenanceDirectory: maintenanceDir,
+    };
+    const launchConfigPath = join(planDir, "web2-launch.json");
+    await writeFile(launchConfigPath, JSON.stringify(launchConfig) + "\n", {
+      mode: 0o600,
+    });
+
+    const databaseRoot = boundGraph.stateRoots.database!;
+    const objectsRoot = boundGraph.stateRoots.objects!;
+
+    // Launch the UNCHANGED emitted package (`full-launch.mjs` compiled from
+    // `deploy/linux/web2-launch.ts`) alongside the real host speech socket
+    // (`openInstalledCommunitySpeech`). Every request goes over real TLS HTTPS
+    // or real TLS WSS to `workerd`'s listener.
+    async function bootInstalledRuntime() {
+      const speech = await openInstalledCommunitySpeech(
+        wizardStateDir,
+        {
+          policy: signedBindingPolicy,
+          trust: releaseTrust,
+          lease,
+        },
+        {
+          channel: keyClient,
+          keyRef: "speech-master-key",
+          keyGeneration: 1,
+          send: fakeElevenLabsHttp,
+        },
       );
-      assert.equal(initRes.status, 200, await initRes.clone().text());
-      const initBody = (await initRes.json()) as {
-        initialized: boolean;
-        migrations: number;
-      };
-      assert.equal(initBody.initialized, true);
-      assert.equal(initBody.migrations, combinedMigrations.length);
+      const launchChild = spawn(
+        process.execPath,
+        [join(releaseRoot, "full-launch.mjs"), launchConfigPath],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let launchLogs = "";
+      launchChild.stdout.on("data", (d) => {
+        launchLogs += String(d);
+      });
+      launchChild.stderr.on("data", (d) => {
+        launchLogs += String(d);
+      });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolve) => {
+          launchChild.once("exit", (code, signal) => resolve({ code, signal }));
+        },
+      );
 
-      const db = await mf.getD1Database("DB");
-      const media = await mf.getR2Bucket("MEDIA");
-      const httpsPort = Number((await mf.ready).port);
-
-      if (phase === "initial") {
-        // Seed the published song's sealed audio stems + private Dance host state
-        // matching the published Web2 song on anvil.
+      let closed = false;
+      const closeRuntime = async () => {
+        if (closed) return;
+        closed = true;
         try {
-        const publicReadsForSeed = {
-          client: createPublicClient({
-            chain: web2ChainDef,
-            transport: http(rpcProxy.url),
-            cacheTime: 0,
-          }),
-          profile: {
-            address: chain.posts.address,
-            runtimeCodeHash: chain.deployment.posts.runtimeCodeHash,
-            deploymentBlock: chain.posts.block,
-          },
-          transport: async (req: Request) => {
-            const cid = new URL(req.url).pathname.split("/").at(-1)!;
-            const bytes = ipfsDocs.get(cid);
-            return bytes
-              ? new Response(new Uint8Array(bytes))
-              : new Response("missing", { status: 404 });
-          },
-        };
-        await readAndCacheWeb2Configuration({
-          db,
-          client: publicReadsForSeed.client,
-          profile: parseWeb2ProfileDocument(chain.deployment.directoryProfile),
-          policy: {
-            now: () => BigInt(Math.floor(Date.now() / 1000)),
-            maxSafeBlockAgeSeconds: BigInt(
-              chain.deployment.freshness.maxSafeBlockAgeSeconds,
-            ),
-          },
-          transport: publicReadsForSeed.transport,
-          origin: ORIGIN,
-        });
-        await publicSongViews(db, chain.config, publicReadsForSeed);
-        const vocalKey = `stems/${chain.songPostId}/vocals.mp3`;
-        const instKey = `stems/${chain.songPostId}/instrumental.mp3`;
-        const vocalPut = await media.put(vocalKey, chain.audio.bytes, {
-          customMetadata: { sha256: chain.audio.sha256 },
-        });
-        const instPut = await media.put(instKey, chain.audio.bytes, {
-          customMetadata: { sha256: chain.audio.sha256 },
-        });
-        const authorAcctId = publicId();
-        const songAuthorId = hashJson({
-          schema: "pirate.author/1",
-          communityId: chain.communityId,
-          wallet: publisherAccount.address.toLowerCase(),
-        });
-        await db.batch([
-          db
-            .prepare(
-              "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
-            )
-            .bind(authorAcctId, songAuthorId, 1),
-          db
-            .prepare(
-              `INSERT INTO media_submissions(
-                 submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-                 metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-                 object_key,upload_state,created_at,sealed_at
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            )
-            .bind(
-              "sub_launch_1",
-              authorAcctId,
-              songAuthorId,
-              chain.songPostId,
-              "idem_launch_1",
-              hashText("req_launch_1"),
-              "{}",
-              publisherAccount.address.toLowerCase(),
-              "{}",
-              chain.audio.sha256,
-              chain.audio.bytes.byteLength,
-              vocalKey,
-              "sealed",
-              1,
-              1,
-            ),
-          db
-            .prepare(
-              `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?)`,
-            )
-            .bind(
-              "sub_launch_1",
-              "vocals",
-              chain.audio.sha256,
-              chain.audio.bytes.byteLength,
-              "sealed",
-              vocalKey,
-              vocalPut.etag,
-              chain.audio.durationMs,
-              1,
-              1,
-            ),
-          db
-            .prepare(
-              `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?)`,
-            )
-            .bind(
-              "sub_launch_1",
-              "instrumental",
-              chain.audio.sha256,
-              chain.audio.bytes.byteLength,
-              "sealed",
-              instKey,
-              instPut.etag,
-              chain.audio.durationMs,
-              1,
-              1,
-            ),
-          db
-            .prepare(
-              `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?)`,
-            )
-            .bind(
-              "job_launch_1",
-              "sub_launch_1",
-              hashText("job_launch_1"),
-              JSON.stringify({
-                communityId: chain.communityId,
-                policy: { version: CATALOG_OWNER_POLICY_VERSION },
-              }),
-              "published",
-              1,
-              1,
-              1,
-            ),
-          db
-            .prepare(
-              `INSERT INTO publication_catalog_obligations(job_id,intent_json,intent_sha256,reservation_id,state,promotion_receipt_json)
-               VALUES(?,?,?,?,?,?)`,
-            )
-            .bind(
-              "job_launch_1",
-              JSON.stringify({ communityId: chain.communityId }),
-              hashText("intent_launch_1"),
-              hashText("reservation_launch_1"),
-              "complete",
-              "{}",
-            ),
-          db
-            .prepare(
-              `INSERT INTO dance_host_song_keys(community_id,song_key,post_id)
-               VALUES(?,?,?)`,
-            )
-            .bind(chain.communityId, chain.songKey, chain.songPostId),
-          db
-            .prepare(
-              `INSERT INTO dance_host_audio_probes(community_id,audio_sha256,evidence_sha256,samples,receipt_bytes)
-               VALUES(?,?,?,?,?)`,
-            )
-            .bind(
-              chain.communityId,
-              chain.audioPin.sha256,
-              hashText(chain.audioProbe.receiptBytes),
-              chain.audioProbe.samples,
-              chain.audioProbe.receiptBytes,
-            ),
-          db
-            .prepare(
-              `INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json)
-               VALUES(?,?,'','',1,?)`,
-            )
-            .bind(
-              chain.communityId,
-              chain.songKey,
-              canonical({
-                version: "pirate.dance-selected-song/1",
-                postId: chain.songPostId,
-                songRevision: 1,
-                manifestSha256: chain.songPin.sha256,
-                audioSha256: chain.audioPin.sha256,
-                songDurationSamples: chain.audioProbe.samples,
-                probeEvidenceSha256: hashText(chain.audioProbe.receiptBytes),
-                startSample: 0,
-                durationSamples: 7 * 48_000,
-                reference: null,
-                offerProgramId: null,
-                offer: null,
-              }),
-            ),
-        ]);
-
-        await preparePrivateDanceState({
-          db,
-          config: chain.config,
-          policy: chain.dancePolicy,
-          policyHash: dancePolicyHash,
-          current: () => {},
-        });
-        } catch (err) {
-          await closeRuntime();
-          throw err;
+          if (launchChild.exitCode === null && launchChild.signalCode === null) {
+            launchChild.kill("SIGTERM");
+            const res = await Promise.race([
+              exited,
+              new Promise<null>((r) => setTimeout(() => r(null), 15_000)),
+            ]);
+            if (!res) {
+              launchChild.kill("SIGKILL");
+              await exited;
+              throw new Error(`full-launch.mjs did not exit on SIGTERM:\n${launchLogs}`);
+            }
+            assert.equal(
+              res.code,
+              0,
+              `full-launch.mjs unclean exit (${res.code}/${res.signal}):\n${launchLogs}`,
+            );
+          }
+        } finally {
+          await speech.close();
+          speech.vault.dispose();
         }
+      };
+
+      // Wait until workerd's gateway opens on the real HTTPS listener.
+      const readyDeadline = Date.now() + 30_000;
+      let ready = false;
+      while (Date.now() < readyDeadline) {
+        if (launchChild.exitCode !== null) {
+          await speech.close();
+          speech.vault.dispose();
+          throw new Error(
+            `full-launch.mjs exited prematurely (${launchChild.exitCode}):\n${launchLogs}`,
+          );
+        }
+        try {
+          const probe = await callHttpsListener(
+            httpsPort,
+            ORIGIN,
+            tls.certPem,
+            "/api/capabilities",
+          );
+          if (probe.status === 200) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // Listener not open yet.
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (!ready) {
+        await closeRuntime();
+        throw new Error(`workerd HTTPS listener never became ready:\n${launchLogs}`);
       }
 
       async function call(path: string, init: RequestInit = {}) {
@@ -2436,22 +3050,29 @@ test(
       }
 
       async function waitForMediaReady(mediaId: string) {
-        const repo = new MediaRepository(db, chain.communityId);
-        const deadline = Date.now() + 15_000;
+        const deadline = Date.now() + 20_000;
         while (Date.now() < deadline) {
-          const row = await repo.get(mediaId);
-          if (row.state === "ready") return row;
-          if (row.state === "failed") {
-            throw new Error(`media render failed: ${JSON.stringify(row)}`);
+          const row = await readSqliteRow<{
+            state: string;
+            body: string;
+          }>(
+            databaseRoot,
+            "SELECT state, body FROM community_media WHERE community_id=? AND id=?",
+            [chain.communityId, mediaId],
+          );
+          if (row?.state === "ready") {
+            const parsed = JSON.parse(row.body) as { sealedAt?: number };
+            return { state: row.state, sealedAt: parsed.sealedAt ?? null };
           }
-          await new Promise((r) => setTimeout(r, 100));
+          if (row?.state === "failed") {
+            throw new Error(`media render failed: ${row.body}`);
+          }
+          await new Promise((r) => setTimeout(r, 150));
         }
         throw new Error(`media render timed out for ${mediaId}`);
       }
 
       return {
-        mf,
-        db,
         call,
         waitForMediaReady,
         close: closeRuntime,
@@ -2461,12 +3082,184 @@ test(
       };
     }
 
-    // Boot fresh installed runtime (Phase 1).
-    let rt = await bootInstalledRuntime("initial");
+    // Boot 1 (fresh empty stateRoots): prove full-launch.mjs runs
+    // maintenance.bootstrap.mjs (`phase("initialize")`) + `phase("serve")`
+    // cleanly from zero state and serves `/api/capabilities` + `/api/feed`.
+    let rt = await bootInstalledRuntime();
     let disposed = false;
     cleanups.push(async () => {
       if (!disposed) await rt.close();
     });
+
+    const freshCapRes = await rt.call("/api/capabilities");
+    assert.equal(freshCapRes.status, 200, await freshCapRes.clone().text());
+    const freshFeedRes = await rt.call("/api/feed");
+    assert.equal(freshFeedRes.status, 200, await freshFeedRes.clone().text());
+    await rt.close();
+    disposed = true;
+
+    // Seed the pre-published song's R2 stems and host Dance selection rows into
+    // the real workerd stateRoots (representing the song already published on anvil).
+    const vocalKey = `stems/${chain.songPostId}/vocals.mp3`;
+    const instKey = `stems/${chain.songPostId}/instrumental.mp3`;
+    const authorAcctId = publicId();
+    const songAuthorId = hashJson({
+      schema: "pirate.author/1",
+      communityId: chain.communityId,
+      wallet: publisherAccount.address.toLowerCase(),
+    });
+    const seedTmpDir = await mkdtemp(join("/tmp", "pw2-seed-"));
+    cleanups.push(() => rm(seedTmpDir, { recursive: true, force: true }));
+    const audioBase64 = Buffer.from(chain.audio.bytes).toString("base64");
+    await seedPublishedSongInWorkerdRoots({
+      workerdBin: workerdPath,
+      releaseRoot,
+      durableScope,
+      databaseRoot,
+      objectsRoot,
+      tempDir: seedTmpDir,
+      objects: [
+        { key: vocalKey, bytesBase64: audioBase64, sha256: chain.audio.sha256 },
+        { key: instKey, bytesBase64: audioBase64, sha256: chain.audio.sha256 },
+      ],
+      sqlStatements: [
+        {
+          sql: "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
+          params: [authorAcctId, songAuthorId, 1],
+        },
+        {
+          sql: `INSERT INTO media_submissions(
+                 submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+                 metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+                 object_key,upload_state,created_at,sealed_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            "sub_launch_1",
+            authorAcctId,
+            songAuthorId,
+            chain.songPostId,
+            "idem_launch_1",
+            hashText("req_launch_1"),
+            "{}",
+            publisherAccount.address.toLowerCase(),
+            "{}",
+            chain.audio.sha256,
+            chain.audio.bytes.byteLength,
+            vocalKey,
+            "sealed",
+            1,
+            1,
+          ],
+        },
+        {
+          sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            "sub_launch_1",
+            "vocals",
+            chain.audio.sha256,
+            chain.audio.bytes.byteLength,
+            "sealed",
+            vocalKey,
+            `__ETAG__:${vocalKey}`,
+            chain.audio.durationMs,
+            1,
+            1,
+          ],
+        },
+        {
+          sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            "sub_launch_1",
+            "instrumental",
+            chain.audio.sha256,
+            chain.audio.bytes.byteLength,
+            "sealed",
+            instKey,
+            `__ETAG__:${instKey}`,
+            chain.audio.durationMs,
+            1,
+            1,
+          ],
+        },
+        {
+          sql: `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)`,
+          params: [
+            "job_launch_1",
+            "sub_launch_1",
+            hashText("job_launch_1"),
+            JSON.stringify({
+              communityId: chain.communityId,
+              policy: { version: CATALOG_OWNER_POLICY_VERSION },
+            }),
+            "published",
+            1,
+            1,
+            1,
+          ],
+        },
+        {
+          sql: `INSERT INTO publication_catalog_obligations(job_id,intent_json,intent_sha256,reservation_id,state,promotion_receipt_json)
+               VALUES(?,?,?,?,?,?)`,
+          params: [
+            "job_launch_1",
+            JSON.stringify({ communityId: chain.communityId }),
+            hashText("intent_launch_1"),
+            hashText("reservation_launch_1"),
+            "complete",
+            "{}",
+          ],
+        },
+        {
+          sql: `INSERT INTO dance_host_song_keys(community_id,song_key,post_id)
+               VALUES(?,?,?)`,
+          params: [chain.communityId, chain.songKey, chain.songPostId],
+        },
+        {
+          sql: `INSERT INTO dance_host_audio_probes(community_id,audio_sha256,evidence_sha256,samples,receipt_bytes)
+               VALUES(?,?,?,?,?)`,
+          params: [
+            chain.communityId,
+            chain.audioPin.sha256,
+            hashText(chain.audioProbe.receiptBytes),
+            chain.audioProbe.samples,
+            chain.audioProbe.receiptBytes,
+          ],
+        },
+        {
+          sql: `INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json)
+               VALUES(?,?,'','',1,?)`,
+          params: [
+            chain.communityId,
+            chain.songKey,
+            canonical({
+              version: "pirate.dance-selected-song/1",
+              postId: chain.songPostId,
+              songRevision: 1,
+              manifestSha256: chain.songPin.sha256,
+              audioSha256: chain.audioPin.sha256,
+              songDurationSamples: chain.audioProbe.samples,
+              probeEvidenceSha256: hashText(chain.audioProbe.receiptBytes),
+              startSample: 0,
+              durationSamples: 7 * 48_000,
+              reference: null,
+              offerProgramId: null,
+              offer: null,
+            }),
+          ],
+        },
+        {
+          sql: "INSERT INTO dance_host_context(community_id,revision,body_json) VALUES(?,1,?)",
+          params: [chain.communityId, canonical(chain.dancePolicy)],
+        },
+      ],
+    });
+
+    // Boot 2: launch unchanged full-launch.mjs for the three live journeys.
+    rt = await bootInstalledRuntime();
+    disposed = false;
 
     // 6. Verify /api/capabilities reports Study, Karaoke, and Dance active.
     const capRes = await rt.call("/api/capabilities");
@@ -2509,10 +3302,11 @@ test(
         authorId: string;
       };
       assert.equal(me.authenticated, true);
-      const acctRow = await rt.db
-        .prepare("SELECT account_id FROM community_accounts WHERE author_id=?")
-        .bind(me.authorId)
-        .first<{ account_id: string }>();
+      const acctRow = await readSqliteRow<{ account_id: string }>(
+        databaseRoot,
+        "SELECT account_id FROM community_accounts WHERE author_id=?",
+        [me.authorId],
+      );
       assert.ok(acctRow?.account_id);
       return {
         account: acct,
@@ -2588,20 +3382,7 @@ test(
     });
     assert.equal(consentRefusal.status, 409);
 
-    // 9. Complete a Study spoken answer on the published song.
-    // Sync the operator DO's deterministic clock to current wall time so
-    // verifyStudyAuthorization's strict 5s skew check never flakes on slow runners.
-    const operatorWorkerForClock = await rt.mf.getWorker("operator");
-    const advanceOperatorClock = async (nextSec: number) => {
-      clockSec = nextSec;
-      await operatorWorkerForClock.fetch("http://operator.local/__clock", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ now: nextSec }),
-      });
-    };
-    const syncOperatorClock = () =>
-      advanceOperatorClock(Math.max(clockSec, Math.floor(Date.now() / 1000)));
+    // 9. Complete a Study spoken answer on the published song over real HTTPS.
     const studyHeaders = {
       origin: ORIGIN,
       cookie: learner.cookie,
@@ -2620,7 +3401,6 @@ test(
     assert.equal(studySongRes.status, 200, await studySongRes.clone().text());
     const studySong = (await studySongRes.json()) as { song: unknown };
 
-    await syncOperatorClock();
     const startLessonRes = await rt.call("/api/study/lessons", {
       method: "POST",
       headers: { ...studyHeaders, "content-type": "application/json" },
@@ -2637,7 +3417,6 @@ test(
     const startedLesson = (await startLessonRes.json()) as StudyLesson;
     const studyLessonId = startedLesson.lessonId;
 
-    await syncOperatorClock();
     const openAttemptRes = await rt.call(
       `/api/study/lessons/${studyLessonId}/attempts`,
       {
@@ -2657,7 +3436,6 @@ test(
     };
     const fakeStudyAudio = new Uint8Array(40_000);
     fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
-    await syncOperatorClock();
     const studySubmitRes = await rt.call(
       `/api/study/lessons/${studyLessonId}/attempts/${openedStudyAttempt.attempt.attemptId}/audio`,
       {
@@ -2680,8 +3458,8 @@ test(
     assert.equal(studyGraded.lesson.progress.firstPassCorrect, 1);
 
     // 10. Complete a Karaoke take with fake microphone PCM audio frames over the
-    //     real operator WebSocket (no consent prompts, no per-line purchases).
-    await syncOperatorClock();
+    //     real installed HTTPS/WSS listener (`wss://community.example/attempt`)
+    //     with real wall clock and zero synthetic clock overrides.
     const ticketRes = await rt.call("/api/karaoke/tickets", {
       method: "POST",
       headers: { ...studyHeaders, "content-type": "application/json" },
@@ -2691,14 +3469,18 @@ test(
     const ticketData = (await ticketRes.json()) as {
       ticket: { body: { ticketId: Hex } };
       proof: Hex;
+      socketUrl: string;
     };
     const ticketId = ticketData.ticket.body.ticketId;
+    assert.equal(ticketData.socketUrl, `${ORIGIN.replace(/^https:/, "wss:")}/attempt`);
 
-    const socket = await openAttempt(rt.mf, ticketId, {
-      proof: ticketData.proof,
-    });
-    assert.ok(!("refused" in socket), JSON.stringify(socket));
-    const attemptSocket = socket as Attempt;
+    const attemptSocket = await openHttpsKaraokeSocket(
+      httpsPort,
+      ORIGIN,
+      tls.certPem,
+      ticketId,
+      ticketData.proof,
+    );
     const attemptStart = attemptSocket.ready.attemptStart as {
       body: { attemptId: Hex; startedAt: number };
     };
@@ -2709,29 +3491,34 @@ test(
     for (let ms = 0; ms <= lastLineEndMs + 500; ms += 100) {
       seq += 1;
       attemptSocket.ws.send(
-        encodeKaraokeBinaryFrame({
-          protocolVersion: 1,
-          sessionId: ticketId,
-          attemptId,
-          sequence: seq,
-          type: "audio_chunk",
-          chunkId: seq,
-          pcm16: new ArrayBuffer(3200),
-          sampleRate: 16000,
-          songStartMs: ms,
-          songEndMs: ms + 100,
-        }),
+        Buffer.from(
+          encodeKaraokeBinaryFrame({
+            protocolVersion: 1,
+            sessionId: ticketId,
+            attemptId,
+            sequence: seq,
+            type: "audio_chunk",
+            chunkId: seq,
+            pcm16: new ArrayBuffer(3200),
+            sampleRate: 16000,
+            songStartMs: ms,
+            songEndMs: ms + 100,
+          }),
+        ),
       );
-      await new Promise((r) => setTimeout(r, 2));
+      await new Promise((r) => setTimeout(r, 5));
     }
-    await advanceOperatorClock(
-      attemptStart.body.startedAt + Math.ceil(lastLineEndMs / 1000),
-    );
-    attemptSocket.send({ type: "finish" });
-    await advanceOperatorClock(clockSec + 6);
+    const songEndAtMs =
+      attemptStart.body.startedAt * 1000 + Math.ceil(lastLineEndMs) + 250;
+    if (songEndAtMs > Date.now()) {
+      await new Promise((r) => setTimeout(r, songEndAtMs - Date.now()));
+    }
+    attemptSocket.sendJson({ type: "finish" });
+    await new Promise((r) => setTimeout(r, 500));
     attemptSocket.close();
 
-    // Advance operator clock through internal completion grace so final result is signed.
+    // Poll `/api/karaoke/attempt` through the real HTTPS listener until the
+    // live-clock operator finalizes the attempt (song duration + payment grace + completion grace).
     let karaokeRead:
       | {
           state: string;
@@ -2739,8 +3526,8 @@ test(
           record: { consent: unknown };
         }
       | undefined;
-    for (let i = 0; i < 40; i++) {
-      await advanceOperatorClock(clockSec + 1);
+    const karaokeDeadline = Date.now() + 40_000;
+    while (Date.now() < karaokeDeadline) {
       const karaokeReadRes = await rt.call(
         `/api/karaoke/attempt?postId=${chain.songPostId}`,
         {
@@ -2768,8 +3555,13 @@ test(
         };
         break;
       }
+      await new Promise((r) => setTimeout(r, 500));
     }
     assert.ok(karaokeRead, "Karaoke attempt did not reach finished state");
+    assert.ok(
+      speechWsHits >= 1,
+      `expected local ElevenLabs realtime WS fixture hit via workerd egress, got ${speechWsHits}`,
+    );
     assert.equal(karaokeRead.state, "finished");
     assert.equal(karaokeRead.record.consent, null);
     assert.ok(karaokeRead.result.body.lines.length > 0);
@@ -2895,6 +3687,10 @@ test(
       "ready",
       `media not ready after queue delivery: ${JSON.stringify(mediaStateAfterDrain)}`,
     );
+    assert.ok(
+      rendererHits >= 1,
+      `expected dance-renderer actor to invoke local renderer upstream fixture via workerd egress, got ${rendererHits}`,
+    );
     assert.equal(typeof mediaStateAfterDrain.sealedAt, "number");
     const uploadSealedAtMs = mediaStateAfterDrain.sealedAt!;
 
@@ -2923,10 +3719,11 @@ test(
     );
     const danceReceipt = (await submitDanceRes.json()) as DanceReceipt;
     assert.equal(danceReceipt.reviewId, danceCapture.captureId);
-    const reviewRowAfterSubmit = await rt.db
-      .prepare("SELECT receipt_json FROM dance_reviews WHERE review_id=?")
-      .bind(danceCapture.captureId)
-      .first<{ receipt_json: string }>();
+    const reviewRowAfterSubmit = await readSqliteRow<{ receipt_json: string }>(
+      databaseRoot,
+      "SELECT receipt_json FROM dance_reviews WHERE review_id=?",
+      [danceCapture.captureId],
+    );
     assert.ok(reviewRowAfterSubmit?.receipt_json);
     const storedDanceReceipt = JSON.parse(reviewRowAfterSubmit.receipt_json) as {
       sealedAtMs: number;
@@ -3123,6 +3920,12 @@ test(
       "on-chain DanceVerdictsV2 trustedSubmittedAtMs must equal receipt submit time",
     );
 
+    // 12. Stop the running full-launch.mjs + host speech socket cleanly so we can
+    //     inspect persisted SQLite rows, verify publisher refusal guards, and then
+    //     restart UNCHANGED `full-launch.mjs` against the same persistent state!
+    await rt.close();
+    disposed = true;
+
     // 11c. Verify canonical publisher refuses policy hash mismatches without overwriting them.
     const mismatchPublisher = createCanonicalChainVerdictPublisher({
       source: chain.publicationSource,
@@ -3132,26 +3935,25 @@ test(
       publisherAccount,
       songPostIdForKey: (key) => (key === chain.songKey ? chain.songPostId : null),
     });
-    const savedReviewRow = await rt.db
-      .prepare(
-        `SELECT c.capture_json, k.consent_json, r.receipt_json, r.media_json,
-                d.command_id, d.preimage_json, d.local_integrity_hash
-         FROM dance_captures c
-         JOIN dance_consents k ON k.capture_id=c.capture_id
-         JOIN dance_reviews r ON r.review_id=c.capture_id
-         JOIN dance_decision_intents d ON d.review_id=c.capture_id
-         WHERE r.review_id=?`,
-      )
-      .bind(danceCapture.captureId)
-      .first<{
-        capture_json: string;
-        consent_json: string;
-        receipt_json: string;
-        media_json: string;
-        command_id: string;
-        preimage_json: string;
-        local_integrity_hash: string;
-      }>();
+    const savedReviewRow = await readSqliteRow<{
+      capture_json: string;
+      consent_json: string;
+      receipt_json: string;
+      media_json: string;
+      command_id: string;
+      preimage_json: string;
+      local_integrity_hash: string;
+    }>(
+      databaseRoot,
+      `SELECT c.capture_json, k.consent_json, r.receipt_json, r.media_json,
+              d.command_id, d.preimage_json, d.local_integrity_hash
+       FROM dance_captures c
+       JOIN dance_consents k ON k.capture_id=c.capture_id
+       JOIN dance_reviews r ON r.review_id=c.capture_id
+       JOIN dance_decision_intents d ON d.review_id=c.capture_id
+       WHERE r.review_id=?`,
+      [danceCapture.captureId],
+    );
     assert.ok(savedReviewRow);
     const tamperedCapture = {
       ...JSON.parse(savedReviewRow.capture_json),
@@ -3214,12 +4016,10 @@ test(
         err?.code === "dance_publication_grant_missing" && err?.status === 403,
     );
 
-    // 12. Restart runtime + host speech socket cleanly against the same persistent
-    //     D1 + R2 + DO + encrypted speech vault + anvil and read back all three results!
-    await rt.close();
-    disposed = true;
-
-    rt = await bootInstalledRuntime("restarted");
+    // Boot 3 (Restart): launch the exact same UNCHANGED `full-launch.mjs` +
+    // `web2-launch.json` + host speech socket against the persistent workerd
+    // stateRoots + encrypted speech vault + anvil and read back all three results!
+    rt = await bootInstalledRuntime();
     disposed = false;
 
     // 12a. Study readback after restart (signed-in AND signed-out public readback).

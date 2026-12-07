@@ -1054,7 +1054,9 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
         speechBudget: { service: "karaoke-operator", className: "SpeechBudget" },
         karaokeOperator: {
           service: "karaoke-operator",
+          stateRoot: "/var/lib/pirate/operator",
           address: operatorAccount.address.toLowerCase() as Address,
+          issuerAddress: operatorAccount.address.toLowerCase() as Address,
           origin: "http://127.0.0.1:8788",
           communityAddress: DIRECTORY_CONTRACT,
           paymentChainId: CHAIN_ID,
@@ -1062,12 +1064,16 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
           paymentToken: "0x0000000000000000000000000000000000000001" as Address,
           rpcUrl: deployment.rpcUrl,
           signerKeyFile: "/run/pirate/secrets/karaoke-signer.key",
+          operatorKeyFile: "/run/pirate/secrets/operator-signer.key",
+          realtimeSpeechUrl: "wss://speech.test/v1/speech-to-text/realtime",
         },
       },
       dance: {
         policy: dancePolicy as never,
         source: danceSource,
         rendererService: "dance-renderer",
+        rendererStateRoot: "/var/lib/pirate/dance-renderer",
+        rendererUpstreamUrl: "https://renderer.test/render",
         publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
       },
     });
@@ -1077,6 +1083,14 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
     assert.deepEqual(
       produced.secretBindings.map((s) => s.name).sort(),
       ["DANCE_PUBLISHER_PRIVATE_KEY", "KARAOKE_SIGNER_PRIVATE_KEY"],
+    );
+    assert.deepEqual(
+      produced.actors.map((a) => `${a.service}:${a.module}`).sort(),
+      ["dance-renderer:dance-renderer.mjs", "karaoke-operator:operator.mjs"],
+    );
+    assert.deepEqual(
+      produced.actorModules.map((m) => m.output).sort(),
+      ["dance-renderer.mjs", "operator.mjs"],
     );
 
     const scope = "a".repeat(64);
@@ -1108,7 +1122,28 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
       readbackKeyFile: join(dir, "readback.key"),
     };
 
-    const { renderedConfig } = applyWeb2PrivatePracticeToGraph(baseGraph, produced);
+    const { graph: mergedGraph, renderedConfig } = applyWeb2PrivatePracticeToGraph(
+      baseGraph,
+      produced,
+    );
+    const opActor = mergedGraph.actors.find((a) => a.service === "karaoke-operator");
+    const rendererActor = mergedGraph.actors.find((a) => a.service === "dance-renderer");
+    assert.ok(opActor);
+    assert.ok(rendererActor);
+    assert.equal(opActor.module, "operator.mjs");
+    assert.equal(rendererActor.module, "dance-renderer.mjs");
+    assert.ok(
+      opActor.bindings.some(
+        (b) => b.name === "COMMUNITY_SPEECH_SERVICE" && b.service === "community-speech",
+      ),
+    );
+    assert.ok(
+      opActor.bindings.some(
+        (b) => b.name === "PRIVATE_KEY" && b.file === "/run/pirate/secrets/operator-signer.key",
+      ),
+    );
+    assert.ok(rendererActor.bindings.some((b) => b.name === "DB" && b.d1 === true));
+    assert.equal(mergedGraph.stateRoots["karaoke-operator"], "/var/lib/pirate/operator");
     for (const expected of [
       "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
       "STUDY_PRIVATE_V5_PROFILE",
@@ -1120,12 +1155,23 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
       "KARAOKE_SIGNER_PRIVATE_KEY",
       "COMMUNITY_SPEECH_SERVICE",
       "community-speech.sock",
+      "operator.mjs",
+      "dance-renderer.mjs",
+      "SpeechBudget",
+      "ServiceState",
+      "RENDERER_UPSTREAM_URL",
+      "/run/pirate/secrets/operator-signer.key",
     ]) {
       assert.ok(
         renderedConfig.includes(expected),
         `rendered workerd config missing ${expected}`,
       );
     }
+    assert.equal(
+      (renderedConfig.match(/COMMUNITY_SPEECH_SERVICE/g) ?? []).length,
+      2,
+      "both application and karaoke-operator must bind COMMUNITY_SPEECH_SERVICE",
+    );
     assert.equal(renderedConfig.includes("ELEVENLABS_API_KEY"), false);
 
     // Exercise real Unix-domain speech socket + communitySpeechService -> vault.useApiKey.

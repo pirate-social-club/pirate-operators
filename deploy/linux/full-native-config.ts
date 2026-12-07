@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { communityPinSocket, communitySpeechSocket } from "./community-release-path.ts";
-export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string}}
+export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean}
 export interface NativeGraph {
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
   applicationBindings:NativeBinding[];
@@ -18,7 +18,8 @@ export interface NativeGraph {
 }
 const q=JSON.stringify;
 const binding=(v:NativeBinding)=>{
-  assert(/^[A-Z][A-Z0-9_]*$/.test(v.name) && [v.service,v.text,v.file,v.durable].filter(x=>x!==undefined).length===1,"native_binding_invalid");
+  assert(/^[A-Z][A-Z0-9_]*$/.test(v.name) && [v.service,v.text,v.file,v.durable,v.d1].filter(x=>x!==undefined && x!==false).length===1,"native_binding_invalid");
+  if(v.d1===true)return `(name=${q(v.name)},wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")]))`;
   if(v.service!==undefined)return `(name=${q(v.name)},service=${q(v.service)})`;
   if(v.file!==undefined){assert(v.file.startsWith("/"));return `(name=${q(v.name)},text=embed ${q(v.file)})`;}
   if(v.durable!==undefined)return `(name=${q(v.name)},durableObjectNamespace=(serviceName=${q(v.durable.service)},className=${q(v.durable.className)}))`;
@@ -42,7 +43,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   const module=(file:string)=>{assert(/^[A-Za-z0-9_.-]+$/.test(file));return g.releaseRoot+"/"+file;};
   const disk=(name:string,path:string)=>`(name=${q(name)},disk=(path=${q(path)},writable=true,allowDotfiles=true))`;
   const worker=(name:string,file:string,bindings:string,namespaces="",storage?:string,outbound="deny",experimental=false)=>
-    `(name=${q(name)},worker=(modules=[(name="entry.mjs",esModule=embed ${q(module(file))})],compatibilityDate="2026-11-04",
+    `(name=${q(name)},worker=(modules=[(name="entry.mjs",esModule=embed ${q(module(file))})],compatibilityDate="2026-08-06",
        compatibilityFlags=${JSON.stringify(["nodejs_compat","service_binding_extra_handlers",...(experimental?["experimental"]:[])])},bindings=[${bindings}],
        ${namespaces?"durableObjectNamespaces=["+namespaces+"],":""}${storage?"durableObjectStorage=(localDisk="+q(storage)+"),":""}globalOutbound=${q(outbound)}))`;
   const ns=(service:string,cls:string,key:string)=>`(className=${q(cls)},uniqueKey=${q(key)},enableSql=true)`;
@@ -89,12 +90,13 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     '(name="internet",network=(allow=["public"],tlsOptions=(trustBrowserCas=true)))',
     worker("deny","deny.worker.mjs",""),
   ];
+  assert(communitySpeech || !g.actors.some(a=>a.bindings.some(b=>b.service==="community-speech")),"community_speech_service_required");
   for(const actor of g.actors){
     assert(/^[a-z][a-z0-9-]*$/.test(actor.service));
     const store="actor-"+actor.service;assert(g.stateRoots[actor.role]?.startsWith("/"));
-    services.push(disk(store,g.stateRoots[actor.role]!));
+    if(actor.namespaces.length)services.push(disk(store,g.stateRoots[actor.role]!));
     services.push(worker(actor.service,actor.module,actor.bindings.map(binding).join(","),
-      actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),store,"egress"));
+      actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,"egress"));
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
   if (communitySpeech) services.push('(name="community-speech",external=(address='+q("unix:"+communitySpeechSocket(g.readbackKeyFile))+',http=()))');

@@ -111,6 +111,7 @@ export function privatePracticeAllows(
         [
           "/api/karaoke",
           "/karaoke",
+          "/attempt",
           "/api/operator/song-alignment",
           "/api/public/karaoke/results",
         ].some((p) => within(path, p))))

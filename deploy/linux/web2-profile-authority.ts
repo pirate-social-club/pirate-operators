@@ -72,6 +72,10 @@ export interface Web2ChainAuthority {
   >;
   registrar: Address;
   registrarRevision: bigint;
+  /** True only for explicit opt-in private-practice releases where the community
+   * has legitimately advanced beyond rev 1 to bind LearningResultsV5 while
+   * preserving rev 1 registration history and immutable origin/posts identity. */
+  allowPrivatePracticeRevision?: boolean;
 }
 export interface Web2EnrollmentEvidence {
   schema: "pirate.linux-web2-enrollment-evidence/1";
@@ -250,17 +254,26 @@ export async function authenticateWeb2Enrollment(
     503,
   );
   const c = current.config;
-  insist(
-    canonical(c) === canonical(draft.configuration) &&
+  const rev1 = current.history[0];
+  const validCurrent = authority.allowPrivatePracticeRevision
+    ? Boolean(
+        rev1 &&
+          canonical(rev1) === canonical(draft.configuration) &&
+          rev1.configurationRevision === 1 &&
+          rev1.learningRecords === "0x0000000000000000000000000000000000000000" &&
+          c.configurationRevision >= draft.configuration.configurationRevision &&
+          c.communityId === draft.configuration.communityId &&
+          c.app.origin === draft.origin &&
+          c.postsContract === draft.configuration.postsContract,
+      )
+    : canonical(c) === canonical(draft.configuration) &&
       c.configurationRevision === draft.configuration.configurationRevision &&
       c.controller === draft.configuration.controller &&
       c.publisher === draft.configuration.publisher &&
       c.app.origin === draft.origin &&
       c.postsContract === draft.configuration.postsContract &&
-      c.learningRecords === "0x0000000000000000000000000000000000000000",
-    "install_current_authority_changed",
-    409,
-  );
+      c.learningRecords === "0x0000000000000000000000000000000000000000";
+  insist(validCurrent, "install_current_authority_changed", 409);
   const code = await authority.client.getCode({
     address: draft.deployment.posts.address,
     blockNumber: current.blockNumber,

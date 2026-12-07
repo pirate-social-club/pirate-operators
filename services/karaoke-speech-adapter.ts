@@ -31,6 +31,7 @@ export function admittedKaraokeAdapter(options: {
   speechService?: {
     fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   };
+  websocketUrl?: string;
   admissionRequired: boolean;
   connect?: KaraokeSttSocketConnect;
 }) {
@@ -43,6 +44,7 @@ export function admittedKaraokeAdapter(options: {
       : undefined);
   const adapter = new ElevenLabsKaraokeSttAdapter({
     apiKey: options.apiKey ?? "host-managed-speech-vault",
+    ...(options.websocketUrl ? { websocketUrl: options.websocketUrl } : {}),
     connect,
   });
   if (!options.admissionRequired) return adapter;

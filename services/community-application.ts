@@ -764,7 +764,7 @@ function web2ExcludedPath(path: string) {
     ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
     "/api/rewards", "/api/operator/rewards", "/api/operator/song-alignment", "/api/community/join",
     "/api/public/study/results", "/api/public/karaoke/results", "/api/public/dance/verdicts",
-    "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+    "/attempt", "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
 }
 function danceProductionAllows(env: CommunityEnv, path: string) {
   return !!env.DANCE_PRODUCTION_INPUTS &&
@@ -772,7 +772,7 @@ function danceProductionAllows(env: CommunityEnv, path: string) {
 }
 function privateKaraokePath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
-    ["/api/karaoke", "/karaoke", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
+    ["/api/karaoke", "/karaoke", "/attempt", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
       (prefix) => path === prefix || path.startsWith(prefix + "/"),
     );
 }
@@ -1114,7 +1114,8 @@ async function communityFetchBusiness(
     }
     if (
       !url.pathname.startsWith("/api/") &&
-      !url.pathname.startsWith("/.well-known/")
+      !url.pathname.startsWith("/.well-known/") &&
+      url.pathname !== "/attempt"
     ) {
       insist(
         request.method === "GET" || request.method === "HEAD",
@@ -1552,6 +1553,26 @@ async function communityFetchBusiness(
         policyVersion: config.policies.admission.version,
       };
       return reply(capabilities);
+    }
+    if (url.pathname === "/attempt") {
+      insist(
+        web2 && privatePractice?.activities.karaoke,
+        "feature_unavailable",
+        404,
+      );
+      requirePrivateKaraoke(env, config, privatePractice);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(
+        request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+          Boolean(url.searchParams.get("ticketId")) &&
+          Boolean(url.searchParams.get("proof")),
+        "invalid_karaoke_socket_request",
+        400,
+      );
+      insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      return env.KARAOKE_OPERATOR.fetch(
+        new Request(`http://operator/attempt${url.search}`, request),
+      );
     }
     if (url.pathname === "/api/public/study/results") {
       insist(request.method === "GET", "method_not_allowed", 405);

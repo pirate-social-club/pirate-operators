@@ -207,6 +207,9 @@ export async function runWeb2Native(configPath: string) {
         deployment: directory,
         registrar: plan.registrationAuthority.registrar,
         registrarRevision: BigInt(plan.registrationAuthority.registrarRevision),
+        allowPrivatePracticeRevision: graph.applicationBindings.some(
+          (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        ),
       },
       plan.draft,
     );

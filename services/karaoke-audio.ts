@@ -35,6 +35,8 @@ export interface KaraokeAudioEnv extends Env {
   COMMUNITY_SPEECH_SERVICE?: {
     fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   };
+  /** Optional realtime STT WebSocket URL override for local offline fixtures. */
+  KARAOKE_REALTIME_SPEECH_URL?: string;
 }
 
 const LEARNER_FORBIDDEN = new Set(["words", "provider_failed"]);
@@ -216,6 +218,9 @@ export class KaraokeAudioState extends ServiceState {
                 ticketId,
                 learnerGeneration: attempt.generation,
                 ...(speechService ? { speechService } : { apiKey }),
+                ...(audioEnv.KARAOKE_REALTIME_SPEECH_URL
+                  ? { websocketUrl: audioEnv.KARAOKE_REALTIME_SPEECH_URL }
+                  : {}),
                 admissionRequired:
                   isLearningProfile(this.env) ||
                   !!(this.env as SpeechAdmissionEnv).SPEECH_ADMISSION_CONFIG,
