@@ -2057,15 +2057,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               onExit={() => navigateInApp("/#/")}
             >
               <LazyDanceHomeRoute
+                communityId={boot()?.communityId ?? ""}
+                posts={feed()?.posts ?? []}
                 csrf={() => session()?.csrf ?? ""}
-                onSong={(songKey) => {
-                  const matched = feed()?.posts.find(
-                    (post) => post.manifest.postId === songKey,
-                  );
-                  navigateInApp(
-                    matched ? `#song-${matched.manifest.postId}` : "/#/songs",
-                  );
-                }}
+                onOpenSong={(href) => navigateInApp(href)}
                 onBrowseSongs={() => navigateInApp("/#/")}
                 showUnsupportedLabels
               />

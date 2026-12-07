@@ -6,13 +6,24 @@ import {
   type MediaFeedItem,
   type MediaFeedPage,
 } from "../../../../packages/community-media/contracts.ts";
+import { songKeyOf } from "../../../../packages/protocol/records.ts";
 import type { MediaClient } from "./client.ts";
+
+const STORY_COMMUNITY_ID = `0x${"a".repeat(64)}` as const;
+const STORY_POSTS_CONTRACT = `0x${"1".repeat(40)}` as const;
+const storySongKey = (postId: `0x${string}`) =>
+  songKeyOf({
+    chainId: 6343,
+    posts: STORY_POSTS_CONTRACT,
+    communityId: STORY_COMMUNITY_ID,
+    postId,
+  });
 
 /** Cleared public fixture clips conforming to pirate.community-media/1. */
 export const danceHomeFixtureItems: readonly MediaFeedItem[] = [
   {
     id: "00000000-0000-4000-8000-000000000101",
-    songKey: "0x" + "1".repeat(64),
+    songKey: storySongKey(`0x${"1".repeat(64)}`),
     songRevision: 1,
     title: "Midnight Waves",
     readyAt: 1796582400000,
@@ -21,7 +32,7 @@ export const danceHomeFixtureItems: readonly MediaFeedItem[] = [
   },
   {
     id: "00000000-0000-4000-8000-000000000102",
-    songKey: "0x" + "2".repeat(64),
+    songKey: storySongKey(`0x${"2".repeat(64)}`),
     songRevision: 1,
     title: "Harbor Lights",
     readyAt: 1796582100000,
@@ -30,7 +41,7 @@ export const danceHomeFixtureItems: readonly MediaFeedItem[] = [
   },
   {
     id: "00000000-0000-4000-8000-000000000103",
-    songKey: "0x" + "3".repeat(64),
+    songKey: storySongKey(`0x${"3".repeat(64)}`),
     songRevision: 1,
     title: "Low Tide",
     readyAt: 1796581800000,
