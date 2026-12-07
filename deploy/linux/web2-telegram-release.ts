@@ -372,6 +372,15 @@ export function applyWeb2TelegramToGraph(
   };
 }
 
+export function web2TelegramPolicyIsWizardManaged(
+  selection: Web2TelegramPolicySelection | undefined,
+): selection is Extract<
+  Web2TelegramPolicySelection,
+  { enabled: true; mode: "wizard-managed" }
+> {
+  return selection?.enabled === true && selection.mode === "wizard-managed";
+}
+
 export function web2TelegramIsWizardManaged(
   graph: Pick<NativeGraph, "applicationBindings">,
 ): boolean {

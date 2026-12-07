@@ -29,7 +29,10 @@ import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
-import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
+import {
+  validateWeb2TelegramPolicy,
+  web2TelegramPolicyIsWizardManaged,
+} from "./web2-telegram-release.ts";
 import { validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
@@ -143,6 +146,9 @@ export async function createProductionWeb2BootstrapInputs(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph.installationId === cfg.installationId,
     "production_install_binding_changed");
+  const telegramWizardManaged = web2TelegramPolicyIsWizardManaged(
+    bindingPolicy.telegram,
+  );
   if (bindingPolicy.telegram) {
     validateWeb2TelegramPolicy(bindingPolicy.telegram);
     if (
@@ -479,12 +485,18 @@ export async function createProductionWeb2BootstrapInputs(
         keyGeneration: cfg.speech.keyGeneration,
         ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
       },
-      communityTelegram: {
-        ...(bindingPolicy.telegram?.enabled && bindingPolicy.telegram.apiOrigin
-          ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
-          : {}),
-        ...(proofSeam.telegramTransport ? { transport: proofSeam.telegramTransport } : {}),
-      },
+      ...(telegramWizardManaged
+        ? {
+            communityTelegram: {
+              ...(bindingPolicy.telegram.apiOrigin
+                ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+                : {}),
+              ...(proofSeam.telegramTransport
+                ? { transport: proofSeam.telegramTransport }
+                : {}),
+            },
+          }
+        : {}),
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -512,15 +524,22 @@ export async function createProductionWeb2BootstrapInputs(
             installationId: cfg.installationId,
             ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
           });
-        const telegram =
-          input.telegram ??
-          await openCommunityTelegramSetup({
-            stateRoot: input.directory,
-            ...(bindingPolicy.telegram?.enabled && bindingPolicy.telegram.apiOrigin
-              ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
-              : {}),
-            ...(proofSeam.telegramTransport ? { transport: proofSeam.telegramTransport } : {}),
-          });
+        assert(
+          telegramWizardManaged || !input.telegram,
+          "web2_telegram_wizard_managed_policy_required",
+        );
+        const telegram = telegramWizardManaged
+          ? (input.telegram ??
+            await openCommunityTelegramSetup({
+              stateRoot: input.directory,
+              ...(bindingPolicy.telegram.apiOrigin
+                ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+                : {}),
+              ...(proofSeam.telegramTransport
+                ? { transport: proofSeam.telegramTransport }
+                : {}),
+            }))
+          : undefined;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,

@@ -8,6 +8,7 @@ import {
 import { privateDirectory } from "./backend-state.ts";
 import { verifyRecord } from "./installed-records.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
+import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 import { communityTelegramService } from "./community-telegram-service.ts";
 import { listenCommunityTelegram } from "./community-telegram-socket.ts";
 
@@ -53,6 +54,11 @@ export async function openInstalledCommunityTelegram(
     binding.lease.installationId === installationId,
     "community_telegram_installation_changed",
     403,
+  );
+  insist(
+    web2TelegramPolicyIsWizardManaged(policy.telegram),
+    "community_telegram_wizard_managed_required",
+    409,
   );
   const setup = await openCommunityTelegramSetup({
     stateRoot,

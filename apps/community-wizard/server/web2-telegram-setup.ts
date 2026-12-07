@@ -238,10 +238,20 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   const statePath = join(input.directory, "state.json");
   const tokenPath = join(input.directory, "bot-token.secret");
   const secretPath = join(input.directory, "webhook-secret.secret");
-  const generationTokenPath = (generation: number) =>
-    join(input.directory, generationTokenName(generation));
-  const generationSecretPath = (generation: number) =>
-    join(input.directory, generationSecretName(generation));
+  const generationTokenPath = (generation: number) => {
+    insist(
+      Number.isSafeInteger(generation) && generation > 0,
+      "web2_telegram_generation_invalid",
+    );
+    return join(input.directory, generationTokenName(generation));
+  };
+  const generationSecretPath = (generation: number) => {
+    insist(
+      Number.isSafeInteger(generation) && generation > 0,
+      "web2_telegram_generation_invalid",
+    );
+    return join(input.directory, generationSecretName(generation));
+  };
 
   async function removeGenerationFiles(generation: number): Promise<void> {
     await rm(generationTokenPath(generation), { force: true });
@@ -289,34 +299,13 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   async function loadState(): Promise<PersistedTelegramState> {
+    await privateDirectory(input.directory);
+    let file: Awaited<ReturnType<typeof open>>;
     try {
-      const file = await privateFile(statePath, 65_536);
-      let raw: string;
-      try {
-        raw = (await file.readFile()).toString("utf8");
-      } finally {
-        await file.close();
-      }
-      const parsed = JSON.parse(raw) as PersistedTelegramState;
-      insist(
-        parsed &&
-          parsed.schema === "pirate.web2-telegram-setup/1" &&
-          (parsed.state === "disconnected" ||
-            parsed.state === "connected" ||
-            parsed.state === "disconnecting") &&
-          Number.isSafeInteger(parsed.generation) &&
-          parsed.generation >= 0,
-        "web2_telegram_state_corrupt",
-        503,
+      file = await open(
+        statePath,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
       );
-      const merged = dedupeCleanups([
-        ...(parsed.pendingCleanups ?? []),
-        ...(parsed.pendingCleanup ? [parsed.pendingCleanup] : []),
-      ]);
-      delete parsed.pendingCleanup;
-      if (merged.length > 0) parsed.pendingCleanups = merged;
-      else delete parsed.pendingCleanups;
-      return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return {
@@ -328,6 +317,44 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       }
       throw error;
     }
+    let raw: string;
+    try {
+      const actual = await file.stat();
+      // Atomic rename() can unlink an already-opened previous snapshot (nlink=0)
+      // while still refusing hardlinks (nlink>1), wrong owners, or loose modes.
+      insist(
+        actual.isFile() &&
+          actual.nlink <= 1 &&
+          actual.size <= 65_536 &&
+          actual.uid === process.getuid!() &&
+          !(actual.mode & 0o077),
+        "backend_private_file_required",
+        503,
+      );
+      raw = (await file.readFile()).toString("utf8");
+    } finally {
+      await file.close();
+    }
+    const parsed = JSON.parse(raw) as PersistedTelegramState;
+    insist(
+      parsed &&
+        parsed.schema === "pirate.web2-telegram-setup/1" &&
+        (parsed.state === "disconnected" ||
+          parsed.state === "connected" ||
+          parsed.state === "disconnecting") &&
+        Number.isSafeInteger(parsed.generation) &&
+        parsed.generation >= 0,
+      "web2_telegram_state_corrupt",
+      503,
+    );
+    const merged = dedupeCleanups([
+      ...(parsed.pendingCleanups ?? []),
+      ...(parsed.pendingCleanup ? [parsed.pendingCleanup] : []),
+    ]);
+    delete parsed.pendingCleanup;
+    if (merged.length > 0) parsed.pendingCleanups = merged;
+    else delete parsed.pendingCleanups;
+    return parsed;
   }
 
   async function saveState(next: PersistedTelegramState): Promise<void> {

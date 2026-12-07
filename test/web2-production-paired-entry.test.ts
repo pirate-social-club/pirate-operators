@@ -14,16 +14,20 @@ import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequ
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
+import { createWeb2TelegramSetup } from "../apps/community-wizard/server/web2-telegram-setup.ts";
+import { communityTelegramService } from "../deploy/linux/community-telegram-service.ts";
+import { communityTelegramSocket } from "../deploy/linux/community-release-path.ts";
 import { openInstalledCommunitySpeech } from "../deploy/linux/community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "../deploy/linux/community-speech-socket.ts";
-import { fetchCommunityTelegramSocket } from "../deploy/linux/community-telegram-socket.ts";
+import { fetchCommunityTelegramSocket, listenCommunityTelegram } from "../deploy/linux/community-telegram-socket.ts";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
   applyWeb2TelegramToGraph,
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
   web2TelegramUsesSpeechService,
+  type Web2TelegramPolicySelection,
 } from "../deploy/linux/web2-telegram-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
@@ -1443,4 +1447,669 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
   await startHostAndWorker(false);
   assert.equal((await f.state()).telegram?.state, "disconnected");
   assert.equal((await deliverStartUpdate(8, hook2.secretToken)).status, 404);
+});
+
+test("production bootstrap gates Wizard Telegram and socket on signed wizard-managed mode while retaining legacy static delivery", async (t) => {
+  const previous = process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+  process.env.CLOUDFLARE_CF_FETCH_ENABLED = "false";
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+    else process.env.CLOUDFLARE_CF_FETCH_ENABLED = previous;
+  });
+  const evidence = await mkdtemp(join(tmpdir(), "paired-tg-modes-"));
+  const services = await managedServicesFixture({ evidenceDirectory: evidence, deferredOriginal: true });
+  t.after(async () => {
+    await services.close();
+  });
+
+  const signingDirectory = join(evidence, "signing");
+  await mkdir(signingDirectory, { mode: 0o700 });
+  const installed = await services.linuxInputs({
+    directory: signingDirectory,
+    installPlanFile: join(evidence, "web2-original.json"),
+  });
+  const policy = parsePolicyDocument(installed.record.body.publisherPolicy);
+  const ipv4 = "203.0.113.10";
+  const durableScope = canonicalDigest({ fixture: "production Telegram mode gating", installationId: installed.installationId });
+  const hostFingerprint = "fixture-installation";
+  const artifactDigest = hashText("disposable bootstrap artifact reference");
+  const sourceDigest = hashText(await readFile("deploy/linux/web2-production-bootstrap.ts", "utf8"));
+  const target: InstalledTarget = {
+    installationId: installed.installationId, daemonId: "fixture", docker: "/fixture/docker",
+    dockerSha256: "1".repeat(64), socket: "/fixture/docker.sock", dockerConfig: join(evidence, "docker"),
+    stateRoot: evidence, maintenanceDirectory: join(evidence, "maintenance"), resourceDirectory: join(evidence, "resources"),
+    outputDirectory: join(evidence, "output"), cwd: evidence, environment: {},
+    containers: [], hostWriters: [], allowedReadOnlyRoots: [], allowedWritableRoots: [],
+  };
+  const ingress = publicIngressFrom({
+    schema: "pirate.linux-public-ingress/1", origin: "https://modes.example", upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example", upstreamCaFile: join(evidence, "ca.pem"), upstreamCaSha256: "2".repeat(64),
+    executable: "/fixture/caddy", executableSha256: "3".repeat(64), configurationFile: join(evidence, "Caddyfile"),
+    dataDirectory: join(evidence, "ingress"), httpPort: 80, httpsPort: 443,
+    tls: { kind: "local-fixture-ca" },
+  });
+  const legacyBotId = "9331969511";
+  const legacyBotToken = `${legacyBotId}:LegacyStaticBotToken_0123456789abc`;
+  const legacyWebhookSecret = "LegacyStaticWebhookSecret_0123456789abcdef";
+  const legacyBotTokenFile = join(evidence, "legacy-bot-token.secret");
+  const legacyWebhookSecretFile = join(evidence, "legacy-webhook-secret.secret");
+  const legacyTelegramStateRoot = join(evidence, "legacy-telegram-do");
+  await mkdir(legacyTelegramStateRoot, { mode: 0o700 });
+  await writeFile(legacyBotTokenFile, legacyBotToken + "\n", { mode: 0o600 });
+  await writeFile(legacyWebhookSecretFile, legacyWebhookSecret + "\n", { mode: 0o600 });
+
+  let providerCalls = 0;
+  const telegramTransport: typeof fetch = async () => {
+    providerCalls += 1;
+    throw new Error("provider_call_must_not_occur");
+  };
+  const injectedSetup = await createWeb2TelegramSetup({
+    directory: join(evidence, "injected-telegram"),
+    transport: telegramTransport,
+  });
+
+  const cases: Array<{
+    name: string;
+    telegramPolicy?: Web2TelegramPolicySelection;
+    expectGraphTelegram: boolean;
+  }> = [
+    { name: "absent", telegramPolicy: undefined, expectGraphTelegram: false },
+    {
+      name: "disabled",
+      telegramPolicy: { schema: "pirate.web2-telegram-policy/1", enabled: false },
+      expectGraphTelegram: false,
+    },
+    {
+      name: "legacy-static",
+      telegramPolicy: {
+        schema: "pirate.web2-telegram-policy/1",
+        enabled: true,
+        mode: "static",
+        stateRoot: legacyTelegramStateRoot,
+        botId: legacyBotId,
+        generation: 1,
+        botTokenFile: legacyBotTokenFile,
+        webhookSecretFile: legacyWebhookSecretFile,
+        speech: { mode: "community-speech-service" },
+      },
+      expectGraphTelegram: true,
+    },
+  ];
+
+  let legacyAppliedGraph: NativeGraph | undefined;
+  let legacyOrigin = "";
+
+  for (const modeCase of cases) {
+    const caseDir = join(evidence, modeCase.name);
+    const bindingDir = join(caseDir, "binding");
+    const nativeRuntimeDir = join(caseDir, "native-runtime");
+    const readbackKeyFile = join(caseDir, "readback.key");
+    await mkdir(bindingDir, { recursive: true, mode: 0o700 });
+    await mkdir(nativeRuntimeDir, { recursive: true, mode: 0o700 });
+    await writeFile(readbackKeyFile, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+    const hostname = `${modeCase.name}.modes.example`;
+    const origin = `https://${hostname}`;
+
+    const baseGraph: NativeGraph = {
+      installationId: installed.installationId,
+      durableScope,
+      releaseRoot: "/opt/pirate/release",
+      schemaPath: "/opt/pirate/release/workerd.capnp",
+      stateRoots: {
+        database: join(caseDir, "db"),
+        objects: join(caseDir, "obj"),
+        jobs: join(caseDir, "jobs"),
+        scheduler: join(caseDir, "sched"),
+        readiness: join(caseDir, "ready"),
+      },
+      socket: join(caseDir, "workerd.sock"),
+      applicationBindings: [],
+      actors: [],
+      requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
+      queueConfiguration: { scope: durableScope },
+      maintenanceConfiguration: { scope: durableScope },
+      directoryRuntimeBinding: JSON.stringify({ origin }),
+      allowedOrigins:
+        modeCase.name === "legacy-static"
+          ? [origin, "https://api.telegram.org"]
+          : [origin],
+      secretBindings: [],
+      listenAddress: "127.0.0.1:18788",
+      tls: { keyFile: "/etc/pirate/tls.key", certificateFile: "/etc/pirate/tls.crt" },
+      migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+      probePlanFile: "/opt/pirate/release/probe-plan.json",
+      readbackKeyFile,
+    };
+    if (modeCase.telegramPolicy) {
+      const applied = applyWeb2TelegramToGraph(baseGraph, modeCase.telegramPolicy);
+      assert.equal(applied.telegramEnabled, modeCase.expectGraphTelegram);
+      assert.equal(web2TelegramIsWizardManaged(applied.graph), false);
+      await verifyWeb2TelegramSecretCustody(applied.graph);
+      const capnp = renderFullNativeConfig(applied.graph, "serve", "2".repeat(64), undefined, applied.graph.socket, true, true, false);
+      assert(!capnp.includes("COMMUNITY_TELEGRAM_SERVICE"));
+      assert(!capnp.includes("TELEGRAM_WIZARD_MANAGED"));
+      if (modeCase.name === "legacy-static") {
+        legacyAppliedGraph = applied.graph;
+        legacyOrigin = origin;
+      }
+    }
+
+    let factory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
+    let wizardDir: string | undefined;
+    const f = await hostedWizardFixture({
+      scriptedInstallation: true,
+      productionEntry: {
+        hostInstallationId: installed.installationId,
+        chain: services.chain,
+        policy,
+        notice: "explicit local fixture notice",
+        async open({ directory, deployment, configuration, notice, transport }) {
+          wizardDir = directory;
+          const controlDirectory = join(directory, "control");
+          await mkdir(controlDirectory, { recursive: true, mode: 0o700 });
+          const cfgPath = join(directory, `backend-${modeCase.name}.json`);
+          await writeFile(
+            cfgPath,
+            canonical({
+              schema: "pirate.production-web2-bootstrap/1",
+              installationId: installed.installationId,
+              controlDirectory,
+              trust: installed.trust,
+              bootstrap: installed.provisionSigner({
+                schema: "pirate.linux-web2-bootstrap-release/1",
+                artifactDigest,
+                sourceDigest,
+              }),
+              bindingPolicy: installed.provisionSigner({
+                schema: "pirate.web2-runtime-binding-policy/1",
+                bootstrapArtifactDigest: artifactDigest,
+                bootstrapSourceDigest: sourceDigest,
+                installationId: installed.installationId,
+                generation: 1,
+                graph: { installationId: installed.installationId, durableScope, readbackKeyFile },
+                origin,
+                target,
+                ingress,
+                nativeRuntimeDirectory: nativeRuntimeDir,
+                hostFingerprint,
+                ...(modeCase.telegramPolicy ? { telegram: modeCase.telegramPolicy } : {}),
+                publisherCustody: {
+                  keyReference: services.registration.custody.keyReference,
+                  generation: services.registration.custody.generation,
+                  publisher: services.registration.custody.publisher,
+                },
+                currentAdmissionFile: join(bindingDir, "admission.json"),
+                bindingDirectory: bindingDir,
+              }),
+              keyAuthenticationFile: installed.keyAuthenticationFile,
+              keyAgent: { socket: installed.keyAgentSocket, web2SigningDirectory: join(evidence, "signing") },
+              managedInputsFile: installed.installedInputsFile,
+              managedInputsTrust: installed.trust,
+              rpcTransportUrl: deployment.rpcUrl,
+              signingOrigin: "https://signing.example",
+              wizardDirectory: directory,
+              media: { keyRef: "community-media", keyGeneration: 1 },
+              speech: { keyRef: "community-speech", keyGeneration: 1 },
+              dns: { serverIpv4: ipv4 },
+              canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
+              wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
+            }),
+            { mode: 0o600 },
+          );
+          factory = await createProductionWeb2BootstrapInputs(cfgPath, {
+            hostedTransport: transport,
+            managedTransport: installed.transport,
+            telegramTransport,
+          });
+          assert.equal(factory.communityTelegram, undefined, `${modeCase.name} must not expose communityTelegram`);
+          await assert.rejects(
+            openInstalledCommunityTelegram(directory, factory.binding, { transport: telegramTransport }),
+            /community_telegram_wizard_managed_required/,
+          );
+          await assert.rejects(lstat(communityTelegramSocket(readbackKeyFile)), /ENOENT/);
+          return factory;
+        },
+      },
+    });
+    try {
+      assert(factory && wizardDir);
+      // Even a manual attempt to pass an adapter into createWizard is refused for non-wizard-managed modes.
+      await assert.rejects(
+        factory.createWizard({
+          directory: wizardDir,
+          dist: join(evidence, "unused-dist"),
+          installation: {} as never,
+          authorization: {} as never,
+          telegram: injectedSetup,
+        }),
+        /web2_telegram_wizard_managed_policy_required/,
+      );
+
+      const state = await f.state();
+      assert.equal(state.telegram, null, `${modeCase.name} view.telegram must be null`);
+      const connectRes = await f.post("telegram-connect", {
+        botToken: legacyBotToken,
+        requestId: "c".repeat(32),
+        baseGeneration: 0,
+      });
+      assert.equal(connectRes.status, 503);
+      assert.equal(connectRes.body.code, "web2_telegram_unavailable");
+      const checkRes = await f.post("telegram-check", { requestId: "c".repeat(32) });
+      assert.equal(checkRes.status, 503);
+      assert.equal(checkRes.body.code, "web2_telegram_unavailable");
+      const discRes = await f.post("telegram-disconnect", { baseGeneration: 0 });
+      assert.equal(discRes.status, 503);
+      assert.equal(discRes.body.code, "web2_telegram_unavailable");
+      assert.equal(providerCalls, 0, `${modeCase.name} must issue zero Telegram provider calls`);
+    } finally {
+      await f.close();
+    }
+  }
+
+  // Verify legacy static Telegram bindings rendered by applyWeb2TelegramToGraph
+  // still deliver webhooks through the installed Worker without COMMUNITY_TELEGRAM_SERVICE.
+  assert(legacyAppliedGraph && legacyOrigin);
+  const legacyOutboundCalls: Array<{ url: string; method: string }> = [];
+  const appBundle = await build({
+    stdin: {
+      contents: `
+        import { TelegramSignupFreeStateImplementation } from "./services/community-application.ts";
+        export default {
+          fetch(req, env) {
+            const url = new URL(req.url);
+            if (url.pathname === "/api/telegram/webhook" && !url.search) {
+              return env.TELEGRAM_SIGNUP_FREE.getByName("legacy-community").fetch(req);
+            }
+            return new Response("not_found", { status: 404 });
+          },
+        };
+        export class TelegramSignupFreeState extends TelegramSignupFreeStateImplementation {}
+      `,
+      resolveDir: process.cwd(),
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    external: ["node:*"],
+    logLevel: "silent",
+  });
+  const staticBindings: Record<string, string> = {};
+  for (const b of legacyAppliedGraph.applicationBindings) {
+    if (b.text !== undefined) staticBindings[b.name] = b.text;
+  }
+  for (const s of legacyAppliedGraph.secretBindings) {
+    staticBindings[s.name] = (await readFile(s.path, "utf8")).trim();
+  }
+  assert.equal(staticBindings.TELEGRAM_BOT_ID, legacyBotId);
+  assert.equal(staticBindings.TELEGRAM_BOT_GENERATION, "1");
+  assert.equal(staticBindings.TELEGRAM_BOT_TOKEN, legacyBotToken);
+  assert.equal(staticBindings.TELEGRAM_WEBHOOK_SECRET, legacyWebhookSecret);
+  assert.equal(staticBindings.TELEGRAM_WIZARD_MANAGED, undefined);
+
+  const legacyDeployment = services.registration.deployment;
+  const legacyWorker = new Miniflare({
+    name: "linux-legacy-static-telegram",
+    modules: true,
+    script: appBundle.outputFiles[0]!.text,
+    compatibilityDate: "2026-08-06",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: { DB: "legacy-static-db" },
+    d1Persist: join(evidence, "legacy-d1"),
+    r2Buckets: ["MEDIA"],
+    durableObjects: {
+      TELEGRAM_SIGNUP_FREE: { className: "TelegramSignupFreeState", useSQLite: true },
+    },
+    durableObjectsPersist: join(evidence, "legacy-do"),
+    bindings: {
+      ...staticBindings,
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(legacyDeployment),
+    },
+    serviceBindings: {
+      COMMUNITY_PIN_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+      MANAGED_RELEASE_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+      COMMUNITY_SPEECH_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+    },
+    outboundService: async (request: MiniflareRequest) => {
+      const url = new URL(request.url);
+      if (url.origin === "https://api.telegram.org") {
+        legacyOutboundCalls.push({ url: request.url, method: request.method });
+        assert(url.pathname.startsWith(`/bot${legacyBotToken}/`));
+        const method = url.pathname.slice(`/bot${legacyBotToken}/`.length);
+        if (method === "sendMessage") return MiniflareResponse.json({ ok: true, result: { message_id: 901 } });
+        return MiniflareResponse.json({ ok: true, result: true });
+      }
+      const allowedOrigins = [
+        new URL(legacyDeployment.rpcUrl).origin,
+        ...legacyDeployment.ipfsGateways.map((gateway) => new URL(gateway).origin),
+      ];
+      if (allowedOrigins.includes(url.origin)) {
+        const result = await fetch(request.url, {
+          method: request.method,
+          headers: Object.fromEntries(request.headers),
+          body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+        });
+        return new MiniflareResponse(await result.arrayBuffer(), {
+          status: result.status,
+          headers: Object.fromEntries(result.headers),
+        });
+      }
+      return new MiniflareResponse("unexpected", { status: 502 });
+    },
+  });
+  try {
+    const db = await legacyWorker.getD1Database("DB");
+    const migrationNames = (await readdir("apps/community-wizard/infra/migrations"))
+      .filter((n) => n.endsWith(".sql"))
+      .sort();
+    for (const name of migrationNames) {
+      const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
+      await db.exec(migration.replace(/--[^\n]*/g, "").replace(/\r?\n/g, " "));
+    }
+    const deliverLegacy = (updateId: number, secretToken: string) =>
+      legacyWorker.dispatchFetch(legacyDeployment.origin + "/api/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": secretToken,
+        },
+        body: JSON.stringify({
+          update_id: updateId,
+          message: {
+            message_id: updateId,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 80001, type: "private" },
+            from: { id: 80001, is_bot: false, first_name: "Guest" },
+            text: "/start",
+          },
+        }),
+      });
+    assert.equal((await deliverLegacy(1, "wrong-secret")).status, 403);
+    assert.equal((await deliverLegacy(2, legacyWebhookSecret)).status, 200);
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !legacyOutboundCalls.some((c) => c.url.endsWith("/sendMessage"))) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert(
+      legacyOutboundCalls.some((c) => c.url === `https://api.telegram.org/bot${legacyBotToken}/sendMessage`),
+      "legacy static Telegram delivery must send via static TELEGRAM_BOT_TOKEN",
+    );
+  } finally {
+    await legacyWorker.dispose();
+  }
+});
+
+test("community-telegram-service binds credentials to immutable generation files across overlapping replacement and delivery", async (t) => {
+  const evidence = await mkdtemp(join(tmpdir(), "tg-gen-binding-"));
+  const readbackKeyFile = join(evidence, "readback.key");
+  await writeFile(readbackKeyFile, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+
+  const bot1Id = "9411969501";
+  const bot2Id = "9421969502";
+  const bot1Token = `${bot1Id}:GenBoundBotOne_0123456789abcdef`;
+  const bot2Token = `${bot2Id}:GenBoundBotTwo_0123456789abcdef`;
+  const bots = new Map([
+    [bot1Token, { id: bot1Id, username: "genboundonebot" }],
+    [bot2Token, { id: bot2Id, username: "genboundtwobot" }],
+  ]);
+  const secretsByBot = new Map<string, string>();
+  const deliveredCalls: Array<{ botId: string; token: string; method: string }> = [];
+  let delayNextSetWebhookMs = 0;
+
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const match = /^\/bot([^/]+)\/([A-Za-z0-9_]+)$/.exec(url.pathname);
+    assert(match);
+    const [, token, method] = match;
+    const bot = bots.get(token!);
+    if (!bot) return Response.json({ ok: false, error_code: 401 }, { status: 401 });
+    const rawBody =
+      init?.body instanceof Uint8Array
+        ? new TextDecoder().decode(init.body)
+        : typeof init?.body === "string"
+          ? init.body
+          : "";
+    const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    if (method === "getMe") {
+      return Response.json({ ok: true, result: { id: Number(bot.id), is_bot: true, username: bot.username } });
+    }
+    if (method === "setWebhook") {
+      if (delayNextSetWebhookMs > 0) {
+        const ms = delayNextSetWebhookMs;
+        delayNextSetWebhookMs = 0;
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      secretsByBot.set(bot.id, String(parsed.secret_token ?? ""));
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "deleteWebhook") {
+      secretsByBot.delete(bot.id);
+      return Response.json({ ok: true, result: true });
+    }
+    deliveredCalls.push({ botId: bot.id, token: token!, method: method! });
+    return Response.json({ ok: true, result: { message_id: deliveredCalls.length } });
+  };
+
+  // 1. Stale mutable alias window: state.json points to Bot 2 (gen 2), while
+  //    mutable bot-token.secret / webhook-secret.secret still hold Bot 1 (gen 1).
+  const dir1 = join(evidence, "stale-alias");
+  const setup1 = await createWeb2TelegramSetup({ directory: dir1, transport });
+  const listener1 = await listenCommunityTelegram(
+    readbackKeyFile,
+    communityTelegramService({ setup: setup1, transport }),
+  );
+  t.after(() => listener1.close());
+  const ctx = { origin: "https://genbound.example" };
+  await setup1.act("telegram-connect", { botToken: bot1Token, requestId: "1".repeat(32), baseGeneration: 0 }, ctx);
+  const bot1Secret = secretsByBot.get(bot1Id)!;
+  assert(bot1Secret.length >= 32);
+  await setup1.act("telegram-connect", { botToken: bot2Token, requestId: "2".repeat(32), baseGeneration: 1 }, ctx);
+  const bot2Secret = secretsByBot.get(bot2Id)!;
+  assert(bot2Secret.length >= 32 && bot2Secret !== bot1Secret);
+
+  // Overwrite mutable aliases with Bot 1's stale credentials while state.json is Bot 2 gen 2.
+  await writeFile(setup1.tokenPath, bot1Token + "\n", { mode: 0o600 });
+  await writeFile(setup1.secretPath, bot1Secret + "\n", { mode: 0o600 });
+
+  const staleVerify = await fetchCommunityTelegramSocket(
+    listener1.socketPath,
+    new Request("https://telegram.internal/v1/verify-webhook", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": bot1Secret },
+    }),
+  );
+  assert.equal(staleVerify.status, 401, "stale mutable alias secret must never authenticate active Bot 2");
+
+  const validVerify = await fetchCommunityTelegramSocket(
+    listener1.socketPath,
+    new Request("https://telegram.internal/v1/verify-webhook", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": bot2Secret },
+    }),
+  );
+  assert.equal(validVerify.status, 200);
+  assert.deepEqual(await validVerify.json(), { botId: bot2Id, generation: 2, username: "@genboundtwobot" });
+
+  const sendGen2 = await fetchCommunityTelegramSocket(
+    listener1.socketPath,
+    new Request("https://telegram.internal/v1/bot/sendMessage", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pirate-telegram-bot-id": bot2Id,
+        "x-pirate-telegram-generation": "2",
+      },
+      body: JSON.stringify({ chat_id: 1, text: "hello" }),
+    }),
+  );
+  assert.equal(sendGen2.status, 200);
+  assert.equal(deliveredCalls.length, 1);
+  assert.equal(deliveredCalls[0]!.botId, bot2Id);
+  assert.equal(deliveredCalls[0]!.token, bot2Token);
+
+  // 2. Paused read() across replacement & retirement of gen 1:
+  //    Request reads Bot 1 gen 1, replacement promotes Bot 2 gen 2 and unlinks gen 1 files,
+  //    then the paused requests resume and must fail closed (404) with zero cross-bot pairing.
+  const dir2 = join(evidence, "paused-read");
+  const setup2 = await createWeb2TelegramSetup({ directory: dir2, transport });
+  await setup2.act("telegram-connect", { botToken: bot1Token, requestId: "3".repeat(32), baseGeneration: 0 }, ctx);
+  const s2Bot1Secret = secretsByBot.get(bot1Id)!;
+  let releasePausedReads!: () => void;
+  const pausedGate = new Promise<void>((resolve) => {
+    releasePausedReads = resolve;
+  });
+  let pausedCount = 0;
+  let twoPaused!: () => void;
+  const waitTwoPaused = new Promise<void>((resolve) => {
+    twoPaused = resolve;
+  });
+  let pauseReads = true;
+  const wrappedSetup2 = {
+    generationTokenPath: setup2.generationTokenPath,
+    generationSecretPath: setup2.generationSecretPath,
+    async read() {
+      const v = await setup2.read();
+      if (pauseReads && v.generation === 1) {
+        pausedCount += 1;
+        if (pausedCount === 2) twoPaused();
+        await pausedGate;
+      }
+      return v;
+    },
+  };
+  const dispatch2 = communityTelegramService({ setup: wrappedSetup2, transport });
+  const callsBeforePaused = deliveredCalls.length;
+  const pausedVerify = dispatch2(
+    new Request("https://telegram.internal/v1/verify-webhook", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": s2Bot1Secret },
+    }),
+  );
+  const pausedSend = dispatch2(
+    new Request("https://telegram.internal/v1/bot/sendMessage", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pirate-telegram-bot-id": bot1Id,
+        "x-pirate-telegram-generation": "1",
+      },
+      body: JSON.stringify({ chat_id: 2, text: "stale" }),
+    }),
+  );
+  await waitTwoPaused;
+  pauseReads = false;
+  // Replace Bot 1 with Bot 2 while those two requests hold view.generation === 1.
+  await setup2.act("telegram-connect", { botToken: bot2Token, requestId: "4".repeat(32), baseGeneration: 1 }, ctx);
+  const s2Bot2Secret = secretsByBot.get(bot2Id)!;
+  // Also fire a paused verify supplying Bot 2's secret against the retired gen 1 view:
+  // gen 1's immutable secret file is gone, so it cannot verify as Bot 1 either.
+  releasePausedReads();
+  const [pausedVerifyRes, pausedSendRes] = await Promise.all([pausedVerify, pausedSend]);
+  assert.equal(pausedVerifyRes.status, 404);
+  assert.equal(pausedSendRes.status, 404);
+  assert.equal(deliveredCalls.length, callsBeforePaused, "retired generation send must fail closed with zero upstream calls");
+  // Sanity: fresh request for Bot 2 gen 2 succeeds immediately.
+  const freshVerify = await dispatch2(
+    new Request("https://telegram.internal/v1/verify-webhook", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": s2Bot2Secret },
+    }),
+  );
+  assert.equal(freshVerify.status, 200);
+  assert.deepEqual(await freshVerify.json(), { botId: bot2Id, generation: 2, username: "@genboundtwobot" });
+
+  // 3. Overlapping replacement + concurrent webhook/send storm:
+  //    Every 200 verify must match the bot owning the supplied secret;
+  //    every upstream Bot API call must pair the exact requested botId with its own token.
+  const dir3 = join(evidence, "overlap-storm");
+  const setup3 = await createWeb2TelegramSetup({ directory: dir3, transport });
+  const dispatch3 = communityTelegramService({ setup: setup3, transport });
+  await setup3.act("telegram-connect", { botToken: bot1Token, requestId: "5".repeat(32), baseGeneration: 0 }, ctx);
+  const s3Bot1Secret = secretsByBot.get(bot1Id)!;
+  delayNextSetWebhookMs = 40;
+  const callsBeforeStorm = deliveredCalls.length;
+  let replacementDone = false;
+  const replacementPromise = setup3
+    .act(
+      "telegram-connect",
+      { botToken: bot2Token, requestId: "6".repeat(32), baseGeneration: 1 },
+      ctx,
+    )
+    .finally(() => {
+      replacementDone = true;
+    });
+  const stormResults: Array<{ kind: string; status: number; claimedBotId?: string; expectedBotId: string }> = [];
+  let postIterations = 0;
+  for (let i = 0; i < 200 && postIterations < 3; i += 1) {
+    if (replacementDone) postIterations += 1;
+    const s3Bot2SecretNow = secretsByBot.get(bot2Id) ?? "not-yet-set-secret-token-000000000000";
+    const [v1, v2, b1, b2] = await Promise.all([
+      dispatch3(
+        new Request("https://telegram.internal/v1/verify-webhook", {
+          method: "POST",
+          headers: { "x-telegram-bot-api-secret-token": s3Bot1Secret },
+        }),
+      ),
+      dispatch3(
+        new Request("https://telegram.internal/v1/verify-webhook", {
+          method: "POST",
+          headers: { "x-telegram-bot-api-secret-token": s3Bot2SecretNow },
+        }),
+      ),
+      dispatch3(
+        new Request("https://telegram.internal/v1/bot/sendMessage", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-pirate-telegram-bot-id": bot1Id,
+            "x-pirate-telegram-generation": "1",
+          },
+          body: JSON.stringify({ chat_id: 10 + i, text: "b1" }),
+        }),
+      ),
+      dispatch3(
+        new Request("https://telegram.internal/v1/bot/sendMessage", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-pirate-telegram-bot-id": bot2Id,
+            "x-pirate-telegram-generation": "2",
+          },
+          body: JSON.stringify({ chat_id: 20 + i, text: "b2" }),
+        }),
+      ),
+    ]);
+    for (const [res, expectedBotId, kind] of [
+      [v1, bot1Id, "verify-b1"],
+      [v2, bot2Id, "verify-b2"],
+    ] as const) {
+      if (res.status === 200) {
+        const body = (await res.json()) as { botId: string; generation: number };
+        assert.equal(body.botId, expectedBotId, `${kind} must never authenticate another bot`);
+        stormResults.push({ kind, status: 200, claimedBotId: body.botId, expectedBotId });
+      } else {
+        assert([401, 404].includes(res.status), `unexpected verify status ${res.status}`);
+      }
+    }
+    for (const [res, expectedBotId, kind] of [
+      [b1, bot1Id, "send-b1"],
+      [b2, bot2Id, "send-b2"],
+    ] as const) {
+      assert([200, 404, 409].includes(res.status), `unexpected ${kind} status ${res.status}`);
+      stormResults.push({ kind, status: res.status, expectedBotId });
+    }
+    await new Promise((r) => setTimeout(r, 4));
+  }
+  await replacementPromise;
+  // Every delivered Bot API call during the storm used the token belonging to its own botId.
+  for (const call of deliveredCalls.slice(callsBeforeStorm)) {
+    assert.equal(
+      call.token,
+      call.botId === bot1Id ? bot1Token : bot2Token,
+      "upstream Bot API call must never mix bot identity and token across generations",
+    );
+  }
+  assert(stormResults.some((r) => r.kind === "verify-b1" && r.status === 200));
+  assert(stormResults.some((r) => r.kind === "verify-b2" && r.status === 200));
 });

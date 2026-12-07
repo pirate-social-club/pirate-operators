@@ -9,7 +9,10 @@ const METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
 const FILE_PATH_PATTERN = /^[A-Za-z0-9_./-]{1,512}$/;
 
 export interface CommunityTelegramServiceInputs {
-  setup: Pick<Web2TelegramSetup, "read" | "tokenPath" | "secretPath">;
+  setup: Pick<
+    Web2TelegramSetup,
+    "read" | "generationTokenPath" | "generationSecretPath"
+  >;
   apiOrigin?: string;
   transport?: typeof fetch;
 }
@@ -89,6 +92,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         view.state !== "connected" ||
         !view.botId ||
         !view.username ||
+        !Number.isSafeInteger(view.generation) ||
         view.generation <= 0
       ) {
         return Response.json(
@@ -96,7 +100,17 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           { status: 404, headers: noStore },
         );
       }
-      const expected = await readPrivateSecret(input.setup.secretPath);
+      let expected: Buffer | null;
+      try {
+        expected = await readPrivateSecret(
+          input.setup.generationSecretPath(view.generation),
+        );
+      } catch {
+        return Response.json(
+          { error: "telegram_proxy_unavailable" },
+          { status: 503, headers: noStore },
+        );
+      }
       if (!expected) {
         return Response.json(
           { error: "telegram_not_connected" },
@@ -159,7 +173,17 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           { status: 409, headers: noStore },
         );
       }
-      const tokenBuf = await readPrivateSecret(input.setup.tokenPath);
+      let tokenBuf: Buffer | null;
+      try {
+        tokenBuf = await readPrivateSecret(
+          input.setup.generationTokenPath(view.generation),
+        );
+      } catch {
+        return Response.json(
+          { error: "telegram_proxy_unavailable" },
+          { status: 503, headers: noStore },
+        );
+      }
       if (!tokenBuf) {
         return Response.json(
           { error: "telegram_not_connected" },
@@ -167,6 +191,13 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         );
       }
       try {
+        const tokenText = tokenBuf.toString("utf8");
+        if (!tokenText.startsWith(`${view.botId}:`)) {
+          return Response.json(
+            { error: "telegram_proxy_unavailable" },
+            { status: 503, headers: noStore },
+          );
+        }
         let target: string;
         if (botMatch) {
           const method = botMatch[1]!;
@@ -176,7 +207,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
               { status: 404, headers: noStore },
             );
           }
-          target = `${apiOrigin}/bot${tokenBuf.toString("utf8")}/${method}`;
+          target = `${apiOrigin}/bot${tokenText}/${method}`;
         } else {
           const filePath = fileMatch![1]!;
           if (
@@ -188,7 +219,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
               { status: 404, headers: noStore },
             );
           }
-          target = `${apiOrigin}/file/bot${tokenBuf.toString("utf8")}/${filePath}`;
+          target = `${apiOrigin}/file/bot${tokenText}/${filePath}`;
         }
         const headers = new Headers();
         const contentType = request.headers.get("content-type");
