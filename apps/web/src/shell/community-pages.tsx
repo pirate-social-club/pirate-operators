@@ -373,9 +373,8 @@ export function CommunityPages(props: CommunityPagesProps) {
                     </p>
                     <p>
                       Winning shares appear in your wallet. Scan your palm
-                      to claim; payments are approved daily. Unclaimed
-                      shares stay available. If nobody qualifies, winnings
-                      stay with the operator.
+                      to claim; payments are approved daily. If nobody
+                      qualifies, winnings stay with the operator.
                     </p>
                   </details>
                 )}

@@ -6,14 +6,15 @@ export const PUBLICATION_CONSENT_MIGRATION = "0020_publication_consent.sql";
 export const PUBLICATION_INSTALLED_MIGRATION =
   "0021_publication_installed_selection.sql";
 export const COMMUNITY_MEDIA_MIGRATION = "0015_community_media.sql";
-export const LIVE_SWARM_PUBLICATION_MIGRATION = "0024_live_swarm_publication.sql";
-export const LIVE_BROADCAST_ADMISSION_MIGRATION = "0025_live_broadcast_admission.sql";
-export const LIVE_INGEST_IDENTITY_MIGRATION = "0026_live_ingest_identity.sql";
+export const LIVE_SWARM_PUBLICATION_MIGRATION = "0025_live_swarm_publication.sql";
+export const LIVE_BROADCAST_ADMISSION_MIGRATION = "0026_live_broadcast_admission.sql";
+export const LIVE_INGEST_IDENTITY_MIGRATION = "0027_live_ingest_identity.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
 export const DANCE_PRIVATE_VERDICT_MIGRATION =
   "0023_dance_private_verdict_release.sql";
+export const REWARD_CLAIM_EXPIRY_MIGRATION = "0024_reward_claim_expiry.sql";
 export const LEARNING_AUTHORITY_MIGRATION = "0018_learning_authority.sql";
 export const REWARD_CLOSURE_MIGRATION = "0014_reward_closure_snapshots.sql";
 export const OWNER_PUBLISHING_MIGRATION = "0012_owner_budget_windows.sql";
@@ -91,6 +92,7 @@ export function communityMigrations(
     .filter(
       (p) => p !== DANCE_PRIVATE_VERDICT_MIGRATION || selected.privateDance,
     )
+    .filter((p) => p !== REWARD_CLAIM_EXPIRY_MIGRATION || selected.rewards)
     .filter((p) => p !== LIVE_SWARM_PUBLICATION_MIGRATION || selected.liveSwarm)
     .filter((p) => p !== LIVE_BROADCAST_ADMISSION_MIGRATION || selected.liveSwarm)
     .filter((p) => p !== LIVE_INGEST_IDENTITY_MIGRATION || selected.liveSwarm)

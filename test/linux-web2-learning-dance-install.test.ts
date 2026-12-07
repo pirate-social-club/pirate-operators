@@ -181,6 +181,19 @@ import type {
   StudyLesson,
   StudyLessonSubmission,
 } from "../packages/study/lesson.ts";
+import type {
+  RewardCredit,
+  RewardPayment,
+  RewardWalletView,
+  RewardsProfile,
+} from "../packages/rewards/contracts.ts";
+import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
+import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { rewardSummary } from "../apps/web/src/wallet/reward-status.ts";
+import {
+  createSimulatedRewardExternals,
+  type SimulatedRewardExternals,
+} from "./fixtures/simulated-rewards-externals.ts";
 import {
   communityFetch,
   type CommunityDependencies,
@@ -659,6 +672,7 @@ async function startLocalExternalFixtures(options: {
   ipfsDocs: Map<string, Uint8Array>;
   issuedSpeechTokens: Set<string>;
   karaokeStreams: SimulatedStream[];
+  rewardsExternal?: SimulatedRewardExternals;
   onRendererHit?: () => void;
   onSpeechWsHit?: () => void;
 }) {
@@ -739,6 +753,55 @@ async function startLocalExternalFixtures(options: {
         return;
       }
 
+      if (
+        options.rewardsExternal &&
+        reqUrl.pathname.startsWith("/fixture/reward-chain")
+      ) {
+        const reply = await options.rewardsExternal.handleRewardChainRpc(body);
+        res.writeHead(reply.status, {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(reply.body)),
+        });
+        res.end(reply.body);
+        return;
+      }
+
+      if (
+        options.rewardsExternal &&
+        reqUrl.pathname.startsWith("/fixture/very-bridge")
+      ) {
+        const subPath = reqUrl.pathname.slice("/fixture/very-bridge".length) || "/";
+        const reply = await options.rewardsExternal.handleVeryBridge(
+          req.method ?? "GET",
+          subPath,
+          body,
+        );
+        res.writeHead(reply.status, {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(reply.body)),
+        });
+        res.end(reply.body);
+        return;
+      }
+
+      if (
+        options.rewardsExternal &&
+        reqUrl.pathname.startsWith("/fixture/very-verify")
+      ) {
+        const subPath = reqUrl.pathname.slice("/fixture/very-verify".length) || "/";
+        const reply = await options.rewardsExternal.handleVeryVerify(
+          req.method ?? "GET",
+          subPath,
+          body,
+        );
+        res.writeHead(reply.status, {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(reply.body)),
+        });
+        res.end(reply.body);
+        return;
+      }
+
       res.writeHead(404);
       res.end("unknown_fixture_route");
     } catch (error) {
@@ -804,6 +867,22 @@ async function startLocalExternalFixtures(options: {
       { origin: "https://ipfs.test", upstream: `http://${options.peer}:${port}/fixture/ipfs` },
       { origin: "https://speech.test", upstream: `http://${options.peer}:${port}/fixture/speech` },
       { origin: "https://renderer.test", upstream: `http://${options.peer}:${port}/fixture/renderer` },
+      ...(options.rewardsExternal
+        ? [
+            {
+              origin: "https://reward-chain.test",
+              upstream: `http://${options.peer}:${port}/fixture/reward-chain`,
+            },
+            {
+              origin: "https://very-bridge.test",
+              upstream: `http://${options.peer}:${port}/fixture/very-bridge`,
+            },
+            {
+              origin: "https://very-verify.test",
+              upstream: `http://${options.peer}:${port}/fixture/very-verify`,
+            },
+          ]
+        : []),
     ],
     close: async () => {
       for (const client of wss.clients) client.terminate();
@@ -1838,7 +1917,7 @@ function makeWeb2Original(
 
 test(
   "fresh Linux Web2 install serves Study, Karaoke, and Dance with Wizard ElevenLabs key, local-chain Dance verdict publisher, and restart readback",
-  { timeout: 240_000 },
+  { timeout: 300_000 },
   async (t) => {
     const cleanups: Array<() => Promise<void> | void> = [];
     t.after(async () => {
@@ -2004,6 +2083,7 @@ test(
         assert.equal(cap.study, false);
         assert.equal(cap.learningServiceMode, undefined);
         assert.equal(cap.dance, undefined);
+        assert.equal(cap.rewards, undefined);
 
         for (const path of [
           "/api/study/lessons",
@@ -2014,6 +2094,9 @@ test(
           `/api/public/posts/${chain.songPostId}/karaoke`,
           "/api/dance/catalogue",
           "/api/public/dance/verdicts",
+          "/api/rewards/offers",
+          "/api/rewards/wallet",
+          "/api/operator/rewards",
         ]) {
           const res = await callHttpsListener(basePort, ORIGIN, tls.certPem, path);
           assert.equal(res.status, 404, `default Web2 should refuse ${path}`);
@@ -2052,6 +2135,42 @@ test(
         })),
       ),
     };
+    // Genuine low-scoring take for Singer 2: sings real audio on every line but
+    // misses most words so the real scorer grades it < 70% while still qualifying
+    // under the owner ruling that anyone who sings earns an equal share.
+    const lowScoreKaraokeStream: SimulatedStream = {
+      words: expectedKaraokeManifest.lines.flatMap((line, lineIdx) =>
+        line.words.map((w, wordIdx) => ({
+          text: lineIdx === 0 && wordIdx === 0 ? w.text : "zzzz",
+          start: w.startMs / 1000,
+          end: w.endMs / 1000,
+        })),
+      ),
+    };
+    const rewardTokenAddress = ("0x" + "71".repeat(20)) as Address;
+    const rewardPayoutWallet = ("0x" + "72".repeat(20)) as Address;
+    const rewardTicketWallet = ("0x" + "73".repeat(20)) as Address;
+    const rewardsExternal = await createSimulatedRewardExternals({
+      token: rewardTokenAddress,
+      decimals: 6,
+      payoutWallet: rewardPayoutWallet,
+      ticketWallet: rewardTicketWallet,
+    });
+    rewardsExternal.balances.set(rewardTicketWallet.toLowerCase(), 10_000_000n);
+    const rewardProfileConfig: RewardsProfile = {
+      schema: "pirate.manual-rewards/1",
+      programId: hashText("web2-installed-megapot-program-1"),
+      mode: "simulated",
+      chainId: 6343,
+      token: rewardTokenAddress.toLowerCase(),
+      decimals: 6,
+      operatorWallet: controllerAccount.address.toLowerCase(),
+      payoutWallet: rewardPayoutWallet.toLowerCase(),
+      ticketWallet: rewardTicketWallet.toLowerCase(),
+      veryAppId: "offline-installed-very",
+      rpcUrl: "https://reward-chain.test/rpc",
+      resultSourceHash: hashText("web2-installed-megapot-source-1"),
+    };
     const firstStudyLineText = (
       chain.lyricsManifest.lines as Array<{ text: string }>
     ).find((line) => !line.text.trim().startsWith("["))!.text;
@@ -2067,7 +2186,8 @@ test(
       rpcUpstreamUrl: rpcProxy.url,
       ipfsDocs,
       issuedSpeechTokens,
-      karaokeStreams: [karaokeStream],
+      karaokeStreams: [karaokeStream, lowScoreKaraokeStream],
+      rewardsExternal,
       onRendererHit: () => {
         rendererHits++;
       },
@@ -2436,7 +2556,12 @@ test(
       { mode: 0o600 },
     );
 
-    const privatePracticeFlags = { study: true, karaoke: true, dance: true };
+    const privatePracticeFlags = {
+      study: true,
+      karaoke: true,
+      dance: true,
+      rewards: true,
+    };
     const combinedMigrations = await splitNumberedMigrations(
       web2PrivatePracticeMigrations(privatePracticeFlags),
     );
@@ -2688,6 +2813,12 @@ test(
         rendererUpstreamUrl: "https://renderer.test/render",
         publisherKeyFile: dancePublisherKeyFile,
       },
+      rewards: {
+        profile: rewardProfileConfig,
+        simulatedPrizeUsdcAtomic: "10000000",
+        simulatedVeryBridgeUrl: "https://very-bridge.test/api/v1",
+        simulatedVeryVerifierUrl: "https://very-verify.test/api/v1/verify",
+      },
     };
 
     const daemonId = "offline-native-daemon";
@@ -2806,6 +2937,9 @@ if (cmd[0] === "info") {
           "https://ipfs.test",
           "https://speech.test",
           "https://renderer.test",
+          "https://reward-chain.test",
+          "https://very-bridge.test",
+          "https://very-verify.test",
         ],
         secretBindings: [
           { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: dancePublisherKeyFile },
@@ -3472,12 +3606,14 @@ if (cmd[0] === "info") {
       study: boolean;
       studyRuntime?: string;
       learningServiceMode?: string;
+      rewards?: boolean;
       dance?: { version: string };
     };
     assert.equal(capBeforeDance.membership, false);
     assert.equal(capBeforeDance.study, true);
     assert.equal(capBeforeDance.studyRuntime, "private-v5");
     assert.equal(capBeforeDance.learningServiceMode, "internal");
+    assert.equal(capBeforeDance.rewards, true);
     assert.equal(
       capBeforeDance.dance,
       undefined,
@@ -3525,6 +3661,10 @@ if (cmd[0] === "info") {
     }
 
     const learner = await signIn(learnerAccount);
+    const singer2Account = privateKeyToAccount(
+      `0x${randomBytes(32).toString("hex")}` as Hex,
+    );
+    const singer2 = await signIn(singer2Account);
     const reviewer = await signIn(controllerAccount);
 
     // 7b. Prepare Dance policy context and select the prepublished song strictly
@@ -3758,9 +3898,41 @@ if (cmd[0] === "info") {
     assert.equal(studyGraded.attempt.state, "assessed");
     assert.equal(studyGraded.lesson.progress.firstPassCorrect, 1);
 
-    // 10. Complete a Karaoke take with fake microphone PCM audio frames over the
-    //     real installed HTTPS/WSS listener (`wss://community.example/attempt`)
-    //     with real wall clock and zero synthetic clock overrides.
+    // 10. Attach a 1-ticket simulated Megapot song reward offer over the real
+    //     installed HTTPS listener, then complete TWO actual fake-mic Karaoke
+    //     takes (Singer 1 high score, Singer 2 genuine low score <70%) inside
+    //     the live offer window over real HTTPS/WSS (`wss://community.example/attempt`).
+    const rewardHeaders = (u: typeof learner) => ({
+      origin: ORIGIN,
+      cookie: u.cookie,
+      "x-csrf-token": u.csrf,
+      "content-type": "application/json",
+    });
+    const rewardOfferId = "offer_installed_01";
+    const rewardOpensAt = Date.now() + 1000;
+    const rewardCutoffAt = rewardOpensAt + 35_000;
+    const attachOfferRes = await rt.call("/api/operator/rewards/offers", {
+      method: "POST",
+      headers: rewardHeaders(reviewer),
+      body: JSON.stringify({
+        offerId: rewardOfferId,
+        drawingId: "1",
+        songKey: chain.songKey,
+        opensAt: rewardOpensAt,
+        cutoffAt: rewardCutoffAt,
+        purchaseHash: hashText("installed-sim-megapot-purchase-1"),
+        ticketIds: ["1"],
+      }),
+    });
+    assert.equal(
+      attachOfferRes.status,
+      200,
+      await attachOfferRes.clone().text(),
+    );
+    if (Date.now() < rewardOpensAt + 100) {
+      await new Promise((r) => setTimeout(r, rewardOpensAt + 100 - Date.now()));
+    }
+
     const ticketRes = await rt.call("/api/karaoke/tickets", {
       method: "POST",
       headers: { ...studyHeaders, "content-type": "application/json" },
@@ -3877,6 +4049,300 @@ if (cmd[0] === "info") {
       speechProxyHits >= 3,
       `expected >=3 host speech-vault proxy calls (alignment, Study STT, Karaoke token mint), got ${speechProxyHits}`,
     );
+
+    // 10b. Complete Singer 2's genuine low-scoring fake-mic Karaoke take over
+    //      the same real installed HTTPS/WSS listener inside the live window.
+    const singer2StudyHeaders = {
+      origin: ORIGIN,
+      cookie: singer2.cookie,
+      "x-csrf-token": singer2.csrf,
+      "x-study-account": singer2.wallet,
+    };
+    const ticket2Res = await rt.call("/api/karaoke/tickets", {
+      method: "POST",
+      headers: { ...singer2StudyHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ postId: chain.songPostId }),
+    });
+    assert.equal(ticket2Res.status, 200, await ticket2Res.clone().text());
+    const ticket2Data = (await ticket2Res.json()) as {
+      ticket: { body: { ticketId: Hex } };
+      proof: Hex;
+    };
+    const ticket2Id = ticket2Data.ticket.body.ticketId;
+    const attempt2Socket = await openHttpsKaraokeSocket(
+      httpsPort,
+      ORIGIN,
+      tls.certPem,
+      ticket2Id,
+      ticket2Data.proof,
+    );
+    const attempt2Start = attempt2Socket.ready.attemptStart as {
+      body: { attemptId: Hex; startedAt: number };
+    };
+    assert.ok(attempt2Start?.body?.attemptId);
+    let seq2 = 0;
+    for (let ms = 0; ms <= lastLineEndMs + 500; ms += 100) {
+      seq2 += 1;
+      attempt2Socket.ws.send(
+        Buffer.from(
+          encodeKaraokeBinaryFrame({
+            protocolVersion: 1,
+            sessionId: ticket2Id,
+            attemptId: attempt2Start.body.attemptId,
+            sequence: seq2,
+            type: "audio_chunk",
+            chunkId: seq2,
+            pcm16: new ArrayBuffer(3200),
+            sampleRate: 16000,
+            songStartMs: ms,
+            songEndMs: ms + 100,
+          }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const song2EndAtMs =
+      attempt2Start.body.startedAt * 1000 + Math.ceil(lastLineEndMs) + 250;
+    if (song2EndAtMs > Date.now()) {
+      await new Promise((r) => setTimeout(r, song2EndAtMs - Date.now()));
+    }
+    attempt2Socket.sendJson({ type: "finish" });
+    await new Promise((r) => setTimeout(r, 500));
+    attempt2Socket.close();
+
+    let karaoke2Read: { state: string; result: { body: KaraokeResultBody } } | undefined;
+    const karaoke2Deadline = Date.now() + 40_000;
+    while (Date.now() < karaoke2Deadline) {
+      const res = await rt.call(`/api/karaoke/attempt?postId=${chain.songPostId}`, {
+        headers: { cookie: singer2.cookie, "x-study-account": singer2.wallet },
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      const view = (await res.json()) as {
+        state: string;
+        result?: { body: KaraokeResultBody };
+      };
+      if (view.state === "finished" && view.result) {
+        karaoke2Read = { state: view.state, result: view.result };
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.ok(karaoke2Read, "Singer 2 Karaoke attempt did not reach finished state");
+    assert.ok(
+      karaoke2Read.result.body.lines.some((l) => l.status === "assessed"),
+      "Singer 2 must have genuine assessed lines",
+    );
+    assert.ok(
+      (karaoke2Read.result.body.rewardScoreBps ?? 10000) < 7000,
+      `Singer 2 take should be genuinely low-scoring (<7000 bps), got ${karaoke2Read.result.body.rewardScoreBps}`,
+    );
+
+    // 10c. Close offer after real cutoff, settle (verifying equal shares + retry
+    //      preserving settled_at), fund via simulated cross-chain conversion,
+    //      verify+claim+pay Singer 1 over real HTTPS/workerd egress, and open
+    //      Singer 2's pending palm intent BEFORE crossing the 30-day boundary.
+    if (Date.now() < rewardCutoffAt + 300) {
+      await new Promise((r) => setTimeout(r, rewardCutoffAt + 300 - Date.now()));
+    }
+    const closeOfferRes = await rt.call(
+      `/api/operator/rewards/offers/${rewardOfferId}/close`,
+      { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },
+    );
+    assert.equal(
+      closeOfferRes.status,
+      200,
+      await closeOfferRes.clone().text(),
+    );
+    const closedOffer = (await closeOfferRes.json()) as {
+      state: string;
+      entries: Array<{ accountId: string; wallet: string }>;
+    };
+    assert.equal(closedOffer.state, "closed");
+    assert.deepEqual(
+      closedOffer.entries.map((e) => e.accountId).sort(),
+      [learner.accountId, singer2.accountId].sort(),
+      "both Singer 1 (high score) and Singer 2 (genuine low score) must earn equal shares",
+    );
+
+    const settleOfferRes = await rt.call(
+      `/api/operator/rewards/offers/${rewardOfferId}/settle`,
+      { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },
+    );
+    assert.equal(
+      settleOfferRes.status,
+      200,
+      await settleOfferRes.clone().text(),
+    );
+    const settledOffer = (await settleOfferRes.json()) as {
+      state: string;
+      payoutAtomic: string;
+      remainderAtomic: string;
+      settledAt: number | null;
+    };
+    assert.equal(settledOffer.state, "settled");
+    assert.equal(settledOffer.payoutAtomic, "10000000");
+    assert.equal(settledOffer.remainderAtomic, "0");
+    assert.equal(typeof settledOffer.settledAt, "number");
+    const installedSettledAt = settledOffer.settledAt!;
+    await new Promise((r) => setTimeout(r, 25));
+    const retrySettleRes = await rt.call(
+      `/api/operator/rewards/offers/${rewardOfferId}/settle`,
+      { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },
+    );
+    assert.equal(retrySettleRes.status, 200);
+    assert.equal(
+      ((await retrySettleRes.json()) as { settledAt: number | null }).settledAt,
+      installedSettledAt,
+    );
+
+    // Simulated cross-chain conversion funds Singer 1's $5.00 share while the
+    // ticket-buying wallet retains the remaining $5.00.
+    const convTxHash = hashText("installed-sim-conversion-tx-1") as Hex;
+    rewardsExternal.balances.set(rewardTicketWallet.toLowerCase(), 5_000_000n);
+    rewardsExternal.balances.set(rewardPayoutWallet.toLowerCase(), 5_000_000n);
+    rewardsExternal.recordTransfer({
+      txHash: convTxHash,
+      blockNumber: 95n,
+      logIndex: 0,
+      from: ("0x" + "79".repeat(20)) as Address,
+      to: rewardPayoutWallet,
+      amountAtomic: 5_000_000n,
+    });
+    const fundOfferRes = await rt.call("/api/operator/rewards/funding", {
+      method: "POST",
+      headers: rewardHeaders(reviewer),
+      body: JSON.stringify({
+        id: "conv_installed_01",
+        kind: "conversion",
+        hash: convTxHash,
+        logIndex: 0,
+        sourceUsdcAtomic: "5050000",
+        sourceTransactionHash: hashText("installed-sim-base-usdc-1"),
+        feeUsdcAtomic: "50000",
+      }),
+    });
+    assert.equal(
+      fundOfferRes.status,
+      200,
+      await fundOfferRes.clone().text(),
+    );
+
+    // Singer 1 completes simulated Very palm verification over real workerd egress,
+    // claims their equal $5.00 share, and receives confirmed simulated payout.
+    const s1CreditsRes = await rt.call("/api/rewards/credits", {
+      headers: { cookie: learner.cookie },
+    });
+    assert.equal(s1CreditsRes.status, 200);
+    const s1Credits = (await s1CreditsRes.json()) as { items: RewardCredit[] };
+    assert.equal(s1Credits.items.length, 1);
+    assert.equal(s1Credits.items[0]!.amount_atomic, "5000000");
+
+    const s1IntentRes = await rt.call("/api/rewards/claim-verification-intents", {
+      method: "POST",
+      headers: rewardHeaders(learner),
+      body: "{}",
+    });
+    assert.equal(s1IntentRes.status, 200, await s1IntentRes.clone().text());
+    const s1Intent = (await s1IntentRes.json()) as {
+      intent_id: string;
+      launch_url: string;
+    };
+    rewardsExternal.completeVerySession(s1Intent.launch_url, "9001001");
+    const s1CompleteRes = await rt.call(
+      `/api/rewards/verification-intents/${s1Intent.intent_id}/complete`,
+      { method: "POST", headers: rewardHeaders(learner), body: "{}" },
+    );
+    assert.equal(s1CompleteRes.status, 200, await s1CompleteRes.clone().text());
+    assert.equal(((await s1CompleteRes.json()) as { state: string }).state, "verified");
+
+    const s1ClaimRes = await rt.call(
+      `/api/rewards/credits/${s1Credits.items[0]!.credit_id}/claim`,
+      { method: "POST", headers: rewardHeaders(learner), body: "{}" },
+    );
+    assert.equal(s1ClaimRes.status, 200, await s1ClaimRes.clone().text());
+    assert.equal(((await s1ClaimRes.json()) as { outcome: string }).outcome, "accepted");
+
+    const s1PayPrepRes = await rt.call("/api/operator/rewards/payments", {
+      method: "POST",
+      headers: rewardHeaders(reviewer),
+      body: JSON.stringify({
+        id: "pay_installed_s1",
+        accountId: learner.accountId,
+      }),
+    });
+    assert.equal(s1PayPrepRes.status, 200, await s1PayPrepRes.clone().text());
+    const s1Payment = (await s1PayPrepRes.json()) as RewardPayment;
+    assert.equal(s1Payment.amountAtomic, "5000000");
+
+    assert.equal(
+      (
+        await rt.call(
+          `/api/operator/rewards/payments/${s1Payment.paymentId}/dispatch`,
+          {
+            method: "POST",
+            headers: rewardHeaders(reviewer),
+            body: JSON.stringify({ action: "pay", attemptId: "att_installed_1" }),
+          },
+        )
+      ).status,
+      200,
+    );
+    const s1PayTxHash = hashText("installed-sim-payout-tx-1") as Hex;
+    rewardsExternal.recordGuardedPayout({
+      txHash: s1PayTxHash,
+      blockNumber: 101n,
+      nonce: BigInt(s1Payment.guardNonce),
+      recipient: learner.wallet as Address,
+      amountAtomic: 5_000_000n,
+    });
+    assert.equal(
+      (
+        await rt.call(
+          `/api/operator/rewards/payments/${s1Payment.paymentId}/transaction`,
+          {
+            method: "POST",
+            headers: rewardHeaders(reviewer),
+            body: JSON.stringify({
+              attemptId: "att_installed_1",
+              hash: s1PayTxHash,
+            }),
+          },
+        )
+      ).status,
+      200,
+    );
+    const s1ReconcileRes = await rt.call(
+      `/api/operator/rewards/payments/${s1Payment.paymentId}/reconcile`,
+      { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },
+    );
+    assert.equal(s1ReconcileRes.status, 200, await s1ReconcileRes.clone().text());
+    assert.equal(
+      ((await s1ReconcileRes.json()) as RewardPayment).state,
+      "confirmed",
+    );
+
+    // Singer 2 opens a pending palm-verification intent BEFORE the 30-day boundary
+    // (we will advance the offer past 30 days across the restart below and verify
+    // that completing this already-open intent is refused without polling Very).
+    const s2CreditsBeforeRes = await rt.call("/api/rewards/credits", {
+      headers: { cookie: singer2.cookie },
+    });
+    assert.equal(s2CreditsBeforeRes.status, 200);
+    const s2CreditsBefore = (await s2CreditsBeforeRes.json()) as {
+      items: RewardCredit[];
+    };
+    assert.equal(s2CreditsBefore.items.length, 1);
+    const singer2CreditId = s2CreditsBefore.items[0]!.credit_id;
+    const s2OpenIntentRes = await rt.call(
+      "/api/rewards/claim-verification-intents",
+      { method: "POST", headers: rewardHeaders(singer2), body: "{}" },
+    );
+    assert.equal(s2OpenIntentRes.status, 200, await s2OpenIntentRes.clone().text());
+    const s2OpenIntent = (await s2OpenIntentRes.json()) as {
+      intent_id: string;
+      launch_url: string;
+    };
+    rewardsExternal.completeVerySession(s2OpenIntent.launch_url, "9002002");
 
     // 11. Complete a Dance submission and second-operator verdict published
     //     through createCanonicalChainVerdictPublisher directly onto anvil.
@@ -4317,9 +4783,26 @@ if (cmd[0] === "info") {
         err?.code === "dance_publication_grant_missing" && err?.status === 403,
     );
 
+    // Shift reward_offers.settled_at back by 30 days in D1 while stopped so
+    // Boot 3 crosses the exact 30-day claim-expiry boundary over the live
+    // installed HTTPS listener without any clock-override backdoor in production.
+    {
+      const sqliteFile = await findSqliteFile(databaseRoot);
+      const rwDb = new DatabaseSync(sqliteFile);
+      try {
+        rwDb
+          .prepare(
+            "UPDATE reward_offers SET settled_at = settled_at - ? WHERE offer_id = ?",
+          )
+          .run(REWARD_CLAIM_EXPIRY_MS + 1000, rewardOfferId);
+      } finally {
+        rwDb.close();
+      }
+    }
+
     // Boot 3 (Restart): launch the exact same UNCHANGED `full-launch.mjs` +
     // `web2-launch.json` + host speech socket against the persistent workerd
-    // stateRoots + encrypted speech vault + anvil and read back all three results!
+    // stateRoots + encrypted speech vault + anvil and read back all results!
     rt = await bootInstalledRuntime();
     disposed = false;
 
@@ -4486,6 +4969,96 @@ if (cmd[0] === "info") {
     assert.equal(
       txReceipt.to?.toLowerCase(),
       chain.dance.address.toLowerCase(),
+    );
+
+    // 12d. Megapot expiry & payout preservation after restart over the real
+    //      installed HTTPS listener (crossing the 30-day deadline on an already-open
+    //      intent must refuse without polling Very, drop from wallet list, zero
+    //      operator liabilities, retain ticket-wallet funds, and preserve Singer 1's payout).
+    const veryHitsBeforeExpiry = rewardsExternal.veryHits();
+    const s2CompleteExpiredRes = await rt.call(
+      `/api/rewards/verification-intents/${s2OpenIntent.intent_id}/complete`,
+      { method: "POST", headers: rewardHeaders(singer2), body: "{}" },
+    );
+    assert.equal(s2CompleteExpiredRes.status, 410);
+    assert.deepEqual(await s2CompleteExpiredRes.json(), {
+      error: "reward_credit_expired",
+    });
+    assert.deepEqual(
+      rewardsExternal.veryHits(),
+      veryHitsBeforeExpiry,
+      "completing an already-open intent after expiry must never poll external Very",
+    );
+
+    const s2NewIntentExpiredRes = await rt.call(
+      "/api/rewards/claim-verification-intents",
+      { method: "POST", headers: rewardHeaders(singer2), body: "{}" },
+    );
+    assert.equal(s2NewIntentExpiredRes.status, 410);
+    assert.deepEqual(await s2NewIntentExpiredRes.json(), {
+      error: "reward_credit_expired",
+    });
+    assert.deepEqual(rewardsExternal.veryHits(), veryHitsBeforeExpiry);
+
+    const s2ClaimExpiredRes = await rt.call(
+      `/api/rewards/credits/${singer2CreditId}/claim`,
+      { method: "POST", headers: rewardHeaders(singer2), body: "{}" },
+    );
+    assert.equal(s2ClaimExpiredRes.status, 410);
+    assert.deepEqual(await s2ClaimExpiredRes.json(), {
+      error: "reward_credit_expired",
+    });
+
+    const s2CreditsExpired = (await (
+      await rt.call("/api/rewards/credits", { headers: { cookie: singer2.cookie } })
+    ).json()) as { items: RewardCredit[] };
+    assert.equal(s2CreditsExpired.items[0]!.claim.status, "expired");
+    assert.equal(s2CreditsExpired.items[0]!.paid_atomic, "0");
+    const s2WalletExpired = (await (
+      await rt.call("/api/rewards/wallet", { headers: { cookie: singer2.cookie } })
+    ).json()) as RewardWalletView & { accountId: string };
+    assert.deepEqual(winningViews(s2CreditsExpired.items), []);
+    assert.deepEqual(rewardSummary(s2WalletExpired, s2CreditsExpired.items), {
+      earned: "0",
+      pending: "0",
+      claimable: "0",
+      held: "0",
+      awaiting: "0",
+    });
+
+    // Singer 1's accepted & confirmed payout stays preserved after restart and expiry.
+    const s1CreditsAfterRestart = (await (
+      await rt.call("/api/rewards/credits", { headers: { cookie: learner.cookie } })
+    ).json()) as { items: RewardCredit[] };
+    assert.equal(s1CreditsAfterRestart.items[0]!.claim.status, "accepted");
+    assert.equal(s1CreditsAfterRestart.items[0]!.claim.payout_status, "confirmed");
+    assert.equal(s1CreditsAfterRestart.items[0]!.paid_atomic, "5000000");
+
+    // Operator overview shows zero liabilities and ticket wallet retains $5.00 with zero transfer.
+    const opOverviewAfterRestart = (await (
+      await rt.call("/api/operator/rewards", { headers: { cookie: reviewer.cookie } })
+    ).json()) as {
+      liabilities: {
+        total: string;
+        unclaimed: string;
+        held: string;
+        accepted: string;
+      };
+      payments: RewardPayment[];
+    };
+    assert.deepEqual(opOverviewAfterRestart.liabilities, {
+      total: "0",
+      unclaimed: "0",
+      held: "0",
+      accepted: "0",
+    });
+    assert.equal(opOverviewAfterRestart.payments.length, 1);
+    assert.equal(opOverviewAfterRestart.payments[0]!.accountId, learner.accountId);
+    assert.equal(rewardsExternal.balances.get(singer2.wallet) ?? 0n, 0n);
+    assert.equal(rewardsExternal.balances.get(learner.wallet), 5_000_000n);
+    assert.equal(
+      rewardsExternal.balances.get(rewardTicketWallet.toLowerCase()),
+      5_000_000n,
     );
 
     await rt.close();

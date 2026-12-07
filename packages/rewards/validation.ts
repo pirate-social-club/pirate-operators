@@ -23,6 +23,21 @@ export function rewardId(value: unknown): string {
   );
   return value;
 }
+export const REWARD_CLAIM_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function isRewardCreditExpired(
+  claimState: string,
+  settledAt: number | null | undefined,
+  now: number,
+): boolean {
+  return (
+    claimState === "unclaimed" &&
+    typeof settledAt === "number" &&
+    Number.isSafeInteger(settledAt) &&
+    now >= settledAt + REWARD_CLAIM_EXPIRY_MS
+  );
+}
+
 export function rewardTime(value: unknown): number {
   insist(
     typeof value === "number" && Number.isSafeInteger(value) && value >= 0,

@@ -27,6 +27,8 @@ import { RewardOffers, offerView } from "../packages/rewards/offers.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
+  REWARD_CLAIM_EXPIRY_MS,
+  isRewardCreditExpired,
   rewardAddress,
   rewardId,
   rewardAmount,
@@ -163,11 +165,12 @@ export async function rewardsCommunityApi(
     const limit = integer(Number(raw), 1, 100);
     if (cursor) rewardId(cursor);
     const rows = await store.credits(principal.accountId, cursor, limit + 1),
-      items = rows.slice(0, limit);
+      items = rows.slice(0, limit),
+      now = (ports.now ?? Date.now)();
     return reply({
       object: "reward_credit_list",
       accountId: principal.accountId,
-      items: items.map((r) => store.creditView(r)),
+      items: items.map((r) => store.creditView(r, now)),
       next_cursor: rows.length > limit ? items.at(-1)!.credit_id : null,
     });
   }
@@ -234,19 +237,36 @@ export async function rewardsCommunityApi(
             .all(),
         ]);
       insist(ready.results.length <= 500, "reward_operator_page_limit", 409);
+      const checkedAt = (ports.now ?? Date.now)();
       const unpaid = await store
         .statement(
-          "SELECT amount_atomic,paid_atomic,claim_state FROM reward_credits WHERE program_id=? AND paid_atomic='0' ORDER BY credit_id LIMIT 5001",
+          `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.settled_at AS offer_settled_at
+           FROM reward_credits c
+           JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+           WHERE c.program_id=? AND c.paid_atomic='0'
+             AND NOT (c.claim_state='unclaimed' AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?)
+           ORDER BY c.credit_id LIMIT 5001`,
           store.program,
+          REWARD_CLAIM_EXPIRY_MS,
+          checkedAt,
         )
         .all<{
           amount_atomic: string;
           paid_atomic: string;
           claim_state: string;
+          offer_settled_at: number | null;
         }>();
       insist(unpaid.results.length <= 5000, "reward_operator_page_limit", 409);
       const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
       for (const credit of unpaid.results) {
+        if (
+          isRewardCreditExpired(
+            credit.claim_state,
+            credit.offer_settled_at,
+            checkedAt,
+          )
+        )
+          continue;
         const amount =
           rewardAmount(credit.amount_atomic) - rewardAmount(credit.paid_atomic);
         liabilities.total += amount;
@@ -258,7 +278,6 @@ export async function rewardsCommunityApi(
               : "accepted"
         ] += amount;
       }
-      const checkedAt = (ports.now ?? Date.now)();
       let confirmedTimestamp: number | null = null;
       if (
         ports.confirmedCutoffTimestamp &&

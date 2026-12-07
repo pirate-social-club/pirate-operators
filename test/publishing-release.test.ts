@@ -807,6 +807,11 @@ test("current selected schemas refuse unknown or removed history and cannot acti
     },
     (profile: any) => {
       profile.migrations = profile.migrations.filter(
+        (m: string) => m !== "0024_reward_claim_expiry.sql",
+      );
+    },
+    (profile: any) => {
+      profile.migrations = profile.migrations.filter(
         (m: string) => m !== "0018_learning_authority.sql",
       );
     },

@@ -20,6 +20,7 @@ import type {
   RewardResultSuccessor,
 } from "../services/reward-sources.ts";
 import { assertStudyApplicationUpgrade } from "./study-application-upgrade.ts";
+import { REWARD_CLAIM_EXPIRY_MIGRATION } from "./package-migrations.ts";
 
 export interface RewardsReleaseSelection {
   schema: "pirate.rewards-release-selection/1";
@@ -181,23 +182,49 @@ export function assertRewardsApplicationUpgrade(
     return {
       ...rest,
       migrations: (p.migrations as string[]).filter(
-        (m) => m !== "0011_manual_rewards.sql",
+        (m) =>
+          m !== "0011_manual_rewards.sql" &&
+          m !== REWARD_CLAIM_EXPIRY_MIGRATION,
       ),
     };
   };
   insist(
-    Array.isArray(previous.migrations) &&
-      Array.isArray(next.migrations) &&
-      new Set(next.migrations).size === next.migrations.length &&
-      (previous.rewards
-        ? previous.migrations.at(-1) === "0011_manual_rewards.sql"
-        : !previous.migrations.includes("0011_manual_rewards.sql")) &&
-      canonical(next.migrations) ===
-        canonical(
-          previous.rewards
-            ? previous.migrations
-            : [...previous.migrations, "0011_manual_rewards.sql"],
-        ),
+    Array.isArray(previous.migrations) && Array.isArray(next.migrations),
+    "reward_release_migrations_changed",
+    409,
+  );
+  const beforeMigrations = previous.migrations as string[],
+    afterMigrations = next.migrations as string[];
+  const expectedAdditions: string[] = [];
+  if (!previous.rewards) {
+    insist(
+      !beforeMigrations.includes("0011_manual_rewards.sql") &&
+        !beforeMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION),
+      "reward_release_migrations_changed",
+      409,
+    );
+    expectedAdditions.push("0011_manual_rewards.sql");
+    if (afterMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION))
+      expectedAdditions.push(REWARD_CLAIM_EXPIRY_MIGRATION);
+  } else {
+    insist(
+      beforeMigrations.includes("0011_manual_rewards.sql") &&
+        (!beforeMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION) ||
+          afterMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION)),
+      "reward_release_migrations_changed",
+      409,
+    );
+    if (
+      !beforeMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION) &&
+      afterMigrations.includes(REWARD_CLAIM_EXPIRY_MIGRATION)
+    )
+      expectedAdditions.push(REWARD_CLAIM_EXPIRY_MIGRATION);
+  }
+  insist(
+    new Set(afterMigrations).size === afterMigrations.length &&
+      canonical(beforeMigrations) === canonical([...beforeMigrations].sort()) &&
+      canonical(afterMigrations) ===
+        canonical([...beforeMigrations, ...expectedAdditions].sort()),
     "reward_release_migrations_changed",
     409,
   );

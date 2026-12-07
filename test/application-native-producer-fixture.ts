@@ -28,6 +28,7 @@ export const nativeMigrationNames=[
   "0009_study.sql","0010_study_retention.sql","0011_manual_rewards.sql","0012_owner_budget_windows.sql",
   "0013_learning_authorization.sql","0014_reward_closure_snapshots.sql","0015_community_media.sql",
   "0016_dance.sql","0017_dance_canonical_controls.sql","0018_learning_authority.sql","0019_community_profiles.sql",
+  "0024_reward_claim_expiry.sql",
 ];
 export async function nativeProducerFixture(applyNative=true,owner=false){
   const runtime=new Miniflare({name:"native-producer-fixture",modules:true,
