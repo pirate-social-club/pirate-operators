@@ -1,4 +1,5 @@
 import {
+  makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
   StudySpeechError,
 } from "../packages/study/speech-transcriber.ts";
@@ -1666,11 +1667,8 @@ async function communityFetchBusiness(
       };
       return reply(feed);
     }
-    if (
-      url.pathname === "/api/telegram/webhook" &&
-      !url.search &&
-      env.TELEGRAM_SIGNUP_FREE
-    ) {
+    if (url.pathname === "/api/telegram/webhook" && !url.search) {
+      insist(env.TELEGRAM_SIGNUP_FREE, "not_found", 404);
       return env.TELEGRAM_SIGNUP_FREE.getByName(config.communityId).fetch(
         request,
       );
@@ -2277,8 +2275,8 @@ export class TelegramSignupFreeStateImplementation {
         config = await ports.configuration(),
         deployment = ports.deployment ?? deploymentProfile(env),
         origin = deployment.origin,
-        botToken = env.TELEGRAM_BOT_TOKEN ?? "",
-        webhookSecret = env.TELEGRAM_WEBHOOK_SECRET ?? "",
+        botToken = (env.TELEGRAM_BOT_TOKEN ?? "").replace(/\r?\n$/, ""),
+        webhookSecret = (env.TELEGRAM_WEBHOOK_SECRET ?? "").replace(/\r?\n$/, ""),
         rawBotId = env.TELEGRAM_BOT_ID ?? "",
         rawGeneration = env.TELEGRAM_BOT_GENERATION ?? "",
         generation = Number(rawGeneration);
@@ -2386,12 +2384,17 @@ export class TelegramSignupFreeStateImplementation {
         speech: {
           admission,
           keyGeneration,
-          transcriber: makeStudyTranscriber(
-            env.ALIGNMENT_ELEVENLABS_API_KEY ?? "",
-            fetch,
-            20_000,
-            env.TELEGRAM_SPEECH_ENDPOINT || undefined,
-          ),
+          transcriber: env.COMMUNITY_SPEECH_SERVICE
+            ? makeStudySpeechServiceTranscriber(
+                env.COMMUNITY_SPEECH_SERVICE,
+                20_000,
+              )
+            : makeStudyTranscriber(
+                (env.ALIGNMENT_ELEVENLABS_API_KEY ?? "").replace(/\r?\n$/, ""),
+                fetch,
+                20_000,
+                env.TELEGRAM_SPEECH_ENDPOINT || undefined,
+              ),
         },
         trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
         files: api,

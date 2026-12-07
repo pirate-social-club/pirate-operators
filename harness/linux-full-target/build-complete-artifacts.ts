@@ -13,6 +13,7 @@ import {sealReleaseTree} from "./release-tree-modes.ts";
 export async function buildCompleteLinuxArtifacts(input:{
  profile?:"web2-first-song/1";
  privatePractice?:Web2PrivatePracticeActivityFlags;
+ telegram?:boolean;
  sourceRoot:string;assetDirectory:string;output:string;rawOutputDirectory:string;lease:OperationLease;
  migrations:Parameters<typeof buildCommunityArtifacts>[0]["migrations"];
  node:string;nodeSha256:string;esbuildCLI:string;esbuildCLISha256:string;esbuildNative:string;esbuildNativeSha256:string;
@@ -34,6 +35,9 @@ export async function buildCompleteLinuxArtifacts(input:{
  if(input.privatePractice){
   assert(web2,"web2_private_practice_requires_web2_profile");
   assert(!input.privatePractice.dance || input.migrations.privateDance===true,"web2_private_dance_migrations_required");
+ }
+ if(input.telegram){
+  assert(web2,"web2_telegram_requires_web2_profile");
  }
  const mergedActors=[...input.actorModules];
  if(input.privatePractice){
@@ -145,6 +149,7 @@ export async function buildCompleteLinuxArtifacts(input:{
   ...(web2?["source/deploy/linux/web2-local-installation.ts","source/deploy/linux/web2-launch.ts",
     "source/deploy/linux/web2-service.ts",
     "source/deploy/linux/web2-runtime-binding.ts",
+    ...(input.telegram?["source/deploy/linux/web2-telegram-release.ts"]:[]),
     "source/packages/community/web2-native-business-binding.ts"]:
     ["source/deploy/linux/local-target-services.ts","source/deploy/linux/shared-v2-result-producer.ts"]),
   "toolchain/node_modules/tsx/dist/loader.mjs","toolchain/node_modules/tsx/package.json","wizard/index.html"])
