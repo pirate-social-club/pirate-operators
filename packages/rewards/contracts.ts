@@ -266,6 +266,8 @@ export interface RewardChain {
   ): Promise<ConfirmedTransfer[]>;
 }
 export interface RewardVerificationProvider {
+  /** Optional preflight check that refuses known missing configuration before creating or returning an intent. */
+  assertConfigured?(): void;
   open(
     appId: string,
     scope: string,

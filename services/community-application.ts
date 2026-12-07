@@ -1113,6 +1113,9 @@ async function communityFetchBusiness(
           ? simulatedVeryEndpoints
             ? rewardVeryProvider(fetch, simulatedVeryEndpoints)
             : {
+                assertConfigured() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
                 async open() {
                   insist(false, "web2_simulated_very_endpoints_required", 503);
                 },

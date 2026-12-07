@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
 import { createPublicClient, http, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { hashJson } from "../packages/community/common.ts";
+import { CommunityError, hashJson } from "../packages/community/common.ts";
+import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -734,7 +735,8 @@ test(
       }
 
       // Offline Web2 simulated rewards without an injected verification provider and with
-      // both simulated Very URLs omitted must refuse verification with HTTP 503 and zero
+      // both simulated Very URLs omitted must refuse verification BEFORE persisting or
+      // returning any opening row, returning HTTP 503 on consecutive retries with zero
       // outbound calls (never falling through to hosted bridge.very.org / verify.very.org).
       const envWithoutVeryUrls: CommunityEnv = { ...env };
       delete envWithoutVeryUrls.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL;
@@ -743,6 +745,23 @@ test(
         ...basePorts,
         now: () => now,
       };
+      const intentPost = (user: typeof singerA) =>
+        new Request(`${origin}/api/rewards/claim-verification-intents`, {
+          method: "POST",
+          headers: {
+            origin,
+            cookie: user.cookie,
+            "x-csrf-token": user.csrf,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({}),
+        });
+      const intentRowCount = async () =>
+        (
+          await db
+            .prepare("SELECT count(*) AS n FROM reward_verification_intents")
+            .first<{ n: number }>()
+        )!.n;
       const originalFetch = globalThis.fetch;
       let outboundFetchCalls = 0;
       globalThis.fetch = (async () => {
@@ -750,23 +769,81 @@ test(
         throw new Error("unexpected_outbound_fetch");
       }) as typeof globalThis.fetch;
       try {
-        const refuseIntentRes = await communityFetch(
-          new Request(`${origin}/api/rewards/claim-verification-intents`, {
-            method: "POST",
-            headers: {
-              origin,
-              cookie: singerA.cookie,
-              "x-csrf-token": singerA.csrf,
-              "content-type": "application/json",
+        for (const attempt of [1, 2]) {
+          const refuseIntentRes = await communityFetch(
+            intentPost(singerA),
+            envWithoutVeryUrls,
+            portsWithoutVerification,
+          );
+          assert.equal(
+            refuseIntentRes.status,
+            503,
+            `attempt ${attempt} must refuse missing verifier config`,
+          );
+          assert.deepEqual(await refuseIntentRes.json(), {
+            error: "web2_simulated_very_endpoints_required",
+          });
+          assert.equal(
+            await intentRowCount(),
+            0,
+            `attempt ${attempt} must not persist an opening intent row`,
+          );
+          assert.equal(outboundFetchCalls, 0);
+        }
+
+        // Existing uncertain real-provider dispatch semantics stay intact: when a configured
+        // provider fails during open(), the durable opening row is persisted before dispatch
+        // and an immediate retry returns HTTP 200 state='opening' without replaying open().
+        let uncertainOpenCalls = 0;
+        const uncertainPorts = {
+          ...ports,
+          rewards: {
+            ...ports.rewards,
+            verification: {
+              open: async () => {
+                uncertainOpenCalls += 1;
+                throw new CommunityError("very_transport_uncertain", 503);
+              },
+              subject: async () => null,
             },
-            body: JSON.stringify({}),
-          }),
+          },
+        };
+        const uncertainFirst = await communityFetch(
+          intentPost(singerB),
+          env,
+          uncertainPorts,
+        );
+        assert.equal(uncertainFirst.status, 503);
+        assert.equal(uncertainOpenCalls, 1);
+        assert.equal(await intentRowCount(), 1);
+        const uncertainRetry = await communityFetch(
+          intentPost(singerB),
+          env,
+          uncertainPorts,
+        );
+        assert.equal(uncertainRetry.status, 200);
+        const uncertainBody = (await uncertainRetry.json()) as { state: string };
+        assert.equal(uncertainBody.state, "opening");
+        assert.equal(uncertainOpenCalls, 1);
+
+        // Expired-credit refusal (HTTP 410) takes precedence even when verifier endpoints
+        // are missing, with zero new intent rows and zero outbound fetch calls.
+        const settledOffer = await db
+          .prepare("SELECT settled_at FROM reward_offers WHERE offer_id='offer_qual_01'")
+          .first<{ settled_at: number }>();
+        now = settledOffer!.settled_at + REWARD_CLAIM_EXPIRY_MS;
+        await db
+          .prepare("UPDATE community_sessions SET expires_at=?")
+          .bind(now + 60 * 60 * 1000)
+          .run();
+        const expiredMissingRes = await communityFetch(
+          intentPost(singerA),
           envWithoutVeryUrls,
           portsWithoutVerification,
         );
-        assert.equal(refuseIntentRes.status, 503);
-        assert.deepEqual(await refuseIntentRes.json(), {
-          error: "web2_simulated_very_endpoints_required",
+        assert.equal(expiredMissingRes.status, 410);
+        assert.deepEqual(await expiredMissingRes.json(), {
+          error: "reward_credit_expired",
         });
         assert.equal(outboundFetchCalls, 0);
       } finally {

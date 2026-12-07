@@ -182,6 +182,7 @@ export class RewardClaims {
       const at = this.now();
       const status = await this.unclaimedStatus(principal, at);
       if (status !== "eligible") this.refuseIneligible(status);
+      this.provider.assertConfigured?.();
       const open = await this.store
         .statement(
           "SELECT * FROM reward_verification_intents WHERE program_id=? AND account_id=? AND wallet=? AND state IN ('opening','pending') AND expires_at>? ORDER BY expires_at DESC LIMIT 1",
