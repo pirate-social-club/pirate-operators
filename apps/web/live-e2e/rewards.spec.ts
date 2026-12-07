@@ -569,3 +569,72 @@ test("phone Scan palm hands off to the verifier on the first click and never aut
   ).toBeVisible();
   expect(f.claims()).toBe(2);
 });
+
+test("ordinary browser without a veros:// handler leaves no about:blank tab and keeps QR/link fallback in wallet", async ({
+  context,
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const verosUrl = "veros://verify?sessionId=fixture-no-handler&action=verify";
+  const f = await fixture(page, false, false, false, verosUrl);
+  await page.goto(origin + "/wallet");
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await expect(
+    page.locator('[data-claim-sheet-state="ready"]'),
+  ).toBeVisible();
+  await expect
+    .poll(() => context.pages().length)
+    .toBe(1);
+  expect(context.pages().map((p) => p.url())).toEqual([page.url()]);
+  expect(f.intents()).toBe(1);
+
+  await expect(
+    page.getByText("Open Very to scan your palm, or scan the QR code below."),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  const openLink = page.getByRole("link", { name: "Open Very", exact: true });
+  await expect(openLink).toHaveAttribute("href", verosUrl);
+  expect(await openLink.getAttribute("target")).toBeNull();
+  await expect(
+    page.getByRole("button", { name: "Cancel", exact: true }),
+  ).toBeEnabled();
+
+  // Clicking Open Very with a native veros:// URI must also not leave a blank tab open.
+  await openLink.click();
+  await expect
+    .poll(() => context.pages().length)
+    .toBe(1);
+
+  // Reloading keeps the exact same intent with zero popups and still settles when verified.
+  let reloadPopupOpened = false;
+  context.on("page", () => {
+    reloadPopupOpened = true;
+  });
+  await page.reload();
+  await expect(
+    page.locator('[data-claim-sheet-state="ready"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(reloadPopupOpened).toBe(false);
+  expect(f.intents()).toBe(1);
+
+  f.verify();
+  await expect(
+    page.getByText("Awaiting payment. Payments are processed daily.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(f.claims()).toBe(2);
+  expect(pageErrors).toEqual([]);
+});

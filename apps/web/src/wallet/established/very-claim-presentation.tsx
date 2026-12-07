@@ -16,6 +16,10 @@ import {
   Type,
 } from "../../design-system.ts";
 
+export function isNativeVerifierScheme(url: string): boolean {
+  return url.startsWith("veros:");
+}
+
 export function safeVerifierLaunchUrl(
   raw: string | null | undefined,
 ): string | null {
@@ -185,20 +189,25 @@ export function VeryClaimPresentation(props: {
                 </div>
               </Show>
               <Show when={safeLaunchUrl()}>
-                {(href) => (
-                  <a
-                    href={href()}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => props.onOpenVerifier?.()}
-                    class={cn(
-                      buttonVariants(),
-                      "inline-flex h-11 w-full items-center justify-center",
-                    )}
-                  >
-                    Open Very
-                  </a>
-                )}
+                {(href) => {
+                  const native = () => isNativeVerifierScheme(href());
+                  return (
+                    <a
+                      href={href()}
+                      target={native() ? undefined : "_blank"}
+                      rel={native() ? undefined : "noopener noreferrer"}
+                      onClick={() => {
+                        if (!native()) props.onOpenVerifier?.();
+                      }}
+                      class={cn(
+                        buttonVariants(),
+                        "inline-flex h-11 w-full items-center justify-center",
+                      )}
+                    >
+                      Open Very
+                    </a>
+                  );
+                }}
               </Show>
             </div>
           </Show>

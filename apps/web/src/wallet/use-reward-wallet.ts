@@ -15,7 +15,10 @@ import {
 } from "./private-reward-scope.ts";
 import { rewardSummary } from "./reward-status.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
-import { safeVerifierLaunchUrl } from "./established/very-claim-presentation.tsx";
+import {
+  isNativeVerifierScheme,
+  safeVerifierLaunchUrl,
+} from "./established/very-claim-presentation.tsx";
 import type {
   RewardCredit,
   RewardWalletView,
@@ -270,11 +273,24 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
+  function launchNativeVerifierUri(uri: string) {
+    if (typeof document === "undefined" || !document.body) return;
+    const link = document.createElement("a");
+    link.href = uri;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+    }
+  }
   async function verify(
     creditId: string,
-    options?: { handoffWindow?: Window | null },
+    options?: { handoffWindow?: Window | null; userInitiated?: boolean },
   ) {
     const handoffWindow = options?.handoffWindow ?? null;
+    const userInitiated = options?.userInitiated === true;
     let handedOff = false;
     if (!active()) {
       closePopup(handoffWindow);
@@ -312,23 +328,29 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           const next = existing ? await data.poll(existing) : await data.intent();
           if (!currentVerification(serial)) return;
           const safeUrl = safeVerifierLaunchUrl(next.launch_url);
-          if (
-            next.state === "pending" &&
-            safeUrl &&
-            handoffWindow &&
-            !handoffWindow.closed
-          ) {
-            try {
-              handoffWindow.opener = null;
-            } catch {
-              // Ignore read-only opener restrictions.
-            }
-            try {
-              handoffWindow.location.replace(safeUrl);
-              handedOff = true;
-              if (pendingPopup === handoffWindow) pendingPopup = null;
-              setVerifierOpened(true);
-            } catch {
+          if (next.state === "pending" && safeUrl) {
+            if (isNativeVerifierScheme(safeUrl)) {
+              // Never leave an empty about:blank tab open for custom URI schemes
+              // when an ordinary browser has no registered native handler.
+              closePopup(handoffWindow);
+              if (userInitiated) launchNativeVerifierUri(safeUrl);
+              setVerifierOpened(false);
+            } else if (handoffWindow && !handoffWindow.closed) {
+              try {
+                handoffWindow.opener = null;
+              } catch {
+                // Ignore read-only opener restrictions.
+              }
+              try {
+                handoffWindow.location.replace(safeUrl);
+                handedOff = true;
+                if (pendingPopup === handoffWindow) pendingPopup = null;
+                setVerifierOpened(true);
+              } catch {
+                closePopup(handoffWindow);
+                setVerifierOpened(false);
+              }
+            } else {
               closePopup(handoffWindow);
               setVerifierOpened(false);
             }
@@ -441,7 +463,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       } catch {
         popup = null;
       }
-      void run(() => verify(creditId, { handoffWindow: popup }));
+      void run(() =>
+        verify(creditId, { handoffWindow: popup, userInitiated: true }),
+      );
     },
     openClaimPrompt(creditId: string) {
       if (!active()) return;

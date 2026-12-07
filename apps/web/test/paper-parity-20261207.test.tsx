@@ -655,6 +655,125 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     expect(host.textContent).not.toContain("Verifier unreachable");
   });
 
+  test("native veros://verify handoff closes blank popup, keeps QR/link in wallet without target=_blank, and never auto-launches on reload", async () => {
+    window.history.replaceState(null, "", "/wallet");
+    const verosUrl = "veros://verify?sessionId=fixture-native&action=verify";
+    const popup = {
+      closed: false,
+      opener: window as Window | null,
+      location: { replace: vi.fn() },
+      close: vi.fn(() => {
+        popup.closed = true;
+      }),
+    };
+    const openSpy = vi
+      .spyOn(window, "open")
+      .mockReturnValue(popup as unknown as Window);
+    const clickedUris: string[] = [];
+    const interceptVeros = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest?.("a");
+      if (anchor?.getAttribute("href")?.startsWith("veros:")) {
+        event.preventDefault();
+        clickedUris.push(anchor.getAttribute("href")!);
+      }
+    };
+    document.addEventListener("click", interceptVeros, true);
+    try {
+      const baseData = createWalletStoryData("verify-claim");
+      const nativeData = {
+        ...baseData,
+        intent: async () => ({
+          ...(await baseData.intent()),
+          launch_url: verosUrl,
+        }),
+        poll: async (id: string) => ({
+          ...(await baseData.poll(id)),
+          launch_url: verosUrl,
+        }),
+      };
+      const host = mount(() => (
+        <LiveRewardWallet
+          csrf="csrf-wallet-veros"
+          onExit={() => {}}
+          data={nativeData}
+        />
+      ));
+
+      await vi.waitFor(() => {
+        expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+      });
+
+      const claimBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Claim",
+      );
+      claimBtn!.click();
+
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[role="dialog"] [data-claim-sheet-state="prompt"]'),
+        ).not.toBeNull();
+      });
+
+      const scanBtn = Array.from(
+        document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+      ).find((b) => b.textContent?.trim() === "Scan palm");
+      scanBtn!.click();
+
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector(
+            '[role="dialog"] [data-route-path="/verify/very"][data-claim-sheet-state="ready"]',
+          ),
+        ).not.toBeNull();
+      });
+
+      // Reserved blank popup must be closed (never left on about:blank); native URI requested in-place once.
+      expect(popup.close).toHaveBeenCalledTimes(1);
+      expect(popup.location.replace).not.toHaveBeenCalled();
+      expect(clickedUris).toEqual([verosUrl]);
+
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(dialog.textContent).toContain(
+        "Open Very to scan your palm, or scan the QR code below.",
+      );
+      expect(
+        dialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
+      ).not.toBeNull();
+      const openLink = dialog.querySelector<HTMLAnchorElement>('a[href^="veros://verify"]');
+      expect(openLink?.getAttribute("href")).toBe(verosUrl);
+      expect(openLink?.getAttribute("target")).toBeNull();
+
+      // Reload on /verify/very?...&intent=... must NEVER auto-launch veros:// or open a popup.
+      openSpy.mockClear();
+      clickedUris.length = 0;
+      while (disposers.length) disposers.pop()!();
+      window.history.replaceState(
+        null,
+        "",
+        "/verify/very?purpose=reward_claim&return_to=%2Fwallet%3Fclaim%3Dcredit-story-1&intent=intent-story-verify-1",
+      );
+      mount(() => (
+        <LiveRewardWallet
+          csrf="csrf-wallet-veros-reload"
+          onExit={() => {}}
+          data={nativeData}
+        />
+      ));
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector(
+            '[role="dialog"] [data-route-path="/verify/very"][data-claim-sheet-state="ready"]',
+          ),
+        ).not.toBeNull();
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(clickedUris).toEqual([]);
+    } finally {
+      document.removeEventListener("click", interceptVeros, true);
+    }
+  });
+
   test("WalletSponsoredSendSheet uses community-neutral copy while keeping test USDm identity", async () => {
     const view = {
       accountId: "11111111-1111-4111-8111-111111111111",
