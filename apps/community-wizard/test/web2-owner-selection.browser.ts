@@ -170,6 +170,131 @@ test("fresh-install publishing owner defaults to connected wallet and preserves 
   } finally {
     await ctx2.close();
     await fNominee.close();
+  }
+
+  // 3. Delayed publishing-prepare freezes the owner field immediately on submit
+  //    and displays the server-retained Owner row before/while signing runs.
+  const fDelayed = await hostedWizardFixture({
+    publishing: true,
+    signingOrigin: "https://signing.fixture.example",
+    scriptedInstallation: true,
+  });
+  const ctx3 = await browser.newContext();
+  const page3 = await ctx3.newPage();
+  const delayedNominee = "0x222222222222222222222222222222222222cafe";
+  let releasePrepare!: () => void;
+  const prepareHeld = new Promise<void>((resolve) => {
+    releasePrepare = resolve;
+  });
+  let prepareArrived!: () => void;
+  const waitPrepareArrived = new Promise<void>((resolve) => {
+    prepareArrived = resolve;
+  });
+  let releaseSign!: () => void;
+  const signHeld = new Promise<void>((resolve) => {
+    releaseSign = resolve;
+  });
+  let signArrived!: () => void;
+  const waitSignArrived = new Promise<void>((resolve) => {
+    signArrived = resolve;
+  });
+  try {
+    await ctx3.addCookies([{ name: "wizard_fixture", value: "paired", url: fDelayed.origin }]);
+    const penpal = await readFile(new URL(import.meta.resolve("penpal")), "utf8");
+    await ctx3.exposeBinding("wizardFixtureAccount", () => ({
+      status: "connected",
+      network: "testnet",
+      address: fDelayed.prepareInput.controller,
+    }));
+    await ctx3.exposeBinding("wizardFixtureSign", async (_, typed: unknown) => {
+      signArrived();
+      await signHeld;
+      const signature = await fDelayed.sign(typed);
+      return { status: "success", signature };
+    });
+    const signingOrigin = "https://signing.fixture.example";
+    await ctx3.route(signingOrigin + "/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      const file = path === "/operator-signing" ? "moss-signing.html" : path.slice(1);
+      if (!/^(moss-signing\.html|assets\/[a-zA-Z0-9_.-]+)$/.test(file)) return route.fulfill({ status: 404 });
+      await route.fulfill({
+        contentType: file.endsWith(".html") ? "text/html" : file.endsWith(".css") ? "text/css" : "text/javascript",
+        headers: {
+          "referrer-policy": "strict-origin",
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+        },
+        body: await readFile("apps/community-wizard/dist/" + file),
+      });
+    });
+    await ctx3.route("https://account.megaeth.com/**", async (route) => {
+      if (new URL(route.request().url()).pathname === "/fixture-penpal.mjs") {
+        await route.fulfill({ contentType: "text/javascript", body: penpal });
+        return;
+      }
+      await route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><script type="module">
+          import {connect,WindowMessenger} from "/fixture-penpal.mjs";
+          const account={status:"connected",network:"testnet",address:${JSON.stringify(fDelayed.prepareInput.controller)}};
+          const connection=connect({messenger:new WindowMessenger({remoteWindow:parent,allowedOrigins:[${JSON.stringify(signingOrigin)}]}),methods:{
+            status:()=>window.wizardFixtureAccount(),connect:async()=>window.wizardFixtureAccount(),
+            signData:async({data})=>window.wizardFixtureSign(data)
+          }});
+          const remote=await connection.promise; await remote.ready();
+        </script>`,
+      });
+    });
+
+    let view = await fDelayed.prepare();
+    view = await fDelayed.send("authorize", { signature: await fDelayed.sign(view.challenge!) });
+    await fDelayed.install();
+    await fDelayed.mine();
+    await fDelayed.send("reconcile", {});
+
+    await page3.route(
+      "**/api/web2/publishing-prepare",
+      async (route) => {
+        const response = await route.fetch();
+        prepareArrived();
+        await prepareHeld;
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+
+    const heading3 = (name: string) => page3.getByRole("heading", { level: 1, name, exact: true });
+    await page3.goto(fDelayed.origin + "/?setup=linux-web2");
+    await expect(heading3("Turn on publishing")).toBeVisible({ timeout: 15000 });
+    const ownerInput3 = page3.getByLabel("Publishing owner wallet");
+    await ownerInput3.fill(delayedNominee);
+
+    const popupPromise = page3.waitForEvent("popup");
+    await page3.getByRole("button", { name: "Approve", exact: true }).click();
+    await waitPrepareArrived;
+
+    // While publishing-prepare is in flight (server already retained delayedNominee),
+    // the owner field is frozen/disabled and cannot be edited.
+    await expect(ownerInput3).toBeDisabled();
+    await expect(ownerInput3).toHaveValue(delayedNominee);
+    expect((await fDelayed.state()).publishing?.authorization.ownerWallet.toLowerCase()).toBe(delayedNominee);
+
+    // Release publishing-prepare: before signing finishes, the editable input is
+    // replaced by the read-only server-retained Owner row.
+    releasePrepare();
+    const popup = await popupPromise;
+    await waitSignArrived;
+    await expect(page3.getByLabel("Publishing owner wallet")).toHaveCount(0);
+    await expect(page3.getByText("Owner", { exact: true })).toBeVisible();
+    await expect(page3.getByText(delayedNominee, { exact: true })).toBeVisible();
+
+    releaseSign();
+    if (!popup.isClosed()) await popup.waitForEvent("close");
+    await expect(heading3("Your community is live")).toBeVisible({ timeout: 15000 });
+    expect((await fDelayed.state()).publishing?.authorization.ownerWallet.toLowerCase()).toBe(delayedNominee);
+  } finally {
+    await ctx3.close();
+    await fDelayed.close();
     process.chdir(previous);
   }
 });

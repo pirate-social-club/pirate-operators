@@ -314,6 +314,7 @@ export interface ApprovalPageProps {
     value: string;
     onInput?: (value: string) => void;
     error?: string;
+    disabled?: boolean;
   };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
@@ -340,6 +341,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
       <Show when={props.ownerField}>
         {(field) => (
           <SetupField
+            disabled={field().disabled || props.approving}
             error={field().error}
             label="Publishing owner wallet"
             note={field().error ? undefined : "Defaults to your connected wallet."}

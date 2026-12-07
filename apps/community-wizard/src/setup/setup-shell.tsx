@@ -347,12 +347,14 @@ export interface SetupFieldProps {
   inputmode?: string;
   autocomplete?: string;
   placeholder?: string;
+  disabled?: boolean;
 }
 
 export function SetupField(props: SetupFieldProps) {
   return (
     <TextField
       class="gap-2"
+      disabled={props.disabled}
       onChange={(value: string) => props.onInput?.(value)}
       required={!props.optional}
       validationState={props.error ? "invalid" : "valid"}
@@ -369,6 +371,7 @@ export function SetupField(props: SetupFieldProps) {
       <TextFieldInput
         autocomplete={props.autocomplete ?? "off"}
         class="px-3 data-[invalid]:border-destructive"
+        disabled={props.disabled}
         inputmode={props.inputmode}
         placeholder={props.placeholder}
         spellcheck={false}

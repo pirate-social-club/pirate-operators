@@ -885,6 +885,9 @@ export function Web2Wizard() {
           const prepared = await send("publishing-prepare", { ownerWallet: chosen, rolesReviewed: true });
           clearStoredOwner(communityId);
           setOwnerDraft(null);
+          // Immediately surface the server-retained Owner row before opening the
+          // signing window so the visible approval always matches what is signed.
+          setSnapshot(prepared);
           const pub = prepared.view.publishing!;
           const sig = await sign(pub.typedData, pub.requestDigest);
           return api.send(
@@ -1193,8 +1196,10 @@ export function Web2Wizard() {
                           ownerDraft() ??
                           readStoredOwner(view()!.selection!.communityId) ??
                           view()!.selection!.controller,
+                        disabled: busy() || Boolean(view()?.busy),
                         error: ownerError(),
                         onInput: (value) => {
+                          if (busy() || view()?.busy) return;
                           setOwnerDraft(value);
                           setOwnerError(undefined);
                           const cid = view()?.selection?.communityId;
