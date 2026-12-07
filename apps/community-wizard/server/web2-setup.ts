@@ -846,8 +846,13 @@ export async function createWeb2Setup(
               journal.phase = "running";
             } else if (journal.pending) journal.phase = "unknown";
           } else {
-            uncertainInstall = journal.pending === "install" &&
-              (observation.state === "unavailable" || observation.state === "starting");
+            // Any non-running host observation (prepared, starting, unavailable)
+            // leaves an unconfirmed install pending so reloading or another
+            // paired client cannot silently re-send apply without Try again.
+            // Once the host reports running, direct callers keep their
+            // established settlement and inline redeem behavior.
+            uncertainInstall =
+              journal.pending === "install" && observation.state !== "running";
             journal.phase = uncertainInstall ? "unknown" :
               observation.state === "running" ? "running" : "pending";
             if (

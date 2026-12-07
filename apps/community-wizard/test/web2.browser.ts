@@ -250,6 +250,12 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     };
     await page.reload();
     await notConfirmed();
+    // A legacy paired client reading installation-status while the host still
+    // reports prepared must not clear installationUnconfirmed or cause reload
+    // to re-send install before explicit Try again.
+    const legacyStatus = await f.send("installation-status", {});
+    expect(legacyStatus.observation?.state).toBe("prepared");
+    expect(legacyStatus.installationUnconfirmed).toBe(true);
     await page.reload();
     await notConfirmed();
     await page.getByRole("button", { name: "Try again", exact: true }).click();

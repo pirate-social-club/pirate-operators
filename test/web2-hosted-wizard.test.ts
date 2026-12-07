@@ -102,10 +102,17 @@ test("installation-observe only observes: an unknown apply stays distinct from a
     assert.equal(f.applies(), 1);
     view = await f.state();
     assert.equal(view.installationUnconfirmed, true);
-    // The host shows the plan prepared; that does not settle the prior apply.
+    // The host shows the plan prepared; neither installation-observe nor the
+    // legacy installation-status action settles the prior unknown apply.
     view = await f.send("installation-observe", {});
     assert.equal(view.observation?.state, "prepared");
     assert.equal(view.installationUnconfirmed, true);
+    view = await f.send("installation-status", {});
+    assert.equal(view.observation?.state, "prepared");
+    assert.equal(view.phase, "unknown");
+    assert.equal(view.installationUnconfirmed, true);
+    assert.equal(f.applies(), 1);
+    assert.equal(f.redeemDeliveries(), 0);
     await f.restart();
     assert.equal((await f.state()).installationUnconfirmed, true);
     const refused = await f.post("reconcile", {});
