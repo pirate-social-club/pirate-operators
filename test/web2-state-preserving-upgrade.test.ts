@@ -4686,6 +4686,7 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
         keyAgent: { socket: keySocket, web2SigningDirectory: dirs.web2Signing },
         rpcTransportUrl: hosted.proxyUrl,
         policy: policyDocument(hosted.policy),
+        allowHeadlessWithoutServiceBoot: true,
         readback: { expectedPostId: postId, timeoutMs: 40_000 },
       } satisfies Web2UpgradeOperationConfiguration,
       null,
