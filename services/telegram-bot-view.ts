@@ -46,6 +46,8 @@ export class TelegramBotViews {
   readonly linked: TelegramLinkedStudyPort;
   readonly origin: string;
   readonly presentation: TelegramPresentationPort;
+  readonly linkingAvailable: boolean;
+  readonly combineVoicePrompt: boolean;
   constructor(options: {
     linking: TelegramLinking;
     study: TelegramStudyService;
@@ -53,6 +55,8 @@ export class TelegramBotViews {
     linked: TelegramLinkedStudyPort;
     origin: string;
     presentation?: TelegramPresentationPort;
+    linkingAvailable?: boolean;
+    combineVoicePrompt?: boolean;
   }) {
     this.linking = options.linking;
     this.study = options.study;
@@ -60,6 +64,8 @@ export class TelegramBotViews {
     this.linked = options.linked;
     this.origin = httpsOrigin(options.origin);
     this.presentation = options.presentation ?? nativeTelegramPresentation;
+    this.linkingAvailable = options.linkingAvailable ?? true;
+    this.combineVoicePrompt = options.combineVoicePrompt ?? false;
   }
   button(
     actor: ChatActor,
@@ -127,7 +133,7 @@ export class TelegramBotViews {
     );
     const songs = sorted.slice(page * 12, page * 12 + 12),
       buttons = [
-        [await this.accountButton(actor)],
+        ...(this.linkingAvailable ? [[await this.accountButton(actor)]] : []),
         ...songs.map((song) => [
           this.button(actor, song.title.slice(0, 100), {
             kind: "song",
@@ -165,6 +171,19 @@ export class TelegramBotViews {
     const audio = await this.catalog
       .referenceAudio(view.prompt.line)
       .catch(() => null);
+    if (audio && this.combineVoicePrompt) {
+      const caption = `Say it back:\n${view.prompt.line.text}`;
+      if (caption.length <= 1024)
+        return [
+          {
+            kind: "voice" as const,
+            audio,
+            caption,
+            forceReply: true,
+            promptKey: view.prompt.key,
+          },
+        ];
+    }
     return [
       this.presentation.prompt(view),
       ...(audio
@@ -200,14 +219,27 @@ export class TelegramBotViews {
   }
   async outcome(job: TelegramStudyWork): Promise<TelegramNativeMessage[]> {
     const view = job.resultView!;
-    if (!job.grade)
+    if (!job.grade) {
+      if (job.failure === "speech_capacity_unavailable")
+        return [
+          {
+            kind: "text",
+            text: "The daily speech practice limit is reached. Try again tomorrow.",
+          },
+        ];
       return [
         {
           kind: "text",
-          text: "Speech is unavailable. Your progress is saved. Try this line again.",
+          text:
+            job.failure === "telegram_grade_unconfirmed"
+              ? "I couldn’t confirm that grade. Please record the line again."
+              : this.linkingAvailable
+                ? "Speech is unavailable. Your progress is saved. Try this line again."
+                : "The grading service is unavailable. Try again.",
         },
         ...(await this.prompt(view)),
       ];
+    }
     if (
       (job.grade as typeof job.grade & { rerecordReason?: string })
         .rerecordReason
@@ -219,7 +251,11 @@ export class TelegramBotViews {
         },
         ...(await this.prompt(view)),
       ];
-    const messages = [this.presentation.verdict(job.grade.correct)];
+    const messages = [
+      !job.grade.correct && !this.linkingAvailable
+        ? ({ kind: "text", text: "Incorrect. Try again." } as const)
+        : this.presentation.verdict(job.grade.correct),
+    ];
     if (view.status === "active")
       return [...messages, ...(await this.prompt(view))];
     let facts: {
@@ -234,7 +270,7 @@ export class TelegramBotViews {
         .catch(() => ({ streak: null, participation: "unavailable" as const }));
     }
     const buttons =
-      view.mode === "trial"
+      view.mode === "trial" && this.linkingAvailable
         ? [[await this.accountButton(job.actor)]]
         : [[this.button(job.actor, "Songs", { kind: "songs", page: 0 })]];
     return [...messages, this.presentation.result(view, facts, buttons)];

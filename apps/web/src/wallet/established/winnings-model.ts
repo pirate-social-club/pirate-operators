@@ -26,7 +26,7 @@ export function winningViews(
 ): readonly WinningView[] {
   return credits.flatMap((credit): WinningView[] => {
     const claim = credit.claim;
-    if (claim === null) return [];
+    if (claim === null || claim.status === "expired") return [];
     const amount = `${formatUnits(BigInt(credit.amount_atomic), credit.token_decimals)} test USDm`;
     const base = {
       creditId: credit.credit_id,
@@ -109,6 +109,7 @@ export function claimStep(outcome: RewardClaimOutcome): ClaimStep {
     // scan cannot fix it, so never send the user back round the scan.
     case "subject_conflict":
       return { kind: "held" };
+    case "expired":
     default:
       return { kind: "unavailable" };
   }

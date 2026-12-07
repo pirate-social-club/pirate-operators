@@ -1,3 +1,26 @@
+import {
+  makeStudySpeechServiceTranscriber,
+  makeStudyTranscriber,
+  StudySpeechError,
+} from "../packages/study/speech-transcriber.ts";
+import {
+  TelegramError,
+  telegramCheck,
+  telegramId,
+} from "../packages/telegram/contracts.ts";
+import {
+  publicReferenceAudioResource,
+  telegramReferenceAudioPort,
+} from "./public-reference-audio.ts";
+import { CommunitySpeechAdmission } from "./study-speech-admission.ts";
+import { telegramApi } from "./telegram-api.ts";
+import { telegramPublishedCatalog } from "./telegram-catalog.ts";
+import {
+  selectedTelegramStudyPost,
+  telegramSelectedPostCatalog,
+  verifiedTelegramReferenceAudio,
+} from "./telegram-selected-post-catalog.ts";
+import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
@@ -50,7 +73,13 @@ import {
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
-import { communityPrivatePractice, requirePrivateKaraoke, requirePrivateStudy } from "./community-private-practice.ts";
+import {
+  communityPrivatePractice,
+  requirePrivateKaraoke,
+  requirePrivateRewards,
+  requirePrivateStudy,
+} from "./community-private-practice.ts";
+import { web2SimulatedSongRewardSources } from "./web2-song-rewards.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
@@ -198,6 +227,9 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
   COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
+  WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
+  WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL?: string;
+  WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
   REWARDS_RESULT_SUCCESSORS_JSON?: string;
@@ -220,6 +252,19 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
+  TELEGRAM_SIGNUP_FREE?: DurableObjectNamespace;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_BOT_ID?: string;
+  TELEGRAM_BOT_GENERATION?: string;
+  /** Optional HTTPS API origin override for offline simulated Telegram transport. */
+  TELEGRAM_API_ORIGIN?: string;
+  /** Optional HTTPS speech endpoint override for offline simulated transcriber. */
+  TELEGRAM_SPEECH_ENDPOINT?: string;
+  /** Optional pinned single-post study catalog JSON (pirate.telegram-public-study-post/1). */
+  TELEGRAM_SELECTED_POST_JSON?: string;
+  /** Optional pinned reference-audio selection JSON (pirate.telegram-reference-audio-selection/1). */
+  TELEGRAM_REFERENCE_AUDIO_JSON?: string;
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
@@ -840,11 +885,19 @@ async function communityFetchBusiness(
       !!env.SPEECH_ADMISSION_CONFIG &&
       !!env.SPEECH_BUDGET &&
       privateKaraokePath(url.pathname);
+    const privateRewardsRoute =
+      web2 &&
+      !!privatePractice?.activities.rewards &&
+      !!env.REWARDS_PROFILE_JSON &&
+      ["/api/rewards", "/api/operator/rewards"].some(
+        (prefix) =>
+          url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
+      );
     insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname) ||
       danceProduction, "feature_unavailable", 404);
     // Explicit selection cannot route unfinished private Karaoke/Dance into
     // their historical public handlers when no private runtime is installed.
-    if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && privatePracticeAllows(privatePractice,url.pathname) &&
+    if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && !privateRewardsRoute && privatePracticeAllows(privatePractice,url.pathname) &&
       !["/api/study","/study","/api/public/study/results"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
     const policy = !web2 && learningPolicyPage(
@@ -988,9 +1041,13 @@ async function communityFetchBusiness(
       url.pathname.startsWith("/api/rewards/") ||
       url.pathname.startsWith("/api/operator/rewards")
     ) {
-      insist(env.REWARDS_PROFILE_JSON, "rewards_not_configured", 503);
-      const profile = rewardProfile(env.REWARDS_PROFILE_JSON);
-      const config = await configuration();
+      const profile = web2
+        ? requirePrivateRewards(env, privatePractice)
+        : (() => {
+            insist(env.REWARDS_PROFILE_JSON, "rewards_not_configured", 503);
+            return rewardProfile(env.REWARDS_PROFILE_JSON);
+          })();
+      const config = await configuration(web2);
       const danceRaw = env.DANCE_REWARD_SOURCE_JSON;
       const danceHash = env.DANCE_REWARD_SOURCE_SELECTION_HASH;
       insist(
@@ -1018,8 +1075,28 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
+      const web2SimulatedSources =
+        web2 &&
+        profile.mode === "simulated" &&
+        privatePractice?.activities.karaoke &&
+        env.KARAOKE_OPERATOR_ADDRESS &&
+        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined
+          ? web2SimulatedSongRewardSources({
+              db: env.DB,
+              config,
+              profile,
+              operatorAddress: env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address,
+              signatureChainId: Number(
+                env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                  env.KARAOKE_PAYMENT_CHAIN_ID ??
+                  config.chainId,
+              ),
+              prizeUsdcAtomic: env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC,
+            })
+          : undefined;
       const sources =
         ports.rewards?.sources ??
+        web2SimulatedSources ??
         (profile.mode === "live-testnet" && env.REWARDS_RESULT_SOURCE_JSON
           ? liveRewardSources({
               db: env.DB,
@@ -1033,32 +1110,84 @@ async function communityFetchBusiness(
               categorical,
             })
           : undefined);
+      const simulatedVeryEndpoints =
+        web2 &&
+        profile.mode === "simulated" &&
+        (env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL !== undefined ||
+          env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL !== undefined)
+          ? (() => {
+              insist(
+                typeof env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === "string" &&
+                  typeof env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === "string",
+                "web2_simulated_very_endpoints_invalid",
+                503,
+              );
+              const checkLocal = (raw: string) => {
+                const parsed = new URL(raw);
+                insist(
+                  parsed.protocol === "https:" &&
+                    (parsed.hostname === "127.0.0.1" ||
+                      parsed.hostname === "localhost" ||
+                      parsed.hostname.endsWith(".example") ||
+                      parsed.hostname.endsWith(".test")),
+                  "web2_simulated_very_endpoints_invalid",
+                  503,
+                );
+                return raw;
+              };
+              return {
+                bridge: checkLocal(env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL),
+                verifier: checkLocal(
+                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL,
+                ),
+              };
+            })()
+          : undefined;
+      const verification =
+        ports.rewards?.verification ??
+        (web2 && profile.mode === "simulated"
+          ? simulatedVeryEndpoints
+            ? rewardVeryProvider(fetch, simulatedVeryEndpoints)
+            : {
+                assertConfigured() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
+                async open() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
+                async subject() {
+                  insist(false, "web2_simulated_very_endpoints_required", 503);
+                },
+              }
+          : rewardVeryProvider(fetch));
       const result = await rewardsCommunityApi(
         request,
         {
           db: env.DB,
           profile,
           chain: ports.rewards?.chain ?? rewardChain(),
-          verification: ports.rewards?.verification ?? rewardVeryProvider(),
+          verification,
           sources,
           now: ports.now,
           confirmedCutoffTimestamp:
             ports.rewards?.confirmedCutoffTimestamp ??
-            (ports.rewards
-              ? undefined
-              : () =>
-                  confirmedRewardTimestamp(
-                    {
-                      chainId: () => publicReads.client.getChainId(),
-                      safeTimestampSeconds: async () =>
-                        (
-                          await publicReads.client.getBlock({
-                            blockTag: "safe",
-                          })
-                        ).timestamp,
-                    },
-                    profile.chainId,
-                  )),
+            (web2 && profile.mode === "simulated"
+              ? () => Promise.resolve((ports.now ?? Date.now)())
+              : ports.rewards
+                ? undefined
+                : () =>
+                    confirmedRewardTimestamp(
+                      {
+                        chainId: () => publicReads.client.getChainId(),
+                        safeTimestampSeconds: async () =>
+                          (
+                            await publicReads.client.getBlock({
+                              blockTag: "safe",
+                            })
+                          ).timestamp,
+                      },
+                      profile.chainId,
+                    )),
           songs:
             ports.rewards?.songs ??
             (async () =>
@@ -1067,7 +1196,7 @@ async function communityFetchBusiness(
                   title: song.manifest.title,
                   postId: song.manifest.postId,
                   songKey: songKeyOf({
-                    chainId: 6343,
+                    chainId: config.chainId,
                     posts: config.postsContract,
                     communityId: config.communityId,
                     postId: bytes32(song.manifest.postId),
@@ -1477,6 +1606,11 @@ async function communityFetchBusiness(
         try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
         catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
       }
+      let privateRewards=false;
+      if(web2 && privatePractice?.activities.rewards) {
+        try { requirePrivateRewards(env,privatePractice); privateRewards=true; }
+        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
+      }
       let publicVideo = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
       if (
@@ -1518,7 +1652,7 @@ async function communityFetchBusiness(
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
-        ...(!web2 && env.REWARDS_PROFILE_JSON ? { rewards: true } : {}),
+        ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
@@ -1631,6 +1765,20 @@ async function communityFetchBusiness(
       };
       return reply(feed);
     }
+    if (url.pathname === "/api/telegram/webhook" && !url.search) {
+      insist(env.TELEGRAM_SIGNUP_FREE, "not_found", 404);
+      return env.TELEGRAM_SIGNUP_FREE.getByName(config.communityId).fetch(
+        request,
+      );
+    }
+    const referenceAudio = await publicReferenceAudioResource(
+      request,
+      env.MEDIA,
+      env.DB,
+      config,
+      publicReads,
+    );
+    if (referenceAudio) return referenceAudio;
     const publicResource = await publicSongResource(
       request,
       env.DB,
@@ -2206,3 +2354,174 @@ export default {
     await communityScheduled(env);
   },
 } satisfies ExportedHandler<CommunityEnv, CommunityQueueJob>;
+
+/** Per-community SQLite Durable Object owning the signup-free Telegram journal,
+ * speech admission budget, and alarm scheduler. Deliberately absent unless the
+ * deployment binds TELEGRAM_SIGNUP_FREE. */
+export class TelegramSignupFreeStateImplementation {
+  #composition?: Promise<ReturnType<typeof telegramSignupFreeMount>>;
+  private readonly ctx: DurableObjectState;
+  private readonly env: CommunityEnv;
+  constructor(ctx: DurableObjectState, env: CommunityEnv) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  private compose() {
+    return (this.#composition ??= (async () => {
+      const env = this.env,
+        ports = dependencies(env),
+        config = await ports.configuration(),
+        deployment = ports.deployment ?? deploymentProfile(env),
+        origin = deployment.origin,
+        botToken = (env.TELEGRAM_BOT_TOKEN ?? "").replace(/\r?\n$/, ""),
+        webhookSecret = (env.TELEGRAM_WEBHOOK_SECRET ?? "").replace(/\r?\n$/, ""),
+        rawBotId = env.TELEGRAM_BOT_ID ?? "",
+        rawGeneration = env.TELEGRAM_BOT_GENERATION ?? "",
+        generation = Number(rawGeneration);
+      telegramCheck(
+        typeof botToken === "string" &&
+          botToken.length > 0 &&
+          typeof webhookSecret === "string" &&
+          /^[A-Za-z0-9_-]{32,256}$/.test(webhookSecret) &&
+          String(generation) === rawGeneration &&
+          Number.isSafeInteger(generation) &&
+          generation > 0,
+        "telegram_signup_free_configuration_invalid",
+        503,
+      );
+      const botId = telegramId(rawBotId),
+        registration = {
+          communityId: config.communityId,
+          botId,
+          generation,
+          enabled: true,
+        },
+        publicReads = ports.publicReads ?? {
+          client: megaethReadClient(),
+          profile: publicPostsProfile(deployment),
+        },
+        selfFetch: typeof fetch = (input, init) =>
+          communityFetch(new Request(input, init), env, ports),
+        api = telegramApi(
+          {
+            botId,
+            botToken,
+            communityOrigin: origin,
+            scope: registration,
+            ...(env.TELEGRAM_API_ORIGIN
+              ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
+              : {}),
+            publicAudioTransport: selfFetch,
+          },
+          fetch,
+        ),
+        keyGeneration = "telegram-signup-free-v1",
+        now = ports.now ?? Date.now,
+        admission = new CommunitySpeechAdmission(
+          this.ctx.storage,
+          {
+            communityId: config.communityId,
+            keyGeneration,
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          now,
+        );
+      let catalog;
+      if (env.TELEGRAM_SELECTED_POST_JSON) {
+        const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
+          selection = selectedTelegramStudyPost(selected);
+        telegramCheck(
+          selection.communityId === config.communityId &&
+            selection.origin === origin,
+          "telegram_wrong_community",
+          503,
+        );
+        const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
+          ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
+          : undefined;
+        catalog = telegramSelectedPostCatalog({
+          selection: selected,
+          scope: registration,
+          readSite: selfFetch,
+          readIpfs: publicReads.transport,
+          referenceAudio: rawReference
+            ? verifiedTelegramReferenceAudio(
+                rawReference,
+                selection,
+                telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+              )
+            : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+        });
+      } else {
+        catalog = telegramPublishedCatalog({
+          db: env.DB,
+          config,
+          reads: publicReads,
+          origin,
+          now,
+          publicOffers: async () => ({ state: "unavailable" }),
+          nextDrawAt: async () => null,
+          songProgress: async () => {
+            throw new Error("linked_song_progress_unavailable");
+          },
+          referenceAudio: telegramReferenceAudioPort({
+            bucket: env.MEDIA,
+            origin,
+          }),
+        });
+      }
+      return telegramSignupFreeMount({
+        storage: this.ctx.storage,
+        registration,
+        origin,
+        webhookOrigin: origin,
+        webhookSecret,
+        catalog,
+        speech: {
+          admission,
+          keyGeneration,
+          transcriber: env.COMMUNITY_SPEECH_SERVICE
+            ? makeStudySpeechServiceTranscriber(
+                env.COMMUNITY_SPEECH_SERVICE,
+                20_000,
+              )
+            : makeStudyTranscriber(
+                (env.ALIGNMENT_ELEVENLABS_API_KEY ?? "").replace(/\r?\n$/, ""),
+                fetch,
+                20_000,
+                env.TELEGRAM_SPEECH_ENDPOINT || undefined,
+              ),
+        },
+        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+        files: api,
+        delivery: api,
+        now,
+      });
+    })().catch((error) => {
+      this.#composition = undefined;
+      throw error;
+    }));
+  }
+  async fetch(request: Request) {
+    try {
+      return await (await this.compose()).fetch(request);
+    } catch (error) {
+      if (error instanceof TelegramError)
+        return Response.json(
+          { error: error.code },
+          { status: error.status, headers: { "cache-control": "no-store" } },
+        );
+      if (error instanceof StudySpeechError)
+        return Response.json(
+          { error: error.code },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        );
+      throw error;
+    }
+  }
+  async alarm() {
+    await (await this.compose()).alarm();
+  }
+}

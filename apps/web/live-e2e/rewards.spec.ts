@@ -19,9 +19,11 @@ async function fixture(
     paid = false,
     accepted = false,
     intents = 0,
+    polls = 0,
     claims = 0,
     prepared = uncertain,
-    cancelled = false;
+    cancelled = false,
+    delayNextVerifiedCreditsMs = 0;
   let rehearsalAttached = false,
     rehearsalClosed = false,
     rehearsalSettled = false;
@@ -162,13 +164,19 @@ async function fixture(
           },
         ],
       });
-    if (path === "/api/rewards/credits")
+    if (path === "/api/rewards/credits") {
+      if (verified && delayNextVerifiedCreditsMs > 0) {
+        const delay = delayNextVerifiedCreditsMs;
+        delayNextVerifiedCreditsMs = 0;
+        await new Promise((r) => setTimeout(r, delay));
+      }
       return json({
         object: "reward_credit_list",
         accountId: "11111111-1111-4111-8111-111111111111",
         items: [credit()],
         next_cursor: null,
       });
+    }
     if (path === "/api/rewards/credits/credit_0001/claim") {
       claims++;
       if (verified) accepted = true;
@@ -186,13 +194,15 @@ async function fixture(
         launch_url: launchUrl,
       });
     }
-    if (path === "/api/rewards/verification-intents/intent_0001/complete")
+    if (path === "/api/rewards/verification-intents/intent_0001/complete") {
+      polls++;
       return json({
         intent_id: "intent_0001",
         state: verified ? "verified" : "pending",
         expires_at: Date.now() + 300000,
         launch_url: verified ? null : launchUrl,
       });
+    }
     if (path === "/api/operator/rewards")
       return json({
         offers: rehearsalAttached ? [rehearsalOffer()] : [],
@@ -283,10 +293,14 @@ async function fixture(
     verify: () => {
       verified = true;
     },
+    delayFirstVerifiedCredits: (ms: number) => {
+      delayNextVerifiedCreditsMs = ms;
+    },
     pay: () => {
       paid = true;
     },
     intents: () => intents,
+    polls: () => polls,
     claims: () => claims,
     prepared: () => prepared,
     closeRehearsal: () => {
@@ -636,5 +650,61 @@ test("ordinary browser without a veros:// handler leaves no about:blank tab and 
     }),
   ).toBeVisible();
   expect(f.claims()).toBe(2);
+  expect(pageErrors).toEqual([]);
+});
+
+test("delayed post-verify credits read aborted by claim refresh keeps /wallet clean and avoids extra claim on reload", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const f = await fixture(page);
+  await page.goto(origin + "/wallet");
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(f.polls()).toBe(1);
+
+  // Hold the first post-verify credits read long enough for WalletWinnings's
+  // resumed claim refresh to abort and supersede it.
+  f.delayFirstVerifiedCredits(1200);
+  f.verify();
+
+  await expect(
+    page.getByText("Awaiting payment. Payments are processed daily.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(f.claims()).toBe(2);
+  expect(f.polls()).toBe(2);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
+    "/wallet",
+  );
+  await expect(page.getByText(/Verification is still pending/)).toHaveCount(0);
+
+  // Wait past the 3s verification poll interval; no extra poll or restored ?claim= URL may occur.
+  await page.waitForTimeout(4200);
+  expect(f.polls()).toBe(2);
+  expect(f.claims()).toBe(2);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
+    "/wallet",
+  );
+  await expect(page.getByText(/Verification is still pending/)).toHaveCount(0);
+
+  // Full reload must keep claim count at 2 (initial + 1 accepted, zero extra claim POST).
+  await page.reload();
+  await expect(
+    page.getByText("Awaiting payment. Payments are processed daily.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(f.claims()).toBe(2);
+  expect(f.polls()).toBe(2);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
+    "/wallet",
+  );
   expect(pageErrors).toEqual([]);
 });
