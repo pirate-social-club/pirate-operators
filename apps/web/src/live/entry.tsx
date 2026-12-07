@@ -1170,12 +1170,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         tone: "retryable",
         title: "Couldn’t load this community",
         description:
+          loadError() ||
           status() ||
           "The community is temporarily unavailable. Please try again.",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => {
+          setLoadError(null);
           setStatus("");
+          setStatusError(false);
           void refresh({ clearStatusOnSuccess: true });
         },
       };
