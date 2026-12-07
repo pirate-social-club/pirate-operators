@@ -107,6 +107,7 @@ import {
 } from "../deploy/linux/community-speech-bootstrap.ts";
 import {
   web2PrivatePracticeMigrations,
+  web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "../deploy/linux/web2-private-practice-release.ts";
 import {
@@ -1164,6 +1165,83 @@ async function deployWeb2ContractsOnAnvil(
   const rev2Receipt = await client.waitForTransactionReceipt({ hash: rev2Tx });
   assert.equal(rev2Receipt.status, "success");
 
+  // Register a second community at rev 1 and rotate publisher on rev 2 to
+  // prove real on-chain principal rotation is refused by enrollment authority.
+  const rotatedCommunityKey = hashText("web2-rotated-publisher-community");
+  const rotatedInstallationId = hashText("web2-rotated-publisher-installation");
+  const rotatedCommunityId = directoryInstanceId(
+    CHAIN_ID,
+    rotatedCommunityKey,
+  );
+  const rotatedOrigin = "https://rotated-community.example";
+  const rotatedRev1Body = {
+    ...configRev1Body,
+    communityKey: rotatedCommunityKey,
+    communityId: rotatedCommunityId,
+    installationId: rotatedInstallationId,
+    app: { label: "Rotated Publisher Community", origin: rotatedOrigin },
+    feed: { endpoint: `${rotatedOrigin}/api/feed`, signingKeyId: "publisher-key-1" },
+  };
+  const rotatedRev1Pin = await pinJson(rotatedRev1Body);
+  const rotatedRev1 = parseWeb2Configuration(rotatedRev1Body);
+  const rotatedRev2Body = {
+    ...rotatedRev1Body,
+    configurationRevision: 2,
+    publisher: reviewerAccount.address.toLowerCase(),
+    learningRecords: learning.address,
+  };
+  const rotatedRev2Pin = await pinJson(rotatedRev2Body);
+  const rotatedDirectoryProfile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: CHAIN_ID,
+    directory: directory.address,
+    directoryCodeHash: dirCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "aef30d0cbcdd8f10dd884ffa988292561c7e8267",
+    deploymentBlock: directory.block,
+    communityKey: rotatedCommunityKey,
+    communityId: rotatedCommunityId,
+    installationId: rotatedInstallationId,
+  });
+  const rotatedRegPlan = prepareWeb2Registration(
+    parseWeb2ProfileDocument(rotatedDirectoryProfile),
+    rotatedRev1Body,
+    rotatedRev1Pin.uri,
+    registrarAccount.address.toLowerCase() as Address,
+    1n,
+  );
+  const rotatedRegTx = await registrarWallet.sendTransaction({
+    to: rotatedRegPlan.profile.directory,
+    data: rotatedRegPlan.data,
+    type: "eip1559",
+  });
+  const rotatedRegReceipt = await client.waitForTransactionReceipt({
+    hash: rotatedRegTx,
+  });
+  assert.equal(rotatedRegReceipt.status, "success");
+  const rotatedRev2Tx = await controllerWallet.writeContract({
+    address: directory.address,
+    abi: dirArt.abi,
+    functionName: "configureHostedCommunity",
+    args: [
+      rotatedCommunityId,
+      1n,
+      {
+        controller: controllerAccount.address,
+        publisher: reviewerAccount.address,
+        operatorPayments: "0x0000000000000000000000000000000000000000",
+        learningRecords: learning.address,
+        sha256Digest: rotatedRev2Pin.sha256,
+        uri: rotatedRev2Pin.uri,
+      },
+      hashText(rotatedOrigin),
+    ],
+  });
+  assert.equal(
+    (await client.waitForTransactionReceipt({ hash: rotatedRev2Tx })).status,
+    "success",
+  );
+
   // Deploy DanceCapturePolicyV2 and DanceVerdictsV2 pinned to real contracts.
   const capturePolicy = await deploy(adminWallet, policyArt, []);
   const capturePolicyCodeHash = keccak256(
@@ -1559,6 +1637,8 @@ async function deployWeb2ContractsOnAnvil(
   const ipfsDocs = new Map<string, Uint8Array>([
     [configRev1Pin.cid, configRev1Pin.bytes],
     [configPin.cid, configPin.bytes],
+    [rotatedRev1Pin.cid, rotatedRev1Pin.bytes],
+    [rotatedRev2Pin.cid, rotatedRev2Pin.bytes],
     [audioPin.cid, audioPin.bytes],
     [lyricsPin.cid, lyricsPin.bytes],
     [songPin.cid, songPin.bytes],
@@ -1602,12 +1682,46 @@ async function deployWeb2ContractsOnAnvil(
     postId: songPostId,
   });
 
+  const rotatedDraft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: "Rotated Publisher Community",
+    origin: rotatedOrigin,
+    deployment: {
+      ...deployment,
+      name: "Rotated Publisher Community",
+      origin: rotatedOrigin,
+      planId: hashText("web2-rotated-plan-1").slice(2),
+      directoryProfile: rotatedDirectoryProfile,
+    },
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: hashText("web2-rotated-enrollment-1"),
+      communityId: rotatedCommunityId,
+      installationId: rotatedInstallationId,
+      profile: rotatedDirectoryProfile,
+      configurationUri: rotatedRev1Pin.uri,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: rotatedRegTx,
+          receipt: {
+            blockNumber: rotatedRegReceipt.blockNumber.toString(),
+            status: "success",
+          },
+        },
+      ],
+    },
+    configuration: rotatedRev1,
+  });
+
   return {
     directory,
     posts,
     learning,
     dance,
     capturePolicy,
+    rotatedDraft,
     communityId,
     installationId,
     configRev1,
@@ -2850,8 +2964,9 @@ if (cmd[0] === "info") {
     });
 
     // Verify expected rev-2 private-practice enrollment succeeds AND adverse
-    // revisions (baseline Song-only, wrong learningContract, unauthorized
-    // controller/publisher drift, wrong configurationRevision) are refused.
+    // revisions (baseline Song-only, wrong learningContract, unsupported
+    // principal rotation in policy/binding, real on-chain publisher rotation,
+    // and unexpected configurationRevision) are refused.
     const verifiedRev2 = await authenticateWeb2Enrollment(
       {
         ...binderChainBase,
@@ -2863,6 +2978,43 @@ if (cmd[0] === "info") {
       boundDraft,
     );
     assert.equal(verifiedRev2.configurationRevision, 2);
+    assert.throws(
+      () =>
+        web2PrivatePracticeRevisionBinding({
+          ...privatePracticePolicy,
+          approvedController: learnerAccount.address.toLowerCase() as Address,
+        } as unknown as Web2PrivatePracticePolicySelection),
+      /web2_private_practice_principal_rotation_unsupported/,
+      "signed policy must explicitly reject unsupported controller rotation before binding",
+    );
+    assert.throws(
+      () =>
+        web2PrivatePracticeRevisionBinding({
+          ...privatePracticePolicy,
+          approvedPublisher: learnerAccount.address.toLowerCase() as Address,
+        } as unknown as Web2PrivatePracticePolicySelection),
+      /web2_private_practice_principal_rotation_unsupported/,
+      "signed policy must explicitly reject unsupported publisher rotation before binding",
+    );
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(
+          {
+            ...binderChainBase,
+            privatePracticeRevision: {
+              learningContract: chain.learning.address,
+              controller: learnerAccount.address.toLowerCase() as Address,
+              configurationRevision: 2,
+            } as unknown as {
+              learningContract: Address;
+              configurationRevision: number;
+            },
+          },
+          boundDraft,
+        ),
+      /private_practice_principal_rotation_unsupported/,
+      "enrollment authority must explicitly reject unsupported principal rotation overrides",
+    );
     await assert.rejects(
       () => authenticateWeb2Enrollment(binderChainBase, boundDraft),
       /install_current_authority_changed/,
@@ -2890,30 +3042,13 @@ if (cmd[0] === "info") {
             ...binderChainBase,
             privatePracticeRevision: {
               learningContract: chain.learning.address,
-              controller: learnerAccount.address.toLowerCase() as Address,
               configurationRevision: 2,
             },
           },
-          boundDraft,
+          chain.rotatedDraft,
         ),
       /install_current_authority_changed/,
-      "private-practice enrollment must refuse unapproved controller principal",
-    );
-    await assert.rejects(
-      () =>
-        authenticateWeb2Enrollment(
-          {
-            ...binderChainBase,
-            privatePracticeRevision: {
-              learningContract: chain.learning.address,
-              publisher: learnerAccount.address.toLowerCase() as Address,
-              configurationRevision: 2,
-            },
-          },
-          boundDraft,
-        ),
-      /install_current_authority_changed/,
-      "private-practice enrollment must refuse unapproved publisher principal",
+      "private-practice enrollment must refuse real on-chain publisher rotation between rev 1 and rev 2",
     );
     await assert.rejects(
       () =>

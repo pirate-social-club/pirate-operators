@@ -61,10 +61,6 @@ export interface Web2HostAdmission {
 export interface Web2PrivatePracticeRevisionBinding {
   /** Exact selected LearningResultsV5 contract bound into the installed release. */
   learningContract: Address;
-  /** Explicitly approved current controller; defaults to draft.configuration.controller. */
-  controller?: Address;
-  /** Explicitly approved current publisher; defaults to draft.configuration.publisher. */
-  publisher?: Address;
   /** Optional exact configuration revision pinned by Dance policy (rev >= 2). */
   configurationRevision?: number;
 }
@@ -144,6 +140,14 @@ export function ownWeb2ChainAuthority(
   const zeroAddress = "0x0000000000000000000000000000000000000000";
   const privatePracticeRevision = input.privatePracticeRevision
     ? (() => {
+        const raw = input.privatePracticeRevision as unknown as Record<
+          string,
+          unknown
+        >;
+        assert(
+          !("controller" in raw) && !("publisher" in raw),
+          "private_practice_principal_rotation_unsupported",
+        );
         const learningContract = address(
           input.privatePracticeRevision.learningContract,
         );
@@ -151,12 +155,6 @@ export function ownWeb2ChainAuthority(
           learningContract !== zeroAddress,
           "explicit_private_practice_learning_contract_required",
         );
-        const controller = input.privatePracticeRevision.controller
-          ? address(input.privatePracticeRevision.controller)
-          : undefined;
-        const publisher = input.privatePracticeRevision.publisher
-          ? address(input.privatePracticeRevision.publisher)
-          : undefined;
         const configurationRevision =
           input.privatePracticeRevision.configurationRevision;
         if (configurationRevision !== undefined) {
@@ -168,8 +166,6 @@ export function ownWeb2ChainAuthority(
         }
         return Object.freeze({
           learningContract,
-          ...(controller ? { controller } : {}),
-          ...(publisher ? { publisher } : {}),
           ...(configurationRevision !== undefined
             ? { configurationRevision }
             : {}),
@@ -314,8 +310,8 @@ export async function authenticateWeb2Enrollment(
           (ppRev.configurationRevision === undefined ||
             c.configurationRevision === ppRev.configurationRevision) &&
           c.communityId === draft.configuration.communityId &&
-          c.controller === (ppRev.controller ?? draft.configuration.controller) &&
-          c.publisher === (ppRev.publisher ?? draft.configuration.publisher) &&
+          c.controller === draft.configuration.controller &&
+          c.publisher === draft.configuration.publisher &&
           c.operatorPayments === draft.configuration.operatorPayments &&
           c.app.origin === draft.origin &&
           c.postsContract === draft.configuration.postsContract &&

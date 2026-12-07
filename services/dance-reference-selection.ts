@@ -55,6 +55,7 @@ export interface ProjectReadyMediaRoutineInput {
   reads: PublicReadPorts;
   currentConfiguration(): Promise<CommunityConfig>;
   mediaId: string;
+  extraFences?: readonly DanceFence[];
   probe?: typeof probeDanceSongAudio;
 }
 
@@ -299,7 +300,18 @@ export async function projectReadyMediaRoutineSelection(
   const resources = createDanceSongResources({ db, config, reads });
   const published = await resources.publication(songKey, selected);
 
+  const extraFences = structuredClone(input.extraFences ?? []);
+  for (const fence of extraFences) {
+    insist(
+      typeof fence?.sql === "string" &&
+        fence.sql.trim().length > 0 &&
+        Array.isArray(fence.values),
+      "dance_private_fence_invalid",
+      503,
+    );
+  }
   const baseFences: DanceFence[] = [
+    ...extraFences,
     {
       sql: "EXISTS(SELECT 1 FROM dance_host_context WHERE community_id=? AND body_json=?)",
       values: [communityId, contextRow.body_json],
@@ -507,6 +519,9 @@ export interface ProjectPublishedSongDanceSelectionInput {
   postId: string;
   startSample?: number;
   durationSamples?: number;
+  /** Atomic session and actor authority fences enforced inside every accepting
+   * D1 batch (probe/song-key write and final selection commit). */
+  extraFences?: readonly DanceFence[];
   probe?: typeof probeDanceSongAudio;
 }
 
@@ -678,7 +693,18 @@ export async function projectPublishedSongDanceSelection(
   const resources = createDanceSongResources({ db, config, reads });
   const published = await resources.publication(songKey, selected);
 
+  const extraFences = structuredClone(input.extraFences ?? []);
+  for (const fence of extraFences) {
+    insist(
+      typeof fence?.sql === "string" &&
+        fence.sql.trim().length > 0 &&
+        Array.isArray(fence.values),
+      "dance_private_fence_invalid",
+      503,
+    );
+  }
   const baseFences: DanceFence[] = [
+    ...extraFences,
     {
       sql: "EXISTS(SELECT 1 FROM dance_host_context WHERE community_id=? AND body_json=?)",
       values: [communityId, contextRow.body_json],

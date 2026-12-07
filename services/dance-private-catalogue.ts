@@ -591,10 +591,19 @@ export function createDancePrivateCatalogue(input: {
   async function selectPublishedSong(
     actor: DancePrivateActor,
     postId: string,
-    options: { startSample?: number; durationSamples?: number } = {},
+    options: {
+      startSample?: number;
+      durationSamples?: number;
+      sessionFences?: readonly DanceFence[];
+      probe?: Parameters<typeof projectPublishedSongDanceSelection>[0]["probe"];
+    } = {},
   ) {
     bytes32(postId);
     const actorFence = await account(actor);
+    const authorityFences: DanceFence[] = [
+      ...(options.sessionFences ?? []),
+      actorFence,
+    ];
     const checkCurrent = async () => {
       await input.current?.();
       if (input.currentConfiguration) {
@@ -616,6 +625,7 @@ export function createDancePrivateCatalogue(input: {
       config,
       policy,
       policyHash,
+      extraFences: authorityFences,
       current: checkCurrent,
     });
     const projected = await projectPublishedSongDanceSelection({
@@ -627,6 +637,8 @@ export function createDancePrivateCatalogue(input: {
       postId,
       startSample: options.startSample,
       durationSamples: options.durationSamples,
+      extraFences: authorityFences,
+      probe: options.probe,
     });
     const ctxRow = await db
       .prepare(

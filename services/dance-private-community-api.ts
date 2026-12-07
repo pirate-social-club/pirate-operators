@@ -155,7 +155,7 @@ export async function dancePrivateCommunityApi(
     const selected = await catalogue.selectPublishedSong(
       session.actor,
       song[1]!,
-      { startSample, durationSamples },
+      { startSample, durationSamples, sessionFences: session.fences },
     );
     return reply(selected.body, selected.fences);
   }

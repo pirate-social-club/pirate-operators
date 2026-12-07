@@ -145,13 +145,10 @@ export interface Web2PrivatePracticeReleaseInput {
 
 /** Policy-level opt-in carried inside `Web2RuntimeBindingPolicy`. Community ID
  * and deployment binding are supplied dynamically from the accepted enrollment
- * draft inside `createWeb2RuntimeBinder`. */
+ * draft inside `createWeb2RuntimeBinder`. Principal rotation between rev 1 and
+ * rev >= 2 is explicitly unsupported for this release profile. */
 export interface Web2PrivatePracticePolicySelection {
   schema: "pirate.web2-private-practice-policy/1";
-  /** Optional explicitly approved controller/publisher rotation for rev >= 2.
-   * Omitted principals must match the rev-1 draft configuration unchanged. */
-  approvedController?: Address;
-  approvedPublisher?: Address;
   learning?: {
     study: boolean;
     karaoke: boolean;
@@ -172,15 +169,13 @@ export interface Web2PrivatePracticePolicySelection {
 }
 
 /** Derives the strict rev >= 2 enrollment revision binding from a signed
- * `Web2PrivatePracticePolicySelection` so enrollment verification binds the
+ * `Web2PrivatePracticePolicySelection` so both binder and launcher verify the
  * exact selected LearningResultsV5 contract, Dance policy revision, and
- * approved current principals. */
+ * unchanged rev-1 controller and publisher principals. */
 export function web2PrivatePracticeRevisionBinding(
   selection: Web2PrivatePracticePolicySelection,
 ): {
   learningContract: Address;
-  controller?: Address;
-  publisher?: Address;
   configurationRevision?: number;
 } {
   insist(
@@ -188,6 +183,17 @@ export function web2PrivatePracticeRevisionBinding(
     "web2_private_practice_policy_invalid",
     409,
   );
+  const raw = selection as unknown as Record<string, unknown>;
+  assert(
+    !("approvedController" in raw) && !("approvedPublisher" in raw),
+    "web2_private_practice_principal_rotation_unsupported",
+  );
+  for (const key of Object.keys(raw)) {
+    assert(
+      key === "schema" || key === "learning" || key === "dance",
+      "web2_private_practice_policy_unknown_field",
+    );
+  }
   const studyContract = selection.learning?.contract;
   const danceContract = selection.dance?.source.pin.consentRegistry;
   if (studyContract && danceContract) {
@@ -205,26 +211,8 @@ export function web2PrivatePracticeRevisionBinding(
       learningContract !== ZERO_ADDRESS,
     "web2_private_practice_learning_contract_required",
   );
-  if (selection.approvedController !== undefined) {
-    assert(
-      ADDRESS.test(selection.approvedController),
-      "web2_private_practice_controller_invalid",
-    );
-  }
-  if (selection.approvedPublisher !== undefined) {
-    assert(
-      ADDRESS.test(selection.approvedPublisher),
-      "web2_private_practice_publisher_invalid",
-    );
-  }
   return {
     learningContract,
-    ...(selection.approvedController
-      ? { controller: selection.approvedController.toLowerCase() as Address }
-      : {}),
-    ...(selection.approvedPublisher
-      ? { publisher: selection.approvedPublisher.toLowerCase() as Address }
-      : {}),
     ...(selection.dance
       ? { configurationRevision: selection.dance.policy.configurationRevision }
       : {}),
@@ -273,11 +261,7 @@ export function buildWeb2PrivatePracticeFromPolicy(
   durableScope: string,
   selection: Web2PrivatePracticePolicySelection,
 ): Web2PrivatePracticeReleaseBindings {
-  insist(
-    selection.schema === "pirate.web2-private-practice-policy/1",
-    "web2_private_practice_policy_invalid",
-    409,
-  );
+  web2PrivatePracticeRevisionBinding(selection);
   const communityId = deployment.directoryProfile.communityId;
   const learning: Web2PrivatePracticeLearningSelection | undefined =
     selection.learning
