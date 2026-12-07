@@ -14,6 +14,7 @@ import { canonicalOriginV4 } from "../packages/protocol/learning-results-v4.ts";
 import {
   LEARNING_AUTHORIZATION_MIGRATION,
   LEARNING_AUTHORITY_MIGRATION,
+  REWARD_CLAIM_EXPIRY_MIGRATION,
   REWARD_CLOSURE_MIGRATION,
   COMMUNITY_MEDIA_MIGRATION,
   DANCE_MIGRATION,
@@ -190,17 +191,20 @@ export function assertLearningV4ApplicationUpgrade(
     );
     additions.push(LEARNING_AUTHORIZATION_MIGRATION);
   }
-  // The current selector adds the authority/profile pair. Name/hash history
-  // is preserved even when those ordinals precede an already-applied19.
+  // The current selector adds the authority/profile pair and rewards claim expiry.
+  // Name/hash history is preserved even when those ordinals precede an already-applied 19.
   for (const migration of [
     LEARNING_AUTHORITY_MIGRATION,
     COMMUNITY_PROFILE_MIGRATION,
+    REWARD_CLAIM_EXPIRY_MIGRATION,
   ])
     if (!before.includes(migration) && after.includes(migration))
       additions.push(migration);
   insist(
     canonical(before) === canonical([...before].sort()) &&
       canonical(after) === canonical([...before, ...additions].sort()) &&
+      (!before.includes(REWARD_CLAIM_EXPIRY_MIGRATION) ||
+        after.includes(REWARD_CLAIM_EXPIRY_MIGRATION)) &&
       canonical(features(after)) === canonical(features(before)) &&
       dependencies(before) &&
       dependencies(after) &&

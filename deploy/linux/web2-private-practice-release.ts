@@ -12,6 +12,11 @@ import {
   readPrivatePracticeProfile,
   type PrivatePracticeProfile,
 } from "../../services/community-private-practice-profile.ts";
+import type { RewardsProfile } from "../../packages/rewards/contracts.ts";
+import {
+  rewardAmount,
+  rewardProfile,
+} from "../../packages/rewards/validation.ts";
 export interface SpeechAdmissionPolicy {
   communityId: string;
   keyGeneration: string;
@@ -40,6 +45,7 @@ export interface Web2PrivatePracticeActivityFlags {
   study?: boolean;
   karaoke?: boolean;
   dance?: boolean;
+  rewards?: boolean;
 }
 
 export function web2PrivatePracticeActorModules(
@@ -136,11 +142,19 @@ export interface Web2PrivatePracticeDanceSelection {
   publisherKeyFile: string;
 }
 
+export interface Web2PrivatePracticeRewardsSelection {
+  profile: RewardsProfile;
+  simulatedPrizeUsdcAtomic: string;
+  simulatedVeryBridgeUrl: string;
+  simulatedVeryVerifierUrl: string;
+}
+
 export interface Web2PrivatePracticeReleaseInput {
   deployment: Web2CommunityDeploymentProfile;
   durableScope?: string;
   learning?: Web2PrivatePracticeLearningSelection;
   dance?: Web2PrivatePracticeDanceSelection;
+  rewards?: Web2PrivatePracticeRewardsSelection;
 }
 
 /** Policy-level opt-in carried inside `Web2RuntimeBindingPolicy`. Community ID
@@ -166,6 +180,7 @@ export interface Web2PrivatePracticePolicySelection {
     };
   };
   dance?: Web2PrivatePracticeDanceSelection;
+  rewards?: Web2PrivatePracticeRewardsSelection;
 }
 
 /** Derives the strict rev >= 2 enrollment revision binding from a signed
@@ -190,7 +205,10 @@ export function web2PrivatePracticeRevisionBinding(
   );
   for (const key of Object.keys(raw)) {
     assert(
-      key === "schema" || key === "learning" || key === "dance",
+      key === "schema" ||
+        key === "learning" ||
+        key === "dance" ||
+        key === "rewards",
       "web2_private_practice_policy_unknown_field",
     );
   }
@@ -298,6 +316,7 @@ export function buildWeb2PrivatePracticeFromPolicy(
     durableScope,
     learning,
     dance: selection.dance,
+    rewards: selection.rewards,
   });
 }
 
@@ -315,7 +334,7 @@ export function buildWeb2PrivatePracticeFromPolicy(
 export function buildWeb2PrivatePracticeReleaseBindings(
   input: Web2PrivatePracticeReleaseInput,
 ): Web2PrivatePracticeReleaseBindings {
-  const { deployment, learning, dance } = input;
+  const { deployment, learning, dance, rewards } = input;
   insist(
     deployment.schema === "pirate.community-deployment/2",
     "web2_deployment_profile_required",
@@ -324,8 +343,9 @@ export function buildWeb2PrivatePracticeReleaseBindings(
   const studySelected = Boolean(learning?.study);
   const karaokeSelected = Boolean(learning?.karaoke);
   const danceSelected = Boolean(dance);
+  const rewardsSelected = Boolean(rewards);
   insist(
-    studySelected || karaokeSelected || danceSelected,
+    studySelected || karaokeSelected || danceSelected || rewardsSelected,
     "web2_private_practice_selection_empty",
     409,
   );
@@ -617,6 +637,59 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     }
   }
 
+  let rewardsProfileHash: string | null = null;
+  if (rewards) {
+    const validatedRewards = rewardProfile(JSON.stringify(rewards.profile));
+    insist(
+      validatedRewards.mode === "simulated",
+      "web2_simulated_rewards_required",
+      409,
+    );
+    const simulatedPrize = rewardAmount(
+      rewards.simulatedPrizeUsdcAtomic,
+    ).toString();
+    rewardsProfileHash = hashJson(validatedRewards);
+    applicationBindings.push(
+      {
+        name: "REWARDS_PROFILE_JSON",
+        text: JSON.stringify(validatedRewards),
+      },
+      {
+        name: "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC",
+        text: simulatedPrize,
+      },
+    );
+    assert(
+      typeof rewards.simulatedVeryBridgeUrl === "string" &&
+        typeof rewards.simulatedVeryVerifierUrl === "string",
+      "web2_simulated_very_endpoints_invalid",
+    );
+    for (const raw of [
+      rewards.simulatedVeryBridgeUrl,
+      rewards.simulatedVeryVerifierUrl,
+    ]) {
+      const parsed = new URL(raw);
+      assert(
+        parsed.protocol === "https:" &&
+          (parsed.hostname === "127.0.0.1" ||
+            parsed.hostname === "localhost" ||
+            parsed.hostname.endsWith(".example") ||
+            parsed.hostname.endsWith(".test")),
+        "web2_simulated_very_endpoints_invalid",
+      );
+    }
+    applicationBindings.push(
+      {
+        name: "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
+        text: rewards.simulatedVeryBridgeUrl,
+      },
+      {
+        name: "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
+        text: rewards.simulatedVeryVerifierUrl,
+      },
+    );
+  }
+
   const rawProfile = {
     schema: "pirate.community-private-practice/1" as const,
     communityId,
@@ -635,6 +708,14 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         danceSelected && dancePolicyHash
           ? { kind: "private-v2" as const, policyHash: dancePolicyHash }
           : null,
+      ...(rewardsSelected && rewardsProfileHash
+        ? {
+            rewards: {
+              kind: "web2-song-rewards/1" as const,
+              profileHash: rewardsProfileHash,
+            },
+          }
+        : {}),
     },
   };
   const profile = readPrivatePracticeProfile(JSON.stringify(rawProfile), {
@@ -685,6 +766,7 @@ export function buildWeb2PrivatePracticeReleaseBindings(
       study: studySelected,
       karaoke: karaokeSelected,
       dance: danceSelected,
+      rewards: rewardsSelected,
     }),
     actorModules: web2PrivatePracticeActorModules({
       study: studySelected,
