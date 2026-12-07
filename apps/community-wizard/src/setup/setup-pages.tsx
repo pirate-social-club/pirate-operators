@@ -411,7 +411,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
           {(row) => (
             <div class="flex flex-col border-b border-border-soft py-3">
               <dt class="text-sm font-normal leading-5 text-muted-foreground">{row.label}</dt>
-              <dd class="m-0 truncate text-base leading-6 text-foreground">{row.value}</dd>
+              <dd class="m-0 text-base leading-6 text-foreground [overflow-wrap:anywhere]">{row.value}</dd>
             </div>
           )}
         </For>

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
 
 test("actual hosted Web2 enrollment installs before registration and resumes in the browser without an invitation", async ({
   page,
@@ -78,7 +79,27 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     const stopped = page.locator("[data-reason]");
     // Each installed page is kept as evidence for comparison with Storybook.
     const shot = (name: string) => page.screenshot({ path: info.outputPath(`installed-${name}.png`) });
+    // Each step page at desktop width, both sides of the lg breakpoint and
+    // phone width: headings, full review values, actions and the step list
+    // inside the view with no horizontal scrolling, the rail from 1024 px,
+    // and the same finished steps reachable at every width.
+    const layout = async (name: string) => {
+      const size = page.viewportSize();
+      const steps = page.getByRole("navigation", { name: "Setup steps" }).getByRole("button");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      expect(await page.evaluate(setupLayoutProblems, { rail: true }), `${name} at 1440`).toEqual([]);
+      const desktopSteps = await steps.allTextContents();
+      for (const [width, height, rail] of [[1024, 900, true], [1023, 900, false], [390, 844, false]] as const) {
+        await page.setViewportSize({ width, height });
+        expect(await page.evaluate(setupLayoutProblems, { rail }), `${name} at ${width}`).toEqual([]);
+        expect(await steps.allTextContents(), `${name} finished steps at ${width}`).toEqual(desktopSteps);
+        for (const step of await steps.all()) await expect(step).toBeInViewport({ ratio: 1 });
+      }
+      await page.screenshot({ path: info.outputPath(`installed-${name}-390.png`) });
+      if (size) await page.setViewportSize(size);
+    };
     await expect(heading("Name your community")).toBeVisible();
+    await layout("name");
     const steps = page.getByRole("navigation", { name: "Setup steps" });
     for (const label of ["Name", "Addresses", "Storage", "Approve"])
       await expect(steps.getByText(label, { exact: true })).toBeVisible();
@@ -91,6 +112,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // Only the working Domain setup is offered until ENS and Handshake work.
     // Setup cannot continue until domain control is proven.
     await expect(heading("Addresses")).toBeVisible();
+    await layout("addresses");
     await expect(page.getByText("Domain", { exact: true })).toBeVisible();
     await expect(page.getByText(/\.eth|Handshake/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
@@ -98,12 +120,14 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // The name stays a draft until dns-select submits it with the hostname.
     await page.getByRole("button", { name: "Add domain", exact: true }).click();
     await expect(heading("Add a domain")).toBeVisible();
+    await layout("add-domain");
     await page.getByLabel("Domain").fill("songs");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("Enter a domain like songs.example.com.", { exact: true })).toBeVisible();
     await page.getByLabel("Domain").fill(f.communityHostname);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your domain")).toBeVisible();
+    await layout("connect-domain");
     expect((await f.state()).dns?.selection?.name).toBe("Harbor Lights");
     const challenge = (await f.state()).dns!.challenge!;
     const txtCard = page.getByRole("region", { name: "TXT record" });
@@ -133,6 +157,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect storage")).toBeVisible();
+    await layout("storage");
     const persisted = await f.state();
     expect(persisted.dns?.selection?.name).toBe("Harbor Nights");
     expect(persisted.dns?.control).toBe("verified");
@@ -150,12 +175,14 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // Connecting the wallet prepares enrollment with the server publisher; no
     // owner field, role checkbox or notice checkbox is shown.
     await expect(heading("Connect your wallet")).toBeVisible();
+    await layout("connect-wallet");
     await shot("connect-wallet");
     await initiateWindow("Connect wallet");
     await expect(heading("Register your community")).toBeVisible();
     await expect(page.getByText("Approval 1 of 3", { exact: true })).toBeVisible();
     await expect(page.getByText("Harbor Nights", { exact: true })).toBeVisible();
     await expect(page.getByRole("checkbox")).toHaveCount(0);
+    await layout("register-approve");
     expect(await f.preparationCount()).toBe(1);
 
     // A real hosted wizard restart mid-enrollment: the same original
@@ -186,6 +213,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // Preparing the install runs on its own; the install approval follows.
     await expect(heading("Install on this server")).toBeVisible();
     await expect(page.getByText("Approval 2 of 3", { exact: true })).toBeVisible();
+    await layout("install-approve");
     await shot("install-approve");
     const broadcastsBeforeRegistration = f.broadcasts();
     await initiateWindow("Approve");
@@ -196,10 +224,25 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
       return state.installationApproved && !state.busy;
     }).toBe(true);
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration);
-    // Reloading retries the approved install without a second signature.
+    expect(f.applies()).toBe(1);
+    // The apply's outcome is unknown. A reopen only observes: the host shows
+    // the plan prepared, so setup stops, and a second reopen still sends no
+    // install. Only Try again sends the approved install again, without a
+    // second signature.
     f.dropRedeemReply();
+    const notConfirmed = async () => {
+      await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Install was not confirmed.");
+      expect(f.applies()).toBe(1);
+      expect(f.broadcasts()).toBe(broadcastsBeforeRegistration);
+      expect((await f.state()).installationUnconfirmed).toBe(true);
+    };
     await page.reload();
+    await notConfirmed();
+    await page.reload();
+    await notConfirmed();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect.poll(() => f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
+    expect(f.applies()).toBe(2);
     // The redeem reached the service and only its reply was lost: a status
     // read finds the registration, and reopening sends no further redeem.
     await expect(heading("Registering your community")).toBeVisible();
@@ -227,6 +270,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
     await expect(page.getByText("Approval 3 of 3", { exact: true })).toBeVisible();
+    await layout("publish-approve");
 
     // Storage stays reachable from the step list after enrollment and
     // installation: rotating the key returns to the same approval without

@@ -1,53 +1,33 @@
 // Community setup waits and status pages: one centred state with a mark, a
 // title, one line and at most one button. Setup waits may also list their
-// real steps with the current one's elapsed time (owner ruling 2026-12-06).
+// real steps (owner ruling 2026-12-06), from durable runner facts only; see
+// setup-progress.ts.
 import { For, Show } from "solid-js";
 import { Button, buttonVariants } from "@/components/actions/button/button";
 import { Type } from "@/components/data-display/type/type";
 import { Spinner } from "@/components/feedback/spinner/spinner";
 import { IconCheck, IconCheckCircle, IconWarningCircle } from "@/components/media/icons";
 import { cn } from "@/lib/cn";
+import type { WaitKind, WaitProgress } from "./setup-progress.ts";
 import { SetupShell } from "./setup-shell.tsx";
 
-type WaitKind = "preparing" | "installing" | "registering" | "activating" | "resuming";
-
-const WAITS: Record<WaitKind, { title: string; line: string; steps: (domain: string) => string[] }> = {
-  preparing: { title: "Getting your install ready", line: "This can take a few minutes.", steps: () => [] },
-  installing: {
-    title: "Installing your community",
-    line: "This can take a few minutes.",
-    steps: (domain) => ["Setting up the app", "Starting it", "Catching up with the network", `Opening ${domain}`],
-  },
-  registering: {
-    title: "Registering your community",
-    line: "This can take up to 10 minutes.",
-    steps: (domain) => [
-      `Checking ${domain}`,
-      "Recording your community",
-      "Waiting for the network to confirm",
-      "Topping up network fees",
-    ],
-  },
-  activating: {
-    title: "Turning on publishing",
-    line: "This can take a few minutes.",
-    steps: () => ["Saving your approval", "Restarting your community", "Checking publishing works"],
-  },
-  resuming: { title: "Picking up where setup stopped", line: "This takes a moment.", steps: () => [] },
+const WAITS: Record<WaitKind, { title: string; line: string }> = {
+  preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
+  installing: { title: "Installing your community", line: "This can take a few minutes." },
+  registering: { title: "Registering your community", line: "This can take up to 10 minutes." },
+  activating: { title: "Turning on publishing", line: "This can take a few minutes." },
+  resuming: { title: "Picking up where setup stopped", line: "This takes a moment." },
 };
 
 export interface WaitPageProps {
   kind: WaitKind;
-  domain?: string;
-  /** Index of the step running now. Omit when the server does not report steps. */
-  current?: number;
-  /** Time spent on the current step, such as "1:42". */
-  elapsed?: string;
+  /** Steps from `waitProgress`. Omit when no runner fact places the wait. */
+  progress?: WaitProgress;
 }
 
 export function WaitPage(props: WaitPageProps) {
   const wait = () => WAITS[props.kind];
-  const steps = () => (props.current === undefined ? [] : wait().steps(props.domain ?? ""));
+  const steps = () => props.progress?.steps ?? [];
   return (
     <SetupShell>
       <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
@@ -58,7 +38,11 @@ export function WaitPage(props: WaitPageProps) {
             <For each={steps()}>
               {(label, index) => {
                 const state = () =>
-                  index() < props.current! ? "done" : index() === props.current ? "current" : "todo";
+                  index() < props.progress!.current
+                    ? "done"
+                    : index() === props.progress!.current
+                      ? "current"
+                      : "todo";
                 return (
                   <li
                     aria-current={state() === "current" ? "step" : undefined}
@@ -79,11 +63,6 @@ export function WaitPage(props: WaitPageProps) {
                       </Show>
                     </span>
                     <span class="flex-1">{label}</span>
-                    <Show when={state() === "current" && props.elapsed}>
-                      <span class="shrink-0 whitespace-nowrap text-muted-foreground tabular-nums">
-                        {props.elapsed}
-                      </span>
-                    </Show>
                   </li>
                 );
               }}

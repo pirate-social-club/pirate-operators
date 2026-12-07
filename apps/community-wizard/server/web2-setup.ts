@@ -117,6 +117,10 @@ export interface Web2WizardView {
    * registration is recorded. Only registration-status (read-only) or an
    * explicit redeem may follow; nothing redeems on its own. */
   registrationRetryRequired: boolean;
+  /** An approved install was sent and the host has not been seen running
+   * since: its apply may or may not have taken effect. Only a read-only
+   * installation-observe or an explicit install may follow. */
+  installationUnconfirmed: boolean;
   fundingAvailable: boolean;
   fundingAuthorized: boolean;
   recipients: Array<{ address: Hex; value: string }>;
@@ -346,6 +350,7 @@ export async function createWeb2Setup(
       enrollment: journal.enrollment,
       controllerAuthorized: Boolean(journal.controllerSignature),
       registrationRetryRequired: !busy && registrationAmbiguous(),
+      installationUnconfirmed: !busy && journal.pending === "install",
       fundingAvailable: Boolean(e?.allowanceId),
       fundingAuthorized: Boolean(journal.recipientProofs),
       recipients: e?.allowanceId
@@ -401,7 +406,7 @@ export async function createWeb2Setup(
     // existing running installation and the explicit redeem (Try again).
     insist(
       !registrationAmbiguous() ||
-        ["registration-status", "reconcile", "installation-status", "redeem"].includes(action),
+        ["registration-status", "reconcile", "installation-status", "installation-observe", "redeem"].includes(action),
       "web2_registration_retry_required",
       409,
     );
@@ -412,9 +417,14 @@ export async function createWeb2Setup(
       return snapshot();
     }
     // Only the selected host can settle an unknown installation effect.
-    insist(journal.pending !== "install" || action === "install" || action === "installation-status",
+    insist(
+      journal.pending !== "install" ||
+        action === "install" ||
+        action === "installation-status" ||
+        action === "installation-observe",
       "web2_installation_status_required", 409);
     let uncertainInstall = false;
+    let observeOnly = false;
     // An ambiguous registration is settled only by a status read that finds
     // it or by an explicit redeem. An empty status keeps the marker, so a
     // reload or another tab cannot redeem on its own.
@@ -734,7 +744,8 @@ export async function createWeb2Setup(
       } else if (
         action === "installation-prepare" ||
         action === "install" ||
-        action === "installation-status"
+        action === "installation-status" ||
+        action === "installation-observe"
       ) {
         insist(input.installation, "web2_installation_unavailable", 503);
         exact(
@@ -812,44 +823,59 @@ export async function createWeb2Setup(
               : await input.installation.status(selection);
           checkObservation(observation, p);
           // An unavailable read cannot disprove the last confirmed running observation.
-          if (action === "installation-status" && observation.state === "unavailable")
+          if (action !== "install" && observation.state === "unavailable")
             insist(!canReselectInstallation(journal), "web2_installation_readback_unavailable", 503);
           journal.observation = observation;
-          uncertainInstall = journal.pending === "install" &&
-            (observation.state === "unavailable" || observation.state === "starting");
-          journal.phase = uncertainInstall ? "unknown" :
-            observation.state === "running" ? "running" : "pending";
-          if (
-            observation.state === "running" &&
-            !ambiguousBefore &&
-            !journal.enrollment?.operations.some(
-              (op) => op.kind === "registration",
-            )
-          ) {
-            insist(
-              journal.prepared &&
-                journal.controllerSignature &&
-                journal.installationCommitment !== null,
-              "web2_installation_commitment_required",
-              409,
-            );
-            journal.revision++;
-            journal.pending = "redeem";
-            await save();
-            journal.enrollment = await client.redeem(
-              journal.prepared,
-              journal.controllerSignature,
-              journal.installationCommitment,
-            );
-            journal.phase = "running";
+          if (action === "installation-observe") {
+            // Observation only: it records what the host reports and settles
+            // nothing but an install the host now shows running. It never
+            // applies, redeems, tops up or restarts, and it keeps every other
+            // pending marker, including an unknown prior apply that the host
+            // still shows as prepared.
+            observeOnly = true;
+            if (journal.pending === "install" && observation.state === "running") {
+              journal.pending = null;
+              journal.phase = "running";
+            } else if (journal.pending) journal.phase = "unknown";
+          } else {
+            uncertainInstall = journal.pending === "install" &&
+              (observation.state === "unavailable" || observation.state === "starting");
+            journal.phase = uncertainInstall ? "unknown" :
+              observation.state === "running" ? "running" : "pending";
+            if (
+              observation.state === "running" &&
+              !ambiguousBefore &&
+              !journal.enrollment?.operations.some(
+                (op) => op.kind === "registration",
+              )
+            ) {
+              insist(
+                journal.prepared &&
+                  journal.controllerSignature &&
+                  journal.installationCommitment !== null,
+                "web2_installation_commitment_required",
+                409,
+              );
+              journal.revision++;
+              journal.pending = "redeem";
+              await save();
+              journal.enrollment = await client.redeem(
+                journal.prepared,
+                journal.controllerSignature,
+                journal.installationCommitment,
+              );
+              journal.phase = "running";
+            }
           }
         }
       } else insist(false, "unknown_web2_action", 404);
       // Only an explicit redeem or a recorded registration settles the marker;
       // every observational action that finds none keeps it.
       if (ambiguousBefore && action !== "redeem" && !hasRegistration()) keepPending = true;
-      journal.pending = uncertainInstall ? "install" : keepPending ? journal.pending : null;
-      if (keepPending) journal.phase = "unknown";
+      if (!observeOnly) {
+        journal.pending = uncertainInstall ? "install" : keepPending ? journal.pending : null;
+        if (keepPending) journal.phase = "unknown";
+      }
       journal.revision++;
       await save();
     } catch (error) {

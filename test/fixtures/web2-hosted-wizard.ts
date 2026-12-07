@@ -546,6 +546,9 @@ export async function hostedWizardFixture(
     // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
     let scriptedRetired = false, scriptedSuccessorDrift: "generation" | "digest" | "target" | null = null;
     let scriptedStatusUnavailable = false;
+    // Slow start: apply and this many later status reads report "starting".
+    // A lost apply reply: the host applies, then the reply never arrives.
+    let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false;
     let fixtureNow: number | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
       now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
@@ -610,14 +613,17 @@ export async function hostedWizardFixture(
         async apply(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          scriptedApplies++;
           if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
           running=true;
-          return {...selection,installationId:plan.installationId,state:"running" as const};
+          if(scriptedLoseApplyReply){scriptedLoseApplyReply=false;throw Error("scripted installation apply reply lost");}
+          return {...selection,installationId:plan.installationId,state:scriptedStartingReads>0?"starting" as const:"running" as const};
         },
         async status(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if (scriptedStatusUnavailable) return {...selection, installationId:plan.installationId, state:"unavailable" as const};
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          if(running&&scriptedStartingReads>0){scriptedStartingReads--;return {...selection,installationId:plan.installationId,state:"starting" as const};}
           return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
         },
         ...(options.checkPublishingActivation
@@ -958,6 +964,11 @@ export async function hostedWizardFixture(
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
+      /** The next apply and the following `reads` status reads report starting. */
+      startSlowly:(reads:number)=>{scriptedStartingReads=reads;},
+      /** The next successful apply takes effect, then its reply is lost. */
+      loseNextApplyReply:()=>{scriptedLoseApplyReply=true;},
+      applies:()=>scriptedApplies,
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
       async advanceChainClock(timestamp: number) {

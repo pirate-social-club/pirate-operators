@@ -75,11 +75,11 @@ export const InstallApprove: Story = {
 };
 export const Installing: Story = {
   name: "installing",
-  render: () => <WaitPage domain={domain} kind="installing" />,
+  render: () => <WaitPage kind="installing" />,
 };
 export const Registering: Story = {
   name: "registering",
-  render: () => <WaitPage domain={domain} kind="registering" />,
+  render: () => <WaitPage kind="registering" />,
 };
 export const PublishApprove: Story = {
   name: "publish-approve",
@@ -87,6 +87,6 @@ export const PublishApprove: Story = {
 };
 export const Activating: Story = {
   name: "activating",
-  render: () => <WaitPage domain={domain} kind="activating" />,
+  render: () => <WaitPage kind="activating" />,
 };
 export const Live: Story = { name: "live", render: () => <StatusPage domain={domain} kind="live" /> };

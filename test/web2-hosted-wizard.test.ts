@@ -83,6 +83,100 @@ test("paired Web2 Wizard retains one original across lost redeem reply and resta
 });
 
 
+test("installation-observe only observes: an unknown apply stays distinct from a prepared host and running never redeems", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true, failFirstApply: true });
+  try {
+    let view = await f.send("prepare", f.prepareInput);
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    view = await f.send("installation-prepare", {});
+    const plan = view.installPlan!;
+    assert.equal(view.installationUnconfirmed, false);
+    // The approved install's apply is interrupted: its outcome is unknown.
+    const lost = await f.post("install", {
+      planId: plan.planId,
+      planDigest: plan.planDigest,
+      approved: true,
+      installationSignature: await f.sign(view.installationChallenge),
+    });
+    assert.notEqual(lost.status, 200);
+    assert.equal(f.applies(), 1);
+    view = await f.state();
+    assert.equal(view.installationUnconfirmed, true);
+    // The host shows the plan prepared; that does not settle the prior apply.
+    view = await f.send("installation-observe", {});
+    assert.equal(view.observation?.state, "prepared");
+    assert.equal(view.installationUnconfirmed, true);
+    await f.restart();
+    assert.equal((await f.state()).installationUnconfirmed, true);
+    const refused = await f.post("reconcile", {});
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "web2_installation_status_required");
+    assert.equal(f.applies(), 1);
+    // Only an explicit install sends it again; the host then starts slowly.
+    f.startSlowly(2);
+    view = await f.send("install", { planId: plan.planId, planDigest: plan.planDigest, approved: true });
+    assert.equal(view.observation?.state, "starting");
+    assert.equal(view.installationUnconfirmed, true);
+    assert.equal(f.applies(), 2);
+    for (const state of ["starting", "starting", "running"]) {
+      view = await f.send("installation-observe", {});
+      assert.equal(view.observation?.state, state);
+      assert.equal(f.redeemDeliveries(), 0);
+      assert.equal(f.broadcasts(), 0);
+    }
+    assert.equal(view.installationUnconfirmed, false);
+    assert.equal(view.phase, "running");
+    assert.equal(view.enrollment, null);
+    // The foreground registration then sends once, with its marker stored first.
+    view = await f.send("reconcile", {});
+    assert.equal(f.redeemDeliveries(), 1);
+    assert.equal(f.broadcasts(), 1);
+    assert.equal(view.enrollment?.operations[0]?.kind, "registration");
+    assert.equal(f.applies(), 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a lost apply reply is observed running with no second apply, and observing keeps a registration marker", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    let view = await f.send("prepare", f.prepareInput);
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    view = await f.send("installation-prepare", {});
+    const plan = view.installPlan!;
+    f.loseNextApplyReply();
+    const lost = await f.post("install", {
+      planId: plan.planId,
+      planDigest: plan.planDigest,
+      approved: true,
+      installationSignature: await f.sign(view.installationChallenge),
+    });
+    assert.notEqual(lost.status, 200);
+    assert.equal((await f.state()).installationUnconfirmed, true);
+    view = await f.send("installation-observe", {});
+    assert.equal(view.observation?.state, "running");
+    assert.equal(view.installationUnconfirmed, false);
+    assert.equal(f.applies(), 1);
+    assert.equal(f.redeemDeliveries(), 0);
+    // The registration's own request is lost before delivery: observing
+    // keeps the marker and sends nothing.
+    f.loseRedeemBeforeDelivery(1);
+    view = await f.send("reconcile", {});
+    assert.equal(view.registrationRetryRequired, true);
+    view = await f.send("installation-observe", {});
+    assert.equal(view.registrationRetryRequired, true);
+    await f.restart();
+    view = await f.send("installation-observe", {});
+    assert.equal(view.registrationRetryRequired, true);
+    assert.equal(f.redeemDeliveries(), 0);
+    assert.equal(f.broadcasts(), 0);
+    assert.equal(f.applies(), 1);
+  } finally {
+    await f.close();
+  }
+});
+
 test("an ambiguous first registration survives restart and observational actions until an explicit redeem", async () => {
   const f = await hostedWizardFixture({ scriptedInstallation: true });
   try {

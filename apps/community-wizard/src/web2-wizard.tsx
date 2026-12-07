@@ -17,6 +17,7 @@ import {
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
+import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
 import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import "./setup/setup.css";
 
@@ -389,6 +390,15 @@ export function Web2Wizard() {
    * receipt not yet at the service's safe block. */
   const OBSERVE_TEMPORARY_LIMIT = 5;
   const temporaryFailures = new Map<string, number>();
+  /** How long a host that is not running is observed before setup stops:
+   * the Linux apply's own container start timeout (120 s) plus its ingress
+   * readiness wait (INSTALLATION_INGRESS_WAIT_MS, 210 s). Observation only;
+   * a reload or Try again observes for another budget. */
+  const INSTALL_STARTUP_BUDGET_MS = 330_000;
+  /** When this page entered each bounded step. */
+  const observedSince = new Map<string, number>();
+  /** Consecutive revision refusals per step (another client moved first). */
+  const conflicted = new Map<string, number>();
   /** Every expected recipient has a sent top-up. */
   const fundingSent = (v: Web2Snapshot["view"]) => {
     const topups = v.enrollment?.operations.filter((op) => op.kind === "topup") ?? [];
@@ -434,7 +444,9 @@ export function Web2Wizard() {
         auto?: [
           string,
           () => Promise<Web2Snapshot>,
-          then?: { every: number } | { unsettled: string; retry?: () => Promise<Web2Snapshot> },
+          then?:
+            | { every: number; budget?: number; unsettled?: string }
+            | { unsettled: string; retry?: () => Promise<Web2Snapshot> },
         ];
       }
     | { page: "failed"; message: string }
@@ -461,7 +473,28 @@ export function Web2Wizard() {
         approve: async () => send("authorize", { signature: await sign(v.challenge) }),
       };
     if (!v.installationAvailable) return { page: "cant-continue" };
-    if (!installRunning() && !registrationConsumed()) {
+    const registration = operations("registration")[0];
+    if (!registration && v.registrationRetryRequired && !installRunning())
+      // A registration attempt ended without an acknowledgement and the host
+      // is not seen running. Only read: registration status first (a recorded
+      // registration settles it without the host), then the host. Never
+      // install, redeem or re-apply here; once running is recorded, the
+      // registration check below stops for Try again.
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: [
+          "register-host",
+          async () => {
+            const status = await send("registration-status");
+            if (status.view.enrollment?.operations.some((op) => op.kind === "registration")) return status;
+            return api.send("installation-observe", {}, status);
+          },
+          { every: OBSERVE_MS, budget: INSTALL_STARTUP_BUDGET_MS, unsettled: "Your community is not running on this server." },
+        ],
+      };
+    // Install only before any registration attempt.
+    if (!installRunning() && !registration && !v.registrationRetryRequired) {
       if (!v.installPlan)
         return { page: "wait", kind: "preparing", auto: ["install-prepare", () => send("installation-prepare")] };
       const install = async () => {
@@ -479,6 +512,32 @@ export function Web2Wizard() {
           setInstalling(false);
         }
       };
+      // An approved install was sent and the host has not been seen running.
+      // Only observe: installation-observe records what the host reports and
+      // cannot apply, redeem, top up or restart.
+      const observeInstall = () => send("installation-observe");
+      // A host seen starting or unavailable was applied before: observe it
+      // within the startup budget, then stop; Try again observes again.
+      const state = v.observation?.state;
+      if (state === "starting" || state === "unavailable")
+        return {
+          page: "wait",
+          kind: "installing",
+          auto: [
+            "install-observe",
+            observeInstall,
+            { every: OBSERVE_MS, budget: INSTALL_STARTUP_BUDGET_MS, unsettled: "Install was not confirmed." },
+          ],
+        };
+      if (v.installationUnconfirmed) {
+        // The host shows no start after an apply whose outcome is unknown.
+        // Read once; only Try again sends the approved install again.
+        return {
+          page: "wait",
+          kind: "installing",
+          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", retry: install }],
+        };
+      }
       if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
       return { page: "approve", kind: "install", approve: install };
     }
@@ -486,7 +545,6 @@ export function Web2Wizard() {
     // (read-only reconcile on a timer). An unsent one (planned or signed) or
     // a missing one needs its mutation, which the service resumes per
     // operation and which runs once per attempt. A reverted one is final.
-    const registration = operations("registration")[0];
     // The service funds each recipient with its own top-up operation, one
     // after another, so an interruption can leave some recipients without one.
     const topups = operations("topup");
@@ -554,6 +612,14 @@ export function Web2Wizard() {
     if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
     return { page: "live", origin: v.selection!.origin };
   };
+  const progress = (kind: WaitKind) => {
+    const v = view()!;
+    return waitProgress(kind, {
+      observation: v.observation,
+      operations: v.enrollment?.operations,
+      fundedRecipients: v.fundingAvailable ? v.recipients.length : 0,
+    });
+  };
   // Steps that need no decision run once per stage. Try again forgets the
   // attempt so the stage can run again.
   createEffect(
@@ -573,20 +639,52 @@ export function Web2Wizard() {
         temporaryFailures.set(key, count);
         return (e as { status?: number })?.status === 503 && count <= OBSERVE_TEMPORARY_LIMIT;
       };
+      // Another client moved first: the runner refused this step on its
+      // revision check before any effect. Re-read state. A new stage runs at
+      // once; if the page still asks for this step, it runs again only on the
+      // observation cadence and, when bounded, within the same deadline.
+      const conflict = (e: unknown) => {
+        if ((e as { code?: string })?.code !== "web2_revision_changed") return false;
+        conflicted.set(key, (conflicted.get(key) ?? 0) + 1);
+        return true;
+      };
+      const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
       const attempt = () =>
-        void perform(run, false, observe ? temporary : undefined).then((ok) => {
-          if (ok) temporaryFailures.delete(key);
+        void perform(run, false, settle).then((ok) => {
+          if (!ok) return;
+          temporaryFailures.delete(key);
+          conflicted.delete(key);
         });
+      // A bounded step's deadline runs from when this page entered it.
+      if (then && "every" in then && then.budget !== undefined && !observedSince.has(key))
+        observedSince.set(key, Date.now());
       if (!attempted.has(key)) {
         attempted.add(key);
         attempt();
         return;
       }
-      if (then && "unsettled" in then) {
-        setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
+      if (!then || !("every" in then)) {
+        const refused = conflicted.get(key);
+        if (refused) {
+          // A one-shot step refused before any effect: ask again on the
+          // cadence, and stop if another client keeps moving first.
+          if (refused > OBSERVE_TEMPORARY_LIMIT) {
+            setFailure({ kind: "stopped", message: "Setup is continuing in another tab." });
+            return;
+          }
+          const timer = window.setTimeout(attempt, OBSERVE_MS);
+          return () => window.clearTimeout(timer);
+        }
+        if (then) setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
         return;
       }
-      if (!then) return;
+      // A bounded observation stops setup once its budget has passed.
+      if (then.budget !== undefined) {
+        if (Date.now() - observedSince.get(key)! >= then.budget) {
+          setFailure({ kind: "stopped", message: then.unsettled ?? "Setup did not finish." });
+          return;
+        }
+      }
       // Each new snapshot re-arms the observation; leaving the wait cancels it.
       const timer = window.setTimeout(attempt, then.every);
       return () => window.clearTimeout(timer);
@@ -596,6 +694,8 @@ export function Web2Wizard() {
     const explicit = failure();
     attempted.clear();
     temporaryFailures.clear();
+    observedSince.clear();
+    conflicted.clear();
     if (explicit?.kind === "stopped" && explicit.retry) {
       setFailure(null);
       void perform(explicit.retry);
@@ -743,7 +843,7 @@ export function Web2Wizard() {
             )}
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
-            {(s) => <WaitPage domain={new URL(view()!.selection!.origin).host} kind={s().kind} />}
+            {(s) => <WaitPage kind={s().kind} progress={progress(s().kind)} />}
           </Match>
           <Match when={stage().page === "failed" && (stage() as Extract<Stage, { page: "failed" }>)}>
             {(s) => (
