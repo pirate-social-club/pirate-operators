@@ -48,6 +48,50 @@ export async function communityMediaApi(
         { headers },
       );
     const actor = await auth.actor(request, write);
+    const songMatch =
+      /^\/api\/media\/songs\/(0x[0-9a-f]{64})(?:\/(preflight))?$/.exec(
+        url.pathname,
+      );
+    if (songMatch) {
+      requireMedia(actor, "media_authentication_required", 401);
+      const [, postId, action] = songMatch;
+      if (!action && request.method === "GET") {
+        return Response.json(await service.songFacts(actor, postId!), {
+          headers,
+        });
+      }
+      if (action === "preflight" && request.method === "POST") {
+        const bytes = await readMediaBody(request, 8192);
+        let body: {
+          song_post_id?: unknown;
+          interval?: unknown;
+          dance_intent?: unknown;
+        };
+        try {
+          body = JSON.parse(new TextDecoder().decode(bytes)) as {
+            song_post_id?: unknown;
+            interval?: unknown;
+            dance_intent?: unknown;
+          };
+        } catch {
+          throw new MediaError("invalid_media_intent");
+        }
+        requireMedia(
+          body && typeof body === "object" && body.song_post_id === postId,
+          "invalid_media_intent",
+        );
+        return Response.json(
+          await service.preflight(
+            actor,
+            postId!,
+            body.interval,
+            body.dance_intent,
+          ),
+          { headers },
+        );
+      }
+      throw new MediaError("method_not_allowed", 405);
+    }
     if (url.pathname === "/api/media/capability" && request.method === "GET") {
       requireMedia(actor, "media_authentication_required", 401);
       const song = await service.ports.song(

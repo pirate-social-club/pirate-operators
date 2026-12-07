@@ -8,7 +8,7 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import {
   karaokeStageLinesOf,
   type KaraokeTimedLine,
@@ -179,6 +179,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       elapsedMs: number;
       at: number;
     } | null>(null);
+  // A prop expression is re-read on every clock tick; mapping the song there
+  // rebuilt every word span twenty times a second. Map it once per song.
+  const stageLines = createMemo(() => karaokeStageLinesOf(song()?.lines ?? []));
   const bought = new Set<string>();
   let attemptStart: unknown = null,
     playback: HTMLAudioElement | null = null,
@@ -821,7 +824,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             ? value.result.body.ticketId
             : null;
       if (expected && actual !== expected) {
-        if (finished()) setResultError("Couldn't check publication.");
+        if (finished()) setResultError("Couldn't check right now.");
         else setResultPhase("unavailable");
         return;
       }
@@ -839,7 +842,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } catch (error) {
       if (isCurrentOwner()) {
         if (isLearningAuthorityLoss(error)) loseAuthority(error);
-        else if (finished()) setResultError("Couldn't check publication.");
+        else if (finished()) setResultError("Couldn't check right now.");
         else setResultPhase("unavailable");
       }
     }
@@ -930,7 +933,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   rewardSlot={
                     <>
                       <KaraokeCompletionStatus
-                        state={finished()?.record.publication?.state ?? null}
+                        publication={finished()?.record.publication ?? null}
                         error={finished() ? resultError() : null}
                         onCheck={() => void checkResult()}
                       />
@@ -938,7 +941,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                     </>
                   }
                   instrumentalAudioUrl={port.playbackUrl()}
-                  lines={karaokeStageLinesOf(timed().lines)}
+                  lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
                   singingStatus={singingStatus()}
                   summary={finished()?.result.presentation ?? null}

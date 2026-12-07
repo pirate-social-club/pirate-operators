@@ -23,6 +23,8 @@ const supportPaths = [
   "test/dance-async-resize-story-fixtures.tsx",
   "test/dance-source-fixtures.ts",
   "test/dance-command-storage.ts",
+  "test/profile-composition-inputs.tsx",
+  "test/shell-composition-inputs.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

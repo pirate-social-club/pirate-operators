@@ -18,6 +18,50 @@ const names = [
   "packages/community/catalog-obligation.sql",
   "packages/community/native-business.sql",
 ];
+const privateDanceMigrations = [
+  [
+    "0022_dance_private_practice.sql",
+    "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
+  ],
+  [
+    "0023_dance_private_verdict_release.sql",
+    "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
+  ],
+] as const;
+const catalogPrivateDanceContext =
+  "UPDATE catalog_phase_schema_guard SET private_dance=";
+const defaultCatalogPrivateDanceContext =
+  "-- catalog-phase-statement\n" +
+  catalogPrivateDanceContext +
+  "0 WHERE singleton=1;";
+const defaultNativePrivateDanceContext =
+  "WITH private_dance_context(enabled) AS (VALUES (0)),";
+const boundNativePrivateDanceContext =
+  "WITH private_dance_context(enabled) AS (VALUES (?)),";
+
+/** The bootstrap calls this after verifying numbered source bytes and ledger. */
+export function selectWeb2PrivateDance(
+  migrations: readonly { name: string; sha256: string }[],
+) {
+  const matches = migrations.filter((row) =>
+    privateDanceMigrations.some(([name]) => row.name === name),
+  );
+  if (!matches.length) return false;
+  const start = migrations.findIndex(
+    (row) => row.name === privateDanceMigrations[0][0],
+  );
+  if (
+    matches.length !== privateDanceMigrations.length ||
+    start < 0 ||
+    !privateDanceMigrations.every(
+      ([name, sha256], i) =>
+        migrations[start + i]?.name === name &&
+        migrations[start + i]?.sha256 === sha256,
+    )
+  )
+    throw Error("web2_private_dance_migrations_changed");
+  return true;
+}
 const digest = async (text: string) =>
   Array.from(
     new Uint8Array(
@@ -31,7 +75,10 @@ const schemaDocument = `(SELECT json_group_array(json_array(type,name,tbl_name,s
 const guard =
   "CREATE TABLE _pirate_web2_transition_guard(valid INTEGER NOT NULL CONSTRAINT web2_schema_refusal CHECK(valid=1))";
 
-async function validateWeb2SchemaPlan(input: Web2SchemaPlan) {
+export async function validateWeb2SchemaPlan(
+  input: Web2SchemaPlan,
+  options: { privateDance?: boolean } = {},
+) {
   const plan = structuredClone(input);
   if (
     plan?.schema !== "pirate.linux-web2-schema/1" ||
@@ -54,17 +101,35 @@ async function validateWeb2SchemaPlan(input: Web2SchemaPlan) {
     )
       throw Error("web2_schema_source_changed");
   }
-  return { plan, manifestSha256: await digest(JSON.stringify(plan)) };
+  const privateDance = options.privateDance === true;
+  const nativeGuard = plan.overlays[2]?.statements[3];
+  if (
+    privateDance &&
+    plan.overlays[0]?.statements[2]?.trim() !== defaultCatalogPrivateDanceContext
+  )
+    throw Error("web2_catalog_private_dance_context_changed");
+  if (
+    privateDance &&
+    nativeGuard?.split(defaultNativePrivateDanceContext).length !== 2
+  )
+    throw Error("web2_native_private_dance_context_changed");
+  const selected = privateDance ? { plan, privateDance: true } : plan;
+  const manifestSha256 = await digest(JSON.stringify(selected));
+  return { plan, privateDance, manifestSha256 };
 }
 
 export async function initializeWeb2Schema(
   db: D1Database,
   input: Web2SchemaPlan,
   releaseSha256: string,
+  options: { privateDance?: boolean } = {},
 ) {
   if (!/^[a-f0-9]{64}(?![\s\S])/.test(releaseSha256))
     throw Error("web2_schema_plan_invalid");
-  const { plan, manifestSha256 } = await validateWeb2SchemaPlan(input);
+  const { plan, privateDance, manifestSha256 } = await validateWeb2SchemaPlan(
+    input,
+    options,
+  );
   const existing = await db
     .prepare(
       "SELECT name FROM sqlite_schema WHERE lower(name)='_pirate_web2_schema'",
@@ -91,8 +156,23 @@ export async function initializeWeb2Schema(
     db.prepare(
       "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1),manifest_sha256 TEXT NOT NULL,release_sha256 TEXT NOT NULL,schema_json TEXT NOT NULL)",
     ),
-    ...plan.overlays.flatMap((row) =>
-      row.statements.map((sql) => db.prepare(sql)),
+    ...plan.overlays.flatMap((row, overlay) =>
+      row.statements.map((sql, statement) => {
+        if (privateDance && overlay === 0 && statement === 2)
+          return db
+            .prepare(catalogPrivateDanceContext + "? WHERE singleton=1")
+            .bind(1);
+        if (privateDance && overlay === 2 && statement === 3)
+          return db
+            .prepare(
+              sql.replace(
+                defaultNativePrivateDanceContext,
+                boundNativePrivateDanceContext,
+              ),
+            )
+            .bind(1);
+        return db.prepare(sql);
+      }),
     ),
     db.prepare(guard),
     db.prepare(
@@ -126,9 +206,12 @@ export async function upgradeWeb2Schema(
       sql: string;
       statements: string[];
     }>;
+    privateDance?: boolean;
   },
 ) {
-  const { manifestSha256 } = await validateWeb2SchemaPlan(input);
+  const { manifestSha256 } = await validateWeb2SchemaPlan(input, {
+    privateDance: options.privateDance,
+  });
   const verified = await web2NativeUpgrade(
     options.upgradeRaw,
     options.originalRaw,

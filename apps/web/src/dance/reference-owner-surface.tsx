@@ -5,43 +5,74 @@ import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
 import { Button } from "@/components/actions/button/button";
 import { Type } from "@/components/data-display/type/type";
+import type { AnyDanceQueue, AnyDanceReview } from "./capture.ts";
 import type {
-  DanceReview,
-  DanceQueue,
+  DanceOperatorQueue,
+  DanceOperatorReview,
   DanceVerdict,
 } from "../../../../packages/dance/contracts.ts";
+
+export type OwnerQueueItem = AnyDanceReview | DanceOperatorReview;
+export type OwnerQueuePage = AnyDanceQueue | DanceOperatorQueue;
+
+const isBlindReview = (r: OwnerQueueItem): r is DanceOperatorReview =>
+  r.version === "pirate.dance-operator-review/1";
+const deadlineOf = (r: OwnerQueueItem) =>
+  isBlindReview(r) ? r.reviewDeadlineMs : r.receipt.reviewDeadlineMs;
+const referenceOf = (r: OwnerQueueItem) =>
+  isBlindReview(r) ? r.reference : r.capture.reference;
+const rubricOf = (r: OwnerQueueItem) =>
+  isBlindReview(r) ? r.rubricText : r.capture.rubricText;
+const durationSamplesOf = (r: OwnerQueueItem) =>
+  isBlindReview(r) ? r.durationSamples : r.capture.durationSamples;
+
 const formatTime = (n: number) =>
   new Date(n).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
   });
-export function DanceOwnerReviewSurface(props: {
+export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceReview>(props: {
   loading: boolean;
   error?: string;
-  page: DanceQueue | null;
-  detail: DanceReview | null;
+  page: {
+    items: T[];
+    cursor: string | null;
+    skipped: { count: number; reasons: Record<string, number> };
+  } | null;
+  detail: T | null;
   privatePreview: JSX.Element;
   referencePreview: JSX.Element;
+  canPreview?: boolean;
   canDecide: boolean;
   status: string;
   previewReady: boolean;
   reviewDisclosure: string;
+  onBack?: () => void;
   onPreview: () => void;
-  onSelect: (r: DanceReview) => void;
+  onSelect: (r: T) => void;
   onMore: () => void;
   onLoad: () => void;
   onDecide: (v: DanceVerdict) => void;
 }) {
+  const canInspect = () => props.canPreview ?? props.canDecide;
   return (
+    <div class="h-dvh overflow-y-auto">
     <main
-      class="mx-auto flex w-full max-w-3xl flex-col gap-5 px-5 py-8"
+      class="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 pb-[max(2rem,env(safe-area-inset-bottom))]"
       data-dance-owner={
         props.loading ? "loading" : props.detail ? "detail" : "queue"
       }
     >
-      <Type as="h1" variant="h1">
-        Dance reviews
-      </Type>
+      <div class="flex items-center justify-between gap-3">
+        <Type as="h1" variant="h1">
+          Dance reviews
+        </Type>
+        <Show when={props.onBack}>
+          <Button variant="secondary" onClick={props.onBack}>
+            Back
+          </Button>
+        </Show>
+      </div>
       <Show when={props.loading}>
         <p aria-busy="true">Checking review access…</p>
       </Show>
@@ -74,11 +105,9 @@ export function DanceOwnerReviewSurface(props: {
                       <p class="text-sm text-muted-foreground">
                         Review before{" "}
                         <time
-                          datetime={new Date(
-                            item.receipt.reviewDeadlineMs,
-                          ).toISOString()}
+                          datetime={new Date(deadlineOf(item)).toISOString()}
                         >
-                          {formatTime(item.receipt.reviewDeadlineMs)}
+                          {formatTime(deadlineOf(item))}
                         </time>
                       </p>
                     </li>
@@ -111,14 +140,12 @@ export function DanceOwnerReviewSurface(props: {
             </Type>
             <p>
               Review before{" "}
-              <time
-                datetime={new Date(r().receipt.reviewDeadlineMs).toISOString()}
-              >
-                {formatTime(r().receipt.reviewDeadlineMs)}
+              <time datetime={new Date(deadlineOf(r())).toISOString()}>
+                {formatTime(deadlineOf(r()))}
               </time>
             </p>
             <p role="status">{props.status}</p>
-            <Show when={props.canDecide}>
+            <Show when={canInspect()}>
               <section class="space-y-3" aria-label="Private recording">
                 <Show
                   when={props.previewReady}
@@ -135,7 +162,7 @@ export function DanceOwnerReviewSurface(props: {
                   {props.privatePreview}
                 </Show>
               </section>
-              <Show when={r().capture.reference}>
+              <Show when={referenceOf(r())}>
                 <section class="space-y-3" aria-label="Reference dance">
                   <Type as="h3" variant="h3">
                     Reference dance
@@ -149,31 +176,33 @@ export function DanceOwnerReviewSurface(props: {
                 <Type as="h3" variant="h3">
                   What to review
                 </Type>
-                <p class="whitespace-pre-wrap">{r().capture.rubricText}</p>
+                <p class="whitespace-pre-wrap">{rubricOf(r())}</p>
                 <p>
-                  Dance interval: 0–{r().capture.durationSamples / 48000}{" "}
-                  seconds. No opening cue is required.
+                  Dance interval: 0–{durationSamplesOf(r()) / 48000} seconds. No
+                  opening cue is required.
                 </p>
-                <p>
-                  By choosing Pass, you confirm you inspected this recording and
-                  accept the performance of the selected dance.
-                </p>
-                <p>{props.reviewDisclosure}</p>
-                <div class="flex flex-wrap gap-3">
-                  <Button
-                    disabled={props.loading}
-                    onClick={() => props.onDecide("pass")}
-                  >
-                    Pass
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    disabled={props.loading}
-                    onClick={() => props.onDecide("not_passed")}
-                  >
-                    Not passed
-                  </Button>
-                </div>
+                <Show when={props.canDecide}>
+                  <p>
+                    By choosing Pass, you confirm you inspected this recording and
+                    accept the performance of the selected dance.
+                  </p>
+                  <p>{props.reviewDisclosure}</p>
+                  <div class="flex flex-wrap gap-3">
+                    <Button
+                      disabled={props.loading}
+                      onClick={() => props.onDecide("pass")}
+                    >
+                      Pass
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={props.loading}
+                      onClick={() => props.onDecide("not_passed")}
+                    >
+                      Not passed
+                    </Button>
+                  </div>
+                </Show>
               </section>
             </Show>
           </>
@@ -185,5 +214,6 @@ export function DanceOwnerReviewSurface(props: {
         </Button>
       </Show>
     </main>
+    </div>
   );
 }

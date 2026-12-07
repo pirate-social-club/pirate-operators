@@ -16,9 +16,10 @@ import {
 
 import { GUIDED_TAKE_MAX_DURATION_SECONDS } from "./clip-duration.ts";
 import {
+  cameraFailure,
   createCaptureFailureBoundary,
-  VideoCaptureError,
   videoAdmissionProblem,
+  VideoCaptureError,
 } from "./capture-failure.ts";
 import {
   isPortraitFrame,
@@ -232,11 +233,8 @@ async function openCameraStream(): Promise<MediaStream> {
       },
       audio: true,
     });
-  } catch {
-    throw new VideoCaptureError(
-      "camera_denied",
-      "Camera or microphone access is off.",
-    );
+  } catch (error) {
+    throw cameraFailure(error);
   }
 }
 

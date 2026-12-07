@@ -66,6 +66,11 @@ export const SONG_CLIP_POLICY: MediaDurationPolicy = Object.freeze({
   minSamples: 3 * SAMPLE_RATE,
   maxSamples: 15 * SAMPLE_RATE,
 });
+export const NEW_CHOREOGRAPHY_CLIP_POLICY: MediaDurationPolicy = Object.freeze({
+  version: "dance-choreography/1",
+  minSamples: 6 * SAMPLE_RATE,
+  maxSamples: 15 * SAMPLE_RATE,
+});
 export function validateIntent(
   raw: MediaIntent,
   song: PublishedMediaSong,
@@ -96,6 +101,25 @@ export function validateIntent(
     403,
   );
   requireMedia(
+    raw.danceIntent === undefined ||
+      raw.danceIntent === "none" ||
+      raw.danceIntent === "new_choreography",
+    "invalid_media_dance_intent",
+  );
+  if (raw.danceIntent === "new_choreography") {
+    requireMedia(
+      raw.purpose === "public-feed" && raw.publicConsent === true,
+      "invalid_media_dance_intent",
+      403,
+    );
+    integer(
+      raw.durationSamples,
+      NEW_CHOREOGRAPHY_CLIP_POLICY.minSamples,
+      NEW_CHOREOGRAPHY_CLIP_POLICY.maxSamples,
+    );
+    requireMedia(raw.durationSamples % 48 === 0, "invalid_media_integer");
+  }
+  requireMedia(
     raw.songKey === song.songKey && raw.songRevision === song.songRevision,
     "media_song_revision_changed",
     409,
@@ -109,18 +133,21 @@ export function validateIntent(
 }
 export function sameBinding(a: MediaBinding, b: MediaBinding): boolean {
   return (
-    [
-      "communityId",
-      "accountId",
-      "songKey",
-      "songRevision",
-      "audioSha256",
-      "recordingSha256",
-      "startSample",
-      "durationSamples",
-      "mediaPolicyVersion",
-    ] as const
-  ).every((key) => a[key] === b[key]);
+    (
+      [
+        "communityId",
+        "accountId",
+        "songKey",
+        "songRevision",
+        "audioSha256",
+        "recordingSha256",
+        "startSample",
+        "durationSamples",
+        "mediaPolicyVersion",
+      ] as const
+    ).every((key) => a[key] === b[key]) &&
+    (a.danceIntent ?? "none") === (b.danceIntent ?? "none")
+  );
 }
 export function readyFacts(record: MediaRecord): ReadyMedia {
   requireMedia(
@@ -140,16 +167,19 @@ export function readyFacts(record: MediaRecord): ReadyMedia {
     startSample,
     durationSamples,
     mediaPolicyVersion,
+    danceIntent,
     version,
     id,
     revision,
     purpose,
     rendition,
+    sealedAt,
     readyAt,
     expiresAt,
     submissionId,
     trustedSubmittedAtMs,
     reviewDeadlineMs,
+    showPubliclyIfPassed,
   } = record;
   return {
     communityId,
@@ -161,16 +191,19 @@ export function readyFacts(record: MediaRecord): ReadyMedia {
     startSample,
     durationSamples,
     mediaPolicyVersion,
+    ...(danceIntent ? { danceIntent } : {}),
     version,
     id,
     revision,
     purpose,
     rendition: { ...rendition },
+    ...(sealedAt !== undefined ? { sealedAt } : {}),
     readyAt,
     expiresAt,
     submissionId,
     trustedSubmittedAtMs,
     reviewDeadlineMs,
+    ...(showPubliclyIfPassed !== undefined ? { showPubliclyIfPassed } : {}),
   };
 }
 export function terminal(record: MediaRecord) {

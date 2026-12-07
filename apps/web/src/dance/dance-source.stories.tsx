@@ -128,6 +128,8 @@ export const UnknownSubmission = {
   },
 };
 export const PermissionRefused = { render: render("permission") };
+export const NoCamera = { render: render("no_camera") };
+export const CameraBusy = { render: render("camera_busy") };
 export const AlreadyWaiting = { render: render("pending") };
 export const OwnerCannotRecord = { render: render("owner") };
 export const SlowProcessing = { render: render("slow") };

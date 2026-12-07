@@ -1,5 +1,5 @@
-import type { DanceCapture } from "./capture.ts";
-import type { DanceConsentPolicy, DanceReview } from "../../../../packages/dance/contracts.ts";
+import type { AnyDanceReview, DanceCapture } from "./capture.ts";
+import type { DanceConsentPolicy } from "../../../../packages/dance/contracts.ts";
 import type { DanceClient } from "./client.ts";
 import { privateAccessLost } from "./client.ts";
 import type { DanceTake } from "./media-port.ts";
@@ -7,7 +7,7 @@ export interface DanceLearnerState {
   phase: "capture" | "preview" | "submission_unknown" | "submitted" | "denied";
   capture: DanceCapture | null;
   take: DanceTake | null;
-  review: DanceReview | null;
+  review: AnyDanceReview | null;
   busy: boolean;
   error: string;
 }
