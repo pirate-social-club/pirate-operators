@@ -29,11 +29,13 @@ import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
+  abortPreSwapWeb2Restore,
   executeWeb2StatePreservingUpgrade,
   inspectWeb2UpgradeStatus,
   restoreWeb2PreMigrationBackup,
   rollbackStoppedWeb2Upgrade,
   tryRecoverCompletedWeb2Upgrade,
+  type Web2AbortPreSwapRestoreOutcome,
   type Web2RestoreOutcome,
   type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeOfflineStatus,
@@ -64,7 +66,8 @@ export type Web2UpgradeOperationAction =
   | "upgrade"
   | "rollback"
   | "status"
-  | "restore-backup";
+  | "restore-backup"
+  | "abort-restore-pre-swap";
 
 const configurationBytes = memoryIpfsCache({
   entries: 64,
@@ -104,18 +107,21 @@ export async function runWeb2UpgradeOperation(
   restoreOverrides?: {
     backupManifestPath?: string;
     expectedBackupManifestSha256?: string;
+    allowAbsentPreSwapSuccessor?: boolean;
   },
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
   | Web2RestoreOutcome
+  | Web2AbortPreSwapRestoreOutcome
   | { rolledBack: true; installationId: string; restoredGeneration: number }
 > {
   assert(
     action === "upgrade" ||
       action === "rollback" ||
       action === "status" ||
-      action === "restore-backup",
+      action === "restore-backup" ||
+      action === "abort-restore-pre-swap",
     "web2_upgrade_cli_action_invalid",
   );
   const cfg = await readPrivateJSON<Web2UpgradeOperationConfiguration>(
@@ -214,6 +220,21 @@ export async function runWeb2UpgradeOperation(
       };
     }
 
+    if (action === "abort-restore-pre-swap") {
+      return await abortPreSwapWeb2Restore(
+        {
+          lease,
+          trust: cfg.trust,
+          priorPolicy: cfg.priorPolicy,
+          ...(cfg.successorPolicy
+            ? { successorPolicy: cfg.successorPolicy }
+            : {}),
+          now: Date.now,
+        },
+        signal,
+      );
+    }
+
     if (action === "restore-backup") {
       return await restoreWeb2PreMigrationBackup(
         {
@@ -237,6 +258,9 @@ export async function runWeb2UpgradeOperation(
                   restoreOverrides?.expectedBackupManifestSha256 ??
                   cfg.expectedBackupManifestSha256,
               }
+            : {}),
+          ...(restoreOverrides?.allowAbsentPreSwapSuccessor === true
+            ? { allowAbsentPreSwapSuccessor: true }
             : {}),
           ...(cfg.readback ? { readback: cfg.readback } : {}),
           now: Date.now,
@@ -428,8 +452,14 @@ if (
   let actionArg: string | undefined;
   let backupArg: string | undefined;
   let expectedDigestArg: string | undefined;
-  for (let i = 0; i < args.length; i += 2) {
+  let allowAbsentPreSwapSuccessor = false;
+  for (let i = 0; i < args.length; ) {
     const flag = args[i];
+    if (flag === "--allow-absent-pre-swap-successor") {
+      allowAbsentPreSwapSuccessor = true;
+      i += 1;
+      continue;
+    }
     const value = args[i + 1];
     assert(typeof value === "string" && value.length > 0, "web2_upgrade_cli_args_invalid");
     if (flag === "--config") configArg = value;
@@ -437,14 +467,20 @@ if (
     else if (flag === "--backup") backupArg = value;
     else if (flag === "--expected-manifest-sha256") expectedDigestArg = value;
     else assert(false, "web2_upgrade_cli_args_invalid");
+    i += 2;
   }
+  assert(
+    !allowAbsentPreSwapSuccessor || actionArg === "restore-backup",
+    "web2_upgrade_cli_args_invalid",
+  );
   assert(
     configArg?.startsWith("/") &&
       (actionArg === "upgrade" ||
         actionArg === "rollback" ||
         actionArg === "status" ||
-        actionArg === "restore-backup"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup> [--backup <path>] [--expected-manifest-sha256 <sha256>]",
+        actionArg === "restore-backup" ||
+        actionArg === "abort-restore-pre-swap"),
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap> [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -456,11 +492,14 @@ if (
       configArg!,
       actionArg,
       cancellation.signal,
-      backupArg || expectedDigestArg
+      backupArg || expectedDigestArg || allowAbsentPreSwapSuccessor
         ? {
             ...(backupArg ? { backupManifestPath: backupArg } : {}),
             ...(expectedDigestArg
               ? { expectedBackupManifestSha256: expectedDigestArg }
+              : {}),
+            ...(allowAbsentPreSwapSuccessor
+              ? { allowAbsentPreSwapSuccessor: true }
               : {}),
           }
         : undefined,

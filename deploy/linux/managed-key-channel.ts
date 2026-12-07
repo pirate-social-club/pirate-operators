@@ -195,16 +195,24 @@ export async function startManagedKeyAgent(input:{
         assert(/^[a-f0-9]{64}$/.test(admission.durableScope)&&/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&
           /^0x[0-9a-f]{64}$/.test(admission.releaseSourceDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
         if(admission.registeredPlan){
+          const hasPpRev=Object.hasOwn(admission.registeredPlan,"privatePracticeConfigurationRevision");
+          const hasPpSha=Object.hasOwn(admission.registeredPlan,"privatePracticeConfigurationSha256");
+          assert(hasPpRev===hasPpSha,"web2_record_admission_invalid");
           exactKeys({...admission.registeredPlan},[
             "currentAdmissionFile","boundRuntimeFile","registrationAuthority",
-            ...(Object.hasOwn(admission.registeredPlan,"privatePracticeConfigurationRevision")
-              ? ["privatePracticeConfigurationRevision"] : []),
+            ...(hasPpRev ? ["privatePracticeConfigurationRevision","privatePracticeConfigurationSha256"] : []),
           ]);
           exactKeys({...admission.registeredPlan.registrationAuthority},["registrar","registrarRevision","maxSafeBlockAgeSeconds"]);
-          const {currentAdmissionFile,boundRuntimeFile,privatePracticeConfigurationRevision}=admission.registeredPlan;
+          const {currentAdmissionFile,boundRuntimeFile,privatePracticeConfigurationRevision,privatePracticeConfigurationSha256}=admission.registeredPlan;
           assert(currentAdmissionFile.startsWith("/") && boundRuntimeFile.startsWith("/"),"web2_record_admission_invalid");
           if(privatePracticeConfigurationRevision!==undefined){
-            assert(Number.isSafeInteger(privatePracticeConfigurationRevision)&&privatePracticeConfigurationRevision>=2,"web2_record_admission_invalid");
+            assert(
+              Number.isSafeInteger(privatePracticeConfigurationRevision) &&
+                privatePracticeConfigurationRevision>=2 &&
+                typeof privatePracticeConfigurationSha256==="string" &&
+                /^[a-f0-9]{64}(?![\s\S])/.test(privatePracticeConfigurationSha256),
+              "web2_record_admission_invalid",
+            );
           }
         }
       } else {

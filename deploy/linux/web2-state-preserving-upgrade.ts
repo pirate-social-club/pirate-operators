@@ -98,6 +98,7 @@ import {
   type MigrationPlanDocument,
   type ObjectInventoryRecord,
   type PreservedControlFileRecord,
+  type Web2PreMigrationBackupManifest,
 } from "./web2-append-only-backup.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
@@ -2358,6 +2359,17 @@ export async function executeWeb2StatePreservingUpgrade(
       "web2_upgrade_prior_generation_mismatch",
       409,
     );
+    const prevEnr = verifiedPrior.upgrade.record.body.enrollment;
+    if (prevEnr.schema === "pirate.linux-web2-enrollment-evidence/1") {
+      const monotonicOk =
+        freshEvidence.configurationRevision === prevEnr.configurationRevision
+          ? freshEvidence.configurationSha256 === prevEnr.configurationSha256
+          : Number.isSafeInteger(freshEvidence.configurationRevision) &&
+            freshEvidence.configurationRevision >
+              prevEnr.configurationRevision &&
+            freshEvidence.configurationSha256 !== prevEnr.configurationSha256;
+      insist(monotonicOk, "web2_upgrade_registration_lineage_changed", 409);
+    }
     previousPlanDigest = nativeDigest(verifiedPrior.upgrade.record.body);
     previousUpgradeDigest = verifiedPrior.upgradeDigest;
   }
@@ -4217,6 +4229,12 @@ export async function restoreWeb2PreMigrationBackup(
       | "timeoutMs"
     >;
     now: () => number;
+    /** Optional explicit opt-in acknowledging that a stopped successor
+     * container was removed/pruned BEFORE the database swap began. Permitted
+     * ONLY when durable on-disk swap evidence proves swap has not started,
+     * every successor container is absent (never for foreign/changed IDs),
+     * maintenance guard is held, and queue state is compatible. */
+    allowAbsentPreSwapSuccessor?: boolean;
     /** Optional programmatic test hooks for interruption testing (never exposed in CLI config). */
     onRestorePhasePersisted?: (
       phase: Web2RestorePhase,
@@ -4720,8 +4738,8 @@ export async function restoreWeb2PreMigrationBackup(
     await maintenanceGuard.assertMaintenanceHeld();
   };
 
-  // W1 safe pre-swap recovery: when resuming at preserving_successor or
-  // swapping_database, if the SAME authenticated successor container (exact
+  // Helper validating observed live/stopped successor container IDs against
+  // immutable boundSuccessorIds persisted across retries and pre-swap rewinds.
   const assertBoundSuccessorIdsMatch = (
     boundIds: Record<string, string | null>,
     rows: ReadonlyArray<{ key: string; id: string | null }>,
@@ -4807,27 +4825,37 @@ export async function restoreWeb2PreMigrationBackup(
           : Object.fromEntries(
               restoreJournal.observedSuccessors.map((o) => [o.key, o.id]),
             );
-      assertBoundSuccessorIdsMatch(
-        boundIds,
-        succStates.map((row) => ({
-          key: row.spec.key,
-          id: row.actual !== null ? String(row.actual.Id) : null,
-        })),
+      const allAbsentNow = succStates.every((row) => row.actual === null);
+      const hadPresentBoundId = Object.values(boundIds).some(
+        (id) => id !== null,
       );
-      for (const row of succStates) {
-        const obs = byKey.get(row.spec.key);
-        insist(
-          obs !== undefined,
-          "web2_restore_successor_custody_missing",
-          409,
+      const allowAbsentExit =
+        inputs.allowAbsentPreSwapSuccessor === true &&
+        allAbsentNow &&
+        hadPresentBoundId;
+      if (!allowAbsentExit) {
+        assertBoundSuccessorIdsMatch(
+          boundIds,
+          succStates.map((row) => ({
+            key: row.spec.key,
+            id: row.actual !== null ? String(row.actual.Id) : null,
+          })),
         );
-        insist(
-          obs.id !== null &&
-            row.actual !== null &&
-            String(row.actual.Id) === obs.id,
-          "web2_restore_successor_custody_changed",
-          409,
-        );
+        for (const row of succStates) {
+          const obs = byKey.get(row.spec.key);
+          insist(
+            obs !== undefined,
+            "web2_restore_successor_custody_missing",
+            409,
+          );
+          insist(
+            obs.id !== null &&
+              row.actual !== null &&
+              String(row.actual.Id) === obs.id,
+            "web2_restore_successor_custody_changed",
+            409,
+          );
+        }
       }
       const swapEvidence = await inspectRestoreSwapEvidence({
         databaseRoot: priorPolicy.graph.stateRoots.database!,
@@ -4843,20 +4871,32 @@ export async function restoreWeb2PreMigrationBackup(
       void custodyErr;
       await checkLive();
       await ensureRestoreStopFenceHeld();
+      if (allowAbsentExit) {
+        await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+      }
       const stageDir = join(
         dirname(priorPolicy.graph.stateRoots.database!),
         `.restore-db-stage-${restoreJournal.restoreId}`,
       );
       await rm(stageDir, { recursive: true, force: true }).catch(() => {});
       const nextReobserveCount = (restoreJournal.reobserveCount ?? 0) + 1;
-      await lease.record("web2-restore-pre-swap-custody-reobserve", {
-        restoreId: restoreJournal.restoreId,
-        fromPhase: restoreJournal.phase,
-        reobserveCount: nextReobserveCount,
-        swapEvidence,
-      });
+      const nextBoundIds: Record<string, string | null> = allowAbsentExit
+        ? Object.fromEntries(succStates.map((row) => [row.spec.key, null]))
+        : boundIds;
+      await lease.record(
+        allowAbsentExit
+          ? "web2-restore-absent-pre-swap-successor-acknowledged"
+          : "web2-restore-pre-swap-custody-reobserve",
+        {
+          restoreId: restoreJournal.restoreId,
+          fromPhase: restoreJournal.phase,
+          reobserveCount: nextReobserveCount,
+          priorBoundIds: boundIds,
+          swapEvidence,
+        },
+      );
       await advanceRestore("stopping_successor", {
-        boundSuccessorIds: boundIds,
+        boundSuccessorIds: nextBoundIds,
         reobserveCount: nextReobserveCount,
         preservedSuccessorDir: undefined,
         preservedSuccessorManifestSha256: undefined,
@@ -4870,7 +4910,7 @@ export async function restoreWeb2PreMigrationBackup(
   // and bind exact observed successor identity/lifetime into the restore journal.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
     await checkLive();
-    const priorBoundIds: Record<string, string | null> | undefined =
+    let priorBoundIds: Record<string, string | null> | undefined =
       restoreJournal.boundSuccessorIds ??
       (Array.isArray(restoreJournal.observedSuccessors)
         ? Object.fromEntries(
@@ -4892,13 +4932,58 @@ export async function restoreWeb2PreMigrationBackup(
           const liveStates = await succController.inspectRollbackSafety(
             signal ?? AbortSignal.timeout(45_000),
           );
-          assertBoundSuccessorIdsMatch(
-            priorBoundIds,
-            liveStates.map((row) => ({
-              key: row.spec.key,
-              id: row.actual !== null ? String(row.actual.Id) : null,
-            })),
+          const allAbsentLive = liveStates.every((row) => row.actual === null);
+          const hadPresentPrior = Object.values(priorBoundIds).some(
+            (id) => id !== null,
           );
+          if (
+            inputs.allowAbsentPreSwapSuccessor === true &&
+            allAbsentLive &&
+            hadPresentPrior
+          ) {
+            const swapEvidence = await inspectRestoreSwapEvidence({
+              databaseRoot: priorPolicy.graph.stateRoots.database!,
+              restoreId: restoreJournal.restoreId,
+              manifest: verifiedBackup.manifest,
+            });
+            insist(
+              swapEvidence.state === "not_started",
+              "web2_restore_swap_state_ambiguous",
+              409,
+            );
+            await inspectQueueStateForRestore(
+              priorPolicy.graph.stateRoots.jobs!,
+            );
+            const nextBoundIds = Object.fromEntries(
+              liveStates.map((row) => [row.spec.key, null]),
+            );
+            const nextReobserveCount = (restoreJournal.reobserveCount ?? 0) + 1;
+            await lease.record(
+              "web2-restore-absent-pre-swap-successor-acknowledged",
+              {
+                restoreId: restoreJournal.restoreId,
+                fromPhase: restoreJournal.phase,
+                reobserveCount: nextReobserveCount,
+                priorBoundIds,
+                swapEvidence,
+              },
+            );
+            priorBoundIds = nextBoundIds;
+            await advanceRestore("stopping_successor", {
+              boundSuccessorIds: nextBoundIds,
+              reobserveCount: nextReobserveCount,
+              preservedSuccessorDir: undefined,
+              preservedSuccessorManifestSha256: undefined,
+            });
+          } else {
+            assertBoundSuccessorIdsMatch(
+              priorBoundIds,
+              liveStates.map((row) => ({
+                key: row.spec.key,
+                id: row.actual !== null ? String(row.actual.Id) : null,
+              })),
+            );
+          }
         }
         const stopResult = await succController.stopForRestore(
           signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
@@ -5270,6 +5355,274 @@ export async function restoreWeb2PreMigrationBackup(
     queueState: restoreReceipt.queueState,
   };
   await lease.record("web2-restore-completed", outcome);
+  return outcome;
+}
+
+export interface Web2AbortPreSwapRestoreOutcome {
+  aborted: true;
+  restoreId: string;
+  installationId: string;
+  fromPhase: Web2RestorePhase;
+  restartedGeneration: number;
+  queueState: {
+    sqliteFilesChecked: number;
+    pendingMessages: number;
+    deadMessages: number;
+    pendingAlarms: number;
+  };
+}
+
+/** Evidence-bound recovery for an interrupted pre-swap restore (for example,
+ * when a pending queue message or alarm arrived between pre-stop preflight and
+ * successor stop, leaving web2-restore-journal.json on disk with both
+ * generations stopped). Refuses unconditionally unless durable on-disk swap
+ * evidence proves swapEvidence.state === "not_started" and host control files
+ * remain at the successor generation. Preserves all queue payloads untouched,
+ * releases the maintenance guard, restarts the authenticated successor (never
+ * generation 1) so PersistentQueue can drain or dead-letter safely, and clears
+ * web2-restore-journal.json only after the successor is confirmed running. */
+export async function abortPreSwapWeb2Restore(
+  inputs: {
+    lease: OperationLease;
+    trust: TrustAnchor;
+    priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+    successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
+    now: () => number;
+  },
+  signal?: AbortSignal,
+): Promise<Web2AbortPreSwapRestoreOutcome> {
+  const { lease, now } = inputs;
+  await lease.assertHeld();
+  const checkLive = async () => {
+    assert(!signal?.aborted, "web2_restore_cancelled");
+    await lease.assertHeld();
+    assert(Number.isSafeInteger(now()), "web2_restore_clock_invalid");
+  };
+
+  const priorPolicy = verifyRecord(inputs.priorPolicy, inputs.trust);
+  insist(
+    inputs.successorPolicy !== undefined,
+    "web2_restore_successor_policy_required",
+    409,
+  );
+  const successorPolicy = verifyRecord(inputs.successorPolicy, inputs.trust);
+  insist(
+    priorPolicy.installationId === lease.installationId &&
+      successorPolicy.installationId === lease.installationId &&
+      successorPolicy.graph.durableScope === priorPolicy.graph.durableScope &&
+      successorPolicy.bindingDirectory === priorPolicy.bindingDirectory &&
+      successorPolicy.generation > priorPolicy.generation,
+    "web2_restore_successor_policy_mismatch",
+    409,
+  );
+
+  const planDirectory = priorPolicy.bindingDirectory;
+  const originalPath = join(planDirectory, "web2-original.json");
+  const originalNativePath = join(planDirectory, "web2-original-native.json");
+  const launchPath = join(planDirectory, "web2-launch.json");
+  const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
+
+  const restoreJournal =
+    await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
+  insist(restoreJournal !== null, "web2_restore_journal_missing", 409);
+
+  const signedOriginalPlan =
+    await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath);
+  verifyRecord(signedOriginalPlan, inputs.trust);
+  const originalNative =
+    await readPrivateJSON<Web2NativeOriginal>(originalNativePath);
+  const originalDigest = nativeDigest(originalNative);
+  const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
+
+  insist(
+    restoreJournal.schema === "pirate.web2-pre-migration-restore-journal/1" &&
+      restoreJournal.installationId === lease.installationId &&
+      restoreJournal.durableScope === priorPolicy.graph.durableScope &&
+      restoreJournal.originalDigest === originalDigest &&
+      restoreJournal.restoredGeneration === priorPolicy.generation &&
+      restoreJournal.priorPolicyDigest === priorPolicyDigest &&
+      Object.hasOwn(RESTORE_PHASE_ORDER, restoreJournal.phase),
+    "web2_restore_journal_conflict",
+    409,
+  );
+  insist(
+    RESTORE_PHASE_ORDER[restoreJournal.phase] <=
+      RESTORE_PHASE_ORDER.swapping_database,
+    "web2_restore_abort_past_swap_boundary",
+    409,
+  );
+
+  const manifestFile = await privateFile(
+    restoreJournal.backupManifestPath,
+    16 * 1024 ** 2,
+  );
+  let manifestBytes: Buffer;
+  try {
+    manifestBytes = await manifestFile.readFile();
+  } finally {
+    await manifestFile.close();
+  }
+  insist(
+    hash(manifestBytes) === restoreJournal.backupManifestSha256,
+    "web2_restore_backup_manifest_mismatch",
+    409,
+  );
+  const manifest = JSON.parse(
+    manifestBytes.toString("utf8"),
+  ) as Web2PreMigrationBackupManifest;
+  insist(
+    manifest.schema === "pirate.web2-pre-migration-backup/1" &&
+      manifest.installationId === lease.installationId &&
+      manifest.durableScope === priorPolicy.graph.durableScope &&
+      manifest.originalDigest === originalDigest &&
+      manifest.priorPolicyDigest === priorPolicyDigest &&
+      manifest.successorPolicyDigest === canonicalDigest(inputs.successorPolicy) &&
+      manifest.targetGeneration === successorPolicy.generation,
+    "web2_restore_successor_policy_mismatch",
+    409,
+  );
+
+  // Never trust the journal phase label alone: prove from durable on-disk DB
+  // evidence that zero database swap mutation occurred.
+  const swapEvidence = await inspectRestoreSwapEvidence({
+    databaseRoot: priorPolicy.graph.stateRoots.database!,
+    restoreId: restoreJournal.restoreId,
+    manifest,
+  });
+  insist(
+    swapEvidence.state === "not_started",
+    "web2_restore_abort_past_swap_boundary",
+    409,
+  );
+
+  // Confirm host control files are still at the successor generation.
+  const currentLaunch = await readPrivateJSON<Web2LaunchConfiguration>(
+    launchPath,
+    16 * 1024 ** 2,
+  );
+  verifyRecord(currentLaunch.release, inputs.trust);
+  const currentAdmission = verifyRecord(
+    await readPrivateJSON<SignedRecord<Web2HostAdmission>>(
+      successorPolicy.currentAdmissionFile,
+      16 * 1024 ** 2,
+    ),
+    inputs.trust,
+  );
+  insist(
+    currentLaunch.minimumGeneration === successorPolicy.generation &&
+      currentAdmission.generation === successorPolicy.generation &&
+      currentAdmission.installationId === lease.installationId,
+    "web2_restore_abort_past_swap_boundary",
+    409,
+  );
+
+  // Inspect queue counts strictly read-only without mutating or exposing payloads.
+  const queueSummary = await readQueueStateSummary(
+    priorPolicy.graph.stateRoots.jobs!,
+  );
+
+  // Confirm no unregistered writer or running prior container holds state roots.
+  const allowedContainerNames = new Set([
+    ...priorPolicy.target.containers.map((c) => "/" + c.name),
+    ...successorPolicy.target.containers.map((c) => "/" + c.name),
+  ]);
+  const isStoppedWithPidGone = (actual: any): boolean =>
+    actual === null ||
+    (actual.State?.Running !== true &&
+      actual.State?.Restarting !== true &&
+      actual.State?.Paused !== true &&
+      Number(actual.State?.Pid ?? 0) === 0);
+  const priorController = await createLocalController(
+    priorPolicy.target,
+    lease,
+  );
+  try {
+    const writers = await priorController.inspectStateRootWriters(
+      signal ?? AbortSignal.timeout(45_000),
+    );
+    for (const writer of writers) {
+      insist(
+        allowedContainerNames.has(writer.name),
+        "unregistered_state_writer",
+        409,
+      );
+    }
+    const priorStates = await priorController.inspectRollbackSafety(
+      signal ?? AbortSignal.timeout(45_000),
+    );
+    insist(
+      priorStates.every((r) => isStoppedWithPidGone(r.actual)),
+      "web2_restore_writer_still_running",
+      409,
+    );
+  } finally {
+    await priorController.dispose();
+  }
+
+  // Clean up any partial pre-swap staging directory (never touches databaseRoot or jobs).
+  const stageDir = join(
+    dirname(priorPolicy.graph.stateRoots.database!),
+    `.restore-db-stage-${restoreJournal.restoreId}`,
+  );
+  await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+
+  // Release maintenance guard and start the authenticated successor (gen N+1)
+  // so PersistentQueue can drain or dead-letter its pending entries safely.
+  await releaseMaintenanceGuard(
+    priorPolicy.target.maintenanceDirectory,
+    signal ?? AbortSignal.timeout(15_000),
+  );
+  const succController = await createLocalController(
+    successorPolicy.target,
+    lease,
+  );
+  try {
+    const before = await succController.inspect(
+      signal ?? AbortSignal.timeout(45_000),
+    );
+    if (before.resources.some((r) => r.actual === null)) {
+      await succController.reconcileCreatedForUpgrade(
+        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+        checkLive,
+        { allowStopped: true },
+      );
+    }
+    await succController.start(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkLive,
+    );
+    const after = await succController.inspect(
+      signal ?? AbortSignal.timeout(45_000),
+    );
+    assert(
+      after.resources.every((r) => r.actual?.State.Running === true),
+      "web2_restore_abort_successor_not_running",
+    );
+  } finally {
+    await succController.dispose();
+  }
+
+  // Only remove web2-restore-journal.json AFTER gen N+1 is confirmed running.
+  await rm(restoreJournalPath, { force: true });
+  await syncDirectory(planDirectory);
+
+  const outcome: Web2AbortPreSwapRestoreOutcome = {
+    aborted: true,
+    restoreId: restoreJournal.restoreId,
+    installationId: lease.installationId,
+    fromPhase: restoreJournal.phase,
+    restartedGeneration: successorPolicy.generation,
+    queueState: {
+      sqliteFilesChecked: queueSummary.sqliteFilesChecked,
+      pendingMessages: queueSummary.pendingMessages,
+      deadMessages: queueSummary.deadMessages,
+      pendingAlarms: queueSummary.pendingAlarms,
+    },
+  };
+  await lease.record("web2-restore-aborted-pre-swap", {
+    ...outcome,
+    swapEvidence,
+  });
   return outcome;
 }
 

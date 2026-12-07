@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdtemp, open, readdir, unlink } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, readdir, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   acquireOperation,
@@ -30,7 +30,7 @@ export interface AcquireWeb2ServiceControlOptions {
  * and releases flock(2) with zero stale mutex files left behind. */
 async function withExclusiveReclaimLock<T>(
   directory: string,
-  fn: () => Promise<T>,
+  fn: (assertMutexHeld: () => void) => Promise<T>,
 ): Promise<T> {
   const mutexPath = join(directory, "active-web2-service.reclaim.lock");
   const fh = await open(
@@ -53,9 +53,11 @@ async function withExclusiveReclaimLock<T>(
     {
       stdio: ["pipe", "pipe", "pipe"],
       env: { PATH: "/usr/bin:/bin" },
+      detached: true,
     },
   );
   let stderr = "";
+  let mutexLost = false;
   child.stderr?.on("data", (d) => {
     stderr += String(d);
   });
@@ -69,6 +71,7 @@ async function withExclusiveReclaimLock<T>(
       }
     };
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      mutexLost = true;
       cleanup();
       reject(
         new Error(
@@ -77,6 +80,7 @@ async function withExclusiveReclaimLock<T>(
       );
     };
     const onError = (err: Error) => {
+      mutexLost = true;
       cleanup();
       reject(err);
     };
@@ -89,16 +93,38 @@ async function withExclusiveReclaimLock<T>(
     child.once("exit", onExit);
     child.once("error", onError);
   });
+  const onRuntimeExit = () => {
+    mutexLost = true;
+  };
+  child.once("exit", onRuntimeExit);
+  const assertMutexHeld = () => {
+    assert(
+      !mutexLost && child.exitCode === null && child.signalCode === null,
+      "web2_service_control_reclaim_mutex_lost",
+    );
+  };
+  const killMutexGroup = () => {
+    if (child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        // fall through to direct kill
+      }
+    }
+    child.kill("SIGKILL");
+  };
   try {
-    return await fn();
+    return await fn(assertMutexHeld);
   } finally {
+    child.off("exit", onRuntimeExit);
     const exited = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) {
         resolve();
         return;
       }
       const timer = setTimeout(() => {
-        child.kill("SIGKILL");
+        killMutexGroup();
         resolve();
       }, 3_000);
       child.once("exit", () => {
@@ -109,7 +135,7 @@ async function withExclusiveReclaimLock<T>(
     try {
       child.stdin?.end("\n");
     } catch {
-      child.kill("SIGKILL");
+      killMutexGroup();
     }
     await exited;
   }
@@ -143,7 +169,8 @@ export async function acquireWeb2ServiceControl(
   /** Publish the complete, fsynced owner record atomically with exclusive-create
    * semantics (`link(2)` fails with `EEXIST` if `path` exists), so process loss
    * never leaves an empty or half-written `active-web2-service.json`. */
-  const publishLockFileAtomically = async () => {
+  const publishLockFileAtomically = async (assertMutexHeld: () => void) => {
+    assertMutexHeld();
     const tmpPath = join(
       directory,
       `.active-web2-service.${process.pid}.${randomUUID()}.tmp`,
@@ -167,10 +194,26 @@ export async function acquireWeb2ServiceControl(
       throw writeErr;
     }
     await tmp.close();
+    assertMutexHeld();
+    let linked = false;
     try {
       await link(tmpPath, path);
-    } finally {
+      linked = true;
+    } catch (linkErr) {
       await unlink(tmpPath).catch(() => {});
+      throw linkErr;
+    }
+    try {
+      await unlink(tmpPath);
+    } catch (unlinkErr) {
+      if (linked) {
+        const cur = await lstat(path).catch(() => null);
+        if (cur && cur.dev === idStat.dev && cur.ino === idStat.ino) {
+          await unlink(path).catch(() => {});
+        }
+        await syncDirectory(directory).catch(() => {});
+      }
+      throw unlinkErr;
     }
     await syncDirectory(directory);
     return idStat;
@@ -215,9 +258,9 @@ export async function acquireWeb2ServiceControl(
       }
     }
   };
-  const acquireLockFile = async () => {
+  const acquireLockFile = async (assertMutexHeld: () => void) => {
     try {
-      return await publishLockFileAtomically();
+      return await publishLockFileAtomically(assertMutexHeld);
     } catch (err) {
       if (
         (err as NodeJS.ErrnoException)?.code !== "EEXIST" ||
@@ -225,13 +268,14 @@ export async function acquireWeb2ServiceControl(
       ) {
         throw err;
       }
+      assertMutexHeld();
       await cleanupOrphanedTempLink();
       let existingFile: Awaited<ReturnType<typeof privateFile>>;
       try {
         existingFile = await privateFile(path, 65536);
       } catch (readErr) {
         if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-          return await publishLockFileAtomically();
+          return await publishLockFileAtomically(assertMutexHeld);
         }
         throw readErr;
       }
@@ -258,7 +302,7 @@ export async function acquireWeb2ServiceControl(
         "web2_service_control_lock_not_reclaimable",
       );
       assert(
-        prior.holder.hostPid !== process.pid,
+        !sameProcess(prior.holder, holder),
         "web2_service_control_owner_still_active",
       );
       const live = await processIdentity(prior.holder.hostPid);
@@ -266,6 +310,7 @@ export async function acquireWeb2ServiceControl(
         !sameProcess(prior.holder, live),
         "web2_service_control_owner_still_active",
       );
+      assertMutexHeld();
       const current = await lstat(path);
       assert(
         current.dev === existingInfo.dev &&
@@ -280,26 +325,47 @@ export async function acquireWeb2ServiceControl(
         previousOwnerKind: prior.ownerKind,
         previousHostPid: prior.holder.hostPid,
       };
-      return await publishLockFileAtomically();
+      return await publishLockFileAtomically(assertMutexHeld);
     }
   };
   const identity = await withExclusiveReclaimLock(directory, acquireLockFile);
   // Every boot owns a fresh append-only evidence namespace. Existing install
   // originals, resource IDs and backup barriers are not rebound or removed.
-  const boot = await mkdtemp(join(directory, "service-boot-"));
-  await syncDirectory(directory);
-  const original = await acquireOperation(
-    boot,
-    operationId,
-    installationId,
-    { kind: "web2-service-control", controlDirectory: directory },
-    holder.pidNamespace,
-  );
-  if (reclaimedPrior) {
-    await original.record(
-      "web2-service-control-dead-cli-lock-reclaimed",
-      reclaimedPrior,
+  // If any post-publication setup throws, remove our published lock inode so
+  // a transient I/O error never leaks a permanently un-reclaimable service lock.
+  let boot: string | undefined;
+  let original: OperationLease;
+  try {
+    boot = await mkdtemp(join(directory, "service-boot-"));
+    await syncDirectory(directory);
+    original = await acquireOperation(
+      boot,
+      operationId,
+      installationId,
+      { kind: "web2-service-control", controlDirectory: directory },
+      holder.pidNamespace,
     );
+    if (reclaimedPrior) {
+      await original.record(
+        "web2-service-control-dead-cli-lock-reclaimed",
+        reclaimedPrior,
+      );
+    }
+  } catch (setupErr) {
+    const cur = await lstat(path).catch(() => null);
+    if (
+      cur &&
+      cur.dev === identity.dev &&
+      cur.ino === identity.ino &&
+      cur.nlink === 1
+    ) {
+      await unlink(path).catch(() => {});
+      await syncDirectory(directory).catch(() => {});
+    }
+    if (boot) {
+      await rm(boot, { recursive: true, force: true }).catch(() => {});
+    }
+    throw setupErr;
   }
   let closed = false,
     closing = false,

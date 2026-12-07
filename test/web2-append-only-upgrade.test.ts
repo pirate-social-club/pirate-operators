@@ -46,9 +46,13 @@ import {
 } from "../deploy/linux/web2-append-only-backup.ts";
 import maintenanceBootstrap from "../deploy/linux/maintenance.bootstrap.mjs";
 import {
+  canonicalDigest,
   signRecord,
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
+import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
+import type { FullRelease } from "../deploy/linux/installed-release.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
   nativeCanonical,
@@ -1195,6 +1199,301 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
       /web2_restore_queue_state_incompatible/,
     );
   } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("rev-2 privatePractice plan signing binds exact configuration SHA-256 and release profile/revision", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "pirate-pp-plan-sign-"));
+  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
+  try {
+    const issuer = makeTestIssuer();
+    const trust = issuer.trust;
+    const origin = "https://dance-sign.example.test";
+    const input = await hosted.permissionless();
+    input.config.app.origin = origin;
+    input.config.feed.endpoint = origin + "/api/feed";
+    const cfgBytes = new TextEncoder().encode(canonical(input.config));
+    const cfgPin = await preparePin(cfgBytes, "application/json");
+    hosted.pins.set(cfgPin.uri, cfgBytes);
+    input.body.config = input.config;
+    input.body.uri = cfgPin.uri;
+    const prepared = await hosted.prepare(input);
+    const deployment = {
+      schema: "pirate.community-deployment/2" as const,
+      origin,
+      name: input.config.app.label,
+      planId: hashText("pp-sign-plan").slice(2),
+      postingPeriod: "pp-sign-period",
+      rpcUrl: "https://rpc.example.test",
+      ipfsGateways: ["https://ipfs.example.test"],
+      managedOrigin: "https://managed.example.test",
+      directoryProfile: web2ProfileDocument(input.profile),
+      posts: hosted.posts,
+      freshness: { maxSafeBlockAgeSeconds: "600" },
+    };
+    const regTxHash = ("0x" + "1".repeat(64)) as Hex;
+    const regBlockHash = ("0x" + "2".repeat(64)) as Hex;
+    const draft = linuxWeb2DraftFrom({
+      schema: "pirate.linux-web2-draft/1",
+      name: deployment.name,
+      origin: deployment.origin,
+      deployment,
+      configuration: input.config,
+      enrollment: {
+        schema: "pirate.hosted-enrollment-status/1",
+        enrollmentId: prepared.e.id,
+        communityId: input.config.communityId,
+        installationId: input.config.installationId,
+        profile: deployment.directoryProfile,
+        configurationUri: input.body.uri,
+        operations: [
+          {
+            kind: "registration",
+            state: "consumed",
+            transactionHash: regTxHash,
+            receipt: {
+              transactionHash: regTxHash,
+              blockNumber: String(input.profile.deploymentBlock + 1n),
+              blockHash: regBlockHash,
+              status: "success",
+            },
+          },
+        ],
+      },
+      authorization: {
+        enrollment: enrollmentDocument(prepared.e),
+        controllerSignature: prepared.auth.controllerSignature,
+      },
+    });
+    const rev2Config = {
+      ...structuredClone(input.config),
+      configurationRevision: 2,
+      learningRecords: ("0x" + "9".repeat(40)) as Address,
+    };
+    const rev2Sha256 = canonicalDigest(rev2Config);
+    assert.notEqual(rev2Sha256, canonicalDigest(draft.configuration));
+
+    const installationId = "pp-sign-inst-1";
+    const durableScope = "a".repeat(64);
+    const targetDigest = "b".repeat(64);
+    const hostFingerprint = "host-fp-pp-sign";
+    const releaseArtifactDigest = ("0x" + "c".repeat(64)) as Hex;
+    const releaseSourceDigest = ("0x" + "d".repeat(64)) as Hex;
+    const registrationAuthority = {
+      registrar: hosted.policy.registrar,
+      registrarRevision: String(hosted.policy.registrarRevision),
+      maxSafeBlockAgeSeconds: "600",
+    };
+    const currentAdmissionFile = join(workDir, "web2-host-admission.json");
+    const boundRuntimeFile = join(workDir, "web2-upgrade-bound-runtime.json");
+    const nowMs = Date.now();
+    const hostAdmission = issuer.sign({
+      schema: "pirate.linux-web2-host-admission/1",
+      installationId,
+      directoryInstallationId: draft.enrollment.installationId,
+      communityId: draft.enrollment.communityId,
+      generation: 2,
+      issuedAt: nowMs - 5_000,
+      expiresAt: nowMs + 3_600_000,
+      hostFingerprint,
+      releaseArtifactDigest,
+      targetDigest,
+      draftDigest: canonicalDigest(draft),
+      revokedPlanIds: [],
+    });
+    await writeFile(currentAdmissionFile, JSON.stringify(hostAdmission) + "\n", {
+      mode: 0o600,
+    });
+
+    const writeBoundRelease = async (
+      applicationBindings: Array<{ name: string; text?: string }>,
+    ) => {
+      const fullReleaseBody = {
+        schema: "pirate.complete-linux-web2-release/1",
+        artifactDigest: releaseArtifactDigest,
+        sourceDigest: releaseSourceDigest,
+        graph: {
+          installationId,
+          durableScope,
+          directoryRuntimeBinding: JSON.stringify(draft.deployment),
+          applicationBindings,
+        },
+      } as unknown as FullRelease;
+      const signedFull = issuer.sign(fullReleaseBody);
+      const signedApp = issuer.sign(
+        web2ApplicationReleaseBody(fullReleaseBody),
+      );
+      await writeFile(
+        boundRuntimeFile,
+        JSON.stringify({
+          schema: "pirate.web2-bound-runtime/1",
+          release: signedFull,
+          applicationRelease: signedApp,
+          admission: hostAdmission,
+        }) + "\n",
+        { mode: 0o600 },
+      );
+    };
+
+    const admission = {
+      purpose: "install-plan" as const,
+      generation: 2,
+      durableScope,
+      hostFingerprint,
+      targetDigest,
+      releaseArtifactDigest,
+      releaseSourceDigest,
+      registeredPlan: {
+        currentAdmissionFile,
+        boundRuntimeFile,
+        registrationAuthority,
+        privatePracticeConfigurationRevision: 2,
+        privatePracticeConfigurationSha256: rev2Sha256,
+      },
+    };
+    const nowSec = String(Math.floor(Date.now() / 1000) - 2);
+    const planBody = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
+      installationId,
+      durableScope,
+      generation: 2,
+      hostFingerprint,
+      releaseArtifactDigest,
+      releaseSourceDigest,
+      targetDigest,
+      registrationAuthority,
+      draft,
+      enrollment: {
+        schema: "pirate.linux-web2-enrollment-evidence/1",
+        safeBlock: String(input.profile.deploymentBlock + 2n),
+        safeBlockHash: "0x" + "3".repeat(64),
+        observedAt: nowSec,
+        configurationRevision: 2,
+        configurationSha256: rev2Sha256,
+        transactionHash: regTxHash,
+        registrationBlock: String(input.profile.deploymentBlock + 1n),
+        registrationBlockHash: regBlockHash,
+      },
+    };
+
+    // 1. Valid rev-2 Dance+Study release matching exact selected rev2Sha256 passes.
+    await writeBoundRelease([
+      {
+        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        text: JSON.stringify({ study: true, karaoke: true, dance: true }),
+      },
+      {
+        name: "DANCE_PRIVATE_V2_POLICY_JSON",
+        text: JSON.stringify({ configurationRevision: 2 }),
+      },
+      {
+        name: "KARAOKE_COMMUNITY_ADDRESS",
+        text: rev2Config.learningRecords,
+      },
+    ]);
+    await verifyWeb2PlanForSigning(planBody, admission, trust, workDir);
+
+    // 2. Arbitrary different 64-hex configurationSha256 MUST refuse!
+    await assert.rejects(
+      () =>
+        verifyWeb2PlanForSigning(
+          {
+            ...planBody,
+            enrollment: {
+              ...planBody.enrollment,
+              configurationSha256: "f".repeat(64),
+            },
+          },
+          admission,
+          trust,
+          workDir,
+        ),
+      /web2_plan_private_practice_configuration_mismatch/,
+    );
+
+    // 3. Missing DANCE_PRIVATE_V2_POLICY_JSON when dance: true MUST refuse!
+    await writeBoundRelease([
+      {
+        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        text: JSON.stringify({ study: false, karaoke: false, dance: true }),
+      },
+    ]);
+    await assert.rejects(
+      () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
+      /web2_plan_private_practice_dance_policy_required/,
+    );
+
+    // 4. Mismatched DANCE_PRIVATE_V2_POLICY_JSON revision MUST refuse!
+    await writeBoundRelease([
+      {
+        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        text: JSON.stringify({ study: false, karaoke: false, dance: true }),
+      },
+      {
+        name: "DANCE_PRIVATE_V2_POLICY_JSON",
+        text: JSON.stringify({ configurationRevision: 3 }),
+      },
+    ]);
+    await assert.rejects(
+      () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
+      /web2_plan_private_practice_revision_mismatch/,
+    );
+
+    // 5. Missing non-zero KARAOKE_COMMUNITY_ADDRESS when study: true MUST refuse!
+    await writeBoundRelease([
+      {
+        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        text: JSON.stringify({ study: true, karaoke: false, dance: false }),
+      },
+    ]);
+    await assert.rejects(
+      () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
+      /web2_plan_private_practice_learning_binding_required/,
+    );
+
+    // 6. Pre-registration installation-authorization schema with rev-2 pinned MUST refuse!
+    await writeBoundRelease([
+      {
+        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        text: JSON.stringify({ study: true, karaoke: false, dance: true }),
+      },
+      {
+        name: "DANCE_PRIVATE_V2_POLICY_JSON",
+        text: JSON.stringify({ configurationRevision: 2 }),
+      },
+      {
+        name: "KARAOKE_COMMUNITY_ADDRESS",
+        text: rev2Config.learningRecords,
+      },
+    ]);
+    await assert.rejects(
+      () =>
+        verifyWeb2PlanForSigning(
+          {
+            ...planBody,
+            enrollment: {
+              schema: "pirate.linux-web2-installation-authorization/1",
+              safeBlock: String(input.profile.deploymentBlock + 2n),
+              safeBlockHash: "0x" + "3".repeat(64),
+              observedAt: nowSec,
+              configurationRevision: 2,
+              configurationSha256: rev2Sha256,
+              enrollmentId: draft.enrollment.enrollmentId,
+              controller: input.config.controller,
+              enrollmentSha256: canonicalDigest(draft.authorization!.enrollment),
+              expiresAt: String(Math.floor(Date.now() / 1000) + 3600),
+            },
+          },
+          admission,
+          trust,
+          workDir,
+        ),
+      /web2_plan_private_practice_configuration_mismatch/,
+    );
+  } finally {
+    await hosted.close();
     await rm(workDir, { recursive: true, force: true });
   }
 });

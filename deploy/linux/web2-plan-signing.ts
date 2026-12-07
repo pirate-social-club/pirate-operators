@@ -25,9 +25,11 @@ export interface RegisteredPlanPolicy {
   currentAdmissionFile: string;
   registrationAuthority: Web2InstallPlan["registrationAuthority"];
   boundRuntimeFile: string;
-  /** Optional explicit configurationRevision >= 2 admitted when the community
-   * has legitimately advanced on-chain for opt-in privatePractice. */
+  /** Optional explicit configurationRevision >= 2 and exact selected rev-N
+   * configuration SHA-256 admitted when the community has legitimately
+   * advanced on-chain for opt-in privatePractice. */
   privatePracticeConfigurationRevision?: number;
+  privatePracticeConfigurationSha256?: string;
 }
 
 function registrationReceipt(draft: LinuxWeb2Draft) {
@@ -71,14 +73,24 @@ export async function verifyWeb2PlanForSigning(
   sharedBytes32(evidence.safeBlockHash);
   const expectedPrivatePracticeRevision =
     admission.registeredPlan?.privatePracticeConfigurationRevision;
+  const expectedPrivatePracticeSha256 =
+    admission.registeredPlan?.privatePracticeConfigurationSha256;
+  assert(
+    (expectedPrivatePracticeRevision === undefined) ===
+      (expectedPrivatePracticeSha256 === undefined),
+    "web2_plan_private_practice_binding_incomplete",
+  );
   if (expectedPrivatePracticeRevision !== undefined) {
     assert(
-      Number.isSafeInteger(expectedPrivatePracticeRevision) &&
+      evidence.schema === "pirate.linux-web2-enrollment-evidence/1" &&
+        Number.isSafeInteger(expectedPrivatePracticeRevision) &&
         expectedPrivatePracticeRevision >= 2 &&
         evidence.configurationRevision === expectedPrivatePracticeRevision &&
-        typeof evidence.configurationSha256 === "string" &&
-        /^[a-f0-9]{64}(?![\s\S])/.test(evidence.configurationSha256) &&
+        typeof expectedPrivatePracticeSha256 === "string" &&
+        /^[a-f0-9]{64}(?![\s\S])/.test(expectedPrivatePracticeSha256) &&
+        evidence.configurationSha256 === expectedPrivatePracticeSha256 &&
         evidence.configurationSha256 !== canonicalDigest(config),
+      "web2_plan_private_practice_configuration_mismatch",
     );
   } else {
     assert(
@@ -157,20 +169,56 @@ export async function verifyWeb2PlanForSigning(
       canonicalDigest(web2ApplicationReleaseBody(fullRelease)) === canonicalDigest(release),
       "web2_plan_private_practice_release_mismatch",
     );
+    const profileBinding = fullRelease.graph.applicationBindings.find(
+      (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+    );
     assert(
-      fullRelease.graph.applicationBindings.some(
-        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-      ),
+      profileBinding &&
+        "text" in profileBinding &&
+        typeof profileBinding.text === "string",
       "web2_plan_private_practice_profile_required",
     );
-    const dancePolicyBinding = fullRelease.graph.applicationBindings.find(
-      (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
+    const profileJson = JSON.parse(profileBinding.text) as {
+      study?: boolean;
+      karaoke?: boolean;
+      dance?: boolean;
+    };
+    assert(
+      profileJson.study === true ||
+        profileJson.karaoke === true ||
+        profileJson.dance === true,
+      "web2_plan_private_practice_profile_empty",
     );
-    if (dancePolicyBinding && "text" in dancePolicyBinding && typeof dancePolicyBinding.text === "string") {
-      const dancePolicy = JSON.parse(dancePolicyBinding.text) as { configurationRevision?: number };
+    if (profileJson.dance === true) {
+      const dancePolicyBinding = fullRelease.graph.applicationBindings.find(
+        (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
+      );
+      assert(
+        dancePolicyBinding &&
+          "text" in dancePolicyBinding &&
+          typeof dancePolicyBinding.text === "string",
+        "web2_plan_private_practice_dance_policy_required",
+      );
+      const dancePolicy = JSON.parse(dancePolicyBinding.text) as {
+        configurationRevision?: number;
+      };
       assert(
         dancePolicy.configurationRevision === expectedPrivatePracticeRevision,
         "web2_plan_private_practice_revision_mismatch",
+      );
+    }
+    if (profileJson.study === true || profileJson.karaoke === true) {
+      const learningAddrBinding = fullRelease.graph.applicationBindings.find(
+        (entry) => entry.name === "KARAOKE_COMMUNITY_ADDRESS",
+      );
+      assert(
+        learningAddrBinding &&
+          "text" in learningAddrBinding &&
+          typeof learningAddrBinding.text === "string" &&
+          /^0x[0-9a-fA-F]{40}$/.test(learningAddrBinding.text) &&
+          learningAddrBinding.text !==
+            "0x0000000000000000000000000000000000000000",
+        "web2_plan_private_practice_learning_binding_required",
       );
     }
   }

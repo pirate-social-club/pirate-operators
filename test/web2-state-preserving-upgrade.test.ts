@@ -998,7 +998,12 @@ function extractCookieHeader(
 
 async function runOperatorCli(
   configPath: string,
-  action: "upgrade" | "rollback" | "status" | "restore-backup",
+  action:
+    | "upgrade"
+    | "rollback"
+    | "status"
+    | "restore-backup"
+    | "abort-restore-pre-swap",
   extraArgs: string[] = [],
 ): Promise<{
   exitCode: number;
@@ -7122,6 +7127,147 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   assert.equal(statusDead.queueState.deadMessages, 1);
   assert.equal(statusDead.queueState.pendingAlarms, 0);
 
+  // Post-stop pending queue dead-end regression (REVIEW-9b862910 part 3 finding 1):
+  // seed a pending queue entry + alarm BETWEEN initial preflight and the post-stop
+  // queue check (via onRestorePhasePersisted("stopping_successor")), confirm restore
+  // refuses after persisting web2-restore-journal.json and stopping gen-2, confirm
+  // upgrade/rollback/boot guard refuse web2_restore_in_progress, then run the
+  // supported --action abort-restore-pre-swap recovery and prove the pending payload
+  // is preserved untouched, gen-1 never starts, gen-2 restarts cleanly, and the
+  // restore journal is cleared!
+  const postStopSecretSentinel = "POST_STOP_RACE_QUEUE_PAYLOAD_DO_NOT_LEAK_4419";
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(
+        () =>
+          restoreWeb2PreMigrationBackup({
+            lease: ctrl.lease,
+            trust: f.trust,
+            priorPolicy: f.priorPolicy,
+            successorPolicy: f.successorPolicy,
+            readback: {
+              sessionCookieFile,
+              expectedSessionAuthorId: f.gen1Session.authorId,
+              expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+              timeoutMs: 25_000,
+            },
+            now: Date.now,
+            onRestorePhasePersisted: (phase) => {
+              if (phase === "stopping_successor") {
+                const qSql = new DatabaseSync(jobsQueueSqlite);
+                try {
+                  qSql
+                    .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+                    .run(
+                      "t:0000001796600999:post-stop-race-1",
+                      v8Blob("post-stop-race-1"),
+                    );
+                  qSql
+                    .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+                    .run("m:post-stop-race-1", v8Blob(postStopSecretSentinel));
+                } finally {
+                  qSql.close();
+                }
+                const mSql = new DatabaseSync(jobsMetaSqlite);
+                try {
+                  mSql
+                    .prepare("INSERT INTO _cf_ALARM VALUES(9, 1796600999000)")
+                    .run();
+                } finally {
+                  mSql.close();
+                }
+              }
+            },
+          }),
+        /web2_restore_queue_state_incompatible/,
+      );
+    } finally {
+      await ctrl.closeControl();
+    }
+    const strandedJournal = await readPrivateJSON<{ phase: string }>(
+      join(f.dirs.plan, "web2-restore-journal.json"),
+    );
+    assert.equal(strandedJournal.phase, "stopping_successor");
+    await assert.rejects(
+      () => assertNoInProgressWeb2Upgrade(f.dirs.plan),
+      /web2_restore_in_progress_control_service_refused/,
+    );
+    const retryBlocked = await runOperatorCli(appendCliPath, "restore-backup");
+    assert.notEqual(retryBlocked.exitCode, 0);
+    assert.match(retryBlocked.stderr, /web2_restore_queue_state_incompatible/);
+    const abortRes = await runOperatorCli(
+      appendCliPath,
+      "abort-restore-pre-swap",
+    );
+    assert.equal(abortRes.exitCode, 0, abortRes.stderr);
+    assert.ok(
+      !abortRes.stdout.includes(postStopSecretSentinel),
+      "abort-restore-pre-swap must never leak pending queue payload",
+    );
+    const abortOutcome = JSON.parse(abortRes.stdout.trim()) as {
+      aborted: boolean;
+      fromPhase: string;
+      restartedGeneration: number;
+      queueState: {
+        pendingMessages: number;
+        deadMessages: number;
+        pendingAlarms: number;
+      };
+    };
+    assert.equal(abortOutcome.aborted, true);
+    assert.equal(abortOutcome.fromPhase, "stopping_successor");
+    assert.equal(abortOutcome.restartedGeneration, 2);
+    assert.equal(abortOutcome.queueState.pendingMessages, 1);
+    assert.equal(abortOutcome.queueState.deadMessages, 1);
+    assert.equal(abortOutcome.queueState.pendingAlarms, 1);
+    await assert.rejects(
+      () => lstat(join(f.dirs.plan, "web2-restore-journal.json")),
+      /ENOENT/,
+    );
+    // Gen-2 is running again, gen-1 was never started, and the pending payload is intact!
+    const dAfterAbort = await f.docker.readState();
+    assert.equal(
+      dAfterAbort.containers.some(
+        (c) =>
+          c.Name === "/" + f.successorPolicy.body.target.containers[0]!.name &&
+          c.State.Running,
+      ),
+      true,
+    );
+    assert.equal(
+      dAfterAbort.containers.some(
+        (c) =>
+          c.Name === "/" + f.priorPolicy.body.target.containers[0]!.name &&
+          c.State.Running,
+      ),
+      false,
+    );
+    {
+      const qCheck = new DatabaseSync(jobsQueueSqlite);
+      try {
+        const preservedRow = qCheck
+          .prepare("SELECT value FROM _cf_KV WHERE key = 'm:post-stop-race-1'")
+          .get() as { value: Uint8Array } | undefined;
+        assert.ok(preservedRow, "pending queue payload must be preserved intact");
+        assert.deepEqual(
+          Buffer.from(preservedRow.value),
+          v8Blob(postStopSecretSentinel),
+        );
+        // Simulate gen-2 draining the pending message before continuing restore test.
+        qCheck.exec("DELETE FROM _cf_KV WHERE key LIKE 't:%' OR key LIKE 'm:%'");
+      } finally {
+        qCheck.close();
+      }
+      const mClean = new DatabaseSync(jobsMetaSqlite);
+      try {
+        mClean.exec("DELETE FROM _cf_ALARM");
+      } finally {
+        mClean.close();
+      }
+    }
+  }
+
   // R3 regression: simulate a non-zero / OOM-killed gen-2 successor container
   // (ExitCode 137, OOMKilled: true, Pid: 0, Status: "exited") BEFORE restore!
   const gen1ContainerName = f.priorPolicy.body.target.containers[0]!.name;
@@ -7172,6 +7318,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   const runInterruptedRestore = async (opts: {
     failAtPhase?: Web2RestorePhase;
     crashDuringDatabaseSwap?: boolean;
+    allowAbsentPreSwapSuccessor?: boolean;
   }) => {
     const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
     try {
@@ -7187,6 +7334,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
           timeoutMs: 25_000,
         },
         now: Date.now,
+        allowAbsentPreSwapSuccessor: opts.allowAbsentPreSwapSuccessor,
         injectCrashDuringDatabaseSwap: opts.crashDuringDatabaseSwap,
         onRestorePhasePersisted: (phase) => {
           if (opts.failAtPhase && phase === opts.failAtPhase) {
@@ -7362,6 +7510,36 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       } finally {
         liveCheck.close();
       }
+      // Evidence-bound opt-in exit for an absent/pruned pre-swap successor
+      // container (REVIEW-9b862910 part 1 finding 4): when swapEvidence is
+      // not_started and every successor container is absent, passing
+      // allowAbsentPreSwapSuccessor acknowledges the missing container, updates
+      // boundSuccessorIds to null, and advances cleanly past stopping_successor!
+      const savedJournalBytes = await readFile(
+        join(f.dirs.plan, "web2-restore-journal.json"),
+      );
+      try {
+        await assert.rejects(
+          () =>
+            runInterruptedRestore({
+              allowAbsentPreSwapSuccessor: true,
+              failAtPhase: "preserving_successor",
+            }),
+          /injected_restore_crash_preserving_successor/,
+        );
+        const journalAfterAbsentExit = await readPrivateJSON<{
+          phase: string;
+          boundSuccessorIds?: Record<string, string | null>;
+        }>(join(f.dirs.plan, "web2-restore-journal.json"));
+        assert.equal(journalAfterAbsentExit.phase, "preserving_successor");
+        assert.equal(journalAfterAbsentExit.boundSuccessorIds?.application, null);
+      } finally {
+        await writeFile(
+          join(f.dirs.plan, "web2-restore-journal.json"),
+          savedJournalBytes,
+          { mode: 0o600 },
+        );
+      }
     } finally {
       const restoreState = await f.docker.readState();
       restoreState.containers.push(savedRow);
@@ -7370,7 +7548,8 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   }
 
   // W1-Neg4: while paused at the persisted rewind `stopping_successor`, a
-  // foreign container ID MUST also refuse with web2_restore_successor_custody_changed!
+  // foreign container ID MUST also refuse with web2_restore_successor_custody_changed,
+  // even if allowAbsentPreSwapSuccessor is explicitly enabled!
   {
     const dState = await f.docker.readState();
     const gen2Row = dState.containers.find(
@@ -7382,6 +7561,10 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     try {
       await assert.rejects(
         () => runInterruptedRestore({}),
+        /web2_restore_successor_custody_changed/,
+      );
+      await assert.rejects(
+        () => runInterruptedRestore({ allowAbsentPreSwapSuccessor: true }),
         /web2_restore_successor_custody_changed/,
       );
     } finally {
@@ -7438,6 +7621,13 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     () => runInterruptedRestore({ failAtPhase: "removing_successor" }),
     /injected_restore_crash_removing_successor/,
   );
+  // Post-swap --action abort-restore-pre-swap MUST refuse unconditionally!
+  const postSwapAbortRes = await runOperatorCli(
+    appendCliPath,
+    "abort-restore-pre-swap",
+  );
+  assert.notEqual(postSwapAbortRes.exitCode, 0);
+  assert.match(postSwapAbortRes.stderr, /web2_restore_abort_past_swap_boundary/);
   {
     const dState = await f.docker.readState();
     const gen2Row = dState.containers.find(
@@ -7682,7 +7872,42 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       await ctrl.closeControl();
     }
   }
-  // (d) a proven-dead web2-upgrade-cli lock (e.g. after SIGKILL) IS reclaimed cleanly on CLI resume!
+  // (e) PID-reuse check (REVIEW-9b862910 part 2 finding 5): a dead CLI lock
+  // carrying our own current PID but different hostStartTicks MUST be reclaimed!
+  {
+    await writeFile(
+      controlLockPath,
+      JSON.stringify({
+        schema: "pirate.web2-service-control/1",
+        installationId: f.installationId,
+        operationId: "web2-service-cli-reused-pid-dead",
+        ownerKind: "web2-upgrade-cli",
+        holder: {
+          ...myProc,
+          hostPid: process.pid,
+          hostStartTicks: myProc.hostStartTicks === "1" ? "2" : "1",
+        },
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    const { acquireWeb2ServiceControl } = await import(
+      "../deploy/linux/web2-service-lease.ts"
+    );
+    const ctrl = await acquireWeb2ServiceControl(
+      f.dirs.control,
+      f.installationId,
+      {
+        ownerKind: "web2-upgrade-cli",
+        reclaimDeadOwnerKind: "web2-upgrade-cli",
+      },
+    );
+    try {
+      await ctrl.lease.assertHeld();
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+  // (f) a proven-dead web2-upgrade-cli lock (e.g. after SIGKILL) IS reclaimed cleanly on CLI resume!
   await writeFile(
     controlLockPath,
     JSON.stringify({
