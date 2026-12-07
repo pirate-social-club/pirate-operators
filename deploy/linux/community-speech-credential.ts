@@ -87,6 +87,10 @@ export interface CommunitySpeechGeneration {
     outcome: "ok" | "declined" | "unavailable";
     checkedAt: number;
   };
+  definitiveObservation: {
+    outcome: "ok" | "declined";
+    checkedAt: number;
+  };
 }
 
 interface ObservationRecord {
@@ -164,10 +168,13 @@ export async function createCommunitySpeechCredential(
     return result.sort((a, b) => a - b);
   }
 
-  async function latestObservation(
-    generation: number,
-  ): Promise<ObservationRecord | null> {
+  async function latestObservations(generation: number): Promise<{
+    latest: ObservationRecord | null;
+    definitive: ObservationRecord | null;
+  }> {
     const list = await observations();
+    let latest: ObservationRecord | null = null;
+    let definitive: ObservationRecord | null = null;
     for (let i = list.length - 1; i >= 0; i--) {
       const record = await readPrivateJSON<ObservationRecord>(
         join(input.directory, observationName(list[i]!)),
@@ -177,9 +184,17 @@ export async function createCommunitySpeechCredential(
           record.sequence === list[i],
         "community_speech_observation_changed",
       );
-      if (record.generation === generation) return record;
+      if (record.generation !== generation) continue;
+      if (!latest) latest = record;
+      if (
+        !definitive &&
+        (record.outcome === "ok" || record.outcome === "declined")
+      ) {
+        definitive = record;
+      }
+      if (latest && definitive) break;
     }
-    return null;
+    return { latest, definitive };
   }
 
   async function load(generation: number): Promise<CipherRecord> {
@@ -204,15 +219,24 @@ export async function createCommunitySpeechCredential(
   async function metadata(
     record: CipherRecord,
   ): Promise<CommunitySpeechGeneration> {
-    const observation = await latestObservation(record.generation);
+    const { latest, definitive } = await latestObservations(record.generation);
     return {
       generation: record.generation,
       savedAt: record.savedAt,
       check: structuredClone(record.check),
-      observation: observation
+      observation: latest
         ? {
-            outcome: observation.outcome,
-            checkedAt: observation.checkedAt,
+            outcome: latest.outcome,
+            checkedAt: latest.checkedAt,
+          }
+        : {
+            outcome: "ok",
+            checkedAt: record.check.checkedAt,
+          },
+      definitiveObservation: definitive
+        ? {
+            outcome: definitive.outcome as "ok" | "declined",
+            checkedAt: definitive.checkedAt,
           }
         : {
             outcome: "ok",

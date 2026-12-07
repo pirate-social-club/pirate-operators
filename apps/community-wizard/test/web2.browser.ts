@@ -101,7 +101,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Name your community")).toBeVisible();
     await layout("name");
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    for (const label of ["Name", "Addresses", "Storage", "Approve"])
+    for (const label of ["Name", "Addresses", "Storage", "Speech", "Approve"])
       await expect(steps.getByText(label, { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("Enter a name.", { exact: true })).toBeVisible();
@@ -170,6 +170,18 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await shot("key-rejected");
     f.filebase.accepted.set("token-alpha", 3);
     await field.fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
+    // Required community speech key step follows storage before wallet.
+    await expect(heading("Connect speech")).toBeVisible();
+    await layout("speech");
+    const speechField = page.getByLabel("ElevenLabs key");
+    await expect(speechField).toHaveAttribute("type", "password");
+    await speechField.fill("sk_declined_speech");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
+    f.elevenlabs.accepted.add("sk_fixture_speech_main");
+    await speechField.fill("sk_fixture_speech_main");
     await page.getByRole("button", { name: "Save", exact: true }).click();
 
     // Connecting the wallet prepares enrollment with the server publisher; no

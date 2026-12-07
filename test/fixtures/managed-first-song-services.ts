@@ -431,7 +431,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           const identity = await processIdentity(process.pid); assert(identity);
           lease = await acquireOperation(leases, "managed-service-fixture", installationId, { selection: selection.selectionDigest }, identity.pidNamespace);
           const material = [{ ref: "publisher", bytes: publisherKey }, { ref: "service-auth", bytes: Buffer.from(credential) }, { ref: "host-issuer", bytes: privateIssuer },
-            { ref: "community-media", bytes: randomBytes(32) }];
+            { ref: "community-media", bytes: randomBytes(32) }, { ref: "community-speech", bytes: randomBytes(32) }];
           for (const item of material) await writeFile(join(keys, item.ref), item.bytes, { mode: 0o600 });
           const authenticationKey = randomBytes(32), socket = join(keys, "agent.sock");
           await writeFile(join(keys, "channel-auth"), authenticationKey, { mode: 0o600 });

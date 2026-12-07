@@ -34,6 +34,9 @@ export type Web2Action =
   | "speech-save"
   | "speech-check"
   | "speech-reconcile"
+  | "telegram-connect"
+  | "telegram-check"
+  | "telegram-disconnect"
   | "dns-select"
   | "dns-check";
 const actions: readonly string[] = [
@@ -59,6 +62,9 @@ const actions: readonly string[] = [
   "speech-save",
   "speech-check",
   "speech-reconcile",
+  "telegram-connect",
+  "telegram-check",
+  "telegram-disconnect",
   "dns-select",
   "dns-check",
 ];
