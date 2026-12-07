@@ -1358,6 +1358,7 @@ export async function verifyPreMigrationBackupArchive(options: {
 export async function preserveSuccessorStateForRestore(options: {
   preservedRoot: string;
   restoreId: string;
+  snapshotSubdir?: string;
   installationId: string;
   backupManifestSha256: string;
   databaseRoot: string;
@@ -1373,7 +1374,8 @@ export async function preserveSuccessorStateForRestore(options: {
   manifest: PreservedSuccessorManifest;
 }> {
   await ensurePrivateDir(options.preservedRoot);
-  const preservedDir = join(options.preservedRoot, options.restoreId);
+  const subdir = options.snapshotSubdir ?? options.restoreId;
+  const preservedDir = join(options.preservedRoot, subdir);
   const existingManifestPath = join(
     preservedDir,
     "web2-preserved-successor.json",
@@ -1400,11 +1402,11 @@ export async function preserveSuccessorStateForRestore(options: {
   await ensurePrivateDir(options.preservedRoot);
   await cleanupStaleBackupStagingDirectories(
     options.preservedRoot,
-    options.restoreId,
+    subdir,
   );
   const stagingDir = join(
     options.preservedRoot,
-    `.staging-${options.restoreId}-${randomBytes(6).toString("hex")}`,
+    `.staging-${subdir}-${randomBytes(6).toString("hex")}`,
   );
   try {
     await ensurePrivateDir(stagingDir);
@@ -1496,6 +1498,131 @@ export async function preserveSuccessorStateForRestore(options: {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     throw err;
   }
+}
+
+export interface RestoreSwapDurableEvidence {
+  state: "not_started" | "mid_swap" | "swapped" | "ambiguous";
+  oldDirExists: boolean;
+  stageDirExists: boolean;
+  databaseRootExists: boolean;
+  matchesBackupExact: boolean;
+  liveAppDbState: "successor" | "predecessor" | "ambiguous";
+}
+
+/** Determine whether the restore database swap has started or completed using
+ * durable on-disk evidence (sibling .restore-db-old-<restoreId>, databaseRoot
+ * existence, backup byte-match, and live SQLite _pirate_web2_schema +
+ * _pirate_linux_migrations ledger), never the journal phase label alone. */
+export async function inspectRestoreSwapEvidence(options: {
+  databaseRoot: string;
+  restoreId: string;
+  manifest: Web2PreMigrationBackupManifest;
+}): Promise<RestoreSwapDurableEvidence> {
+  const parentDir = dirname(options.databaseRoot);
+  const stageDir = join(parentDir, `.restore-db-stage-${options.restoreId}`);
+  const oldDir = join(parentDir, `.restore-db-old-${options.restoreId}`);
+  const exists = async (p: string): Promise<boolean> => {
+    try {
+      await lstat(p);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      throw err;
+    }
+  };
+  const oldDirExists = await exists(oldDir);
+  const stageDirExists = await exists(stageDir);
+  const databaseRootExists = await exists(options.databaseRoot);
+
+  let matchesBackupExact = false;
+  let liveAppDbState: "successor" | "predecessor" | "ambiguous" = "ambiguous";
+
+  if (databaseRootExists) {
+    try {
+      const liveFiles = await collectRegularFilesSorted(options.databaseRoot);
+      const expectedFiles = options.manifest.databaseFiles
+        .map((f) => f.relativePath)
+        .sort();
+      if (JSON.stringify(liveFiles) === JSON.stringify(expectedFiles)) {
+        let allEqual = true;
+        for (const entry of options.manifest.databaseFiles) {
+          const bytes = await readFile(
+            join(options.databaseRoot, entry.relativePath),
+          );
+          if (
+            bytes.byteLength !== entry.size ||
+            sha256Buffer(bytes) !== entry.sha256
+          ) {
+            allEqual = false;
+            break;
+          }
+        }
+        matchesBackupExact = allEqual;
+      }
+    } catch {
+      matchesBackupExact = false;
+    }
+
+    const appDbFull = join(
+      options.databaseRoot,
+      options.manifest.applicationDatabaseRelPath,
+    );
+    if (await exists(appDbFull)) {
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(appDbFull, { readOnly: true });
+        const schemaRow = db
+          .prepare(
+            "SELECT release_sha256 FROM _pirate_web2_schema WHERE singleton = 1",
+          )
+          .get() as { release_sha256?: string } | undefined;
+        const migCount = (
+          db
+            .prepare("SELECT COUNT(*) AS c FROM _pirate_linux_migrations")
+            .get() as { c: number }
+        ).c;
+        const expectedPriorCount = options.manifest.priorMigrationCount;
+        const expectedSuccCount =
+          expectedPriorCount + options.manifest.appendedMigrations.length;
+        if (
+          schemaRow?.release_sha256 === options.manifest.targetReleaseSha256 &&
+          migCount === expectedSuccCount
+        ) {
+          liveAppDbState = "successor";
+        } else if (
+          schemaRow?.release_sha256 ===
+            options.manifest.previousReleaseSha256 &&
+          migCount === expectedPriorCount
+        ) {
+          liveAppDbState = "predecessor";
+        }
+      } catch {
+        liveAppDbState = "ambiguous";
+      } finally {
+        db?.close();
+      }
+    }
+  }
+
+  let state: RestoreSwapDurableEvidence["state"];
+  if (oldDirExists || !databaseRootExists) {
+    state = "mid_swap";
+  } else if (matchesBackupExact) {
+    state = "swapped";
+  } else if (liveAppDbState === "successor") {
+    state = "not_started";
+  } else {
+    state = "ambiguous";
+  }
+
+  return {
+    state,
+    oldDirExists,
+    stageDirExists,
+    databaseRootExists,
+    matchesBackupExact,
+    liveAppDbState,
+  };
 }
 
 /** Atomically replace stateRoots.database with the verified backup database

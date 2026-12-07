@@ -7,7 +7,8 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   connect as createNetConnection,
@@ -7062,10 +7063,15 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     )!;
     assert(gen2Row, "expected gen-2 container before R3 crash simulation");
     if (gen2Row.State.Pid > 0) {
+      // Kill the entire detached process group so stub launcher + workerd child exit cleanly with zero leaks.
       try {
-        process.kill(gen2Row.State.Pid, "SIGKILL");
+        process.kill(-gen2Row.State.Pid, "SIGKILL");
       } catch {
-        // already exited
+        try {
+          process.kill(gen2Row.State.Pid, "SIGKILL");
+        } catch {
+          // already exited
+        }
       }
       const killDeadline = Date.now() + 5_000;
       while (Date.now() < killDeadline) {
@@ -7137,33 +7143,35 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   assert.notEqual(upgDuringRestore.exitCode, 0);
   assert.match(upgDuringRestore.stderr, /web2_restore_in_progress/);
 
-  // R2A(e) regression: successor started and exited again between preservation and swap
-  // MUST be refused BEFORE swapping stateRoots.database (DB remains at 21 migrations)!
+  // W1 & Custody Regressions at swapping_database:
+  const bManifestForSwap = await readPrivateJSON<{
+    applicationDatabaseRelPath: string;
+  }>(completedReceipt.backupManifestPath!);
+  const liveAppDbPath = join(
+    f.dirs.database,
+    bManifestForSwap.applicationDatabaseRelPath,
+  );
+  const restoreJournalBeforeW1 = await readPrivateJSON<{
+    restoreId: string;
+    phase: string;
+    preservedSuccessorDir?: string;
+  }>(join(f.dirs.plan, "web2-restore-journal.json"));
+
+  // W1-Neg1: Foreign / replaced container ID before swap MUST keep refusing!
   {
     const dState = await f.docker.readState();
     const gen2Row = dState.containers.find(
       (c) => c.Name === "/" + gen2ContainerName,
     )!;
-    const origStartedAt = gen2Row.State.StartedAt;
-    const origFinishedAt = (gen2Row.State as { FinishedAt?: string }).FinishedAt;
-    gen2Row.State.StartedAt = new Date(Date.now() + 1000).toISOString();
-    (gen2Row.State as { FinishedAt?: string }).FinishedAt = new Date(
-      Date.now() + 2000,
-    ).toISOString();
+    const origId = gen2Row.Id;
+    gen2Row.Id = "f".repeat(64);
     await f.docker.writeState(dState);
     try {
       await assert.rejects(
         () => runInterruptedRestore({}),
         /web2_restore_successor_custody_changed/,
       );
-      // Confirm database was NOT swapped!
-      const bManifest = await readPrivateJSON<{
-        applicationDatabaseRelPath: string;
-      }>(completedReceipt.backupManifestPath!);
-      const liveCheck = new DatabaseSync(
-        join(f.dirs.database, bManifest.applicationDatabaseRelPath),
-        { readOnly: true },
-      );
+      const liveCheck = new DatabaseSync(liveAppDbPath, { readOnly: true });
       try {
         assert.equal(
           (
@@ -7181,11 +7189,75 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       const row = restoreState.containers.find(
         (c) => c.Name === "/" + gen2ContainerName,
       )!;
-      row.State.StartedAt = origStartedAt;
-      (row.State as { FinishedAt?: string }).FinishedAt = origFinishedAt;
+      row.Id = origId;
       await f.docker.writeState(restoreState);
     }
   }
+
+  // W1-Neg2: Mid-swap durable evidence (.restore-db-old-<restoreId> present) +
+  // custody change MUST refuse with web2_restore_swap_state_ambiguous!
+  const syntheticOldDir = join(
+    dirname(f.dirs.database),
+    `.restore-db-old-${restoreJournalBeforeW1.restoreId}`,
+  );
+  {
+    const dState = await f.docker.readState();
+    const gen2Row = dState.containers.find(
+      (c) => c.Name === "/" + gen2ContainerName,
+    )!;
+    gen2Row.State.StartedAt = new Date(Date.now() + 1000).toISOString();
+    (gen2Row.State as { FinishedAt?: string }).FinishedAt = new Date(
+      Date.now() + 2000,
+    ).toISOString();
+    await f.docker.writeState(dState);
+    await mkdir(syntheticOldDir, { recursive: true, mode: 0o700 });
+    try {
+      await assert.rejects(
+        () => runInterruptedRestore({}),
+        /web2_restore_swap_state_ambiguous/,
+      );
+    } finally {
+      await rm(syntheticOldDir, { recursive: true, force: true });
+    }
+  }
+
+  // W1 SAFE PRE-SWAP RECOVERY (WITHOUT resetting stub timestamps!):
+  // Keep the advanced StartedAt/FinishedAt from the restarted SAME gen-2 container,
+  // apply an intervening Dance DB write (revision 2 -> 3), and resume!
+  // Restore must detect swapEvidence === "not_started", re-fence, re-observe,
+  // preserve the intervening revision=3 write afresh into <restoreId>-reobserve-1,
+  // and reach swapping_database cleanly!
+  {
+    const w1Db = new DatabaseSync(liveAppDbPath);
+    try {
+      w1Db
+        .prepare(
+          "UPDATE dance_host_context SET revision = 3 WHERE community_id = ?",
+        )
+        .run(f.input.config.communityId);
+    } finally {
+      w1Db.close();
+    }
+  }
+  await assert.rejects(
+    () => runInterruptedRestore({ failAtPhase: "swapping_database" }),
+    /injected_restore_crash_swapping_database/,
+  );
+  const restoreJournalAfterW1 = await readPrivateJSON<{
+    restoreId: string;
+    phase: string;
+    reobserveCount?: number;
+    preservedSuccessorDir?: string;
+  }>(join(f.dirs.plan, "web2-restore-journal.json"));
+  assert.equal(restoreJournalAfterW1.reobserveCount, 1);
+  assert.ok(
+    restoreJournalAfterW1.preservedSuccessorDir?.endsWith("-reobserve-1"),
+    `expected fresh reobserve snapshot dir, got: ${restoreJournalAfterW1.preservedSuccessorDir}`,
+  );
+  assert.notEqual(
+    restoreJournalAfterW1.preservedSuccessorDir,
+    restoreJournalBeforeW1.preservedSuccessorDir,
+  );
 
   // Crash 2: mid-database swap (right after moving live DB aside!)
   await assert.rejects(
@@ -7193,13 +7265,36 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     /injected_restore_crash_during_database_swap/,
   );
 
-  // Crash 2b (failed removal acknowledgement): crash at removing_successor, remove the
-  // Docker container while leaving its stale resources/<id>.json on disk -> resume MUST
+  // Crash 2b (failed removal acknowledgement): crash at removing_successor,
+  // verify post-swap custody change STILL REFUSES, then remove the Docker
+  // container while leaving its stale resources/<id>.json on disk -> resume MUST
   // idempotently unlink the stale resource record with zero EEXIST!
   await assert.rejects(
     () => runInterruptedRestore({ failAtPhase: "removing_successor" }),
     /injected_restore_crash_removing_successor/,
   );
+  {
+    const dState = await f.docker.readState();
+    const gen2Row = dState.containers.find(
+      (c) => c.Name === "/" + gen2ContainerName,
+    )!;
+    const postSwapStartedAt = gen2Row.State.StartedAt;
+    gen2Row.State.StartedAt = new Date(Date.now() + 9000).toISOString();
+    await f.docker.writeState(dState);
+    try {
+      await assert.rejects(
+        () => runInterruptedRestore({}),
+        /web2_restore_successor_custody_changed/,
+      );
+    } finally {
+      const cleanAfterPostSwap = await f.docker.readState();
+      const row = cleanAfterPostSwap.containers.find(
+        (c) => c.Name === "/" + gen2ContainerName,
+      )!;
+      row.State.StartedAt = postSwapStartedAt;
+      await f.docker.writeState(cleanAfterPostSwap);
+    }
+  }
   {
     const dState = await f.docker.readState();
     dState.containers = dState.containers.filter(
@@ -7309,7 +7404,71 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     liveCliLockBlocked.stderr,
     /web2_service_control_owner_still_active/,
   );
-  // (c) a proven-dead web2-upgrade-cli lock (e.g. after SIGKILL) IS reclaimed cleanly on resume!
+  // (c) Concurrent dead-CLI lock reclaim serialization across two real competing
+  // OS processes via acquireWeb2ServiceControl: EXACTLY ONE wins and holds
+  // assertHeld(), the second fails with web2_service_control_owner_still_active!
+  await writeFile(
+    controlLockPath,
+    JSON.stringify({
+      schema: "pirate.web2-service-control/1",
+      installationId: f.installationId,
+      operationId: "web2-service-cli-concurrent-dead",
+      ownerKind: "web2-upgrade-cli",
+      holder: { ...myProc, hostPid: 99999999, startTicks: "1" },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  {
+    const leaseModUrl = pathToFileURL(
+      join(process.cwd(), "deploy/linux/web2-service-lease.ts"),
+    ).href;
+    const entrantCode = `
+      import { acquireWeb2ServiceControl } from ${JSON.stringify(leaseModUrl)};
+      const [dir, inst] = process.argv.slice(1);
+      try {
+        const ctrl = await acquireWeb2ServiceControl(dir, inst, {
+          ownerKind: "web2-upgrade-cli",
+          reclaimDeadOwnerKind: "web2-upgrade-cli",
+        });
+        await new Promise((r) => setTimeout(r, 400));
+        await ctrl.lease.assertHeld();
+        await ctrl.closeControl();
+        process.stdout.write("WON\\n");
+      } catch (err) {
+        process.stderr.write(String(err instanceof Error ? err.message : err) + "\\n");
+        process.exit(1);
+      }
+    `;
+    const runEntrant = () =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolve) => {
+          const child = spawn(
+            process.execPath,
+            ["--input-type=module", "-e", entrantCode, f.dirs.control, f.installationId],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let out = "";
+          let err = "";
+          child.stdout?.on("data", (d: Buffer | string) => { out += String(d); });
+          child.stderr?.on("data", (d: Buffer | string) => { err += String(d); });
+          child.once("exit", (code: number | null) => resolve({ code, stdout: out, stderr: err }));
+        },
+      );
+    const [r1, r2] = await Promise.all([runEntrant(), runEntrant()]);
+    const winners = [r1, r2].filter((r) => r.code === 0 && r.stdout.trim() === "WON");
+    const losers = [r1, r2].filter((r) => r.code !== 0);
+    assert.equal(
+      winners.length,
+      1,
+      `expected exactly 1 concurrent dead-CLI reclaim winner; r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)}`,
+    );
+    assert.equal(losers.length, 1);
+    assert.match(
+      losers[0]!.stderr,
+      /web2_service_control_owner_still_active|EEXIST/,
+    );
+  }
+  // (d) a proven-dead web2-upgrade-cli lock (e.g. after SIGKILL) IS reclaimed cleanly on CLI resume!
   await writeFile(
     controlLockPath,
     JSON.stringify({
@@ -7406,7 +7565,11 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     const danceCtx = preservedSql
       .prepare("SELECT revision FROM dance_host_context WHERE community_id=?")
       .get(f.input.config.communityId) as { revision: number } | undefined;
-    assert.equal(danceCtx?.revision, 2);
+    assert.equal(
+      danceCtx?.revision,
+      3,
+      "preserved successor snapshot after W1 pre-swap re-observation must retain intervening revision=3 write",
+    );
   } finally {
     preservedSql.close();
   }

@@ -74,6 +74,7 @@ import {
   cleanupStaleBackupStagingDirectories,
   createAndVerifyPreMigrationBackup,
   inspectQueueStateForRestore,
+  inspectRestoreSwapEvidence,
   preserveSuccessorStateForRestore,
   readQueueStateSummary,
   swapDatabaseDirectoryAtomically,
@@ -3768,6 +3769,7 @@ export interface Web2RestoreJournal {
   backupManifestPath: string;
   backupManifestSha256: string;
   observedSuccessors?: ObservedRestoreSuccessor[];
+  reobserveCount?: number;
   queueState?: {
     sqliteFilesChecked: number;
     pendingMessages: number;
@@ -4506,6 +4508,7 @@ export async function restoreWeb2PreMigrationBackup(
       Pick<
         Web2RestoreJournal,
         | "observedSuccessors"
+        | "reobserveCount"
         | "queueState"
         | "preservedSuccessorDir"
         | "preservedSuccessorManifestSha256"
@@ -4541,6 +4544,106 @@ export async function restoreWeb2PreMigrationBackup(
     }
     await maintenanceGuard.assertMaintenanceHeld();
   };
+
+  // W1 safe pre-swap recovery: when resuming at preserving_successor or
+  // swapping_database, if the SAME authenticated successor container (exact
+  // container Id) restarted or changed lifetime before swap, determine whether
+  // the database swap actually started from durable on-disk evidence (never the
+  // journal phase label alone). Only when swapEvidence.state === "not_started"
+  // may we re-fence, rewind to stopping_successor, stop and re-verify the
+  // successor, and preserve its current state afresh. Foreign container Id,
+  // mid-swap/swapped/ambiguous database state, or post-swap drift still refuse.
+  if (
+    successorPolicy &&
+    RESTORE_PHASE_ORDER[restoreJournal.phase] >=
+      RESTORE_PHASE_ORDER.preserving_successor &&
+    RESTORE_PHASE_ORDER[restoreJournal.phase] <=
+      RESTORE_PHASE_ORDER.swapping_database
+  ) {
+    const succController = await createLocalController(
+      successorPolicy.target,
+      lease,
+    );
+    let succStates: Array<{ spec: { key: string; name: string }; actual: any }>;
+    try {
+      succStates = await succController.inspectRollbackSafety(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+    } finally {
+      await succController.dispose();
+    }
+    let needsPreSwapReobserve = false;
+    try {
+      insist(
+        succStates.every((r) => isStoppedWithPidGone(r.actual)),
+        "web2_restore_writer_still_running",
+        409,
+      );
+      assertObservedSuccessorUnchanged(
+        succStates,
+        restoreJournal.observedSuccessors,
+        false,
+      );
+    } catch (custodyErr) {
+      // Only consider W1 recovery when observedSuccessors was bound and EVERY
+      // successor container has the exact same container Id (never foreign/new/vanished).
+      insist(
+        Array.isArray(restoreJournal.observedSuccessors),
+        "web2_restore_successor_custody_missing",
+        409,
+      );
+      const byKey = new Map(
+        restoreJournal.observedSuccessors.map((o) => [o.key, o]),
+      );
+      for (const row of succStates) {
+        const obs = byKey.get(row.spec.key);
+        insist(
+          obs !== undefined,
+          "web2_restore_successor_custody_missing",
+          409,
+        );
+        insist(
+          obs.id !== null &&
+            row.actual !== null &&
+            String(row.actual.Id) === obs.id,
+          "web2_restore_successor_custody_changed",
+          409,
+        );
+      }
+      const swapEvidence = await inspectRestoreSwapEvidence({
+        databaseRoot: priorPolicy.graph.stateRoots.database!,
+        restoreId: restoreJournal.restoreId,
+        manifest: verifiedBackup.manifest,
+      });
+      insist(
+        swapEvidence.state === "not_started",
+        "web2_restore_swap_state_ambiguous",
+        409,
+      );
+      needsPreSwapReobserve = true;
+      void custodyErr;
+      await checkLive();
+      await ensureRestoreStopFenceHeld();
+      const stageDir = join(
+        dirname(priorPolicy.graph.stateRoots.database!),
+        `.restore-db-stage-${restoreJournal.restoreId}`,
+      );
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      const nextReobserveCount = (restoreJournal.reobserveCount ?? 0) + 1;
+      await lease.record("web2-restore-pre-swap-custody-reobserve", {
+        restoreId: restoreJournal.restoreId,
+        fromPhase: restoreJournal.phase,
+        reobserveCount: nextReobserveCount,
+        swapEvidence,
+      });
+      await advanceRestore("stopping_successor", {
+        reobserveCount: nextReobserveCount,
+        preservedSuccessorDir: undefined,
+        preservedSuccessorManifestSha256: undefined,
+      });
+    }
+    void needsPreSwapReobserve;
+  }
 
   // Phase 1: enter persistent stop fence, stop any running successor (or prior)
   // container, accept crashed/OOM stopped successors (!Running, !Restarting, Pid=0),
@@ -4627,23 +4730,46 @@ export async function restoreWeb2PreMigrationBackup(
         });
       }
     }
+    const freshObjectDiff =
+      (restoreJournal.reobserveCount ?? 0) > 0
+        ? (
+            await verifyPreMigrationBackupArchive({
+              manifestPath: backupManifestPath,
+              expectedManifestSha256: expectedBackupManifestSha256,
+              installationId: lease.installationId,
+              durableScope: priorPolicy.graph.durableScope,
+              originalDigest,
+              priorPolicyDigest,
+              objectsRoot: priorPolicy.graph.stateRoots.objects!,
+              trialVerifyRoot: join(
+                priorPolicy.target.maintenanceDirectory,
+                "backups",
+              ),
+            })
+          ).objectDiff
+        : verifiedBackup.objectDiff;
+    const snapshotSubdir =
+      (restoreJournal.reobserveCount ?? 0) > 0
+        ? `${restoreJournal.restoreId}-reobserve-${restoreJournal.reobserveCount}`
+        : restoreJournal.restoreId;
     const preserved = await preserveSuccessorStateForRestore({
       preservedRoot: join(
         priorPolicy.target.maintenanceDirectory,
         "restore-preserved",
       ),
       restoreId: restoreJournal.restoreId,
+      snapshotSubdir,
       installationId: lease.installationId,
       backupManifestSha256: expectedBackupManifestSha256,
       databaseRoot: priorPolicy.graph.stateRoots.database!,
       controlFilesToSnapshot,
-      objectDiff: verifiedBackup.objectDiff,
+      objectDiff: freshObjectDiff,
     });
     await advanceRestore("swapping_database", {
       preservedSuccessorDir: preserved.preservedDir,
       preservedSuccessorManifestSha256: preserved.manifestSha256,
-      preUpgradeObjectsVerified: verifiedBackup.objectDiff.preUpgradeObjectsVerified,
-      postUpgradeAddedObjects: verifiedBackup.objectDiff.postUpgradeAddedObjects,
+      preUpgradeObjectsVerified: freshObjectDiff.preUpgradeObjectsVerified,
+      postUpgradeAddedObjects: freshObjectDiff.postUpgradeAddedObjects,
     });
   }
 
