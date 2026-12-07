@@ -213,8 +213,9 @@ export function validLiveEndpointUrl(
   options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
 ) {
   try {
+    if (value.includes("?") || value.includes("#")) return false;
     const url = new URL(value);
-    if (url.username || url.password || !url.hostname) return false;
+    if (url.username || url.password || !url.hostname || url.search || url.hash) return false;
     if (url.protocol === "https:") return true;
     return url.protocol === "http:" && options.allowLoopbackHttp !== false && isLoopbackHost(url.hostname);
   } catch {
@@ -745,14 +746,14 @@ export function createSwarmLiveTransport(
     }
     await runtime.feedChain;
   }
-  function summarize(rows: EventRow[], runtime: Runtime, state?: PublicationRow): LivePublicationView {
+  function summarize(rows: EventRow[], state?: PublicationRow): LivePublicationView {
     const failed = rows.filter((row) => row.status === "failed");
     const confirmed = rows.filter((row) => row.status === "confirmed");
     return {
       mode: "swarm",
       playback: "direct-gateway",
       pendingFiles: rows.filter((row) => row.kind === "media" && row.status === "pending").length,
-      activeUploads: runtime.active.size,
+      activeUploads: rows.filter((row) => row.kind === "media" && row.status === "uploading").length,
       pendingPlaylistUpdates: rows.filter((row) => row.kind === "playlist" && (row.status === "pending" || row.status === "uploading")).length,
       confirmedFiles: rows.filter((row) => row.kind === "media" && row.status === "confirmed").length,
       confirmedPlaylistUpdates: rows.filter((row) => row.kind === "playlist" && row.status === "confirmed").length,
@@ -1077,9 +1078,8 @@ export function createSwarmLiveTransport(
       }
     },
     async status(broadcast) {
-      const runtime = runtimeFor(broadcast);
       const state = await ensurePublication(broadcast);
-      return summarize(await events(broadcast), runtime, state);
+      return summarize(await events(broadcast), state);
     },
     async admissionReady(broadcast) {
       return playlistAdmissionReady(broadcast);

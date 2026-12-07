@@ -309,12 +309,14 @@ test("web2-live-release enforces strict HTTPS, complete five-setting policy, sec
     );
   }
 
-  // Strict HTTPS at the signed install/binder boundary rejects loopback and non-HTTPS HTTP.
+  // Strict HTTPS at the signed install/binder boundary rejects loopback, non-HTTPS HTTP, queries, and fragments.
   for (const badUrl of [
     "http://127.0.0.1:1633",
     "http://localhost:1633",
     "http://swarm.fixture.test",
     "https://user:pass@swarm.fixture.test",
+    "https://swarm.fixture.test/base?region=test",
+    "https://swarm.fixture.test/?",
     "https://swarm.fixture.test/#frag",
   ]) {
     assert.throws(
@@ -364,6 +366,20 @@ test("web2-live-release enforces strict HTTPS, complete five-setting policy, sec
   } as Parameters<typeof inspectLiveConfiguration>[0]);
   assert.equal(nativeLoopback.status, "incomplete");
   assert.deepEqual(nativeLoopback.invalid, [
+    "LIVE_SWARM_NODE_URL",
+    "LIVE_SWARM_GATEWAY_URL",
+  ]);
+
+  // Runtime inspectLiveConfiguration also rejects query-bearing Swarm base URLs.
+  const queryEndpointCheck = inspectLiveConfiguration({
+    LIVE_HOST_WALLET: hostWallet,
+    LIVE_SWARM_NODE_URL: "https://swarm-node.fixture.test/base?region=test",
+    LIVE_SWARM_GATEWAY_URL: "https://swarm-gateway.fixture.test/base?region=test",
+    LIVE_SWARM_POSTAGE_BATCH_ID: POSTAGE_BATCH_ID,
+    LIVE_SWARM_FEED_PRIVATE_KEY: FEED_PRIVATE_KEY,
+  });
+  assert.equal(queryEndpointCheck.status, "incomplete");
+  assert.deepEqual(queryEndpointCheck.invalid, [
     "LIVE_SWARM_NODE_URL",
     "LIVE_SWARM_GATEWAY_URL",
   ]);
@@ -713,6 +729,13 @@ test(
     const swarmSocChunks = new Map<string, Buffer>();
     const swarmFeeds = new Map<string, { payload: Buffer; index: number }>();
     const swarmEvents: Array<{ method: string; path: string; batch?: string }> = [];
+    let holdUploadName: string | null = null;
+    let notifyUploadHeld: (() => void) | null = null;
+    let releaseHeldUpload: (() => void) | null = null;
+    let heldUploadGate: Promise<void> | null = null;
+    cleanups.push(async () => {
+      releaseHeldUpload?.();
+    });
     const hostedUrl = new URL(hosted.proxyUrl);
     const fixturePort = await reservePort(fixturePeer);
 
@@ -755,6 +778,12 @@ test(
               String(req.headers["swarm-postage-batch-id"] ?? "").toLowerCase(),
               POSTAGE_BATCH_ID,
             );
+            if (holdUploadName && url.searchParams.get("name") === holdUploadName && heldUploadGate) {
+              const gate = heldUploadGate;
+              holdUploadName = null;
+              notifyUploadHeld?.();
+              await gate;
+            }
             const reference = shaHex(bodyBuf);
             swarmUploads.set(reference, bodyBuf);
             res.writeHead(201, { "content-type": "application/json" });
@@ -2049,7 +2078,8 @@ if (cmd[0] === "info") {
     assert.deepEqual(swarmUploads.get(liveMediaRefs[0]!), initBytes);
     assert.deepEqual(swarmUploads.get(liveMediaRefs[1]!), seg1Bytes);
 
-    // Host uploads segment-2 and closing playlist, then ends the broadcast.
+    // Host uploads segment-2 while Swarm holds its /bzz acknowledgement so a separate
+    // status request on workerd proves durable activeUploads=1 across requests.
     const closingPlaylist = [
       "#EXTM3U",
       "#EXT-X-VERSION:7",
@@ -2063,7 +2093,42 @@ if (cmd[0] === "info") {
       "#EXT-X-ENDLIST",
       "",
     ].join("\n");
+    const uploadHeldPromise = new Promise<void>((resolve) => {
+      notifyUploadHeld = resolve;
+    });
+    heldUploadGate = new Promise<void>((resolve) => {
+      releaseHeldUpload = resolve;
+    });
+    holdUploadName = "segment-2.m4s";
     await putMedia("segment-2.m4s", seg2Bytes, "video/mp4");
+    await Promise.race([
+      uploadHeldPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("timeout_waiting_for_held_upload")), 15_000),
+      ),
+    ]);
+    const heldStatusRes = await httpsCall({
+      port: listenPort,
+      ca: tlsCa,
+      serverName: originHost,
+      host: originHost,
+      path: `/api/live/broadcast/${broadcast.id}`,
+      method: "GET",
+      headers: { cookie: hostAuth.cookie },
+    });
+    assert.equal(heldStatusRes.status, 200);
+    const heldStatus = JSON.parse(heldStatusRes.body.toString("utf8")) as {
+      broadcast: {
+        publication?: {
+          pendingFiles: number;
+          activeUploads: number;
+        };
+      };
+    };
+    assert.equal(heldStatus.broadcast.publication?.activeUploads, 1);
+    assert.equal(heldStatus.broadcast.publication?.pendingFiles, 0);
+    releaseHeldUpload!();
+
     await putMedia(
       "live.m3u8",
       Buffer.from(closingPlaylist, "utf8"),

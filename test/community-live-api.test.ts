@@ -2263,6 +2263,14 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
         },
         expectedInvalid: ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"],
       },
+      {
+        label: "query-bearing Swarm base URLs",
+        overrides: {
+          LIVE_SWARM_NODE_URL: "https://swarm-node.example/base?region=test",
+          LIVE_SWARM_GATEWAY_URL: "https://swarm-gateway.example/base?region=test",
+        },
+        expectedInvalid: ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"],
+      },
     ];
     for (const item of invalidCases) {
       const invalidEnv = makeEnv({ ...completeSettings, ...item.overrides });

@@ -129,7 +129,9 @@ function assertStrictHttpsEndpoint(value: unknown, code: string): URL {
       value.length > 0 &&
       value.length <= 2048 &&
       value === value.trim() &&
-      !/[\x00-\x1f\x7f]/.test(value),
+      !/[\x00-\x1f\x7f]/.test(value) &&
+      !value.includes("?") &&
+      !value.includes("#"),
     code,
   );
   let url: URL;
@@ -143,6 +145,7 @@ function assertStrictHttpsEndpoint(value: unknown, code: string): URL {
       Boolean(url.hostname) &&
       !url.username &&
       !url.password &&
+      !url.search &&
       !url.hash,
     code,
   );
