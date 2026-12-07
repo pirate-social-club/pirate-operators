@@ -39,6 +39,7 @@ import {
   cleanupStaleBackupStagingDirectories,
   createAndVerifyPreMigrationBackup,
   inspectQueueStateForRestore,
+  readQueueStateSummary,
   verifyAppendOnlySchemaEquivalence,
   verifyPreMigrationBackupArchive,
   type MigrationPlanDocument,
@@ -998,50 +999,120 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
     ]);
     await lstat(created.manifestPath);
 
-    // Cross-generation queue state compatibility check (stateRoots.jobs):
+    // Cross-generation queue state compatibility check (stateRoots.jobs)
+    // matching real workerd PersistentQueue storage (V8 0xFF0F blobs, _cf_KV,
+    // _cf_METADATA, and metadata.sqlite _cf_ALARM):
     const jobsRoot = join(workDir, "state/jobs");
-    await mkdir(jobsRoot, { recursive: true, mode: 0o700 });
-    const queueDbPath = join(jobsRoot, "queue.sqlite");
-    const qDb = new DatabaseSync(queueDbPath);
-    try {
-      qDb.exec("CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB);");
-      qDb
-        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run("identity", JSON.stringify({ version: 1, scope: durableScope }));
-      qDb
-        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run(
-          "stats",
-          JSON.stringify({ pending: 0, dead: 0, bytes: 0, pendingBytes: 0 }),
+    const nsDir = join(jobsRoot, `queue-v1-${durableScope}`);
+    await mkdir(nsDir, { recursive: true, mode: 0o700 });
+    const queueDbPath = join(nsDir, `${"a".repeat(64)}.sqlite`);
+    const metaDbPath = join(nsDir, "metadata.sqlite");
+    const v8Blob = (tag: string) =>
+      Buffer.concat([Buffer.from([0xff, 0x0f]), Buffer.from(tag, "utf8")]);
+    {
+      const qDb = new DatabaseSync(queueDbPath);
+      try {
+        qDb.exec(
+          "CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB); CREATE TABLE _cf_METADATA(key TEXT PRIMARY KEY, value BLOB);",
         );
-    } finally {
-      qDb.close();
+        qDb
+          .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+          .run("identity", v8Blob("identity-v1"));
+        qDb
+          .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+          .run("stats", v8Blob("stats-idle"));
+        qDb
+          .prepare("INSERT INTO _cf_METADATA VALUES(?, ?)")
+          .run("version", v8Blob("1"));
+      } finally {
+        qDb.close();
+      }
+      const mDb = new DatabaseSync(metaDbPath);
+      try {
+        mDb.exec("CREATE TABLE _cf_ALARM(id INTEGER PRIMARY KEY, time INTEGER);");
+      } finally {
+        mDb.close();
+      }
     }
     const idleReport = await inspectQueueStateForRestore(jobsRoot);
     assert.equal(idleReport.compatible, true);
-    assert.equal(idleReport.sqliteFilesChecked, 1);
+    assert.equal(idleReport.sqliteFilesChecked, 2);
     assert.equal(idleReport.pendingMessages, 0);
+    assert.equal(idleReport.deadMessages, 0);
+    assert.equal(idleReport.pendingAlarms, 0);
 
-    // Enqueue a cross-generation Dance job -> restore must refuse before mutation!
-    const qDb2 = new DatabaseSync(queueDbPath);
-    try {
-      qDb2
-        .prepare("UPDATE _cf_KV SET value=? WHERE key='stats'")
-        .run(
-          JSON.stringify({ pending: 1, dead: 0, bytes: 64, pendingBytes: 64 }),
-        );
-      qDb2
-        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run("t:0000001796600000:dance-job-1", "dance-job-1");
-      qDb2
-        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run(
-          "m:dance-job-1",
-          JSON.stringify({ kind: "community-media/1", captureId: "cap-1" }),
-        );
-    } finally {
-      qDb2.close();
+    // Inert dead letter (`d:*`) with zero pending messages and zero alarms MUST
+    // be preserved and allowed, reporting count without exposing contents!
+    const deadSecretSentinel = "DEAD_LETTER_PAYLOAD_MUST_NOT_LEAK_7731";
+    {
+      const qDb = new DatabaseSync(queueDbPath);
+      try {
+        qDb
+          .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+          .run("d:dead-job-1", v8Blob(deadSecretSentinel));
+      } finally {
+        qDb.close();
+      }
     }
+    const deadReport = await inspectQueueStateForRestore(jobsRoot);
+    assert.equal(deadReport.compatible, true);
+    assert.equal(deadReport.pendingMessages, 0);
+    assert.equal(deadReport.deadMessages, 1);
+    assert.equal(deadReport.pendingAlarms, 0);
+    assert.ok(
+      !JSON.stringify(deadReport).includes(deadSecretSentinel),
+      "queue summary must never expose dead-letter contents",
+    );
+
+    // Enqueue a pending cross-generation Dance job (`m:` + `t:` + `_cf_ALARM`)
+    // -> restore MUST refuse before mutation!
+    {
+      const qDb2 = new DatabaseSync(queueDbPath);
+      try {
+        qDb2
+          .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+          .run("t:0000001796600000:dance-job-1", v8Blob("dance-job-1"));
+        qDb2
+          .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+          .run("m:dance-job-1", v8Blob("community-media/1-secret-payload"));
+      } finally {
+        qDb2.close();
+      }
+      const mDb2 = new DatabaseSync(metaDbPath);
+      try {
+        mDb2.prepare("INSERT INTO _cf_ALARM VALUES(1, 1796600000000)").run();
+      } finally {
+        mDb2.close();
+      }
+    }
+    const pendingSummary = await readQueueStateSummary(jobsRoot);
+    assert.equal(pendingSummary.compatible, false);
+    assert.equal(pendingSummary.reason, "pending_queue_messages");
+    assert.equal(pendingSummary.pendingMessages, 1);
+    assert.equal(pendingSummary.deadMessages, 1);
+    assert.equal(pendingSummary.pendingAlarms, 1);
+    assert.ok(
+      !JSON.stringify(pendingSummary).includes("secret-payload"),
+      "queue summary must never expose pending message contents",
+    );
+    await assert.rejects(
+      () => inspectQueueStateForRestore(jobsRoot),
+      /web2_restore_queue_state_incompatible/,
+    );
+
+    // Active `_cf_ALARM` alone (without m:/t: keys) ALSO fails closed.
+    {
+      const qDb3 = new DatabaseSync(queueDbPath);
+      try {
+        qDb3.exec("DELETE FROM _cf_KV WHERE key LIKE 't:%' OR key LIKE 'm:%'");
+      } finally {
+        qDb3.close();
+      }
+    }
+    const alarmSummary = await readQueueStateSummary(jobsRoot);
+    assert.equal(alarmSummary.compatible, false);
+    assert.equal(alarmSummary.reason, "pending_queue_alarms");
+    assert.equal(alarmSummary.pendingAlarms, 1);
     await assert.rejects(
       () => inspectQueueStateForRestore(jobsRoot),
       /web2_restore_queue_state_incompatible/,

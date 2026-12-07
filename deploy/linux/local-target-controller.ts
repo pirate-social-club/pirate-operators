@@ -239,6 +239,112 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await lease.record("controller-retire-stopped-completed",{installationId:config.installationId,retired});
       return {retired};
     },
+    /** Restore-only stop barrier: authenticates owned containers via owned(),
+     * stops any running container under maintenance-guard.json, and accepts
+     * already-exited / OOM / non-zero containers as long as they are neither
+     * running, restarting, nor paused and Pid === 0. Ordinary upgrade stop()
+     * remains strictly ExitCode === 0. */
+    async stopForRestore(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const maintenance=await createMaintenanceGuard(config.maintenanceDirectory,lease);await maintenance.enterMaintenance();
+      const beforeRows=await all(signal),processes=[];
+      const beforeResources:Array<{spec:InstalledContainer;actual:any}>=[];
+      for(const spec of config.containers) beforeResources.push({spec,actual:await owned(spec,beforeRows)});
+      for(const row of [...beforeResources].sort((a,b)=>Number(b.spec.ingress)-Number(a.spec.ingress))) {
+        if(!row.actual) continue;
+        assert(!row.actual.State.Paused && !row.actual.State.Restarting,"writers_not_cleanly_stopped");
+        if(row.actual.State.Running) {
+          const observer=requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
+          const evidence=containerProcessEvidence(observer,row.actual.Id,row.actual.State.Pid,await processIdentity(row.actual.State.Pid));
+          processes.push(evidence.containerProcess);await lease.record("controller-writer-observed",evidence);
+          try {
+            await command(["container","stop","--time","30",row.actual.Id],signal,45,assertCurrent);
+          } catch(err) {
+            // If the container crashed/exited right as stop ran, re-verify in scans below.
+            const recheckRows=await all(signal);
+            const rechecked=await owned(row.spec,recheckRows);
+            if(!rechecked || rechecked.State.Running || rechecked.State.Restarting || rechecked.State.Pid!==0) throw err;
+          }
+        }
+      }
+      const scans=[];
+      let observed:Array<{
+        key:string;name:string;id:string|null;status:string|null;
+        exitCode:number|null;pid:number;oomKilled:boolean;
+        startedAt:string|null;finishedAt:string|null;
+      }>=[];
+      for(let n=0;n<2;n++){
+        await maintenance.assertMaintenanceHeld();
+        const rows=await all(signal);
+        const resources:Array<{spec:InstalledContainer;actual:any}>=[];
+        for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows)});
+        assert(resources.every(x=>x.actual===null || (!x.actual.State.Running && !x.actual.State.Restarting && !x.actual.State.Paused && x.actual.State.Pid===0)),"writers_not_cleanly_stopped");
+        observed=resources.map(x=>x.actual?{
+          key:x.spec.key,
+          name:x.spec.name,
+          id:String(x.actual.Id),
+          status:typeof x.actual.State.Status==="string"?x.actual.State.Status:null,
+          exitCode:typeof x.actual.State.ExitCode==="number"?x.actual.State.ExitCode:null,
+          pid:Number(x.actual.State.Pid??0),
+          oomKilled:Boolean(x.actual.State.OOMKilled),
+          startedAt:typeof x.actual.State.StartedAt==="string"?x.actual.State.StartedAt:null,
+          finishedAt:typeof x.actual.State.FinishedAt==="string"?x.actual.State.FinishedAt:null,
+        }:{
+          key:x.spec.key,name:x.spec.name,id:null,status:null,exitCode:null,pid:0,oomKilled:false,startedAt:null,finishedAt:null,
+        });
+        scans.push({resources:resources.map(x=>({key:x.spec.key,id:x.actual?.Id??null,state:x.actual?.State??null})),
+          lifetimes:await Promise.all([...processes,...config.hostWriters].map(async p=>requireLifetimeAbsent(p,await processIdentity(p.hostPid))))});
+      }
+      const receipt=await lease.record("whole-installed-writer-barrier-restore",{scans,installationId:config.installationId});
+      return {receipt,scans,maintenance,observed};
+    },
+    /** Restore-only retirement of stopped/crashed/OOM successor containers.
+     * Always reconciles and unlinks matching controller resource records even
+     * if Docker removal already completed before a prior crash or lost reply. */
+    async retireStoppedForRestore(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const guardFile=await privateFile(join(config.maintenanceDirectory,"maintenance-guard.json"),65536);
+      await guardFile.close();
+      const rows=await all(signal),retired:Array<{key:string;id:string|null;unlinkedRecordOnly?:boolean}>=[];
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          let recorded:{name?:string;key?:string;id?:string}|null=null;
+          try { recorded=await readPrivateJSON<{name?:string;key?:string;id?:string}>(resourcePath); }
+          catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          if(recorded && recorded.name===spec.name && recorded.key===spec.key) {
+            await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+            await syncDirectory(config.resourceDirectory);
+            retired.push({key:spec.key,id:recorded.id??null,unlinkedRecordOnly:true});
+          }
+          continue;
+        }
+        const actual=await owned(spec,rows);
+        assert(actual && !actual.State.Running && !actual.State.Restarting && !actual.State.Paused && actual.State.Pid===0,"writers_not_cleanly_stopped");
+        await lease.record("container-retire-restore-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id,exitCode:actual.State.ExitCode});
+        try {
+          await command(["container","rm",actual.Id],signal,45,assertCurrent);
+        } catch(rmErr) {
+          // Handle lost acknowledgement / disappearance after Docker removal idempotently.
+          const postRows=await all(signal);
+          const stillPresent=postRows.some(x=>x.Id===actual.Id || x.Name==="/"+spec.name);
+          if(stillPresent) throw rmErr;
+        }
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        retired.push({key:spec.key,id:actual.Id});
+      }
+      const afterRows=await all(signal);
+      for(const spec of config.containers) {
+        assert(!afterRows.some(x=>x.Name==="/"+spec.name),"retired_container_still_present");
+      }
+      await lease.record("controller-retire-stopped-for-restore-completed",{installationId:config.installationId,retired});
+      return {retired};
+    },
     async preflightSuccessorForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");

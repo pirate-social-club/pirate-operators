@@ -743,19 +743,34 @@ export async function cleanupStaleBackupStagingDirectories(
   return removed.sort();
 }
 
+export interface QueueSqliteFileSummary {
+  relPath: string;
+  tables: Record<string, number>;
+  keyPrefixCounts: Record<string, number>;
+}
+
 export interface QueueRestoreCompatibilityReport {
   compatible: boolean;
+  reason: string | null;
   sqliteFilesChecked: number;
   pendingMessages: number;
   deadMessages: number;
+  pendingAlarms: number;
+  unknownEntries: number;
+  files: QueueSqliteFileSummary[];
 }
 
-/** Inspect stateRoots.jobs BEFORE restore mutates DB or control files.
- * Restore rewinds only stateRoots.database and never rewinds Durable Object
- * queue roots; therefore restore is allowed only when stateRoots.jobs contains
- * zero pending/dead cross-generation queue entries (idle or empty queue) and
- * refuses fail-closed when pending/dead or unrecognized queue state exists. */
-export async function inspectQueueStateForRestore(
+/** Read-only inspection of stateRoots.jobs SQLite files (without ever exposing
+ * message values or contents). Reconciles real workerd PersistentQueue storage:
+ * - _cf_KV `identity` and `stats` metadata rows are allowed (real values are
+ *   V8-serialized `FF0F`, not JSON).
+ * - _cf_KV `d:*` / `dead:*` dead letters are inert (never redelivered or pruned
+ *   by PersistentQueue); they are preserved and counted in `deadMessages`
+ *   without blocking restore.
+ * - _cf_KV `m:*` / `t:*` pending entries, active `_cf_ALARM` rows in
+ *   `metadata.sqlite`, unknown `_cf_KV` keys, or non-empty unrecognized tables
+ *   mark `compatible: false`. */
+export async function readQueueStateSummary(
   jobsRoot: string,
 ): Promise<QueueRestoreCompatibilityReport> {
   let relFiles: string[];
@@ -765,9 +780,13 @@ export async function inspectQueueStateForRestore(
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       return {
         compatible: true,
+        reason: null,
         sqliteFilesChecked: 0,
         pendingMessages: 0,
         deadMessages: 0,
+        pendingAlarms: 0,
+        unknownEntries: 0,
+        files: [],
       };
     }
     throw err;
@@ -775,97 +794,169 @@ export async function inspectQueueStateForRestore(
   const sqliteFiles = relFiles.filter(isSqliteMainFile);
   let pendingMessages = 0;
   let deadMessages = 0;
+  let pendingAlarms = 0;
+  let unknownEntries = 0;
+  let integrityFailed = false;
+  const files: QueueSqliteFileSummary[] = [];
+
   for (const relPath of sqliteFiles) {
     const full = join(jobsRoot, relPath);
-    const db = new DatabaseSync(full, { readOnly: true });
+    let db: DatabaseSync;
+    try {
+      db = new DatabaseSync(full, { readOnly: true });
+    } catch {
+      integrityFailed = true;
+      files.push({ relPath, tables: {}, keyPrefixCounts: {} });
+      continue;
+    }
     try {
       const integrity = db.prepare("PRAGMA integrity_check").all() as Array<{
         integrity_check: string;
       }>;
-      insist(
-        integrity.length === 1 && integrity[0]?.integrity_check === "ok",
-        "web2_restore_queue_state_incompatible",
-        409,
-      );
-      const tables = (
+      if (integrity.length !== 1 || integrity[0]?.integrity_check !== "ok") {
+        integrityFailed = true;
+        files.push({ relPath, tables: {}, keyPrefixCounts: {} });
+        continue;
+      }
+      const tableNames = (
         db
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
           )
           .all() as Array<{ name: string }>
       ).map((r) => r.name);
-      if (tables.length === 0) continue;
-      // Standard workerd / Miniflare Durable Object SQLite tables (_cf_KV, _cf_METADATA, etc.)
-      if (tables.includes("_cf_KV")) {
-        const kvRows = db
-          .prepare("SELECT key, value FROM _cf_KV")
-          .all() as Array<{ key: string; value: Uint8Array | string | null }>;
-        for (const row of kvRows) {
-          const k = String(row.key);
-          if (k === "identity") continue;
-          if (k === "stats") {
-            let parsed: { pending?: number; dead?: number } | null = null;
-            try {
-              const rawText =
-                typeof row.value === "string"
-                  ? row.value
-                  : row.value instanceof Uint8Array
-                    ? new TextDecoder("utf-8", { fatal: false }).decode(row.value)
-                    : "";
-              if (rawText.trim().startsWith("{")) {
-                parsed = JSON.parse(rawText) as {
-                  pending?: number;
-                  dead?: number;
-                };
-              }
-            } catch {
-              parsed = null;
-            }
-            if (parsed) {
-              const p = Number(parsed.pending ?? 0);
-              const d = Number(parsed.dead ?? 0);
-              if (p > 0 || d > 0) {
-                pendingMessages += p;
-                deadMessages += d;
-                insist(false, "web2_restore_queue_state_incompatible", 409);
-              }
-            }
-            continue;
-          }
-          if (
-            k.startsWith("t:") ||
-            k.startsWith("m:") ||
-            k.startsWith("d:") ||
-            k.startsWith("dead:")
-          ) {
-            pendingMessages++;
-            insist(false, "web2_restore_queue_state_incompatible", 409);
-          }
-        }
-        continue;
-      }
-      // Unrecognized custom queue schema: fail closed if any table contains rows.
-      for (const table of tables) {
+      const tableCounts: Record<string, number> = {};
+      const keyPrefixCounts: Record<string, number> = {};
+      for (const table of tableNames) {
         const safeName = `"${table.replace(/"/g, '""')}"`;
         const row = db
           .prepare(`SELECT COUNT(*) AS c FROM ${safeName}`)
           .get() as { c: number };
-        insist(
-          Number(row.c) === 0,
-          "web2_restore_queue_state_incompatible",
-          409,
-        );
+        tableCounts[table] = Number(row.c);
       }
+
+      if (tableNames.includes("_cf_KV")) {
+        // Read key names only (plus bounded preview of `stats` for JSON fallback);
+        // never read or expose message bodies or dead-letter contents.
+        const kvRows = db
+          .prepare(
+            "SELECT key, CASE WHEN key = 'stats' THEN substr(CAST(value AS TEXT), 1, 256) ELSE NULL END AS stats_preview FROM _cf_KV ORDER BY key",
+          )
+          .all() as Array<{ key: string; stats_preview: string | null }>;
+        let fileMCount = 0;
+        let fileTCount = 0;
+        let fileDeadCount = 0;
+        let statsPending = 0;
+        let statsDead = 0;
+        for (const row of kvRows) {
+          const k = String(row.key);
+          if (k === "identity") {
+            keyPrefixCounts["identity"] =
+              (keyPrefixCounts["identity"] ?? 0) + 1;
+            continue;
+          }
+          if (k === "stats") {
+            keyPrefixCounts["stats"] = (keyPrefixCounts["stats"] ?? 0) + 1;
+            if (
+              typeof row.stats_preview === "string" &&
+              row.stats_preview.trim().startsWith("{")
+            ) {
+              try {
+                const parsed = JSON.parse(row.stats_preview) as {
+                  pending?: unknown;
+                  dead?: unknown;
+                };
+                const p = Number(parsed.pending ?? 0);
+                const d = Number(parsed.dead ?? 0);
+                if (Number.isFinite(p) && p > 0) {
+                  statsPending = Math.max(statsPending, Math.trunc(p));
+                }
+                if (Number.isFinite(d) && d > 0) {
+                  statsDead = Math.max(statsDead, Math.trunc(d));
+                }
+              } catch {
+                // Real workerd DO storage uses V8 binary serialization (0xFF0F).
+              }
+            }
+            continue;
+          }
+          if (k.startsWith("m:")) {
+            keyPrefixCounts["m:"] = (keyPrefixCounts["m:"] ?? 0) + 1;
+            fileMCount++;
+            continue;
+          }
+          if (k.startsWith("t:")) {
+            keyPrefixCounts["t:"] = (keyPrefixCounts["t:"] ?? 0) + 1;
+            fileTCount++;
+            continue;
+          }
+          if (k.startsWith("d:")) {
+            keyPrefixCounts["d:"] = (keyPrefixCounts["d:"] ?? 0) + 1;
+            fileDeadCount++;
+            continue;
+          }
+          if (k.startsWith("dead:")) {
+            keyPrefixCounts["dead:"] = (keyPrefixCounts["dead:"] ?? 0) + 1;
+            fileDeadCount++;
+            continue;
+          }
+          keyPrefixCounts["unknown"] = (keyPrefixCounts["unknown"] ?? 0) + 1;
+          unknownEntries++;
+        }
+        pendingMessages += Math.max(fileMCount, fileTCount, statsPending);
+        deadMessages += Math.max(fileDeadCount, statsDead);
+      }
+
+      for (const table of tableNames) {
+        const count = tableCounts[table] ?? 0;
+        if (table === "_cf_KV" || table === "_cf_METADATA") continue;
+        if (table === "_cf_ALARM") {
+          pendingAlarms += count;
+          continue;
+        }
+        if (count > 0) {
+          unknownEntries += count;
+        }
+      }
+
+      files.push({
+        relPath,
+        tables: tableCounts,
+        keyPrefixCounts,
+      });
     } finally {
       db.close();
     }
   }
+
+  let reason: string | null = null;
+  if (integrityFailed) reason = "sqlite_integrity_failed";
+  else if (pendingMessages > 0) reason = "pending_queue_messages";
+  else if (pendingAlarms > 0) reason = "pending_queue_alarms";
+  else if (unknownEntries > 0) reason = "unrecognized_queue_state";
+
   return {
-    compatible: true,
+    compatible: reason === null,
+    reason,
     sqliteFilesChecked: sqliteFiles.length,
     pendingMessages,
     deadMessages,
+    pendingAlarms,
+    unknownEntries,
+    files,
   };
+}
+
+/** Inspect stateRoots.jobs BEFORE restore mutates DB or control files and
+ * BEFORE starting the predecessor. Preserves inert dead letters (`d:*`), while
+ * refusing fail-closed when pending messages, pending alarms, integrity errors,
+ * or unrecognized non-empty queue state exist. */
+export async function inspectQueueStateForRestore(
+  jobsRoot: string,
+): Promise<QueueRestoreCompatibilityReport> {
+  const report = await readQueueStateSummary(jobsRoot);
+  insist(report.compatible, "web2_restore_queue_state_incompatible", 409);
+  return report;
 }
 
 export async function createAndVerifyPreMigrationBackup(options: {

@@ -6945,41 +6945,151 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     await f.docker.writeState(dState);
   }
 
-  // D5: Non-empty cross-generation stateRoots.jobs refuses with ZERO effects;
-  //     idle/empty PersistentQueue state is accepted!
-  const jobsQueueSqlite = join(f.dirs.jobs, "queue.sqlite");
+  // D5: Non-empty cross-generation stateRoots.jobs refuses with ZERO effects
+  //     and --action status reports pending/dead counts without contents;
+  //     inert dead letters (`d:*`) are preserved and allowed!
+  const jobsNsDir = join(f.dirs.jobs, `queue-v1-${f.durableScope}`);
+  await mkdir(jobsNsDir, { recursive: true, mode: 0o700 });
+  const jobsQueueSqlite = join(jobsNsDir, `${"b".repeat(64)}.sqlite`);
+  const jobsMetaSqlite = join(jobsNsDir, "metadata.sqlite");
+  const v8Blob = (tag: string) =>
+    Buffer.concat([Buffer.from([0xff, 0x0f]), Buffer.from(tag, "utf8")]);
+  const pendingSecretSentinel = "PENDING_DANCE_JOB_SECRET_9912";
+  const deadSecretSentinel = "INERT_DEAD_LETTER_SECRET_8821";
   {
     const qSql = new DatabaseSync(jobsQueueSqlite);
     try {
-      qSql.exec("CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB);");
+      qSql.exec(
+        "CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB); CREATE TABLE _cf_METADATA(key TEXT PRIMARY KEY, value BLOB);",
+      );
       qSql
         .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run("identity", JSON.stringify({ version: 1, scope: f.durableScope }));
+        .run("identity", v8Blob("identity-v1"));
       qSql
         .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run("stats", JSON.stringify({ pending: 1, dead: 0, bytes: 64, pendingBytes: 64 }));
+        .run("stats", v8Blob("stats-pending"));
       qSql
         .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
-        .run("t:0000001796600000:dance-job-1", "dance-job-1");
+        .run("t:0000001796600000:dance-job-1", v8Blob("dance-job-1"));
+      qSql
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("m:dance-job-1", v8Blob(pendingSecretSentinel));
+      qSql
+        .prepare("INSERT INTO _cf_METADATA VALUES(?, ?)")
+        .run("version", v8Blob("1"));
     } finally {
       qSql.close();
     }
+    const mSql = new DatabaseSync(jobsMetaSqlite);
+    try {
+      mSql.exec("CREATE TABLE _cf_ALARM(id INTEGER PRIMARY KEY, time INTEGER);");
+      mSql.prepare("INSERT INTO _cf_ALARM VALUES(1, 1796600000000)").run();
+    } finally {
+      mSql.close();
+    }
   }
+  const statusPendingRes = await runOperatorCli(appendCliPath, "status");
+  assert.equal(statusPendingRes.exitCode, 0, statusPendingRes.stderr);
+  assert.ok(
+    !statusPendingRes.stdout.includes(pendingSecretSentinel),
+    "status output must never leak queue contents",
+  );
+  const statusPending = JSON.parse(statusPendingRes.stdout.trim()) as {
+    queueState: {
+      compatible: boolean;
+      pendingMessages: number;
+      deadMessages: number;
+      pendingAlarms: number;
+    };
+  };
+  assert.equal(statusPending.queueState.compatible, false);
+  assert.equal(statusPending.queueState.pendingMessages, 1);
+  assert.equal(statusPending.queueState.deadMessages, 0);
+  assert.equal(statusPending.queueState.pendingAlarms, 1);
+
   const dirtyQueueRes = await runOperatorCli(appendCliPath, "restore-backup");
   assert.notEqual(dirtyQueueRes.exitCode, 0);
   assert.match(dirtyQueueRes.stderr, /web2_restore_queue_state_incompatible/);
   await verifyGen2UntouchedAfterRefusedRestore();
-  // Drain queue to idle state (pending: 0, dead: 0) so supported restore proceeds cleanly.
+
+  // Move pending entry to an inert dead letter (`d:dead-job-1`) with empty _cf_ALARM:
+  // --action status must report compatible: true, pendingMessages: 0, deadMessages: 1,
+  // and restore must preserve the inert dead letter without blocking!
   {
     const qSql = new DatabaseSync(jobsQueueSqlite);
     try {
-      qSql.prepare("DELETE FROM _cf_KV WHERE key LIKE 't:%'").run();
+      qSql.exec("DELETE FROM _cf_KV WHERE key LIKE 't:%' OR key LIKE 'm:%'");
       qSql
-        .prepare("UPDATE _cf_KV SET value=? WHERE key='stats'")
-        .run(JSON.stringify({ pending: 0, dead: 0, bytes: 0, pendingBytes: 0 }));
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("d:dead-job-1", v8Blob(deadSecretSentinel));
     } finally {
       qSql.close();
     }
+    const mSql = new DatabaseSync(jobsMetaSqlite);
+    try {
+      mSql.exec("DELETE FROM _cf_ALARM");
+    } finally {
+      mSql.close();
+    }
+  }
+  const statusDeadRes = await runOperatorCli(appendCliPath, "status");
+  assert.equal(statusDeadRes.exitCode, 0, statusDeadRes.stderr);
+  assert.ok(
+    !statusDeadRes.stdout.includes(deadSecretSentinel),
+    "status output must never leak dead-letter contents",
+  );
+  const statusDead = JSON.parse(statusDeadRes.stdout.trim()) as {
+    queueState: {
+      compatible: boolean;
+      pendingMessages: number;
+      deadMessages: number;
+      pendingAlarms: number;
+    };
+  };
+  assert.equal(statusDead.queueState.compatible, true);
+  assert.equal(statusDead.queueState.pendingMessages, 0);
+  assert.equal(statusDead.queueState.deadMessages, 1);
+  assert.equal(statusDead.queueState.pendingAlarms, 0);
+
+  // R3 regression: simulate a non-zero / OOM-killed gen-2 successor container
+  // (ExitCode 137, OOMKilled: true, Pid: 0, Status: "exited") BEFORE restore!
+  const gen1ContainerName = f.priorPolicy.body.target.containers[0]!.name;
+  const gen2ContainerName = f.successorPolicy.body.target.containers[0]!.name;
+  {
+    const dState = await f.docker.readState();
+    const gen2Row = dState.containers.find(
+      (c) => c.Name === "/" + gen2ContainerName,
+    )!;
+    assert(gen2Row, "expected gen-2 container before R3 crash simulation");
+    if (gen2Row.State.Pid > 0) {
+      try {
+        process.kill(gen2Row.State.Pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+      const killDeadline = Date.now() + 5_000;
+      while (Date.now() < killDeadline) {
+        try {
+          process.kill(gen2Row.State.Pid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          break;
+        }
+      }
+    }
+    gen2Row.State = {
+      ...gen2Row.State,
+      Status: "exited",
+      Running: false,
+      Paused: false,
+      Restarting: false,
+      Dead: false,
+      Pid: 0,
+      ExitCode: 137,
+      OOMKilled: true,
+      FinishedAt: new Date().toISOString(),
+    } as StubContainerRecord["State"];
+    await f.docker.writeState(dState);
   }
 
   // --- Part E: Interrupted restore across EVERY critical restore journal boundary ---
@@ -7013,7 +7123,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     }
   };
 
-  // Crash 1: after preserving_successor (before DB swap)
+  // Crash 1: after preserving_successor (before DB swap) on the OOM-crashed gen-2!
   await assert.rejects(
     () => runInterruptedRestore({ failAtPhase: "swapping_database" }),
     /injected_restore_crash_swapping_database/,
@@ -7027,11 +7137,76 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   assert.notEqual(upgDuringRestore.exitCode, 0);
   assert.match(upgDuringRestore.stderr, /web2_restore_in_progress/);
 
+  // R2A(e) regression: successor started and exited again between preservation and swap
+  // MUST be refused BEFORE swapping stateRoots.database (DB remains at 21 migrations)!
+  {
+    const dState = await f.docker.readState();
+    const gen2Row = dState.containers.find(
+      (c) => c.Name === "/" + gen2ContainerName,
+    )!;
+    const origStartedAt = gen2Row.State.StartedAt;
+    const origFinishedAt = (gen2Row.State as { FinishedAt?: string }).FinishedAt;
+    gen2Row.State.StartedAt = new Date(Date.now() + 1000).toISOString();
+    (gen2Row.State as { FinishedAt?: string }).FinishedAt = new Date(
+      Date.now() + 2000,
+    ).toISOString();
+    await f.docker.writeState(dState);
+    try {
+      await assert.rejects(
+        () => runInterruptedRestore({}),
+        /web2_restore_successor_custody_changed/,
+      );
+      // Confirm database was NOT swapped!
+      const bManifest = await readPrivateJSON<{
+        applicationDatabaseRelPath: string;
+      }>(completedReceipt.backupManifestPath!);
+      const liveCheck = new DatabaseSync(
+        join(f.dirs.database, bManifest.applicationDatabaseRelPath),
+        { readOnly: true },
+      );
+      try {
+        assert.equal(
+          (
+            liveCheck
+              .prepare("SELECT COUNT(*) AS c FROM _pirate_linux_migrations")
+              .get() as { c: number }
+          ).c,
+          21,
+        );
+      } finally {
+        liveCheck.close();
+      }
+    } finally {
+      const restoreState = await f.docker.readState();
+      const row = restoreState.containers.find(
+        (c) => c.Name === "/" + gen2ContainerName,
+      )!;
+      row.State.StartedAt = origStartedAt;
+      (row.State as { FinishedAt?: string }).FinishedAt = origFinishedAt;
+      await f.docker.writeState(restoreState);
+    }
+  }
+
   // Crash 2: mid-database swap (right after moving live DB aside!)
   await assert.rejects(
     () => runInterruptedRestore({ crashDuringDatabaseSwap: true }),
     /injected_restore_crash_during_database_swap/,
   );
+
+  // Crash 2b (failed removal acknowledgement): crash at removing_successor, remove the
+  // Docker container while leaving its stale resources/<id>.json on disk -> resume MUST
+  // idempotently unlink the stale resource record with zero EEXIST!
+  await assert.rejects(
+    () => runInterruptedRestore({ failAtPhase: "removing_successor" }),
+    /injected_restore_crash_removing_successor/,
+  );
+  {
+    const dState = await f.docker.readState();
+    dState.containers = dState.containers.filter(
+      (c) => c.Name !== "/" + gen2ContainerName,
+    );
+    await f.docker.writeState(dState);
+  }
 
   // Crash 3: after restoring_control_files -> recovery records MUST STILL EXIST before readback!
   await assert.rejects(
@@ -7041,6 +7216,45 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   await lstat(join(f.dirs.plan, "web2-upgrade-completed.json"));
   await lstat(join(f.dirs.plan, "web2-upgrade.json"));
   await lstat(join(f.dirs.plan, "web2-restore-journal.json"));
+
+  // R2B(d) Phase 6 queue recheck regression: a pending queue entry injected while at
+  // starting_predecessor MUST refuse BEFORE starting gen-1!
+  {
+    const qSql = new DatabaseSync(jobsQueueSqlite);
+    try {
+      qSql
+        .prepare("INSERT INTO _cf_KV VALUES(?, ?)")
+        .run("m:late-pending-1", v8Blob("late-pending-payload"));
+    } finally {
+      qSql.close();
+    }
+    try {
+      const lateQueueRes = await runOperatorCli(
+        appendCliPath,
+        "restore-backup",
+      );
+      assert.notEqual(lateQueueRes.exitCode, 0);
+      assert.match(
+        lateQueueRes.stderr,
+        /web2_restore_queue_state_incompatible/,
+      );
+      // Verify gen-1 was NOT started!
+      const dAfter = await f.docker.readState();
+      assert.equal(
+        dAfter.containers.some(
+          (c) => c.Name === "/" + gen1ContainerName && c.State.Running,
+        ),
+        false,
+      );
+    } finally {
+      const qSqlClean = new DatabaseSync(jobsQueueSqlite);
+      try {
+        qSqlClean.exec("DELETE FROM _cf_KV WHERE key = 'm:late-pending-1'");
+      } finally {
+        qSqlClean.close();
+      }
+    }
+  }
 
   // Crash 4: after starting_predecessor -> recovery records STILL EXIST until verifying_predecessor!
   await assert.rejects(
@@ -7061,6 +7275,13 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   assert.equal(restoreOutcome.restoredGeneration, 1);
   assert(restoreOutcome.preUpgradeObjectsVerified >= 1);
   assert(restoreOutcome.postUpgradeAddedObjectsCount >= 1);
+  assert.equal(restoreOutcome.queueState.pendingMessages, 0);
+  assert.equal(restoreOutcome.queueState.deadMessages, 1);
+  assert.equal(restoreOutcome.queueState.pendingAlarms, 0);
+  assert.ok(
+    !restoreRes.stdout.includes(deadSecretSentinel),
+    "restore outcome must never expose dead-letter contents",
+  );
 
   // Recovery records deleted ONLY AFTER verified predecessor readback!
   await assert.rejects(
@@ -7076,10 +7297,29 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     /ENOENT/,
   );
 
-  // Durable restore receipt accounts for post-upgrade Dance R2 video object!
+  // Durable restore receipt accounts for post-upgrade Dance R2 video object
+  // and inert dead-letter count (without exposing dead-letter contents)!
   const restoreReceipt = await readPrivateJSON<Web2RestoreCompletedReceipt>(
     join(f.dirs.plan, "web2-restore-completed.json"),
   );
+  assert.equal(restoreReceipt.queueState.pendingMessages, 0);
+  assert.equal(restoreReceipt.queueState.deadMessages, 1);
+  assert.ok(
+    !JSON.stringify(restoreReceipt).includes(deadSecretSentinel),
+    "restore receipt must never expose dead-letter contents",
+  );
+  // Inert dead letter remains preserved on disk in stateRoots.jobs!
+  {
+    const qVerify = new DatabaseSync(jobsQueueSqlite, { readOnly: true });
+    try {
+      const deadRow = qVerify
+        .prepare("SELECT key FROM _cf_KV WHERE key = 'd:dead-job-1'")
+        .get() as { key: string } | undefined;
+      assert.equal(deadRow?.key, "d:dead-job-1");
+    } finally {
+      qVerify.close();
+    }
+  }
   assert(
     restoreReceipt.postUpgradeAddedObjects.some(
       (o) =>

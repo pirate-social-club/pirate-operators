@@ -75,6 +75,7 @@ import {
   createAndVerifyPreMigrationBackup,
   inspectQueueStateForRestore,
   preserveSuccessorStateForRestore,
+  readQueueStateSummary,
   swapDatabaseDirectoryAtomically,
   verifyAppendOnlySchemaEquivalence,
   verifyPreMigrationBackupArchive,
@@ -3566,6 +3567,16 @@ export async function tryRecoverCompletedWeb2Upgrade(
   };
 }
 
+export interface Web2QueueStatusSummary {
+  compatible: boolean;
+  reason: string | null;
+  sqliteFilesChecked: number;
+  pendingMessages: number;
+  deadMessages: number;
+  pendingAlarms: number;
+  unknownEntries: number;
+}
+
 export interface Web2UpgradeOfflineStatus {
   schema: "pirate.web2-state-preserving-upgrade-status/1";
   installationId: string;
@@ -3578,6 +3589,7 @@ export interface Web2UpgradeOfflineStatus {
   rollbackEffectsApplied: boolean | null;
   backupManifestPath?: string | null;
   backupManifestSha256?: string | null;
+  queueState: Web2QueueStatusSummary;
   completedOutcome: Web2StatePreservingUpgradeOutcome | null;
   activeGeneration: number | null;
   activeUpgradeDigest: string | null;
@@ -3605,6 +3617,18 @@ export async function inspectWeb2UpgradeStatus(inputs: {
   const readinessDirectory =
     successorPolicy?.graph.stateRoots.readiness ??
     priorPolicy.graph.stateRoots.readiness!;
+  const jobsDirectory =
+    successorPolicy?.graph.stateRoots.jobs ?? priorPolicy.graph.stateRoots.jobs!;
+  const queueReport = await readQueueStateSummary(jobsDirectory);
+  const queueState: Web2QueueStatusSummary = {
+    compatible: queueReport.compatible,
+    reason: queueReport.reason,
+    sqliteFilesChecked: queueReport.sqliteFilesChecked,
+    pendingMessages: queueReport.pendingMessages,
+    deadMessages: queueReport.deadMessages,
+    pendingAlarms: queueReport.pendingAlarms,
+    unknownEntries: queueReport.unknownEntries,
+  };
 
   const completed = await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(
     join(planDirectory, "web2-upgrade-completed.json"),
@@ -3657,6 +3681,7 @@ export async function inspectWeb2UpgradeStatus(inputs: {
         : null,
     ...(backupManifestPath ? { backupManifestPath } : {}),
     ...(backupManifestSha256 ? { backupManifestSha256 } : {}),
+    queueState,
     completedOutcome: completed
       ? {
           installationId: completed.installationId,
@@ -3719,6 +3744,18 @@ const RESTORE_PHASE_ORDER: Record<Web2RestorePhase, number> = {
   completed: 8,
 };
 
+export interface ObservedRestoreSuccessor {
+  key: string;
+  name: string;
+  id: string | null;
+  status: string | null;
+  exitCode: number | null;
+  pid: number;
+  oomKilled: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
 export interface Web2RestoreJournal {
   schema: "pirate.web2-pre-migration-restore-journal/1";
   restoreId: string;
@@ -3730,6 +3767,13 @@ export interface Web2RestoreJournal {
   priorPolicyDigest: string;
   backupManifestPath: string;
   backupManifestSha256: string;
+  observedSuccessors?: ObservedRestoreSuccessor[];
+  queueState?: {
+    sqliteFilesChecked: number;
+    pendingMessages: number;
+    deadMessages: number;
+    pendingAlarms: number;
+  };
   preservedSuccessorDir?: string;
   preservedSuccessorManifestSha256?: string;
   preUpgradeObjectsVerified?: number;
@@ -3752,6 +3796,12 @@ export interface Web2RestoreCompletedReceipt {
   preUpgradeObjectsVerified: number;
   postUpgradeAddedObjects: ObjectInventoryRecord[];
   postUpgradeObjectsRetainedOnDisk: true;
+  queueState: {
+    sqliteFilesChecked: number;
+    pendingMessages: number;
+    deadMessages: number;
+    pendingAlarms: number;
+  };
   rewoundDatabaseNote: string;
 }
 
@@ -3767,6 +3817,12 @@ export interface Web2RestoreOutcome {
   preservedSuccessorManifestSha256: string;
   preUpgradeObjectsVerified: number;
   postUpgradeAddedObjectsCount: number;
+  queueState: {
+    sqliteFilesChecked: number;
+    pendingMessages: number;
+    deadMessages: number;
+    pendingAlarms: number;
+  };
 }
 
 async function verifyRestoredPredecessorReadback(input: {
@@ -4190,6 +4246,12 @@ export async function restoreWeb2PreMigrationBackup(
         existingRestoreCompleted.preUpgradeObjectsVerified,
       postUpgradeAddedObjectsCount:
         existingRestoreCompleted.postUpgradeAddedObjects.length,
+      queueState: existingRestoreCompleted.queueState ?? {
+        sqliteFilesChecked: 0,
+        pendingMessages: 0,
+        deadMessages: 0,
+        pendingAlarms: 0,
+      },
     };
   }
 
@@ -4247,8 +4309,57 @@ export async function restoreWeb2PreMigrationBackup(
   const successorContainerNames = new Set(
     (successorPolicy?.target.containers ?? []).map((c) => "/" + c.name),
   );
+  const isStoppedWithPidGone = (actual: any): boolean =>
+    actual === null ||
+    (actual.State?.Running !== true &&
+      actual.State?.Restarting !== true &&
+      actual.State?.Paused !== true &&
+      Number(actual.State?.Pid ?? 0) === 0);
+
+  const assertObservedSuccessorUnchanged = (
+    succStates: Array<{ spec: { key: string; name: string }; actual: any }>,
+    observedSuccessors: ObservedRestoreSuccessor[] | undefined,
+    allowAlreadyRemoved: boolean,
+  ) => {
+    insist(
+      Array.isArray(observedSuccessors),
+      "web2_restore_successor_custody_missing",
+      409,
+    );
+    const byKey = new Map(observedSuccessors.map((o) => [o.key, o]));
+    for (const row of succStates) {
+      const obs = byKey.get(row.spec.key);
+      insist(obs !== undefined, "web2_restore_successor_custody_missing", 409);
+      if (row.actual === null) {
+        if (obs.id !== null && !allowAlreadyRemoved) {
+          insist(false, "web2_restore_successor_custody_changed", 409);
+        }
+        continue;
+      }
+      insist(
+        isStoppedWithPidGone(row.actual),
+        "web2_restore_writer_still_running",
+        409,
+      );
+      insist(
+        obs.id !== null &&
+          String(row.actual.Id) === obs.id &&
+          String(row.actual.State?.StartedAt ?? "") ===
+            String(obs.startedAt ?? "") &&
+          String(row.actual.State?.FinishedAt ?? "") ===
+            String(obs.finishedAt ?? "") &&
+          Number(row.actual.State?.ExitCode ?? 0) ===
+            Number(obs.exitCode ?? 0) &&
+          String(row.actual.State?.Status ?? "") === String(obs.status ?? ""),
+        "web2_restore_successor_custody_changed",
+        409,
+      );
+    }
+  };
+
   const assertRestoreWriters = async (
-    boundary: "preflight" | "before_swap" | "before_start",
+    boundary: "preflight" | "before_swap" | "before_remove" | "before_start",
+    observedSuccessors?: ObservedRestoreSuccessor[],
   ) => {
     const priorController = await createLocalController(
       priorPolicy.target,
@@ -4268,9 +4379,9 @@ export async function restoreWeb2PreMigrationBackup(
       const priorStates = await priorController.inspectRollbackSafety(
         signal ?? AbortSignal.timeout(45_000),
       );
-      if (boundary === "before_swap") {
+      if (boundary === "before_swap" || boundary === "before_remove") {
         insist(
-          priorStates.every((r) => r.actual?.State.Running !== true),
+          priorStates.every((r) => isStoppedWithPidGone(r.actual)),
           "web2_restore_writer_still_running",
           409,
         );
@@ -4299,9 +4410,26 @@ export async function restoreWeb2PreMigrationBackup(
         );
         if (boundary === "before_swap") {
           insist(
-            succStates.every((r) => r.actual?.State.Running !== true),
+            succStates.every((r) => isStoppedWithPidGone(r.actual)),
             "web2_restore_writer_still_running",
             409,
+          );
+          assertObservedSuccessorUnchanged(
+            succStates,
+            observedSuccessors,
+            false,
+          );
+        }
+        if (boundary === "before_remove") {
+          insist(
+            succStates.every((r) => isStoppedWithPidGone(r.actual)),
+            "web2_restore_writer_still_running",
+            409,
+          );
+          assertObservedSuccessorUnchanged(
+            succStates,
+            observedSuccessors,
+            true,
           );
         }
         if (boundary === "before_start") {
@@ -4319,8 +4447,8 @@ export async function restoreWeb2PreMigrationBackup(
 
   if (
     !restoreJournal ||
-    RESTORE_PHASE_ORDER[restoreJournal.phase] <
-      RESTORE_PHASE_ORDER.removing_successor
+    RESTORE_PHASE_ORDER[restoreJournal.phase] <=
+      RESTORE_PHASE_ORDER.starting_predecessor
   ) {
     await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
   }
@@ -4377,6 +4505,8 @@ export async function restoreWeb2PreMigrationBackup(
     extra?: Partial<
       Pick<
         Web2RestoreJournal,
+        | "observedSuccessors"
+        | "queueState"
         | "preservedSuccessorDir"
         | "preservedSuccessorManifestSha256"
         | "preUpgradeObjectsVerified"
@@ -4412,28 +4542,27 @@ export async function restoreWeb2PreMigrationBackup(
     await maintenanceGuard.assertMaintenanceHeld();
   };
 
-  // Phase 1: enter persistent stop fence and stop any running successor (or prior) container.
+  // Phase 1: enter persistent stop fence, stop any running successor (or prior)
+  // container, accept crashed/OOM stopped successors (!Running, !Restarting, Pid=0),
+  // and bind exact observed successor identity/lifetime into the restore journal.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
     await checkLive();
     if (restoreJournal.phase !== "stopping_successor") {
       await advanceRestore("stopping_successor");
     }
     await ensureRestoreStopFenceHeld();
+    let observedSuccessors: ObservedRestoreSuccessor[] = [];
     if (successorPolicy) {
       const succController = await createLocalController(
         successorPolicy.target,
         lease,
       );
       try {
-        const safeInspect = await succController.inspectRollbackSafety(
-          signal ?? AbortSignal.timeout(45_000),
+        const stopResult = await succController.stopForRestore(
+          signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
+          checkLive,
         );
-        if (safeInspect.some((r) => r.actual?.State.Running === true)) {
-          await succController.stop(
-            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
-            checkLive,
-          );
-        }
+        observedSuccessors = stopResult.observed;
       } finally {
         await succController.dispose();
       }
@@ -4444,22 +4573,27 @@ export async function restoreWeb2PreMigrationBackup(
         lease,
       );
       try {
-        const safePrior = await priorController.inspectRollbackSafety(
-          signal ?? AbortSignal.timeout(45_000),
+        await priorController.stopForRestore(
+          signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
+          checkLive,
         );
-        if (safePrior.some((r) => r.actual?.State.Running === true)) {
-          await priorController.stop(
-            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
-            checkLive,
-          );
-        }
       } finally {
         await priorController.dispose();
       }
     }
-    await assertRestoreWriters("before_swap");
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
-    await advanceRestore("preserving_successor");
+    await assertRestoreWriters("before_swap", observedSuccessors);
+    const queueBeforePreserve = await inspectQueueStateForRestore(
+      priorPolicy.graph.stateRoots.jobs!,
+    );
+    await advanceRestore("preserving_successor", {
+      observedSuccessors,
+      queueState: {
+        sqliteFilesChecked: queueBeforePreserve.sqliteFilesChecked,
+        pendingMessages: queueBeforePreserve.pendingMessages,
+        deadMessages: queueBeforePreserve.deadMessages,
+        pendingAlarms: queueBeforePreserve.pendingAlarms,
+      },
+    });
   }
 
   // Phase 2: preserve successor database, control files, upgrade receipts, and
@@ -4467,7 +4601,7 @@ export async function restoreWeb2PreMigrationBackup(
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.swapping_database) {
     await checkLive();
     await ensureRestoreStopFenceHeld();
-    await assertRestoreWriters("before_swap");
+    await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
     await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
     const controlFilesToSnapshot: Array<{ label: string; path: string }> = [
       { label: "host-admission", path: priorPolicy.currentAdmissionFile },
@@ -4513,12 +4647,12 @@ export async function restoreWeb2PreMigrationBackup(
     });
   }
 
-  // Phase 3: revalidate stop fence, state-root writers, and queue state, then
-  // atomically swap stateRoots.database from verified backup.
+  // Phase 3: revalidate stop fence, state-root writers, observed successor custody,
+  // and queue state, then atomically swap stateRoots.database from verified backup.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.removing_successor) {
     await checkLive();
     await ensureRestoreStopFenceHeld();
-    await assertRestoreWriters("before_swap");
+    await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
     await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
     await swapDatabaseDirectoryAtomically({
       backupDir: verifiedBackup.backupDir,
@@ -4530,26 +4664,23 @@ export async function restoreWeb2PreMigrationBackup(
     await advanceRestore("removing_successor");
   }
 
-  // Phase 4: remove stopped successor container if present.
+  // Phase 4: remove stopped/crashed successor container and always reconcile
+  // its controller resource record idempotently (even if Docker rm completed
+  // before a prior crash or lost reply).
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.restoring_control_files) {
     await checkLive();
     await ensureRestoreStopFenceHeld();
-    await assertRestoreWriters("before_swap");
+    await assertRestoreWriters("before_remove", restoreJournal.observedSuccessors);
     if (successorPolicy) {
       const succController = await createLocalController(
         successorPolicy.target,
         lease,
       );
       try {
-        const state = await succController.inspect(
-          signal ?? AbortSignal.timeout(45_000),
+        await succController.retireStoppedForRestore(
+          signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+          checkLive,
         );
-        if (state.resources.some((r) => r.actual !== null)) {
-          await succController.retireStopped(
-            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-            checkLive,
-          );
-        }
       } finally {
         await succController.dispose();
       }
@@ -4610,11 +4741,14 @@ export async function restoreWeb2PreMigrationBackup(
     await advanceRestore("starting_predecessor");
   }
 
-  // Phase 6: revalidate writer exclusion, stop fence, and restored control
+  // Phase 6: revalidate writer exclusion, queue safety, and restored control
   // files, then release maintenance guard and recreate/start prior gen-1 container.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
     await checkLive();
     await assertRestoreWriters("before_start");
+    const queueBeforeStart = await inspectQueueStateForRestore(
+      priorPolicy.graph.stateRoots.jobs!,
+    );
     for (const ctrl of verifiedBackup.manifest.preservedControlFiles) {
       const onDisk = await readFile(ctrl.originalPath);
       insist(
@@ -4656,7 +4790,14 @@ export async function restoreWeb2PreMigrationBackup(
     } finally {
       await priorController.dispose();
     }
-    await advanceRestore("verifying_predecessor");
+    await advanceRestore("verifying_predecessor", {
+      queueState: {
+        sqliteFilesChecked: queueBeforeStart.sqliteFilesChecked,
+        pendingMessages: queueBeforeStart.pendingMessages,
+        deadMessages: queueBeforeStart.deadMessages,
+        pendingAlarms: queueBeforeStart.pendingAlarms,
+      },
+    });
   }
 
   // Phase 7: verify restored gen-1 ACTUALLY serves the original session,
@@ -4687,6 +4828,12 @@ export async function restoreWeb2PreMigrationBackup(
     restoreJournal.postUpgradeAddedObjects ??
     verifiedBackup.objectDiff.postUpgradeAddedObjects;
 
+  const finalQueueState = restoreJournal.queueState ?? {
+    sqliteFilesChecked: 0,
+    pendingMessages: 0,
+    deadMessages: 0,
+    pendingAlarms: 0,
+  };
   const restoreReceipt: Web2RestoreCompletedReceipt = {
     schema: "pirate.web2-pre-migration-restore-completed/1",
     restoredAt: new Date(now()).toISOString(),
@@ -4703,8 +4850,9 @@ export async function restoreWeb2PreMigrationBackup(
     preUpgradeObjectsVerified,
     postUpgradeAddedObjects,
     postUpgradeObjectsRetainedOnDisk: true,
+    queueState: finalQueueState,
     rewoundDatabaseNote:
-      "Active SQLite database was rewound to the verified pre-migration backup; post-upgrade database writes (including post-upgrade Dance submissions) are preserved in preservedSuccessorDir, and post-upgrade object-storage files remain intact on disk as unreferenced post-upgrade artifacts.",
+      "Active SQLite database was rewound to the verified pre-migration backup; post-upgrade database writes (including post-upgrade Dance submissions) are preserved in preservedSuccessorDir, inert dead letters in stateRoots.jobs are preserved without redelivery, and post-upgrade object-storage files remain intact on disk as unreferenced post-upgrade artifacts.",
   };
   await writeAtomicPrivateJson(restoreCompletedPath, restoreReceipt);
   if (restoreJournal.phase !== "completed") {
@@ -4738,6 +4886,7 @@ export async function restoreWeb2PreMigrationBackup(
     preUpgradeObjectsVerified: restoreReceipt.preUpgradeObjectsVerified,
     postUpgradeAddedObjectsCount:
       restoreReceipt.postUpgradeAddedObjects.length,
+    queueState: restoreReceipt.queueState,
   };
   await lease.record("web2-restore-completed", outcome);
   return outcome;
