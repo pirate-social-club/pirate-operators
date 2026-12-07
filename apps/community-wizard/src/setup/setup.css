@@ -1,0 +1,18 @@
+/* Community setup styles: the shared kit's tokens and base layer, plus the
+   Tailwind utilities used by src/setup and the kit modules it renders. */
+@layer theme, base, legacy, components, utilities;
+@import "@pirate/web-solid-ui/styles/index.css" source(none);
+@source "./";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/actions/button";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/type";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/feedback/spinner";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/forms/input";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/forms/text-field";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/identity/pirate-brand-mark";
+
+/* The legacy sheet sizes the root at 15px; Community setup uses the kit's rem. */
+:root:has(.web2-setup) {
+  font-size: 16px;
+  color: var(--color-foreground);
+  background: var(--color-background);
+}
