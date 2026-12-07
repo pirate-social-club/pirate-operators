@@ -18,6 +18,26 @@ const CLIP_PATH = resolve(
   ),
 );
 
+function makeSilentWav(seconds = 4): Buffer {
+  const sampleRate = 8000;
+  const dataSize = sampleRate * seconds;
+  const buf = Buffer.alloc(44 + dataSize, 128);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate, 28);
+  buf.writeUInt16LE(1, 32);
+  buf.writeUInt16LE(8, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -69,6 +89,7 @@ async function startDanceHomeServer(options: {
   signedIn?: boolean;
 }) {
   const clipBytes = await readFile(CLIP_PATH);
+  const audioBytes = makeSilentWav(4);
   let origin = "";
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url ?? "/", origin || "http://127.0.0.1")
@@ -166,6 +187,16 @@ async function startDanceHomeServer(options: {
       });
       return;
     }
+    if (/^\/api\/public\/posts\/0x[0-9a-f]{64}\/audio$/.test(pathname)) {
+      res.writeHead(200, {
+        "content-type": "audio/wav",
+        "accept-ranges": "bytes",
+        "cache-control": "no-store",
+        "content-length": String(audioBytes.length),
+      });
+      res.end(audioBytes);
+      return;
+    }
     if (/^\/api\/media\/[a-f0-9-]{36}\/playback$/.test(pathname)) {
       res.writeHead(200, {
         "content-type": "video/mp4",
@@ -207,7 +238,7 @@ async function startDanceHomeServer(options: {
 test.describe("Dance Home preview cold-start song resolution", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("clicking the third visible song chip before community/feed identity is ready preserves the tap and opens #song-<postId>", async ({
+  test("explicit /#/dance-home gates clips on canonical bootstrap, then preserves cold-start song tap while community identity is pending", async ({
     page,
   }) => {
     const bootstrapGate = deferred();
@@ -220,17 +251,18 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       await page.goto(`${server.origin}/#/dance-home`, {
         waitUntil: "domcontentloaded",
       });
+      // Canonical community bootstrap is still pending -> zero unvalidated clips may render.
+      await page.waitForTimeout(400);
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+
+      // Release canonical bootstrap while /.well-known/pirate-community.json is still held.
+      bootstrapGate.resolve();
       const chips = page.locator("[data-media-song-link]");
       await expect(chips).toHaveCount(3);
 
-      // Click the third visible chip while both bootstrap/feed and identity are held.
+      // Click the third visible chip while song-key identity is still held.
       await chips.nth(2).scrollIntoViewIfNeeded();
       await chips.nth(2).click();
-      await page.waitForTimeout(200);
-      expect(await page.evaluate(() => location.hash)).toBe("#/dance-home");
-
-      // Release bootstrap + feed first; identity is still held.
-      bootstrapGate.resolve();
       await page.waitForTimeout(200);
       expect(await page.evaluate(() => location.hash)).toBe("#/dance-home");
 
@@ -239,19 +271,21 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       await expect
         .poll(() => page.evaluate(() => location.hash))
         .toBe(`#song-${POST_ID}`);
-      await expect(page.getByRole("heading", { name: "Harbor Signal" })).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Harbor Signal" }),
+      ).toBeVisible();
     } finally {
+      bootstrapGate.resolve();
+      identityGate.resolve();
       await server.close();
     }
   });
 
-  test("navigating away before startup settles cancels the pending song tap", async ({
+  test("navigating away before song-key identity settles cancels the pending song tap", async ({
     page,
   }) => {
-    const bootstrapGate = deferred();
     const identityGate = deferred();
     const server = await startDanceHomeServer({
-      bootstrapGate: bootstrapGate.promise,
       communityIdentityGate: identityGate.promise,
     });
     try {
@@ -268,22 +302,20 @@ test.describe("Dance Home preview cold-start song resolution", () => {
         .poll(() => page.evaluate(() => location.hash))
         .toBe("#/songs");
 
-      bootstrapGate.resolve();
       identityGate.resolve();
       await page.waitForTimeout(400);
       expect(await page.evaluate(() => location.hash)).toBe("#/songs");
     } finally {
+      identityGate.resolve();
       await server.close();
     }
   });
 
-  test("mismatched community identity fails closed to /#/songs once startup settles", async ({
+  test("mismatched community identity fails closed to /#/songs once song-key identity settles", async ({
     page,
   }) => {
-    const bootstrapGate = deferred();
     const identityGate = deferred();
     const server = await startDanceHomeServer({
-      bootstrapGate: bootstrapGate.promise,
       communityIdentityGate: identityGate.promise,
       identityCommunityId: OTHER_COMMUNITY_ID,
     });
@@ -296,13 +328,13 @@ test.describe("Dance Home preview cold-start song resolution", () => {
 
       await chips.nth(2).scrollIntoViewIfNeeded();
       await chips.nth(2).click();
-      bootstrapGate.resolve();
       identityGate.resolve();
 
       await expect
         .poll(() => page.evaluate(() => location.hash))
         .toBe("#/songs");
     } finally {
+      identityGate.resolve();
       await server.close();
     }
   });
@@ -417,10 +449,8 @@ test.describe("Dance Home preview cold-start song resolution", () => {
           waitUntil: "domcontentloaded",
         });
         await page.waitForTimeout(600);
-        if (routeHash === "#/") {
-          // Default Home must never mount unvalidated clips before identity passes.
-          await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
-        }
+        // Neither #/ nor explicit #/dance-home may render unvalidated clips before canonical bootstrap passes.
+        await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
         clientGate.resolve();
         await expect(
           page.getByText(
@@ -574,6 +604,89 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       ).toBeVisible();
       await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
     } finally {
+      await server.close();
+    }
+  });
+
+  test("delayed positive publicVideo:true at 3.5s transitions an untouched Home to the vertical feed", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({});
+    const capsGate = deferred();
+    try {
+      await page.route("**/api/capabilities", async (route) => {
+        await capsGate.promise;
+        await route.continue();
+      });
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      // Past the 2s stall threshold, song-only fallback becomes usable while visitor does not interact.
+      await expect(
+        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+      ).toBeVisible({ timeout: 5000 });
+      await page.waitForTimeout(1300);
+
+      // Delayed positive confirmation at ~3.5s reaches the vertical video feed on untouched Home.
+      capsGate.resolve();
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(3, {
+        timeout: 5000,
+      });
+    } finally {
+      capsGate.resolve();
+      await server.close();
+    }
+  });
+
+  test("active playback on stalled fallback Home is preserved on late publicVideo:true, while explicit Your Songs -> For You re-entry opens video feed", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({});
+    const capsGate = deferred();
+    try {
+      await page.route("**/api/capabilities", async (route) => {
+        await capsGate.promise;
+        await route.continue();
+      });
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      const playButton = page.getByRole("button", {
+        name: "Play Harbor Signal",
+        exact: true,
+      });
+      await expect(playButton).toBeVisible({ timeout: 5000 });
+      await playButton.click();
+      await expect
+        .poll(() =>
+          page
+            .locator("[data-song-player] audio")
+            .evaluate((audio: HTMLAudioElement) => !audio.paused),
+        )
+        .toBe(true);
+
+      // Late positive publicVideo:true must NOT yank away active playback on fallback Home.
+      capsGate.resolve();
+      await page.waitForTimeout(600);
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+      expect(
+        await page
+          .locator("[data-song-player] audio")
+          .evaluate((audio: HTMLAudioElement) => !audio.paused),
+      ).toBe(true);
+
+      // Explicit re-entry (Your Songs -> For You) honors validated publicVideo:true and opens 3 Dance clips.
+      const footer = page.getByRole("navigation", {
+        name: "Primary navigation",
+        exact: true,
+      });
+      await footer.getByRole("button", { name: "Your Songs", exact: true }).click();
+      await expect
+        .poll(() => page.evaluate(() => location.hash))
+        .toBe("#/songs");
+      await footer.getByRole("button", { name: "For You", exact: true }).click();
+      await expect
+        .poll(() => page.evaluate(() => location.hash))
+        .toBe("#/");
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
+    } finally {
+      capsGate.resolve();
       await server.close();
     }
   });

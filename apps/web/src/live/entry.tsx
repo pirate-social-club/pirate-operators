@@ -127,7 +127,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
     [capabilitiesStalled, setCapabilitiesStalled] = createSignal(false),
-    [homeFallbackLocked, setHomeFallbackLocked] = createSignal(false),
+    [homeFallbackEngaged, setHomeFallbackEngaged] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -734,7 +734,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setCapabilities(null);
       setCapabilitiesReady(false);
       setCapabilitiesStalled(false);
-      setHomeFallbackLocked(false);
+      setHomeFallbackEngaged(false);
     }
     if (options.clearPublic) {
       committedGen = 0;
@@ -898,11 +898,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     stagedCapabilities = { gen, caps: null, ready: false };
     clearCapabilitiesStallTimer();
     setCapabilitiesStalled(false);
-    setHomeFallbackLocked(false);
+    setHomeFallbackEngaged(false);
     capabilitiesStallTimer = setTimeout(() => {
       if (gen === bootGeneration && !capabilitiesReady()) {
         setCapabilitiesStalled(true);
-        setHomeFallbackLocked(true);
       }
     }, CAPABILITIES_STALL_MS);
     setBootPending(true);
@@ -1585,25 +1584,45 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }
     return undefined;
   };
+  createEffect(
+    () => view(),
+    (next) => {
+      if (next !== "home") setHomeFallbackEngaged(false);
+    },
+  );
   const homeIdentityFailed = () => error() && !boot();
   const showVerticalHome = () =>
     !walletPage &&
     !practiceOpen() &&
     !homeIdentityFailed() &&
-    (view() === "dance-home" ||
+    Boolean(boot()) &&
+    ((view() === "dance-home" &&
+      (!capabilitiesReady() || capabilities()?.publicVideo === true)) ||
       (view() === "home" &&
-        Boolean(boot()) &&
         capabilitiesReady() &&
         capabilities()?.publicVideo === true &&
-        !homeFallbackLocked()));
+        !homeFallbackEngaged()));
   const homeRoutePending = () =>
     !walletPage &&
     !practiceOpen() &&
-    view() === "home" &&
     !homeIdentityFailed() &&
     !showVerticalHome() &&
-    ((!boot() && bootPending() && !capabilitiesReady()) ||
-      (Boolean(boot()) && !capabilitiesReady() && !capabilitiesStalled()));
+    ((view() === "dance-home" && !boot() && bootPending()) ||
+      (view() === "home" &&
+        ((!boot() && bootPending() && !capabilitiesReady()) ||
+          (Boolean(boot()) && !capabilitiesReady() && !capabilitiesStalled()))));
+  const markHomeFallbackEngaged = (target?: EventTarget | null) => {
+    if (
+      view() === "home" &&
+      capabilitiesStalled() &&
+      !capabilitiesReady() &&
+      (!target ||
+        (target instanceof Element &&
+          Boolean(target.closest("button, a, audio, [data-song-player]"))))
+    ) {
+      setHomeFallbackEngaged(true);
+    }
+  };
   const walletEnabled = () =>
     !capabilitiesReady() || capabilities()?.rewards === true;
   return (
@@ -1627,6 +1646,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && canOpenComposer()}
+      onHomeSelect={() => setHomeFallbackEngaged(false)}
       onSignIn={() => void run(signIn)}
     >
       <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
@@ -1927,11 +1947,26 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               <Show
                 when={!homeRoutePending()}
                 fallback={
-                  <main class="grid min-h-[100dvh] place-items-center bg-background">
+                  <main class="flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-background px-6 text-center">
                     <Spinner label="Loading…" />
+                    <a
+                      href="/#/songs"
+                      class="text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      Your songs
+                    </a>
                   </main>
                 }
               >
+                <div
+                  class="contents"
+                  ref={(el: HTMLDivElement) => {
+                    const onPlay = () => markHomeFallbackEngaged();
+                    el.addEventListener("play", onPlay, true);
+                    onCleanup(() => el.removeEventListener("play", onPlay, true));
+                  }}
+                  onClick={(event) => markHomeFallbackEngaged(event.target)}
+                >
         <MountedCommunityProfiles
           integration={profileIntegration}
           view={view()}
@@ -2129,6 +2164,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             />
           )}
         </MountedCommunityProfiles>
+                </div>
               </Show>
             </Show>
           }

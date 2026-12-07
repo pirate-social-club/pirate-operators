@@ -47,6 +47,7 @@ export function CommunityAppShell(props: {
   accountAvatarSrc?: string | null;
   accountSeed?: string;
   communities?: readonly NavigationCommunity[];
+  onHomeSelect?: () => void;
   onSignIn: () => void;
   composing?: boolean;
   children: JSX.Element;
@@ -140,6 +141,7 @@ export function CommunityAppShell(props: {
     },
   ];
   const navigateItem = (id: string) => {
+    if (id === "home") props.onHomeSelect?.();
     const href = items().find((item) => item.id === id)?.href;
     if (href) go(href);
   };
@@ -151,7 +153,10 @@ export function CommunityAppShell(props: {
       ariaLabel={props.name || "Navigation"}
       activeItemId={active()}
       primaryItems={items()}
-      onHomeClick={() => go("/#/")}
+      onHomeClick={() => {
+        props.onHomeSelect?.();
+        go("/#/");
+      }}
       onNavigate={navigateItem}
       onNavigateCommunity={go}
       communityState={{ kind: "hidden" }}
@@ -385,7 +390,10 @@ export function CommunityAppShell(props: {
                   profile: "Profile",
                 }}
                 avatarFallback={memberHandle() ?? "Profile"}
-                onHomeClick={() => go("/#/")}
+                onHomeClick={() => {
+                  props.onHomeSelect?.();
+                  go("/#/");
+                }}
                 onSongsClick={() => go("/#/songs")}
                 onWalletClick={() => go("/wallet")}
                 onNotificationsClick={() => go("/#/notifications")}
