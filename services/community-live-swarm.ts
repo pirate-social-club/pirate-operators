@@ -204,10 +204,19 @@ export type LiveConfigurationState =
       readonly missing: readonly LiveConfigKey[];
       readonly invalid: readonly LiveConfigKey[];
     };
-function validHttpUrl(value: string) {
+function isLoopbackHost(hostname: string) {
+  const normalized = hostname.toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]" || normalized === "localhost";
+}
+export function validLiveEndpointUrl(
+  value: string,
+  options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+) {
   try {
     const url = new URL(value);
-    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+    if (url.username || url.password || !url.hostname) return false;
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && options.allowLoopbackHttp !== false && isLoopbackHost(url.hostname);
   } catch {
     return false;
   }
@@ -215,7 +224,24 @@ function validHttpUrl(value: string) {
 function isValidHex(value: string, length: number) {
   return new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value);
 }
-export function inspectLiveConfiguration(env: LiveConfigEnvironment): LiveConfigurationState {
+function isNonZeroHex(value: string, length: number) {
+  return isValidHex(value, length) && !/^0+$/.test(value.replace(/^0x/, ""));
+}
+function parseFeedPrivateKey(value: string): PrivateKey | null {
+  if (!isValidHex(value, 64)) return null;
+  try {
+    const key = new PrivateKey(value.replace(/^0x/, "").toLowerCase());
+    // Derive the public key and address to reject zero or >= secp256k1 curve order.
+    key.publicKey().address().toHex();
+    return key;
+  } catch {
+    return null;
+  }
+}
+export function inspectLiveConfiguration(
+  env: LiveConfigEnvironment,
+  options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+): LiveConfigurationState {
   const hostWallet = env.LIVE_HOST_WALLET?.trim() ?? "";
   const nodeUrl = env.LIVE_SWARM_NODE_URL?.trim() ?? "";
   const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
@@ -227,15 +253,15 @@ export function inspectLiveConfiguration(env: LiveConfigEnvironment): LiveConfig
   const missing: LiveConfigKey[] = [];
   const invalid: LiveConfigKey[] = [];
   if (!hostWallet) missing.push("LIVE_HOST_WALLET");
-  else if (!/^0x[0-9a-fA-F]{40}$/.test(hostWallet)) invalid.push("LIVE_HOST_WALLET");
+  else if (!/^0x[0-9a-fA-F]{40}$/.test(hostWallet) || /^0x0{40}$/.test(hostWallet)) invalid.push("LIVE_HOST_WALLET");
   if (!nodeUrl) missing.push("LIVE_SWARM_NODE_URL");
-  else if (!validHttpUrl(nodeUrl)) invalid.push("LIVE_SWARM_NODE_URL");
+  else if (!validLiveEndpointUrl(nodeUrl, options)) invalid.push("LIVE_SWARM_NODE_URL");
   if (!gatewayUrl) missing.push("LIVE_SWARM_GATEWAY_URL");
-  else if (!validHttpUrl(gatewayUrl)) invalid.push("LIVE_SWARM_GATEWAY_URL");
+  else if (!validLiveEndpointUrl(gatewayUrl, options)) invalid.push("LIVE_SWARM_GATEWAY_URL");
   if (!postageBatchId) missing.push("LIVE_SWARM_POSTAGE_BATCH_ID");
-  else if (!isValidHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
+  else if (!isNonZeroHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
   if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
-  else if (!isValidHex(feedPrivateKey, 64)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  else if (!parseFeedPrivateKey(feedPrivateKey)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
   if (missing.length > 0 || invalid.length > 0) {
     return {
       status: "incomplete",
@@ -274,33 +300,24 @@ export function reportIncompleteLiveConfiguration(
     }),
   );
 }
-export function swarmConfiguration(env: SwarmConfigEnvironment): SwarmLiveConfig | null {
-  const nodeUrl = env.LIVE_SWARM_NODE_URL?.trim() ?? "";
-  const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
-  const postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID?.trim() ?? "";
-  const feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY?.trim() ?? "";
-  if (!nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey) return null;
-  const missing: LiveConfigKey[] = [];
-  const invalid: LiveConfigKey[] = [];
-  if (!nodeUrl) missing.push("LIVE_SWARM_NODE_URL");
-  else if (!validHttpUrl(nodeUrl)) invalid.push("LIVE_SWARM_NODE_URL");
-  if (!gatewayUrl) missing.push("LIVE_SWARM_GATEWAY_URL");
-  else if (!validHttpUrl(gatewayUrl)) invalid.push("LIVE_SWARM_GATEWAY_URL");
-  if (!postageBatchId) missing.push("LIVE_SWARM_POSTAGE_BATCH_ID");
-  else if (!isValidHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
-  if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
-  else if (!isValidHex(feedPrivateKey, 64)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
-  if (missing.length > 0 || invalid.length > 0) {
-    const inspected = inspectLiveConfiguration(env as LiveConfigEnvironment);
-    if (inspected.status === "incomplete") reportIncompleteLiveConfiguration(env, inspected);
+export function swarmConfiguration(
+  env: LiveConfigEnvironment,
+  options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+): SwarmLiveConfig | null {
+  const state = inspectLiveConfiguration(env, options);
+  if (state.status === "off") return null;
+  if (state.status === "incomplete") {
+    reportIncompleteLiveConfiguration(env, state);
     return null;
   }
-  return { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey };
+  return state.swarm;
 }
 
 export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, config: SwarmLiveConfig, options?: { recoverOnStart?: boolean; releaseRecoveredLease?: boolean }): LiveMediaTransport {
+  const parsedKey = parseFeedPrivateKey(config.feedPrivateKey);
+  if (!parsedKey) throw new Error("invalid_swarm_feed_key");
+  const key: PrivateKey = parsedKey;
   const bee = new Bee(config.nodeUrl, { timeout: 20_000 });
-  const key = new PrivateKey(config.feedPrivateKey.replace(/^0x/, ""));
   const owner = key.publicKey().address().toHex();
   const runtimes = new Map<string, Runtime>();
   let closed = false;
@@ -1117,7 +1134,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
   };
 }
 
-type SwarmEnvironment = SwarmConfigEnvironment & {
+type SwarmEnvironment = LiveConfigEnvironment & {
   DB: D1Database;
   MEDIA: R2Bucket;
 };

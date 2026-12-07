@@ -19,7 +19,12 @@ import {
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
-import { configuredSwarmLiveTransport, createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import {
+  configuredSwarmLiveTransport,
+  createSwarmLiveTransport,
+  inspectLiveConfiguration,
+  swarmConfiguration,
+} from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
   configuration as baselineConfiguration,
@@ -354,6 +359,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       origin: context.origin,
     };
     const swarmEnv = {
+      LIVE_HOST_WALLET: publisher.address,
       LIVE_SWARM_NODE_URL: `http://127.0.0.1:${(bee.address() as { port: number }).port}`,
       LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
       LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
@@ -366,7 +372,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       try {
         return await communityLiveApi(
           new Request(context.origin + path, { method, headers, body }),
-          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address, ...swarmEnv }, context,
+          { DB: community.db, MEDIA: community.media, ...swarmEnv }, context,
           (value, status = 200) => Response.json(value, { status }), authority,
         );
       } catch (error) {
@@ -632,6 +638,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     origin: context.origin,
   };
   const swarmEnv = {
+    LIVE_HOST_WALLET: publisher.address,
     LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
     LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
     LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
@@ -651,7 +658,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     try {
       return await communityLiveApi(
         new Request(context.origin + path, { method, headers, body }),
-        { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address, ...swarmEnv }, context,
+        { DB: community.db, MEDIA: community.media, ...swarmEnv }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
     } catch (error) {
@@ -993,6 +1000,7 @@ test("the Linux scheduler restarts unfinished uploads when the saved publisher l
     APPLICATION_PROFILE_HASH: `0x${"33".repeat(32)}`,
     COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
     MANAGED_PROFILE_HASH: "live-scheduler-managed-fixture",
+    LIVE_HOST_WALLET: publisher.address,
     LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
     LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
     LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
@@ -1891,44 +1899,167 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       assert.deepEqual(event.invalid, []);
     }
 
-    // 4. Invalid setting values keep ordinary community up and report key names only.
-    const invalidEnv = makeEnv({
-      ...completeSettings,
-      LIVE_SWARM_GATEWAY_URL: "not-a-valid-url",
-      LIVE_SWARM_FEED_PRIVATE_KEY: "bad-secret-value-never-printed",
-    });
-    const invalidLogs = await capturePrivateErrors(async () => {
-      await assertCommunityHealthy(invalidEnv);
-      const hostSession = (await (
-        await callApp(invalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
-      ).json()) as { liveHost?: boolean };
-      assert.equal(hostSession.liveHost, false);
-      const setup = await callApp(invalidEnv, "/api/live/setup", {
-        method: "POST",
-        headers: {
-          cookie: hostAuth.cookie,
-          "x-csrf-token": hostAuth["x-csrf-token"],
-          origin: hostAuth.origin,
-          "content-type": "application/json",
+    // 4. Invalid setting values: malformed, semantic key rejection (all-zero & >= curve order),
+    // all-zero wallet/batch, non-loopback HTTP, and packaging-boundary HTTPS-only enforcement.
+    const invalidCases: Array<{
+      label: string;
+      overrides: Partial<Record<keyof typeof completeSettings, string>>;
+      expectedInvalid: string[];
+      forbiddenLogSubstring?: string;
+    }> = [
+      {
+        label: "malformed gateway URL and feed key",
+        overrides: {
+          LIVE_SWARM_GATEWAY_URL: "not-a-valid-url",
+          LIVE_SWARM_FEED_PRIVATE_KEY: "bad-secret-value-never-printed",
         },
-        body: JSON.stringify({ requestId: "invalid-live-settings-check", title: "Invalid" }),
+        expectedInvalid: ["LIVE_SWARM_GATEWAY_URL", "LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "bad-secret-value-never-printed",
+      },
+      {
+        label: "all-zero 32-byte secp256k1 feed key",
+        overrides: {
+          LIVE_SWARM_FEED_PRIVATE_KEY: "00".repeat(32),
+        },
+        expectedInvalid: ["LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "00".repeat(32),
+      },
+      {
+        label: "out-of-range secp256k1 feed key (>= curve order)",
+        overrides: {
+          LIVE_SWARM_FEED_PRIVATE_KEY: "ff".repeat(32),
+        },
+        expectedInvalid: ["LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "ff".repeat(32),
+      },
+      {
+        label: "all-zero wallet and all-zero postage batch",
+        overrides: {
+          LIVE_HOST_WALLET: `0x${"00".repeat(20)}`,
+          LIVE_SWARM_POSTAGE_BATCH_ID: "00".repeat(32),
+        },
+        expectedInvalid: ["LIVE_HOST_WALLET", "LIVE_SWARM_POSTAGE_BATCH_ID"],
+      },
+      {
+        label: "non-loopback HTTP endpoints",
+        overrides: {
+          LIVE_SWARM_NODE_URL: "http://swarm-node.example",
+          LIVE_SWARM_GATEWAY_URL: "http://swarm-gateway.example",
+        },
+        expectedInvalid: ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"],
+      },
+    ];
+    for (const item of invalidCases) {
+      const invalidEnv = makeEnv({ ...completeSettings, ...item.overrides });
+      assert.equal(swarmConfiguration(invalidEnv), null, `${item.label} must not return a Swarm config`);
+      const invalidLogs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(invalidEnv);
+        const hostSession = (await (
+          await callApp(invalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false, `${item.label} must hide Go live`);
+        const setup = await callApp(invalidEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `invalid-${item.expectedInvalid[0]!.toLowerCase()}`, title: "Invalid" }),
+        });
+        assert.equal(setup.status, 403, `${item.label} must refuse setup`);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
       });
-      assert.equal(setup.status, 403);
-      assert.deepEqual(await setup.json(), { error: "live_unavailable" });
-    });
-    assert.equal(invalidLogs.length, 1);
-    assert.ok(!invalidLogs[0]!.includes("bad-secret-value-never-printed"));
-    const invalidEvent = JSON.parse(invalidLogs[0]!) as {
-      code: string;
-      missing: string[];
-      invalid: string[];
+      // swarmConfiguration above already logged the private error for invalidEnv; check fresh env capture too.
+      assert.equal(invalidLogs.length, 0);
+      const freshInvalidEnv = makeEnv({ ...completeSettings, ...item.overrides });
+      const freshLogs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(freshInvalidEnv);
+        const hostSession = (await (
+          await callApp(freshInvalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false);
+      });
+      assert.equal(freshLogs.length, 1, `${item.label} must log one private configuration error`);
+      if (item.forbiddenLogSubstring) {
+        assert.ok(!freshLogs[0]!.includes(item.forbiddenLogSubstring), `${item.label} must never print secret bytes`);
+      }
+      assert.ok(!freshLogs[0]!.includes(feedSecret), "private diagnostic must never print feed secret");
+      const invalidEvent = JSON.parse(freshLogs[0]!) as {
+        code: string;
+        missing: string[];
+        invalid: string[];
+      };
+      assert.equal(invalidEvent.code, "live_configuration_invalid");
+      assert.deepEqual(invalidEvent.missing, []);
+      assert.deepEqual(invalidEvent.invalid, item.expectedInvalid);
+    }
+    // Shared semantic key validation in createSwarmLiveTransport and HTTPS-only packaging boundary.
+    assert.throws(
+      () =>
+        createSwarmLiveTransport(community.db, community.media, {
+          nodeUrl: completeSettings.LIVE_SWARM_NODE_URL,
+          gatewayUrl: completeSettings.LIVE_SWARM_GATEWAY_URL,
+          postageBatchId: completeSettings.LIVE_SWARM_POSTAGE_BATCH_ID,
+          feedPrivateKey: "00".repeat(32),
+        }),
+      /invalid_swarm_feed_key/,
+    );
+    const httpsOnlyCheck = inspectLiveConfiguration(completeSettings, { allowLoopbackHttp: false });
+    assert.equal(httpsOnlyCheck.status, "incomplete");
+    assert.deepEqual(httpsOnlyCheck.invalid, ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"]);
+    const fourSwarmOnly = {
+      LIVE_SWARM_NODE_URL: completeSettings.LIVE_SWARM_NODE_URL,
+      LIVE_SWARM_GATEWAY_URL: completeSettings.LIVE_SWARM_GATEWAY_URL,
+      LIVE_SWARM_POSTAGE_BATCH_ID: completeSettings.LIVE_SWARM_POSTAGE_BATCH_ID,
+      LIVE_SWARM_FEED_PRIVATE_KEY: completeSettings.LIVE_SWARM_FEED_PRIVATE_KEY,
     };
-    assert.equal(invalidEvent.code, "live_configuration_invalid");
-    assert.deepEqual(invalidEvent.missing, []);
-    assert.deepEqual(invalidEvent.invalid, [
-      "LIVE_SWARM_GATEWAY_URL",
-      "LIVE_SWARM_FEED_PRIVATE_KEY",
-    ]);
+    assert.equal(swarmConfiguration(fourSwarmOnly), null, "four Swarm settings without host wallet must not return a transport config");
+    // Even with an unfinished expired Swarm publication in D1, four Swarm settings without host wallet
+    // or an all-zero feed key must not start background publication traffic.
+    const pendingBroadcastId = crypto.randomUUID();
+    const pendingNow = Date.now() - 10_000;
+    await community.db
+      .prepare(
+        `INSERT INTO live_swarm_publications
+         (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,lease_expires_at_ms,created_at_ms,updated_at_ms)
+         VALUES (?,?,?,?,?,2,0,?,?)`,
+      )
+      .bind(
+        configuration.communityId,
+        pendingBroadcastId,
+        "11".repeat(20),
+        "22".repeat(32),
+        completeSettings.LIVE_SWARM_GATEWAY_URL,
+        pendingNow,
+        pendingNow,
+      )
+      .run();
+    await community.db
+      .prepare(
+        `INSERT INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts)
+         VALUES (?,?,1,'init.m4s','media','pending',12,?,0)`,
+      )
+      .bind(configuration.communityId, pendingBroadcastId, pendingNow)
+      .run();
+    await capturePrivateErrors(async () => {
+      await communityScheduled(makeEnv(fourSwarmOnly), ports);
+      await communityScheduled(
+        makeEnv({ ...completeSettings, LIVE_SWARM_FEED_PRIVATE_KEY: "00".repeat(32) }),
+        ports,
+      );
+    });
+    assert.equal(fixture.requests.length, 0, "partial or invalid Live config must never send background publication traffic to the node");
+    await community.db
+      .prepare(`DELETE FROM live_swarm_publication_events WHERE broadcast_id=?`)
+      .bind(pendingBroadcastId)
+      .run();
+    await community.db
+      .prepare(`DELETE FROM live_swarm_publications WHERE broadcast_id=?`)
+      .bind(pendingBroadcastId)
+      .run();
 
     // 5. Complete valid configuration: designated host goes live on Swarm; community owner and other wallets are refused.
     const completeEnv = makeEnv(completeSettings);

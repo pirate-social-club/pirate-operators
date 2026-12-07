@@ -269,13 +269,18 @@ async function swarmApiFixture() {
 }
 const runtime = await communityRuntime({ profiles: true });
 const swarmFixture = process.env.PIRATE_LIVE_SWARM_FIXTURE === "1" ? await swarmApiFixture() : null;
+const liveHostWallet = process.env.PIRATE_LIVE_HOST_WALLET ?? ownerWallet;
 const swarmEnvironment = swarmFixture ? {
   ...process.env,
+  LIVE_HOST_WALLET: liveHostWallet,
   LIVE_SWARM_NODE_URL: swarmFixture.url,
   LIVE_SWARM_GATEWAY_URL: swarmFixture.gatewayUrl,
   LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
   LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
-} : process.env;
+} : {
+  ...process.env,
+  LIVE_HOST_WALLET: liveHostWallet,
+};
 const swarm = swarmConfiguration(swarmEnvironment);
 const dependencies: CommunityDependencies = {
   configuration: async () => configuration,
