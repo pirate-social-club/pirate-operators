@@ -1,6 +1,6 @@
 # Linux Web2 State-Preserving Upgrade and Restore Runbook
 
-This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema and bounded append-only (`0022_dance_private_practice.sql` + `0023_dance_private_verdict_release.sql`) upgrades.
+This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema and bounded append-only (`0022_dance_private_practice.sql`, `0023_dance_private_verdict_release.sql`, and `0024_reward_claim_expiry.sql`) upgrades.
 
 ## Operator Boot Selector and Phone Configuration
 

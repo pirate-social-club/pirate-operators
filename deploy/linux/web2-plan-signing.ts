@@ -12,8 +12,12 @@ import {
   prepareWeb2Registration,
 } from "../../packages/community/web2-registration-chain.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
-import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
-import { canonicalDigest, readPrivateJSON, verifyRecord, type TrustAnchor } from "./installed-records.ts";
+import {
+  web2ApplicationReleaseBody,
+  type Web2NativeOriginal,
+} from "../../packages/community/web2-native-business-binding.ts";
+import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import type { FullRelease } from "./installed-release.ts";
 import { readWeb2HostAdmission, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2InstallPlanSigningAdmission } from "./managed-key-channel.ts";
 
@@ -127,7 +131,11 @@ export async function verifyWeb2PlanForSigning(
       observedNow - observedAt <= age,
   );
   assert(policy);
-  const bound = await readPrivateJSON<{ schema: string; applicationRelease: Web2NativeOriginal["release"] }>(
+  const bound = await readPrivateJSON<{
+    schema: string;
+    release?: SignedRecord<FullRelease>;
+    applicationRelease: Web2NativeOriginal["release"];
+  }>(
     policy.boundRuntimeFile,
     16 * 1024 ** 2,
   );
@@ -142,6 +150,30 @@ export async function verifyWeb2PlanForSigning(
       canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)) === canonicalDigest(draft.deployment) &&
       release.publishingAttachmentDigest === body.publishingAttachmentDigest,
   );
+  if (expectedPrivatePracticeRevision !== undefined) {
+    assert(bound.release !== undefined, "web2_plan_private_practice_release_required");
+    const fullRelease = verifyRecord(bound.release, trust);
+    assert(
+      canonicalDigest(web2ApplicationReleaseBody(fullRelease)) === canonicalDigest(release),
+      "web2_plan_private_practice_release_mismatch",
+    );
+    assert(
+      fullRelease.graph.applicationBindings.some(
+        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+      ),
+      "web2_plan_private_practice_profile_required",
+    );
+    const dancePolicyBinding = fullRelease.graph.applicationBindings.find(
+      (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
+    );
+    if (dancePolicyBinding && "text" in dancePolicyBinding && typeof dancePolicyBinding.text === "string") {
+      const dancePolicy = JSON.parse(dancePolicyBinding.text) as { configurationRevision?: number };
+      assert(
+        dancePolicy.configurationRevision === expectedPrivatePracticeRevision,
+        "web2_plan_private_practice_revision_mismatch",
+      );
+    }
+  }
   if (body.publishingAttachmentDigest !== undefined) sharedBytes32(body.publishingAttachmentDigest);
   const host = await readWeb2HostAdmission({
     path: policy.currentAdmissionFile,

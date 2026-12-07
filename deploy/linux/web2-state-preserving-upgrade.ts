@@ -58,7 +58,18 @@ import {
   CONTAINER_START_BUDGET_MS,
   CONTAINER_STOP_BUDGET_MS,
   createLocalController,
+  type InstalledContainer,
 } from "./local-target-controller.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+  web2PrivatePracticeRevisionBinding,
+  type Web2PrivatePracticePolicySelection,
+} from "./web2-private-practice-release.ts";
+import {
+  applyWeb2TelegramToGraph,
+  validateWeb2TelegramPolicy,
+} from "./web2-telegram-release.ts";
 import { createMaintenanceGuard } from "./maintenance-guard.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
@@ -453,6 +464,31 @@ function validatePolicyContinuity(
       409,
     );
   }
+  // Validate opt-in privatePractice / telegram policies pre-stop and compute
+  // the strictly bounded set of additional container roles they authorize.
+  const allowedAddedRoles = new Set<string>();
+  if (successor.privatePractice) {
+    web2PrivatePracticeRevisionBinding(successor.privatePractice);
+    if (
+      successor.privatePractice.learning?.study ||
+      successor.privatePractice.learning?.karaoke
+    ) {
+      const opRole =
+        successor.privatePractice.learning.karaokeOperator.role ??
+        successor.privatePractice.learning.karaokeOperator.service;
+      allowedAddedRoles.add(opRole);
+    }
+    if (successor.privatePractice.dance?.rendererUpstreamUrl) {
+      const rendererRole =
+        successor.privatePractice.dance.rendererRole ??
+        successor.privatePractice.dance.rendererService;
+      allowedAddedRoles.add(rendererRole);
+    }
+  }
+  if (successor.telegram) {
+    validateWeb2TelegramPolicy(successor.telegram);
+    allowedAddedRoles.add("telegram");
+  }
   // Compare successor target container specs against local signed predecessor material.
   insist(
     successor.target.containers.length === prior.target.containers.length &&
@@ -472,11 +508,19 @@ function validatePolicyContinuity(
     const nextSpec = successor.target.containers.find(
       (c) => c.key === priorSpec.key,
     );
+    const priorRoleSet = new Set(priorSpec.roles);
+    const nextRoleSet = new Set(nextSpec?.roles ?? []);
+    const rolesCompatible =
+      nextSpec !== undefined &&
+      priorSpec.roles.every((r) => nextRoleSet.has(r)) &&
+      nextSpec.roles.every(
+        (r) => priorRoleSet.has(r) || allowedAddedRoles.has(r),
+      );
     insist(
       nextSpec !== undefined &&
         nextSpec.ingress === priorSpec.ingress &&
         nextSpec.user === priorSpec.user &&
-        canonical(nextSpec.roles) === canonical(priorSpec.roles) &&
+        rolesCompatible &&
         canonical(nextSpec.ports) === canonical(priorSpec.ports),
       "web2_upgrade_target_container_spec_mismatch",
       409,
@@ -2185,9 +2229,15 @@ export async function executeWeb2StatePreservingUpgrade(
   await checkLive();
 
   // Re-authenticate on-chain registration at fresh safe block and verify controller approval.
+  const privatePracticeRevision = successorPolicy.privatePractice
+    ? web2PrivatePracticeRevisionBinding(successorPolicy.privatePractice)
+    : undefined;
   let registrationWitness: Hex | undefined;
   const freshEvidence = await authenticateWeb2Enrollment(
-    chain,
+    {
+      ...chain,
+      ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
+    },
     originalPlan.draft,
     (raw) => {
       if (needsRegistrationWitness(originalPlan.draft))
@@ -2197,16 +2247,31 @@ export async function executeWeb2StatePreservingUpgrade(
   if (
     originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
   ) {
+    const revMatches = privatePracticeRevision
+      ? freshEvidence.configurationRevision ===
+          originalPlan.enrollment.configurationRevision
+        ? freshEvidence.configurationSha256 ===
+          originalPlan.enrollment.configurationSha256
+        : Number.isSafeInteger(freshEvidence.configurationRevision) &&
+          freshEvidence.configurationRevision >= 2 &&
+          freshEvidence.configurationRevision >
+            originalPlan.enrollment.configurationRevision &&
+          (privatePracticeRevision.configurationRevision === undefined ||
+            freshEvidence.configurationRevision ===
+              privatePracticeRevision.configurationRevision) &&
+          freshEvidence.configurationSha256 !==
+            originalPlan.enrollment.configurationSha256
+      : freshEvidence.configurationRevision ===
+          originalPlan.enrollment.configurationRevision &&
+        freshEvidence.configurationSha256 ===
+          originalPlan.enrollment.configurationSha256;
     insist(
       freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
         freshEvidence.registrationBlock ===
           originalPlan.enrollment.registrationBlock &&
         freshEvidence.registrationBlockHash ===
           originalPlan.enrollment.registrationBlockHash &&
-        freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision &&
-        freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256,
+        revMatches,
       "web2_upgrade_registration_lineage_changed",
       409,
     );
@@ -2379,19 +2444,37 @@ export async function executeWeb2StatePreservingUpgrade(
     if (inputs.onPhasePersisted) await inputs.onPhasePersisted(phase, journal);
   };
 
-  const buildGraph = (): NativeGraph => ({
-    ...structuredClone(successorPolicy.graph),
-    directoryRuntimeBinding: JSON.stringify(originalPlan.draft.deployment),
-    applicationBindings: [
-      ...structuredClone(successorPolicy.graph.applicationBindings),
-      { name: "COMMUNITY_NAME", text: originalPlan.draft.name },
-      { name: "PLAN_ID", text: originalPlan.draft.deployment.planId },
-      ...preservedOwnerBindings.map((b) => structuredClone(b)),
-      ...(hasPublishingActivation
-        ? [{ name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile }]
-        : []),
-    ],
-  });
+  const buildGraph = (): NativeGraph => {
+    const baseGraph: NativeGraph = {
+      ...structuredClone(successorPolicy.graph),
+      directoryRuntimeBinding: JSON.stringify(originalPlan.draft.deployment),
+      applicationBindings: [
+        ...structuredClone(successorPolicy.graph.applicationBindings),
+        { name: "COMMUNITY_NAME", text: originalPlan.draft.name },
+        { name: "PLAN_ID", text: originalPlan.draft.deployment.planId },
+        ...preservedOwnerBindings.map((b) => structuredClone(b)),
+        ...(hasPublishingActivation
+          ? [{ name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile }]
+          : []),
+      ],
+    };
+    let finalGraph = baseGraph;
+    if (successorPolicy.privatePractice) {
+      const produced = buildWeb2PrivatePracticeFromPolicy(
+        originalPlan.draft.deployment,
+        finalGraph.durableScope,
+        successorPolicy.privatePractice,
+      );
+      finalGraph = applyWeb2PrivatePracticeToGraph(finalGraph, produced).graph;
+    }
+    if (successorPolicy.telegram) {
+      finalGraph = applyWeb2TelegramToGraph(
+        finalGraph,
+        successorPolicy.telegram,
+      ).graph;
+    }
+    return finalGraph;
+  };
 
   // --- Stage 1: Sign & stage successor artifacts + pre-stop Docker/config preflight (ZERO stops!) ---
   let staged = await optionalWeb2Record<StagedWeb2UpgradeArtifacts>(stagedPath);
@@ -5119,8 +5202,12 @@ export function deriveWeb2SuccessorInputs(input: {
     name: string;
     configurationDigest: string;
     argv?: string[];
+    extraRoles?: readonly string[];
+    extraMounts?: InstalledContainer["mounts"];
   }>;
   mirrors?: readonly string[];
+  privatePractice?: Web2PrivatePracticePolicySelection;
+  extraStateRoots?: Record<string, string>;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -5174,12 +5261,20 @@ export function deriveWeb2SuccessorInputs(input: {
             arg.slice(prior.graph.releaseRoot.length)
           : arg,
       );
+    const roles = next.extraRoles?.length
+      ? Array.from(new Set([...priorSpec.roles, ...next.extraRoles]))
+      : priorSpec.roles;
+    const mounts = next.extraMounts?.length
+      ? [...priorSpec.mounts, ...structuredClone(next.extraMounts)]
+      : priorSpec.mounts;
     return {
       ...priorSpec,
       name: next.name,
       imageId: input.imageId,
       configurationDigest: next.configurationDigest,
       argv: derivedArgv,
+      roles,
+      mounts,
     };
   });
 
@@ -5199,6 +5294,10 @@ export function deriveWeb2SuccessorInputs(input: {
     releaseRoot: input.installedReleaseRoot,
     schemaPath: join(input.installedReleaseRoot, "workerd.capnp"),
     migrationPlanFile: join(input.installedReleaseRoot, "migration-plan.json"),
+    stateRoots: {
+      ...prior.graph.stateRoots,
+      ...(input.extraStateRoots ?? {}),
+    },
     applicationBindings,
   };
   // Validate mirror syntax immediately during derivation.
@@ -5211,6 +5310,9 @@ export function deriveWeb2SuccessorInputs(input: {
     expiresAt: input.expiresAt,
     bootstrapArtifactDigest: successorBootstrapBody.artifactDigest,
     bootstrapSourceDigest: successorBootstrapBody.sourceDigest,
+    ...(input.privatePractice
+      ? { privatePractice: structuredClone(input.privatePractice) }
+      : {}),
     target: {
       ...prior.target,
       containers,
@@ -5433,14 +5535,40 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
   );
 
   // Verify the committed launch graph matches the signed successor policy's
-  // graph and policy application bindings (including COMMUNITY_MIRRORS_JSON).
+  // resolved graph (including any opt-in privatePractice/telegram bindings,
+  // actors, stateRoots, and COMMUNITY_MIRRORS_JSON).
+  let expectedPolicyGraph: NativeGraph = {
+    ...structuredClone(policy.graph),
+    directoryRuntimeBinding: JSON.stringify(originalPlan.draft.deployment),
+  };
+  if (policy.privatePractice) {
+    const produced = buildWeb2PrivatePracticeFromPolicy(
+      originalPlan.draft.deployment,
+      expectedPolicyGraph.durableScope,
+      policy.privatePractice,
+    );
+    expectedPolicyGraph = applyWeb2PrivatePracticeToGraph(
+      expectedPolicyGraph,
+      produced,
+    ).graph;
+  }
+  if (policy.telegram) {
+    expectedPolicyGraph = applyWeb2TelegramToGraph(
+      expectedPolicyGraph,
+      policy.telegram,
+    ).graph;
+  }
   const {
     directoryRuntimeBinding: launchDeploymentJson,
     applicationBindings: launchAppBindings,
     ...launchGraphRest
   } = launchRelease.graph;
-  const { applicationBindings: policyAppBindings, ...policyGraphRest } =
-    policy.graph;
+  const {
+    directoryRuntimeBinding: _expectedDeploymentJson,
+    applicationBindings: policyAppBindings,
+    ...policyGraphRest
+  } = expectedPolicyGraph;
+  void _expectedDeploymentJson;
   insist(
     canonical(launchGraphRest) === canonical(policyGraphRest) &&
       canonicalDigest(JSON.parse(launchDeploymentJson)) ===

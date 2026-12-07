@@ -224,9 +224,25 @@ async function loadMigrationAndSchemaPlan(
     process.cwd(),
     "apps/community-wizard/infra/migrations",
   );
-  const allFiles = (await readdir(migrationDir))
-    .filter((name) => name.endsWith(".sql"))
-    .sort();
+  const allFiles = options.overlayCommit
+    ? (
+        await execFileAsync(
+          "git",
+          [
+            "ls-tree",
+            "--name-only",
+            `${options.overlayCommit}:apps/community-wizard/infra/migrations`,
+          ],
+          { maxBuffer: 4 * 1024 * 1024 },
+        )
+      ).stdout
+        .trim()
+        .split("\n")
+        .filter((name) => name.endsWith(".sql"))
+        .sort()
+    : (await readdir(migrationDir))
+        .filter((name) => name.endsWith(".sql"))
+        .sort();
   const files = communityMigrations(allFiles, {
     rewards: true,
     ownerPublishing: true,
@@ -6688,6 +6704,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
     [
       "0022_dance_private_practice.sql",
       "0023_dance_private_verdict_release.sql",
+      "0024_reward_claim_expiry.sql",
     ],
   );
   assert(upgOutcome.backupManifestPath);
@@ -6811,7 +6828,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       (c) => c.Name === "/" + f.successorPolicy.body.target.containers[0]!.name,
     );
     assert(g2Container?.State.Running === true, "gen-2 must remain running after refused restore");
-    // Live DB STILL has 21 migrations and Dance revision 2!
+    // Live DB STILL has 22 migrations and Dance revision 2!
     const backupManifest = await readPrivateJSON<{
       applicationDatabaseRelPath: string;
     }>(completedReceipt.backupManifestPath!);
@@ -6825,7 +6842,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
           .prepare("SELECT count(*) AS c FROM _pirate_linux_migrations")
           .get() as { c: number }
       ).c;
-      assert.equal(migCount, 21);
+      assert.equal(migCount, 22);
       const rev = (
         checkSql
           .prepare("SELECT revision FROM dance_host_context WHERE community_id=?")
@@ -7179,7 +7196,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
               .prepare("SELECT COUNT(*) AS c FROM _pirate_linux_migrations")
               .get() as { c: number }
           ).c,
-          21,
+          22,
         );
       } finally {
         liveCheck.close();
@@ -7287,7 +7304,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
               .prepare("SELECT COUNT(*) AS c FROM _pirate_linux_migrations")
               .get() as { c: number }
           ).c,
-          21,
+          22,
         );
       } finally {
         liveCheck.close();

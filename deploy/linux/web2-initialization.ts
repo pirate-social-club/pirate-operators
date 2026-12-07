@@ -329,18 +329,31 @@ export async function upgradeWeb2Schema(
     const populatedChecks = populatedCounts
       .map((entry) => `AND (SELECT count(*) FROM ${entry.table})=${entry.count}`)
       .join(" ");
+    const allowedAltered = new Set(transition.allowedAlteredTables);
+    for (const table of allowedAltered) {
+      if (table !== "reward_offers") {
+        throw Error("web2_upgrade_unreviewed_migration_append_profile");
+      }
+    }
+    const excludeAllowedAlteredSql = allowedAltered.has("reward_offers")
+      ? `AND NOT (json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')='reward_offers')`
+      : "";
+    const verifyAllowedAlteredSql = allowedAltered.has("reward_offers")
+      ? `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reward_offers' AND sql LIKE '%settled_at INTEGER%')`
+      : "";
     const priorPreservedCheck =
       transition.mode === "append_only"
         ? `AND NOT EXISTS(
             SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
-            WHERE NOT EXISTS(
-              SELECT 1 FROM sqlite_schema AS s
-              WHERE s.type=json_extract(p.value,'$[0]')
-                AND s.name=json_extract(p.value,'$[1]')
-                AND s.tbl_name=json_extract(p.value,'$[2]')
-                AND CAST(s.sql AS BLOB) IS CAST(json_extract(p.value,'$[3]') AS BLOB)
-            )
-          )`
+            WHERE 1=1 ${excludeAllowedAlteredSql}
+              AND NOT EXISTS(
+                SELECT 1 FROM sqlite_schema AS s
+                WHERE s.type=json_extract(p.value,'$[0]')
+                  AND s.name=json_extract(p.value,'$[1]')
+                  AND s.tbl_name=json_extract(p.value,'$[2]')
+                  AND CAST(s.sql AS BLOB) IS CAST(json_extract(p.value,'$[3]') AS BLOB)
+              )
+          ) ${verifyAllowedAlteredSql}`
         : "";
     return db
       .prepare(

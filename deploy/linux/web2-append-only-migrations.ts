@@ -15,30 +15,62 @@ export interface MigrationPlanEntry {
 export interface AppendOnlyMigrationProfile {
   readonly id: string;
   readonly privateDance: boolean;
+  readonly allowedAlteredTables?: ReadonlyArray<string>;
   readonly migrations: ReadonlyArray<{
     readonly name: string;
     readonly sha256: string;
   }>;
 }
 
-/** First bounded supported append-only migration profile (0022 + 0023). */
+export const REWARD_CLAIM_EXPIRY_MIGRATION_NAME =
+  "0024_reward_claim_expiry.sql";
+export const REWARD_CLAIM_EXPIRY_MIGRATION_SHA256 =
+  "b9151103c11abbf600c18b08a87f4aa6f874959bcc29f3dae130f1e015918a74";
+
+const DANCE_PRIVATE_ENTRY = {
+  name: "0022_dance_private_practice.sql",
+  sha256:
+    "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
+} as const;
+
+const DANCE_PRIVATE_VERDICT_ENTRY = {
+  name: "0023_dance_private_verdict_release.sql",
+  sha256:
+    "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
+} as const;
+
+const REWARD_CLAIM_EXPIRY_ENTRY = {
+  name: REWARD_CLAIM_EXPIRY_MIGRATION_NAME,
+  sha256: REWARD_CLAIM_EXPIRY_MIGRATION_SHA256,
+} as const;
+
+/** Bounded supported append-only migration profiles:
+ * - private-dance-v1: 0022 + 0023 (pre-PR-139 privateDance)
+ * - private-dance-rewards-expiry-v1: 0022 + 0023 + 0024 (current main privateDance + reward claim expiry)
+ * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance) */
 export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyMigrationProfile> =
   [
     {
       id: "private-dance-v1",
       privateDance: true,
+      allowedAlteredTables: [],
+      migrations: [DANCE_PRIVATE_ENTRY, DANCE_PRIVATE_VERDICT_ENTRY],
+    },
+    {
+      id: "private-dance-rewards-expiry-v1",
+      privateDance: true,
+      allowedAlteredTables: ["reward_offers"],
       migrations: [
-        {
-          name: "0022_dance_private_practice.sql",
-          sha256:
-            "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
-        },
-        {
-          name: "0023_dance_private_verdict_release.sql",
-          sha256:
-            "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
-        },
+        DANCE_PRIVATE_ENTRY,
+        DANCE_PRIVATE_VERDICT_ENTRY,
+        REWARD_CLAIM_EXPIRY_ENTRY,
       ],
+    },
+    {
+      id: "rewards-expiry-v1",
+      privateDance: false,
+      allowedAlteredTables: ["reward_offers"],
+      migrations: [REWARD_CLAIM_EXPIRY_ENTRY],
     },
   ];
 
@@ -46,6 +78,7 @@ export interface ValidatedAppendOnlyTransition {
   mode: "same_schema" | "append_only";
   profileId: string | null;
   requiresPrivateDance: boolean;
+  allowedAlteredTables: string[];
   priorCount: number;
   successorCount: number;
   priorLedgerDigest: string;
@@ -403,6 +436,101 @@ export function parseTopLevelAdditiveSqlStatement(
   throw Error("web2_upgrade_non_additive_migration_statement");
 }
 
+/** Strict exact-token statement verifier exclusively for the reviewed
+ * 0024_reward_claim_expiry.sql migration (exact SHA-256 bound):
+ * 1. PRAGMA foreign_keys = ON
+ * 2. ALTER TABLE reward_offers ADD COLUMN settled_at INTEGER
+ * 3. UPDATE reward_offers SET settled_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+ *    WHERE state = 'settled' AND settled_at IS NULL */
+function parseReviewedRewardClaimExpiryStatement(
+  statement: string,
+): "pragma_fk" | "alter_reward_offers_settled_at" | "backfill_reward_offers_settled_at" {
+  if (typeof statement !== "string" || !statement.trim()) {
+    throw Error("web2_upgrade_non_additive_migration_statement");
+  }
+  const tokens = tokenizeSqlite(statement);
+  if (!tokens.length) {
+    throw Error("web2_upgrade_non_additive_migration_statement");
+  }
+  let end = tokens.length;
+  if (isPunct(tokens[end - 1], ";")) end--;
+  if (end <= 0) throw Error("web2_upgrade_non_additive_migration_statement");
+  const body = tokens.slice(0, end);
+  for (const tok of body) {
+    if (isPunct(tok, ";")) {
+      throw Error("web2_upgrade_non_additive_migration_statement");
+    }
+  }
+  // PRAGMA foreign_keys = ON
+  if (
+    body.length === 4 &&
+    isWord(body[0], "PRAGMA") &&
+    isIdentifier(body[1]) &&
+    identValue(body[1]!).toLowerCase() === "foreign_keys" &&
+    isPunct(body[2], "=") &&
+    isWord(body[3], "ON")
+  ) {
+    return "pragma_fk";
+  }
+  // ALTER TABLE reward_offers ADD COLUMN settled_at INTEGER
+  if (
+    body.length === 7 &&
+    isWord(body[0], "ALTER") &&
+    isWord(body[1], "TABLE") &&
+    isIdentifier(body[2]) &&
+    identValue(body[2]!).toLowerCase() === "reward_offers" &&
+    isWord(body[3], "ADD") &&
+    isWord(body[4], "COLUMN") &&
+    isIdentifier(body[5]) &&
+    identValue(body[5]!).toLowerCase() === "settled_at" &&
+    isWord(body[6], "INTEGER")
+  ) {
+    return "alter_reward_offers_settled_at";
+  }
+  // UPDATE reward_offers SET settled_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  // WHERE state = 'settled' AND settled_at IS NULL
+  if (
+    body.length === 26 &&
+    isWord(body[0], "UPDATE") &&
+    isIdentifier(body[1]) &&
+    identValue(body[1]!).toLowerCase() === "reward_offers" &&
+    isWord(body[2], "SET") &&
+    isIdentifier(body[3]) &&
+    identValue(body[3]!).toLowerCase() === "settled_at" &&
+    isPunct(body[4], "=") &&
+    isWord(body[5], "CAST") &&
+    isPunct(body[6], "(") &&
+    isWord(body[7], "STRFTIME") &&
+    isPunct(body[8], "(") &&
+    body[9]?.kind === "string" &&
+    body[9].value === "%s" &&
+    isPunct(body[10], ",") &&
+    body[11]?.kind === "string" &&
+    body[11].value === "now" &&
+    isPunct(body[12], ")") &&
+    isWord(body[13], "AS") &&
+    isWord(body[14], "INTEGER") &&
+    isPunct(body[15], ")") &&
+    isPunct(body[16], "*") &&
+    body[17]?.kind === "number" &&
+    body[17].value === "1000" &&
+    isWord(body[18], "WHERE") &&
+    isIdentifier(body[19]) &&
+    identValue(body[19]!).toLowerCase() === "state" &&
+    isPunct(body[20], "=") &&
+    body[21]?.kind === "string" &&
+    body[21].value === "settled" &&
+    isWord(body[22], "AND") &&
+    isIdentifier(body[23]) &&
+    identValue(body[23]!).toLowerCase() === "settled_at" &&
+    isWord(body[24], "IS") &&
+    isWord(body[25], "NULL")
+  ) {
+    return "backfill_reward_offers_settled_at";
+  }
+  throw Error("web2_upgrade_non_additive_migration_statement");
+}
+
 function parseMigrationNumericPrefix(name: string): number {
   const m = /^(\d{4})_[A-Za-z0-9_]+\.sql$/.exec(name);
   if (!m) throw Error("web2_upgrade_migration_not_pure_append");
@@ -476,6 +604,7 @@ export async function validateAppendOnlyMigrationTransition(
       mode: "same_schema",
       profileId: null,
       requiresPrivateDance: false,
+      allowedAlteredTables: [],
       priorCount: priorPrefix.length,
       successorCount: successorMigrations.length,
       priorLedgerDigest,
@@ -499,6 +628,24 @@ export async function validateAppendOnlyMigrationTransition(
   }
 
   for (const migration of appended) {
+    if (
+      migration.name === REWARD_CLAIM_EXPIRY_MIGRATION_NAME &&
+      migration.sha256 === REWARD_CLAIM_EXPIRY_MIGRATION_SHA256
+    ) {
+      const seenKinds = new Set<string>();
+      for (const stmt of migration.statements) {
+        if (!stmt.trim()) continue;
+        const kind = parseReviewedRewardClaimExpiryStatement(stmt);
+        if (seenKinds.has(kind)) {
+          throw Error("web2_upgrade_non_additive_migration_statement");
+        }
+        seenKinds.add(kind);
+      }
+      if (!seenKinds.has("alter_reward_offers_settled_at")) {
+        throw Error("web2_upgrade_non_additive_migration_statement");
+      }
+      continue;
+    }
     const expectedVersion = parseMigrationNumericPrefix(migration.name);
     let sawSetupVersion = false;
     for (const stmt of migration.statements) {
@@ -520,6 +667,7 @@ export async function validateAppendOnlyMigrationTransition(
     mode: "append_only",
     profileId: matchedProfile.id,
     requiresPrivateDance: matchedProfile.privateDance,
+    allowedAlteredTables: [...(matchedProfile.allowedAlteredTables ?? [])],
     priorCount: priorPrefix.length,
     successorCount: successorMigrations.length,
     priorLedgerDigest,

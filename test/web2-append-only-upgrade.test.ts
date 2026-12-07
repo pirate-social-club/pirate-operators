@@ -84,11 +84,23 @@ function buildMigrationPlanDoc(options: {
   overlayCommit: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
-  const allNames = execFileSync("ls", ["-1", MIGRATIONS_DIR], {
-    encoding: "utf8",
-  })
-    .trim()
-    .split("\n");
+  const allNames = options.overlayCommit
+    ? execFileSync(
+        "git",
+        [
+          "ls-tree",
+          "--name-only",
+          `${options.overlayCommit}:apps/community-wizard/infra/migrations`,
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+    : execFileSync("ls", ["-1", MIGRATIONS_DIR], {
+        encoding: "utf8",
+      })
+        .trim()
+        .split("\n");
   const selectedNames = communityMigrations(allNames, {
     rewards: true,
     ownerPublishing: true,
@@ -174,20 +186,23 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
     releaseSha256: "2".repeat(64),
   });
 
-  // 1. Bounded reviewed append profile (0022 + 0023) passes both transition and
-  //    exact byte-identical sqlite_schema equivalence (including all 20 triggers in 0022!).
+  // 1. Bounded reviewed append profile (0022 + 0023 + 0024) passes both transition and
+  //    exact byte-identical sqlite_schema equivalence (including all 20 triggers in 0022
+  //    and reward_offers.settled_at in 0024!).
   const transition = await validateAppendOnlyMigrationTransition(
     priorPlan.migrations,
     successorPlan.migrations,
   );
   assert.equal(transition.mode, "append_only");
-  assert.equal(transition.profileId, "private-dance-v1");
+  assert.equal(transition.profileId, "private-dance-rewards-expiry-v1");
   assert.equal(transition.requiresPrivateDance, true);
+  assert.deepEqual(transition.allowedAlteredTables, ["reward_offers"]);
   assert.deepEqual(
     transition.appended.map((m) => m.name),
     [
       "0022_dance_private_practice.sql",
       "0023_dance_private_verdict_release.sql",
+      "0024_reward_claim_expiry.sql",
     ],
   );
   const equiv = await verifyAppendOnlySchemaEquivalence(priorPlan, successorPlan);
@@ -195,6 +210,29 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
   assert.equal(equiv.successorPrivateDance, true);
   assert.equal(equiv.upgradedSchemaSha256, equiv.freshSuccessorSchemaSha256);
   assert(equiv.successorSchemaObjectCount > equiv.priorSchemaObjectCount);
+
+  // Also verify bounded 0024-only profile (base rewards without privateDance) passes equivalence.
+  const rewardsOnlySuccessor = buildMigrationPlanDoc({
+    privateDance: false,
+    overlayCommit: null,
+    releaseSha256: "3".repeat(64),
+  });
+  const rewardsOnlyTransition = await validateAppendOnlyMigrationTransition(
+    priorPlan.migrations,
+    rewardsOnlySuccessor.migrations,
+  );
+  assert.equal(rewardsOnlyTransition.mode, "append_only");
+  assert.equal(rewardsOnlyTransition.profileId, "rewards-expiry-v1");
+  assert.equal(rewardsOnlyTransition.requiresPrivateDance, false);
+  assert.deepEqual(rewardsOnlyTransition.allowedAlteredTables, ["reward_offers"]);
+  const rewardsOnlyEquiv = await verifyAppendOnlySchemaEquivalence(
+    priorPlan,
+    rewardsOnlySuccessor,
+  );
+  assert.equal(
+    rewardsOnlyEquiv.upgradedSchemaSha256,
+    rewardsOnlyEquiv.freshSuccessorSchemaSha256,
+  );
 
   // 2. Statement parser explicitly distinguishes BEFORE UPDATE/DELETE and internal
   //    UPDATE inside CREATE TRIGGER BEGIN..END from top-level destructive/DML statements!
@@ -260,7 +298,7 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
   const unreviewed = [
     ...successorPlan.migrations,
     {
-      name: "0024_unreviewed_extra.sql",
+      name: "0025_unreviewed_extra.sql",
       sha256: sha256Text(unreviewedSql),
       sql: unreviewedSql,
       statements: [unreviewedSql],
@@ -268,6 +306,22 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
   ];
   await assert.rejects(
     () => validateAppendOnlyMigrationTransition(priorPlan.migrations, unreviewed),
+    /web2_upgrade_unreviewed_migration_append_profile/,
+  );
+
+  // Tampered 0024 SQL (altered digest) MUST be rejected as unreviewed!
+  const tampered0024Sql = "ALTER TABLE reward_offers ADD COLUMN evil INTEGER;\n";
+  const tampered0024 = [
+    ...successorPlan.migrations.slice(0, -1),
+    {
+      name: "0024_reward_claim_expiry.sql",
+      sha256: sha256Text(tampered0024Sql),
+      sql: tampered0024Sql,
+      statements: [tampered0024Sql],
+    },
+  ];
+  await assert.rejects(
+    () => validateAppendOnlyMigrationTransition(priorPlan.migrations, tampered0024),
     /web2_upgrade_unreviewed_migration_append_profile/,
   );
 
@@ -519,7 +573,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(danceAfterDrift, null);
     await db.prepare("DROP TABLE rogue_drift_table").run();
 
-    // 2. Run atomic append-only upgrade to gen-2 (21 migrations: +0022, +0023).
+    // 2. Run atomic append-only upgrade to gen-2 (22 migrations: +0022, +0023, +0024).
 
     const res2 = await maintenanceBootstrap.fetch(
       new Request("http://maintenance.internal/initialize", { method: "POST" }),
@@ -539,13 +593,21 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       appendedMigrations: Array<{ name: string; sha256: string }>;
     };
     assert.equal(init2.upgraded, true);
-    assert.equal(init2.migrations, 21);
+    assert.equal(init2.migrations, 22);
     assert.deepEqual(
       init2.appendedMigrations.map((m) => m.name),
       [
         "0022_dance_private_practice.sql",
         "0023_dance_private_verdict_release.sql",
+        "0024_reward_claim_expiry.sql",
       ],
+    );
+    const rewardOffersSql = await db
+      .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='reward_offers'")
+      .first<{ sql: string }>();
+    assert.ok(
+      rewardOffersSql?.sql.includes("settled_at INTEGER"),
+      `expected 0024 settled_at column on reward_offers, got: ${rewardOffersSql?.sql}`,
     );
 
     // Verify existing populated data intact + new 0022/0023 tables & triggers active!

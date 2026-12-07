@@ -395,9 +395,16 @@ export async function verifyAppendOnlySchemaEquivalence(
       [string, string, string, string | null]
     >;
 
-    // Every pre-existing schema object must remain byte-identical after append.
+    // Every pre-existing schema object must remain byte-identical after append,
+    // except tables explicitly admitted by a reviewed additive column profile
+    // (such as reward_offers in 0024_reward_claim_expiry.sql), whose exact
+    // resulting schema is still proven byte-identical to freshDoc below.
+    const allowedAltered = new Set(transition.allowedAlteredTables);
     const upgradedSet = new Set(upgradedRows.map((r) => JSON.stringify(r)));
     for (const priorRow of priorRows) {
+      if (priorRow[0] === "table" && allowedAltered.has(priorRow[1])) {
+        continue;
+      }
       insist(
         upgradedSet.has(JSON.stringify(priorRow)),
         "web2_upgrade_schema_equivalence_prior_object_altered",
