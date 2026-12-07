@@ -12,6 +12,10 @@ const publicProfilePath = (value?: string) => {
     ? path
     : undefined;
 };
+const safeSongArtworkUrl = (postId: string, artworkUrl?: string) => {
+  const expected = `/api/public/posts/${postId}/artwork`;
+  return artworkUrl === expected ? expected : undefined;
+};
 
 type AuthorJoin = {
   readonly handle?: string;
@@ -56,6 +60,7 @@ export function projectSongPosts(
       kind: "song",
       title: song.manifest.title,
       mediaTitle: song.manifest.title,
+      mediaSrc: safeSongArtworkUrl(song.manifest.postId, song.artworkUrl),
       body: "",
       technicalAuthorId: song.manifest.authorId,
       authorHandle: join.handle,
@@ -102,6 +107,7 @@ export function createPostProjector(): (
         kind: "song",
         title: song.manifest.title,
         mediaTitle: song.manifest.title,
+        mediaSrc: safeSongArtworkUrl(song.manifest.postId, song.artworkUrl),
         body: "",
         technicalAuthorId: song.manifest.authorId,
         get authorHandle() {
@@ -154,6 +160,7 @@ export function songLibrary(input: {
   const songs: LibrarySong[] = input.feed.posts.map((song) => ({
     id: song.manifest.postId,
     title: song.manifest.title,
+    artwork: safeSongArtworkUrl(song.manifest.postId, song.artworkUrl),
     songPath: `/#song-${song.manifest.postId}`,
     studyPath: input.study
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href

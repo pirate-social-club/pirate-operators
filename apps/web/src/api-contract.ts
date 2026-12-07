@@ -98,6 +98,7 @@ export interface PublicSongView {
     automatedContent?: "deferred";
   };
   audioUrl: string;
+  artworkUrl?: string;
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;

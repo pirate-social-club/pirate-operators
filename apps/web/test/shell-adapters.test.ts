@@ -8,6 +8,7 @@ import {
   safeAccountHandle,
 } from "../src/shell/reference/account-handle.ts";
 import {
+  createPostProjector,
   projectSongPosts,
   songLibrary,
 } from "../src/shell/decentralized-adapter.ts";
@@ -218,4 +219,87 @@ test("activity/verification/operator takeover routes never inherit app navigatio
     communityChrome("home", "/wallet", false, "community-a").activeItemId,
     "wallet",
   );
+});
+
+test("song artworkUrl is projected only when bound to the canonical post artwork path", () => {
+  const postWithCover = "0x" + "1".repeat(64);
+  const postWithoutCover = "0x" + "2".repeat(64);
+  const postWithSpoofedCover = "0x" + "3".repeat(64);
+  const artworkFeed = {
+    schema: "pirate.community-feed/1",
+    communityId: "community-a",
+    posts: [
+      {
+        manifest: {
+          schema: "pirate.community-post/4",
+          postId: postWithCover,
+          authorId: "publisher-id",
+          title: "Harbor Lights",
+          language: "en",
+          rating: "general",
+        },
+        audioUrl: `/api/public/posts/${postWithCover}/audio`,
+        artworkUrl: `/api/public/posts/${postWithCover}/artwork`,
+        postUrl: `/#song-${postWithCover}`,
+        transactionHash: "receipt-1",
+      },
+      {
+        manifest: {
+          schema: "pirate.community-post/4",
+          postId: postWithoutCover,
+          authorId: "publisher-id",
+          title: "Low Tide",
+          language: "en",
+          rating: "general",
+        },
+        audioUrl: `/api/public/posts/${postWithoutCover}/audio`,
+        postUrl: `/#song-${postWithoutCover}`,
+        transactionHash: "receipt-2",
+      },
+      {
+        manifest: {
+          schema: "pirate.community-post/4",
+          postId: postWithSpoofedCover,
+          authorId: "publisher-id",
+          title: "Spoofed Cover",
+          language: "en",
+          rating: "general",
+        },
+        audioUrl: `/api/public/posts/${postWithSpoofedCover}/audio`,
+        artworkUrl: "https://evil.example/cover.jpg",
+        postUrl: `/#song-${postWithSpoofedCover}`,
+        transactionHash: "receipt-3",
+      },
+    ],
+  } as CommunityFeed;
+
+  const projected = projectSongPosts(artworkFeed);
+  assert.equal(
+    projected[0]!.mediaSrc,
+    `/api/public/posts/${postWithCover}/artwork`,
+  );
+  assert.equal(projected[1]!.mediaSrc, undefined);
+  assert.equal(projected[2]!.mediaSrc, undefined);
+
+  const projector = createPostProjector();
+  const memoProjected = projector(artworkFeed);
+  assert.equal(
+    memoProjected[0]!.mediaSrc,
+    `/api/public/posts/${postWithCover}/artwork`,
+  );
+  assert.equal(memoProjected[1]!.mediaSrc, undefined);
+  assert.equal(memoProjected[2]!.mediaSrc, undefined);
+
+  const library = songLibrary({
+    feed: artworkFeed,
+    communityId: "community-a",
+    currentUrl: new URL("https://community.example/#/songs"),
+    study: false,
+  });
+  assert.equal(
+    library.remaining[0]!.artwork,
+    `/api/public/posts/${postWithCover}/artwork`,
+  );
+  assert.equal(library.remaining[1]!.artwork, undefined);
+  assert.equal(library.remaining[2]!.artwork, undefined);
 });

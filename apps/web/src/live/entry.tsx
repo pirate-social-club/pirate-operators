@@ -14,7 +14,7 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { Button, ErrorState, toast } from "../design-system.ts";
+import { Button, ErrorState, Spinner, toast } from "../design-system.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
@@ -126,6 +126,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
+    [earlyPublicVideo, setEarlyPublicVideo] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -698,7 +699,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             .authorId === "string" &&
           typeof (item as { manifest: Record<string, unknown> }).manifest
             .title === "string" &&
-          typeof (item as { audioUrl?: unknown }).audioUrl === "string",
+          typeof (item as { audioUrl?: unknown }).audioUrl === "string" &&
+          ((item as { artworkUrl?: unknown }).artworkUrl === undefined ||
+            typeof (item as { artworkUrl?: unknown }).artworkUrl === "string"),
       )
     );
   }
@@ -767,6 +770,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       resolved = null;
     }
     if (request !== capabilitiesRead || gen !== bootGeneration) return;
+    setEarlyPublicVideo(resolved?.publicVideo === true);
     stagedCapabilities = { gen, caps: resolved, ready: true };
     if (committedGen === gen) {
       commitCapabilities(gen, resolved);
@@ -1561,8 +1565,18 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     !practiceOpen() &&
     (view() === "dance-home" ||
       (view() === "home" &&
-        capabilitiesReady() &&
-        capabilities()?.publicVideo === true));
+        (capabilitiesReady()
+          ? capabilities()?.publicVideo === true
+          : earlyPublicVideo())));
+  const homeBootstrapPending = () =>
+    !walletPage &&
+    !practiceOpen() &&
+    view() === "home" &&
+    !showVerticalHome() &&
+    !capabilitiesReady() &&
+    !boot() &&
+    bootPending() &&
+    !error();
   const walletEnabled = () =>
     !capabilitiesReady() || capabilities()?.rewards === true;
   return (
@@ -1864,6 +1878,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         <Show
           when={showVerticalHome()}
           fallback={
+            <Show
+              when={!homeBootstrapPending()}
+              fallback={
+                <main class="grid min-h-[100dvh] place-items-center bg-background">
+                  <Spinner label="Loading…" />
+                </main>
+              }
+            >
         <MountedCommunityProfiles
           integration={profileIntegration}
           view={view()}
@@ -2061,6 +2083,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             />
           )}
         </MountedCommunityProfiles>
+            </Show>
           }
         >
           <Show

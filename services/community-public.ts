@@ -140,6 +140,9 @@ export async function publicSongViews(
     const lyricsText = (
       await publicLyricManifest(post, ports.transport, ports.contentCache)
     )?.sourceText;
+    const hasArtwork =
+      post.admission.coverDisplayed &&
+      post.media.some((m) => m.role === "artwork");
     views.push({
       manifest: {
         schema: post.schema,
@@ -157,6 +160,9 @@ export async function publicSongViews(
           : {}),
       },
       audioUrl: `/api/public/posts/${post.postId}/audio`,
+      ...(hasArtwork
+        ? { artworkUrl: `/api/public/posts/${post.postId}/artwork` }
+        : {}),
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),
@@ -171,7 +177,7 @@ export async function publicSongResource(
   ports: PublicReadPorts,
 ) {
   const url = new URL(request.url),
-    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.exec(
+    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.exec(
       url.pathname,
     );
   if (!match) return null;
@@ -193,6 +199,36 @@ export async function publicSongResource(
       { schema: "pirate.community-publication-proof/1", ...record },
       { headers },
     );
+  if (match[2] === "artwork") {
+    const artwork = record.post.admission.coverDisplayed
+      ? record.post.media.find((m) => m.role === "artwork")
+      : undefined;
+    insist(artwork, "public_artwork_not_found", 404);
+    const { bytes } = await fetchPublicIpfs(
+      artwork.uri,
+      artwork.sha256,
+      artwork.byteLength,
+      ports.transport,
+      ports.contentCache,
+    );
+    insist(
+      bytes.length === artwork.byteLength,
+      "public_artwork_length_changed",
+      503,
+    );
+    insist(
+      bytes.length >= 3 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes[2] === 0xff,
+      "public_artwork_invalid_image",
+      503,
+    );
+    headers.set("content-type", artwork.mediaType);
+    headers.set("etag", `"${artwork.sha256}"`);
+    headers.set("content-length", String(bytes.length));
+    return new Response(request.method === "HEAD" ? null : bytes, { headers });
+  }
   const audio = record.post.media.find((m) => m.role === "audio")!,
     { bytes } = await fetchPublicIpfs(
       audio.uri,

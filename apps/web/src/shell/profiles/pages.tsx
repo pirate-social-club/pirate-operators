@@ -103,6 +103,10 @@ function activityDependencies(
             kind: "song" as const,
             title: song.manifest.title,
             mediaTitle: song.manifest.title,
+            mediaSrc:
+              song.artworkUrl === `/api/public/posts/${song.manifest.postId}/artwork`
+                ? song.artworkUrl
+                : undefined,
             body: "",
             technicalAuthorId: song.manifest.authorId,
             authorHandle: page.profile.displayName ?? undefined,
