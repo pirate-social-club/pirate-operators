@@ -5,6 +5,7 @@ import { isServer } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  For,
   onCleanup,
   onSettled,
   Show,
@@ -12,10 +13,13 @@ import {
 } from "solid-js";
 import {
   Button,
+  ErrorState,
   Modal,
   ModalContent,
   ModalHeader,
   ModalTitle,
+  StatusGlyph,
+  type StatusGlyphKind,
   Type,
   IconPlay,
 } from "../design-system.ts";
@@ -35,6 +39,7 @@ import {
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
+  type DanceResult,
 } from "./dance-review-api.ts";
 import {
   assertCurrent,
@@ -42,11 +47,45 @@ import {
   type DanceSourcePorts,
 } from "./ports.ts";
 
+export interface DanceSubmittedReward {
+  readonly title: string;
+  readonly description?: string;
+  readonly tone?: "warning" | "success";
+}
+
+function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
+  if (result.kind === "review" && result.review.canonical?.canonical) {
+    return result.review.canonical.verdict === "pass" ? "done" : "failed";
+  }
+  if (
+    (result.kind === "review" &&
+      (result.review.state === "expired" ||
+        result.review.localDenied ||
+        result.review.state === "withdrawal_pending")) ||
+    (result.kind === "receipt" && result.state === "withdrawal_pending")
+  ) {
+    return "held";
+  }
+  return "clock";
+}
+
+function formatSubmittedDay(timestampMs: number): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      day: "numeric",
+      month: "short",
+    }).format(new Date(timestampMs));
+  } catch {
+    return new Date(timestampMs).toLocaleDateString();
+  }
+}
+
 export function DanceReviewPage(props: {
   readonly source: DanceSourcePorts;
   readonly songLabel?: string;
   readonly reviewId?: string;
   readonly localPreview?: string;
+  readonly rewards?: readonly DanceSubmittedReward[];
   readonly journey?: DanceJourneyActor;
   readonly onBack: () => void;
   readonly onAccessLost: () => void;
@@ -450,146 +489,295 @@ export function DanceReviewPage(props: {
     }
   }
   return (
-    <main class="relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background" data-dance-review={phase()}>
+    <main
+      class={
+        fullMedia()
+          ? "relative flex h-dvh min-h-0 flex-col overflow-hidden bg-background"
+          : "relative flex min-h-dvh flex-col bg-background md:items-center md:justify-center md:px-6 md:py-10"
+      }
+      data-dance-review={phase()}
+    >
       <h1 class="sr-only">Your recording</h1>
-      <Show when={fullMedia()} fallback={<DanceStatusHeader onBack={provided.onBack} />}>
+      <Show when={fullMedia()}>
         <div class="absolute inset-0 bg-[#171B1F]" />
-        <DanceMediaHeader songLabel={provided.songLabel} onBack={provided.onBack} />
+        <DanceMediaHeader songLabel={props.songLabel} onBack={provided.onBack} />
       </Show>
-      <div class={fullMedia() ? "contents" : "relative flex min-h-0 flex-1 flex-col"}>
-        <Show when={phase() === "loading"}><p class="px-4 py-12 text-center" aria-busy="true">Checking your recording…</p></Show>
-        <Show when={phase() === "anonymous"}>
-          <div class="flex flex-col gap-4 px-4 py-12"><p>Sign in to view your recording.</p>
-            <Show when={props.onSignIn}><Button variant="secondary" onClick={() => props.onSignIn?.()}>Sign in</Button></Show>
-          </div>
+      <div
+        class={
+          fullMedia()
+            ? "contents"
+            : "flex min-h-dvh w-full flex-1 flex-col md:min-h-0 md:max-w-[544px] md:flex-none md:rounded-3xl md:border md:border-border-soft md:bg-card md:p-8"
+        }
+      >
+        <Show when={!fullMedia()}>
+          <DanceStatusHeader onBack={provided.onBack} />
         </Show>
-        <Show when={phase() === "error"}>
-          <div class="flex flex-col gap-4 px-4 py-12"><p role="alert">Couldn’t check your recording</p>
-            <Button variant="secondary" onClick={() => void load(false)}>Check again</Button>
-            <Button onClick={() => void load(true)}>Resume submission</Button>
-            <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
-          </div>
-        </Show>
-        <Show when={ready()}>{(view) => <>
-          <Show when={!fullMedia()}>
-            <section class="flex flex-col items-center gap-4 px-4 pb-10 pt-12 text-center" aria-live="polite">
-              <svg aria-hidden="true" width="56" height="56" viewBox="0 0 56 56" class="text-muted-foreground"><circle cx="28" cy="28" r="24" fill="none" stroke="currentColor" stroke-width="4" /><path d="M28 15V28H38" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" /></svg>
-              <Type as="h2" variant="h3">{view().result.state === "awaiting_review" ? "Submitted" : danceResultPresentation(view().result).title}</Type>
-              <p>{danceResultPresentation(view().result).detail}</p>
-            </section>
+        <div class={fullMedia() ? "contents" : "relative flex min-h-0 flex-1 flex-col"}>
+          <Show when={phase() === "loading"}>
+            <div class="flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center">
+              <StatusGlyph kind="waiting" />
+              <p aria-busy="true">Checking your recording…</p>
+            </div>
           </Show>
-          <Show when={fullMedia()}>
-            <section class="absolute inset-0" aria-label="Recording preview">
-              <Show when={localPreview() || preview()} fallback={
-                <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" disabled={busy() || previewStatus() === "loading"} onClick={() => void play()}>
-                  <IconPlay aria-hidden="true" class="size-[26px]" /><span class="sr-only">{previewStatus() === "loading" ? "Loading recording…" : "Preview recording"}</span>
-                </button>
-              }>{(url) => <>
-                <video ref={(element) => {
-                  video = element;
-                  onCleanup(() => { element.pause(); element.removeAttribute("src"); element.load(); });
-                }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
-                  onPlay={() => { if (ready()) setPlaying(true); else video?.pause(); }} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
-                  onError={() => { setFailedLocalPreview(props.localPreview); stopPreview(); setPreviewStatus("unavailable"); }} />
-                <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" onClick={() => void togglePlayback()}>
-                  <Show when={playing()} fallback={<IconPlay aria-hidden="true" class="size-[26px]" />}><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="currentColor"><rect x="6" y="4" width="5" height="18" rx="1" /><rect x="15" y="4" width="5" height="18" rx="1" /></svg></Show>
-                  <span class="sr-only">{playing() ? "Pause recording" : "Play recording"}</span>
-                </button>
-              </>}</Show>
-              <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">The preview isn’t available. You can retry or go back to your dance.</p></Show>
-            </section>
+          <Show when={phase() === "anonymous"}>
+            <div class="flex flex-1 flex-col items-center justify-center px-4 py-12">
+              <ErrorState
+                title="Sign in to view your recording."
+                primaryAction={
+                  props.onSignIn
+                    ? { label: "Sign in", onClick: () => props.onSignIn?.() }
+                    : undefined
+                }
+              />
+            </div>
           </Show>
-        </>}</Show>
-      </div>
-      <footer class="relative z-20 mt-auto flex flex-col gap-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
-        <Show when={notice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
-        <Show when={ready()}>{(view) => <>
-          <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
-            <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
-              <span class="flex flex-col">
-                <span>Show publicly if it passes</span>
-                <span class="text-xs text-muted-foreground">
-                  {showPubliclyIfPassed()
-                    ? "If your recording passes, it can also be posted publicly. Controls video only."
-                    : "This recording will not be posted publicly. Your reviewer still watches privately."}
-                </span>
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={showPubliclyIfPassed() ? "true" : "false"}
-                aria-label="Show publicly if it passes"
-                data-dance-video-switch
-                disabled={writeBlocked()}
-                onClick={() => setShowPubliclyIfPassed((v) => !v)}
-                class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${showPubliclyIfPassed() ? "bg-primary" : "bg-muted"}`}
-              >
-                <span
-                  class={`inline-block size-5 rounded-full bg-background transition-transform ${showPubliclyIfPassed() ? "translate-x-6" : "translate-x-1"}`}
-                />
-              </button>
-            </label>
+          <Show when={phase() === "error"}>
+            <div class="flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center">
+              <ErrorState
+                title={notice() || "Couldn’t check your recording"}
+                tone="recoverable"
+                error
+              />
+              <div class="flex w-full max-w-xs flex-col gap-2">
+                <Button variant="secondary" onClick={() => void load(false)}>Check again</Button>
+                <Button onClick={() => void load(true)}>Resume submission</Button>
+                <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
+              </div>
+            </div>
           </Show>
-          <Show when={!expired() && view().result.state === "uploaded" && postingAllowed()}>
-            <Button class="h-12 w-full rounded-xl" disabled={writeBlocked()} onClick={() => void act("submit")}>{busy() ? "Submitting…" : "Submit for review"}</Button>
-          </Show>
-          <Show
-            when={
-              !expired() &&
-              (() => {
-                const res = view().result;
-                return res.kind === "review" &&
-                  res.state === "awaiting_review" &&
-                  !res.review.localDenied &&
-                  res.review.capture.version === "pirate.dance/2" &&
-                  res.review.capture.publication.kind === "private" &&
-                  !res.review.publicationChoice?.closed
-                  ? res.review
-                  : null;
-              })()
-            }
-          >
-            {(pendingReview) => {
-              const currentChoice = () =>
-                pendingReview().publicationChoice?.showPubliclyIfPassed ??
-                Boolean(pendingReview().receipt.showPubliclyIfPassed);
-              return (
-                <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
-                  <span class="flex flex-col">
-                    <span>Show publicly if it passes</span>
-                    <span class="text-xs text-muted-foreground">
-                      {currentChoice()
-                        ? "If your recording passes, it can also be posted publicly. Controls video only."
-                        : "This recording will not be posted publicly. Your reviewer still watches privately."}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={currentChoice() ? "true" : "false"}
-                    aria-label="Show publicly if it passes"
-                    data-dance-pending-video-switch
-                    disabled={writeBlocked()}
-                    onClick={() => void act("visibility", !currentChoice())}
-                    class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
+          <Show when={ready()}>{(view) => <>
+            <Show when={!fullMedia()}>
+              <section class="flex flex-col items-center gap-4 px-4 pb-10 pt-12 text-center md:px-0" aria-live="polite">
+                {(() => {
+                  const iconKind = danceReviewStatusIcon(view().result);
+                  return iconKind === "clock" ? (
+                    <svg aria-hidden="true" width="56" height="56" viewBox="0 0 56 56" class="text-muted-foreground"><circle cx="28" cy="28" r="24" fill="none" stroke="currentColor" stroke-width="4" /><path d="M28 15V28H38" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                  ) : (
+                    <StatusGlyph kind={iconKind} />
+                  );
+                })()}
+                <div class="flex flex-col items-center gap-1">
+                  <Type as="h2" variant="h3">{view().result.state === "awaiting_review" ? "Submitted" : danceResultPresentation(view().result).title}</Type>
+                  <Show
+                    when={(() => {
+                      const res = view().result;
+                      return res.kind === "review" ? res.review : null;
+                    })()}
                   >
-                    <span
-                      class={`inline-block size-5 rounded-full bg-background transition-transform ${currentChoice() ? "translate-x-6" : "translate-x-1"}`}
-                    />
+                    {(submittedReview) => (
+                      <p class="text-muted-foreground" data-dance-submitted-meta>
+                        <Show
+                          when={props.songLabel}
+                          fallback={
+                            <>
+                              Sent{" "}
+                              <time
+                                datetime={new Date(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                ).toISOString()}
+                              >
+                                {formatSubmittedDay(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                )}
+                              </time>
+                            </>
+                          }
+                        >
+                          {(label) => (
+                            <>
+                              {label()} · sent{" "}
+                              <time
+                                datetime={new Date(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                ).toISOString()}
+                              >
+                                {formatSubmittedDay(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                )}
+                              </time>
+                            </>
+                          )}
+                        </Show>
+                      </p>
+                    )}
+                  </Show>
+                  <p class="max-w-md text-muted-foreground">{danceResultPresentation(view().result).detail}</p>
+                </div>
+              </section>
+              <Show
+                when={
+                  danceReviewPending(view().result) &&
+                  props.rewards &&
+                  props.rewards.length > 0
+                }
+              >
+                <section
+                  class="flex flex-col gap-2 px-4 pb-6 md:px-0"
+                  aria-label="Possible rewards"
+                >
+                  <Type as="p" variant="label">
+                    If your dance passes, you get
+                  </Type>
+                  <For each={props.rewards}>
+                    {(reward) => (
+                      <div class="flex flex-col gap-0.5 rounded-lg bg-card p-4 md:bg-background">
+                        <span
+                          class={`text-lg font-semibold leading-7 ${reward.tone === "warning" ? "text-warning" : "text-success"}`}
+                        >
+                          {reward.title}
+                        </span>
+                        <Show when={reward.description}>
+                          <span class="text-sm text-muted-foreground">
+                            {reward.description}
+                          </span>
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </section>
+              </Show>
+            </Show>
+            <Show when={fullMedia()}>
+              <section class="absolute inset-0" aria-label="Recording preview">
+                <Show when={localPreview() || preview()} fallback={
+                  <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" disabled={busy() || previewStatus() === "loading"} onClick={() => void play()}>
+                    <IconPlay aria-hidden="true" class="size-[26px]" /><span class="sr-only">{previewStatus() === "loading" ? "Loading recording…" : "Preview recording"}</span>
                   </button>
-                </label>
-              );
-            }}
-          </Show>
-          <Show when={!expired() && snapshot().matches({ review: "error" })}><Button class="h-12 w-full rounded-xl" disabled={busy()} onClick={() => void load(true)}>Resume submission</Button></Show>
-          <Show when={editable() && !fullMedia()}><Button variant="secondary" class="h-12 w-full rounded-xl" disabled={previewStatus() === "loading"} onClick={() => void play()}>Preview recording</Button></Show>
-          <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
-            <Button variant="secondary" class="h-12 w-full rounded-xl" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
-          </Show>
-          <Show when={!postingAllowed() && view().result.state === "uploaded" && !privatePractice()}><p class={`text-sm ${fullMedia() ? "text-white" : ""}`}>Recording is available on mobile.</p><Button variant="secondary" onClick={provided.onBack}>Back to dance</Button></Show>
-          <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}><Button class="h-12 w-full rounded-xl" variant="secondary" disabled={privatePractice() && busy()} onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}>{privatePractice() ? "Keep private" : "Done"}</Button></Show>
-        </>}</Show>
-      </footer>
+                }>{(url) => <>
+                  <video ref={(element) => {
+                    video = element;
+                    onCleanup(() => { element.pause(); element.removeAttribute("src"); element.load(); });
+                  }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
+                    onPlay={() => { if (ready()) setPlaying(true); else video?.pause(); }} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+                    onError={() => { setFailedLocalPreview(props.localPreview); stopPreview(); setPreviewStatus("unavailable"); }} />
+                  <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" onClick={() => void togglePlayback()}>
+                    <Show when={playing()} fallback={<IconPlay aria-hidden="true" class="size-[26px]" />}><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="currentColor"><rect x="6" y="4" width="5" height="18" rx="1" /><rect x="15" y="4" width="5" height="18" rx="1" /></svg></Show>
+                    <span class="sr-only">{playing() ? "Pause recording" : "Play recording"}</span>
+                  </button>
+                </>}</Show>
+                <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">The preview isn’t available. You can retry or go back to your dance.</p></Show>
+              </section>
+            </Show>
+          </>}</Show>
+        </div>
+        <footer
+          class={
+            fullMedia()
+              ? "relative z-20 mt-auto flex flex-col gap-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3"
+              : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
+          }
+        >
+          <Show when={notice() && phase() !== "error"}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
+          <Show when={ready()}>{(view) => <>
+            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
+              <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
+                <span class="flex flex-col">
+                  <span>Show publicly if it passes</span>
+                  <span class="text-xs text-muted-foreground">
+                    {showPubliclyIfPassed()
+                      ? "If your recording passes, it can also be posted publicly. Controls video only."
+                      : "This recording will not be posted publicly. Your reviewer still watches privately."}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showPubliclyIfPassed() ? "true" : "false"}
+                  aria-label="Show publicly if it passes"
+                  data-dance-video-switch
+                  disabled={writeBlocked()}
+                  onClick={() => setShowPubliclyIfPassed((v) => !v)}
+                  class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${showPubliclyIfPassed() ? "bg-primary" : "bg-muted"}`}
+                >
+                  <span
+                    class={`inline-block size-5 rounded-full bg-background transition-transform ${showPubliclyIfPassed() ? "translate-x-6" : "translate-x-1"}`}
+                  />
+                </button>
+              </label>
+            </Show>
+            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed()}>
+              <Button class="h-12 w-full rounded-xl" disabled={writeBlocked()} onClick={() => void act("submit")}>{busy() ? "Submitting…" : "Submit for review"}</Button>
+            </Show>
+            <Show
+              when={
+                !expired() &&
+                (() => {
+                  const res = view().result;
+                  return res.kind === "review" &&
+                    res.state === "awaiting_review" &&
+                    !res.review.localDenied &&
+                    res.review.capture.version === "pirate.dance/2" &&
+                    res.review.capture.publication.kind === "private" &&
+                    !res.review.publicationChoice?.closed
+                    ? res.review
+                    : null;
+                })()
+              }
+            >
+              {(pendingReview) => {
+                const currentChoice = () =>
+                  pendingReview().publicationChoice?.showPubliclyIfPassed ??
+                  Boolean(pendingReview().receipt.showPubliclyIfPassed);
+                return (
+                  <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
+                    <span class="flex flex-col">
+                      <span>Show publicly if it passes</span>
+                      <span class="text-xs text-muted-foreground">
+                        {currentChoice()
+                          ? "If your recording passes, it can also be posted publicly. Controls video only."
+                          : "This recording will not be posted publicly. Your reviewer still watches privately."}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={currentChoice() ? "true" : "false"}
+                      aria-label="Show publicly if it passes"
+                      data-dance-pending-video-switch
+                      disabled={writeBlocked()}
+                      onClick={() => void act("visibility", !currentChoice())}
+                      class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
+                    >
+                      <span
+                        class={`inline-block size-5 rounded-full bg-background transition-transform ${currentChoice() ? "translate-x-6" : "translate-x-1"}`}
+                      />
+                    </button>
+                  </label>
+                );
+              }}
+            </Show>
+            <Show when={!expired() && snapshot().matches({ review: "error" })}><Button class="h-12 w-full rounded-xl" disabled={busy()} onClick={() => void load(true)}>Resume submission</Button></Show>
+            <Show when={!postingAllowed() && view().result.state === "uploaded" && !privatePractice()}><p class={`text-sm ${fullMedia() ? "text-white" : ""}`}>Recording is available on mobile.</p><Button variant="secondary" onClick={provided.onBack}>Back to dance</Button></Show>
+            <div
+              class={
+                fullMedia()
+                  ? "flex flex-col gap-3"
+                  : "flex flex-col gap-3 md:flex-row md:flex-wrap md:justify-end"
+              }
+            >
+              <Show when={editable() && !fullMedia()}><Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={previewStatus() === "loading"} onClick={() => void play()}>Preview recording</Button></Show>
+              <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
+                <Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
+              </Show>
+              <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}>
+                <Button
+                  data-dance-submitted-done={privatePractice() ? undefined : ""}
+                  class={
+                    fullMedia() || privatePractice()
+                      ? "h-12 w-full rounded-xl"
+                      : "h-12 w-full rounded-xl md:w-auto md:px-6"
+                  }
+                  variant={fullMedia() || privatePractice() ? "secondary" : "default"}
+                  disabled={privatePractice() && busy()}
+                  onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}
+                >
+                  {privatePractice() ? "Keep private" : "Done"}
+                </Button>
+              </Show>
+            </div>
+          </>}</Show>
+        </footer>
+      </div>
       <Modal open={confirmCancel()} onOpenChange={setConfirmCancel}>
         <ModalContent><ModalHeader><ModalTitle>Cancel review of this recording?</ModalTitle></ModalHeader>
           <p>Stop review of this recording?</p>

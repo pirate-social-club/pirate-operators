@@ -118,7 +118,7 @@ export const ClaimableWinnings: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      await canvas.findByRole("button", { name: "Verify to claim" }),
+      await canvas.findByRole("button", { name: "Claim" }),
     ).toBeEnabled();
     await expect(canvas.getByText("Held for you")).toBeVisible();
     await expect(canvas.getByText("Claimed")).toBeVisible();
@@ -131,17 +131,45 @@ export const VerifyToClaim: Story = {
   args: { scenario: "verify-claim" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(
-      await canvas.findByRole("button", { name: "Verify to claim" }),
+      await canvas.findByRole("button", { name: "Claim" }),
     );
     await expect(
-      await canvas.findByRole("heading", { name: "Claim your winnings" }),
+      await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
     ).toBeVisible();
     await expect(
-      canvas.getByRole("link", { name: "Open Very" }),
+      body.getByRole("button", { name: "Scan palm" }),
+    ).toBeEnabled();
+    await expect(
+      body.getByRole("button", { name: "Cancel" }),
+    ).toBeEnabled();
+    await expect(body.queryByText(/Waiting for Very/)).toBeNull();
+  },
+};
+
+export const ClaimWaiting: Story = {
+  args: { scenario: "verify-claim" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await userEvent.click(
+      await body.findByRole("button", { name: "Scan palm" }),
+    );
+    await expect(
+      await body.findByText("Scan with the Very app"),
     ).toBeVisible();
     await expect(
-      canvas.getByRole("button", { name: "Cancel" }),
+      body.getByText(/Waiting for Very|Open Very to scan your palm/),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("link", { name: "Open Very" }),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
   },
 };

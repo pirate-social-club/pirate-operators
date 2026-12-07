@@ -142,7 +142,7 @@ async function mounted() {
     [...host.querySelectorAll("button")].find(
       (node) => node.textContent?.trim() === label,
     );
-  button("Start karaoke")!.click();
+  button("Start")!.click();
   await vi.waitFor(() => expect(sockets).toHaveLength(1));
   sockets[0]!.ready();
   await vi.waitFor(() => expect(play).toHaveBeenCalledOnce());

@@ -48,3 +48,68 @@ export const Resumable: Story = {
     secondaryAction: { label: "Leave", onClick: fn() },
   },
 };
+
+export const Waiting: Story = {
+  args: {
+    title: "Checking the address",
+    description: "You can leave. We'll keep checking.",
+    tone: "waiting",
+    error: false,
+    primaryAction: undefined,
+  },
+};
+
+export const Uncertain: Story = {
+  args: {
+    title: "We can't tell if it sent",
+    description:
+      "Your wallet didn't answer. We're looking on chain. Don't send again yet.",
+    tone: "uncertain",
+    error: false,
+    primaryAction: undefined,
+  },
+};
+
+export const Held: Story = {
+  args: {
+    title: "5.00 test USDm is held for you",
+    description: "We couldn't complete this claim.",
+    tone: "held",
+    error: false,
+    primaryAction: undefined,
+    secondaryAction: { label: "Contact support", onClick: fn() },
+  },
+};
+
+export const Failed: Story = {
+  args: {
+    title: "Your request did not complete",
+    description:
+      "This request ended without the name. You can ask for a different one.",
+    tone: "failed",
+    error: true,
+    primaryAction: { label: "Choose another name", onClick: fn() },
+  },
+};
+
+export const Recoverable: Story = {
+  args: {
+    title: "The records don't match",
+    description:
+      "We read the name on chain a moment ago. One record is different from the update you were given.",
+    tone: "recoverable",
+    error: true,
+    primaryAction: { label: "Check again", onClick: fn() },
+    secondaryAction: { label: "Show the update", onClick: fn() },
+  },
+};
+
+export const Done: Story = {
+  args: {
+    title: "Sent",
+    description: "5.00 test USDm sent.",
+    tone: "done",
+    error: false,
+    primaryAction: { label: "Done", onClick: fn() },
+  },
+};

@@ -113,7 +113,7 @@ test("starts the backing track once the scored microphone session becomes active
   const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const { host, setStatus } = mount();
-  button(host, "Start karaoke")!.click();
+  button(host, "Start")!.click();
   await vi.waitFor(() =>
     expect(button(host, "Start singing")?.disabled).toBe(true),
   );
@@ -239,7 +239,7 @@ test("centers a direct playback retry and pauses scoring when the browser refuse
   await vi.waitFor(() =>
     expect(host.textContent).toContain("Meet me by the old harbor"),
   );
-  button(host, "Start karaoke")!.click();
+  button(host, "Start")!.click();
   setStatus("active");
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
@@ -499,7 +499,7 @@ test("mounted renewal keeps one scored take and waits for the real playing event
   const audio = h.host.querySelector("audio")!;
   audio.currentTime = 12.5;
   audio.dispatchEvent(new Event("timeupdate"));
-  button(h.host, "Start karaoke")!.click();
+  button(h.host, "Start")!.click();
   await vi.waitFor(() => expect(h.onStartSinging).toHaveBeenCalledOnce());
   now += 70_000;
   h.setStatus("active");
@@ -555,7 +555,7 @@ async function mountPendingRenewal() {
   const audio = h.host.querySelector("audio")!;
   audio.currentTime = 12.5;
   audio.dispatchEvent(new Event("timeupdate"));
-  button(h.host, "Start karaoke")!.click();
+  button(h.host, "Start")!.click();
   await vi.waitFor(() => expect(h.onStartSinging).toHaveBeenCalledOnce());
   now += 70_000;
   h.setStatus("active");
@@ -834,7 +834,7 @@ async function mountProductionRecovery() {
   });
   audio.currentTime = 12.5;
   audio.dispatchEvent(new Event("timeupdate"));
-  button(host, "Start karaoke")!.click();
+  button(host, "Start")!.click();
   await vi.waitFor(() => expect(play).toHaveBeenCalledOnce());
   audio.dispatchEvent(new Event("playing"));
   expect(controller.notePlay).toHaveBeenCalledOnce();

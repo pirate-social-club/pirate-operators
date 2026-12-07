@@ -1,9 +1,28 @@
 // Independently owned source copy. src/features/profiles/profile-page/profile-layout.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Adapter differences: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
-import { For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { getRequestEvent, type JSX } from "@solidjs/web";
-import { Type } from "../../design-system.ts";
-// Settings are supplied by the community/MOSS adapter, not centralized services.
+import {
+  createMediaQuery,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconArrowLeft,
+  IconDotsThree,
+  Sheet,
+  SheetContent,
+  SheetTitle,
+  SheetTrigger,
+  Type,
+} from "../../design-system.ts";
+// Settings are supplied by the community adapter, not centralized services.
+
+export interface ProfileMoreAction {
+  readonly id: "share" | "settings" | "sign-out";
+  readonly label: string;
+  readonly run: () => void;
+}
 
 export interface ProfileLayoutProps {
   readonly name: string;
@@ -16,6 +35,109 @@ export interface ProfileLayoutProps {
   readonly names?: readonly string[];
   readonly children?: JSX.Element;
   readonly settingsControl?: JSX.Element;
+  readonly onBack?: () => void;
+  readonly moreActions?: readonly ProfileMoreAction[];
+}
+
+const coverOverlayButtonClass =
+  "grid size-10 shrink-0 place-items-center rounded-full bg-background/75 text-foreground backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+function ProfileMoreMenu(props: { actions: readonly ProfileMoreAction[] }) {
+  const [sheetOpen, setSheetOpen] = createSignal(false, { ownedWrite: true });
+  const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
+  const desktop = createMediaQuery("(min-width: 768px)");
+  createEffect(desktop, (wide, previous) => {
+    if (previous !== undefined && wide !== previous) {
+      setMenuOpen(false);
+      setSheetOpen(false);
+    }
+  });
+  return (
+    <div class="shrink-0">
+      <div class="hidden md:block">
+        <DropdownMenu
+          open={menuOpen()}
+          onOpenChange={setMenuOpen}
+          placement="bottom-end"
+          gutter={4}
+        >
+          <DropdownMenuTrigger
+            aria-label="More profile options"
+            class={coverOverlayButtonClass}
+            data-profile-more="menu"
+          >
+            <IconDotsThree class="size-5" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            aria-label="More profile options"
+            class="w-[208px] rounded-[var(--radius-lg)] p-1 shadow-none outline-none"
+            data-profile-more-content="menu"
+          >
+            <For each={props.actions}>
+              {(action) => (
+                <DropdownMenuItem
+                  class="h-10 rounded-[var(--radius-md)] px-3 py-0 text-base leading-6"
+                  data-profile-more-action={action.id}
+                  onSelect={() => action.run()}
+                >
+                  {action.label}
+                </DropdownMenuItem>
+              )}
+            </For>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+      <div class="md:hidden">
+        <Sheet open={sheetOpen()} onOpenChange={setSheetOpen}>
+          <SheetTrigger
+            aria-label="More profile options"
+            class={coverOverlayButtonClass}
+            data-profile-more="sheet"
+          >
+            <IconDotsThree class="size-5" />
+          </SheetTrigger>
+          {/* Preserves visible close control on phone sheets (ruling 2026-10-16). */}
+          <SheetContent
+            side="bottom"
+            class="flex flex-col gap-0 rounded-t-[var(--radius-sheet)] bg-background px-5 pb-[calc(env(safe-area-inset-bottom)+1.25rem)] pt-3 shadow-none"
+            data-profile-more-content="sheet"
+          >
+            <div
+              class="flex h-11 shrink-0 justify-center"
+              data-profile-more-header
+            >
+              <div
+                aria-hidden="true"
+                class="h-1.5 w-12 rounded-full bg-border"
+              />
+            </div>
+            <SheetTitle class="sr-only">More profile options</SheetTitle>
+            <div
+              role="group"
+              aria-label="More profile options"
+              class="flex flex-col"
+            >
+              <For each={props.actions}>
+                {(action, index) => (
+                  <button
+                    type="button"
+                    class={`flex shrink-0 items-center text-start text-base leading-6 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${index() === 0 ? "h-14 pt-2" : "h-12 border-t border-border-soft"}`}
+                    data-profile-more-action={action.id}
+                    onClick={() => {
+                      setSheetOpen(false);
+                      action.run();
+                    }}
+                  >
+                    {action.label}
+                  </button>
+                )}
+              </For>
+            </div>
+          </SheetContent>
+        </Sheet>
+      </div>
+    </div>
+  );
 }
 
 /** Profile media stays on the serving host, including cached public SSR. */
@@ -70,6 +192,25 @@ export function ProfileLayout(props: ProfileLayoutProps) {
           {(source) => (
             <img src={source()} alt="" class="size-full object-cover" />
           )}
+        </Show>
+        <Show when={props.onBack}>
+          {(onBack) => (
+            <div class="absolute left-3 top-3">
+              <button
+                type="button"
+                aria-label="Back"
+                class={coverOverlayButtonClass}
+                onClick={() => onBack()()}
+              >
+                <IconArrowLeft class="size-5 rtl:rotate-180" />
+              </button>
+            </div>
+          )}
+        </Show>
+        <Show when={props.moreActions?.length}>
+          <div class="absolute right-3 top-3">
+            <ProfileMoreMenu actions={props.moreActions!} />
+          </div>
         </Show>
       </div>
       <div class="mx-auto flex w-full min-w-0 max-w-[640px] flex-col">
@@ -143,7 +284,7 @@ export function ProfileLayout(props: ProfileLayoutProps) {
               </section>
             </Show>
           </div>
-          <div class="flex w-full empty:hidden">{props.settingsControl}</div>
+          <div class="flex w-full gap-3 empty:hidden">{props.settingsControl}</div>
         </section>
         <div class="px-5">{props.children}</div>
       </div>

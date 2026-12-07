@@ -13,6 +13,7 @@ async function fixture(
   operator = false,
   uncertain = false,
   rehearsalMode = false,
+  launchUrl = "veros://verify?sessionId=fixture",
 ) {
   let verified = false,
     paid = false,
@@ -182,7 +183,7 @@ async function fixture(
         intent_id: "intent_0001",
         state: "pending",
         expires_at: Date.now() + 300000,
-        launch_url: "veros://verify?sessionId=fixture",
+        launch_url: launchUrl,
       });
     }
     if (path === "/api/rewards/verification-intents/intent_0001/complete")
@@ -190,7 +191,7 @@ async function fixture(
         intent_id: "intent_0001",
         state: verified ? "verified" : "pending",
         expires_at: Date.now() + 300000,
-        launch_url: verified ? null : "veros://verify?sessionId=fixture",
+        launch_url: verified ? null : launchUrl,
       });
     if (path === "/api/operator/rewards")
       return json({
@@ -311,7 +312,7 @@ test("claim survives reload, credits stay separate from balance, and the learner
   const f = await fixture(page);
   await page.goto(origin + "/wallet");
   await expectZeroBalance(page);
-  await expect(page.getByText("Total balance", { exact: true })).toBeVisible();
+  await expect(page.getByText("Balance", { exact: true })).toBeVisible();
   await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
   await expect(page.getByText(/This drawing had no prize\./)).toBeVisible();
   await expect(
@@ -321,7 +322,16 @@ test("claim survives reload, credits stay separate from balance, and the learner
     0,
   );
   await page
-    .getByRole("button", { name: "Verify to claim", exact: true })
+    .getByRole("button", { name: "Claim", exact: true })
+    .click();
+  await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Scan palm", exact: true })
     .click();
   await expect(
     page.getByAltText("Scan with Very to verify this claim"),
@@ -488,4 +498,143 @@ test("operator attaches one explicit rehearsal with frozen evidence and settles 
   await expect(
     page.getByLabel("Purchase transaction", { exact: true }),
   ).toBeVisible();
+});
+
+test("phone Scan palm hands off to the verifier on the first click and never auto-launches on reload", async ({
+  context,
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const verifierUrl = "https://verify.example/palm?intent=intent_0001";
+  let verifierRequests = 0;
+  await context.route("https://verify.example/**", async (route) => {
+    verifierRequests++;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: "<!doctype html><h1>Very Verifier Fixture</h1>",
+    });
+  });
+  const f = await fixture(page, false, false, false, verifierUrl);
+  await page.goto(origin + "/wallet");
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+  expect(verifierRequests).toBe(0);
+
+  const popupPromise = page.waitForEvent("popup");
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL(verifierUrl);
+  await expect(popup.getByRole("heading", { name: "Very Verifier Fixture" })).toBeVisible();
+  expect(verifierRequests).toBe(1);
+  await expect(
+    page.locator('[data-claim-sheet-state="waiting"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Waiting for Very. Come back here when you're done."),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(f.intents()).toBe(1);
+  await popup.close();
+
+  // Reloading /verify/very?...&intent=intent_0001 must NEVER auto-launch a popup;
+  // it keeps the honest ready-to-open fallback, QR, Cancel, and same-intent return.
+  let reloadPopupOpened = false;
+  context.on("page", () => {
+    reloadPopupOpened = true;
+  });
+  await page.reload();
+  await expect(
+    page.locator('[data-claim-sheet-state="ready"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Open Very to scan your palm, or scan the QR code below."),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(reloadPopupOpened).toBe(false);
+  expect(verifierRequests).toBe(1);
+  expect(f.intents()).toBe(1);
+
+  f.verify();
+  await expect(
+    page.getByText("Awaiting payment. Payments are processed daily.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(f.claims()).toBe(2);
+});
+
+test("ordinary browser without a veros:// handler leaves no about:blank tab and keeps QR/link fallback in wallet", async ({
+  context,
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const verosUrl = "veros://verify?sessionId=fixture-no-handler&action=verify";
+  const f = await fixture(page, false, false, false, verosUrl);
+  await page.goto(origin + "/wallet");
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await expect(
+    page.locator('[data-claim-sheet-state="ready"]'),
+  ).toBeVisible();
+  await expect
+    .poll(() => context.pages().length)
+    .toBe(1);
+  expect(context.pages().map((p) => p.url())).toEqual([page.url()]);
+  expect(f.intents()).toBe(1);
+
+  await expect(
+    page.getByText("Open Very to scan your palm, or scan the QR code below."),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  const openLink = page.getByRole("link", { name: "Open Very", exact: true });
+  await expect(openLink).toHaveAttribute("href", verosUrl);
+  expect(await openLink.getAttribute("target")).toBeNull();
+  await expect(
+    page.getByRole("button", { name: "Cancel", exact: true }),
+  ).toBeEnabled();
+
+  // Clicking Open Very with a native veros:// URI must also not leave a blank tab open.
+  await openLink.click();
+  await expect
+    .poll(() => context.pages().length)
+    .toBe(1);
+
+  // Reloading keeps the exact same intent with zero popups and still settles when verified.
+  let reloadPopupOpened = false;
+  context.on("page", () => {
+    reloadPopupOpened = true;
+  });
+  await page.reload();
+  await expect(
+    page.locator('[data-claim-sheet-state="ready"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(reloadPopupOpened).toBe(false);
+  expect(f.intents()).toBe(1);
+
+  f.verify();
+  await expect(
+    page.getByText("Awaiting payment. Payments are processed daily.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(f.claims()).toBe(2);
+  expect(pageErrors).toEqual([]);
 });

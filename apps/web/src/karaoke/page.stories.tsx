@@ -176,7 +176,7 @@ export const CouldntStart: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      await canvas.findByRole("button", { name: "Start karaoke" }),
+      await canvas.findByRole("button", { name: /^Start$/ }),
     );
     await expect(
       await canvas.findByRole("heading", { name: "Starting karaoke…" }),
@@ -196,7 +196,7 @@ export const CouldntStart: Story = {
       canvas.queryByRole("button", { name: "Check status" }),
     ).toBeNull();
     await expect(
-      canvas.queryByRole("button", { name: "Start karaoke" }),
+      canvas.queryByRole("button", { name: /^Start$/ }),
     ).toBeNull();
   },
 };
@@ -204,11 +204,11 @@ export const StartUnconfirmed: Story = {
   render: () => (
     <ActivityStatusShell
       title="Couldn't check if Karaoke started"
-      tone="retryable"
+      tone="uncertain"
       error
       asMain
       mainLabel="Karaoke"
-      exitIcon="back"
+      exitIcon="close"
       exitLabel="Exit karaoke"
       onExit={() => {}}
       primaryAction={{ label: "Check again", onClick: () => {} }}
@@ -231,7 +231,7 @@ export const StartUnconfirmedRecovery: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      await canvas.findByRole("button", { name: "Start karaoke" }),
+      await canvas.findByRole("button", { name: /^Start$/ }),
     );
     await expect(
       await canvas.findByRole("heading", { name: "Starting karaoke…" }),
@@ -262,7 +262,7 @@ export const RecoveredOpenTake: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      await canvas.findByRole("button", { name: "Start karaoke" }),
+      await canvas.findByRole("button", { name: /^Start$/ }),
     );
     await expect(
       await canvas.findByRole("button", { name: "Start singing" }),

@@ -62,7 +62,7 @@ export function walletPortfolioView(
   const rewards: WalletHubRewardsSummary = {
     amountLabel: dollars(summary.earned, view.decimals),
     assetLabel: "test USDm",
-    actionLabel: "Verify to claim",
+    actionLabel: "Claim",
     supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? ". Verify with a palm scan to claim it." : summary.held !== "0" ? ". Your amount stays held; contact support." : summary.awaiting !== "0" ? ". Awaiting payment." : ""}`,
   };
   return { wallet, selectedId, sections, balance, rewards, summary };
