@@ -356,8 +356,10 @@ export function Web2Wizard() {
    * readiness wait (INSTALLATION_INGRESS_WAIT_MS, 210 s). Observation only;
    * a reload or Try again observes for another budget. */
   const INSTALL_STARTUP_BUDGET_MS = 330_000;
-  /** When this page began observing each bounded step. */
+  /** When this page entered each bounded step. */
   const observedSince = new Map<string, number>();
+  /** Consecutive revision refusals per step (another client moved first). */
+  const conflicted = new Map<string, number>();
   /** Every expected recipient has a sent top-up. */
   const fundingSent = (v: Web2Snapshot["view"]) => {
     const topups = v.enrollment?.operations.filter((op) => op.kind === "topup") ?? [];
@@ -598,33 +600,48 @@ export function Web2Wizard() {
         temporaryFailures.set(key, count);
         return (e as { status?: number })?.status === 503 && count <= OBSERVE_TEMPORARY_LIMIT;
       };
-      // Another tab moved first: the runner refused this step on its revision
-      // check before any effect. Re-read and let the step be asked again.
+      // Another client moved first: the runner refused this step on its
+      // revision check before any effect. Re-read state. A new stage runs at
+      // once; if the page still asks for this step, it runs again only on the
+      // observation cadence and, when bounded, within the same deadline.
       const conflict = (e: unknown) => {
         if ((e as { code?: string })?.code !== "web2_revision_changed") return false;
-        attempted.delete(key);
+        conflicted.set(key, (conflicted.get(key) ?? 0) + 1);
         return true;
       };
       const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
       const attempt = () =>
         void perform(run, false, settle).then((ok) => {
-          if (ok) temporaryFailures.delete(key);
+          if (!ok) return;
+          temporaryFailures.delete(key);
+          conflicted.delete(key);
         });
+      // A bounded step's deadline runs from when this page entered it.
+      if (then && "every" in then && then.budget !== undefined && !observedSince.has(key))
+        observedSince.set(key, Date.now());
       if (!attempted.has(key)) {
         attempted.add(key);
         attempt();
         return;
       }
-      if (then && !("every" in then)) {
-        setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
+      if (!then || !("every" in then)) {
+        const refused = conflicted.get(key);
+        if (refused) {
+          // A one-shot step refused before any effect: ask again on the
+          // cadence, and stop if another client keeps moving first.
+          if (refused > OBSERVE_TEMPORARY_LIMIT) {
+            setFailure({ kind: "stopped", message: "Setup is continuing in another tab." });
+            return;
+          }
+          const timer = window.setTimeout(attempt, OBSERVE_MS);
+          return () => window.clearTimeout(timer);
+        }
+        if (then) setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
         return;
       }
-      if (!then) return;
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
-        const since = observedSince.get(key) ?? Date.now();
-        observedSince.set(key, since);
-        if (Date.now() - since >= then.budget) {
+        if (Date.now() - observedSince.get(key)! >= then.budget) {
           setFailure({ kind: "stopped", message: then.unsettled ?? "Setup did not finish." });
           return;
         }
@@ -639,6 +656,7 @@ export function Web2Wizard() {
     attempted.clear();
     temporaryFailures.clear();
     observedSince.clear();
+    conflicted.clear();
     if (explicit?.kind === "stopped" && explicit.retry) {
       setFailure(null);
       void perform(explicit.retry);

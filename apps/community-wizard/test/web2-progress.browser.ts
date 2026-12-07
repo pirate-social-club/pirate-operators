@@ -91,8 +91,11 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
       p.on("response", async (r) => {
         const url = new URL(r.url());
         if (!url.pathname.startsWith("/api/web2/") || r.request().method() !== "POST") return;
+        // Record the status at once; the error code follows from the body.
+        const entry: Entry = { tab, action: url.pathname.slice("/api/web2/".length), status: r.status() };
+        trace.push(entry);
         const body = (await r.json().catch(() => ({}))) as { code?: string };
-        trace.push({ tab, action: url.pathname.slice("/api/web2/".length), status: r.status(), ...(body.code ? { code: body.code } : {}) });
+        if (body.code) entry.code = body.code;
       });
     const count = (action: string, status?: number, tab?: string) =>
       trace.filter((t) => t.action === action && (status === undefined || t.status === status) && (tab === undefined || t.tab === tab)).length;
@@ -225,7 +228,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await b.reload();
     await expect.poll(() => rows(b)).toEqual(confirming);
     expect(f.redeemDeliveries()).toBe(1);
-    expect(count("redeem")).toBe(1);
+    await expect.poll(() => count("redeem")).toBe(1);
     expect(f.applies()).toBe(1);
 
     // Mining confirms the registration; one top-up request funds every
@@ -236,7 +239,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await expect.poll(() => rows(page)).toEqual(funding);
     await expect.poll(() => rows(b)).toEqual(funding);
     await shot(page, "registering-funding");
-    expect(count("topup", 200)).toBe(1);
+    await expect.poll(() => count("topup", 200)).toBe(1);
     expect(await stopped(page)).toBe(0);
     expect(await stopped(b)).toBe(0);
     await b.close();
@@ -261,8 +264,8 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await shot(page, "activating");
     releaseRestart();
     await expect(heading(page, "Your community is live")).toBeVisible({ timeout: 15000 });
-    expect(count("publishing-attach")).toBe(1);
-    expect(count("publishing-reconcile")).toBe(1);
+    await expect.poll(() => count("publishing-attach")).toBe(1);
+    await expect.poll(() => count("publishing-reconcile")).toBe(1);
     expect(restarts).toBe(2);
 
     // Totals across both tabs.
