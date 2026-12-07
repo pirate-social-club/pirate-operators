@@ -12,24 +12,32 @@ import {
   TextFieldInput,
   TextFieldLabel,
 } from "@/components/forms/text-field/text-field";
-import { IconArrowLeft, IconCheck, IconCopy } from "@/components/media/icons";
+import { IconArrowLeft, IconCheck, IconCheckCircle, IconCopy } from "@/components/media/icons";
 import { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
 import { cn } from "@/lib/cn";
 
-export type SetupStep = "name" | "addresses" | "storage" | "approve";
+export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
-const STEPS: { id: SetupStep; label: string }[] = [
-  { id: "name", label: "Name" },
-  { id: "addresses", label: "Addresses" },
-  { id: "storage", label: "Storage" },
-  { id: "approve", label: "Approve" },
-];
+const LABELS: Record<SetupStep, string> = {
+  name: "Name",
+  addresses: "Addresses",
+  storage: "Storage",
+  speech: "Speech",
+  approve: "Approve",
+};
+
+/** The proposed steps (Paper). */
+const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
 /** Lets the installed Wizard reopen a finished step from the step list.
  * Stories provide nothing, so the list stays plain text there. */
 export const SetupNav = createContext<{
   open?: (step: SetupStep) => void;
   canOpen?: (step: SetupStep) => boolean;
+  /** The steps this Wizard really has, when fewer than the proposed ones.
+   * The installed Wizard leaves out Speech until its verified step is wired,
+   * so the list never shows Speech done before a key is verified. */
+  steps?: SetupStep[];
 }>({});
 
 export interface SetupShellProps {
@@ -75,14 +83,15 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
 
 function SetupRail(props: { step: SetupStep }) {
   const nav = useContext(SetupNav);
-  const current = () => STEPS.findIndex((s) => s.id === props.step);
+  const steps = () => nav.steps ?? STEPS;
+  const current = () => steps().indexOf(props.step);
   return (
     <nav
       aria-label="Setup steps"
       class="shrink-0 border-b border-border-soft px-3 py-3 lg:w-[280px] lg:border-b-0 lg:border-e lg:px-6 lg:py-12"
     >
       <ol class="grid grid-cols-2 gap-1 lg:flex lg:flex-col">
-        <For each={STEPS}>
+        <For each={steps()}>
           {(step, index) => {
             const state = () =>
               index() < current() ? "done" : index() === current() ? "current" : "todo";
@@ -109,15 +118,15 @@ function SetupRail(props: { step: SetupStep }) {
                   </Show>
                 </span>
                 <Show
-                  when={state() === "done" && nav.open && nav.canOpen?.(step.id)}
-                  fallback={<span>{step.label}</span>}
+                  when={state() === "done" && nav.open && nav.canOpen?.(step)}
+                  fallback={<span>{LABELS[step]}</span>}
                 >
                   <button
                     class="cursor-pointer text-start hover:underline underline-offset-4"
-                    onClick={() => nav.open?.(step.id)}
+                    onClick={() => nav.open?.(step)}
                     type="button"
                   >
-                    {step.label}
+                    {LABELS[step]}
                   </button>
                 </Show>
               </li>
@@ -188,6 +197,102 @@ export function SetupAction(props: SetupActionProps) {
       >
         {props.label}
       </Button>
+    </div>
+  );
+}
+
+export interface SetupKeyFormProps {
+  title: string;
+  line: string;
+  /** Where the key is made, such as the provider's key page. */
+  link: { label: string; href: string };
+  label: string;
+  value: string;
+  onInput?: (value: string) => void;
+  onBack?: () => void;
+  /** The key itself is wrong: the input turns red and shows this. */
+  error?: string;
+  /** Something else failed: shown under the input only. */
+  note?: string;
+  /** Save, or Check again once a save may have landed. */
+  action: string;
+  onAction?: () => void;
+  busy?: boolean;
+}
+
+/** One pasted key or token from another service: storage, speech, Telegram. */
+export function SetupKeyForm(props: SetupKeyFormProps) {
+  return (
+    <>
+      <SetupHeading line={props.line} onBack={props.onBack} title={props.title} />
+      <a
+        class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
+        href={props.link.href}
+        rel="noreferrer"
+        target="_blank"
+      >
+        {props.link.label}
+      </a>
+      <SetupField
+        error={props.error}
+        label={props.label}
+        note={props.note}
+        onInput={props.onInput}
+        type="password"
+        value={props.value}
+      />
+      <SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />
+    </>
+  );
+}
+
+export interface SetupRowProps {
+  icon: JSX.Element;
+  /** What the row connects, shown until it is connected. */
+  label: string;
+  /** The connected value, such as a domain or a bot's username. */
+  value?: string;
+  onAdd?: () => void;
+  /** Accessible name of Add, such as "Add domain". */
+  addLabel: string;
+  /** Open the connected value; it becomes a button. */
+  onOpen?: () => void;
+  /** Accessible name of that button. */
+  openLabel?: string;
+}
+
+/** One hub row: Add until connected, then the value with a tick. */
+export function SetupRow(props: SetupRowProps) {
+  return (
+    <div class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4">
+      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
+        {props.icon}
+      </span>
+      <Show
+        when={props.value && props.onOpen}
+        fallback={
+          <span class="min-w-0 flex-1 truncate text-base font-semibold leading-6">{props.value ?? props.label}</span>
+        }
+      >
+        <button
+          aria-label={props.openLabel}
+          class="min-w-0 flex-1 cursor-pointer truncate text-start text-base font-semibold leading-6 underline-offset-4 hover:underline"
+          onClick={props.onOpen}
+          type="button"
+        >
+          {props.value}
+        </button>
+      </Show>
+      <Show
+        when={props.value}
+        fallback={
+          <Button aria-label={props.addLabel} onClick={props.onAdd} size="sm" variant="outline">
+            Add
+          </Button>
+        }
+      >
+        <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />
+      </Show>
     </div>
   );
 }

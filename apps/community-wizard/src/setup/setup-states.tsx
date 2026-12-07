@@ -3,6 +3,7 @@
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
 import { For, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { Button, buttonVariants } from "@/components/actions/button/button";
 import { Type } from "@/components/data-display/type/type";
 import { Spinner } from "@/components/feedback/spinner/spinner";
@@ -96,6 +97,8 @@ export interface StatusPageProps {
   /** Live only: where "Open community" goes. */
   href?: string;
   onAction?: () => void;
+  /** Live only: rows below, such as Telegram. */
+  children?: JSX.Element;
 }
 
 export function StatusPage(props: StatusPageProps) {
@@ -133,6 +136,7 @@ export function StatusPage(props: StatusPageProps) {
           )}
         </Show>
       </section>
+      <div class="flex flex-col gap-3 pt-7 empty:hidden">{props.children}</div>
     </SetupShell>
   );
 }

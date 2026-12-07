@@ -13,6 +13,8 @@ import {
   SetupAlert,
   SetupField,
   SetupHeading,
+  SetupKeyForm,
+  SetupRow,
   SetupShell,
 } from "./setup-shell.tsx";
 
@@ -74,36 +76,15 @@ export function AddressesPage(props: AddressesPageProps) {
   return (
     <SetupShell step="addresses">
       <SetupHeading title="Addresses" />
-      <div class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4">
-        <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-          <IconGlobe class="size-[22px]" />
-        </span>
-        <Show
-          when={props.domain && props.onEdit}
-          fallback={
-            <span class="min-w-0 flex-1 truncate text-base font-semibold leading-6">{props.domain ?? "Domain"}</span>
-          }
-        >
-          <button
-            aria-label={`Change domain ${props.domain}`}
-            class="min-w-0 flex-1 cursor-pointer truncate text-start text-base font-semibold leading-6 underline-offset-4 hover:underline"
-            onClick={props.onEdit}
-            type="button"
-          >
-            {props.domain}
-          </button>
-        </Show>
-        <Show
-          when={props.domain}
-          fallback={
-            <Button aria-label="Add domain" onClick={props.onAdd} size="sm" variant="outline">
-              Add
-            </Button>
-          }
-        >
-          <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />
-        </Show>
-      </div>
+      <SetupRow
+        addLabel="Add domain"
+        icon={<IconGlobe class="size-[22px]" />}
+        label="Domain"
+        onAdd={props.onAdd}
+        onOpen={props.onEdit}
+        openLabel={`Change domain ${props.domain}`}
+        value={props.domain}
+      />
       <SetupAction disabled={!props.domain} label="Continue" onClick={props.onContinue} />
     </SetupShell>
   );
@@ -228,33 +209,64 @@ export function StoragePage(
 ) {
   return (
     <SetupShell step="storage">
-      <SetupHeading
-        line="Create a bucket in Filebase, then copy its key from Access Keys."
-        onBack={props.onBack}
-        title="Connect storage"
-      />
-      <a
-        class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
-        href={props.filebaseUrl ?? "https://console.filebase.com/keys"}
-        rel="noreferrer"
-        target="_blank"
-      >
-        Open Filebase
-      </a>
-      <SetupField
+      <SetupKeyForm
+        action={props.error === "saved-unchecked" ? "Check again" : "Save"}
+        busy={props.busy}
         error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
-        note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
         label="Filebase key"
+        line="Create a bucket in Filebase, then copy its key from Access Keys."
+        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys" }}
+        note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
+        onAction={props.onContinue}
+        onBack={props.onBack}
         onInput={props.onInput}
-        type="password"
+        title="Connect storage"
         value={props.value}
       />
-      <SetupAction
-        label={props.error === "saved-unchecked" ? "Check again" : "Save"}
-        loading={props.busy}
-        onClick={props.onContinue}
-      />
       {props.children}
+    </SetupShell>
+  );
+}
+
+// The server checks the key with ElevenLabs before it keeps it, so a key is
+// either saved and accepted or not saved. Only a lost reply leaves it unknown.
+const SPEECH_PAGE_ERRORS = {
+  empty: "Enter a key.",
+  rejected: "That key didn’t work. Copy it again.",
+  revoked: "ElevenLabs declined the saved key. Enter a new one.",
+  "not-saved": "Not saved. Enter the key again.",
+  unreachable: "Couldn’t reach ElevenLabs. Try again.",
+  unconfirmed: "Couldn’t confirm the key was saved. Check again.",
+} as const;
+export type SpeechPageError = keyof typeof SPEECH_PAGE_ERRORS;
+const SPEECH_FIELD_ERRORS: SpeechPageError[] = ["empty", "rejected", "revoked", "not-saved"];
+
+/** The community speech key, its own required step after storage.
+ * "unconfirmed" means the save reply was lost: Check again asks the server
+ * whether it landed. */
+export function SpeechPage(
+  props: FieldPageProps & { error?: SpeechPageError; elevenLabsUrl?: string; onBack?: () => void },
+) {
+  const fieldError = () => props.error && SPEECH_FIELD_ERRORS.includes(props.error);
+  return (
+    <SetupShell step="speech">
+      <SetupKeyForm
+        action={props.error === "unconfirmed" ? "Check again" : "Save"}
+        busy={props.busy}
+        error={fieldError() ? SPEECH_PAGE_ERRORS[props.error!] : undefined}
+        label="ElevenLabs key"
+        line="Create an API key in ElevenLabs, then copy it."
+        link={{
+          label: "Open ElevenLabs",
+          href: props.elevenLabsUrl ?? "https://elevenlabs.io/app/settings/api-keys",
+        }}
+        note={props.error && !fieldError() ? SPEECH_PAGE_ERRORS[props.error] : undefined}
+        onAction={props.onContinue}
+        onBack={props.onBack}
+        onInput={props.onInput}
+        title="Connect speech"
+        value={props.value}
+      />
     </SetupShell>
   );
 }
@@ -287,9 +299,10 @@ export interface SpeechKeySectionProps {
   onCancel?: () => void;
 }
 
-/** The community speech key, below storage on the storage step. It is not
- * needed to continue: its field has no required mark and its actions are
- * secondary to the step's Save. */
+/** The optional speech key below storage, as the installed Wizard still
+ * shows it. Superseded by SpeechPage; record
+ * pirate-web2-wizard-speech-key-required-20261207 moves the installed
+ * Wizard to that page and removes this section. */
 export function SpeechKeySection(props: SpeechKeySectionProps) {
   const fieldError = () =>
     props.error === "empty" || props.error === "declined" || props.error === "revoked"

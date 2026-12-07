@@ -200,21 +200,26 @@ export function Web2Wizard() {
     setScreen(next);
     window.scrollTo(0, 0);
   }
-  const rail: Record<Exclude<SetupStep, "approve">, Screen> = {
+  const rail: Record<Exclude<SetupStep, "speech" | "approve">, Screen> = {
     name: "name",
     addresses: "addresses",
     storage: "storage",
   };
   const nav = {
+    // No Speech step yet: the key still sits on the storage page here, and
+    // record pirate-web2-wizard-speech-key-required-20261207 adds the
+    // verified step.
+    steps: ["name", "addresses", "storage", "approve"] as SetupStep[],
     open: (step: SetupStep) => {
-      if (step === "approve") return;
+      if (step === "speech" || step === "approve") return;
       if (continuation()) {
         if (step === "storage") setStorageDetour(true);
         return;
       }
       go(rail[step]);
     },
-    canOpen: (step: SetupStep) => (continuation() ? step === "storage" : step !== "approve"),
+    canOpen: (step: SetupStep) =>
+      continuation() ? step === "storage" : step !== "speech" && step !== "approve",
   };
 
   // Domain records -------------------------------------------------------
