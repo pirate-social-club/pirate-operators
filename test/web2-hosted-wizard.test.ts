@@ -662,3 +662,71 @@ test("contract controller uses actual ERC1271 enrollment authorization without c
     await f.close();
   }
 });
+
+test("fresh Web2 setup refuses prepare without a verified active community speech key", async () => {
+  const missingVault = await hostedWizardFixture({ speech: false });
+  try {
+    assert.equal((await missingVault.state()).speechCredential, null);
+    const unavailable = await missingVault.post("prepare", missingVault.prepareInput);
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.body.code, "speech_credential_unavailable");
+    assert.equal(await missingVault.preparationCount(), 0);
+  } finally {
+    await missingVault.close();
+  }
+
+  const f = await hostedWizardFixture({ preVerifySpeech: false });
+  try {
+    assert.deepEqual((await f.state()).speechCredential, { state: "empty" });
+    const empty = await f.post("prepare", f.prepareInput);
+    assert.equal(empty.status, 409);
+    assert.equal(empty.body.code, "web2_speech_credential_required");
+    assert.equal(await f.preparationCount(), 0);
+
+    const declined = await f.send("speech-save", {
+      apiKey: "sk_declined_key",
+      requestId: "a".repeat(32),
+      baseGeneration: null,
+    });
+    assert.deepEqual(declined.speechCredential, { state: "empty" });
+    const stillRefused = await f.post("prepare", f.prepareInput);
+    assert.equal(stillRefused.status, 409);
+    assert.equal(stillRefused.body.code, "web2_speech_credential_required");
+
+    f.elevenlabs.accepted.add("sk_fixture_speech_live_1");
+    const saved = await f.send("speech-save", {
+      apiKey: "sk_fixture_speech_live_1",
+      requestId: "b".repeat(32),
+      baseGeneration: null,
+    });
+    assert.equal(saved.speechCredential?.state, "saved");
+    assert.equal(saved.speechCredential?.generation, 1);
+
+    // Revoking the saved key before prepare re-blocks preparation.
+    f.elevenlabs.accepted.delete("sk_fixture_speech_live_1");
+    const rechecked = await f.send("speech-check", {});
+    assert.equal(rechecked.speechCredential?.observation?.outcome, "declined");
+    const revoked = await f.post("prepare", f.prepareInput);
+    assert.equal(revoked.status, 409);
+    assert.equal(revoked.body.code, "web2_speech_credential_required");
+    assert.equal(await f.preparationCount(), 0);
+
+    // Replacing with a newly verified key unblocks prepare and survives restart.
+    f.elevenlabs.accepted.add("sk_fixture_speech_live_2");
+    const replaced = await f.send("speech-save", {
+      apiKey: "sk_fixture_speech_live_2",
+      requestId: "c".repeat(32),
+      baseGeneration: 1,
+    });
+    assert.equal(replaced.speechCredential?.generation, 2);
+    await f.restart();
+    const prepared = await f.prepare();
+    assert.equal(prepared.phase, "prepared");
+    assert.equal(await f.preparationCount(), 1);
+    const stateText = JSON.stringify(await f.state());
+    assert(!stateText.includes("sk_fixture_speech_live_1"));
+    assert(!stateText.includes("sk_fixture_speech_live_2"));
+  } finally {
+    await f.close();
+  }
+});

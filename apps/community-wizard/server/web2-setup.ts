@@ -472,6 +472,14 @@ export async function createWeb2Setup(
           publisher: inputAddress(body.publisher, "publisher"),
         };
         if (!journal.request) {
+          insist(input.speechCredential, "speech_credential_unavailable", 503);
+          speechCache = await speech.read();
+          insist(
+            speechCache?.state === "saved" &&
+              speechCache.observation?.outcome !== "declined",
+            "web2_speech_credential_required",
+            409,
+          );
           insist(
             input.publisherProof && serverPublisher,
             "publisher_custody_binding_unavailable",

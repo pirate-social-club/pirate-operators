@@ -4,7 +4,11 @@ import { hashJson } from "../../../packages/community/common.ts";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
-import { Web2SpeechSection } from "./web2-speech.tsx";
+import {
+  clearPendingSpeechRequest,
+  pendingSpeechRequest,
+  retainPendingSpeechRequest,
+} from "./web2-speech.tsx";
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import {
   AddDomainPage,
@@ -13,8 +17,10 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   NamePage,
+  SpeechPage,
   StoragePage,
   type DnsRecordView,
+  type SpeechPageError,
 } from "./setup/setup-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
@@ -30,7 +36,7 @@ import "./setup/setup.css";
  * once on their own. A failed step stops on "Setup stopped" with Try again,
  * which re-derives the page from a fresh snapshot. */
 
-type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "wallet";
+type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "speech" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
 type Failure =
   | {
@@ -65,6 +71,7 @@ export function Web2Wizard() {
   const [failure, setFailure] = createSignal<Failure | null>(null);
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
+  const [speechDetour, setSpeechDetour] = createSignal(false);
   const [nameDraft, setNameDraft] = createSignal("");
   const [nameError, setNameError] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
@@ -73,6 +80,9 @@ export function Web2Wizard() {
   const [token, setToken] = createSignal("");
   const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
+  const [speechKey, setSpeechKey] = createSignal("");
+  const [speechError, setSpeechError] = createSignal<SpeechPageError>();
+  const [pendingSpeech, setPendingSpeech] = createSignal(pendingSpeechRequest());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
@@ -89,6 +99,8 @@ export function Web2Wizard() {
     return outcome?.action.startsWith("storage-") ? outcome : undefined;
   };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
+  const speech = () => view()?.speechCredential;
+  const speechReady = () => speech()?.state === "saved" && speech()?.observation?.outcome !== "declined";
   const continuation = () => Boolean(view()?.selection);
   const installRunning = () => view()?.observation?.state === "running";
   const operations = (kind: "registration" | "topup") =>
@@ -186,6 +198,7 @@ export function Web2Wizard() {
     if (!v?.dns?.selection) return "name";
     if (v.dns.control !== "verified") return "records";
     if (!storageReady() || pending()) return "storage";
+    if (!speechReady() || pendingSpeech()) return "speech";
     return "wallet";
   };
   function go(next: Screen) {
@@ -194,32 +207,40 @@ export function Web2Wizard() {
     setDomainError(false);
     setDnsNotice(undefined);
     setStorageError(undefined);
+    setSpeechKey("");
+    setSpeechError(undefined);
     setConnectError(undefined);
     if (next === "add-domain") setDomainDraft(hostname());
     if (next === "name") setNameDraft(communityName());
     setScreen(next);
     window.scrollTo(0, 0);
   }
-  const rail: Record<Exclude<SetupStep, "speech" | "approve">, Screen> = {
+  const rail: Record<Exclude<SetupStep, "approve">, Screen> = {
     name: "name",
     addresses: "addresses",
     storage: "storage",
+    speech: "speech",
   };
   const nav = {
-    // No Speech step yet: the key still sits on the storage page here, and
-    // record pirate-web2-wizard-speech-key-required-20261207 adds the
-    // verified step.
-    steps: ["name", "addresses", "storage", "approve"] as SetupStep[],
     open: (step: SetupStep) => {
-      if (step === "speech" || step === "approve") return;
+      if (step === "approve") return;
       if (continuation()) {
-        if (step === "storage") setStorageDetour(true);
+        setSpeechKey("");
+        setSpeechError(undefined);
+        if (step === "storage") {
+          setSpeechDetour(false);
+          setStorageDetour(true);
+        }
+        if (step === "speech") {
+          setStorageDetour(false);
+          setSpeechDetour(true);
+        }
         return;
       }
       go(rail[step]);
     },
     canOpen: (step: SetupStep) =>
-      continuation() ? step === "storage" : step !== "speech" && step !== "approve",
+      continuation() ? step === "storage" || step === "speech" : step !== "approve",
   };
 
   // Domain records -------------------------------------------------------
@@ -270,7 +291,7 @@ export function Web2Wizard() {
   }
 
   // Media storage --------------------------------------------------------
-  const storageDone = () => (continuation() ? setStorageDetour(false) : go("wallet"));
+  const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechReady() ? "wallet" : "speech"));
   async function saveStorage() {
     setStorageError(undefined);
     const entered = token().trim();
@@ -315,12 +336,8 @@ export function Web2Wizard() {
     if (storageOutcome()?.state === "saved") storageDone();
     else setStorageError("unreachable");
   }
-  // A save lost before this page loaded is reconciled once, on arrival.
-  // Community speech key (PR #136), optional on the storage step. Its save,
-  // check and interrupted-save recovery stay in its section: a failed speech
-  // action refreshes state and returns null instead of stopping setup, so
-  // the operator can still continue with storage. An ended pairing still
-  // ends the session.
+  // Required community speech key ----------------------------------------
+  const speechDone = () => (continuation() ? setSpeechDetour(false) : go("wallet"));
   async function speechAct(
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
@@ -348,6 +365,44 @@ export function Web2Wizard() {
       setBusy(false);
     }
   }
+  async function saveSpeech() {
+    setSpeechError(undefined);
+    const entered = speechKey().trim();
+    const unconfirmedId = pendingSpeech();
+    if (unconfirmedId && !entered) {
+      const outcome = await speechAct("speech-reconcile", { requestId: unconfirmedId });
+      if (!outcome) return;
+      clearPendingSpeechRequest();
+      setPendingSpeech(null);
+      if (outcome.state === "saved") speechDone();
+      else setSpeechError("not-saved");
+      return;
+    }
+    if (!entered) {
+      if (speechReady()) return speechDone();
+      setSpeechError("empty");
+      return;
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    retainPendingSpeechRequest(requestId);
+    setPendingSpeech(requestId);
+    const baseGeneration = speech()?.state === "saved" ? (speech()?.generation ?? null) : null;
+    setSpeechKey("");
+    const outcome = await speechAct("speech-save", { apiKey: entered, requestId, baseGeneration });
+    if (!outcome) return;
+    clearPendingSpeechRequest();
+    setPendingSpeech(null);
+    if (outcome.state === "saved") speechDone();
+    else setSpeechError(outcome.state === "declined" ? "rejected" : "unreachable");
+  }
+  const speechPageError = (): SpeechPageError | undefined =>
+    !busy() && pendingSpeech() && !speechKey().trim()
+      ? "unconfirmed"
+      : speechError() ??
+        (speech()?.state === "saved" && speech()?.observation?.outcome === "declined"
+          ? "revoked"
+          : undefined);
   // Saves made on this page settle in saveStorage instead.
   const lostSave = pendingRequest();
   let lostSaveChecked = false;
@@ -629,7 +684,7 @@ export function Web2Wizard() {
   // attempt so the stage can run again.
   createEffect(
     () => {
-      if (!snapshot() || !continuation() || storageDetour() || busy() || failure()) return undefined;
+      if (!snapshot() || !continuation() || storageDetour() || speechDetour() || busy() || failure()) return undefined;
       const s = stage();
       return s.page === "wait" ? s.auto : undefined;
     },
@@ -742,14 +797,17 @@ export function Web2Wizard() {
           <Match when={media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />
           </Match>
+          <Match when={speech() === null && (!continuation() || speechDetour())}>
+            <StatusPage kind="cant-continue" />
+          </Match>
           <Match when={failure()?.kind === "stopped"}>
             <div data-reason={(failure() as { message: string }).message}>
               <StatusPage kind="stopped" onAction={tryAgain} />
             </div>
           </Match>
-          <Match when={!continuation() || storageDetour()}>
+          <Match when={!continuation() || storageDetour() || speechDetour()}>
             <Switch>
-              <Match when={storageDetour() || activeScreen() === "storage"}>
+              <Match when={storageDetour() || (!speechDetour() && activeScreen() === "storage")}>
                 <StoragePage
                   busy={busy()}
                   error={storagePageError()}
@@ -760,13 +818,25 @@ export function Web2Wizard() {
                     setStorageError(undefined);
                   }}
                   value={token()}
-                >
-                  <Web2SpeechSection
-                    view={() => view()}
-                    locked={() => busy() || Boolean(view()?.busy)}
-                    act={(action, input) => speechAct(action, input)}
-                  />
-                </StoragePage>
+                />
+              </Match>
+              <Match when={speechDetour() || activeScreen() === "speech"}>
+                <SpeechPage
+                  busy={busy()}
+                  error={speechPageError()}
+                  onBack={() => {
+                    setSpeechKey("");
+                    setSpeechError(undefined);
+                    if (speechDetour()) setSpeechDetour(false);
+                    else go("storage");
+                  }}
+                  onContinue={() => void saveSpeech()}
+                  onInput={(value) => {
+                    setSpeechKey(value);
+                    setSpeechError(undefined);
+                  }}
+                  value={speechKey()}
+                />
               </Match>
               <Match when={activeScreen() === "name"}>
                 <NamePage
@@ -819,7 +889,7 @@ export function Web2Wizard() {
                     <ConnectWalletPage
                       connecting={busy()}
                       error={connectError()}
-                      onBack={() => go("storage")}
+                      onBack={() => go("speech")}
                       onConnect={() => void connectAndPrepare()}
                     />
                   </Match>

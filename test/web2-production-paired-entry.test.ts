@@ -92,6 +92,16 @@ test("production paired setup recovers the registrar's original after a lost pre
     return Response.json({ Hash: cid });
   };
 
+  const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
+  const speechTransport = async (request: Request) => {
+    const url = new URL(request.url);
+    assert.equal(url.origin, "https://api.elevenlabs.io");
+    assert.equal(url.pathname, "/v1/user");
+    assert.equal(request.method, "GET");
+    if (request.headers.get("xi-api-key") !== speechKey)
+      return new Response("refused", { status: 401 });
+    return Response.json({ subscription: { tier: "starter" } });
+  };
   let configPath: string | undefined;
   wizard = await hostedWizardFixture({
     observeInstallationAttempts: true,
@@ -121,14 +131,16 @@ test("production paired setup recovers the registrar's original after a lost pre
             keyAgent: { socket: installed.keyAgentSocket, web2SigningDirectory: join(directory, "signing") },
             managedInputsFile: installed.installedInputsFile, managedInputsTrust: installed.trust,
             rpcTransportUrl: deployment.rpcUrl, signingOrigin: "https://signing.example", wizardDirectory: directory,
-            media: { keyRef: "community-media", keyGeneration: 1 }, dns: { serverIpv4: ipv4 },
+            media: { keyRef: "community-media", keyGeneration: 1 },
+            speech: { keyRef: "community-speech", keyGeneration: 1 },
+            dns: { serverIpv4: ipv4 },
             canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
             wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
           }), { mode: 0o600, flag: "wx" });
         }
         return createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: installed.transport, dnsResolver: resolver,
-          pinTransport, contentTransport: pinTransport,
+          pinTransport, contentTransport: pinTransport, speechTransport,
         });
       },
     },
@@ -162,6 +174,12 @@ test("production paired setup recovers the registrar's original after a lost pre
 
   const saved = await f.send("storage-save", { requestId: randomBytes(16).toString("hex"), token, baseGeneration: null });
   assert.equal(saved.mediaStorage?.state, "saved");
+  const noSpeech = await f.prepareResponse();
+  assert.equal(noSpeech.status, 409);
+  assert.equal(noSpeech.body.code, "web2_speech_credential_required");
+  assert.equal(await f.preparationCount(), 0);
+  const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: speechKey, baseGeneration: null });
+  assert.equal(savedSpeech.speechCredential?.state, "saved");
   assert(challenge.expiresAt > Date.now());
   f.dropPrepareReply();
   const lost = await f.prepare();
@@ -277,6 +295,16 @@ test("paired prepare succeeds with managed record absent and late grant transpor
   await rename(installed.installedInputsFile, heldInputs);
   let capturedFactory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
 
+  const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
+  const speechTransport = async (request: Request) => {
+    const url = new URL(request.url);
+    assert.equal(url.origin, "https://api.elevenlabs.io");
+    assert.equal(url.pathname, "/v1/user");
+    assert.equal(request.method, "GET");
+    if (request.headers.get("xi-api-key") !== speechKey)
+      return new Response("refused", { status: 401 });
+    return Response.json({ subscription: { tier: "starter" } });
+  };
   let configPath: string | undefined;
   wizard = await hostedWizardFixture({
     observeInstallationAttempts: true,
@@ -310,7 +338,9 @@ test("paired prepare succeeds with managed record absent and late grant transpor
             keyAgent: { socket: installed.keyAgentSocket, web2SigningDirectory: join(directory, "signing") },
             managedInputsFile: installed.installedInputsFile, managedInputsTrust: installed.trust,
             rpcTransportUrl: deployment.rpcUrl, signingOrigin: "https://signing.example", wizardDirectory: directory,
-            media: { keyRef: "community-media", keyGeneration: 1 }, dns: { serverIpv4: ipv4 },
+            media: { keyRef: "community-media", keyGeneration: 1 },
+            speech: { keyRef: "community-speech", keyGeneration: 1 },
+            dns: { serverIpv4: ipv4 },
             canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
             wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
           };
@@ -324,6 +354,10 @@ test("paired prepare succeeds with managed record absent and late grant transpor
         capturedFactory = await createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: countingManagedTransport, dnsResolver: resolver,
           pinTransport, contentTransport: pinTransport,
+          speechTransport: async (request: Request) =>
+            request.headers.get("xi-api-key") === "sk_fixture_speech_ok"
+              ? Response.json({ subscription: { tier: "starter" } })
+              : new Response("refused", { status: 401 }),
         }); return capturedFactory;
       },
     },
@@ -340,6 +374,8 @@ test("paired prepare succeeds with managed record absent and late grant transpor
   assert.equal((await f.send("dns-check", {})).dns?.control, "verified");
   const saved = await f.send("storage-save", { requestId: randomBytes(16).toString("hex"), token, baseGeneration: null });
   assert.equal(saved.mediaStorage?.state, "saved");
+  const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: "sk_fixture_speech_ok", baseGeneration: null });
+  assert.equal(savedSpeech.speechCredential?.state, "saved");
   const prepared = await f.prepare();
   assert.equal(prepared.phase, "prepared");
   assert.equal(await f.preparationCount(), 1);
@@ -457,6 +493,16 @@ test("production paired wizard drives consumed registration through managed atta
     return installed.transport(request);
   };
 
+  const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
+  const speechTransport = async (request: Request) => {
+    const url = new URL(request.url);
+    assert.equal(url.origin, "https://api.elevenlabs.io");
+    assert.equal(url.pathname, "/v1/user");
+    assert.equal(request.method, "GET");
+    if (request.headers.get("xi-api-key") !== speechKey)
+      return new Response("refused", { status: 401 });
+    return Response.json({ subscription: { tier: "starter" } });
+  };
   let configPath: string | undefined;
   let factory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
   const authority = {
@@ -512,7 +558,9 @@ test("production paired wizard drives consumed registration through managed atta
             keyAgent: { socket: installed.keyAgentSocket, web2SigningDirectory: signingDirectory },
             managedInputsFile: installed.installedInputsFile, managedInputsTrust: installed.trust,
             rpcTransportUrl: deployment.rpcUrl, signingOrigin: "https://signing.example", wizardDirectory: directory,
-            media: { keyRef: "community-media", keyGeneration: 1 }, dns: { serverIpv4: ipv4 },
+            media: { keyRef: "community-media", keyGeneration: 1 },
+            speech: { keyRef: "community-speech", keyGeneration: 1 },
+            dns: { serverIpv4: ipv4 },
             canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
             wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
           }), { mode: 0o600, flag: "wx" });
@@ -520,6 +568,10 @@ test("production paired wizard drives consumed registration through managed atta
         factory = await createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: countingManagedTransport, dnsResolver: resolver,
           pinTransport, contentTransport: pinTransport,
+          speechTransport: async (request: Request) =>
+            request.headers.get("xi-api-key") === "sk_fixture_speech_ok"
+              ? Response.json({ subscription: { tier: "starter" } })
+              : new Response("refused", { status: 401 }),
         });
         return factory;
       },
@@ -532,6 +584,8 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal((await f.send("dns-check", {})).dns?.control, "verified");
   const saved = await f.send("storage-save", { requestId: randomBytes(16).toString("hex"), token, baseGeneration: null });
   assert.equal(saved.mediaStorage?.state, "saved");
+  const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: "sk_fixture_speech_ok", baseGeneration: null });
+  assert.equal(savedSpeech.speechCredential?.state, "saved");
   view = await f.prepare();
   assert.equal(view.phase, "prepared");
   view = await f.send("authorize", { signature: await f.sign(view.challenge) });

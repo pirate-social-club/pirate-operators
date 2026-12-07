@@ -75,7 +75,10 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
-import type { CommunitySpeechCredential } from "../../deploy/linux/community-speech-credential.ts";
+import {
+  createCommunitySpeechCredential,
+  type CommunitySpeechCredential,
+} from "../../deploy/linux/community-speech-credential.ts";
 import {
   startManagedKeyAgent,
   createManagedKeyClient,
@@ -89,39 +92,6 @@ import {
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
-
-/** Speech vault double with the calls the Wizard makes; no key is kept. */
-function fixtureSpeechCredential(): CommunitySpeechCredential {
-  const saved = new Map<string, number>();
-  let active: { generation: number; savedAt: number } | null = null;
-  const vault = {
-    async checkAndSave(input: { requestId: string; apiKey: string; baseGeneration: number | null }) {
-      if (input.apiKey.startsWith("declined")) return { state: "declined" as const };
-      const generation = (active?.generation ?? 0) + 1;
-      active = { generation, savedAt: Date.now() };
-      saved.set(input.requestId, generation);
-      return { state: "saved" as const, generation, recovered: false };
-    },
-    async reconcile({ requestId }: { requestId: string }) {
-      const generation = saved.get(requestId);
-      return generation ? { state: "saved" as const, generation } : { state: "not-saved" as const };
-    },
-    async status() {
-      if (!active) return null;
-      const checkedAt = active.savedAt;
-      return {
-        ...active,
-        check: { responseSha256: "0".repeat(64), checkedAt },
-        observation: { outcome: "ok" as const, checkedAt },
-      };
-    },
-    async recheckActive() {
-      return active ? { state: "ok" as const } : { state: "missing" as const };
-    },
-    dispose() {},
-  };
-  return vault as unknown as CommunitySpeechCredential;
-}
 
 export async function hostedWizardFixture(
   options: {
@@ -138,10 +108,11 @@ export async function hostedWizardFixture(
     scriptedInstallation?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
-    /** An in-memory community speech key vault (PR #136's Wizard step). A key
-     * starting with "declined" is refused; any other key saves the next
-     * generation. */
+    /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
+    /** False where the test drives speech verification itself; defaults to
+     * matching preVerifyDns so enrollment tests start from the honest precondition. */
+    preVerifySpeech?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -458,7 +429,7 @@ export async function hostedWizardFixture(
     // same construction the Linux bootstrap performs. The Filebase transport
     // is the one injected boundary; the test controls token acceptance.
     async function openFixtureMedia() {
-      for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "media-cohort", "dns-journal"])
+      for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "speech-vault", "media-cohort", "dns-journal"])
         await mkdir(join(directory, name), { mode: 0o700 });
       const mediaFrame = await processIdentity(process.pid);
       assert(mediaFrame);
@@ -476,6 +447,7 @@ export async function hostedWizardFixture(
         { mode: 0o600 },
       );
       await writeFile(join(directory, "media-keys", "master"), randomBytes(32), { mode: 0o600 });
+      await writeFile(join(directory, "media-keys", "speech-master"), randomBytes(32), { mode: 0o600 });
       const mediaAuthKey = randomBytes(32);
       const mediaAgent = await startManagedKeyAgent({
         socket: join(directory, "media-agent", "key.sock"),
@@ -488,6 +460,12 @@ export async function hostedWizardFixture(
             ref: "community-media",
             generation: 1,
             path: join(directory, "media-keys", "master"),
+            bytes: 32,
+          },
+          {
+            ref: "community-speech",
+            generation: 1,
+            path: join(directory, "media-keys", "speech-master"),
             bytes: 32,
           },
         ],
@@ -529,6 +507,28 @@ export async function hostedWizardFixture(
       for (let i = 0; i < filebase.accepted.get(token)!; i++)
         pins["bafybeig" + String(i).padStart(40, "0")] = { Type: "recursive" };
       return new Response(JSON.stringify({ Keys: pins }), { status: 200 });
+    };
+    const elevenlabs = {
+      accepted: new Set<string>(["sk_fixture_speech_preverified"]),
+      unavailable: false,
+      calls: [] as Array<{ method: string; path: string; apiKey: string | null }>,
+    };
+    const elevenlabsTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      const apiKey = request.headers.get("xi-api-key");
+      elevenlabs.calls.push({
+        method: request.method,
+        path: url.pathname + url.search,
+        apiKey,
+      });
+      if (elevenlabs.unavailable)
+        return new Response("unavailable", { status: 503 });
+      if (!apiKey || !elevenlabs.accepted.has(apiKey))
+        return new Response("refused", { status: 401 });
+      return new Response(JSON.stringify({ subscription: { tier: "starter" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
     };
     // The community identity the fixture proves through real DNS verification:
     // preparation derives name and origin from that proof, so these exist only
@@ -655,7 +655,7 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
-      speechCredential: options.speech ? fixtureSpeechCredential() : undefined,
+      speechCredential: undefined as CommunitySpeechCredential | undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
@@ -699,6 +699,7 @@ export async function hostedWizardFixture(
       await save();
     }
     let dnsVerified = false;
+    let speechVerified = false;
     const dnsAnswers = {
       txt: new Map<string, string[]>(),
       a: new Map<string, string[]>(),
@@ -762,6 +763,19 @@ export async function hostedWizardFixture(
           installationId: hostInstallationId,
           send: filebaseTransport,
         });
+        inputs.speechCredential?.dispose();
+        inputs.speechCredential =
+          options.speech === false
+            ? undefined
+            : await createCommunitySpeechCredential({
+                directory: join(directory, "speech-vault"),
+                lease: fixtureMedia.mediaLease,
+                channel: fixtureMedia.mediaChannel,
+                keyRef: "community-speech",
+                keyGeneration: 1,
+                installationId: hostInstallationId,
+                send: elevenlabsTransport,
+              });
         inputs.dns = await createWeb2DnsSetup({
           directory: join(directory, "dns-journal"),
           resolver: dnsResolver,
@@ -833,6 +847,41 @@ export async function hostedWizardFixture(
         if (checked.view.dns.control !== "verified")
           throw Error("fixture dns verification did not verify");
         dnsVerified = true;
+      }
+      const shouldPreVerifySpeech =
+        options.preVerifySpeech ?? options.preVerifyDns !== false;
+      if (
+        !options.productionEntry &&
+        options.speech !== false &&
+        shouldPreVerifySpeech &&
+        !speechVerified
+      ) {
+        const stateResponse = await fetch(origin + "/api/web2/state", {
+          headers: { cookie: sessionCookie },
+        });
+        const stateBody = (await stateResponse.json()) as { csrf: string };
+        const response = await fetch(origin + "/api/web2/speech-save", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            origin,
+            "x-wizard-token": stateBody.csrf,
+          },
+          body: JSON.stringify({
+            apiKey: "sk_fixture_speech_preverified",
+            requestId: "1".repeat(32),
+            baseGeneration: null,
+          }),
+        });
+        if (response.status !== 200)
+          throw Error("fixture speech-save failed: " + response.status);
+        const saved = (await response.json()) as {
+          view: { speechCredential?: { state?: string } };
+        };
+        if (saved.view.speechCredential?.state !== "saved")
+          throw Error("fixture speech verification did not save");
+        speechVerified = true;
       }
       await recordNative("running");
     };
@@ -1106,9 +1155,11 @@ export async function hostedWizardFixture(
         return artifactPath;
       },
       filebase,
+      elevenlabs,
       async close() {
         for (const release of statusReleases) release();
         inputs.mediaStorage?.dispose();
+        inputs.speechCredential?.dispose();
         const results = await Promise.allSettled([
           stopServer(),
           mf.dispose(),
