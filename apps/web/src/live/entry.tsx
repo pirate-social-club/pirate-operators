@@ -2059,6 +2059,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               <LazyDanceHomeRoute
                 communityId={boot()?.communityId ?? ""}
                 posts={feed()?.posts ?? []}
+                catalogPending={bootPending()}
                 csrf={() => session()?.csrf ?? ""}
                 onOpenSong={(href) => navigateInApp(href)}
                 onBrowseSongs={() => navigateInApp("/#/")}

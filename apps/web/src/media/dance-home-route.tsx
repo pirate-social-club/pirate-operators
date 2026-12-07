@@ -8,9 +8,16 @@ import {
   type DanceHomeSongIdentity,
 } from "./dance-home-song-resolution.ts";
 
+interface IdentityLoadState {
+  readonly communityId: string;
+  readonly pending: boolean;
+  readonly value: DanceHomeSongIdentity | null;
+}
+
 export function DanceHomeRoute(props: {
   communityId: string;
   posts: readonly DanceHomePublicSong[];
+  catalogPending?: boolean;
   csrf: () => string;
   onOpenSong: (href: string) => void;
   onBrowseSongs: () => void;
@@ -19,13 +26,17 @@ export function DanceHomeRoute(props: {
 }) {
   const transport = () => props.transport ?? fetch;
   const client = createMemo(() => mediaClient(props.csrf, transport()));
-  const [identity, setIdentity] = createSignal<DanceHomeSongIdentity | null>(
+  const [identityState, setIdentityState] = createSignal<IdentityLoadState>(
+    { communityId: "", pending: false, value: null },
+    { ownedWrite: true },
+  );
+  const [pendingSongKey, setPendingSongKey] = createSignal<string | null>(
     null,
+    { ownedWrite: true },
   );
   let generation = 0;
   let disposed = false;
-  let identityPromise: Promise<DanceHomeSongIdentity | null> =
-    Promise.resolve(null);
+  let lastNonEmptyCommunityId = "";
 
   onCleanup(() => {
     disposed = true;
@@ -36,43 +47,88 @@ export function DanceHomeRoute(props: {
     () => ({ communityId: props.communityId, fetchImpl: transport() }),
     ({ communityId, fetchImpl }) => {
       const current = ++generation;
-      setIdentity(null);
+      if (
+        lastNonEmptyCommunityId &&
+        communityId &&
+        communityId !== lastNonEmptyCommunityId
+      ) {
+        // Community switched: never replay a tap captured under the previous community.
+        setPendingSongKey(null);
+      }
+      if (communityId) lastNonEmptyCommunityId = communityId;
       if (!communityId) {
-        identityPromise = Promise.resolve(null);
+        setIdentityState({ communityId: "", pending: false, value: null });
         return;
       }
-      const pending = fetchCommunitySongIdentity(communityId, fetchImpl);
-      identityPromise = pending;
-      void pending.then((resolved) => {
-        if (!disposed && current === generation) setIdentity(resolved);
-      });
+      setIdentityState({ communityId, pending: true, value: null });
+      void fetchCommunitySongIdentity(communityId, fetchImpl).then(
+        (resolved) => {
+          if (!disposed && current === generation) {
+            setIdentityState({
+              communityId,
+              pending: false,
+              value: resolved,
+            });
+          }
+        },
+      );
+    },
+  );
+
+  const resolutionPending = () => {
+    if (props.catalogPending) return true;
+    if (!props.communityId) return false;
+    const state = identityState();
+    return state.communityId !== props.communityId || state.pending;
+  };
+
+  const resolveAndOpen = (
+    songKey: string,
+    communityId: string,
+    posts: readonly DanceHomePublicSong[],
+    state: IdentityLoadState,
+  ) => {
+    const activeIdentity =
+      communityId && state.communityId === communityId ? state.value : null;
+    const postId = resolveDanceHomeSongPostId(songKey, posts, activeIdentity);
+    props.onOpenSong(postId ? `#song-${postId}` : "/#/songs");
+  };
+
+  createEffect(
+    () => ({
+      songKey: pendingSongKey(),
+      pending: resolutionPending(),
+      state: identityState(),
+      posts: props.posts,
+      communityId: props.communityId,
+    }),
+    ({ songKey, pending, state, posts, communityId }) => {
+      if (!songKey || pending || disposed) return;
+      setPendingSongKey(null);
+      resolveAndOpen(songKey, communityId, posts, state);
     },
   );
 
   const handleSong = (songKey: string) => {
-    const current = generation;
-    const navigateFor = (resolvedIdentity: DanceHomeSongIdentity | null) => {
-      if (disposed || current !== generation) return;
-      const postId = resolveDanceHomeSongPostId(
-        songKey,
-        props.posts,
-        resolvedIdentity,
-      );
-      props.onOpenSong(postId ? `#song-${postId}` : "/#/songs");
-    };
-    const known = identity();
-    if (known) {
-      navigateFor(known);
+    if (disposed) return;
+    if (resolutionPending()) {
+      setPendingSongKey(songKey);
       return;
     }
-    void identityPromise.then(navigateFor);
+    setPendingSongKey(null);
+    resolveAndOpen(songKey, props.communityId, props.posts, identityState());
+  };
+
+  const handleBrowseSongs = () => {
+    setPendingSongKey(null);
+    props.onBrowseSongs();
   };
 
   return (
     <MediaFeed
       client={client()}
       onSong={handleSong}
-      onBrowseSongs={props.onBrowseSongs}
+      onBrowseSongs={handleBrowseSongs}
       showUnsupportedLabels={props.showUnsupportedLabels ?? true}
       moreBelowHeader={false}
     />
