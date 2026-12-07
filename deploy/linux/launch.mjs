@@ -13,7 +13,7 @@ const manifest = JSON.parse(await regular(release + '/release-manifest.json'));
 assert.equal(manifest.schema, 'pirate.linux-release/1'); assert.equal(manifest.identity.qualificationOnly, true);
 assert.equal(sha(JSON.stringify(manifest.identity)), manifest.releaseId);
 assert.deepEqual(Object.keys(manifest.identity.selectors).sort(),
-  ['rewards', 'ownerPublishing', 'v4', 'rewardClosure', 'media', 'dance'].sort());
+  ['rewards', 'ownerPublishing', 'v4', 'rewardClosure', 'media', 'dance', 'liveSwarm'].sort());
 assert(Object.values(manifest.identity.selectors).every((v) => v === false), 'Unsupported feature composition');
 assert.equal(manifest.identity.entrypoint, 'services/linux-community.ts');
 async function tree(path, prefix = '') {

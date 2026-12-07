@@ -1,0 +1,2455 @@
+// Authenticated owner authority and anonymous public readback for the local
+// live service. D1, R2, cookies, CSRF and owner-message cryptography are real;
+// funding progression and media publication remain local fixtures.
+import test from "node:test";
+import http from "node:http";
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { privateKeyToAccount } from "viem/accounts";
+import { keccak256, type Hex } from "viem";
+import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
+import { CommunityError, hashJson } from "../packages/community/common.ts";
+import { validateConfig } from "../packages/community/config-manifest.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
+import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import { firstSong } from "../services/first-song-profile.ts";
+import {
+  configuredSwarmLiveTransport,
+  createSwarmLiveTransport,
+  inspectLiveConfiguration,
+  swarmConfiguration,
+} from "../services/community-live-swarm.ts";
+import { communityRuntime } from "./community-runtime.ts";
+import {
+  configuration as baselineConfiguration,
+  publisher,
+} from "./fixtures/release-admission.ts";
+import { ownerController } from "./fixtures/owner-song-job.ts";
+import { releasePostsFixture } from "./fixtures/release-posts.ts";
+
+const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
+
+test("live publication requires the designated host wallet and the post URL reads live then replay anonymously", async () => {
+  const community = await communityRuntime();
+  try {
+    const configuration = validateConfig({
+      ...baselineConfiguration,
+      controller: ownerController.address.toLowerCase(),
+      policies: {
+        ...baselineConfiguration.policies,
+        admission: {
+          version: UNREGISTERED_OWNER_POLICY_VERSION,
+          sha256: UNREGISTERED_OWNER_POLICY_HASH,
+        },
+      },
+    });
+    const context = {
+      communityId: configuration.communityId,
+      origin: configuration.app.origin,
+    };
+    const now = Math.floor(Date.now() / 1000);
+    const authorizationBody = {
+      schema: "pirate.owner-publishing-authorization/1",
+      communityId: configuration.communityId,
+      ownerWallet: publisher.address.toLowerCase(),
+      policy: configuration.policies.admission,
+      validFrom: now - 60,
+      expiresAt: now + 3600,
+    };
+    const ownerAuthorization = {
+      authorization: authorizationBody,
+      signature: await ownerController.signMessage({
+        message: { raw: hashJson(authorizationBody) as `0x${string}` },
+      }),
+    };
+    const signIn = async (account: typeof publisher) => {
+      const challenge = await loginChallenge(
+          community.db,
+          context,
+          account.address,
+        ),
+        login = await loginVerify(
+          community.db,
+          context,
+          challenge.id,
+          await account.signMessage({ message: challenge.message }),
+          verifyLoginOffline,
+        );
+      return {
+        cookie: login.cookie.split(";")[0]!,
+        "x-csrf-token": login.csrf,
+        origin: context.origin,
+      };
+    };
+    const ownerHeaders = await signIn(publisher),
+      learnerHeaders = await signIn(learner);
+    const authority = async () => ({
+      config: configuration,
+      ports: { ownerAuthorization, allowLocalDiskFixture: true },
+    });
+    let hostWallet: string | undefined = publisher.address;
+    const call = async (
+      path: string,
+      method = "GET",
+      body?: BodyInit,
+      headers: Record<string, string> = {},
+    ) => {
+      try {
+        return await communityLiveApi(
+          new Request(context.origin + path, { method, headers, body }),
+          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: hostWallet },
+          context,
+          (value, status = 200) => Response.json(value, { status }),
+          authority,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError)
+          return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    };
+    const createBody = JSON.stringify({
+      requestId: "fixture-live-create-1",
+      title: "Owner authority live",
+    });
+    const jsonHeaders = (headers: Record<string, string>) => ({
+      ...headers,
+      "content-type": "application/json",
+    });
+    const anonymous = await call("/api/live/setup", "POST", createBody, { origin: context.origin });
+    assert.equal(anonymous!.status, 401);
+    const learnerResponse = await call(
+      "/api/live/setup",
+      "POST",
+      createBody,
+      jsonHeaders(learnerHeaders),
+    );
+    assert.equal(learnerResponse!.status, 403);
+    assert.deepEqual(await learnerResponse!.json(), { error: "live_host_only" });
+    // With no designated host, Live is off for everyone, the owner included.
+    hostWallet = undefined;
+    const unconfigured = await call("/api/live/setup", "POST", createBody, jsonHeaders(ownerHeaders));
+    assert.equal(unconfigured!.status, 403);
+    assert.deepEqual(await unconfigured!.json(), { error: "live_unavailable" });
+    // The host is the designated wallet, not the community owner's role.
+    hostWallet = learner.address.toUpperCase().replace("0X", "0x");
+    const ownerNotHost = await call("/api/live/setup", "POST", createBody, jsonHeaders(ownerHeaders));
+    assert.equal(ownerNotHost!.status, 403);
+    assert.deepEqual(await ownerNotHost!.json(), { error: "live_host_only" });
+    hostWallet = publisher.address;
+    const created = await call(
+      "/api/live/setup",
+      "POST",
+      createBody,
+      jsonHeaders(ownerHeaders),
+    );
+    assert.equal(created!.status, 201);
+    const createdBody = await created!.json() as { setup: Record<string, unknown> & { id: string } };
+    // Pirate pays for storage: the setup carries no payment state and is ready at once.
+    assert.deepEqual(Object.keys(createdBody.setup).sort(),
+      ["accountId", "communityId", "createdAtMs", "id", "replayHours", "schema", "title", "updatedAtMs"]);
+
+    const started = await call(
+      `/api/live/setup/${createdBody.setup.id}/go-live`,
+      "POST",
+      undefined,
+      ownerHeaders,
+    );
+    assert.equal(started!.status, 201);
+    const startedBody = await started!.json() as {
+      broadcast: { id: string; postId: string; state: string };
+    };
+    assert.equal(startedBody.broadcast.state, "live");
+    const upload = async (path: string, text: string) => {
+      const bytes = new TextEncoder().encode(text);
+      const response = await call(
+        `/api/live/broadcast/${startedBody.broadcast.id}/file/${path}`,
+        "PUT",
+        bytes,
+        {
+          ...ownerHeaders,
+          "content-type": "application/octet-stream",
+          "content-length": String(bytes.byteLength),
+        },
+      );
+      assert.equal(response!.status, 201);
+    };
+    await upload("init.m4s", "fixture-init");
+    assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
+    await upload("segment-1.m4s", "fixture-cmaf-segment");
+    assert.equal((await call(`/api/public/live/${startedBody.broadcast.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(community.db, community.media, configuration.communityId), []);
+    await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    const publicLive = await call(`/api/public/live/${startedBody.broadcast.postId}`);
+    assert.equal(publicLive!.status, 200);
+    assert.equal(
+      (await publicLive!.json() as { broadcast: { state: string } }).broadcast.state,
+      "live",
+    );
+    const retriedStart = await call(
+      `/api/live/setup/${createdBody.setup.id}/go-live`,
+      "POST",
+      undefined,
+      ownerHeaders,
+    );
+    assert.equal(retriedStart!.status, 200);
+    const retriedBody = await retriedStart!.json() as { broadcast: { id: string; postId: string } };
+    assert.equal(retriedBody.broadcast.id, startedBody.broadcast.id);
+    assert.equal(retriedBody.broadcast.postId, startedBody.broadcast.postId);
+    assert.equal((await liveFeedPosts(community.db, community.media, configuration.communityId)).length, 1);
+    const publicMedia = await call(
+      `/api/public/live/${startedBody.broadcast.postId}/segment-1.m4s`,
+    );
+    assert.equal(publicMedia!.status, 200);
+    assert.equal(await publicMedia!.text(), "fixture-cmaf-segment");
+    const ended = await call(
+      `/api/live/broadcast/${startedBody.broadcast.id}/end`,
+      "POST",
+      "{}",
+      jsonHeaders(ownerHeaders),
+    );
+    assert.equal(ended!.status, 200);
+    assert.equal(
+      (await ended!.json() as { broadcast: { state: string } }).broadcast.state,
+      "ended",
+    );
+    const replay = await call(`/api/public/live/${startedBody.broadcast.postId}`);
+    assert.equal(replay!.status, 200);
+    assert.equal(
+      (await replay!.json() as { broadcast: { state: string } }).broadcast.state,
+      "ended",
+    );
+
+    const failedCreate = await call(
+      "/api/live/setup",
+      "POST",
+      JSON.stringify({ requestId: "fixture-live-create-unplayable", title: "Unplayable live" }),
+      jsonHeaders(ownerHeaders),
+    );
+    assert.equal(failedCreate!.status, 201);
+    const failedSetup = (await failedCreate!.json() as { setup: { id: string } }).setup;
+    const failedStart = await call(`/api/live/setup/${failedSetup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(failedStart!.status, 201);
+    const failedBroadcast = (await failedStart!.json() as { broadcast: { id: string; postId: string } }).broadcast;
+    const failedInit = new TextEncoder().encode("init-only");
+    const failedUpload = await call(
+      `/api/live/broadcast/${failedBroadcast.id}/file/init.m4s`,
+      "PUT",
+      failedInit,
+      { ...ownerHeaders, "content-type": "application/octet-stream", "content-length": String(failedInit.byteLength) },
+    );
+    assert.equal(failedUpload!.status, 201);
+    const failedEnd = await call(`/api/live/broadcast/${failedBroadcast.id}/end`, "POST", "{}", jsonHeaders(ownerHeaders));
+    assert.equal(failedEnd!.status, 200);
+    assert.equal((await call(`/api/public/live/${failedBroadcast.postId}`))!.status, 404);
+    const visiblePosts = await liveFeedPosts(community.db, community.media, configuration.communityId);
+    assert.equal(visiblePosts.length, 1);
+    assert.equal(visiblePosts[0]!.postId, startedBody.broadcast.postId);
+    const artifact = {
+      schema: "pirate.live-admission-integration/1",
+      admittedPostId: startedBody.broadcast.postId,
+      retriedSameBroadcast: retriedBody.broadcast.id === startedBody.broadcast.id,
+      retriedSamePost: retriedBody.broadcast.postId === startedBody.broadcast.postId,
+      visiblePostIds: visiblePosts.map((row) => row.postId),
+      unplayablePostId: failedBroadcast.postId,
+      unplayablePublicStatus: 404,
+    };
+    await mkdir(".local/live-broadcast-product-20261128", { recursive: true });
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-admission-integration.json",
+      JSON.stringify(artifact, null, 2),
+    );
+  } finally {
+    await community.dispose();
+  }
+});
+
+test("Swarm transport publishes ordered immutable media and serves the feed playlist through the same post", async () => {
+  const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(), feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [];
+  const bee = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => {
+      const url = new URL(request.url ?? "/", "http://bee.fixture"), body = Buffer.concat(chunks);
+      requests.push(`${request.method} ${url.pathname}`);
+      if (request.method === "POST" && url.pathname === "/bzz") {
+        const reference = createHash("sha256").update(body).digest("hex");
+        uploads.set(reference, body);
+        response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
+        const data = uploads.get(url.pathname.split("/")[2]!);
+        response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+        return;
+      }
+      if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
+        const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
+          signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
+        const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
+        feeds.set(owner, { payload: body.subarray(8), index });
+        if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
+          const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
+          socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
+        }
+        response.writeHead(201, { "content-type": "application/json" })
+          .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
+        const data = socChunks.get(url.pathname.split("/")[2]!);
+        response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+        return;
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+        const feed = feeds.get(url.pathname.split("/")[2]!);
+        if (!feed) {
+          response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
+          return;
+        }
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
+          "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
+        }).end(feed.payload);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+  });
+  await new Promise<void>((resolve) => bee.listen(0, "127.0.0.1", resolve));
+  const community = await communityRuntime();
+  try {
+    const configuration = validateConfig({
+      ...baselineConfiguration,
+      controller: ownerController.address.toLowerCase(),
+      policies: {
+        ...baselineConfiguration.policies,
+        admission: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+      },
+    });
+    const context = { communityId: configuration.communityId, origin: configuration.app.origin };
+    const now = Math.floor(Date.now() / 1000), authorizationBody = {
+      schema: "pirate.owner-publishing-authorization/1",
+      communityId: configuration.communityId,
+      ownerWallet: publisher.address.toLowerCase(),
+      policy: configuration.policies.admission,
+      validFrom: now - 60,
+      expiresAt: now + 3600,
+    };
+    const ownerAuthorization = {
+      authorization: authorizationBody,
+      signature: await ownerController.signMessage({ message: { raw: hashJson(authorizationBody) as `0x${string}` } }),
+    };
+    const challenge = await loginChallenge(community.db, context, publisher.address);
+    const login = await loginVerify(
+      community.db, context, challenge.id,
+      await publisher.signMessage({ message: challenge.message }), verifyLoginOffline,
+    );
+    const ownerHeaders = {
+      cookie: login.cookie.split(";")[0]!,
+      "x-csrf-token": login.csrf,
+      origin: context.origin,
+    };
+    const swarmEnv = {
+      LIVE_HOST_WALLET: publisher.address,
+      LIVE_SWARM_NODE_URL: `http://127.0.0.1:${(bee.address() as { port: number }).port}`,
+      LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+      LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+      LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+    };
+    const swarm = swarmConfiguration(swarmEnv)!;
+    const liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
+    const authority = async () => ({ config: configuration, ports: { ownerAuthorization, liveTransport } });
+    const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
+      try {
+        return await communityLiveApi(
+          new Request(context.origin + path, { method, headers, body }),
+          { DB: community.db, MEDIA: community.media, ...swarmEnv }, context,
+          (value, status = 200) => Response.json(value, { status }), authority,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError) return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    };
+    const jsonHeaders = { ...ownerHeaders, "content-type": "application/json" };
+    const created = await call("/api/live/setup", "POST", JSON.stringify({ requestId: "fixture-live-swarm-1", title: "Swarm ordered live" }), jsonHeaders);
+    assert.equal(created!.status, 201);
+    const setup = (await created!.json() as { setup: { id: string } }).setup;
+    const started = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(started!.status, 201);
+    const broadcast = (await started!.json() as { broadcast: { id: string; postId: string } }).broadcast;
+    const upload = async (path: string, body: string) => {
+      const bytes = new TextEncoder().encode(body);
+      const response = await call(`/api/live/broadcast/${broadcast.id}/file/${path}`, "PUT", bytes, {
+        ...ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+      });
+      assert.equal(response!.status, 201);
+    };
+    assert.equal((await call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await upload("init.m4s", "fixture-init");
+    await upload("segment-1.m4s", "fixture-segment");
+    assert.equal((await call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    let admitted = false;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await call(`/api/live/broadcast/${broadcast.id}`, "GET", undefined, ownerHeaders);
+      admitted = (await call(`/api/public/live/${broadcast.postId}`))!.status === 200;
+      if (admitted) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(admitted, true, "first confirmed playable playlist must admit the post");
+    await upload("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    const retried = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(retried!.status, 200);
+    const retriedBody = await retried!.json() as { broadcast: { id: string; postId: string } };
+    assert.equal(retriedBody.broadcast.id, broadcast.id);
+    assert.equal(retriedBody.broadcast.postId, broadcast.postId);
+    const ended = await call(`/api/live/broadcast/${broadcast.id}/end`, "POST", "{}", jsonHeaders);
+    assert.equal(ended!.status, 200);
+    const endedBody = await ended!.json() as { broadcast: { publication?: Record<string, number | string> } };
+    assert.equal(endedBody.broadcast.publication?.mode, "swarm");
+    assert.equal(endedBody.broadcast.publication?.confirmedFiles, 2);
+    assert.equal(endedBody.broadcast.publication?.confirmedPlaylistUpdates, 2);
+    assert.equal(endedBody.broadcast.publication?.failedFiles, 0);
+    const playlistResponse = await call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlistResponse!.status, 200);
+    const playlist = await playlistResponse!.text();
+    assert.match(playlist, /#EXT-X-MAP:URI="https:\/\/gateway\.fixture\/bzz\/[0-9a-f]{64}\/"/);
+    assert.match(playlist, /\nhttps:\/\/gateway\.fixture\/bzz\/[0-9a-f]{64}\/\n/);
+    assert.ok(!playlist.includes("\nsegment-1.m4s"));
+    const mediaResponse = await call(`/api/public/live/${broadcast.postId}/segment-1.m4s`);
+    assert.equal(mediaResponse!.status, 200);
+    assert.equal(await mediaResponse!.text(), "fixture-segment");
+    const firstFeedWrite = requests.findIndex((row) => row.startsWith("POST /soc/"));
+    const mediaWrites = requests.map((row, index) => ({ row, index })).filter(({ row }) => row === "POST /bzz").map(({ index }) => index);
+    assert.equal(mediaWrites.length, 2);
+    assert.ok(firstFeedWrite > Math.max(...mediaWrites), "feed update must wait for prior segment uploads");
+    const artifact = {
+      schema: "pirate.live-swarm-transport-integration/1",
+      playlist,
+      publication: endedBody.broadcast.publication,
+      requests,
+    };
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/swarm-transport-integration.json`, JSON.stringify(artifact, null, 2));
+  } finally {
+    await community.dispose();
+    bee.closeAllConnections();
+    await new Promise<void>((resolve) => bee.close(() => resolve()));
+  }
+});
+
+interface SwarmFixtureControls {
+  readonly port: number;
+  readonly requests: string[];
+  readonly requestEvents: Array<Record<string, unknown>>;
+  readonly feeds: Map<string, { payload: Buffer; index: number }>;
+  setFailSoc(value: boolean): void;
+  holdSoc(value: boolean): void;
+  releaseHeldSoc(): void;
+  holdBzz(value: boolean): void;
+  releaseBzz(count: number): void;
+  loseBzzAck(name: string): void;
+  dropHeldSoc(): void;
+  acceptHeldSocAndLoseAck(): void;
+  close(): Promise<void>;
+}
+async function startSwarmFixture(): Promise<SwarmFixtureControls> {
+  const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
+    feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
+    requestEvents: Array<Record<string, unknown>> = [];
+  let failSoc = false, holdSoc = false, holdBzzUploads = false, loseAcceptedSoc = false;
+  const held: Array<() => void> = [], heldBzz: Array<() => void> = [], lostBzzNames = new Set<string>();
+  const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
+    const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
+      signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
+    const prior = feeds.get(owner), index = prior ? prior.index + 1 : 0;
+    feeds.set(owner, { payload: body.subarray(8), index });
+    if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
+      const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
+      socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
+    }
+    return () => {
+      requestEvents.push({
+        type: "acknowledgement", atMs: Date.now(), method: "POST", path: url.pathname,
+        bytes: body.byteLength, feedIndex: index,
+      });
+      response.writeHead(201, { "content-type": "application/json" })
+        .end(JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }));
+    };
+  };
+  const bee = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => {
+      void (async () => {
+        const url = new URL(request.url ?? "/", "http://bee.fixture"), body = Buffer.concat(chunks);
+        requests.push(`${request.method} ${url.pathname}`);
+        requestEvents.push({
+          type: "request", atMs: Date.now(), method: request.method, path: url.pathname,
+          name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
+        });
+        if (request.method === "POST" && url.pathname === "/bzz") {
+          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push(resolve));
+          const reference = createHash("sha256").update(body).digest("hex");
+          uploads.set(reference, body);
+          requestEvents.push({
+            type: "acknowledgement", atMs: Date.now(), method: request.method, path: url.pathname,
+            name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength, reference,
+          });
+          const lose = lostBzzNames.delete(url.searchParams.get("name") ?? "");
+          if (lose) response.destroy();
+          else response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+          return;
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
+          const reference = url.pathname.split("/")[2]!, data = uploads.get(reference);
+          requestEvents.push({
+            type: "public-fetch", atMs: Date.now(), method: request.method, path: url.pathname,
+            reference, status: data ? 200 : 404, bytes: data?.byteLength ?? 0,
+          });
+          response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+          return;
+        }
+        if (request.method === "POST" && url.pathname.startsWith("/soc/")) {
+          if (holdSoc) await new Promise<void>((resolve) => held.push(resolve));
+          if (failSoc) {
+            response.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message: "fixture SOC failure", code: 500 }));
+            return;
+          }
+          const send = writeSoc(url, body, response), lose = loseAcceptedSoc;
+          loseAcceptedSoc = false;
+          if (lose) response.destroy();
+          else send();
+          return;
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
+          const data = socChunks.get(url.pathname.split("/")[2]!);
+          response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+          return;
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+          const feed = feeds.get(url.pathname.split("/")[2]!);
+          if (!feed) {
+            response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
+            return;
+          }
+          response.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
+            "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
+          }).end(feed.payload);
+          return;
+        }
+        response.writeHead(404).end();
+      })().catch(() => {
+        if (!response.writableEnded) response.writeHead(500).end();
+      });
+    });
+  });
+  await new Promise<void>((resolve) => bee.listen(0, "127.0.0.1", resolve));
+  return {
+    port: (bee.address() as { port: number }).port,
+    requests,
+    requestEvents,
+    feeds,
+    setFailSoc(value) { failSoc = value; },
+    holdSoc(value) { holdSoc = value; },
+    releaseHeldSoc() {
+      holdSoc = false;
+      while (held.length) held.shift()!();
+    },
+    holdBzz(value) {
+      holdBzzUploads = value;
+      if (!value) while (heldBzz.length) heldBzz.shift()!();
+    },
+    releaseBzz(count) {
+      for (let index = 0; index < count && heldBzz.length; index++) heldBzz.shift()!();
+    },
+    loseBzzAck(name: string) { lostBzzNames.add(name); },
+    dropHeldSoc() {
+      failSoc = true;
+      holdSoc = false;
+      while (held.length) held.shift()!();
+    },
+    acceptHeldSocAndLoseAck() {
+      loseAcceptedSoc = true;
+      holdSoc = false;
+      while (held.length) held.shift()!();
+    },
+    async close() {
+      holdSoc = false;
+      holdBzzUploads = false;
+      while (held.length) held.shift()!();
+      while (heldBzz.length) heldBzz.shift()!();
+      bee.closeAllConnections();
+      await new Promise<void>((resolve) => bee.close(() => resolve()));
+    },
+  };
+}
+async function waitFor(condition: () => boolean | Promise<boolean>, message: string) {
+  const deadline = Date.now() + 5_000;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+async function swarmServiceHarness(fixture: SwarmFixtureControls) {
+  const community = await communityRuntime();
+  const configuration = validateConfig({
+    ...baselineConfiguration,
+    controller: ownerController.address.toLowerCase(),
+    policies: {
+      ...baselineConfiguration.policies,
+      admission: { version: UNREGISTERED_OWNER_POLICY_VERSION, sha256: UNREGISTERED_OWNER_POLICY_HASH },
+    },
+  });
+  const context = { communityId: configuration.communityId, origin: configuration.app.origin };
+  const now = Math.floor(Date.now() / 1000), authorizationBody = {
+    schema: "pirate.owner-publishing-authorization/1",
+    communityId: configuration.communityId,
+    ownerWallet: publisher.address.toLowerCase(),
+    policy: configuration.policies.admission,
+    validFrom: now - 60,
+    expiresAt: now + 3600,
+  };
+  const ownerAuthorization = {
+    authorization: authorizationBody,
+    signature: await ownerController.signMessage({ message: { raw: hashJson(authorizationBody) as `0x${string}` } }),
+  };
+  const challenge = await loginChallenge(community.db, context, publisher.address);
+  const login = await loginVerify(
+    community.db, context, challenge.id,
+    await publisher.signMessage({ message: challenge.message }), verifyLoginOffline,
+  );
+  const ownerHeaders = {
+    cookie: login.cookie.split(";")[0]!,
+    "x-csrf-token": login.csrf,
+    origin: context.origin,
+  };
+  const swarmEnv = {
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  };
+  const swarm = swarmConfiguration(swarmEnv)!;
+  let liveTransport = createSwarmLiveTransport(community.db, community.media, swarm), transportEnabled = true, allowLocalDiskFixture = false;
+  const authority = async () => ({
+    config: configuration,
+    ports: {
+      ownerAuthorization,
+      liveTransport: transportEnabled ? liveTransport : undefined,
+      ...(allowLocalDiskFixture ? { allowLocalDiskFixture: true } : {}),
+    },
+  });
+  const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
+    try {
+      return await communityLiveApi(
+        new Request(context.origin + path, { method, headers, body }),
+        { DB: community.db, MEDIA: community.media, ...swarmEnv }, context,
+        (value, status = 200) => Response.json(value, { status }), authority,
+      );
+    } catch (error) {
+      if (error instanceof CommunityError) return Response.json({ error: error.code }, { status: error.status });
+      throw error;
+    }
+  };
+  const createSetup = async (requestId: string) => {
+    const jsonHeaders = { ...ownerHeaders, "content-type": "application/json" };
+    const created = await call("/api/live/setup", "POST", JSON.stringify({ requestId, title: "Swarm recovery live" }), jsonHeaders);
+    assert.equal(created!.status, 201);
+    const setup = (await created!.json() as { setup: { id: string } }).setup;
+    return setup;
+  };
+  const startBroadcast = async (requestId: string) => {
+    const setup = await createSetup(requestId);
+    const started = await call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, ownerHeaders);
+    assert.equal(started!.status, 201);
+    return (await started!.json() as { broadcast: { id: string; postId: string } }).broadcast;
+  };
+  const upload = async (broadcast: { id: string }, path: string, body: string, captureCompletedAtMs?: number) => {
+    const bytes = new TextEncoder().encode(body);
+    const response = await call(`/api/live/broadcast/${broadcast.id}/file/${path}`, "PUT", bytes, {
+      ...ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+      ...(captureCompletedAtMs ? { "x-live-capture-completed-at-ms": String(captureCompletedAtMs) } : {}),
+    });
+    assert.equal(response!.status, 201);
+  };
+  const end = async (broadcast: { id: string }) => call(
+    `/api/live/broadcast/${broadcast.id}/end`, "POST", "{}",
+    { ...ownerHeaders, "content-type": "application/json" },
+  );
+  return {
+    community, configuration, swarm, call, createSetup, startBroadcast, upload, end, ownerHeaders,
+    replaceTransport() {
+      liveTransport.close();
+      liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
+    },
+    closeTransport() {
+      liveTransport.close();
+    },
+    setTransportEnabled(value: boolean) {
+      transportEnabled = value;
+    },
+    setAllowLocalDiskFixture(value: boolean) {
+      allowLocalDiskFixture = value;
+    },
+  };
+}
+
+test("legacy public live posts remain visible with and without the admission migration", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const postId = "44".repeat(32), broadcastId = crypto.randomUUID(), slug = `legacy-live-${postId}`,
+      startedAtMs = Date.now() - 60_000, endedAtMs = Date.now() - 30_000;
+    const legacy = {
+      schema: "pirate.community-live-broadcast/1", id: broadcastId, setupId: crypto.randomUUID(),
+      communityId: harness.configuration.communityId, accountId: "legacy-account", postId: `0x${postId}`,
+      slug, postPath: `/posts/${slug}/`, title: "Legacy replay", state: "ended", startedAtMs, endedAtMs,
+      replayUntilMs: Date.now() + 60_000, playlistPath: "live.m3u8", mediaTransport: "local-service",
+      createdAtMs: startedAtMs, updatedAtMs: endedAtMs,
+    };
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/broadcast/${broadcastId}/broadcast.json`,
+      JSON.stringify(legacy),
+    );
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/post/0x${postId}/broadcast.json`,
+      JSON.stringify({ id: broadcastId }),
+    );
+    const withMigration = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(withMigration.length, 1);
+    assert.equal(withMigration[0]!.postId, `0x${postId}`);
+    assert.equal((await harness.call(`/api/public/live/0x${postId}`))!.status, 200);
+    assert.equal((await harness.call(`/api/public/live-post/${slug}`))!.status, 200);
+    await harness.community.db.prepare(`DROP TABLE live_broadcasts`).run();
+    const withoutMigration = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(withoutMigration.length, 1);
+    assert.equal((await harness.call(`/api/public/live/0x${postId}`))!.status, 200);
+    assert.equal((await harness.call(`/api/public/live-post/${slug}`))!.status, 200);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-legacy-admission-compatibility.json",
+      JSON.stringify({ schema: "pirate.live-legacy-admission-compatibility/1", postId: `0x${postId}`, slug, withMigration: withMigration.length, withoutMigration: withoutMigration.length }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("Swarm playlist confirmation admits the post without another owner request", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-admission-no-owner-poll");
+    assert.equal((await harness.call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    let admittedAtMs: number | null = null;
+    const startedAtMs = Date.now();
+    while (Date.now() - startedAtMs < 5_000) {
+      if ((await harness.call(`/api/public/live/${broadcast.postId}`))!.status === 200) {
+        admittedAtMs = Date.now();
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(admittedAtMs, "confirmed playable playlist must admit the post without an owner status request");
+    const feed = await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId);
+    assert.equal(feed.length, 1);
+    assert.equal(feed[0]!.postId, broadcast.postId);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-admission-durable-confirmation.json",
+      JSON.stringify({ schema: "pirate.live-admission-durable-confirmation/1", postId: broadcast.postId, admissionObservedMs: admittedAtMs - startedAtMs, feedCount: feed.length }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("one active broadcast is enforced and an empty unpublished start releases the community", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const first = await harness.startBroadcast("fixture-live-active-first");
+    const secondSetup = await harness.createSetup("fixture-live-active-second");
+    const secondStart = await harness.call(`/api/live/setup/${secondSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(secondStart!.status, 409);
+    assert.deepEqual(await secondStart!.json(), { error: "live_broadcast_active" });
+    const emptyEnd = await harness.end(first);
+    assert.equal(emptyEnd!.status, 200);
+    assert.equal((await harness.call(`/api/public/live/${first.postId}`))!.status, 404);
+    assert.deepEqual(await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId), []);
+
+    const thirdSetup = await harness.createSetup("fixture-live-active-third");
+    const fourthSetup = await harness.createSetup("fixture-live-active-fourth");
+    const concurrent = await Promise.all([
+      harness.call(`/api/live/setup/${thirdSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders),
+      harness.call(`/api/live/setup/${fourthSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders),
+    ]);
+    assert.deepEqual(concurrent.map((response) => response!.status).sort(), [201, 409]);
+    const activeRows = await harness.community.db.prepare(
+      `SELECT COUNT(*) AS count FROM live_broadcasts WHERE community_id=? AND admission_state IN ('preparing','live')`,
+    ).bind(harness.configuration.communityId).first<Record<string, unknown>>();
+    assert.equal(Number(activeRows?.count), 1);
+    await writeFile(
+      ".local/live-broadcast-product-20261128/live-one-active-release.json",
+      JSON.stringify({ schema: "pirate.live-one-active-release/1", secondStartStatus: secondStart!.status, emptyEndStatus: emptyEnd!.status, concurrentStatuses: concurrent.map((response) => response!.status).sort(), activeCount: Number(activeRows?.count) }, null, 2),
+    );
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a never-playable partial start can end and immediately releases the community", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-partial-cancel");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(async () => {
+      const row = await harness.community.db.prepare(
+        `SELECT status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND path='init.m4s'`,
+      ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+      return row?.status === "confirmed";
+    }, "initialization upload was not confirmed");
+    const ended = await harness.end(broadcast);
+    assert.equal(ended!.status, 200);
+    const authority = await harness.community.db.prepare(
+      `SELECT admission_state,broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(authority?.admission_state, "unpublished");
+    assert.equal(JSON.parse(String(authority?.broadcast_json)).state, "ended");
+    const publicResponse = await harness.call(`/api/public/live/${broadcast.postId}`);
+    assert.equal(publicResponse!.status, 404);
+    assert.deepEqual(await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId), []);
+    const nextSetup = await harness.createSetup("fixture-live-after-partial-cancel");
+    const nextStart = await harness.call(`/api/live/setup/${nextSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(nextStart!.status, 201);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-partial-start-release.json`, JSON.stringify({
+      schema: "pirate.live-partial-start-release/1",
+      endStatus: ended!.status,
+      admissionState: authority?.admission_state,
+      publicStatus: publicResponse!.status,
+      nextStartStatus: nextStart!.status,
+    }, null, 2));
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a confirmed playlist survives an admission authority failure and admission recovers after restart", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-admission-write-recovery");
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await harness.community.db.prepare(
+      `CREATE TRIGGER fixture_admission_write_fault BEFORE UPDATE OF admission_state ON live_broadcasts
+       WHEN OLD.admission_state='preparing' AND NEW.admission_state='live'
+       BEGIN SELECT RAISE(ABORT,'fixture admission write unavailable'); END`,
+    ).run();
+    fixture.holdBzz(false);
+    await waitFor(
+      () => fixture.requests.some((row) => row.startsWith("POST /soc/")),
+      "playable playlist feed write did not reach the node fixture",
+    );
+    const faultUntilMs = Date.now() + 2_000;
+    let eventDuringFault: Record<string, unknown> | null | undefined;
+    do {
+      eventDuringFault = await harness.community.db.prepare(
+        `SELECT status,feed_index,reference,attempts FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind='playlist'`,
+      ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+      if (eventDuringFault?.status === "failed") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    } while (Date.now() < faultUntilMs);
+    harness.replaceTransport();
+    await harness.community.db.prepare(`DROP TRIGGER fixture_admission_write_fault`).run();
+    let admitted = false;
+    const recoveryStartedAtMs = Date.now();
+    while (Date.now() - recoveryStartedAtMs < 5_000) {
+      if ((await harness.call(`/api/public/live/${broadcast.postId}`))!.status === 200) {
+        admitted = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(admitted, true, "confirmed playable playlist admission did not recover after the authority write fault");
+    const storedEvent = await harness.community.db.prepare(
+      `SELECT status,feed_index,reference,attempts FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist'`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(storedEvent?.status, "confirmed");
+    const feedPublications = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    assert.equal(feedPublications, 1);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-confirmed-feed-admission-recovery.json`, JSON.stringify({
+      schema: "pirate.live-confirmed-feed-admission-recovery/1",
+      eventDuringFault,
+      storedEvent,
+      feedPublications,
+      admitted,
+      admissionRecoveryMs: Date.now() - recoveryStartedAtMs,
+    }, null, 2));
+  } finally {
+    fixture.holdBzz(false);
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("new starts require the admission migration while an upgraded legacy active setup retry returns its original post", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const schemaRows = (await harness.community.db.prepare(
+      `SELECT type,sql FROM sqlite_master WHERE tbl_name='live_broadcasts' AND sql IS NOT NULL ORDER BY type DESC`,
+    ).all()).results;
+    assert.ok(schemaRows.some((row) => row.type === "table"));
+    await harness.community.db.prepare(`DROP TABLE live_broadcasts`).run();
+    const rejectedSetup = await harness.createSetup("fixture-live-migration-required");
+    const rejected = await harness.call(`/api/live/setup/${rejectedSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(rejected!.status, 503);
+    assert.deepEqual(await rejected!.json(), { error: "live_admission_migration_required" });
+    assert.deepEqual(await liveFeedPosts(harness.community.db, harness.community.media, harness.configuration.communityId), []);
+
+    const upgradedSetup = await harness.createSetup("fixture-live-upgrade-active-retry");
+    const suffix = "55".repeat(32), postId = `0x${suffix}`, broadcastId = crypto.randomUUID(),
+      slug = `legacy-active-${suffix}`, startedAtMs = Date.now() - 10_000;
+    const legacy = {
+      schema: "pirate.community-live-broadcast/1", id: broadcastId, setupId: upgradedSetup.id,
+      communityId: harness.configuration.communityId, accountId: "legacy-account", postId,
+      slug, postPath: `/posts/${slug}/`, title: "Legacy active", state: "live", startedAtMs,
+      replayUntilMs: Date.now() + 60_000, playlistPath: "live.m3u8", mediaTransport: "swarm",
+      createdAtMs: startedAtMs, updatedAtMs: startedAtMs,
+    };
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/broadcast/${broadcastId}/broadcast.json`,
+      JSON.stringify(legacy),
+    );
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/setup/${upgradedSetup.id}/broadcast.json`,
+      JSON.stringify({ id: broadcastId }),
+    );
+    await harness.community.media.put(
+      `live/${harness.configuration.communityId}/post/${postId}/broadcast.json`,
+      JSON.stringify({ id: broadcastId }),
+    );
+    for (const row of schemaRows) await harness.community.db.prepare(String(row.sql)).run();
+    const firstRetry = await harness.call(`/api/live/setup/${upgradedSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(firstRetry!.status, 200);
+    const firstRetryBody = await firstRetry!.json() as { broadcast: { id: string; postId: string } };
+    assert.equal(firstRetryBody.broadcast.id, broadcastId);
+    assert.equal(firstRetryBody.broadcast.postId, postId);
+    const secondRetry = await harness.call(`/api/live/setup/${upgradedSetup.id}/go-live`, "POST", undefined, harness.ownerHeaders);
+    assert.equal(secondRetry!.status, 200);
+    const authority = await harness.community.db.prepare(
+      `SELECT admission_state,revision FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcastId).first<Record<string, unknown>>();
+    assert.equal(authority?.admission_state, "live");
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-admission-migration-upgrade.json`, JSON.stringify({
+      schema: "pirate.live-admission-migration-upgrade/1",
+      rejectedStatus: rejected!.status,
+      firstRetryStatus: firstRetry!.status,
+      secondRetryStatus: secondRetry!.status,
+      sameBroadcast: firstRetryBody.broadcast.id === broadcastId,
+      samePost: firstRetryBody.broadcast.postId === postId,
+      authority,
+    }, null, 2));
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("the Linux scheduler restarts unfinished uploads when the saved publisher lease expires", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  const schedulerEnv = {
+    DB: harness.community.db,
+    MEDIA: harness.community.media,
+    JOBS: { send: async () => undefined },
+    COMMUNITY_NAME: "live scheduler fixture",
+    PLAN_ID: "0".repeat(64),
+    APPLICATION_PROFILE_HASH: `0x${"33".repeat(32)}`,
+    COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+    MANAGED_PROFILE_HASH: "live-scheduler-managed-fixture",
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  } as never;
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-scheduler-lease-recovery");
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "initial uploads did not reach the node fixture");
+    const eventRows = async () => (await harness.community.db.prepare(
+      `SELECT path,status,attempts FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string,unknown>>()).results;
+    const before = await eventRows();
+    const expiresAtMs = Date.now() + 1_800;
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+    ).bind(expiresAtMs, harness.configuration.communityId, broadcast.id).run();
+    harness.closeTransport();
+    fixture.holdBzz(false);
+
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1, expiresAtMs - Date.now() + 25)));
+    const schedulerStartedAtMs = Date.now();
+    await communityScheduled(schedulerEnv);
+    const schedulerReturnedAtMs = Date.now();
+    assert.ok(schedulerStartedAtMs >= expiresAtMs, "test did not scan after the saved lease expired");
+    const row = await harness.community.db.prepare(
+      `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(row?.admission_state, "live");
+    const publicResponse = await harness.call(`/api/public/live/${broadcast.postId}`);
+    assert.equal(publicResponse!.status, 200);
+    const after = await eventRows();
+    assert.deepEqual(after.map((row) => row.status), ["confirmed", "confirmed", "confirmed"]);
+    const feedWrites = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    assert.equal(feedWrites, 1);
+    const releasedLease = await harness.community.db.prepare(
+      `SELECT lease_owner,lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(releasedLease?.lease_owner, null);
+    assert.equal(Number(releasedLease?.lease_expires_at_ms), 0);
+    harness.replaceTransport();
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-two");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await waitFor(async () => {
+      const rows = await eventRows();
+      return rows.filter((row) => row.path === "segment-2.m4s" && row.status === "confirmed").length === 1 &&
+        rows.filter((row) => row.path === "live.m3u8" && row.status === "confirmed").length === 2;
+    }, "host media did not continue after scheduled recovery released its lease");
+    const continued = await eventRows();
+    const continuedFeedWrites = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    assert.equal(continuedFeedWrites, 2);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-scheduler-lease-recovery.json`, JSON.stringify({
+      schema: "pirate.live-scheduler-lease-recovery/1",
+      before,
+      after,
+      continued,
+      continuedFeedWrites,
+      schedulerOwnedRecoveryMs: schedulerReturnedAtMs - schedulerStartedAtMs,
+      nodeMediaRequests: fixture.requests.filter((row) => row === "POST /bzz").length,
+      feedWrites,
+      publicStatus: publicResponse!.status,
+    }, null, 2));
+  } finally {
+    fixture.holdBzz(false);
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a failed final Swarm playlist write does not mark the post ended, and a later End retry confirms replay", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-fail-final");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(async () => (await harness.call(`/api/public/live/${broadcast.postId}`))!.status === 200, "initial playable playlist was not admitted");
+    fixture.setFailSoc(true);
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    const firstEnd = await harness.end(broadcast);
+    assert.equal(firstEnd!.status, 503);
+    assert.deepEqual(await firstEnd!.json(), { error: "live_final_playlist_unconfirmed" });
+    const stored = await harness.community.db.prepare(
+      `SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(JSON.parse(String(stored?.broadcast_json)).state, "live");
+    fixture.setFailSoc(false);
+    const retryEnd = await harness.end(broadcast);
+    assert.equal(retryEnd!.status, 200);
+    const endedBody = await retryEnd!.json() as { broadcast: { state: string; publication?: Record<string, number> } };
+    assert.equal(endedBody.broadcast.state, "ended");
+    assert.equal(endedBody.broadcast.publication?.confirmedPlaylistUpdates, 2);
+    assert.equal(endedBody.broadcast.publication?.failedFiles, 0);
+    const playlist = await harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlist!.status, 200);
+    assert.match(await playlist!.text(), /#EXT-X-ENDLIST/);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a cold publisher restart recovers the journaled final playlist through the same End route", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    fixture.holdSoc(true);
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-restart-final");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "first playlist write did not reach SOC");
+    const journal = await harness.community.db.prepare(
+      `SELECT status, feed_index, payload_sha256 FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist'`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(journal?.status, "uploading");
+    assert.ok(journal?.feed_index);
+    assert.ok(journal?.payload_sha256);
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    fixture.dropHeldSoc();
+    harness.replaceTransport();
+    fixture.setFailSoc(false);
+    const recoveredEnd = await harness.end(broadcast);
+    assert.equal(recoveredEnd!.status, 200);
+    const endedBody = await recoveredEnd!.json() as { broadcast: { state: string; publication?: Record<string, number> } };
+    assert.equal(endedBody.broadcast.state, "ended");
+    assert.equal(endedBody.broadcast.publication?.confirmedPlaylistUpdates, 1);
+    assert.equal(fixture.feeds.size, 1);
+    const playlist = await harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlist!.status, 200);
+    assert.match(await playlist!.text(), /#EXT-X-ENDLIST/);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("enabling Swarm later preserves playback for a broadcast created in local storage mode", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    harness.setTransportEnabled(false);
+    harness.setAllowLocalDiskFixture(true);
+    const broadcast = await harness.startBroadcast("fixture-live-local-preserved");
+    harness.setAllowLocalDiskFixture(false);
+    await harness.upload(broadcast, "init.m4s", "local-init");
+    await harness.upload(broadcast, "segment-1.m4s", "local-mode-segment");
+    assert.equal((await harness.call(`/api/public/live/${broadcast.postId}`))!.status, 404);
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    harness.setTransportEnabled(true);
+    const media = await harness.call(`/api/public/live/${broadcast.postId}/segment-1.m4s`);
+    assert.equal(media!.status, 200);
+    assert.equal(await media!.text(), "local-mode-segment");
+    const ended = await harness.end(broadcast);
+    assert.equal(ended!.status, 200);
+    const endedBody = await ended!.json() as { broadcast: { mediaTransport?: string; publication?: { mode?: string } } };
+    assert.equal(endedBody.broadcast.mediaTransport, "local-service");
+    assert.equal(endedBody.broadcast.publication?.mode, "local-service");
+    assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 0);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("later media arrivals fill the available upload slots while the first acknowledgement is held", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-staggered-media");
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(() => fixture.requests.includes("POST /bzz"), "first media request missing");
+    const secondUploadAtMs = Date.now();
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "second upload did not start before the first acknowledgement");
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-2");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 3, "third upload did not start before the first acknowledgement");
+    await harness.upload(broadcast, "segment-3.m4s", "fixture-segment-3");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 4, "fourth upload did not start before the first acknowledgement");
+    const rowsBeforeRelease = (await harness.community.db.prepare(
+      "SELECT path,status FROM live_swarm_publication_events WHERE broadcast_id=? ORDER BY sequence",
+    ).bind(broadcast.id).all()).results;
+    assert.equal(rowsBeforeRelease.filter((row) => row.status === "uploading").length, 4);
+    const releaseAtMs = Date.now();
+    fixture.holdBzz(false);
+    await waitFor(() => fixture.requestEvents.filter((event) => event.path === "/bzz" && event.type === "acknowledgement").length === 4, "missing acknowledgements after release");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n#EXTINF:2,\nsegment-2.m4s\n#EXTINF:2,\nsegment-3.m4s\n#EXT-X-ENDLIST\n');
+    assert.equal((await harness.end(broadcast))!.status, 200);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/staggered-media.json`, JSON.stringify({
+      schema: "pirate.live-staggered-media/1",
+      secondUploadAtMs,
+      releaseAtMs,
+      rowsBeforeRelease,
+      mediaEvents: fixture.requestEvents.filter((event) => event.path === "/bzz"),
+    }, null, 2));
+  } finally {
+    fixture.holdBzz(false);
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a media backlog still publishes the newest contiguous playable playlist before final replay completion", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-playable-backlog");
+    const readback = await harness.call(`/api/live/broadcast/${broadcast.id}`, "GET", undefined, harness.ownerHeaders);
+    assert.equal(readback!.status, 200);
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_owner='blocked-test', lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+    ).bind(Date.now() + 60_000, harness.configuration.communityId, broadcast.id).run();
+    fixture.holdBzz(true);
+    const mediaUploads: Record<string, { captureAtMs: number; serviceAcceptedAtMs: number }> = {};
+    const uploadMedia = async (path: string, body: string) => {
+      const captureAtMs = Date.now();
+      await harness.upload(broadcast, path, body);
+      mediaUploads[path] = { captureAtMs, serviceAcceptedAtMs: Date.now() };
+    };
+    await uploadMedia("init.m4s", "fixture-init");
+    await uploadMedia("segment-1.m4s", "fixture-segment-1");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await uploadMedia("segment-2.m4s", "fixture-segment-2");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    await harness.upload(broadcast, "master.m3u8", "#EXTM3U\n");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length >= 2, "initial media uploads did not reach the node fixture");
+    fixture.releaseBzz(2);
+    try {
+      await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "a playable playlist was not published while the media backlog existed");
+    } catch (error) {
+      const rows = (await harness.community.db.prepare(
+        `SELECT sequence,path,kind,status,attempts,reference,error FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all()).results;
+      console.error("backlog diagnostic", JSON.stringify({ requests: fixture.requests, rows, keys: (await harness.community.media.list()).objects.map((row) => row.key) }, null, 2));
+      throw error;
+    }
+    const backlog = await harness.community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND path='segment-2.m4s' AND kind='media'`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(backlog?.status, "uploading");
+    const liveFeed = [...fixture.feeds.values()].at(-1);
+    assert.ok(liveFeed);
+    const livePlaylist = liveFeed!.payload.toString("utf8");
+    assert.equal((livePlaylist.match(/https:\/\/gateway\.fixture\/bzz\//g) ?? []).length, 2);
+    assert.equal(livePlaylist.includes("#EXT-X-ENDLIST"), false);
+    fixture.holdBzz(false);
+    await waitFor(() => fixture.requests.filter((row) => row.startsWith("POST /soc/")).length >= 2, "the newer two-segment playlist was not published after its media confirmed");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n#EXT-X-ENDLIST\n');
+    const finalizationStartedAtMs = Date.now();
+    const ended = await harness.end(broadcast);
+    const finalizationMs = Date.now() - finalizationStartedAtMs;
+    assert.equal(ended!.status, 200);
+    const playlist = await harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlist!.status, 200);
+    const finalPlaylist = await playlist!.text();
+    assert.equal((finalPlaylist.match(/#EXTINF:/g) ?? []).length, 2);
+    assert.match(finalPlaylist, /#EXT-X-ENDLIST/);
+    const eventRows = (await harness.community.db.prepare(
+      `SELECT sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,reference,feed_index,payload_sha256,attempts
+       FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all()).results as Array<Record<string, unknown>>;
+    const segments = [];
+    for (const row of eventRows.filter((row) => row.kind === "media")) {
+      const path = String(row.path), reference = typeof row.reference === "string" ? row.reference : undefined;
+      const fetchStartedAtMs = reference ? Date.now() : undefined;
+      const publicResponse = reference
+        ? await fetch(`http://127.0.0.1:${fixture.port}/bzz/${reference}/`)
+        : undefined;
+      const firstPublicFetchAtMs = reference ? Date.now() : undefined;
+      if (publicResponse) {
+        assert.equal(publicResponse.status, 200);
+        await publicResponse.arrayBuffer();
+      }
+      const uploadTiming = mediaUploads[path] ?? { captureAtMs: undefined, serviceAcceptedAtMs: undefined };
+      segments.push({
+        path,
+        sequence: row.sequence,
+        bytes: row.byte_length,
+        captureAtMs: uploadTiming.captureAtMs,
+        serviceAcceptedAtMs: uploadTiming.serviceAcceptedAtMs,
+        serviceReceivedAtMs: row.received_at_ms,
+        nodeAcknowledgedAtMs: row.confirmed_at_ms,
+        firstPublicFetchAtMs,
+        publicFetchMs: reference && fetchStartedAtMs ? firstPublicFetchAtMs! - fetchStartedAtMs : undefined,
+        reference,
+        status: row.status,
+      });
+    }
+    const feedVersions = [];
+    for (const row of eventRows.filter((row) => row.kind === "playlist" && (row.status === "confirmed" || row.status === "skipped"))) {
+      const key = `live/${harness.configuration.communityId}/broadcast/${broadcast.id}/swarm-version/${String(row.sequence).padStart(8, "0")}/live.m3u8`;
+      const originalObject = await harness.community.media.get(key), original = originalObject ? await originalObject.text() : "";
+      const segmentNumbers = [...original.matchAll(/segment-(\d+)\.m4s/g)].map((match) => Number(match[1]));
+      feedVersions.push({
+        sequence: row.sequence,
+        status: row.status,
+        receivedAtMs: row.received_at_ms,
+        confirmedAtMs: row.confirmed_at_ms,
+        feedIndex: row.feed_index,
+        payloadSha256: row.payload_sha256,
+        highestPlayableSegment: segmentNumbers.length ? Math.max(...segmentNumbers) : 0,
+      });
+    }
+    const publication = (await ended!.json() as { broadcast: { publication?: unknown } }).broadcast.publication;
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/playable-backlog.json`, JSON.stringify({
+      schema: "pirate.live-playable-backlog/1",
+      broadcastId: broadcast.id,
+      finalizationStartedAtMs,
+      finalizationMs,
+      backlogAtFirstPlaylist: backlog,
+      segments,
+      feedVersions,
+      publication,
+      fixtureRequests: fixture.requests,
+      fixtureRequestEvents: fixture.requestEvents,
+    }, null, 2));
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a long Swarm replay playlist is carried by reference while the feed payload stays bounded", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-long-playlist");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    const segmentCount = 45;
+    const lines: string[] = [];
+    for (let index = 1; index <= segmentCount; index++) {
+      const path = `segment-${index}.m4s`;
+      await harness.upload(broadcast, path, `fixture-segment-${index}`);
+      lines.push(`#EXTINF:1.0,\n${path}`);
+      await harness.upload(
+        broadcast, "live.m3u8",
+        `#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n${lines.join("\n")}\n${index === segmentCount ? "#EXT-X-ENDLIST\n" : ""}`,
+      );
+    }
+    const ended = await harness.end(broadcast);
+    assert.equal(ended!.status, 200);
+    const body = await ended!.json() as { broadcast: { publication?: Record<string, number> } };
+    assert.equal(body.broadcast.publication?.confirmedFiles, segmentCount + 1);
+    assert.equal(body.broadcast.publication?.failedFiles, 0);
+    const feed = [...fixture.feeds.values()].at(-1);
+    assert.ok(feed);
+    assert.ok(feed!.payload.byteLength < 3_800, `feed payload was ${feed!.payload.byteLength} bytes`);
+    const payload = JSON.parse(feed!.payload.toString("utf8")) as { schema?: string; reference?: string };
+    assert.equal(payload.schema, "pirate.live-playlist-reference/1");
+    assert.match(payload.reference ?? "", /^[0-9a-f]{64}$/);
+    const playlist = await harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    assert.equal(playlist!.status, 200);
+    const text = await playlist!.text();
+    assert.equal((text.match(/#EXTINF:/g) ?? []).length, segmentCount);
+    assert.match(text, /#EXT-X-ENDLIST/);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a recovered feed write first accepts an already-written matching payload without a second SOC write", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    fixture.holdSoc(true);
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-lost-ack");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "playlist write did not reach SOC");
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    fixture.acceptHeldSocAndLoseAck();
+    harness.replaceTransport();
+    const writesBeforeRecovery = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const recoveredEnd = await harness.end(broadcast);
+    assert.equal(recoveredEnd!.status, 200);
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, writesBeforeRecovery);
+    const body = await recoveredEnd!.json() as { broadcast: { state: string } };
+    assert.equal(body.broadcast.state, "ended");
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a lost ordinary upload acknowledgement retries the same logical segment and leaves later uploads recoverable", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-swarm-lost-media-ack");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    fixture.loseBzzAck("segment-1.m4s");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-one");
+    await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-two");
+    await waitFor(async () => {
+      const rows = (await harness.community.db.prepare(
+        `SELECT path,status,attempts FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind='media' ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+      return rows.length === 3 && rows.every((row) => row.status === "confirmed");
+    }, "lost ordinary upload acknowledgement was not retried");
+    await harness.community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).run();
+    harness.replaceTransport();
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-one");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXTINF:1.0,\nsegment-2.m4s\n');
+    await waitFor(async () => (await harness.community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed", "playlist publication did not finish after the retried media uploads");
+    await waitFor(async () => (await harness.community.db.prepare(
+      `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.admission_state === "live", "admission did not finish after the retried media uploads");
+    const rows = (await harness.community.db.prepare(
+      `SELECT path,status,attempts,reference,byte_length FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='media' ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const segmentOneRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-1.m4s");
+    const segmentTwoRequests = fixture.requestEvents.filter((row) => row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-2.m4s");
+    const segmentOneAcknowledgements = fixture.requestEvents.filter((row) => row.type === "acknowledgement" && row.method === "POST" && row.path === "/bzz" && row.name === "segment-1.m4s");
+    assert.equal(segmentOneRequests.length, 2);
+    assert.equal(segmentTwoRequests.length, 1);
+    assert.equal(segmentOneRequests[0]?.bytes, segmentOneRequests[1]?.bytes);
+    assert.equal(segmentOneAcknowledgements.length, 2);
+    assert.ok(segmentOneAcknowledgements[0]?.reference);
+    assert.equal(segmentOneAcknowledgements[0]?.reference, segmentOneAcknowledgements[1]?.reference);
+    assert.equal(rows.filter((row) => row.path === "segment-1.m4s").length, 1);
+    assert.equal(rows.find((row) => row.path === "segment-2.m4s")?.attempts, 1);
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-upload-retry.json`, JSON.stringify({
+      schema: "pirate.live-upload-retry/1",
+      rows,
+      segmentOneLogicalRows: rows.filter((row) => row.path === "segment-1.m4s").length,
+      segmentOneRequestBytes: segmentOneRequests.map((row) => row.bytes),
+      segmentOneAcknowledgementReferences: segmentOneAcknowledgements.map((row) => row.reference),
+      segmentTwoRequestBytes: segmentTwoRequests.map((row) => row.bytes),
+      feedWrites: fixture.requests.filter((row) => row.startsWith("POST /soc/")).length,
+    }, null, 2));
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a wake arriving during lease release waits for release and still publishes the new playlist", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdRelease = false;
+  let releaseInFlight = false;
+  let releasePausedResolve: () => void = () => {};
+  let releaseResumeResolve: () => void = () => {};
+  let acquiresDuringHeldRelease = 0;
+  const leaseReleasePaused = new Promise<void>((resolve) => { releasePausedResolve = resolve; });
+  const leaseReleaseResume = new Promise<void>((resolve) => { releaseResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isLeaseRelease = query.includes("UPDATE live_swarm_publications SET lease_owner=NULL");
+      const isLeaseAcquire = query.includes("UPDATE live_swarm_publications SET lease_owner=?");
+      if (!isLeaseRelease && !isLeaseAcquire) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (isLeaseAcquire && releaseInFlight) acquiresDuringHeldRelease++;
+          if (isLeaseRelease && holdRelease) {
+            releaseInFlight = true;
+            releasePausedResolve();
+            await leaseReleaseResume;
+            releaseInFlight = false;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transport = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"66".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-release-race-${broadcastId}`,
+      postPath: `/posts/live-release-race-${broadcastId}/`,
+      title: "Lease release race",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await transport.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    await put("init.m4s", "fixture-init");
+    await put("segment-1.m4s", "fixture-segment-one");
+    await transport.drain(broadcast);
+    // Pause the next lease release UPDATE, trigger a duplicate upload so pump()
+    // exits into finally, then accept live.m3u8 while the release is in flight.
+    holdRelease = true;
+    await put("segment-1.m4s", "fixture-segment-one");
+    await leaseReleasePaused;
+    await put("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(acquiresDuringHeldRelease, 0, "a second pump must not acquire the lease before the prior lease release commits");
+    holdRelease = false;
+    releaseResumeResolve();
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "playlist publication did not finish after wake during lease release");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdRelease = false;
+    releaseResumeResolve();
+    transport.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
+test("an in-flight confirmation does not resurrect an expired lease and block a replacement transport", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdTouch = false;
+  let touchPausedResolve: () => void = () => {};
+  let touchResumeResolve: () => void = () => {};
+  const touchPaused = new Promise<void>((resolve) => { touchPausedResolve = resolve; });
+  const touchResume = new Promise<void>((resolve) => { touchResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isTouchLease = query.includes("UPDATE live_swarm_publications SET lease_expires_at_ms=?, updated_at_ms=?");
+      if (!isTouchLease) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (holdTouch) {
+            holdTouch = false;
+            touchPausedResolve();
+            await touchResume;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transportOne = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  let transportTwo: ReturnType<typeof createSwarmLiveTransport> | null = null;
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"77".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-touch-expired-${broadcastId}`,
+      postPath: `/posts/live-touch-expired-${broadcastId}/`,
+      title: "Expired lease touch race",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (target: ReturnType<typeof createSwarmLiveTransport>, path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await target.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    await put(transportOne, "init.m4s", "fixture-init");
+    await transportOne.drain(broadcast);
+    // Pause transportOne's touchLease() after segment-1.m4s confirms, expire the lease,
+    // let the paused touchLease() SQL execute, then replace the transport and publish live.m3u8.
+    holdTouch = true;
+    await put(transportOne, "segment-1.m4s", "fixture-segment-one");
+    await touchPaused;
+    await community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).run();
+    touchResumeResolve();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const leaseRow = await community.db.prepare(
+      `SELECT lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(Number(leaseRow?.lease_expires_at_ms ?? 0), 0, "touchLease must not extend an already-expired lease");
+    transportOne.close();
+    transportTwo = createSwarmLiveTransport(community.db, community.media, swarm);
+    await put(transportTwo, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "replacement transport did not publish playlist after in-flight touchLease");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdTouch = false;
+    touchResumeResolve();
+    transportOne.close();
+    transportTwo?.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
+test("closing during an in-flight lease acquisition releases the lease for prompt replacement publication", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdAcquire = false;
+  let acquirePausedResolve: () => void = () => {};
+  let acquireResumeResolve: () => void = () => {};
+  const acquirePaused = new Promise<void>((resolve) => { acquirePausedResolve = resolve; });
+  const acquireResume = new Promise<void>((resolve) => { acquireResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isAcquireLease = query.includes("UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?");
+      if (!isAcquireLease) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (holdAcquire) {
+            holdAcquire = false;
+            acquirePausedResolve();
+            await acquireResume;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transportOne = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  let transportTwo: ReturnType<typeof createSwarmLiveTransport> | null = null;
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"88".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-close-during-acquire-${broadcastId}`,
+      postPath: `/posts/live-close-during-acquire-${broadcastId}/`,
+      title: "Close during lease acquire",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (target: ReturnType<typeof createSwarmLiveTransport>, path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await target.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    holdAcquire = true;
+    await put(transportOne, "init.m4s", "fixture-init");
+    await acquirePaused;
+    transportOne.close();
+    acquireResumeResolve();
+    await transportOne.drain(broadcast);
+    const leaseAfterClose = await community.db.prepare(
+      `SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(leaseAfterClose?.lease_owner ?? null, null, "closed transport must release a lease acquired after close");
+    assert.equal(Number(leaseAfterClose?.lease_expires_at_ms ?? 0), 0, "closed transport must clear lease expiry");
+    assert.equal(fixture.requests.length, 0, "closed transport must not start any upload after acquiring late");
+
+    transportTwo = createSwarmLiveTransport(community.db, community.media, swarm);
+    await put(transportTwo, "segment-1.m4s", "fixture-segment-one");
+    await put(transportTwo, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "replacement transport did not promptly publish playlist after close-during-acquire");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdAcquire = false;
+    acquireResumeResolve();
+    transportOne.close();
+    transportTwo?.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
+test("overlapping and late retry uploads keep one durable ingest identity per path revision", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-ingest-identity");
+    const base = Date.now();
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const confirmed = async (path: string) => waitFor(async () =>
+      (await rows()).filter((row) => row.path === path).at(-1)?.status === "confirmed", `missing confirmation for ${path}`);
+    await harness.upload(broadcast, "init.m4s", "fixture-init", base);
+    await confirmed("init.m4s");
+    await Promise.all([
+      harness.upload(broadcast, "segment-1.m4s", "original-media", base + 1),
+      harness.upload(broadcast, "segment-1.m4s", "original-media", base + 1),
+    ]);
+    await confirmed("segment-1.m4s");
+    const mediaRows = (await rows()).filter((row) => row.path === "segment-1.m4s");
+    assert.equal(mediaRows.length, 1, "overlapping identical media uploads must share one journal row");
+    const openPlaylist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    const closingPlaylist = openPlaylist + "#EXT-X-ENDLIST\n";
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await confirmed("live.m3u8");
+    await harness.upload(broadcast, "live.m3u8", closingPlaylist, base + 3);
+    await confirmed("live.m3u8");
+    const writesWhenClosed = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const rowsWhenClosed = (await rows()).filter((row) => row.path === "live.m3u8").length;
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    const rowsAfterRetry = (await rows()).filter((row) => row.path === "live.m3u8").length;
+    assert.equal(rowsAfterRetry, rowsWhenClosed, "a byte-identical late retry must not add a journal row");
+    const end = await harness.end(broadcast);
+    const endBody = await end!.json() as { broadcast?: { state?: string }, error?: string };
+    const feedWritesAfterRetry = fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const directory = ".local/live-broadcast-product-20261128";
+    await mkdir(directory, { recursive: true });
+    await writeFile(`${directory}/live-ingest-identity.json`, JSON.stringify({
+      schema: "pirate.live-ingest-identity/1",
+      mediaRowCount: mediaRows.length,
+      playlistRowsWhenClosed: rowsWhenClosed,
+      playlistRowsAfterRetry: rowsAfterRetry,
+      writesWhenClosed,
+      feedWritesAfterRetry,
+      endStatus: end!.status,
+      endState: endBody.broadcast?.state,
+      rows: await rows(),
+    }, null, 2));
+    assert.equal(end!.status, 200);
+    assert.equal(endBody.broadcast?.state, "ended");
+    assert.equal(feedWritesAfterRetry, writesWhenClosed, "the late older retry must not publish again");
+    const olderRetryRequests = fixture.requestEvents.filter((row) =>
+      row.type === "request" && row.method === "POST" && row.path === "/bzz" && String(row.name).startsWith("segment-1"));
+    assert.equal(olderRetryRequests.length, 1, "the shared media row must upload to the node once");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a stale playlist revision cannot replace a newer confirmed revision", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-stale-revision");
+    const base = Date.now();
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const confirmed = async (path: string) => waitFor(async () =>
+      (await rows()).filter((row) => row.path === path).at(-1)?.status === "confirmed", `missing confirmation for ${path}`);
+    await harness.upload(broadcast, "init.m4s", "fixture-init", base);
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment", base + 1);
+    const openPlaylist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    const closingPlaylist = openPlaylist + "#EXT-X-ENDLIST\n";
+    await harness.upload(broadcast, "live.m3u8", openPlaylist, base + 2);
+    await confirmed("live.m3u8");
+    await harness.upload(broadcast, "live.m3u8", closingPlaylist, base + 3);
+    await confirmed("live.m3u8");
+    const rowsBefore = (await rows()).length;
+    const variedOlder = openPlaylist.replace("2.0", "1.9");
+    await harness.upload(broadcast, "live.m3u8", variedOlder, base + 2);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal((await rows()).length, rowsBefore, "an older capture revision must not create a journal row");
+    const end = await harness.end(broadcast);
+    assert.equal(end!.status, 200);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a slow feed write publishes the newest queued playlist and skips the versions it superseded", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-coalesced-feed");
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT sequence,path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    const playlist = (segments: number, closing = false) => '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n' +
+      Array.from({ length: segments }, (_, index) => `#EXTINF:2.0,\nsegment-${index + 1}.m4s\n`).join("") +
+      (closing ? "#EXT-X-ENDLIST\n" : "");
+    fixture.holdSoc(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await harness.upload(broadcast, "live.m3u8", playlist(1));
+    await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "first playlist write did not reach SOC");
+    for (const segment of [2, 3, 4]) {
+      await harness.upload(broadcast, `segment-${segment}.m4s`, `fixture-segment-${segment}`);
+      await harness.upload(broadcast, "live.m3u8", playlist(segment));
+    }
+    await waitFor(async () => (await rows()).filter((row) => row.path === "segment-4.m4s").at(-1)?.status === "confirmed",
+      "segment 4 was not confirmed");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    fixture.releaseHeldSoc();
+    await waitFor(async () => {
+      const playlists = (await rows()).filter((row) => row.path === "live.m3u8");
+      return playlists.at(-1)?.status === "confirmed" && playlists.every((row) => row.status === "confirmed" || row.status === "skipped");
+    }, "the newest playlist was not published");
+    const statuses = (await rows()).filter((row) => row.path === "live.m3u8").map((row) => row.status);
+    assert.deepEqual(statuses, ["confirmed", "skipped", "skipped", "confirmed"]);
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 2,
+      "only the held write and the newest playlist reach the feed");
+    await harness.upload(broadcast, "live.m3u8", playlist(4, true));
+    const end = await harness.end(broadcast);
+    assert.equal(end!.status, 200);
+    const finalStatuses = (await rows()).filter((row) => row.path === "live.m3u8").map((row) => row.status);
+    assert.equal(finalStatuses.at(-1), "confirmed", "the closing playlist is never skipped");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a live-only playlist cannot finalize as replay until the closing playlist arrives", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-missing-closing-playlist");
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    const firstEnd = await harness.end(broadcast);
+    assert.equal(firstEnd!.status, 503);
+    const firstBody = await firstEnd!.json() as { error?: string };
+    assert.equal(firstBody.error, "live_closing_playlist_unconfirmed");
+    const stored = await harness.community.db.prepare(
+      `SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(JSON.parse(String(stored?.broadcast_json)).state, "live");
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    const retryEnd = await harness.end(broadcast);
+    assert.equal(retryEnd!.status, 200);
+  } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("packaged Live requires all five settings, hides Go live and refuses direct requests on partial config, reports privately, and keeps the community up", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let envToClose: CommunityEnv | undefined;
+  try {
+  const designatedHost = privateKeyToAccount(`0x${"44".repeat(32)}`);
+  const feedSecret = "99".repeat(32);
+  const configuration = validateConfig({
+    ...baselineConfiguration,
+    controller: ownerController.address.toLowerCase(),
+    publisher: publisher.address.toLowerCase(),
+    policies: {
+      ...baselineConfiguration.policies,
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+    },
+  });
+  const context = {
+    communityId: configuration.communityId,
+    origin: configuration.app.origin,
+  };
+  const completeSettings = {
+    LIVE_HOST_WALLET: designatedHost.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: feedSecret,
+  } as const;
+  const makeEnv = (liveSettings: Partial<Record<keyof typeof completeSettings, string>>) =>
+    ({
+      DB: community.db,
+      MEDIA: community.media,
+      JOBS: { send: async () => undefined },
+      ASSETS: {
+        fetch: async () =>
+          new Response("<main>Community</main>", {
+            headers: { "content-type": "text/html" },
+          }),
+      },
+      COMMUNITY_NAME: "Packaged Live Guard Community",
+      PLAN_ID: "plan-live-guard",
+      APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
+      COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+      MANAGED_PROFILE_HASH: "managed-live-guard-fixture",
+      ...liveSettings,
+    }) as unknown as CommunityEnv;
+  const posts = releasePostsFixture(publisher, configuration);
+  const ports: CommunityDependencies = {
+    deployment: {
+      ...firstSong,
+      origin: configuration.app.origin,
+      posts: { ...firstSong.posts, address: configuration.postsContract },
+      directoryProfile: {
+        ...firstSong.directoryProfile,
+        communityId: configuration.communityId,
+        directory: configuration.directory,
+        registry: configuration.registry,
+      },
+    },
+    configuration: async () => configuration,
+    freshConfiguration: async () => configuration,
+    verifyLogin: verifyLoginOffline,
+    creatorHealth: async () => false,
+    publicReads: { client: posts.client, profile: posts.profile },
+  };
+  const signIn = async (account: typeof publisher) => {
+    const challenge = await loginChallenge(community.db, context, account.address);
+    const login = await loginVerify(
+      community.db,
+      context,
+      challenge.id,
+      await account.signMessage({ message: challenge.message }),
+      verifyLoginOffline,
+    );
+    const cookie = login.cookie.split(";")[0]!;
+    const session = await accountSession(
+      new Request(context.origin + "/api/session", { headers: { cookie } }),
+      community.db,
+      context,
+    );
+    return {
+      cookie,
+      "x-csrf-token": login.csrf,
+      origin: context.origin,
+      accountId: session.account_id,
+    };
+  };
+  const ownerAuth = await signIn(publisher);
+  const hostAuth = await signIn(designatedHost);
+  const otherAuth = await signIn(learner);
+  const preExistingSetupId = crypto.randomUUID();
+  await community.media.put(
+    `live/${configuration.communityId}/setup/${preExistingSetupId}.json`,
+    JSON.stringify({
+      schema: "pirate.community-live/1",
+      id: preExistingSetupId,
+      communityId: configuration.communityId,
+      accountId: hostAuth.accountId,
+      title: "Pre-existing setup",
+      replayHours: 72,
+      createdAtMs: Date.now() - 1_000,
+      updatedAtMs: Date.now() - 1_000,
+    }),
+    { httpMetadata: { contentType: "application/json" } },
+  );
+  const callApp = (
+    env: CommunityEnv,
+    path: string,
+    init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+  ) =>
+    communityFetch(
+      new Request(context.origin + path, {
+        method: init.method ?? "GET",
+        headers: init.headers,
+        body: init.body,
+      }),
+      env,
+      ports,
+    );
+  const capturePrivateErrors = async (fn: () => Promise<void>) => {
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((value) => String(value)).join(" "));
+    };
+    try {
+      await fn();
+    } finally {
+      console.error = originalError;
+    }
+    return logged;
+  };
+  const assertCommunityHealthy = async (env: CommunityEnv) => {
+    assert.equal((await callApp(env, "/")).status, 200);
+    assert.equal((await callApp(env, "/health")).status, 200);
+    assert.equal((await callApp(env, "/api/feed")).status, 200);
+    assert.equal((await callApp(env, "/api/public/community")).status, 200);
+    await communityScheduled(env, ports);
+  };
+    // 1. All five settings absent: supported install with Live off and no config error.
+    const allAbsentEnv = makeEnv({});
+    const absentLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(allAbsentEnv);
+      for (const auth of [hostAuth, ownerAuth, otherAuth]) {
+        const session = (await (
+          await callApp(allAbsentEnv, "/api/session", { headers: { cookie: auth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(session.liveHost, false);
+        const setup = await callApp(allAbsentEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: auth.cookie,
+            "x-csrf-token": auth["x-csrf-token"],
+            origin: auth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `absent-${auth.accountId.slice(0, 12)}`, title: "Off" }),
+        });
+        assert.equal(setup.status, 403);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+      }
+      const goLive = await callApp(allAbsentEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(goLive.status, 403);
+      assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+    });
+    assert.equal(absentLogs.length, 0, "all-absent install must not log a configuration error");
+
+    // 2. Wallet-only: must never switch Live on or store media on community disk.
+    const walletOnlyEnv = makeEnv({ LIVE_HOST_WALLET: designatedHost.address });
+    const walletOnlyLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(walletOnlyEnv);
+      const hostSession = (await (
+        await callApp(walletOnlyEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+      ).json()) as { liveHost?: boolean };
+      assert.equal(hostSession.liveHost, false);
+      const setup = await callApp(walletOnlyEnv, "/api/live/setup", {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ requestId: "wallet-only-setup-refused", title: "Wallet only" }),
+      });
+      assert.equal(setup.status, 403);
+      assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+      const goLive = await callApp(walletOnlyEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(goLive.status, 403);
+      assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+    });
+    assert.equal(walletOnlyLogs.length, 1);
+    const walletOnlyEvent = JSON.parse(walletOnlyLogs[0]!) as {
+      event: string;
+      code: string;
+      missing: string[];
+      invalid: string[];
+    };
+    assert.equal(walletOnlyEvent.event, "live_configuration_error");
+    assert.equal(walletOnlyEvent.code, "live_configuration_incomplete");
+    assert.deepEqual(walletOnlyEvent.missing, [
+      "LIVE_SWARM_NODE_URL",
+      "LIVE_SWARM_GATEWAY_URL",
+      "LIVE_SWARM_POSTAGE_BATCH_ID",
+      "LIVE_SWARM_FEED_PRIVATE_KEY",
+    ]);
+    assert.deepEqual(walletOnlyEvent.invalid, []);
+
+    // 3. Each individual missing setting out of the five.
+    for (const omitted of Object.keys(completeSettings) as Array<keyof typeof completeSettings>) {
+      const partial = { ...completeSettings };
+      delete partial[omitted];
+      const partialEnv = makeEnv(partial);
+      const logs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(partialEnv);
+        const hostSession = (await (
+          await callApp(partialEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false, `missing ${omitted} must hide Go live`);
+        const setup = await callApp(partialEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `missing-${omitted.toLowerCase()}`, title: "Partial" }),
+        });
+        assert.equal(setup.status, 403, `missing ${omitted} must refuse setup`);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+        const goLive = await callApp(partialEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+          },
+        });
+        assert.equal(goLive.status, 403, `missing ${omitted} must refuse go-live`);
+        assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+      });
+      assert.equal(logs.length, 1, `missing ${omitted} must report one private configuration error`);
+      assert.ok(!logs[0]!.includes(feedSecret), "private diagnostic must never print secret values");
+      const event = JSON.parse(logs[0]!) as { code: string; missing: string[]; invalid: string[] };
+      assert.equal(event.code, "live_configuration_incomplete");
+      assert.deepEqual(event.missing, [omitted]);
+      assert.deepEqual(event.invalid, []);
+    }
+
+    // 4. Invalid setting values: malformed, semantic key rejection (all-zero & >= curve order),
+    // all-zero wallet/batch, non-loopback HTTP, and packaging-boundary HTTPS-only enforcement.
+    const invalidCases: Array<{
+      label: string;
+      overrides: Partial<Record<keyof typeof completeSettings, string>>;
+      expectedInvalid: string[];
+      forbiddenLogSubstring?: string;
+    }> = [
+      {
+        label: "malformed gateway URL and feed key",
+        overrides: {
+          LIVE_SWARM_GATEWAY_URL: "not-a-valid-url",
+          LIVE_SWARM_FEED_PRIVATE_KEY: "bad-secret-value-never-printed",
+        },
+        expectedInvalid: ["LIVE_SWARM_GATEWAY_URL", "LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "bad-secret-value-never-printed",
+      },
+      {
+        label: "all-zero 32-byte secp256k1 feed key",
+        overrides: {
+          LIVE_SWARM_FEED_PRIVATE_KEY: "00".repeat(32),
+        },
+        expectedInvalid: ["LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "00".repeat(32),
+      },
+      {
+        label: "out-of-range secp256k1 feed key (>= curve order)",
+        overrides: {
+          LIVE_SWARM_FEED_PRIVATE_KEY: "ff".repeat(32),
+        },
+        expectedInvalid: ["LIVE_SWARM_FEED_PRIVATE_KEY"],
+        forbiddenLogSubstring: "ff".repeat(32),
+      },
+      {
+        label: "all-zero wallet and all-zero postage batch",
+        overrides: {
+          LIVE_HOST_WALLET: `0x${"00".repeat(20)}`,
+          LIVE_SWARM_POSTAGE_BATCH_ID: "00".repeat(32),
+        },
+        expectedInvalid: ["LIVE_HOST_WALLET", "LIVE_SWARM_POSTAGE_BATCH_ID"],
+      },
+      {
+        label: "non-loopback HTTP endpoints",
+        overrides: {
+          LIVE_SWARM_NODE_URL: "http://swarm-node.example",
+          LIVE_SWARM_GATEWAY_URL: "http://swarm-gateway.example",
+        },
+        expectedInvalid: ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"],
+      },
+      {
+        label: "query-bearing Swarm base URLs",
+        overrides: {
+          LIVE_SWARM_NODE_URL: "https://swarm-node.example/base?region=test",
+          LIVE_SWARM_GATEWAY_URL: "https://swarm-gateway.example/base?region=test",
+        },
+        expectedInvalid: ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"],
+      },
+    ];
+    for (const item of invalidCases) {
+      const invalidEnv = makeEnv({ ...completeSettings, ...item.overrides });
+      assert.equal(swarmConfiguration(invalidEnv), null, `${item.label} must not return a Swarm config`);
+      const invalidLogs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(invalidEnv);
+        const hostSession = (await (
+          await callApp(invalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false, `${item.label} must hide Go live`);
+        const setup = await callApp(invalidEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `invalid-${item.expectedInvalid[0]!.toLowerCase()}`, title: "Invalid" }),
+        });
+        assert.equal(setup.status, 403, `${item.label} must refuse setup`);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+      });
+      // swarmConfiguration above already logged the private error for invalidEnv; check fresh env capture too.
+      assert.equal(invalidLogs.length, 0);
+      const freshInvalidEnv = makeEnv({ ...completeSettings, ...item.overrides });
+      const freshLogs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(freshInvalidEnv);
+        const hostSession = (await (
+          await callApp(freshInvalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false);
+      });
+      assert.equal(freshLogs.length, 1, `${item.label} must log one private configuration error`);
+      if (item.forbiddenLogSubstring) {
+        assert.ok(!freshLogs[0]!.includes(item.forbiddenLogSubstring), `${item.label} must never print secret bytes`);
+      }
+      assert.ok(!freshLogs[0]!.includes(feedSecret), "private diagnostic must never print feed secret");
+      const invalidEvent = JSON.parse(freshLogs[0]!) as {
+        code: string;
+        missing: string[];
+        invalid: string[];
+      };
+      assert.equal(invalidEvent.code, "live_configuration_invalid");
+      assert.deepEqual(invalidEvent.missing, []);
+      assert.deepEqual(invalidEvent.invalid, item.expectedInvalid);
+    }
+    // Shared semantic key validation in createSwarmLiveTransport and HTTPS-only packaging boundary.
+    assert.throws(
+      () =>
+        createSwarmLiveTransport(community.db, community.media, {
+          nodeUrl: completeSettings.LIVE_SWARM_NODE_URL,
+          gatewayUrl: completeSettings.LIVE_SWARM_GATEWAY_URL,
+          postageBatchId: completeSettings.LIVE_SWARM_POSTAGE_BATCH_ID,
+          feedPrivateKey: "00".repeat(32),
+        }),
+      /invalid_swarm_feed_key/,
+    );
+    const httpsOnlyCheck = inspectLiveConfiguration(completeSettings, { allowLoopbackHttp: false });
+    assert.equal(httpsOnlyCheck.status, "incomplete");
+    assert.deepEqual(httpsOnlyCheck.invalid, ["LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL"]);
+    const fourSwarmOnly = {
+      LIVE_SWARM_NODE_URL: completeSettings.LIVE_SWARM_NODE_URL,
+      LIVE_SWARM_GATEWAY_URL: completeSettings.LIVE_SWARM_GATEWAY_URL,
+      LIVE_SWARM_POSTAGE_BATCH_ID: completeSettings.LIVE_SWARM_POSTAGE_BATCH_ID,
+      LIVE_SWARM_FEED_PRIVATE_KEY: completeSettings.LIVE_SWARM_FEED_PRIVATE_KEY,
+    };
+    assert.equal(swarmConfiguration(fourSwarmOnly), null, "four Swarm settings without host wallet must not return a transport config");
+    // Even with an unfinished expired Swarm publication in D1, four Swarm settings without host wallet
+    // or an all-zero feed key must not start background publication traffic.
+    const pendingBroadcastId = crypto.randomUUID();
+    const pendingNow = Date.now() - 10_000;
+    await community.db
+      .prepare(
+        `INSERT INTO live_swarm_publications
+         (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,lease_expires_at_ms,created_at_ms,updated_at_ms)
+         VALUES (?,?,?,?,?,2,0,?,?)`,
+      )
+      .bind(
+        configuration.communityId,
+        pendingBroadcastId,
+        "11".repeat(20),
+        "22".repeat(32),
+        completeSettings.LIVE_SWARM_GATEWAY_URL,
+        pendingNow,
+        pendingNow,
+      )
+      .run();
+    await community.db
+      .prepare(
+        `INSERT INTO live_swarm_publication_events
+         (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts)
+         VALUES (?,?,1,'init.m4s','media','pending',12,?,0)`,
+      )
+      .bind(configuration.communityId, pendingBroadcastId, pendingNow)
+      .run();
+    await capturePrivateErrors(async () => {
+      await communityScheduled(makeEnv(fourSwarmOnly), ports);
+      await communityScheduled(
+        makeEnv({ ...completeSettings, LIVE_SWARM_FEED_PRIVATE_KEY: "00".repeat(32) }),
+        ports,
+      );
+    });
+    assert.equal(fixture.requests.length, 0, "partial or invalid Live config must never send background publication traffic to the node");
+    await community.db
+      .prepare(`DELETE FROM live_swarm_publication_events WHERE broadcast_id=?`)
+      .bind(pendingBroadcastId)
+      .run();
+    await community.db
+      .prepare(`DELETE FROM live_swarm_publications WHERE broadcast_id=?`)
+      .bind(pendingBroadcastId)
+      .run();
+
+    // 5. Complete valid configuration: designated host goes live on Swarm; community owner and other wallets are refused.
+    const completeEnv = makeEnv(completeSettings);
+    envToClose = completeEnv;
+    const completeLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(completeEnv);
+      const hostSession = (await (
+        await callApp(completeEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+      ).json()) as { liveHost?: boolean };
+      assert.equal(hostSession.liveHost, true);
+      for (const nonHost of [ownerAuth, otherAuth]) {
+        const nonHostSession = (await (
+          await callApp(completeEnv, "/api/session", { headers: { cookie: nonHost.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(nonHostSession.liveHost, false);
+        const denied = await callApp(completeEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: nonHost.cookie,
+            "x-csrf-token": nonHost["x-csrf-token"],
+            origin: nonHost.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `denied-${nonHost.accountId.slice(0, 12)}`, title: "Denied" }),
+        });
+        assert.equal(denied.status, 403);
+        assert.deepEqual(await denied.json(), { error: "live_host_only" });
+      }
+      const created = await callApp(completeEnv, "/api/live/setup", {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ requestId: "complete-live-config-setup-1", title: "Designated musician live" }),
+      });
+      assert.equal(created.status, 201);
+      const setup = ((await created.json()) as { setup: { id: string } }).setup;
+      const started = await callApp(completeEnv, `/api/live/setup/${setup.id}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(started.status, 201);
+      const broadcast = ((await started.json()) as { broadcast: { id: string; mediaTransport?: string } }).broadcast;
+      assert.equal(broadcast.mediaTransport, "swarm");
+      const ended = await callApp(completeEnv, `/api/live/broadcast/${broadcast.id}/end`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(ended.status, 200);
+    });
+    assert.equal(completeLogs.length, 0, "complete valid configuration must not log errors");
+  } finally {
+    if (envToClose) configuredSwarmLiveTransport(envToClose)?.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});

@@ -31,6 +31,9 @@ export interface CommunitySessionView {
   /** Whether this account sees release controls. Display only: the release
    * API enforces the owner authorization on every write. */
   publisher: boolean;
+  /** Whether this account is the community's designated live host. Display
+   * only: the Live API refuses every other account. */
+  liveHost?: boolean;
 }
 export interface CommunityDanceMediaCapability {
   version: "pirate.community-media/1";
@@ -102,10 +105,23 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
 }
+export interface PublicLivePostView {
+  readonly schema: "pirate.community-live-post/1";
+  readonly postId: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly authorId?: string;
+  readonly state: "live" | "ended";
+  readonly postUrl: string;
+  readonly startedAtMs: number;
+  readonly endedAtMs?: number;
+  readonly replayUntilMs: number;
+}
 export interface CommunityFeed {
   schema: "pirate.community-feed/1";
   communityId: string;
   posts: PublicSongView[];
+  livePosts?: PublicLivePostView[];
 }
 export interface CommunityUploadView {
   submissionId: string;

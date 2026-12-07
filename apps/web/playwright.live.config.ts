@@ -5,5 +5,9 @@ export default defineConfig({
   timeout: 30000,
   workers: 1,
   reporter: [["list"]],
-  use: { browserName: "chromium", headless: true },
+  use: {
+    browserName: "chromium",
+    headless: true,
+    launchOptions: { args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"] },
+  },
 });
