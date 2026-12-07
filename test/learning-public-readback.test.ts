@@ -1065,6 +1065,8 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
           rpcUrl: deployment.rpcUrl,
           signerKeyFile: "/run/pirate/secrets/karaoke-signer.key",
           operatorKeyFile: "/run/pirate/secrets/operator-signer.key",
+          quoteValidFrom: 1_796_000_000,
+          quoteValidUntil: 1_806_000_000,
           realtimeSpeechUrl: "wss://speech.test/v1/speech-to-text/realtime",
         },
       },
@@ -1077,6 +1079,37 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
         publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
       },
     });
+
+    // Omitting explicit quoteValidFrom/quoteValidUntil with operatorKeyFile
+    // must be refused (never silently filled from Date.now()).
+    assert.throws(
+      () =>
+        buildWeb2PrivatePracticeReleaseBindings({
+          deployment,
+          learning: {
+            study: true,
+            karaoke: true,
+            profile: studyProfile,
+            speechAdmission,
+            speechBudget: { service: "karaoke-operator", className: "SpeechBudget" },
+            karaokeOperator: {
+              service: "karaoke-operator",
+              stateRoot: "/var/lib/pirate/operator",
+              address: operatorAccount.address.toLowerCase() as Address,
+              issuerAddress: operatorAccount.address.toLowerCase() as Address,
+              origin: "http://127.0.0.1:8788",
+              communityAddress: DIRECTORY_CONTRACT,
+              paymentChainId: CHAIN_ID,
+              signatureChainId: CHAIN_ID,
+              paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+              rpcUrl: deployment.rpcUrl,
+              signerKeyFile: "/run/pirate/secrets/karaoke-signer.key",
+              operatorKeyFile: "/run/pirate/secrets/operator-signer.key",
+            },
+          },
+        }),
+      /web2_karaoke_quote_window_required/,
+    );
 
     assert.equal(produced.migrations.privateDance, true);
     assert.equal(produced.communitySpeech, true);

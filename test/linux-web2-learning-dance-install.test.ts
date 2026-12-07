@@ -115,7 +115,10 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
-import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import {
+  authenticateWeb2Enrollment,
+  type Web2InstallPlan,
+} from "../deploy/linux/web2-profile-authority.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
@@ -2788,31 +2791,35 @@ if (cmd[0] === "info") {
       }),
       cacheTime: 0,
     });
-    const binder = await createWeb2RuntimeBinder(
-      {
-        bootstrap: signedBootstrap,
-        trust: releaseTrust,
-        policy: signedBindingPolicy,
-        lease,
-        chain: {
-          client: binderChainClient,
-          send: communityIpfsTransport(chain.deployment, fixtureFetch),
-          now: () => BigInt(Math.floor(Date.now() / 1000)),
-          maxSafeBlockAgeSeconds: 3600n,
-          deployment: directoryDeployment,
-          registrar: registrarAccount.address.toLowerCase() as Address,
-          registrarRevision: 1n,
+    const bindBaseNowMs = Date.now();
+    const binderChainBase = {
+      client: binderChainClient,
+      send: communityIpfsTransport(chain.deployment, fixtureFetch),
+      now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: 3600n,
+      deployment: directoryDeployment,
+      registrar: registrarAccount.address.toLowerCase() as Address,
+      registrarRevision: 1n,
+    };
+    const makeBinder = (clockNow: () => number) =>
+      createWeb2RuntimeBinder(
+        {
+          bootstrap: signedBootstrap,
+          trust: releaseTrust,
+          policy: signedBindingPolicy,
+          lease,
+          chain: binderChainBase,
+          now: clockNow,
+          signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+          signApplicationRelease: async (body) =>
+            signRecord(body, releaseTrust, releasePkcs8),
+          signAdmission: async (body) =>
+            signRecord(body, releaseTrust, releasePkcs8),
+          signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
         },
-        now: () => Date.now(),
-        signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
-        signApplicationRelease: async (body) =>
-          signRecord(body, releaseTrust, releasePkcs8),
-        signAdmission: async (body) =>
-          signRecord(body, releaseTrust, releasePkcs8),
-        signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
-      },
-      wizardStateDir,
-    );
+        wizardStateDir,
+      );
+    const binder = await makeBinder(() => bindBaseNowMs);
 
     const enrollmentId = hashText("web2-launch-enrollment-1");
     const boundDraft = linuxWeb2DraftFrom({
@@ -2841,8 +2848,102 @@ if (cmd[0] === "info") {
       },
       configuration: chain.configRev1,
     });
+
+    // Verify expected rev-2 private-practice enrollment succeeds AND adverse
+    // revisions (baseline Song-only, wrong learningContract, unauthorized
+    // controller/publisher drift, wrong configurationRevision) are refused.
+    const verifiedRev2 = await authenticateWeb2Enrollment(
+      {
+        ...binderChainBase,
+        privatePracticeRevision: {
+          learningContract: chain.learning.address,
+          configurationRevision: 2,
+        },
+      },
+      boundDraft,
+    );
+    assert.equal(verifiedRev2.configurationRevision, 2);
+    await assert.rejects(
+      () => authenticateWeb2Enrollment(binderChainBase, boundDraft),
+      /install_current_authority_changed/,
+      "baseline Song-only enrollment must refuse a rev-2 community",
+    );
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(
+          {
+            ...binderChainBase,
+            privatePracticeRevision: {
+              learningContract: "0x0000000000000000000000000000000000001234",
+              configurationRevision: 2,
+            },
+          },
+          boundDraft,
+        ),
+      /install_current_authority_changed/,
+      "private-practice enrollment must refuse mismatched learningRecords contract",
+    );
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(
+          {
+            ...binderChainBase,
+            privatePracticeRevision: {
+              learningContract: chain.learning.address,
+              controller: learnerAccount.address.toLowerCase() as Address,
+              configurationRevision: 2,
+            },
+          },
+          boundDraft,
+        ),
+      /install_current_authority_changed/,
+      "private-practice enrollment must refuse unapproved controller principal",
+    );
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(
+          {
+            ...binderChainBase,
+            privatePracticeRevision: {
+              learningContract: chain.learning.address,
+              publisher: learnerAccount.address.toLowerCase() as Address,
+              configurationRevision: 2,
+            },
+          },
+          boundDraft,
+        ),
+      /install_current_authority_changed/,
+      "private-practice enrollment must refuse unapproved publisher principal",
+    );
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(
+          {
+            ...binderChainBase,
+            privatePracticeRevision: {
+              learningContract: chain.learning.address,
+              configurationRevision: 3,
+            },
+          },
+          boundDraft,
+        ),
+      /install_current_authority_changed/,
+      "private-practice enrollment must refuse unexpected configurationRevision",
+    );
+
     const boundHost = await binder.bind(boundDraft);
     const boundGraph = boundHost.release.body.graph;
+
+    // Crash-recovery / clock-advance check: creating a second binder instance
+    // with clock advanced by 2 minutes must validate the persisted binding
+    // intent deterministically and return the exact same graph digest.
+    const recoveredBinder = await makeBinder(() => bindBaseNowMs + 120_000);
+    const recoveredHost = await recoveredBinder.bind(boundDraft);
+    assert.equal(
+      canonicalDigest(recoveredHost.release.body.graph),
+      canonicalDigest(boundGraph),
+      "binder recovery after clock advance must reproduce exact graph digest",
+    );
 
     // Verify the emitted FullRelease produced by createWeb2RuntimeBinder carries
     // real operator + dance-renderer actor services, module & secret embeds, and
@@ -3212,72 +3313,43 @@ if (cmd[0] === "info") {
             "{}",
           ],
         },
-        {
-          sql: `INSERT INTO dance_host_song_keys(community_id,song_key,post_id)
-               VALUES(?,?,?)`,
-          params: [chain.communityId, chain.songKey, chain.songPostId],
-        },
-        {
-          sql: `INSERT INTO dance_host_audio_probes(community_id,audio_sha256,evidence_sha256,samples,receipt_bytes)
-               VALUES(?,?,?,?,?)`,
-          params: [
-            chain.communityId,
-            chain.audioPin.sha256,
-            hashText(chain.audioProbe.receiptBytes),
-            chain.audioProbe.samples,
-            chain.audioProbe.receiptBytes,
-          ],
-        },
-        {
-          sql: `INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json)
-               VALUES(?,?,'','',1,?)`,
-          params: [
-            chain.communityId,
-            chain.songKey,
-            canonical({
-              version: "pirate.dance-selected-song/1",
-              postId: chain.songPostId,
-              songRevision: 1,
-              manifestSha256: chain.songPin.sha256,
-              audioSha256: chain.audioPin.sha256,
-              songDurationSamples: chain.audioProbe.samples,
-              probeEvidenceSha256: hashText(chain.audioProbe.receiptBytes),
-              startSample: 0,
-              durationSamples: 7 * 48_000,
-              reference: null,
-              offerProgramId: null,
-              offer: null,
-            }),
-          ],
-        },
-        {
-          sql: "INSERT INTO dance_host_context(community_id,revision,body_json) VALUES(?,1,?)",
-          params: [chain.communityId, canonical(chain.dancePolicy)],
-        },
       ],
     });
 
     // Boot 2: launch unchanged full-launch.mjs for the three live journeys.
+    // Note: ZERO manual dance_host_* rows were written above; Dance policy
+    // context, audio probe, song key, and song selection are prepared strictly
+    // through the authorized HTTP path (POST /api/dance/songs/:postId).
     rt = await bootInstalledRuntime();
     disposed = false;
 
-    // 6. Verify /api/capabilities reports Study, Karaoke, and Dance active.
-    const capRes = await rt.call("/api/capabilities");
-    assert.equal(capRes.status, 200, await capRes.clone().text());
-    const cap = (await capRes.json()) as {
+    // 6. Verify /api/capabilities before authorized Dance preparation reports
+    //    Study and Karaoke active while keeping Dance unready (unauthenticated
+    //    GET must never mutate dance_host_context).
+    const capBeforeDanceRes = await rt.call("/api/capabilities");
+    assert.equal(
+      capBeforeDanceRes.status,
+      200,
+      await capBeforeDanceRes.clone().text(),
+    );
+    const capBeforeDance = (await capBeforeDanceRes.json()) as {
       membership?: boolean;
       study: boolean;
       studyRuntime?: string;
       learningServiceMode?: string;
       dance?: { version: string };
     };
-    assert.equal(cap.membership, false);
-    assert.equal(cap.study, true);
-    assert.equal(cap.studyRuntime, "private-v5");
-    assert.equal(cap.learningServiceMode, "internal");
-    assert.ok(cap.dance, "dance capability should be active");
+    assert.equal(capBeforeDance.membership, false);
+    assert.equal(capBeforeDance.study, true);
+    assert.equal(capBeforeDance.studyRuntime, "private-v5");
+    assert.equal(capBeforeDance.learningServiceMode, "internal");
+    assert.equal(
+      capBeforeDance.dance,
+      undefined,
+      "unauthenticated /api/capabilities must not fabricate dance_host_context",
+    );
 
-    // 7. Sign in learner and authorized second operator (reviewer).
+    // 7. Sign in learner and authorized second operator (reviewer/controller).
     async function signIn(acct: typeof learnerAccount) {
       const chRes = await rt.call("/api/auth/challenge", {
         method: "POST",
@@ -3319,6 +3391,100 @@ if (cmd[0] === "info") {
 
     const learner = await signIn(learnerAccount);
     const reviewer = await signIn(controllerAccount);
+
+    // 7b. Prepare Dance policy context and select the prepublished song strictly
+    //     through the normal authorized HTTP endpoint (no manual Dance SQL):
+    //     - unauthorized learner is refused 403 without mutating state
+    //     - authorized controller prepares dance_host_context + probe + song key + selection
+    //     - repeat is idempotent (preserves revisions)
+    //     - conflicting interval is refused 409 preserving existing state
+    const danceAuthHeaders = (u: typeof learner) => ({
+      origin: ORIGIN,
+      cookie: u.cookie,
+      "x-csrf-token": u.csrf,
+      "x-dance-account": u.accountId,
+      "content-type": "application/json",
+    });
+    const unauthSelectRes = await rt.call(`/api/dance/songs/${chain.songPostId}`, {
+      method: "POST",
+      headers: danceAuthHeaders(learner),
+      body: JSON.stringify({ startSample: 0, durationSamples: 7 * 48_000 }),
+    });
+    assert.equal(
+      unauthSelectRes.status,
+      403,
+      await unauthSelectRes.clone().text(),
+    );
+    assert.deepEqual(await unauthSelectRes.json(), {
+      error: "dance_song_selection_forbidden",
+    });
+
+    const selectSongRes = await rt.call(`/api/dance/songs/${chain.songPostId}`, {
+      method: "POST",
+      headers: danceAuthHeaders(reviewer),
+      body: JSON.stringify({ startSample: 0, durationSamples: 7 * 48_000 }),
+    });
+    assert.equal(selectSongRes.status, 200, await selectSongRes.clone().text());
+    const selectedSong = (await selectSongRes.json()) as {
+      version: string;
+      songKey: string;
+      contextRevision: number;
+      selectionRevision: number;
+    };
+    assert.equal(selectedSong.version, "pirate.dance-song-selection/1");
+    assert.equal(selectedSong.songKey, chain.songKey);
+    assert.equal(selectedSong.selectionRevision, 1);
+    assert.ok(selectedSong.contextRevision >= 2);
+
+    const repeatSelectRes = await rt.call(`/api/dance/songs/${chain.songPostId}`, {
+      method: "POST",
+      headers: danceAuthHeaders(reviewer),
+      body: JSON.stringify({ startSample: 0, durationSamples: 7 * 48_000 }),
+    });
+    assert.equal(
+      repeatSelectRes.status,
+      200,
+      await repeatSelectRes.clone().text(),
+    );
+    const repeatedSong = (await repeatSelectRes.json()) as {
+      contextRevision: number;
+      selectionRevision: number;
+    };
+    assert.equal(repeatedSong.selectionRevision, selectedSong.selectionRevision);
+    assert.equal(repeatedSong.contextRevision, selectedSong.contextRevision);
+
+    const conflictSelectRes = await rt.call(
+      `/api/dance/songs/${chain.songPostId}`,
+      {
+        method: "POST",
+        headers: danceAuthHeaders(reviewer),
+        body: JSON.stringify({ startSample: 4800, durationSamples: 7 * 48_000 }),
+      },
+    );
+    assert.equal(
+      conflictSelectRes.status,
+      409,
+      await conflictSelectRes.clone().text(),
+    );
+    assert.deepEqual(await conflictSelectRes.json(), {
+      error: "dance_selection_binding_changed",
+    });
+
+    // Now /api/capabilities reports Study, Karaoke, AND Dance active.
+    const capRes = await rt.call("/api/capabilities");
+    assert.equal(capRes.status, 200, await capRes.clone().text());
+    const cap = (await capRes.json()) as {
+      membership?: boolean;
+      study: boolean;
+      studyRuntime?: string;
+      learningServiceMode?: string;
+      dance?: { version: string };
+    };
+    assert.equal(cap.membership, false);
+    assert.equal(cap.study, true);
+    assert.equal(cap.studyRuntime, "private-v5");
+    assert.equal(cap.learningServiceMode, "internal");
+    assert.equal(cap.dance?.version, "pirate.dance-capability/2");
 
     // 8. Open the published song and align lyrics with fake ElevenLabs.
     const postsRes = await rt.call("/api/feed");

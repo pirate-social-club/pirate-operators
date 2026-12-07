@@ -57,6 +57,7 @@ import {
   applyWeb2PrivatePracticeToGraph,
   buildWeb2PrivatePracticeFromPolicy,
   web2PrivatePracticeActorModules,
+  web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
@@ -208,7 +209,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   const policy = verifyRecord(captured.policy, captured.trust);
   const chain = ownWeb2ChainAuthority({
     ...input.chain,
-    ...(policy.privatePractice ? { allowPrivatePracticeRevision: true } : {}),
+    ...(policy.privatePractice
+      ? {
+          privatePracticeRevision: web2PrivatePracticeRevisionBinding(
+            policy.privatePractice,
+          ),
+        }
+      : {}),
   });
   const bootstrap = await verifyWeb2BootstrapRelease(
     captured.bootstrap,

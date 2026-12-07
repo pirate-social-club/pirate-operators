@@ -32,6 +32,8 @@ import { hashJson } from "../packages/community/common.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
+import { preparePrivateDanceState } from "./dance-private-practice-state.ts";
+import { projectPublishedSongDanceSelection } from "./dance-reference-selection.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import type {
   DanceReferenceAccess,
@@ -82,6 +84,7 @@ export function createDancePrivateCatalogue(input: {
   policy: DancePrivatePolicyV2;
   referenceAccess?: DanceReferenceAccess;
   currentConfiguration?: () => Promise<CommunityConfig>;
+  current?: () => void | Promise<void>;
   operator?: (
     actor: DancePrivateActor,
   ) => Promise<{ allowed: boolean; fences: readonly DanceFence[] }>;
@@ -585,6 +588,67 @@ export function createDancePrivateCatalogue(input: {
     return [...(await context()), selected.fence, published.fence];
   }
   const policyHash = hashJson(policy);
+  async function selectPublishedSong(
+    actor: DancePrivateActor,
+    postId: string,
+    options: { startSample?: number; durationSamples?: number } = {},
+  ) {
+    bytes32(postId);
+    const actorFence = await account(actor);
+    const checkCurrent = async () => {
+      await input.current?.();
+      if (input.currentConfiguration) {
+        insist(
+          canonical(await input.currentConfiguration()) === canonical(config),
+          "dance_private_configuration_changed",
+          409,
+        );
+      }
+    };
+    await checkCurrent();
+    const isController =
+      "controller" in config &&
+      typeof config.controller === "string" &&
+      actor.wallet.toLowerCase() === config.controller.toLowerCase();
+    insist(isController, "dance_song_selection_forbidden", 403);
+    await preparePrivateDanceState({
+      db,
+      config,
+      policy,
+      policyHash,
+      current: checkCurrent,
+    });
+    const projected = await projectPublishedSongDanceSelection({
+      db,
+      config,
+      reads: input.reads,
+      currentConfiguration:
+        input.currentConfiguration ?? (async () => structuredClone(config)),
+      postId,
+      startSample: options.startSample,
+      durationSamples: options.durationSamples,
+    });
+    const ctxRow = await db
+      .prepare(
+        "SELECT revision FROM dance_host_context WHERE community_id=?",
+      )
+      .bind(community)
+      .first<{ revision: number }>();
+    insist(ctxRow, "dance_host_context_missing", 503);
+    return {
+      body: {
+        version: "pirate.dance-song-selection/1" as const,
+        communityId: community,
+        accountId: actor.accountId,
+        postId,
+        songKey: projected.songKey,
+        contextRevision: ctxRow.revision,
+        selectionRevision: projected.revision,
+        selected: projected.selected,
+      },
+      fences: [...(await context()), actorFence],
+    };
+  }
   async function hostReady() {
     try {
       const fences = await context();
@@ -598,6 +662,7 @@ export function createDancePrivateCatalogue(input: {
     policyHash,
     reviewerConsent,
     hostReady,
+    selectPublishedSong,
     context,
     account,
     operator,

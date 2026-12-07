@@ -58,6 +58,16 @@ export interface Web2HostAdmission {
   draftDigest: string;
   revokedPlanIds: string[];
 }
+export interface Web2PrivatePracticeRevisionBinding {
+  /** Exact selected LearningResultsV5 contract bound into the installed release. */
+  learningContract: Address;
+  /** Explicitly approved current controller; defaults to draft.configuration.controller. */
+  controller?: Address;
+  /** Explicitly approved current publisher; defaults to draft.configuration.publisher. */
+  publisher?: Address;
+  /** Optional exact configuration revision pinned by Dance policy (rev >= 2). */
+  configurationRevision?: number;
+}
 export interface Web2ChainAuthority {
   client: PublicClient;
   send: IpfsTransport;
@@ -72,10 +82,11 @@ export interface Web2ChainAuthority {
   >;
   registrar: Address;
   registrarRevision: bigint;
-  /** True only for explicit opt-in private-practice releases where the community
-   * has legitimately advanced beyond rev 1 to bind LearningResultsV5 while
-   * preserving rev 1 registration history and immutable origin/posts identity. */
-  allowPrivatePracticeRevision?: boolean;
+  /** Present only for explicit opt-in private-practice releases where the
+   * community has legitimately advanced to rev >= 2 binding the exact selected
+   * LearningResultsV5 contract and approved current principals while preserving
+   * rev 1 registration history and immutable origin/posts identity. */
+  privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
 }
 export interface Web2EnrollmentEvidence {
   schema: "pirate.linux-web2-enrollment-evidence/1";
@@ -130,10 +141,46 @@ export interface Web2InstallPlan {
 export function ownWeb2ChainAuthority(
   input: Web2ChainAuthority,
 ): Readonly<Web2ChainAuthority> {
+  const zeroAddress = "0x0000000000000000000000000000000000000000";
+  const privatePracticeRevision = input.privatePracticeRevision
+    ? (() => {
+        const learningContract = address(
+          input.privatePracticeRevision.learningContract,
+        );
+        assert(
+          learningContract !== zeroAddress,
+          "explicit_private_practice_learning_contract_required",
+        );
+        const controller = input.privatePracticeRevision.controller
+          ? address(input.privatePracticeRevision.controller)
+          : undefined;
+        const publisher = input.privatePracticeRevision.publisher
+          ? address(input.privatePracticeRevision.publisher)
+          : undefined;
+        const configurationRevision =
+          input.privatePracticeRevision.configurationRevision;
+        if (configurationRevision !== undefined) {
+          assert(
+            Number.isSafeInteger(configurationRevision) &&
+              configurationRevision >= 2,
+            "explicit_private_practice_revision_invalid",
+          );
+        }
+        return Object.freeze({
+          learningContract,
+          ...(controller ? { controller } : {}),
+          ...(publisher ? { publisher } : {}),
+          ...(configurationRevision !== undefined
+            ? { configurationRevision }
+            : {}),
+        });
+      })()
+    : undefined;
   const result = {
     ...input,
     deployment: structuredClone(input.deployment),
     registrar: address(input.registrar),
+    ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
   };
   assert(typeof result.now === "function" && typeof result.send === "function");
   assert(
@@ -255,16 +302,25 @@ export async function authenticateWeb2Enrollment(
   );
   const c = current.config;
   const rev1 = current.history[0];
-  const validCurrent = authority.allowPrivatePracticeRevision
+  const zeroAddress = "0x0000000000000000000000000000000000000000";
+  const ppRev = authority.privatePracticeRevision;
+  const validCurrent = ppRev
     ? Boolean(
         rev1 &&
           canonical(rev1) === canonical(draft.configuration) &&
           rev1.configurationRevision === 1 &&
-          rev1.learningRecords === "0x0000000000000000000000000000000000000000" &&
-          c.configurationRevision >= draft.configuration.configurationRevision &&
+          rev1.learningRecords === zeroAddress &&
+          c.configurationRevision >= 2 &&
+          (ppRev.configurationRevision === undefined ||
+            c.configurationRevision === ppRev.configurationRevision) &&
           c.communityId === draft.configuration.communityId &&
+          c.controller === (ppRev.controller ?? draft.configuration.controller) &&
+          c.publisher === (ppRev.publisher ?? draft.configuration.publisher) &&
+          c.operatorPayments === draft.configuration.operatorPayments &&
           c.app.origin === draft.origin &&
-          c.postsContract === draft.configuration.postsContract,
+          c.postsContract === draft.configuration.postsContract &&
+          c.learningRecords.toLowerCase() ===
+            ppRev.learningContract.toLowerCase(),
       )
     : canonical(c) === canonical(draft.configuration) &&
       c.configurationRevision === draft.configuration.configurationRevision &&
@@ -272,7 +328,7 @@ export async function authenticateWeb2Enrollment(
       c.publisher === draft.configuration.publisher &&
       c.app.origin === draft.origin &&
       c.postsContract === draft.configuration.postsContract &&
-      c.learningRecords === "0x0000000000000000000000000000000000000000";
+      c.learningRecords === zeroAddress;
   insist(validCurrent, "install_current_authority_changed", 409);
   const code = await authority.client.getCode({
     address: draft.deployment.posts.address,

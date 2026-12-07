@@ -148,6 +148,10 @@ export interface Web2PrivatePracticeReleaseInput {
  * draft inside `createWeb2RuntimeBinder`. */
 export interface Web2PrivatePracticePolicySelection {
   schema: "pirate.web2-private-practice-policy/1";
+  /** Optional explicitly approved controller/publisher rotation for rev >= 2.
+   * Omitted principals must match the rev-1 draft configuration unchanged. */
+  approvedController?: Address;
+  approvedPublisher?: Address;
   learning?: {
     study: boolean;
     karaoke: boolean;
@@ -157,10 +161,74 @@ export interface Web2PrivatePracticePolicySelection {
     speechBudget: { service: string; className: string };
     karaokeOperator: Omit<
       Web2PrivatePracticeLearningSelection["karaokeOperator"],
-      "origin"
-    > & { origin?: string };
+      "origin" | "quoteValidFrom" | "quoteValidUntil"
+    > & {
+      origin?: string;
+      quoteValidFrom: number;
+      quoteValidUntil: number;
+    };
   };
   dance?: Web2PrivatePracticeDanceSelection;
+}
+
+/** Derives the strict rev >= 2 enrollment revision binding from a signed
+ * `Web2PrivatePracticePolicySelection` so enrollment verification binds the
+ * exact selected LearningResultsV5 contract, Dance policy revision, and
+ * approved current principals. */
+export function web2PrivatePracticeRevisionBinding(
+  selection: Web2PrivatePracticePolicySelection,
+): {
+  learningContract: Address;
+  controller?: Address;
+  publisher?: Address;
+  configurationRevision?: number;
+} {
+  insist(
+    selection.schema === "pirate.web2-private-practice-policy/1",
+    "web2_private_practice_policy_invalid",
+    409,
+  );
+  const studyContract = selection.learning?.contract;
+  const danceContract = selection.dance?.source.pin.consentRegistry;
+  if (studyContract && danceContract) {
+    assert(
+      studyContract.toLowerCase() === danceContract.toLowerCase(),
+      "web2_private_practice_learning_contract_mismatch",
+    );
+  }
+  const learningContract = (studyContract ?? danceContract)?.toLowerCase() as
+    | Address
+    | undefined;
+  assert(
+    learningContract &&
+      ADDRESS.test(learningContract) &&
+      learningContract !== ZERO_ADDRESS,
+    "web2_private_practice_learning_contract_required",
+  );
+  if (selection.approvedController !== undefined) {
+    assert(
+      ADDRESS.test(selection.approvedController),
+      "web2_private_practice_controller_invalid",
+    );
+  }
+  if (selection.approvedPublisher !== undefined) {
+    assert(
+      ADDRESS.test(selection.approvedPublisher),
+      "web2_private_practice_publisher_invalid",
+    );
+  }
+  return {
+    learningContract,
+    ...(selection.approvedController
+      ? { controller: selection.approvedController.toLowerCase() as Address }
+      : {}),
+    ...(selection.approvedPublisher
+      ? { publisher: selection.approvedPublisher.toLowerCase() as Address }
+      : {}),
+    ...(selection.dance
+      ? { configurationRevision: selection.dance.policy.configurationRevision }
+      : {}),
+  };
 }
 
 export interface Web2PrivatePracticeReleaseBindings {
@@ -380,17 +448,20 @@ export function buildWeb2PrivatePracticeReleaseBindings(
       { name: "KARAOKE_PAYMENT_ASSET", text: op.paymentToken },
       { name: "KARAOKE_RPC_URL", text: op.rpcUrl },
     );
-    if (op.quoteValidFrom !== undefined) {
-      applicationBindings.push({
-        name: "QUOTE_VALID_FROM",
-        text: String(op.quoteValidFrom),
-      });
-    }
-    if (op.quoteValidUntil !== undefined) {
-      applicationBindings.push({
-        name: "QUOTE_VALID_UNTIL",
-        text: String(op.quoteValidUntil),
-      });
+    if (op.quoteValidFrom !== undefined || op.quoteValidUntil !== undefined) {
+      assert(
+        typeof op.quoteValidFrom === "number" &&
+          typeof op.quoteValidUntil === "number" &&
+          Number.isSafeInteger(op.quoteValidFrom) &&
+          Number.isSafeInteger(op.quoteValidUntil) &&
+          op.quoteValidFrom > 0 &&
+          op.quoteValidUntil > op.quoteValidFrom,
+        "web2_karaoke_quote_window_invalid",
+      );
+      applicationBindings.push(
+        { name: "QUOTE_VALID_FROM", text: String(op.quoteValidFrom) },
+        { name: "QUOTE_VALID_UNTIL", text: String(op.quoteValidUntil) },
+      );
     }
     secretBindings.push({
       name: "KARAOKE_SIGNER_PRIVATE_KEY",
@@ -399,10 +470,26 @@ export function buildWeb2PrivatePracticeReleaseBindings(
 
     // Emit the full operator actor definition whenever its private key and
     // issuer address are provided (always required for real native graphs).
+    // Never derive quoteValidFrom/Until from wall clock: graph generation must
+    // remain 100% deterministic across binder crash recovery (validateIntent).
     if (op.operatorKeyFile && op.issuerAddress) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const quoteValidFrom = op.quoteValidFrom ?? nowSec - 3600;
-      const quoteValidUntil = op.quoteValidUntil ?? nowSec + 10_000_000;
+      assert(
+        typeof op.quoteValidFrom === "number" &&
+          typeof op.quoteValidUntil === "number" &&
+          Number.isSafeInteger(op.quoteValidFrom) &&
+          Number.isSafeInteger(op.quoteValidUntil) &&
+          op.quoteValidFrom > 0 &&
+          op.quoteValidUntil > op.quoteValidFrom,
+        "web2_karaoke_quote_window_required",
+      );
+      const quoteValidFrom = op.quoteValidFrom;
+      const quoteValidUntil = op.quoteValidUntil;
+      if (op.cutoff !== undefined) {
+        assert(
+          Number.isSafeInteger(op.cutoff) && op.cutoff > quoteValidFrom,
+          "web2_karaoke_cutoff_invalid",
+        );
+      }
       const cutoff = op.cutoff ?? quoteValidUntil;
       const operatorBindings: NativeBinding[] = [
         {
