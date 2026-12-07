@@ -1,4 +1,4 @@
-import { bytes32, insist, token } from "../community/common.ts";
+import { insist, token } from "../community/common.ts";
 import type {
   ClaimOutcome,
   RewardPrincipal,
@@ -6,7 +6,13 @@ import type {
   VerificationIntent,
 } from "./contracts.ts";
 import { RewardStore, type CreditRow } from "./store.ts";
-import { rewardId, rewardProgramScope, rewardSubject } from "./validation.ts";
+import {
+  isRewardCreditExpired,
+  REWARD_CLAIM_EXPIRY_MS,
+  rewardId,
+  rewardProgramScope,
+  rewardSubject,
+} from "./validation.ts";
 
 interface IntentRow {
   intent_id: string;
@@ -35,7 +41,7 @@ export class RewardClaims {
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
       .statement(
-        `SELECT c.*,p.state AS payment_state FROM reward_credits c LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
+        `SELECT c.*,p.state AS payment_state,o.settled_at AS offer_settled_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
         this.store.program,
         rewardId(id),
         principal.accountId,
@@ -45,9 +51,70 @@ export class RewardClaims {
     insist(row, "reward_credit_not_found", 404);
     return row;
   }
+  private async unclaimedStatus(
+    principal: RewardPrincipal,
+    at: number,
+  ): Promise<"eligible" | "expired" | "none"> {
+    const eligible = await this.store
+      .statement(
+        `SELECT 1 AS present
+         FROM reward_credits c
+         JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+         WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
+           AND c.claim_state='unclaimed'
+           AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+         LIMIT 1`,
+        this.store.program,
+        principal.accountId,
+        principal.wallet,
+        REWARD_CLAIM_EXPIRY_MS,
+        at,
+      )
+      .first();
+    if (eligible) return "eligible";
+    const expired = await this.store
+      .statement(
+        `SELECT 1 AS present
+         FROM reward_credits c
+         JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+         WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
+           AND c.claim_state='unclaimed'
+           AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?
+         LIMIT 1`,
+        this.store.program,
+        principal.accountId,
+        principal.wallet,
+        REWARD_CLAIM_EXPIRY_MS,
+        at,
+      )
+      .first();
+    return expired ? "expired" : "none";
+  }
+  private refuseIneligible(status: "expired" | "none"): never {
+    insist(status !== "expired", "reward_credit_expired", 410);
+    insist(false, "reward_claim_not_available", 409);
+  }
+  private async expireIntent(intentId: string) {
+    await this.store.atomic(async () => ({
+      value: null,
+      statements: [
+        this.store.statement(
+          "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state IN ('opening','pending')",
+          intentId,
+          this.store.program,
+        ),
+      ],
+    }));
+  }
   async claim(principal: RewardPrincipal, id: string) {
     const outcome = await this.store.atomic(async () => {
+      const at = this.now();
       const row = await this.owned(principal, id);
+      insist(
+        !isRewardCreditExpired(row.claim_state, row.offer_settled_at, at),
+        "reward_credit_expired",
+        410,
+      );
       if (row.claim_state !== "unclaimed")
         return {
           value:
@@ -70,49 +137,63 @@ export class RewardClaims {
         "reward_claim_wallet_changed",
         409,
       );
+      const acceptGuard = token();
       return {
         value: "accepted" as ClaimOutcome,
         statements: [
           this.store.statement(
-            "UPDATE reward_credits SET claim_state='accepted' WHERE program_id=? AND credit_id=? AND account_id=?",
+            `UPDATE reward_credits
+             SET claim_state='accepted'
+             WHERE program_id=? AND credit_id=? AND account_id=? AND claim_state='unclaimed'
+               AND EXISTS (
+                 SELECT 1 FROM reward_offers o
+                 WHERE o.program_id=reward_credits.program_id
+                   AND o.offer_id=reward_credits.offer_id
+                   AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+               )`,
             this.store.program,
             id,
             principal.accountId,
+            REWARD_CLAIM_EXPIRY_MS,
+            at,
+          ),
+          this.store.statement(
+            "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN changes()=1 THEN 1 ELSE 0 END)",
+            acceptGuard,
+          ),
+          this.store.statement(
+            "DELETE FROM transaction_guards WHERE guard_id=?",
+            acceptGuard,
           ),
         ],
       };
     });
     return {
       outcome,
-      credit: this.store.creditView(await this.owned(principal, id)),
+      credit: this.store.creditView(await this.owned(principal, id), this.now()),
     };
   }
   async intent(principal: RewardPrincipal): Promise<VerificationIntent> {
     await this.expire();
-    const eligible = await this.store
-      .statement(
-        "SELECT 1 AS present FROM reward_credits WHERE program_id=? AND account_id=? AND wallet=? AND claim_state='unclaimed' LIMIT 1",
-        this.store.program,
-        principal.accountId,
-        principal.wallet,
-      )
-      .first();
-    insist(eligible, "reward_claim_not_available", 409);
     const intentId = crypto.randomUUID(),
       key = token(),
-      challenge = BigInt(`0x${token().slice(0, 32)}`).toString(),
-      expires = this.now() + 300000;
+      challenge = BigInt(`0x${token().slice(0, 32)}`).toString();
     const selected = await this.store.atomic(async () => {
+      const at = this.now();
+      const status = await this.unclaimedStatus(principal, at);
+      if (status !== "eligible") this.refuseIneligible(status);
+      this.provider.assertConfigured?.();
       const open = await this.store
         .statement(
           "SELECT * FROM reward_verification_intents WHERE program_id=? AND account_id=? AND wallet=? AND state IN ('opening','pending') AND expires_at>? ORDER BY expires_at DESC LIMIT 1",
           this.store.program,
           principal.accountId,
           principal.wallet,
-          this.now(),
+          at,
         )
         .first<IntentRow>();
       if (open) return { value: { row: open, create: false }, statements: [] };
+      const expires = at + 300000;
       const row: IntentRow = {
         intent_id: intentId,
         account_id: principal.accountId,
@@ -124,11 +205,20 @@ export class RewardClaims {
         state: "opening",
         expires_at: expires,
       };
+      const insertGuard = token();
       return {
         value: { row, create: true },
         statements: [
           this.store.statement(
-            "INSERT INTO reward_verification_intents(intent_id,program_id,account_id,wallet,challenge,key_hex,provider_id,launch_url,state,expires_at) VALUES(?,?,?,?,?,?,'','','opening',?)",
+            `INSERT INTO reward_verification_intents(intent_id,program_id,account_id,wallet,challenge,key_hex,provider_id,launch_url,state,expires_at)
+             SELECT ?,?,?,?,?,?,'','','opening',?
+             WHERE EXISTS (
+               SELECT 1 FROM reward_credits c
+               JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+               WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
+                 AND c.claim_state='unclaimed'
+                 AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+             )`,
             intentId,
             this.store.program,
             principal.accountId,
@@ -136,11 +226,29 @@ export class RewardClaims {
             challenge,
             key,
             expires,
+            this.store.program,
+            principal.accountId,
+            principal.wallet,
+            REWARD_CLAIM_EXPIRY_MS,
+            at,
+          ),
+          this.store.statement(
+            "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN changes()=1 THEN 1 ELSE 0 END)",
+            insertGuard,
+          ),
+          this.store.statement(
+            "DELETE FROM transaction_guards WHERE guard_id=?",
+            insertGuard,
           ),
         ],
       };
     });
     if (selected.create) {
+      const dispatchStatus = await this.unclaimedStatus(principal, this.now());
+      if (dispatchStatus !== "eligible") {
+        await this.expireIntent(intentId);
+        this.refuseIneligible(dispatchStatus);
+      }
       const { externalNullifier } = rewardProgramScope(this.store.program);
       // Durable opening intent precedes provider dispatch. An unknown response is not replayed.
       const opened = await this.provider.open(
@@ -148,7 +256,7 @@ export class RewardClaims {
         externalNullifier,
         challenge,
         Uint8Array.from(Buffer.from(key, "hex")),
-        expires,
+        selected.row.expires_at,
       );
       insist(
         /^[a-zA-Z0-9_-]{1,256}$/.test(opened.id) &&
@@ -202,18 +310,17 @@ export class RewardClaims {
       ["opening", "pending"].includes(row.state) &&
       row.expires_at <= this.now()
     ) {
-      await this.store.atomic(async () => ({
-        value: null,
-        statements: [
-          this.store.statement(
-            "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND state IN ('opening','pending')",
-            id,
-          ),
-        ],
-      }));
+      await this.expireIntent(id);
       row = { ...row, state: "expired", launch_url: "" };
     }
     if (poll && row.state === "pending") {
+      // Never poll the external provider for an already-open intent after the
+      // last eligible unclaimed credit has expired.
+      const prePollStatus = await this.unclaimedStatus(principal, this.now());
+      if (prePollStatus !== "eligible") {
+        await this.expireIntent(id);
+        this.refuseIneligible(prePollStatus);
+      }
       const { scope, externalNullifier } = rewardProgramScope(
         this.store.program,
       );
@@ -227,7 +334,8 @@ export class RewardClaims {
       if (subject !== null) {
         const subjectHash = rewardSubject(scope, subject),
           current = row;
-        const state = await this.store.atomic(async () => {
+        const result = await this.store.atomic(async () => {
+          const at = this.now();
           const saved = await this.store
             .statement(
               "SELECT state,expires_at FROM reward_verification_intents WHERE intent_id=?",
@@ -236,12 +344,30 @@ export class RewardClaims {
             .first<{ state: IntentRow["state"]; expires_at: number }>();
           insist(saved, "reward_intent_not_found", 404);
           if (saved.state !== "pending")
-            return { value: saved.state, statements: [] };
-          insist(
-            saved.expires_at > this.now(),
-            "reward_verification_expired",
-            409,
-          );
+            return {
+              value: {
+                state: saved.state,
+                ineligible: null as "expired" | "none" | null,
+              },
+              statements: [],
+            };
+          insist(saved.expires_at > at, "reward_verification_expired", 409);
+          const postPollStatus = await this.unclaimedStatus(principal, at);
+          if (postPollStatus !== "eligible") {
+            return {
+              value: {
+                state: "expired" as const,
+                ineligible: postPollStatus as "expired" | "none",
+              },
+              statements: [
+                this.store.statement(
+                  "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE intent_id=? AND program_id=? AND state='pending'",
+                  id,
+                  this.store.program,
+                ),
+              ],
+            };
+          }
           const bindings = await this.store
             .statement(
               "SELECT account_id,subject_hash,wallet FROM reward_subjects WHERE program_id=? AND (account_id=? OR subject_hash=?)",
@@ -264,7 +390,10 @@ export class RewardClaims {
             ? ("subject_conflict" as const)
             : ("verified" as const);
           return {
-            value: state,
+            value: {
+              state,
+              ineligible: null as "expired" | "none" | null,
+            },
             statements: [
               ...(conflict
                 ? []
@@ -275,7 +404,7 @@ export class RewardClaims {
                       principal.accountId,
                       principal.wallet,
                       subjectHash,
-                      this.now(),
+                      at,
                     ),
                   ]),
               this.store.statement(
@@ -286,20 +415,30 @@ export class RewardClaims {
               ...(conflict
                 ? [
                     this.store.statement(
-                      "UPDATE reward_credits SET claim_state='subject_conflict' WHERE program_id=? AND account_id=? AND claim_state='unclaimed'",
+                      `UPDATE reward_credits SET claim_state='subject_conflict'
+                       WHERE program_id=? AND account_id=? AND claim_state='unclaimed'
+                         AND EXISTS (
+                           SELECT 1 FROM reward_offers o
+                           WHERE o.program_id=reward_credits.program_id
+                             AND o.offer_id=reward_credits.offer_id
+                             AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+                         )`,
                       this.store.program,
                       principal.accountId,
+                      REWARD_CLAIM_EXPIRY_MS,
+                      at,
                     ),
                   ]
                 : []),
             ],
           };
         });
-        row = { ...current, state, launch_url: "" };
+        if (result.ineligible !== null) this.refuseIneligible(result.ineligible);
+        row = { ...current, state: result.state, launch_url: "" };
       }
     }
     return {
-      intent_id: id,
+      intent_id: row.intent_id,
       state: row.state,
       expires_at: row.expires_at,
       launch_url: row.state === "pending" ? row.launch_url : null,

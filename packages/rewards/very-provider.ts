@@ -1,12 +1,13 @@
 import { boundSubject } from "./very-proof.ts";
-import { hostedProvider } from "./very-transport.ts";
+import { hostedProvider, type VeryEndpoints } from "./very-transport.ts";
 import type { RewardVerificationProvider } from "./contracts.ts";
 
 /** No credential/palm data is accepted from a browser callback. Poll the encrypted provider session. */
 export function rewardVeryProvider(
   fetcher: typeof fetch = fetch,
+  endpoints?: VeryEndpoints,
 ): RewardVerificationProvider {
-  const hosted = hostedProvider(fetcher);
+  const hosted = hostedProvider(fetcher, endpoints);
   return {
     async open(appId, scope, challenge, key, expiresAt) {
       const session = await hosted.open(

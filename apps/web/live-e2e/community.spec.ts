@@ -821,13 +821,13 @@ test("Karaoke retains its song route across reload and reads server attempt stat
     .click();
   await page.getByRole("button", { name: "Karaoke", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "Start karaoke", exact: true }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   const postId = new URL(page.url()).searchParams.get("sing");
   expect(postId).toBe("0x" + "3".repeat(64));
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "Start karaoke", exact: true }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
   expect(attemptReads).toBe(2);
@@ -929,6 +929,49 @@ test("intentional owner-profile refusal remains unavailable rather than an inven
     page.getByRole("button", { name: "Sign out", exact: true }),
   ).toBeEnabled();
 });
+
+for (const [label, width, height, triggerSelector] of [
+  ["phone", 390, 844, '[data-profile-more="sheet"]'],
+  ["desktop", 1280, 900, '[data-profile-more="menu"]'],
+] as const) {
+  test(`profile More > Share uses canonical public author URL without inherited query state (${label})`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.addInitScript(() => {
+      const shared: Array<{ title?: string; url?: string }> = [];
+      Object.assign(window, { __profileShareCalls: shared });
+      Object.defineProperty(navigator, "share", {
+        configurable: true,
+        value: async (data: { title?: string; url?: string }) => {
+          shared.push(data);
+        },
+      });
+    });
+    await serve(page, true, false, false, "strict-origin");
+    await page.goto(origin + "/?ref=review-marker#/account");
+    await expect(page.locator("[data-profile-layout]")).toBeVisible();
+    await page.locator(triggerSelector).click();
+    await page.locator('[data-profile-more-action="share"]').click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __profileShareCalls: Array<{ title?: string; url?: string }>;
+              }
+            ).__profileShareCalls,
+        ),
+      )
+      .toEqual([
+        {
+          title: "Fixture member",
+          url: `${origin}/#profile-${ownerAuthorId}`,
+        },
+      ]);
+  });
+}
 
 test("anonymous mobile publish keeps the community sign-in path and no private composer", async ({
   page,

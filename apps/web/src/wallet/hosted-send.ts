@@ -36,11 +36,11 @@ export function browserSendLock(): SendLock {
           "pirate.wallet-navigation/1:" + key,
           { ifAvailable: true },
           async (lock) => {
-            if (!lock) throw Error("MOSS is already opening in another tab.");
+            if (!lock) throw Error("Your wallet is already opening in another tab.");
             return work();
           },
         );
-      if (inFlight.has(key)) throw Error("MOSS is already opening.");
+      if (inFlight.has(key)) throw Error("Your wallet is already opening.");
       inFlight.add(key);
       try {
         return await work();
@@ -62,7 +62,7 @@ export async function sendHostedReward(
     const moss = await connectRewardWallet(view.address, load);
     if (signal?.aborted) throw Error("Send was closed before opening.");
     if (!moss.send)
-      throw Error("MOSS Send is unavailable. Open your wallet to continue.");
+      throw Error("Wallet Send is unavailable. Open your wallet to continue.");
     let result: unknown;
     try {
       result = await moss.send({ token: view.token as `0x${string}` });

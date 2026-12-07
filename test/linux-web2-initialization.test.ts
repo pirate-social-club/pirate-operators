@@ -350,47 +350,47 @@ test(
     });
     assert.equal(selectWeb2PrivateDance(songMigrations), false);
     assert.equal(selectWeb2PrivateDance(privateDanceMigrations), true);
+    const addedPrivateDance = privateDanceMigrations.filter(
+      (row) => !songMigrations.some((base) => base.name === row.name),
+    );
     assert.deepEqual(
-      privateDanceMigrations.slice(nativeMigrationNames.length).map((r) => r.name),
+      addedPrivateDance.map((r) => r.name),
       [
         "0022_dance_private_practice.sql",
         "0023_dance_private_verdict_release.sql",
       ],
     );
+    const dance0022 = addedPrivateDance[0]!;
+    const dance0023 = addedPrivateDance[1]!;
     // Partial, reordered, or hash-tampered plans refuse cleanly.
     assert.throws(
-      () => selectWeb2PrivateDance(privateDanceMigrations.slice(0, -1)),
+      () =>
+        selectWeb2PrivateDance(
+          privateDanceMigrations.filter((r) => r.name !== dance0023.name),
+        ),
+      /web2_private_dance_migrations_changed/,
+    );
+    assert.throws(
+      () => selectWeb2PrivateDance([...songMigrations, dance0023]),
+      /web2_private_dance_migrations_changed/,
+    );
+    assert.throws(
+      () => selectWeb2PrivateDance([...songMigrations, dance0023, dance0022]),
       /web2_private_dance_migrations_changed/,
     );
     assert.throws(
       () =>
-        selectWeb2PrivateDance([
-          ...songMigrations,
-          privateDanceMigrations.at(-1)!,
-        ]),
-      /web2_private_dance_migrations_changed/,
-    );
-    assert.throws(
-      () =>
-        selectWeb2PrivateDance([
-          ...songMigrations,
-          privateDanceMigrations.at(-1)!,
-          privateDanceMigrations.at(-2)!,
-        ]),
-      /web2_private_dance_migrations_changed/,
-    );
-    assert.throws(
-      () =>
-        selectWeb2PrivateDance([
-          ...privateDanceMigrations.slice(0, -1),
-          { ...privateDanceMigrations.at(-1)!, sha256: "00".repeat(32) },
-        ]),
+        selectWeb2PrivateDance(
+          privateDanceMigrations.map((r) =>
+            r.name === dance0023.name ? { ...r, sha256: "00".repeat(32) } : r,
+          ),
+        ),
       /web2_private_dance_migrations_changed/,
     );
 
     const f = await nativeProducerFixture(false);
     t.after(f.dispose);
-    for (const row of privateDanceMigrations.slice(nativeMigrationNames.length)) {
+    for (const row of addedPrivateDance) {
       await f.db.batch(
         row.statements.filter((s) => s.trim()).map((s) => f.db.prepare(s)),
       );
@@ -555,7 +555,7 @@ test(
       objectEtag: string;
     };
     assert.equal(firstBody.initialized, true);
-    assert.equal(firstBody.migrations, 21);
+    assert.equal(firstBody.migrations, 22);
     assert.equal(firstBody.releaseSha256, privateDanceReleaseSha);
 
     const linuxLedger = (
@@ -565,7 +565,7 @@ test(
         )
         .all()
     ).results;
-    assert.equal(linuxLedger.length, 21);
+    assert.equal(linuxLedger.length, 22);
     assert.equal(
       await db
         .prepare("SELECT count(*) AS n FROM setup_schema WHERE version=23")
@@ -643,7 +643,7 @@ test(
     assert.equal(rerunResp.status, 200);
     const rerunBody = (await rerunResp.json()) as typeof firstBody;
     assert.equal(rerunBody.initialized, true);
-    assert.equal(rerunBody.migrations, 21);
+    assert.equal(rerunBody.migrations, 22);
     assert.equal(rerunBody.releaseSha256, privateDanceReleaseSha);
     assert.deepEqual(
       (
@@ -730,14 +730,25 @@ test(
     assert.deepEqual(await readSchema(preflightDb), emptySchemaBefore);
 
     // 2b. Partial (0022-only and 0023-only) and out-of-order (0023 before 0022) Dance pairs.
+    const dance0022 = privateDanceMigrations.find(
+      (r) => r.name === "0022_dance_private_practice.sql",
+    )!;
+    const dance0023 = privateDanceMigrations.find(
+      (r) => r.name === "0023_dance_private_verdict_release.sql",
+    )!;
+    const nonDanceMigrations = privateDanceMigrations.filter(
+      (r) => r !== dance0022 && r !== dance0023,
+    );
+    const dance0022Index = privateDanceMigrations.indexOf(dance0022);
+    const withInsertedDance = (pair: typeof privateDanceMigrations) => [
+      ...nonDanceMigrations.slice(0, dance0022Index),
+      ...pair,
+      ...nonDanceMigrations.slice(dance0022Index),
+    ];
     for (const badMigrations of [
-      privateDanceMigrations.slice(0, -1),
-      [...songMigrations, privateDanceMigrations.at(-1)!],
-      [
-        ...songMigrations,
-        privateDanceMigrations.at(-1)!,
-        privateDanceMigrations.at(-2)!,
-      ],
+      withInsertedDance([dance0022]),
+      withInsertedDance([dance0023]),
+      withInsertedDance([dance0023, dance0022]),
     ]) {
       const badMeter = countDbAccess(preflightDb);
       await assert.rejects(
@@ -763,13 +774,9 @@ test(
     }
 
     // 2c. Tampered migration bytes in 0023 fail before applying 0001..0022 or creating ledger.
-    const tamperedMigrations = [
-      ...privateDanceMigrations.slice(0, -1),
-      {
-        ...privateDanceMigrations.at(-1)!,
-        sql: privateDanceMigrations.at(-1)!.sql + "\n",
-      },
-    ];
+    const tamperedMigrations = privateDanceMigrations.map((r) =>
+      r === dance0023 ? { ...r, sql: r.sql + "\n" } : r,
+    );
     const tamperedMeter = countDbAccess(preflightDb);
     await assert.rejects(
       bootstrapModule.default.fetch(
@@ -792,7 +799,7 @@ test(
     assert.equal(tamperedMeter.calls(), 0);
     assert.deepEqual(await readSchema(preflightDb), emptySchemaBefore);
 
-    // 3. Default Song profile remains intact (19 migrations) and single-release bootstrap
+    // 3. Default Song profile remains intact (20 migrations) and single-release bootstrap
     //    fails closed on incompatible plans and cross-release in-place upgrade without mutating
     //    sqlite_schema or retained migration ledgers.
     const songRuntime = new Miniflare({
@@ -817,7 +824,7 @@ test(
     );
     assert.equal(songResp.status, 200);
     const songBody = (await songResp.json()) as typeof firstBody;
-    assert.equal(songBody.migrations, 19);
+    assert.equal(songBody.migrations, 20);
     for (const table of [
       "dance_host_context",
       "dance_source3_requests",
@@ -869,12 +876,8 @@ test(
       /Private Dance requires the native Web2 schema/,
     );
     for (const badMigrations of [
-      privateDanceMigrations.slice(0, -1),
-      [
-        ...songMigrations,
-        privateDanceMigrations.at(-1)!,
-        privateDanceMigrations.at(-2)!,
-      ],
+      withInsertedDance([dance0022]),
+      withInsertedDance([dance0023, dance0022]),
     ]) {
       await assert.rejects(
         bootstrapModule.default.fetch(
@@ -984,7 +987,7 @@ test(
               supportedAlchemyUpgradePath:
                 "Alchemy D1 migrator upgrades 0001..0022 (and privateDance at 0022) to 0023_dance_private_verdict_release.sql in place while preserving retained rows and ledger (verified in test/dance-private-practice-migration.test.ts).",
               linuxSingleReleaseBootstrapRefusal:
-                "deploy/linux/maintenance.bootstrap.mjs enforces per-row release_sha256 equality on _pirate_linux_migrations and exact manifest_sha256/release_sha256/schema_json equality on _pirate_web2_schema; cross-release in-place upgrade from default Song (19 migrations) to privateDance (21 migrations) fails closed with 'Migration ledger changed' leaving all retained data and ledgers untouched.",
+                "deploy/linux/maintenance.bootstrap.mjs enforces per-row release_sha256 equality on _pirate_linux_migrations and exact manifest_sha256/release_sha256/schema_json equality on _pirate_web2_schema; cross-release in-place upgrade from default Song (20 migrations) to privateDance (22 migrations) fails closed with 'Migration ledger changed' leaving all retained data and ledgers untouched.",
             },
           },
           null,

@@ -8,7 +8,11 @@ import {
   consumeLessonGrade,
   newLesson,
 } from "../packages/study/lesson.ts";
-import { selectStudyLessonLines } from "../packages/study/line-selection.ts";
+import {
+  normalizeStudyLineText,
+  selectStudyLessonLines,
+  type StudyLinePractice,
+} from "../packages/study/line-selection.ts";
 import type { TelegramSpeechJob } from "./telegram-speech.ts";
 import {
   TELEGRAM_HISTORY_MS,
@@ -173,10 +177,17 @@ export class TelegramTrialLessons {
       "telegram_wrong_community",
       403,
     );
+    // Guest practice history mirrors the web selection input: every assessed
+    // attempt counts once per line, so later lessons prefer unpractised lines.
+    const history = this.grants.store
+      .entries<StudyLinePractice>(
+        `trial-practice:${actorKey(actor)}:${digest([songKey])}:`,
+      )
+      .map((row) => row.value);
     const lines = selectStudyLessonLines(
       song.song,
       await this.catalog.lines(song.song),
-      [],
+      history,
     );
     const requestKey = `trial-request:${actorKey(actor)}:${requestId}`;
     return this.grants.store.transaction(() => {
@@ -381,10 +392,27 @@ export class TelegramTrialLessons {
       recordingDurationMs: durationMs,
       qualification: "not_evaluated",
     };
+    const consumed = consumeLessonGrade(record.state, attempt, finishedAt);
+    if (!grade.correct) {
+      const index = record.state.currentIndex!;
+      consumed.items[index]!.resolved = false;
+      consumed.status = "active";
+      consumed.completedAt = null;
+      consumed.completionReason = null;
+      consumed.currentIndex = index;
+    }
+    const practiceKey = `trial-practice:${actorKey(record.actor)}:${digest([record.songKey])}:${digest([normalizeStudyLineText(line.text), line.language])}`,
+      previousPractice = this.grants.store.get<StudyLinePractice>(practiceKey);
+    this.grants.store.set(practiceKey, {
+      text: line.text,
+      language: line.language,
+      presentations: (previousPractice?.presentations ?? 0) + 1,
+      lastPractisedAt: finishedAt,
+    });
     return {
       ...record,
       revision: record.revision + 1,
-      state: consumeLessonGrade(record.state, attempt, finishedAt),
+      state: consumed,
     };
   }
 }

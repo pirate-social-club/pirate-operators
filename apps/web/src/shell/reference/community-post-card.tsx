@@ -20,7 +20,6 @@ function SongPost(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
-  crossOrigin?: "anonymous" | "use-credentials";
 }) {
   return (
     <SongContentFrame
@@ -54,7 +53,6 @@ export function CommunityPostCard(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
-  crossOrigin?: "anonymous" | "use-credentials";
 }) {
   const author = () => props.post.authorHandle ?? "Unknown author";
   return (
@@ -207,7 +205,6 @@ export function CommunityPostCard(props: {
             detail={props.detail}
             crossOrigin={props.crossOrigin}
             isolatePlayback={props.isolatePlayback}
-            crossOrigin={props.crossOrigin}
           />
         </Show>
       </Show>

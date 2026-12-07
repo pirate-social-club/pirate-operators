@@ -18,7 +18,7 @@ export function KaraokeRouteLoadingState(props: KaraokeRouteLoadingStateProps) {
       ariaLabel={props.label ?? "Loading"}
       ariaLive="polite"
       contentClass="items-center justify-center"
-      header={props.onExit ? <ActivityProgressHeader exitLabel="Exit karaoke" onExit={props.onExit} /> : undefined}
+      header={props.onExit ? <ActivityProgressHeader exitIcon="close" exitLabel="Exit karaoke" onExit={props.onExit} /> : undefined}
     >
       <h1 class="sr-only">{props.label ?? "Loading"}</h1>
       <Spinner class="size-6" decorative />
@@ -46,7 +46,7 @@ export function KaraokeRouteLoadFailureState(props: KaraokeRouteLoadFailureState
     <LearningActivityFrame
       as="main"
       header={props.onGoHome ? (
-        <ActivityProgressHeader exitLabel="Exit karaoke" onExit={props.onGoHome} />
+        <ActivityProgressHeader exitIcon="close" exitLabel="Exit karaoke" onExit={props.onGoHome} />
       ) : undefined}
       footer={(
         <ActivityFooter

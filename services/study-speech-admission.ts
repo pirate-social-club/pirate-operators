@@ -92,13 +92,26 @@ export class CommunitySpeechAdmission {
         }>("SELECT policy FROM speech_admission_scope WHERE id=1")
         .toArray()[0];
       // A cap/key change is a new reviewed generation, never a mid-day reset.
-      check(
-        !old || old.policy === digest(policy),
-        "speech_admission_policy_changed",
-      );
+      // Each widening names its exact reviewed predecessors; reservation rows
+      // carry over either way, so usage already charged today stays charged.
+      const nextPolicy = digest(policy);
+      if (old && old.policy !== nextPolicy) {
+        const predecessors: string[] = [
+          { dailyUnits: 1, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 },
+          { dailyUnits: 6, websiteStudyReservedUnits: 1, telegramTrialUnits: 5 },
+        ].map((caps) => digest({ ...policy, ...caps }));
+        check(
+          predecessors.includes(old.policy),
+          "speech_admission_policy_changed",
+        );
+        storage.sql.exec(
+          "UPDATE speech_admission_scope SET policy=? WHERE id=1",
+          nextPolicy,
+        );
+      }
       storage.sql.exec(
         "INSERT OR IGNORE INTO speech_admission_scope VALUES(1,?)",
-        digest(policy),
+        nextPolicy,
       );
     });
   }

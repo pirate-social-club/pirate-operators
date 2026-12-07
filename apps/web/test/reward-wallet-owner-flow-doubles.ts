@@ -132,7 +132,7 @@ export function sourceSendFixture(
       symbol: "test USDm",
       label: "MegaETH testnet",
       feeDescription:
-        "MOSS uses the quoted fee reserve. Unused reserve returns to your wallet.",
+        "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
     },
     async sender() {
       return { address: sourceSender };

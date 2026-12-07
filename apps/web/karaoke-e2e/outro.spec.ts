@@ -159,7 +159,7 @@ test("scoring releases the microphone while the outro plays to its natural end",
   await connectLearner(page, 9);
   await openPublishedKaraoke(page);
   await page
-    .getByRole("button", { name: "Start karaoke", exact: true })
+    .getByRole("button", { name: "Start", exact: true })
     .click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect.poll(() => closed, { timeout: 40000 }).toBe(true);

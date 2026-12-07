@@ -64,6 +64,12 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import {
+  applyWeb2TelegramToGraph,
+  assertNoDirectTelegramGraphBindings,
+  validateWeb2TelegramPolicy,
+  type Web2TelegramPolicySelection,
+} from "./web2-telegram-release.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
 import {
   web2ApplicationReleaseBody,
@@ -95,6 +101,8 @@ export interface Web2RuntimeBindingPolicy {
   retiredBindingPolicyDigest?: string;
   /** Optional opt-in private Study, Karaoke, and Dance activity graph policy. */
   privatePractice?: Web2PrivatePracticePolicySelection;
+  /** Optional opt-in signup-free Telegram runtime policy. */
+  telegram?: Web2TelegramPolicySelection;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -263,6 +271,8 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   );
   assert(!policy.graph.secretBindings.some(x=>ownerBindingNames.includes(x.name)) &&
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
+  assertNoDirectTelegramGraphBindings(policy.graph);
+  if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
   if (policy.privatePractice) {
     assert(
       policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
@@ -402,13 +412,19 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         ] : []),
       ],
     };
-    if (!policy.privatePractice) return baseGraph;
-    const produced = buildWeb2PrivatePracticeFromPolicy(
-      draft.deployment,
-      baseGraph.durableScope,
-      policy.privatePractice,
-    );
-    return applyWeb2PrivatePracticeToGraph(baseGraph, produced).graph;
+    let finalGraph = baseGraph;
+    if (policy.privatePractice) {
+      const produced = buildWeb2PrivatePracticeFromPolicy(
+        draft.deployment,
+        finalGraph.durableScope,
+        policy.privatePractice,
+      );
+      finalGraph = applyWeb2PrivatePracticeToGraph(finalGraph, produced).graph;
+    }
+    if (policy.telegram) {
+      finalGraph = applyWeb2TelegramToGraph(finalGraph, policy.telegram).graph;
+    }
+    return finalGraph;
   }
   function admissionFor(
     draft: LinuxWeb2Draft,

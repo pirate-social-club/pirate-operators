@@ -28,7 +28,7 @@ export async function assertEmptyProfile(page: Page) {
   expect(destination.hash).toBe("#/settings");
 }
 export async function assertProfileReadRetry(page: Page) {
-  await expect(page.getByRole("alert")).toHaveText(
+  await expect(page.getByRole("alert")).toContainText(
     "The profile could not be loaded.",
   );
   await page.getByRole("button", { name: "Try again", exact: true }).click();

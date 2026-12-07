@@ -164,7 +164,7 @@ function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "
 async function start(host: HTMLElement) {
   const button = await vi.waitFor(() => {
     const value = [...host.querySelectorAll("button")].find(
-      (node) => node.textContent?.trim() === "Start karaoke",
+      (node) => node.textContent?.trim() === "Start",
     );
     expect(value).toBeDefined();
     return value!;
@@ -409,12 +409,12 @@ test("an unknown Karaoke start checks itself and centers a safe retry when nothi
   await vi.waitFor(() =>
     expect(
       [...host.querySelectorAll("button")].some(
-        (node) => node.textContent?.trim() === "Start karaoke",
+        (node) => node.textContent?.trim() === "Start",
       ),
     ).toBe(true),
   );
   const button = [...host.querySelectorAll("button")].find(
-    (node) => node.textContent?.trim() === "Start karaoke",
+    (node) => node.textContent?.trim() === "Start",
   )!;
   vi.useFakeTimers();
   button!.click();
@@ -441,7 +441,7 @@ test("an unknown Karaoke start checks itself and centers a safe retry when nothi
   expect(retry).toBeDefined();
   expect(
     [...host.querySelectorAll("button")].some(
-      (node) => node.textContent?.trim() === "Start karaoke",
+      (node) => node.textContent?.trim() === "Start",
     ),
   ).toBe(false);
   expect(service.ticket).toHaveBeenCalledOnce();
@@ -461,12 +461,12 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
   await vi.waitFor(() =>
     expect(
       [...host.querySelectorAll("button")].some(
-        (node) => node.textContent?.trim() === "Start karaoke",
+        (node) => node.textContent?.trim() === "Start",
       ),
     ).toBe(true),
   );
   const button = [...host.querySelectorAll("button")].find(
-    (node) => node.textContent?.trim() === "Start karaoke",
+    (node) => node.textContent?.trim() === "Start",
   )!;
   vi.useFakeTimers();
   button!.click();
