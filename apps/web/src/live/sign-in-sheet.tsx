@@ -14,6 +14,7 @@ export type SignInSheetState = "working" | "failed" | "unavailable";
 export interface SignInSheetProps {
   readonly open: boolean;
   readonly state: SignInSheetState;
+  readonly busy?: boolean;
   readonly errorMessage?: string | null;
   readonly forceMobile?: boolean;
   readonly onContinue?: () => void;
@@ -84,7 +85,7 @@ export function SignInSheet(props: SignInSheetProps) {
               </div>
               <Button
                 class="h-12 w-full"
-                disabled={props.state === "unavailable"}
+                disabled={props.state === "unavailable" || props.busy}
                 onClick={() => props.onContinue?.()}
               >
                 Continue

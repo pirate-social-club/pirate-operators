@@ -73,6 +73,7 @@ export interface YourSongsPageProps {
     | "not-yet-available";
   navigate: (href: string) => void;
   onSignIn?: () => void;
+  signInDisabled?: boolean;
   onRetry?: () => void;
   onLoadMore?: () => void;
   loadingMore?: boolean;
@@ -282,7 +283,9 @@ export function YourSongsPage(props: YourSongsPageProps) {
           <Card>
             <CardContent class="flex flex-col items-start gap-4 p-6">
               <Type as="p">Sign in to see your songs.</Type>
-              <Button onClick={props.onSignIn}>Sign in</Button>
+              <Button disabled={props.signInDisabled} onClick={props.onSignIn}>
+                Sign in
+              </Button>
             </CardContent>
           </Card>
         </Show>

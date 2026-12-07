@@ -234,6 +234,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                 <Show when={props.canSignIn}>
                   <Button
                     class="h-10 rounded-full bg-background/75 px-4 text-sm font-semibold text-foreground backdrop-blur-sm hover:bg-background/90 md:hidden"
+                    disabled={props.busy || props.settling}
                     size="sm"
                     variant="ghost"
                     onClick={props.onSignIn}
@@ -314,6 +315,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               trendingState="ready"
               navigate={navigateFromSongs}
               onSignIn={props.onSignIn}
+              signInDisabled={props.busy || props.settling}
               onRetry={props.onRefresh}
             />
           )}
@@ -486,7 +488,11 @@ function AccountSettings(props: CommunityPagesProps & { profile?: boolean }) {
               <>
                 <Type>Sign in to manage your profile.</Type>
                 <Show when={props.canSignIn}>
-                  <Button class="self-start" onClick={props.onSignIn}>
+                  <Button
+                    class="self-start"
+                    disabled={props.busy || props.settling}
+                    onClick={props.onSignIn}
+                  >
                     Sign in
                   </Button>
                 </Show>

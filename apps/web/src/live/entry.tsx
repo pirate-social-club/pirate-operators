@@ -260,6 +260,7 @@ async function moss() {
 }
 
 function preloadMoss() {
+  if (mossInitPromise) return;
   void moss().catch(() => {
     // Preload failure is surfaced cleanly when the user selects Continue.
   });
@@ -339,6 +340,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   const [signInError, setSignInError] = createSignal<string | null>(null);
   let signInAttempt = 0;
   let cancelSignInWait: (() => void) | null = null;
+  let runSerial = 0;
+  let activeSignInRun: number | null = null;
   class SignInCancelledByUser extends Error {
     constructor() {
       super("Sign-in was cancelled.");
@@ -354,6 +357,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     hideMossFrame(true);
     setSignInSheet(null);
     setSignInError(null);
+    if (activeSignInRun !== null && activeSignInRun === runSerial) {
+      activeSignInRun = null;
+      runSerial++;
+      setBusy(false);
+    }
     if (settling()) {
       setSettling(false);
       membership.sync();
@@ -1094,13 +1102,19 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }).catch(() => null);
     if (current === offersRequest) setRewardOffers(offers);
   }
-  async function run(action: () => Promise<void>) {
+  async function run(
+    action: () => Promise<void>,
+    options?: { signIn?: boolean },
+  ) {
     if (busy()) return;
+    const serial = ++runSerial;
+    if (options?.signIn) activeSignInRun = serial;
     setBusy(true);
     setStatusError(false);
     try {
       await action();
     } catch (failure) {
+      if (serial !== runSerial) return;
       setStatusError(true);
       setStatus(
         failure instanceof Error
@@ -1108,7 +1122,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           : "This step could not complete.",
       );
     } finally {
-      setBusy(false);
+      if (activeSignInRun === serial) activeSignInRun = null;
+      if (serial === runSerial) setBusy(false);
     }
   }
   class SignInProviderCancelled extends Error {
@@ -1159,7 +1174,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setSignInSheet("unavailable");
       return;
     }
-    void run(signIn);
+    void run(signIn, { signIn: true });
   }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
@@ -1683,7 +1698,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     openMemberRoute();
     if (!session()) {
       if (capabilities()?.signIn !== true) { setStatus("Sign in is unavailable."); return; }
-      await run(signIn);
+      await run(signIn, { signIn: true });
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session() ||
       !memberJoinRoute(new URL(location.href))) return;
@@ -2466,8 +2481,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       <SignInSheet
         open={signInSheet() !== null}
         state={signInSheet() ?? "working"}
+        busy={busy() || settling()}
         errorMessage={signInError()}
-        onContinue={() => void run(signIn)}
+        onContinue={() => void run(signIn, { signIn: true })}
         onCancel={cancelSignIn}
         onOpenChange={(open) => {
           if (!open) cancelSignIn();

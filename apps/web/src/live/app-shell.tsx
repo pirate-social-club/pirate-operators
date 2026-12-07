@@ -177,6 +177,7 @@ export function CommunityAppShell(props: {
               onClick: props.onSignIn,
               prepare: () => props.onPrepareSignIn?.(),
               preload: () => props.onPrepareSignIn?.(),
+              disabled: props.busy,
             }
           : undefined
       }
@@ -311,7 +312,8 @@ export function CommunityAppShell(props: {
                   <Show when={!props.signedIn && props.ready && props.canSignIn}>
                     <button
                       type="button"
-                      class="pointer-events-auto cursor-pointer rounded-lg px-2 py-2 text-base font-semibold leading-6 text-primary-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      disabled={props.busy}
+                      class="pointer-events-auto cursor-pointer rounded-lg px-2 py-2 text-base font-semibold leading-6 text-primary-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
                       onClick={props.onSignIn}
                     >
                       Sign in

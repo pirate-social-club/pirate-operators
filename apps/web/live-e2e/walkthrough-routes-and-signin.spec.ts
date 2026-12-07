@@ -346,15 +346,26 @@ function walletIframeHtml(behaviors: readonly ("approve" | "cancel" | "blocked")
     import { WindowMessenger, connect } from "/penpal.mjs";
     const queue = ${JSON.stringify(behaviors)};
     let idx = 0;
+    const report = (phase, attempt, outcome) =>
+      fetch("/__test/provider-event?phase=" + encodeURIComponent(phase) + "&attempt=" + attempt + "&outcome=" + encodeURIComponent(outcome));
     const messenger = new WindowMessenger({ remoteWindow: window.parent, allowedOrigins: ["*"] });
     const conn = connect({
       messenger,
       methods: {
         status: async () => ({ status: "disconnected" }),
         connect: async () => {
-          const next = queue[Math.min(idx++, queue.length - 1)] || "approve";
-          if (next === "cancel") return { status: "cancelled" };
-          if (next === "blocked") throw new Error("Popup blocked by browser");
+          const attempt = ++idx;
+          const next = queue[Math.min(attempt - 1, queue.length - 1)] || "approve";
+          await report("start", attempt, next);
+          if (next === "cancel") {
+            await report("done", attempt, "cancelled");
+            return { status: "cancelled" };
+          }
+          if (next === "blocked") {
+            await report("done", attempt, "blocked");
+            throw new Error("Popup blocked by browser");
+          }
+          await report("done", attempt, "connected");
           return { status: "connected", address: ${JSON.stringify(WALLET_ADDRESS)}, network: "testnet" };
         },
         signMessage: async () => ({ status: "success", signature: "0x" + "aa".repeat(65) }),
@@ -598,7 +609,7 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
     }
   });
 
-  test("Sign in exercises Paper choose sheet (with Terms/Privacy), provider cancel, blocked popup recovery, verification failure recovery, and successful return", async ({
+  test("Direct Sign in exercises in-flight button readiness, provider cancel, blocked popup recovery (with Terms/Privacy), verification failure recovery, and successful return", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -608,14 +619,26 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       verifyFailsOnce: true,
     });
     const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+    const providerEvents: string[] = [];
+    const attempt1CancelGate = deferred();
 
     await page.route("https://account.megaeth.com/**", async (route) => {
-      const pathname = new URL(route.request().url()).pathname;
-      if (pathname === "/penpal.mjs") {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/penpal.mjs") {
         return route.fulfill({
           contentType: "application/javascript",
           body: penpalSrc,
         });
+      }
+      if (url.pathname === "/__test/provider-event") {
+        const phase = url.searchParams.get("phase") ?? "";
+        const attempt = url.searchParams.get("attempt") ?? "";
+        const outcome = url.searchParams.get("outcome") ?? "";
+        if (phase === "done" && attempt === "1") {
+          await attempt1CancelGate.promise;
+        }
+        providerEvents.push(`${phase}:${attempt}:${outcome}`);
+        return route.fulfill({ status: 204, body: "" });
       }
       return route.fulfill({
         contentType: "text/html",
@@ -627,15 +650,23 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
       await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
 
-      // 1. Attempt 1: clicking Sign in triggers MOSS directly (zero choose/waiting sheet); provider cancel returns straight to the page with zero alert.
+      // 1. Attempt 1: clicking Sign in triggers MOSS directly (zero intermediate sheet), disables Sign in while in flight,
+      // and returns cleanly once the provider cancel settles.
       const signInBtn = page.locator("aside").getByRole("button", { name: "Sign in", exact: true });
       await signInBtn.click();
+      await expect.poll(() => providerEvents).toContain("start:1:cancel");
+      await expect(signInBtn).toBeDisabled();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+      attempt1CancelGate.resolve();
+      await expect.poll(() => providerEvents).toContain("done:1:cancelled");
+      await expect(signInBtn).toBeEnabled({ timeout: 5000 });
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
       await expect(page.locator('[role="alert"]')).toHaveCount(0);
-      await expect(signInBtn).toBeEnabled({ timeout: 5000 });
 
-      // 2. Attempt 2: blocked popup -> transitions to "failed" with blocked-popup guidance and Terms/Privacy links.
+      // 2. Attempt 2: immediate retry once ready hits blocked popup -> transitions to "failed" with blocked-popup guidance and Terms/Privacy links.
       await signInBtn.click();
+      await expect.poll(() => providerEvents).toContain("done:2:blocked");
       const failedSheet = page.locator('[data-sign-in-state="failed"]');
       await expect(failedSheet).toBeVisible({ timeout: 5000 });
       await expect(failedSheet).toContainText(/blocked|pop-up/i);
@@ -644,21 +675,24 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
 
       // 3. Attempt 3: server verify returns 401 once -> transitions to "failed" with retryable error.
       await failedSheet.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect.poll(() => providerEvents).toContain("done:3:connected");
       await expect(page.locator('[data-sign-in-state="failed"]')).toBeVisible({ timeout: 5000 });
       await expect(page.locator('[data-sign-in-state="failed"]')).toContainText("Couldn’t sign in. Try again.");
 
       // 4. Attempt 4: succeeds cleanly and returns signed-in on the same route (/#/).
       await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect.poll(() => providerEvents).toContain("done:4:connected");
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, { timeout: 8000 });
       await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible();
       expect(await page.evaluate(() => location.hash)).toBe("#/");
       expect(server.state.verifiedIds).toEqual(["challenge-2"]);
     } finally {
+      attempt1CancelGate.resolve();
       await server.close();
     }
   });
 
-  test("Sign in waiting sheet never marks the MOSS provider iframe inert so interactive buttons inside the provider iframe remain clickable", async ({
+  test("Direct Sign in opens the MOSS provider iframe without an intermediate modal and keeps interactive buttons inside the provider iframe clickable", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -730,7 +764,7 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
     }
   });
 
-  test("MOSS iframe handling stays bound to the exact SDK-owned provider frame and leaves unrelated high-z-index or substring-matching frames untouched across Continue and Cancel", async ({
+  test("MOSS iframe handling stays bound to the exact SDK-owned provider frame, leaves unrelated high-z-index or substring-matching frames untouched across provider Cancel/Escape/retry, and never swallows immediate post-dismissal clicks", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -739,6 +773,7 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       signIn: true,
     });
     const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+    const providerConnects: number[] = [];
     const interactiveIframeHtml = `<!doctype html>
       <body style="margin:0;display:grid;place-items:center;height:100vh;background:#111;color:#fff;gap:12px;">
         <button id="cancel-btn" type="button" style="padding:12px 20px;">Cancel passkey</button>
@@ -747,6 +782,7 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
           import { WindowMessenger, connect } from "/penpal.mjs";
           let pendingResolve = null;
           let hostRemote = null;
+          let connectCount = 0;
           document.getElementById("cancel-btn").addEventListener("click", async () => {
             if (pendingResolve) {
               const res = pendingResolve;
@@ -769,6 +805,8 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
             methods: {
               status: async () => ({ status: "disconnected" }),
               connect: async () => {
+                const attempt = ++connectCount;
+                await fetch("/__test/connect?attempt=" + attempt);
                 await hostRemote?.show?.();
                 return new Promise((resolve) => { pendingResolve = resolve; });
               },
@@ -781,12 +819,16 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       </body>`;
 
     await page.route("https://account.megaeth.com/**", async (route) => {
-      const pathname = new URL(route.request().url()).pathname;
-      if (pathname === "/penpal.mjs") {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/penpal.mjs") {
         return route.fulfill({
           contentType: "application/javascript",
           body: penpalSrc,
         });
+      }
+      if (url.pathname === "/__test/connect") {
+        providerConnects.push(Number(url.searchParams.get("attempt")));
+        return route.fulfill({ status: 204, body: "" });
       }
       return route.fulfill({
         contentType: "text/html",
@@ -850,9 +892,11 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
 
       const before = await snapshotUnrelated();
 
-      // Click Sign in directly -> provider iframe opens with zero extra modal -> Cancel inside provider iframe.
+      // Click Sign in directly -> provider iframe opens with zero extra modal and Sign in is disabled while in flight -> Cancel inside provider iframe.
       const signInBtn = page.locator("aside").getByRole("button", { name: "Sign in", exact: true });
       await signInBtn.click();
+      await expect.poll(() => providerConnects).toEqual([1]);
+      await expect(signInBtn).toBeDisabled();
       const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
       await expect(providerFrame.getByRole("button", { name: "Cancel passkey" })).toBeVisible({ timeout: 5000 });
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
@@ -869,8 +913,10 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
       await expect(signInBtn).toBeEnabled({ timeout: 5000 });
 
-      // Also test Escape cancel while provider is open (exercises hideMossFrame(true)).
+      // Immediate retry right after provider Cancel is never swallowed -> starts connect #2 cleanly; then test Escape cancel (exercises hideMossFrame(true)).
       await signInBtn.click();
+      await expect.poll(() => providerConnects).toEqual([1, 2]);
+      await expect(signInBtn).toBeDisabled();
       await expect(providerFrame.getByRole("button", { name: "Cancel passkey" })).toBeVisible({ timeout: 5000 });
       await page.keyboard.press("Escape");
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
@@ -889,8 +935,9 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       });
       expect(normalFocused).toBe(true);
 
-      // Retry Sign in -> Approve still succeeds cleanly.
+      // Immediate retry after Escape is never swallowed -> starts connect #3 and approves cleanly.
       await signInBtn.click();
+      await expect.poll(() => providerConnects).toEqual([1, 2, 3]);
       await providerFrame.getByRole("button", { name: "Approve passkey" }).click();
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, { timeout: 8000 });
       await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible({ timeout: 8000 });
