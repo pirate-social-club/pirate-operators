@@ -1681,6 +1681,110 @@ test("an in-flight confirmation does not resurrect an expired lease and block a 
   }
 });
 
+test("closing during an in-flight lease acquisition releases the lease for prompt replacement publication", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdAcquire = false;
+  let acquirePausedResolve: () => void = () => {};
+  let acquireResumeResolve: () => void = () => {};
+  const acquirePaused = new Promise<void>((resolve) => { acquirePausedResolve = resolve; });
+  const acquireResume = new Promise<void>((resolve) => { acquireResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isAcquireLease = query.includes("UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?");
+      if (!isAcquireLease) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (holdAcquire) {
+            holdAcquire = false;
+            acquirePausedResolve();
+            await acquireResume;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transportOne = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  let transportTwo: ReturnType<typeof createSwarmLiveTransport> | null = null;
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"88".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-close-during-acquire-${broadcastId}`,
+      postPath: `/posts/live-close-during-acquire-${broadcastId}/`,
+      title: "Close during lease acquire",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (target: ReturnType<typeof createSwarmLiveTransport>, path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await target.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    holdAcquire = true;
+    await put(transportOne, "init.m4s", "fixture-init");
+    await acquirePaused;
+    transportOne.close();
+    acquireResumeResolve();
+    await transportOne.drain(broadcast);
+    const leaseAfterClose = await community.db.prepare(
+      `SELECT lease_owner, lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(leaseAfterClose?.lease_owner ?? null, null, "closed transport must release a lease acquired after close");
+    assert.equal(Number(leaseAfterClose?.lease_expires_at_ms ?? 0), 0, "closed transport must clear lease expiry");
+    assert.equal(fixture.requests.length, 0, "closed transport must not start any upload after acquiring late");
+
+    transportTwo = createSwarmLiveTransport(community.db, community.media, swarm);
+    await put(transportTwo, "segment-1.m4s", "fixture-segment-one");
+    await put(transportTwo, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "replacement transport did not promptly publish playlist after close-during-acquire");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdAcquire = false;
+    acquireResumeResolve();
+    transportOne.close();
+    transportTwo?.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
 test("overlapping and late retry uploads keep one durable ingest identity per path revision", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);

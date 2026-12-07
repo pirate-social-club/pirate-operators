@@ -376,7 +376,15 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       `UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?, updated_at_ms=?
        WHERE community_id=? AND broadcast_id=? AND (lease_owner=? OR lease_expires_at_ms<?)`,
     ).bind(runtime.leaseOwner, now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner, now).run();
-    return result.meta.changes === 1;
+    if (result.meta.changes !== 1) return false;
+    if (closed) {
+      await db.prepare(
+        `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
+         WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+      ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run().catch(() => undefined);
+      return false;
+    }
+    return true;
   }
   async function hasLease(broadcast: LiveBroadcastView, runtime: Runtime) {
     if (closed || !runtime.leaseOwner) return false;
