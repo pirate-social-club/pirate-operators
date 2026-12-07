@@ -118,7 +118,7 @@ export const ClaimableWinnings: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      await canvas.findByRole("button", { name: "Verify to claim" }),
+      await canvas.findByRole("button", { name: "Claim" }),
     ).toBeEnabled();
     await expect(canvas.getByText("Held for you")).toBeVisible();
     await expect(canvas.getByText("Claimed")).toBeVisible();
@@ -131,17 +131,18 @@ export const VerifyToClaim: Story = {
   args: { scenario: "verify-claim" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(
-      await canvas.findByRole("button", { name: "Verify to claim" }),
+      await canvas.findByRole("button", { name: "Claim" }),
     );
     await expect(
-      await canvas.findByRole("heading", { name: "Claim your winnings" }),
+      await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
     ).toBeVisible();
     await expect(
-      canvas.getByRole("link", { name: "Open Very" }),
+      body.getByRole("link", { name: "Scan palm" }),
     ).toBeVisible();
     await expect(
-      canvas.getByRole("button", { name: "Cancel" }),
+      body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
   },
 };

@@ -20,7 +20,7 @@ for (const [name, width, height] of [
     await expect(
       page.getByRole("heading", { name: "Wallet", exact: true }),
     ).toBeVisible();
-    await expect(page.getByText("Total balance", { exact: true })).toBeVisible();
+    await expect(page.getByText("Balance", { exact: true })).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "Assets", exact: true }),
     ).toHaveCount(0);
@@ -94,7 +94,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
 }) => {
   const errors = await fixture(page);
   await page
-    .getByRole("button", { name: "Verify to claim", exact: true })
+    .getByRole("button", { name: "Claim", exact: true })
     .click();
   await expect(
     page.getByAltText("Scan with Very to verify this claim"),
@@ -137,7 +137,7 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
     page.getByText("Pending rewards: $0.00", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Verify to claim" }),
+    page.getByRole("button", { name: "Claim", exact: true }),
   ).toHaveCount(0);
   expect(
     await page.evaluate(
@@ -158,10 +158,10 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   await expect(dialog.getByText(/Max reserves a fee allowance/)).toBeVisible();
   await dialog.getByRole("button", { name: "Continue", exact: true }).click();
   await dialog
-    .getByRole("button", { name: "Continue in MOSS", exact: true })
+    .getByRole("button", { name: "Continue in wallet", exact: true })
     .click();
   await expect(
-    dialog.getByText(/Check MOSS history for any Send/),
+    dialog.getByText(/Check your wallet history for any Send/),
   ).toBeVisible();
   // The status surface is conservative while the SDK chunk is still loading.
   // Observe this explicit dispatch before testing reload/replay behavior.
@@ -178,7 +178,7 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   await fixture(other);
   await other.getByRole("button", { name: "Send", exact: true }).click();
   dialog = other.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByRole("button", { name: "Open MOSS history" }).click();
+  await dialog.getByRole("button", { name: "Open wallet history" }).click();
   await expect.poll(() => count(page, "fixture_history")).toBe(1);
   expect(await count(page, "fixture_sends")).toBe(1);
   expect(await count(page, "fixture_prepares")).toBe(0);

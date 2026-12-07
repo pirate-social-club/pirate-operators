@@ -61,6 +61,13 @@ function Line(props: { line: KaraokeStageLine; mode: "active" | "cue" | "next"; 
 
 export function KaraokeLyricStage(props: KaraokeLyricStageProps) {
   const visible = () => displayLines(props.lines, props.currentTimeMs);
+  const nextPreviewLine = () => {
+    const current = visible();
+    if (current.nextLine) return current.nextLine;
+    if (!props.primed || current.activeLine || !current.cueLine) return null;
+    const cueIndex = props.lines.indexOf(current.cueLine);
+    return cueIndex >= 0 ? (props.lines[cueIndex + 1] ?? null) : null;
+  };
   return (
     <div aria-live="off" class="karaoke-stage">
       <Show keyed when={props.rating?.key}>
@@ -78,7 +85,7 @@ export function KaraokeLyricStage(props: KaraokeLyricStageProps) {
         <Show when={visible().cueLine}>
           {(line) => <Line currentTimeMs={props.currentTimeMs} line={line()} mode={props.primed ? "active" : "cue"} />}
         </Show>
-        <Show when={visible().nextLine}>
+        <Show when={nextPreviewLine()}>
           {(line) => <Line currentTimeMs={props.currentTimeMs} line={line()} mode="next" />}
         </Show>
       </div>

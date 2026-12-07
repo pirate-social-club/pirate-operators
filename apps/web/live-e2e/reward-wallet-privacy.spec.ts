@@ -191,7 +191,7 @@ async function masked(page: Page) {
   await expect(
     wallet.getByRole("link", { name: "Sign in again", exact: true }),
   ).toBeVisible();
-  for (const name of ["Send", "Receive", "Verify to claim", "Refresh balances"])
+  for (const name of ["Send", "Receive", "Claim", "Verify to claim", "Refresh balances"])
     await expect(wallet.getByRole("button", { name, exact: true })).toHaveCount(
       0,
     );
@@ -241,7 +241,7 @@ for (const status of [401, 403]) {
     await page.clock.install();
     const f = await fixture(page);
     await page
-      .getByRole("button", { name: "Verify to claim", exact: true })
+      .getByRole("button", { name: "Claim", exact: true })
       .click();
     await expect(
       page.getByAltText("Scan with Very to verify this claim"),

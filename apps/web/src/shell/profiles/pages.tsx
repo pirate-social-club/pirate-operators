@@ -10,8 +10,18 @@ import {
 } from "solid-js";
 import { isServer, type JSX } from "@solidjs/web";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
-import { Button, Type, buttonVariants } from "../../design-system.ts";
-import { ProfileLayout } from "../reference/profile-layout.tsx";
+import {
+  Button,
+  ErrorState,
+  toast,
+  Type,
+  buttonVariants,
+} from "../../design-system.ts";
+import { shareCommunityLink } from "../reference/community-more-menu.tsx";
+import {
+  ProfileLayout,
+  type ProfileMoreAction,
+} from "../reference/profile-layout.tsx";
 import {
   ProfileActivity,
   type ProfileActivityDependencies,
@@ -190,26 +200,31 @@ export function CommunityProfilePage(
           fallback={<CommunityAccountSettings {...props} profile />}
         >
           <main
-            class="mx-auto w-full max-w-5xl px-4 py-8 md:px-8"
+            class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8"
             data-persona-profile-state={view().kind}
           >
-            <Type as="h1" variant="h1">
-              {view().kind === "loading"
-                ? "Loading profile"
-                : "Profile unavailable"}
-            </Type>
-            <Show when={view().kind === "unavailable"}>
-              <p role="alert">The profile could not be loaded.</p>
-              <Button
-                variant="secondary"
-                onClick={() =>
-                  props.authorId
-                    ? setRetry((value) => value + 1)
-                    : void props.integration.controller()?.load()
-                }
-              >
-                Try again
-              </Button>
+            <Show
+              when={view().kind === "unavailable"}
+              fallback={
+                <Type as="h1" variant="h1">
+                  Loading profile
+                </Type>
+              }
+            >
+              <ErrorState
+                title="Profile unavailable"
+                description="The profile could not be loaded."
+                tone="retryable"
+                error
+                headingLevel="h1"
+                primaryAction={{
+                  label: "Try again",
+                  onClick: () =>
+                    props.authorId
+                      ? setRetry((value) => value + 1)
+                      : void props.integration.controller()?.load(),
+                }}
+              />
             </Show>
             <Show when={!props.authorId && props.canSignOut}>
               <a
@@ -231,61 +246,106 @@ export function CommunityProfilePage(
         </Show>
       }
     >
-      {(value) => (
-        <main
-          class="mx-auto w-full max-w-[65.5rem] pb-24 md:pb-12"
-          data-persona-profile-state="success"
-        >
-          <ProfileLayout
-            name={value().displayName ?? "Profile"}
-            avatarRef={value().avatarRef}
-            coverRef={value().coverRef}
-            bio={value().bio}
-            servingOrigin={
-              typeof location === "undefined" ? undefined : location.origin
-            }
-            settingsControl={
-              <Show when={owns()}>
-                <Show when={props.canChooseName}>
-                  <Button
-                    variant="outline"
-                    class="w-full rounded-lg bg-transparent"
-                    onClick={() => props.chooseName?.()}
-                  >
-                    Get a name
-                  </Button>
-                </Show>
-                <a
-                  class={buttonVariants({
-                    variant: "outline",
-                    class: "w-full rounded-lg bg-transparent",
-                  })}
-                  href={fragmentNavigationHref(
-                    "/#/settings",
-                    typeof location === "undefined"
-                      ? undefined
-                      : new URL(location.href),
-                  )}
-                >
-                  Settings
-                </a>
-              </Show>
-            }
+      {(value) => {
+        const profileShareUrl = () => {
+          const href = publicHref(value().authorId);
+          if (typeof location === "undefined") return href;
+          return new URL(
+            fragmentNavigationHref(href, new URL(location.href)),
+            location.origin,
+          ).toString();
+        };
+        const moreActions = (): ProfileMoreAction[] => [
+          {
+            id: "share",
+            label: "Share",
+            run: () => {
+              void shareCommunityLink(
+                profileShareUrl(),
+                value().displayName ?? "Profile",
+              );
+            },
+          },
+          ...(owns()
+            ? [
+                {
+                  id: "settings" as const,
+                  label: "Settings",
+                  run: () => props.navigate("/#/settings"),
+                },
+                ...(props.canSignOut !== false
+                  ? [
+                      {
+                        id: "sign-out" as const,
+                        label: "Sign out",
+                        run: () => {
+                          void props.logout().catch(() => {
+                            toast.error("Sign out failed. Please try again.");
+                          });
+                        },
+                      },
+                    ]
+                  : []),
+              ]
+            : []),
+        ];
+        return (
+          <main
+            class="mx-auto w-full max-w-[65.5rem] pb-24 md:pb-12"
+            data-persona-profile-state="success"
           >
-            <Show when={dependencies()} keyed>
-              {(source) => (
-                <ProfileActivity
-                  profileId={value().authorId}
-                  dependencies={source}
-                />
-              )}
-            </Show>
-            <Type as="p" variant="caption" class="py-5 text-muted-foreground">
-              This feed is limited to the current public catalogue.
-            </Type>
-          </ProfileLayout>
-        </main>
-      )}
+            <ProfileLayout
+              name={value().displayName ?? "Profile"}
+              avatarRef={value().avatarRef}
+              coverRef={value().coverRef}
+              bio={value().bio}
+              servingOrigin={
+                typeof location === "undefined" ? undefined : location.origin
+              }
+              onBack={
+                props.authorId ? () => props.navigate("/#/") : undefined
+              }
+              moreActions={moreActions()}
+              settingsControl={
+                <Show when={owns()}>
+                  <Show when={props.canChooseName}>
+                    <Button
+                      variant="outline"
+                      class="w-full rounded-lg bg-transparent"
+                      onClick={() => props.chooseName?.()}
+                    >
+                      Get a name
+                    </Button>
+                  </Show>
+                  <a
+                    class={buttonVariants({
+                      variant: "outline",
+                      class: "w-full rounded-lg bg-transparent",
+                    })}
+                    href={fragmentNavigationHref(
+                      "/#/settings",
+                      typeof location === "undefined"
+                        ? undefined
+                        : new URL(location.href),
+                    )}
+                  >
+                    Settings
+                  </a>
+                </Show>
+              }
+            >
+              <Show when={dependencies()} keyed>
+                {(source) => (
+                  <ProfileActivity
+                    profileId={value().authorId}
+                    dependencies={source}
+                  />
+                )}
+              </Show>
+            </ProfileLayout>
+          </main>
+        );
+      }}
     </Show>
   );
 }

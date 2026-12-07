@@ -89,8 +89,8 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(group!.className).toContain("mx-auto");
   });
 
-  test("styles the Open Very CTA as a primary button link", () => {
-    const host = mount(() => (
+  test("styles the Scan palm CTA as a primary button link inside the claim sheet", () => {
+    mount(() => (
       <VeryClaimPresentation
         intent={{
           intent_id: "intent-1",
@@ -98,6 +98,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
           expires_at: Date.now() + 60_000,
           launch_url: "https://verify.example/palm?intent=intent-1",
         }}
+        amountLabel="5.00 test USDm"
         qr=""
         notice=""
         busy={false}
@@ -106,12 +107,14 @@ describe("Item 2 Paper and copy parity fixes", () => {
         onCancel={() => {}}
       />
     ));
-    const link = host.querySelector('a[href^="https://verify.example"]');
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector('section[data-route-path="/verify/very"]')).not.toBeNull();
+    const link = dialog!.querySelector('a[href^="https://verify.example"]');
     expect(link).not.toBeNull();
-    expect(link!.textContent).toBe("Open Very");
+    expect(link!.textContent).toBe("Scan palm");
     expect(link!.className).toContain("bg-primary");
-    expect(host.querySelector("main")).toBeNull();
-    expect(host.querySelector('section[data-route-path="/verify/very"]')).not.toBeNull();
+    expect(dialog!.querySelector("main")).toBeNull();
   });
 
   test("uses plain Sign in copy and hides raw 0x addresses in fallback AccountSettings", () => {

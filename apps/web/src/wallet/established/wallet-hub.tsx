@@ -158,7 +158,7 @@ export function WalletHub(props: WalletHubProps) {
 
       <Card>
         <CardHeader>
-          <Type variant="overline">Total balance</Type>
+          <Type variant="overline">Balance</Type>
           <Type variant="display" as="p" class="break-all">
             {view().totalBalanceLabel ?? "—"}
           </Type>

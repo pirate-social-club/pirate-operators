@@ -27,7 +27,7 @@ async function setup(page: Page, mounted = false) {
 async function scheduledPoll(page: Page, mounted = false) {
   if (mounted)
     await page
-      .getByRole("button", { name: "Verify to claim", exact: true })
+      .getByRole("button", { name: "Claim", exact: true })
       .click();
   else await page.evaluate(() => window.rewardVerificationFixture.start());
   if (mounted) {

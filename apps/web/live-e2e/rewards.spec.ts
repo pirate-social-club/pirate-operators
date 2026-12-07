@@ -311,7 +311,7 @@ test("claim survives reload, credits stay separate from balance, and the learner
   const f = await fixture(page);
   await page.goto(origin + "/wallet");
   await expectZeroBalance(page);
-  await expect(page.getByText("Total balance", { exact: true })).toBeVisible();
+  await expect(page.getByText("Balance", { exact: true })).toBeVisible();
   await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
   await expect(page.getByText(/This drawing had no prize\./)).toBeVisible();
   await expect(
@@ -321,7 +321,7 @@ test("claim survives reload, credits stay separate from balance, and the learner
     0,
   );
   await page
-    .getByRole("button", { name: "Verify to claim", exact: true })
+    .getByRole("button", { name: "Claim", exact: true })
     .click();
   await expect(
     page.getByAltText("Scan with Very to verify this claim"),

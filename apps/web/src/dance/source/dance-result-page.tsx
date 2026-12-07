@@ -8,7 +8,15 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import { Button, Type } from "../design-system.ts";
+import {
+  Button,
+  ErrorState,
+  IconArrowLeft,
+  IconButton,
+  StatusGlyph,
+  type StatusGlyphKind,
+  Type,
+} from "../design-system.ts";
 import { privateAccessLost } from "../client.ts";
 import {
   assertCurrent,
@@ -22,6 +30,22 @@ import {
   danceReviewPending,
   type DanceResult,
 } from "./dance-review-api.ts";
+
+function danceResultGlyphKind(result: DanceResult): StatusGlyphKind | "clock" {
+  if (result.kind === "review" && result.review.canonical?.canonical) {
+    return result.review.canonical.verdict === "pass" ? "done" : "failed";
+  }
+  if (
+    (result.kind === "review" &&
+      (result.review.state === "expired" ||
+        result.review.localDenied ||
+        result.review.state === "withdrawal_pending")) ||
+    (result.kind === "receipt" && result.state === "withdrawal_pending")
+  ) {
+    return "held";
+  }
+  return "clock";
+}
 
 export function DanceResultPage(props: {
   readonly source: DanceSourcePorts;
@@ -116,84 +140,153 @@ export function DanceResultPage(props: {
   };
   return (
     <main
-      class="mx-auto flex w-full max-w-2xl flex-col gap-5 px-5 py-8"
+      class="flex min-h-dvh flex-col bg-background px-4 py-4 md:items-center md:justify-center md:px-6 md:py-10"
       data-dance-result={phase()}
     >
-      <Type as="h1" variant="h1">
-        Your dance result
-      </Type>
-      <Show when={phase() === "loading"}>
-        <p aria-busy="true">Loading your dance result…</p>
-      </Show>
-      <Show when={phase() === "anonymous"}>
-        <p>Sign in to view your dance result.</p>
-        <Button variant="secondary" onClick={props.onSignIn}>
-          Sign in
-        </Button>
-      </Show>
-      <Show when={phase() === "error"}>
-        <p role="alert">Your dance result could not be loaded.</p>
-        <Button variant="secondary" onClick={() => void load()}>
-          Retry dance result
-        </Button>
-      </Show>
-      <Show when={phase() === "ready" ? result() : null} keyed>
-        {(value) => (
-          <>
-            <section
-              class="space-y-3 rounded-xl border border-border-soft p-5"
-              aria-label="Dance review result"
-              aria-live="polite"
-            >
-              <Type as="h2" variant="h2">
-                {danceResultPresentation(value).title}
-              </Type>
-              <p>{danceResultPresentation(value).detail}</p>
-              <Show when={review()} keyed>
-                {(r) => (
-                  <>
-                    <p class="text-sm text-muted-foreground">
-                      Submitted{" "}
-                      <time
-                        datetime={new Date(
-                          r.receipt.trustedSubmittedAtMs,
-                        ).toISOString()}
-                      >
-                        {new Date(
-                          r.receipt.trustedSubmittedAtMs,
-                        ).toLocaleString()}
-                      </time>
-                    </p>
-                    <Show when={danceReviewPending(value)}>
+      <div class="mx-auto flex w-full max-w-[544px] flex-1 flex-col gap-5 md:flex-none md:rounded-3xl md:border md:border-border-soft md:bg-card md:p-8">
+        <header class="flex h-14 items-center gap-2">
+          <IconButton
+            variant="ghost"
+            class="size-11 shrink-0"
+            aria-label="Back to dance"
+            onClick={props.onBack}
+          >
+            <IconArrowLeft class="size-5" />
+          </IconButton>
+          <Type as="h1" variant="h2" class="flex-1 text-center md:text-start">
+            Your dance result
+          </Type>
+          <span aria-hidden="true" class="size-11 shrink-0 md:hidden" />
+        </header>
+        <Show when={phase() === "loading"}>
+          <div class="flex flex-1 flex-col items-center justify-center gap-4 py-12 text-center">
+            <StatusGlyph kind="waiting" />
+            <p aria-busy="true">Loading your dance result…</p>
+          </div>
+        </Show>
+        <Show when={phase() === "anonymous"}>
+          <div class="flex flex-1 flex-col items-center justify-center py-12">
+            <ErrorState
+              title="Sign in to view your dance result."
+              primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
+            />
+          </div>
+        </Show>
+        <Show when={phase() === "error"}>
+          <div class="flex flex-1 flex-col items-center justify-center py-12">
+            <ErrorState
+              title="Your dance result could not be loaded."
+              tone="recoverable"
+              error
+              primaryAction={{
+                label: "Retry dance result",
+                onClick: () => void load(),
+              }}
+            />
+          </div>
+        </Show>
+        <Show when={phase() === "ready" ? result() : null} keyed>
+          {(value) => (
+            <>
+              <section
+                class="flex flex-1 flex-col items-center gap-4 pb-8 pt-8 text-center"
+                aria-label="Dance review result"
+                aria-live="polite"
+              >
+                {(() => {
+                  const glyphKind = danceResultGlyphKind(value);
+                  return glyphKind === "clock" ? (
+                    <svg
+                      aria-hidden="true"
+                      width="56"
+                      height="56"
+                      viewBox="0 0 56 56"
+                      class="text-muted-foreground"
+                    >
+                      <circle
+                        cx="28"
+                        cy="28"
+                        r="24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="4"
+                      />
+                      <path
+                        d="M28 15V28H38"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="4"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  ) : (
+                    <StatusGlyph kind={glyphKind} />
+                  );
+                })()}
+                <div class="flex flex-col items-center gap-1.5">
+                  <Type as="h2" variant="h3">
+                    {danceResultPresentation(value).title}
+                  </Type>
+                  <p class="max-w-md text-muted-foreground">
+                    {danceResultPresentation(value).detail}
+                  </p>
+                </div>
+                <Show when={review()} keyed>
+                  {(r) => (
+                    <div class="flex flex-col items-center gap-1">
                       <p class="text-sm text-muted-foreground">
-                        Review deadline:{" "}
+                        Submitted{" "}
                         <time
                           datetime={new Date(
-                            r.receipt.reviewDeadlineMs,
+                            r.receipt.trustedSubmittedAtMs,
                           ).toISOString()}
                         >
                           {new Date(
-                            r.receipt.reviewDeadlineMs,
+                            r.receipt.trustedSubmittedAtMs,
                           ).toLocaleString()}
                         </time>
                       </p>
-                    </Show>
-                  </>
-                )}
-              </Show>
-            </section>
-            <Show when={danceReviewEditable(value)}>
-              <Button variant="secondary" onClick={props.onManage}>
-                Manage recording
-              </Button>
-            </Show>
-            {props.participation}
-            <Button variant="secondary" onClick={props.onBack}>
-              Back to song
-            </Button>
-          </>
-        )}
-      </Show>
+                      <Show when={danceReviewPending(value)}>
+                        <p class="text-sm text-muted-foreground">
+                          Review deadline:{" "}
+                          <time
+                            datetime={new Date(
+                              r.receipt.reviewDeadlineMs,
+                            ).toISOString()}
+                          >
+                            {new Date(
+                              r.receipt.reviewDeadlineMs,
+                            ).toLocaleString()}
+                          </time>
+                        </p>
+                      </Show>
+                    </div>
+                  )}
+                </Show>
+              </section>
+              {props.participation}
+              <footer class="mt-auto flex flex-col gap-3 border-t border-border-soft pt-4 md:flex-row md:justify-end">
+                <Show when={danceReviewEditable(value)}>
+                  <Button
+                    variant="secondary"
+                    class="h-12 w-full rounded-xl md:w-auto md:px-5"
+                    onClick={props.onManage}
+                  >
+                    Manage recording
+                  </Button>
+                </Show>
+                <Button
+                  class="h-12 w-full rounded-xl md:w-auto md:px-6"
+                  onClick={props.onBack}
+                >
+                  Back to song
+                </Button>
+              </footer>
+            </>
+          )}
+        </Show>
+      </div>
     </main>
   );
 }

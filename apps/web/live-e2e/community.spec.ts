@@ -821,13 +821,13 @@ test("Karaoke retains its song route across reload and reads server attempt stat
     .click();
   await page.getByRole("button", { name: "Karaoke", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "Start karaoke", exact: true }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   const postId = new URL(page.url()).searchParams.get("sing");
   expect(postId).toBe("0x" + "3".repeat(64));
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "Start karaoke", exact: true }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
   expect(attemptReads).toBe(2);

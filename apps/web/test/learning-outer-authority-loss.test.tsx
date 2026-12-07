@@ -621,7 +621,7 @@ function karaoke(api: ReturnType<typeof http>) {
       );
       capture.controls.abort("fixture_connection_lost");
       api.finished();
-      await press(node, "Start karaoke");
+      await press(node, "Start");
       await vi.waitFor(() => expect(node.textContent).toContain("Great work!"));
       expect(node.textContent).toContain("Your result is saved but not published yet.");
       expect(actions).not.toBeNull();
@@ -646,7 +646,7 @@ for (const status of [401, 403])
     await vi.waitFor(() =>
       expect(app.capture().readyFor("original-ticket")).toBe(true),
     );
-    await press(app.node, "Start karaoke");
+    await press(app.node, "Start");
     await vi.waitFor(() => expect(app.sockets).toHaveLength(1));
     app.sockets[0]!.ready();
     await vi.waitFor(() =>

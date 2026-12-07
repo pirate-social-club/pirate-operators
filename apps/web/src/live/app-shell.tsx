@@ -316,7 +316,8 @@ export function CommunityAppShell(props: {
                         when={
                           policy().mobileTitle &&
                           props.view !== "songs" &&
-                          props.view !== "notifications"
+                          props.view !== "notifications" &&
+                          props.view !== "settings"
                         }
                       >
                         <Type as="span" variant="h4">
