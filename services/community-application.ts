@@ -1,5 +1,12 @@
-import { makeStudyTranscriber } from "../packages/study/speech-transcriber.ts";
-import { telegramCheck, telegramId } from "../packages/telegram/contracts.ts";
+import {
+  makeStudyTranscriber,
+  StudySpeechError,
+} from "../packages/study/speech-transcriber.ts";
+import {
+  TelegramError,
+  telegramCheck,
+  telegramId,
+} from "../packages/telegram/contracts.ts";
 import {
   publicReferenceAudioResource,
   telegramReferenceAudioPort,
@@ -2119,7 +2126,7 @@ export class TelegramSignupFreeStateImplementation {
             env.ALIGNMENT_ELEVENLABS_API_KEY ?? "",
             fetch,
             20_000,
-            env.TELEGRAM_SPEECH_ENDPOINT,
+            env.TELEGRAM_SPEECH_ENDPOINT || undefined,
           ),
         },
         trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
@@ -2133,7 +2140,21 @@ export class TelegramSignupFreeStateImplementation {
     }));
   }
   async fetch(request: Request) {
-    return (await this.compose()).fetch(request);
+    try {
+      return await (await this.compose()).fetch(request);
+    } catch (error) {
+      if (error instanceof TelegramError)
+        return Response.json(
+          { error: error.code },
+          { status: error.status, headers: { "cache-control": "no-store" } },
+        );
+      if (error instanceof StudySpeechError)
+        return Response.json(
+          { error: error.code },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        );
+      throw error;
+    }
   }
   async alarm() {
     await (await this.compose()).alarm();

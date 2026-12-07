@@ -47,7 +47,12 @@ export function makeStudyTranscriber(
   timeoutMs = 20000,
   endpoint: string = STUDY_SPEECH_ENDPOINT,
 ): StudyTranscriber {
-  const parsedEndpoint = new URL(endpoint);
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(endpoint || STUDY_SPEECH_ENDPOINT);
+  } catch {
+    throw new StudySpeechError("speech_not_configured", "known_failed");
+  }
   if (
     parsedEndpoint.protocol !== "https:" ||
     parsedEndpoint.username ||

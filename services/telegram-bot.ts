@@ -85,8 +85,9 @@ export class TelegramBot {
         403,
       );
       this.views.linking.grants.current(this.scope);
-      const key = `update:${this.scope.communityId}:${this.scope.botId}:${this.scope.generation}:${update.id}`,
-        fingerprint = digest(update),
+      const key = `update:${this.scope.communityId}:${this.scope.botId}:${update.id}`,
+        { generation: _generation, ...actorIdentity } = update.actor,
+        fingerprint = digest({ ...update, actor: actorIdentity }),
         grants = this.views.linking.grants;
       grants.store.transaction(() => {
         const previous = grants.store.get<UpdateReceipt>(key);
@@ -503,15 +504,27 @@ export class TelegramBot {
         actors.set(actorKey(job.actor), job.actor);
       await this.processWork(item.value).catch(() => undefined);
     }
+    let scopeCurrent = false;
+    try {
+      grants.current(this.scope);
+      scopeCurrent = true;
+    } catch {
+      scopeCurrent = false;
+    }
     for (const item of telegramScan<ChatActor>(
       grants.store,
       "outbox-ready:",
       limit,
     )) {
-      if (sameScope(item.value, this.scope))
+      if (sameScope(item.value, this.scope)) {
         actors.set(actorKey(item.value), item.value);
+      } else if (scopeCurrent) {
+        const remaining = this.outbox.retireStaleScope(item.value, this.scope);
+        if (remaining) actors.set(actorKey(remaining), remaining);
+      }
     }
-    for (const actor of actors.values()) await this.outbox.drain(actor);
+    for (const actor of actors.values())
+      await this.outbox.drain(actor, 20, scopeCurrent ? this.scope : undefined);
     return { actors: actors.size };
   }
 }

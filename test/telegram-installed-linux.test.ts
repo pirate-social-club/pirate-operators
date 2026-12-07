@@ -62,12 +62,18 @@ import {
   web2NativeOriginal,
 } from "../packages/community/web2-native-business-binding.ts";
 import { digest } from "../packages/protocol/index.ts";
+import {
+  makeStudyTranscriber,
+  STUDY_SPEECH_ENDPOINT,
+  StudySpeechError,
+} from "../packages/study/speech-transcriber.ts";
 import { studySong } from "../packages/study/lesson.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
 import type { ChatActor } from "../packages/telegram/contracts.ts";
-import type {
-  TelegramDeliveryPort,
-  TelegramNativeMessage,
+import {
+  TelegramDeliveryError,
+  type TelegramDeliveryPort,
+  type TelegramNativeMessage,
 } from "../packages/telegram/messages.ts";
 import {
   publicReferenceAudioKey,
@@ -992,6 +998,804 @@ test("selected-post catalog, reference-audio readiness, and speech admission pol
   sm.close();
 });
 
+function makeRegressionFixture(
+  communityId: Hex,
+  origin: string,
+) {
+  const postId = ("0x" + "8".repeat(64)) as Hex;
+  const postsContract = ("0x" + "9".repeat(40)) as Address;
+  const lyrics = createLyrics(
+    { chainId: 6343, postsContract, communityId, postId },
+    TWELVE_STUDY_LINES,
+    "en",
+  );
+  const parsedLines = studySourceLines(lyrics).lines.map((e) => e.line);
+  const song = studySong({
+    chainId: 6343,
+    communityId,
+    postsContract,
+    postId,
+    lyricRevision: lyrics.revision,
+  });
+  const songKey = digest(song);
+  const makeCatalog = () => ({
+    async list() {
+      return {
+        songs: [
+          {
+            key: songKey,
+            title: "Regression Song",
+            song,
+            publicAudio: {
+              url: `${origin}/api/public/posts/${postId}/audio`,
+              sha256: ("0x" + "6".repeat(64)) as Hex,
+              byteLength: 1024,
+              filename: "reg.mp3",
+            },
+            offers: { state: "unavailable" as const },
+            streak: null,
+            resumable: false,
+          },
+        ],
+        drawAt: null,
+      };
+    },
+    async song() {
+      return (await this.list()).songs[0]!;
+    },
+    async lines() {
+      return parsedLines;
+    },
+    async referenceAudio() {
+      return null;
+    },
+  });
+  return { parsedLines, makeCatalog };
+}
+
+test("defect 1 regression: HTTP 502 uncertain speech with makeStudyTranscriber settles cleanly, clears job-ready:, and lets the learner record again", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-d1-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "telegram.sqlite");
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://d1-community.example";
+  const { makeCatalog } = makeRegressionFixture(communityId, origin);
+
+  let speechStatus = 502;
+  let speechCalls = 0;
+  let speechText = "";
+  let failResolveOnce = true;
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage; messageId: number }> = [];
+  const clock = 1_796_600_000_000;
+  const delivery: TelegramDeliveryPort & TelegramVoiceFiles = {
+    async send(who, message) {
+      const messageId = 300 + sent.length + 1;
+      sent.push({ actor: who, message, messageId });
+      return { messageId };
+    },
+    async read(_actor, voice) {
+      return new Request("https://telegram-audio.invalid/answer", {
+        method: "PUT",
+        headers: {
+          "content-type": "audio/ogg",
+          "x-study-duration-ms": String(voice.durationMs),
+        },
+        body: makeOggBytes(voice.fileId),
+      });
+    },
+  };
+
+  const s1 = makeAlarmStorage(dbPath);
+  t.after(() => s1.close());
+  const rawAdmission = new CommunitySpeechAdmission(
+    s1.storage,
+    {
+      communityId,
+      keyGeneration: "reg-v1",
+      dailyUnits: 61,
+      websiteStudyReservedUnits: 1,
+      telegramTrialUnits: 60,
+    },
+    () => clock,
+  );
+  // Also simulate a lost reply on the first resolve("unknown") call to prove idempotent settlement!
+  const admission = {
+    reserve: (input: Parameters<typeof rawAdmission.reserve>[0]) =>
+      rawAdmission.reserve(input),
+    dispatch: (id: string) => rawAdmission.dispatch(id),
+    get: (id: string) => rawAdmission.get(id),
+    resolve(id: string, state: "succeeded" | "refused" | "unknown", evidenceDigest: string) {
+      const row = rawAdmission.resolve(id, state, evidenceDigest);
+      if (state === "unknown" && failResolveOnce) {
+        failResolveOnce = false;
+        throw new Error("fixture_lost_unknown_resolve_reply");
+      }
+      return row;
+    },
+  };
+  const transcriber = makeStudyTranscriber(
+    "fixture-speech-key",
+    async () => {
+      speechCalls++;
+      if (speechStatus !== 200) {
+        return new Response("bad gateway", { status: speechStatus });
+      }
+      return new Response(
+        JSON.stringify({ text: speechText, language_code: "en" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+    20_000,
+    "https://speech.fixture.test/v1/speech-to-text",
+  );
+  const mount1 = telegramSignupFreeMount({
+    storage: s1.storage,
+    registration: { communityId, botId: BOT_ID, generation: 1, enabled: true },
+    origin,
+    webhookOrigin: origin,
+    webhookSecret: WEBHOOK_SECRET,
+    catalog: makeCatalog(),
+    speech: { admission, keyGeneration: "reg-v1", transcriber },
+    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+    files: delivery,
+    delivery,
+    now: () => clock,
+  });
+  const post = (payload: unknown) =>
+    mount1.fetch(
+      new Request(`${origin}/api/telegram/webhook`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+        },
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  assert.equal(
+    (
+      await post({
+        update_id: 4001,
+        message: {
+          message_id: 1,
+          date: 1796600001,
+          chat: { id: 6001, type: "private" },
+          from: { id: 6001, is_bot: false },
+          text: "/start",
+        },
+      })
+    ).status,
+    200,
+  );
+  await mount1.alarm();
+  const picker = sent.find((e) => e.actor.chatId === "6001" && e.message.kind === "text")!;
+  assert.equal(picker.message.kind, "text");
+  const pickToken = picker.message.buttons![0]![0]!.data!;
+  assert.equal(
+    (
+      await post({
+        update_id: 4002,
+        callback_query: {
+          id: "cb-4002",
+          from: { id: 6001, is_bot: false },
+          data: pickToken,
+          message: {
+            message_id: picker.messageId,
+            date: 1796600002,
+            chat: { id: 6001, type: "private" },
+            from: { id: Number(BOT_ID), is_bot: true },
+          },
+        },
+      })
+    ).status,
+    200,
+  );
+  await mount1.alarm();
+  const prompt1 = sent.findLast(
+    (e) =>
+      e.actor.chatId === "6001" &&
+      e.message.kind === "text" &&
+      e.message.text.startsWith("Say it back:"),
+  )!;
+  assert.equal(prompt1.message.kind, "text");
+  const expectedLine = prompt1.message.text.split("\n")[1]!;
+
+  assert.equal(
+    (
+      await post({
+        update_id: 4003,
+        message: {
+          message_id: 2,
+          date: 1796600003,
+          chat: { id: 6001, type: "private" },
+          from: { id: 6001, is_bot: false },
+          reply_to_message: {
+            message_id: prompt1.messageId,
+            from: { id: Number(BOT_ID), is_bot: true },
+          },
+          voice: {
+            file_id: "voice-502",
+            file_unique_id: "uniq-502",
+            duration: 2,
+            mime_type: "audio/ogg",
+            file_size: 128,
+          },
+        },
+      })
+    ).status,
+    200,
+  );
+  await mount1.alarm();
+  await mount1.alarm();
+  await mount1.alarm();
+  assert.equal(speechCalls, 1);
+  assert.equal(
+    s1.store.entries("job-ready:").length,
+    0,
+    "HTTP 502 speech failure must settle and clear job-ready: instead of deadlocking",
+  );
+  assert.ok(
+    sent.some(
+      (e) =>
+        e.actor.chatId === "6001" &&
+        e.message.kind === "text" &&
+        e.message.text ===
+          "I couldn’t confirm that grade. Please record the line again.",
+    ),
+    "expected unconfirmed-grade message after HTTP 502",
+  );
+  const jobRows = s1.store.entries<{ id: string; state: string }>("speech-job:");
+  assert.equal(jobRows.length, 1);
+  assert.equal(jobRows[0]!.value.state, "applied");
+  assert.equal(
+    rawAdmission.get(`telegram:${jobRows[0]!.value.id}:0`)?.state,
+    "unknown",
+  );
+
+  // Learner can record again and pass!
+  speechStatus = 200;
+  speechText = expectedLine;
+  const retryPrompt = sent.findLast(
+    (e) =>
+      e.actor.chatId === "6001" &&
+      e.message.kind === "text" &&
+      e.message.text.startsWith("Say it back:"),
+  )!;
+  assert.equal(
+    (
+      await post({
+        update_id: 4004,
+        message: {
+          message_id: 3,
+          date: 1796600004,
+          chat: { id: 6001, type: "private" },
+          from: { id: 6001, is_bot: false },
+          reply_to_message: {
+            message_id: retryPrompt.messageId,
+            from: { id: Number(BOT_ID), is_bot: true },
+          },
+          voice: {
+            file_id: "voice-ok-after-502",
+            file_unique_id: "uniq-ok-after-502",
+            duration: 2,
+            mime_type: "audio/ogg",
+            file_size: 128,
+          },
+        },
+      })
+    ).status,
+    200,
+  );
+  await mount1.alarm();
+  await mount1.alarm();
+  assert.equal(speechCalls, 2);
+  assert.ok(
+    sent.some(
+      (e) =>
+        e.actor.chatId === "6001" &&
+        e.message.kind === "text" &&
+        e.message.text === "Correct",
+    ),
+    "learner should be able to record again and pass after unconfirmed 502",
+  );
+});
+
+test("defect 2 regression: same-botId generation rotation preserves update_id deduplication across command, callback, and voice updates", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-d2-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "telegram.sqlite");
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://d2-community.example";
+  const { parsedLines, makeCatalog } = makeRegressionFixture(communityId, origin);
+
+  let speechCalls = 0;
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage; messageId: number }> = [];
+  const clock = 1_796_600_000_000;
+  const delivery: TelegramDeliveryPort & TelegramVoiceFiles = {
+    async send(who, message) {
+      const messageId = 300 + sent.length + 1;
+      sent.push({ actor: who, message, messageId });
+      return { messageId };
+    },
+    async read(_actor, voice) {
+      return new Request("https://telegram-audio.invalid/answer", {
+        method: "PUT",
+        headers: {
+          "content-type": "audio/ogg",
+          "x-study-duration-ms": String(voice.durationMs),
+        },
+        body: makeOggBytes(voice.fileId),
+      });
+    },
+  };
+  const transcriber = makeStudyTranscriber(
+    "fixture-speech-key",
+    async () => {
+      speechCalls++;
+      return new Response(
+        JSON.stringify({ text: parsedLines[0]!.text, language_code: "en" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+    20_000,
+    "https://speech.fixture.test/v1/speech-to-text",
+  );
+  const openMount = (
+    storage: ReturnType<typeof makeAlarmStorage>,
+    generation: number,
+    secret: string,
+  ) =>
+    telegramSignupFreeMount({
+      storage: storage.storage,
+      registration: { communityId, botId: BOT_ID, generation, enabled: true },
+      origin,
+      webhookOrigin: origin,
+      webhookSecret: secret,
+      catalog: makeCatalog(),
+      speech: {
+        admission: new CommunitySpeechAdmission(
+          storage.storage,
+          {
+            communityId,
+            keyGeneration: "reg-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          () => clock,
+        ),
+        keyGeneration: "reg-v1",
+        transcriber,
+      },
+      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      files: delivery,
+      delivery,
+      now: () => clock,
+    });
+  const post = (
+    mount: ReturnType<typeof openMount>,
+    payload: unknown,
+    secret: string,
+  ) =>
+    mount.fetch(
+      new Request(`${origin}/api/telegram/webhook`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": secret,
+        },
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  const s1 = makeAlarmStorage(dbPath);
+  const mount1 = openMount(s1, 1, WEBHOOK_SECRET);
+  const start1 = {
+    update_id: 4101,
+    message: {
+      message_id: 1,
+      date: 1796600001,
+      chat: { id: 6002, type: "private" },
+      from: { id: 6002, is_bot: false },
+      text: "/start",
+    },
+  };
+  assert.equal((await post(mount1, start1, WEBHOOK_SECRET)).status, 200);
+  await mount1.alarm();
+  const picker = sent.find((e) => e.actor.chatId === "6002" && e.message.kind === "text")!;
+  assert.equal(picker.message.kind, "text");
+  const pick1 = {
+    update_id: 4102,
+    callback_query: {
+      id: "cb-4102",
+      from: { id: 6002, is_bot: false },
+      data: picker.message.buttons![0]![0]!.data!,
+      message: {
+        message_id: picker.messageId,
+        date: 1796600002,
+        chat: { id: 6002, type: "private" },
+        from: { id: Number(BOT_ID), is_bot: true },
+      },
+    },
+  };
+  assert.equal((await post(mount1, pick1, WEBHOOK_SECRET)).status, 200);
+  await mount1.alarm();
+  const prompt1 = sent.findLast(
+    (e) =>
+      e.actor.chatId === "6002" &&
+      e.message.kind === "text" &&
+      e.message.text.startsWith("Say it back:"),
+  )!;
+  const voice1 = {
+    update_id: 4103,
+    message: {
+      message_id: 2,
+      date: 1796600003,
+      chat: { id: 6002, type: "private" },
+      from: { id: 6002, is_bot: false },
+      reply_to_message: {
+        message_id: prompt1.messageId,
+        from: { id: Number(BOT_ID), is_bot: true },
+      },
+      voice: {
+        file_id: "voice-4103",
+        file_unique_id: "uniq-4103",
+        duration: 2,
+        mime_type: "audio/ogg",
+        file_size: 128,
+      },
+    },
+  };
+  assert.equal((await post(mount1, voice1, WEBHOOK_SECRET)).status, 200);
+  await mount1.alarm();
+  await mount1.alarm();
+  assert.equal(speechCalls, 1);
+  s1.close();
+
+  const secretGen2 = "R".repeat(48);
+  const s2 = makeAlarmStorage(dbPath);
+  t.after(() => s2.close());
+  const mount2 = openMount(s2, 2, secretGen2);
+  const sentBefore = sent.length;
+  assert.equal((await post(mount2, start1, secretGen2)).status, 200);
+  assert.equal((await post(mount2, pick1, secretGen2)).status, 200);
+  assert.equal((await post(mount2, voice1, secretGen2)).status, 200);
+  assert.equal(
+    (
+      await post(
+        mount2,
+        { ...start1, message: { ...start1.message, text: "/songs" } },
+        secretGen2,
+      )
+    ).status,
+    409,
+  );
+  await mount2.alarm();
+  await mount2.alarm();
+  assert.equal(
+    sent.length,
+    sentBefore,
+    "replaying already-delivered updates across same-botId generation rotation must produce zero new deliveries",
+  );
+  assert.equal(
+    speechCalls,
+    1,
+    "replaying already-delivered voice across same-botId generation rotation must produce zero speech calls",
+  );
+});
+
+test("defect 3 regression: bot rotation retires stale-scope outbox rows and outbox-ready: keys without delivery calls or scan starvation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-d3-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "telegram.sqlite");
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://d3-community.example";
+  const { makeCatalog } = makeRegressionFixture(communityId, origin);
+
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage; messageId: number }> = [];
+  const failPinForChats = new Set<string>();
+  let recoverCalls = 0;
+  const clock = 1_796_600_000_000;
+  const delivery: TelegramDeliveryPort & TelegramVoiceFiles = {
+    async send(who, message) {
+      if (message.kind === "pin" && failPinForChats.has(who.chatId)) {
+        throw new TelegramDeliveryError("telegram_rate_limited", "known_failed", 60_000);
+      }
+      const messageId = 300 + sent.length + 1;
+      sent.push({ actor: who, message, messageId });
+      return { messageId };
+    },
+    async recover() {
+      recoverCalls++;
+      return null;
+    },
+    async read() {
+      throw new Error("unused");
+    },
+  };
+  const transcriber = makeStudyTranscriber(
+    "fixture-speech-key",
+    async () => new Response(JSON.stringify({ text: "", language_code: "en" })),
+    20_000,
+    "https://speech.fixture.test/v1/speech-to-text",
+  );
+  const openMount = (
+    storage: ReturnType<typeof makeAlarmStorage>,
+    botId: string,
+    generation: number,
+    secret: string,
+  ) =>
+    telegramSignupFreeMount({
+      storage: storage.storage,
+      registration: { communityId, botId, generation, enabled: true },
+      origin,
+      webhookOrigin: origin,
+      webhookSecret: secret,
+      catalog: makeCatalog(),
+      speech: {
+        admission: new CommunitySpeechAdmission(
+          storage.storage,
+          {
+            communityId,
+            keyGeneration: "reg-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          () => clock,
+        ),
+        keyGeneration: "reg-v1",
+        transcriber,
+      },
+      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      files: delivery,
+      delivery,
+      now: () => clock,
+    });
+  const post = (
+    mount: ReturnType<typeof openMount>,
+    payload: unknown,
+    secret: string,
+  ) =>
+    mount.fetch(
+      new Request(`${origin}/api/telegram/webhook`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": secret,
+        },
+        body: JSON.stringify(payload),
+      }),
+    );
+
+  // Seed 25 stale 429-deferred outbox-ready entries under bot1 gen 1 (exceeding limit=20 scan window).
+  const s1 = makeAlarmStorage(dbPath);
+  const mount1 = openMount(s1, BOT_ID, 1, WEBHOOK_SECRET);
+  for (let i = 0; i < 25; i++) {
+    const cid = String(6100 + i);
+    failPinForChats.add(cid);
+    assert.equal(
+      (
+        await post(
+          mount1,
+          {
+            update_id: 5000 + i,
+            message: {
+              message_id: 10 + i,
+              date: 1796600010 + i,
+              chat: { id: Number(cid), type: "private" },
+              from: { id: Number(cid), is_bot: false },
+              text: "/start",
+            },
+          },
+          WEBHOOK_SECRET,
+        )
+      ).status,
+      200,
+    );
+  }
+  await mount1.alarm();
+  await mount1.alarm();
+  assert.equal(s1.store.entries("outbox-ready:").length, 25);
+  s1.close();
+
+  // Rotate to bot2 gen 2: stale bot1 rows must retire with 0 delivery/recover calls, and active bot2 chat must deliver!
+  const bot2Id = "9222969578";
+  const secretGen2 = "Q".repeat(48);
+  const s2 = makeAlarmStorage(dbPath);
+  const mount2 = openMount(s2, bot2Id, 2, secretGen2);
+  const sentBeforeBot2 = sent.length;
+  assert.equal(
+    (
+      await post(
+        mount2,
+        {
+          update_id: 7001,
+          message: {
+            message_id: 1,
+            date: 1796600200,
+            chat: { id: 6999, type: "private" },
+            from: { id: 6999, is_bot: false },
+            text: "/start",
+          },
+        },
+        secretGen2,
+      )
+    ).status,
+    200,
+  );
+  await mount2.alarm();
+  await mount2.alarm();
+  assert.equal(
+    s2.store.entries("outbox-ready:").length,
+    0,
+    "all 25 stale outbox-ready rows must be retired cleanly across bot rotation",
+  );
+  assert.equal(recoverCalls, 0);
+  const postRotation = sent.slice(sentBeforeBot2);
+  assert.equal(
+    postRotation.filter((e) => e.actor.botId === BOT_ID).length,
+    0,
+    "stale bot1 rows must never invoke delivery.send after rotation",
+  );
+  assert.ok(
+    postRotation.some((e) => e.actor.botId === bot2Id && e.actor.chatId === "6999" && e.message.kind === "pin"),
+    "active bot2 learner must not be starved by >20 stale outbox-ready entries",
+  );
+  // Also verify same-botId generation rotation (bot2 gen 2 -> gen 3) retires a future-nextAt stale row ahead of an active row on the shared actorKey!
+  failPinForChats.add("6888");
+  assert.equal(
+    (
+      await post(
+        mount2,
+        {
+          update_id: 7002,
+          message: {
+            message_id: 1,
+            date: 1796600201,
+            chat: { id: 6888, type: "private" },
+            from: { id: 6888, is_bot: false },
+            text: "/start",
+          },
+        },
+        secretGen2,
+      )
+    ).status,
+    200,
+  );
+  await mount2.alarm();
+  assert.equal(s2.store.entries("outbox-ready:").length, 1);
+  s2.close();
+
+  const secretGen3 = "Z".repeat(48);
+  const s3 = makeAlarmStorage(dbPath);
+  t.after(() => s3.close());
+  const mount3 = openMount(s3, bot2Id, 3, secretGen3);
+  failPinForChats.delete("6888");
+  const sentBeforeGen3 = sent.length;
+  assert.equal(
+    (
+      await post(
+        mount3,
+        {
+          update_id: 7003,
+          message: {
+            message_id: 2,
+            date: 1796600202,
+            chat: { id: 6888, type: "private" },
+            from: { id: 6888, is_bot: false },
+            text: "/start",
+          },
+        },
+        secretGen3,
+      )
+    ).status,
+    200,
+  );
+  await mount3.alarm();
+  assert.equal(s3.store.entries("outbox-ready:").length, 0);
+  const gen3Sent = sent.slice(sentBeforeGen3);
+  assert.equal(
+    gen3Sent.filter((e) => e.actor.generation === 2).length,
+    0,
+    "stale gen-2 pin on shared actorKey must retire without sending",
+  );
+  assert.ok(
+    gen3Sent.some((e) => e.actor.generation === 3 && e.actor.chatId === "6888"),
+    "active gen-3 message must deliver immediately without waiting for stale gen-2 retry_after",
+  );
+});
+
+test("speech endpoint guard and wrong-bot voice reply fail cleanly", async (t) => {
+  let seenEndpoint = "";
+  const defaultTranscriber = makeStudyTranscriber(
+    "fixture-key",
+    async (input) => {
+      seenEndpoint = String(input);
+      return new Response(
+        JSON.stringify({ text: "hello", language_code: "en" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+    20_000,
+    "",
+  );
+  await defaultTranscriber.transcribe(makeOggBytes("ep"), "audio/ogg", "en");
+  assert.equal(seenEndpoint, STUDY_SPEECH_ENDPOINT);
+  assert.throws(
+    () => makeStudyTranscriber("fixture-key", fetch, 20_000, "not-a-url"),
+    (err: unknown) =>
+      err instanceof StudySpeechError && err.code === "speech_not_configured",
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-wbv-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://wbv-community.example";
+  const { makeCatalog } = makeRegressionFixture(communityId, origin);
+  const s = makeAlarmStorage(join(dir, "telegram.sqlite"));
+  t.after(() => s.close());
+  const sent: unknown[] = [];
+  const mount = telegramSignupFreeMount({
+    storage: s.storage,
+    registration: { communityId, botId: "9222969578", generation: 1, enabled: true },
+    origin,
+    webhookOrigin: origin,
+    webhookSecret: WEBHOOK_SECRET,
+    catalog: makeCatalog(),
+    speech: {
+      admission: new CommunitySpeechAdmission(s.storage, {
+        communityId,
+        keyGeneration: "reg-v1",
+        dailyUnits: 61,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 60,
+      }),
+      keyGeneration: "reg-v1",
+      transcriber: defaultTranscriber,
+    },
+    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+    files: { async read() { throw new Error("unused"); } },
+    delivery: { async send(_a, m) { sent.push(m); return { messageId: sent.length }; } },
+  });
+  const res = await mount.fetch(
+    new Request(`${origin}/api/telegram/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 9901,
+        message: {
+          message_id: 2,
+          date: 1796600003,
+          chat: { id: 6001, type: "private" },
+          from: { id: 6001, is_bot: false },
+          reply_to_message: {
+            message_id: 500,
+            from: { id: Number(BOT_ID), is_bot: true },
+          },
+          voice: {
+            file_id: "voice-wrong-bot",
+            file_unique_id: "uniq-wrong-bot",
+            duration: 2,
+            mime_type: "audio/ogg",
+            file_size: 128,
+          },
+        },
+      }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; ignored?: string };
+  assert.equal(body.ok, true);
+  assert.equal(body.ignored, "telegram_voice_wrong_bot");
+  await mount.alarm();
+  assert.equal(sent.length, 0);
+});
+
 test(
   "installed Linux workerd runtime mounts /api/telegram/webhook, SQLite DO, and real alarms: /start shows songs first, one choice completes a full 10-line graded lesson without signup, and cold restart + redelivery has exact 1 effect",
   { timeout: 180_000 },
@@ -1003,8 +1807,8 @@ test(
       "node_modules/miniflare/dist/src/workers",
     );
 
-    // Short path under /tmp so AF_UNIX socket stays well under 108 bytes.
-    const root = await mkdtemp("/tmp/pw2-tg-");
+    // Respect TMPDIR (codedrive scratch) with short socket names well under the 108-byte AF_UNIX limit.
+    const root = await mkdtemp(join(tmpdir(), "rvtg-"));
     const releaseRoot = join(root, "rel");
     const dirs = {
       database: join(root, "s/db"),
@@ -1045,6 +1849,7 @@ test(
 
     // Simulated Telegram + speech + RPC + IPFS HTTP server routed by workerd's fixtureTransport!
     const telegramEvents: Array<{
+      botToken?: string;
       method: string;
       chatId?: string;
       text?: string;
@@ -1057,8 +1862,10 @@ test(
     }> = [];
     let nextTgMessageId = 500;
     let failPinOnceForChat: string | null = null;
+    let failPinRetryAfter = 2;
     let pinFailuresInjected = 0;
     let speechCallCount = 0;
+    const failSpeech502Tags = new Set<string>();
     const voiceTranscripts = new Map<string, string>();
     const voiceBlobs = new Map<string, Uint8Array<ArrayBuffer>>();
     const hostedUrl = new URL(hosted.proxyUrl);
@@ -1105,6 +1912,9 @@ test(
         }
 
         if (url.pathname.startsWith("/fixture/telegram/bot")) {
+          const rest = url.pathname.slice("/fixture/telegram/bot".length);
+          const slash = rest.indexOf("/");
+          const botTokenUsed = slash >= 0 ? rest.slice(0, slash) : "";
           const method = url.pathname.split("/").at(-1)!;
           const contentType = req.headers["content-type"] ?? "";
           if (method === "getFile") {
@@ -1138,6 +1948,7 @@ test(
               : new Uint8Array();
             const msgId = ++nextTgMessageId;
             telegramEvents.push({
+              botToken: botTokenUsed,
               method,
               chatId: String(form.get("chat_id") ?? ""),
               caption: form.get("caption") ? String(form.get("caption")) : undefined,
@@ -1166,12 +1977,13 @@ test(
                   ok: false,
                   error_code: 429,
                   description: "simulated_transient_pin_retry",
-                  parameters: { retry_after: 2 },
+                  parameters: { retry_after: failPinRetryAfter },
                 }),
               );
               return;
             }
             telegramEvents.push({
+              botToken: botTokenUsed,
               method,
               chatId: String(parsed.chat_id),
               targetMessageId: Number(parsed.message_id),
@@ -1185,6 +1997,7 @@ test(
               ? Number(parsed.message_id)
               : ++nextTgMessageId;
           telegramEvents.push({
+            botToken: botTokenUsed,
             method,
             chatId: String(parsed.chat_id),
             text: typeof parsed.text === "string" ? parsed.text : undefined,
@@ -1207,6 +2020,13 @@ test(
           const form = await formReq.formData();
           const file = form.get("file") as File;
           const raw = Buffer.from(await file.arrayBuffer()).toString("utf8");
+          for (const tag of failSpeech502Tags) {
+            if (raw.includes(tag)) {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "simulated_speech_502" }));
+              return;
+            }
+          }
           const matched = [...voiceTranscripts.entries()].find(([tag]) =>
             raw.includes(tag),
           );
@@ -1592,7 +2412,7 @@ test(
         readiness: dirs.readiness,
         telegram: dirs.telegram,
       },
-      socket: join(root, "ctrl.sock"),
+      socket: join(root, "c.sock"),
       applicationBindings: [
         { name: "COMMUNITY_NAME", text: deployment.name },
         { name: "PLAN_ID", text: deployment.planId },
@@ -2027,7 +2847,7 @@ test(
       }));
       const seedDataFile = join(root, "r2-seed.json");
       const seedWorkerFile = join(releaseRoot, "r2-seed.worker.mjs");
-      const seedSock = join(root, "r2-seed.sock");
+      const seedSock = join(root, "r2.sock");
       const seedCapnp = join(root, "r2-seed.capnp");
       await writeFile(seedDataFile, JSON.stringify(seedItems));
       await writeFile(
@@ -2067,7 +2887,33 @@ const config :Workerd.Config=(extensions=[(modules=[
     }
 
     // Helper to boot real workerd in serve mode and open full-gateway via startup socket!
-    const startServeBoot = async (label: string) => {
+    const startServeBoot = async (
+      label: string,
+      overrides?: {
+        botId?: string;
+        botToken?: string;
+        webhookSecret?: string;
+        generation?: number;
+      },
+    ) => {
+      if (overrides?.botToken !== undefined) {
+        await writeFile(botTokenFile, overrides.botToken, { mode: 0o600 });
+      }
+      if (overrides?.webhookSecret !== undefined) {
+        await writeFile(webhookSecretFile, overrides.webhookSecret, { mode: 0o600 });
+      }
+      if (overrides?.botId !== undefined) {
+        const binding = graph.applicationBindings.find(
+          (b) => b.name === "TELEGRAM_BOT_ID",
+        );
+        if (binding) binding.text = overrides.botId;
+      }
+      if (overrides?.generation !== undefined) {
+        const binding = graph.applicationBindings.find(
+          (b) => b.name === "TELEGRAM_BOT_GENERATION",
+        );
+        if (binding) binding.text = String(overrides.generation);
+      }
       const bootId = randomBytes(32).toString("hex");
       const serveCapnp = join(root, `srv-${bootId.slice(0, 8)}.capnp`);
       await rm(graph.socket, { force: true });
@@ -2092,6 +2938,36 @@ const config :Workerd.Config=(extensions=[(modules=[
       }
       assert.equal(ready.status, 200, `startup failed: ${proc.stderr()}`);
       return proc;
+    };
+
+    const queryTelegramJournalRows = async (prefix: string) => {
+      const sqliteFiles = (await findFilesRecursive(dirs.telegram)).filter((f) =>
+        f.endsWith(".sqlite"),
+      );
+      const rows: Array<{ key: string; value: string }> = [];
+      for (const file of sqliteFiles) {
+        const sql = new DatabaseSync(file, { readOnly: true });
+        try {
+          const hasTable = sql
+            .prepare(
+              "SELECT name FROM sqlite_schema WHERE name='telegram_journal'",
+            )
+            .get();
+          if (!hasTable) continue;
+          const found = sql
+            .prepare(
+              "SELECT key, value FROM telegram_journal WHERE key >= ? AND key < ?",
+            )
+            .all(prefix, prefix + "\uffff") as Array<{
+            key: string;
+            value: string;
+          }>;
+          rows.push(...found);
+        } finally {
+          sql.close();
+        }
+      }
+      return rows;
     };
 
     const postWebhook = (payload: unknown, secret = WEBHOOK_SECRET) =>
@@ -2559,5 +3435,329 @@ const config :Workerd.Config=(extensions=[(modules=[
       (e) => e.method === "pinChatMessage" && e.chatId === "5002",
     )!;
     assert.equal(learner2Pin.targetMessageId, learner2Picker.messageId);
+
+    // 10. DEFECT 1 REGRESSION LIVE ON WORKERD: HTTP 502 uncertain speech on chat 5004 settles cleanly, clears job-ready:, and allows retry!
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: 4001,
+          message: {
+            message_id: 1,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 5004, type: "private" },
+            from: { id: 5004, is_bot: false },
+            text: "/start",
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "sendMessage" && e.chatId === "5004",
+        ),
+      15_000,
+      "chat5004_picker",
+    );
+    const picker5004 = telegramEvents.find(
+      (e) => e.method === "sendMessage" && e.chatId === "5004",
+    )!;
+    const pick5004Data = (
+      picker5004.replyMarkup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard[0]![0]!.callback_data;
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: 4002,
+          callback_query: {
+            id: "cb-5004-pick",
+            from: { id: 5004, is_bot: false },
+            data: pick5004Data,
+            message: {
+              message_id: picker5004.messageId!,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 5004, type: "private" },
+              from: { id: Number(BOT_ID), is_bot: true },
+            },
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "sendVoice" && e.chatId === "5004",
+        ),
+      15_000,
+      "chat5004_first_prompt",
+    );
+    const prompt5004 = telegramEvents.find(
+      (e) => e.method === "sendVoice" && e.chatId === "5004",
+    )!;
+    const line5004 = prompt5004.caption!.slice("Say it back:\n".length);
+    const file502 = "voice-5004-502";
+    voiceBlobs.set(file502, makeOggBytes(file502));
+    failSpeech502Tags.add(file502);
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: 4003,
+          message: {
+            message_id: 2,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 5004, type: "private" },
+            from: { id: 5004, is_bot: false },
+            reply_to_message: {
+              message_id: prompt5004.messageId!,
+              from: { id: Number(BOT_ID), is_bot: true },
+            },
+            voice: {
+              file_id: file502,
+              file_unique_id: `uniq-${file502}`,
+              duration: 2,
+              mime_type: "audio/ogg",
+              file_size: voiceBlobs.get(file502)!.byteLength,
+            },
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) =>
+            e.method === "sendMessage" &&
+            e.chatId === "5004" &&
+            e.text ===
+              "I couldn’t confirm that grade. Please record the line again.",
+        ) &&
+        telegramEvents.filter(
+          (e) => e.method === "sendVoice" && e.chatId === "5004",
+        ).length >= 2,
+      15_000,
+      "chat5004_unconfirmed_502_settled",
+    );
+    const retryPrompt5004 = telegramEvents
+      .filter((e) => e.method === "sendVoice" && e.chatId === "5004")
+      .at(-1)!;
+    const file5004Ok = "voice-5004-ok";
+    voiceBlobs.set(file5004Ok, makeOggBytes(file5004Ok));
+    voiceTranscripts.set(file5004Ok, line5004);
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: 4004,
+          message: {
+            message_id: 3,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 5004, type: "private" },
+            from: { id: 5004, is_bot: false },
+            reply_to_message: {
+              message_id: retryPrompt5004.messageId!,
+              from: { id: Number(BOT_ID), is_bot: true },
+            },
+            voice: {
+              file_id: file5004Ok,
+              file_unique_id: `uniq-${file5004Ok}`,
+              duration: 2,
+              mime_type: "audio/ogg",
+              file_size: voiceBlobs.get(file5004Ok)!.byteLength,
+            },
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) =>
+            e.method === "sendMessage" &&
+            e.chatId === "5004" &&
+            e.text === "Correct",
+        ),
+      15_000,
+      "chat5004_recovered_and_graded",
+    );
+    await stopWorkerd();
+    assert.equal(
+      (await queryTelegramJournalRows("job-ready:")).length,
+      0,
+      "job-ready: must be empty in persisted SQLite after HTTP 502 recovery",
+    );
+
+    // 11. DEFECT 2 REGRESSION LIVE ON WORKERD: Same-botId generation rotation (1 -> 2) preserves update_id deduplication!
+    const webhookSecretGen2 = "W".repeat(48);
+    const eventsBeforeGen2 = telegramEvents.length;
+    const speechBeforeGen2 = speechCallCount;
+    await startServeBoot("boot-4-gen2", {
+      botId: BOT_ID,
+      botToken: BOT_TOKEN,
+      webhookSecret: webhookSecretGen2,
+      generation: 2,
+    });
+    assert.equal((await postWebhook(learner2Start, WEBHOOK_SECRET)).status, 403);
+    assert.equal(
+      (await postWebhook(learner2Start, webhookSecretGen2)).status,
+      200,
+    );
+    assert.equal(
+      (await postWebhook(pickUpdate, webhookSecretGen2)).status,
+      200,
+    );
+    assert.equal(
+      (await postWebhook(completedVoiceUpdate!, webhookSecretGen2)).status,
+      200,
+    );
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(
+      telegramEvents.length,
+      eventsBeforeGen2,
+      "replaying already-delivered updates after same-botId generation rotation must produce zero extra Telegram deliveries",
+    );
+    assert.equal(
+      speechCallCount,
+      speechBeforeGen2,
+      "replaying already-delivered voice after same-botId generation rotation must produce zero speech calls",
+    );
+
+    // 12. DEFECT 3 REGRESSION LIVE ON WORKERD: 429-deferred pin on bot1 gen 2 retires cleanly on rotation to bot2 gen 3!
+    failPinOnceForChat = "5003";
+    failPinRetryAfter = 60;
+    const pinFailuresBefore5003 = pinFailuresInjected;
+    assert.equal(
+      (
+        await postWebhook(
+          {
+            update_id: 5001,
+            message: {
+              message_id: 1,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 5003, type: "private" },
+              from: { id: 5003, is_bot: false },
+              text: "/start",
+            },
+          },
+          webhookSecretGen2,
+        )
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "sendMessage" && e.chatId === "5003",
+        ) && pinFailuresInjected === pinFailuresBefore5003 + 1,
+      15_000,
+      "chat5003_picker_sent_and_pin_429_deferred",
+    );
+    await stopWorkerd();
+    assert.ok(
+      (await queryTelegramJournalRows("outbox-ready:")).length >= 1,
+      "expected deferred outbox-ready: row on disk before rotating to bot2",
+    );
+
+    const bot2Id = "9222969578";
+    const bot2Token = `${bot2Id}:${"U".repeat(35)}`;
+    const webhookSecretGen3 = "V".repeat(48);
+    const eventsBeforeBot2Rotation = telegramEvents.length;
+    await startServeBoot("boot-5-bot2-gen3", {
+      botId: bot2Id,
+      botToken: bot2Token,
+      webhookSecret: webhookSecretGen3,
+      generation: 3,
+    });
+    assert.equal(
+      (await postWebhook(learner2Start, webhookSecretGen2)).status,
+      403,
+    );
+    // Replaying bot1 callback and bot1 voice to bot2 must be ignored with 0 outbound effects.
+    const wrongBotCb = await postWebhook(pickUpdate, webhookSecretGen3);
+    assert.equal(wrongBotCb.status, 200);
+    assert.equal(
+      (JSON.parse(wrongBotCb.body.toString("utf8")) as { ignored?: string })
+        .ignored,
+      "telegram_callback_wrong_bot",
+    );
+    const wrongBotVoice = await postWebhook(
+      completedVoiceUpdate!,
+      webhookSecretGen3,
+    );
+    assert.equal(wrongBotVoice.status, 200);
+    assert.equal(
+      (JSON.parse(wrongBotVoice.body.toString("utf8")) as { ignored?: string })
+        .ignored,
+      "telegram_voice_wrong_bot",
+    );
+    // Active bot2 learner /start triggers alarm tick and delivers via bot2 token while retiring stale bot1 outbox-ready!
+    assert.equal(
+      (
+        await postWebhook(
+          {
+            update_id: 7001,
+            message: {
+              message_id: 1,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 5005, type: "private" },
+              from: { id: 5005, is_bot: false },
+              text: "/start",
+            },
+          },
+          webhookSecretGen3,
+        )
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) =>
+            e.method === "pinChatMessage" &&
+            e.chatId === "5005" &&
+            e.botToken === bot2Token,
+        ),
+      15_000,
+      "chat5005_bot2_delivered",
+    );
+    const postRotationEvents = telegramEvents.slice(eventsBeforeBot2Rotation);
+    assert.equal(
+      postRotationEvents.filter((e) => e.botToken === BOT_TOKEN).length,
+      0,
+      "retired bot1 token must receive zero outbound calls after rotation",
+    );
+    assert.equal(
+      postRotationEvents.filter((e) => e.chatId === "5001").length,
+      0,
+      "wrong-bot callback and voice replay must produce zero outbound messages",
+    );
+    await stopWorkerd();
+    assert.equal(
+      (await queryTelegramJournalRows("outbox-ready:")).length,
+      0,
+      "persisted SQLite must have zero outbox-ready: rows after bot rotation retirement",
+    );
+
+    // 13. DEFECT 4 REGRESSION LIVE ON WORKERD: Booting with stale TELEGRAM_BOT_GENERATION=1 returns HTTP 409 JSON (not 500)!
+    await startServeBoot("boot-6-stale-gen1", {
+      botId: BOT_ID,
+      botToken: BOT_TOKEN,
+      webhookSecret: WEBHOOK_SECRET,
+      generation: 1,
+    });
+    const staleGenRes = await postWebhook(startUpdate, WEBHOOK_SECRET);
+    assert.equal(
+      staleGenRes.status,
+      409,
+      `expected 409 telegram_generation_stale, got ${staleGenRes.status}: ${staleGenRes.body.toString("utf8")}`,
+    );
+    assert.equal(staleGenRes.headers["cache-control"], "no-store");
+    assert.deepEqual(JSON.parse(staleGenRes.body.toString("utf8")), {
+      error: "telegram_generation_stale",
+    });
   },
 );

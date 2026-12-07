@@ -336,6 +336,7 @@ export class TelegramTrialSpeech {
     job: TelegramSpeechJob,
     receipt: SpeechReceipt,
     retryOnRefusal = false,
+    evidenceDigest?: string,
   ) {
     const current = this.get(job.id);
     if (
@@ -356,9 +357,9 @@ export class TelegramTrialSpeech {
             : assessed
               ? "succeeded"
               : "refused",
-        evidenceDigest: digest(
-          assessed ? receipt.transcript : { failure: receipt.error },
-        ),
+        evidenceDigest:
+          evidenceDigest ??
+          digest(assessed ? receipt.transcript : { failure: receipt.error }),
       },
       finishedAt: this.now(),
       grade: assessed
@@ -389,11 +390,20 @@ export class TelegramTrialSpeech {
       }
     }
     if (receipt) return this.recordOutcome(job, receipt);
-    if (!this.transcriber.recover)
-      return this.recordOutcome(job, {
-        state: "unconfirmed",
-        error: "telegram_grade_unconfirmed",
-      });
+    if (!this.transcriber.recover) {
+      const existing = await this.reservationStatus(job);
+      return this.recordOutcome(
+        job,
+        {
+          state: "unconfirmed",
+          error: "telegram_grade_unconfirmed",
+        },
+        false,
+        existing?.state === "unknown" && existing.evidenceDigest
+          ? existing.evidenceDigest
+          : undefined,
+      );
+    }
     return this.advance(job, { state: "uncertain" });
   }
   private async submit(
@@ -418,6 +428,12 @@ export class TelegramTrialSpeech {
           { state: "unavailable", error: error.code },
           error.code === "speech_rate_limited" && job.retry < 1,
         );
+      }
+      if (!this.transcriber.recover) {
+        return this.recordOutcome(job, {
+          state: "unconfirmed",
+          error: "telegram_grade_unconfirmed",
+        });
       }
       const failure =
         error instanceof StudySpeechError ? error.code : "speech_unavailable";

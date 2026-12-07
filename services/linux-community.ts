@@ -7,6 +7,7 @@ import {
 } from "./community-application.ts";
 import { readCommunityDeploymentProfile, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { canonical, CommunityError, insist } from "../packages/community/common.ts";
+import { TelegramError } from "../packages/telegram/contracts.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
 
@@ -90,7 +91,7 @@ export class TelegramSignupFreeState {
     try {
       return await (await this.ready()).fetch(request);
     } catch (error) {
-      if (error instanceof CommunityError)
+      if (error instanceof CommunityError || error instanceof TelegramError)
         return Response.json(
           { error: error.code },
           { status: error.status, headers: { "cache-control": "no-store" } },
