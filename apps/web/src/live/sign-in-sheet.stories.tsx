@@ -61,10 +61,10 @@ function SignInPreview(props: {
       practiceOpen={false}
       signedIn={false}
       ready
-      busy={state() === "waiting" || state() === "working"}
+      busy={state() === "working"}
       canSignIn={state() !== "unavailable"}
       onSignIn={() => {
-        setState("choose");
+        setState("working");
         setOpen(true);
       }}
     >
@@ -77,7 +77,7 @@ function SignInPreview(props: {
         feed={previewFeed}
         session={null}
         settling={state() === "working"}
-        busy={state() === "waiting" || state() === "working"}
+        busy={state() === "working"}
         error={false}
         study={false}
         karaoke={false}
@@ -92,7 +92,7 @@ function SignInPreview(props: {
           songs: previewFeed.posts,
         })}
         onSignIn={() => {
-          setState("choose");
+          setState("working");
           setOpen(true);
         }}
         onSignOut={fn()}
@@ -104,9 +104,8 @@ function SignInPreview(props: {
         open={open()}
         state={state()}
         errorMessage={props.errorMessage}
-        onContinue={() => setState("waiting")}
+        onContinue={() => setState("working")}
         onCancel={() => {
-          setState("choose");
           setOpen(false);
         }}
         onOpenChange={setOpen}
@@ -114,26 +113,6 @@ function SignInPreview(props: {
     </CommunityAppShell>
   );
 }
-
-export const Choose: Story = {
-  render: () => <SignInPreview initialState="choose" />,
-  play: async ({ canvasElement }) => {
-    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
-      "dialog",
-      { name: "Sign in" },
-    );
-    const body = within(dialog);
-    await expect(body.getByText("Share music. Find your people.")).toBeVisible();
-    await userEvent.click(body.getByRole("button", { name: "Continue" }));
-    await expect(
-      body.getByText("Finish in the new window, then come back here."),
-    ).toBeVisible();
-  },
-};
-
-export const Waiting: Story = {
-  render: () => <SignInPreview initialState="waiting" />,
-};
 
 export const SigningIn: Story = {
   render: () => <SignInPreview initialState="working" />,
@@ -144,6 +123,25 @@ export const FailedReturn: Story = {
     <SignInPreview
       initialState="failed"
       errorMessage="Couldn’t sign in. Try again."
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
+      "dialog",
+      { name: "Sign in" },
+    );
+    const body = within(dialog);
+    await expect(body.getByText("Couldn’t sign in. Try again.")).toBeVisible();
+    await userEvent.click(body.getByRole("button", { name: "Continue" }));
+    await expect(body.getByText("Signing in…")).toBeVisible();
+  },
+};
+
+export const BlockedPopupRecovery: Story = {
+  render: () => (
+    <SignInPreview
+      initialState="failed"
+      errorMessage="The sign-in window was blocked or couldn’t open. Allow pop-ups for this site, then select Continue to try again."
     />
   ),
 };

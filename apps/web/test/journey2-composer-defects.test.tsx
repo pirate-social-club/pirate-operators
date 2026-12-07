@@ -325,38 +325,32 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
 
-  test("SignInSheet renders waiting/working/failed states without MOSS or passkey jargon and locks close while working", () => {
+  test("SignInSheet renders working and failed states without MOSS or passkey jargon and locks close while working", () => {
     const onCancel = vi.fn();
     const onContinue = vi.fn();
     const onOpenChange = vi.fn();
 
-    const waitHost = document.createElement("div");
-    document.body.append(waitHost);
+    const workHost = document.createElement("div");
+    document.body.append(workHost);
     disposers.push(
       render(
         () => (
           <SignInSheet
             open
             forceMobile
-            state="waiting"
+            state="working"
             onCancel={onCancel}
             onOpenChange={onOpenChange}
           />
         ),
-        waitHost,
+        workHost,
       ),
     );
-    const waitingEl = document.body.querySelector('[data-sign-in-state="waiting"]');
-    expect(waitingEl).not.toBeNull();
-    expect(waitingEl!.textContent).toContain("Finish in the new window, then come back here.");
-    expect(waitingEl!.textContent?.toLowerCase()).not.toContain("moss");
-    expect(waitingEl!.textContent?.toLowerCase()).not.toContain("passkey");
-    const cancelBtn = [...document.body.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "Cancel",
-    );
-    expect(cancelBtn).toBeDefined();
-    cancelBtn!.click();
-    expect(onCancel).toHaveBeenCalledTimes(1);
+    const workingEl = document.body.querySelector('[data-sign-in-state="working"]');
+    expect(workingEl).not.toBeNull();
+    expect(workingEl!.textContent).toContain("Signing in…");
+    expect(workingEl!.textContent?.toLowerCase()).not.toContain("moss");
+    expect(workingEl!.textContent?.toLowerCase()).not.toContain("passkey");
 
     disposers.splice(0).forEach((dispose) => dispose());
     document.body.replaceChildren();

@@ -7,15 +7,9 @@ import {
   ModalTitle,
   Spinner,
   Type,
-  createMediaQuery,
 } from "../design-system.ts";
 
-export type SignInSheetState =
-  | "choose"
-  | "waiting"
-  | "working"
-  | "failed"
-  | "unavailable";
+export type SignInSheetState = "working" | "failed" | "unavailable";
 
 export interface SignInSheetProps {
   readonly open: boolean;
@@ -29,22 +23,19 @@ export interface SignInSheetProps {
 
 /**
  * Responsive sign-in sheet/dialog matching Paper Flows/Auth/SignIn (node 115-0):
- * bottom sheet on phone, 440px centered dialog on desktop. Keeps the underlying
- * page dimmed in place with zero layout shift and blocks dismissal while
- * signing in completes.
+ * bottom sheet on phone, 440px centered dialog on desktop. Clicking Sign in
+ * triggers the full-screen MOSS passkey dialog directly; this sheet renders
+ * only for post-passkey verification ("working") and failure/unavailable
+ * recovery, locking dismissal while signing in completes.
  */
 export function SignInSheet(props: SignInSheetProps) {
-  const desktop = createMediaQuery("(min-width: 768px)");
-  const isMobile = () => props.forceMobile ?? !desktop();
   const working = () => props.state === "working";
   const failedMessage = () =>
     props.errorMessage?.trim() || "Couldn’t sign in. Try again.";
 
   const handleOpenChange = (next: boolean) => {
     if (!next && working()) return;
-    if (!next && props.state === "waiting") {
-      props.onCancel?.();
-    }
+    if (!next) props.onCancel?.();
     props.onOpenChange?.(next);
   };
 
@@ -76,32 +67,6 @@ export function SignInSheet(props: SignInSheetProps) {
               <Type as="p" variant="body" class="text-foreground">
                 Signing in…
               </Type>
-            </div>
-          </Match>
-          <Match when={props.state === "waiting"}>
-            <div
-              class="flex flex-col gap-5 py-2"
-              data-sign-in-state="waiting"
-              role="status"
-              aria-live="polite"
-            >
-              <div class="flex flex-col items-center gap-1 text-center">
-                <ModalTitle variant="h2" class="text-center">
-                  Sign in
-                </ModalTitle>
-                <ModalDescription class="text-center text-sm">
-                  Finish in the new window, then come back here.
-                </ModalDescription>
-              </div>
-              <Show when={isMobile() && props.onCancel}>
-                <Button
-                  class="h-12 w-full"
-                  variant="outline"
-                  onClick={() => props.onCancel?.()}
-                >
-                  Cancel
-                </Button>
-              </Show>
             </div>
           </Match>
           <Match when={true}>

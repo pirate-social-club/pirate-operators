@@ -543,11 +543,10 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await page.locator("[data-media-rail-song]").first().click();
       await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#song-${POST_ID}`);
 
-      // Clicking community name in Song detail desktop header opens /#/community, Back returns to #song-...
-      await page
-        .locator("[data-post-page-header]")
-        .getByRole("link", { name: "Harbor Collective" })
-        .click();
+      // Song detail header omits community name and uses Back chevron; sidebar community link opens /#/community and Back returns to #song-...
+      await expect(page.locator("[data-post-page-header]")).not.toContainText("Harbor Collective");
+      await expect(page.locator("[data-post-page-header]").getByRole("button", { name: "Back" })).toBeVisible();
+      await sidebar.getByRole("link", { name: "Harbor Collective", exact: true }).click();
       await expect.poll(() => page.evaluate(() => location.hash)).toBe("#/community");
       await page.goBack();
       await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#song-${POST_ID}`);
@@ -628,30 +627,27 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
       await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
 
-      // 1. Clicking Sign in opens Paper "choose" sheet with Terms/Privacy agreement.
-      await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
-      const sheet = page.locator('[data-sign-in-state="choose"]');
-      await expect(sheet).toBeVisible();
-      await expect(sheet).toContainText("Share music. Find your people.");
-      await expect(sheet.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "/terms");
-      await expect(sheet.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "/privacy");
-
-      // 2. Attempt 1: provider cancels -> returns cleanly to "choose" with zero error alert.
-      await sheet.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible({ timeout: 5000 });
+      // 1. Attempt 1: clicking Sign in triggers MOSS directly (zero choose/waiting sheet); provider cancel returns straight to the page with zero alert.
+      const signInBtn = page.locator("aside").getByRole("button", { name: "Sign in", exact: true });
+      await signInBtn.click();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
       await expect(page.locator('[role="alert"]')).toHaveCount(0);
+      await expect(signInBtn).toBeEnabled({ timeout: 5000 });
 
-      // 3. Attempt 2: blocked popup -> transitions to "failed" with blocked-popup guidance.
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="failed"]')).toBeVisible({ timeout: 5000 });
-      await expect(page.locator('[data-sign-in-state="failed"]')).toContainText(/blocked|pop-up/i);
+      // 2. Attempt 2: blocked popup -> transitions to "failed" with blocked-popup guidance and Terms/Privacy links.
+      await signInBtn.click();
+      const failedSheet = page.locator('[data-sign-in-state="failed"]');
+      await expect(failedSheet).toBeVisible({ timeout: 5000 });
+      await expect(failedSheet).toContainText(/blocked|pop-up/i);
+      await expect(failedSheet.getByRole("link", { name: "Terms" })).toHaveAttribute("href", "/terms");
+      await expect(failedSheet.getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "/privacy");
 
-      // 4. Attempt 3: server verify returns 401 once -> transitions to "failed" with retryable error.
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      // 3. Attempt 3: server verify returns 401 once -> transitions to "failed" with retryable error.
+      await failedSheet.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(page.locator('[data-sign-in-state="failed"]')).toBeVisible({ timeout: 5000 });
       await expect(page.locator('[data-sign-in-state="failed"]')).toContainText("Couldn’t sign in. Try again.");
 
-      // 5. Attempt 4: succeeds cleanly and returns signed-in on the same route (/#/).
+      // 4. Attempt 4: succeeds cleanly and returns signed-in on the same route (/#/).
       await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, { timeout: 8000 });
       await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible();
@@ -721,10 +717,9 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
       await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
       await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
-      // Real pointer click inside the visible provider iframe must NOT be blocked by Kobalte modal inert/pointer-events.
+      // Real pointer click inside the visible provider iframe completes sign-in directly with zero extra modal.
       const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
       await providerFrame.getByRole("button", { name: "Approve passkey" }).click();
 
@@ -855,30 +850,33 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
 
       const before = await snapshotUnrelated();
 
-      // Open Sign in -> Continue -> Cancel inside provider iframe -> Escape closes sheet.
-      await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+      // Click Sign in directly -> provider iframe opens with zero extra modal -> Cancel inside provider iframe.
+      const signInBtn = page.locator("aside").getByRole("button", { name: "Sign in", exact: true });
+      await signInBtn.click();
+      const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
+      await expect(providerFrame.getByRole("button", { name: "Cancel passkey" })).toBeVisible({ timeout: 5000 });
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
-      // During waiting, unrelated frames must NEVER get data-kb-top-layer or pointer-events: auto.
-      const duringWaiting = await snapshotUnrelated();
-      for (const frame of duringWaiting) {
+      // While provider is open, unrelated frames must NEVER get data-kb-top-layer or pointer-events: auto.
+      const duringProvider = await snapshotUnrelated();
+      for (const frame of duringProvider) {
         expect(frame.topLayer).toBe(false);
         expect(frame.pointerEvents).toBe("");
         expect(frame.display).toBe("block");
       }
 
-      const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
       await providerFrame.getByRole("button", { name: "Cancel passkey" }).click();
-      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(signInBtn).toBeEnabled({ timeout: 5000 });
 
-      // Also test Escape / cancel while waiting (exercises hideMossFrame()).
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+      // Also test Escape cancel while provider is open (exercises hideMossFrame(true)).
+      await signInBtn.click();
+      await expect(providerFrame.getByRole("button", { name: "Cancel passkey" })).toBeVisible({ timeout: 5000 });
       await page.keyboard.press("Escape");
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(signInBtn).toBeEnabled({ timeout: 5000 });
 
-      // After Cancel/Close, ALL 3 unrelated frames must have their exact original visibility and a11y attributes intact.
+      // After Cancel/Escape, ALL 3 unrelated frames must have their exact original visibility and a11y attributes intact.
       const afterCancel = await snapshotUnrelated();
       expect(afterCancel).toEqual(before);
 
@@ -891,9 +889,8 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       });
       expect(normalFocused).toBe(true);
 
-      // Retry Continue -> Approve still succeeds cleanly.
-      await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      // Retry Sign in -> Approve still succeeds cleanly.
+      await signInBtn.click();
       await providerFrame.getByRole("button", { name: "Approve passkey" }).click();
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, { timeout: 8000 });
       await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible({ timeout: 8000 });

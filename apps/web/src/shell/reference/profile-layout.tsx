@@ -8,7 +8,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
-  IconArrowLeft,
+  IconCaretLeft,
   IconDotsThree,
   Sheet,
   SheetContent,
@@ -202,7 +202,7 @@ export function ProfileLayout(props: ProfileLayoutProps) {
                 class={coverOverlayButtonClass}
                 onClick={() => onBack()()}
               >
-                <IconArrowLeft class="size-5 rtl:rotate-180" />
+                <IconCaretLeft class="size-5 rtl:rotate-180" />
               </button>
             </div>
           )}

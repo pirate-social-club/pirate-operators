@@ -889,7 +889,6 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
     .locator(".live-study-overlay")
     .getByRole("button", { name: "Sign in", exact: true })
     .click();
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   expect(state.counts.starts).toBe(1);
@@ -1044,21 +1043,13 @@ for (const policy of ["same-origin", "strict-origin"]) {
       .locator("..")
       .getByRole("button", { name: "Sign in", exact: true })
       .click();
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const body = page.frameLocator("iframe").locator("body");
     await expect(body).toHaveAttribute(
       "data-referrer",
       policy === "same-origin" ? "" : origin + "/",
     );
-    if (policy === "strict-origin") {
-      await expect(
-        page.locator('[data-sign-in-state="choose"]'),
-      ).toBeVisible();
-    } else {
-      await expect(
-        page.locator('[data-sign-in-state="waiting"]'),
-      ).toContainText("Finish in the new window, then come back here.");
-    }
+    // Direct MOSS trigger shows no intermediate choose/waiting sheet; cancel unwinds cleanly.
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
     await expect(page.locator(".live-status")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Connect creator wallet" }),

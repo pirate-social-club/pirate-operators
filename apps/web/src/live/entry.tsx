@@ -1153,22 +1153,20 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     return { kind: "failed", message: "Couldn’t sign in. Try again." };
   }
   function openSignIn() {
-    if (signInSheet() === "working" || signInSheet() === "waiting") return;
+    if (signInSheet() === "working") return;
     if (!boot() || capabilities()?.signIn !== true) {
       setSignInError(null);
       setSignInSheet("unavailable");
       return;
     }
-    setSignInError(null);
-    setSignInSheet("choose");
-    preloadMoss();
+    void run(signIn);
   }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
   ) {
     if (attempt !== signInAttempt) throw new SignInCancelledByUser();
-    setSignInSheet("waiting");
+    setSignInSheet(null);
     const account = await awaitWhileSignInActive(attempt, mega.connect());
     if ((account as { status?: string } | null)?.status === "cancelled") {
       throw new SignInProviderCancelled();
@@ -1219,24 +1217,35 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     composerRuntime.invalidate();
     toast.clear();
     setSignInError(null);
-    setSignInSheet("waiting");
+    setSignInSheet(null);
     setSettling(true);
     membership.sync();
+    const onEscape = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        attempt === signInAttempt &&
+        signInSheet() !== "working"
+      ) {
+        cancelSignIn();
+      }
+    };
+    window.addEventListener("keydown", onEscape);
     try {
       await settleSignIn(attempt);
     } catch (failure) {
       if (failure instanceof SignInCancelledByUser || attempt !== signInAttempt)
         return;
-      hideMossFrame();
+      hideMossFrame(true);
       const classified = classifySignInError(failure);
       if (classified.kind === "cancelled") {
         setSignInError(null);
-        setSignInSheet("choose");
+        setSignInSheet(null);
         return;
       }
       setSignInError(classified.message);
       setSignInSheet("failed");
     } finally {
+      window.removeEventListener("keydown", onEscape);
       if (attempt === signInAttempt) {
         setSettling(false);
         membership.sync();
@@ -2456,7 +2465,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       </Show>
       <SignInSheet
         open={signInSheet() !== null}
-        state={signInSheet() ?? "choose"}
+        state={signInSheet() ?? "working"}
         errorMessage={signInError()}
         onContinue={() => void run(signIn)}
         onCancel={cancelSignIn}

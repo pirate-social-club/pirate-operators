@@ -449,33 +449,16 @@ for (const viewport of [
       const headingBefore = await page.locator("h1").first().boundingBox();
       expect(headingBefore).not.toBeNull();
 
-      // 2. Choose sheet opens first (Paper 115-0), Continue enters waiting state with zero layout shift and can be cancelled.
+      // 2. Sign in triggers MOSS directly (no intermediate choose/waiting modal) with zero layout shift and can be cancelled via Escape.
       await signInButton.click();
-      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible({
-        timeout: 5000,
-      });
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
       await signGateSeen.get(1);
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
       await expect(page.locator(".live-status")).toHaveCount(0);
       const headingDuringWait = await page.locator("h1").first().boundingBox();
       expect(headingDuringWait?.y).toBe(headingBefore!.y);
-      const waitText =
-        (await page.locator('[data-sign-in-state="waiting"]').textContent()) ??
-        "";
-      expect(waitText.toLowerCase()).not.toContain("moss");
-      expect(waitText.toLowerCase()).not.toContain("passkey");
 
-      if (viewport.name === "phone") {
-        await page.getByRole("button", { name: "Cancel", exact: true }).click();
-      } else {
-        await page.keyboard.press("Escape");
-      }
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toHaveCount(
-        0,
-      );
+      await page.keyboard.press("Escape");
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
       // 3. Same-document retry (no reload!): settling must be cleared and a late
       // completion of the cancelled first signer promise must emit zero stale verify POSTs.
@@ -486,20 +469,12 @@ for (const viewport of [
         .getByRole("button", { name: "Sign in", exact: true })
         .first()
         .click();
-      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible({
-        timeout: 5000,
-      });
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
       await signGateSeen.get(2);
 
       // Resolve cancelled attempt #1's pending signer late while attempt #2 is waiting.
       signGateResolvers.get(1)?.();
       await page.waitForTimeout(150);
       expect(state.verifiedChallengeIds).toEqual([]);
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
       await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
         0,
       );
@@ -712,28 +687,17 @@ for (const viewport of [
         .getByRole("button", { name: "Sign in", exact: true })
         .first()
         .click();
-      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible();
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
 
-      // First prompt verifies immediately, clears public-results, then opens second prompt.
+      // First prompt verifies immediately, clears public-results, then opens second prompt directly.
       await secondSignSeen;
       expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
       expect(state.publicResultsOnCalls).toBe(1);
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
-      if (viewport.name === "phone") {
-        await page.getByRole("button", { name: "Cancel", exact: true }).click();
-      } else {
-        await page.keyboard.press("Escape");
-      }
+      await page.keyboard.press("Escape");
 
       // Cancel must unwind cleanly without reopening "working", and late second-signer
       // resolution must not emit a second verify POST.
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toHaveCount(
-        0,
-      );
       releaseSecondSign();
       await page.waitForTimeout(200);
       await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(

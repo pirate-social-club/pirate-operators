@@ -1,15 +1,14 @@
 import { createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
-  Avatar,
   Button,
   Card,
   CardContent,
   CommunityAvatar,
   ErrorState,
   IconArrowDown,
-  IconArrowLeft,
   IconArrowUp,
+  IconCaretLeft,
   IconCaretRight,
   IconChatCircle,
   IconChatCircleDots,
@@ -309,12 +308,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         <MobilePageHeader
           class="md:hidden"
           density="compact"
+          backIcon={<IconCaretLeft class="size-5 rtl:rotate-180" />}
           onBackClick={props.onBack}
-          onTitleClick={props.onOpenCommunity}
-          title={props.communityName}
-          titleActionAriaLabel={`Open ${props.communityName}`}
-          titleAvatarFallback={props.communityName}
-          titleAvatarSeed={props.communityName}
+          title=""
           trailingAction={
             <Show when={headerMenuActions()}>
               {(actions) => (
@@ -337,35 +333,8 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
             onClick={props.onBack}
             variant="ghost"
           >
-            <IconArrowLeft class="size-5" />
+            <IconCaretLeft class="size-5 rtl:rotate-180" />
           </IconButton>
-          <a
-            class="flex min-w-0 items-center gap-2 rounded-full hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            href={communityHref()}
-            onClick={(event) => {
-              if (
-                event.defaultPrevented ||
-                event.button !== 0 ||
-                event.metaKey ||
-                event.ctrlKey ||
-                event.shiftKey ||
-                event.altKey
-              )
-                return;
-              event.preventDefault();
-              props.onOpenCommunity();
-            }}
-          >
-            <Avatar
-              class="text-xs leading-3"
-              fallback={props.communityName}
-              fallbackSeed={props.communityName}
-              size="xs"
-            />
-            <span class="truncate text-base leading-6 font-semibold text-foreground">
-              {props.communityName}
-            </span>
-          </a>
           <Show when={headerMenuActions()}>
             {(actions) => (
               <div class="ml-auto flex shrink-0 items-center">

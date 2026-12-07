@@ -17,7 +17,7 @@ import {
   ErrorState,
   FlatTabBar,
   FlatTabButton,
-  IconArrowLeft,
+  IconCaretLeft,
   IconButton,
   Type,
   createMediaQuery,
@@ -253,7 +253,7 @@ function CommunityBanner(props: {
               onClick={() => onBack()()}
               variant="ghost"
             >
-              <IconArrowLeft class="size-5" />
+              <IconCaretLeft class="size-5 rtl:rotate-180" />
             </IconButton>
           )}
         </Show>

@@ -2,7 +2,7 @@ import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   Avatar,
   Button,
-  IconArrowLeft,
+  IconCaretLeft,
   IconButton,
   IconCaretRight,
   Type,
@@ -87,7 +87,7 @@ export function CommunityAccountSettings(
             variant="ghost"
             onClick={() => props.navigate("/#/account")}
           >
-            <IconArrowLeft class="size-5 rtl:rotate-180" />
+            <IconCaretLeft class="size-5 rtl:rotate-180" />
           </IconButton>
           <Type as="h1" variant="h3">
             Settings
