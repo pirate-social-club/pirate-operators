@@ -18,19 +18,26 @@ import { cn } from "@/lib/cn";
 
 export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
-const STEPS: { id: SetupStep; label: string }[] = [
-  { id: "name", label: "Name" },
-  { id: "addresses", label: "Addresses" },
-  { id: "storage", label: "Storage" },
-  { id: "speech", label: "Speech" },
-  { id: "approve", label: "Approve" },
-];
+const LABELS: Record<SetupStep, string> = {
+  name: "Name",
+  addresses: "Addresses",
+  storage: "Storage",
+  speech: "Speech",
+  approve: "Approve",
+};
+
+/** The proposed steps (Paper). */
+const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
 /** Lets the installed Wizard reopen a finished step from the step list.
  * Stories provide nothing, so the list stays plain text there. */
 export const SetupNav = createContext<{
   open?: (step: SetupStep) => void;
   canOpen?: (step: SetupStep) => boolean;
+  /** The steps this Wizard really has, when fewer than the proposed ones.
+   * The installed Wizard leaves out Speech until its verified step is wired,
+   * so the list never shows Speech done before a key is verified. */
+  steps?: SetupStep[];
 }>({});
 
 export interface SetupShellProps {
@@ -71,11 +78,12 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
 
 function SetupRail(props: { step: SetupStep }) {
   const nav = useContext(SetupNav);
-  const current = () => STEPS.findIndex((s) => s.id === props.step);
+  const steps = () => nav.steps ?? STEPS;
+  const current = () => steps().indexOf(props.step);
   return (
     <nav aria-label="Setup steps" class="w-[280px] shrink-0 border-e border-border-soft px-6 py-12">
       <ol class="flex flex-col gap-1">
-        <For each={STEPS}>
+        <For each={steps()}>
           {(step, index) => {
             const state = () =>
               index() < current() ? "done" : index() === current() ? "current" : "todo";
@@ -102,15 +110,15 @@ function SetupRail(props: { step: SetupStep }) {
                   </Show>
                 </span>
                 <Show
-                  when={state() === "done" && nav.open && nav.canOpen?.(step.id)}
-                  fallback={<span>{step.label}</span>}
+                  when={state() === "done" && nav.open && nav.canOpen?.(step)}
+                  fallback={<span>{LABELS[step]}</span>}
                 >
                   <button
                     class="cursor-pointer text-start hover:underline underline-offset-4"
-                    onClick={() => nav.open?.(step.id)}
+                    onClick={() => nav.open?.(step)}
                     type="button"
                   >
-                    {step.label}
+                    {LABELS[step]}
                   </button>
                 </Show>
               </li>
