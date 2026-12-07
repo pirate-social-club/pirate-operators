@@ -66,6 +66,7 @@ async function startDanceHomeServer(options: {
   bootstrapGate?: Promise<void>;
   communityIdentityGate?: Promise<void>;
   identityCommunityId?: string;
+  signedIn?: boolean;
 }) {
   const clipBytes = await readFile(CLIP_PATH);
   let origin = "";
@@ -133,7 +134,20 @@ async function startDanceHomeServer(options: {
       return;
     }
     if (pathname === "/api/session") {
-      json(res, 401, { error: "not_authenticated" });
+      if (options.signedIn) {
+        json(res, 200, {
+          authenticated: true,
+          authorId: AUTHOR_ID,
+          mossAddress: "0x1111111111111111111111111111111111111111",
+          csrf: "preview-csrf",
+          creator: null,
+          pendingConnection: null,
+          publicResults: "on",
+          publisher: false,
+        });
+      } else {
+        json(res, 401, { error: "not_authenticated" });
+      }
       return;
     }
     if (pathname === "/api/media/feed") {
@@ -347,6 +361,218 @@ test.describe("Dance Home preview cold-start song resolution", () => {
           name: "Wallet is not enabled on this community",
         }),
       ).toBeVisible();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("default Home (/#/) does not flash song list while capabilities are pending, then renders clips and real song linking", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({});
+    const capsGate = deferred();
+    try {
+      await page.route("**/api/capabilities", async (route) => {
+        await capsGate.promise;
+        await route.continue();
+      });
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(1300);
+      // While capabilities are pending within the startup window, neither the song list nor unvalidated clips flash.
+      await expect(page.locator("[data-community-post]")).toHaveCount(0);
+      await expect(
+        page.getByRole("heading", { name: "Harbor Sound" }),
+      ).toHaveCount(0);
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+
+      capsGate.resolve();
+      const chips = page.locator("[data-media-song-link]");
+      await expect(chips).toHaveCount(3);
+      await chips.nth(2).scrollIntoViewIfNeeded();
+      await chips.nth(2).click();
+      await expect
+        .poll(() => page.evaluate(() => location.hash))
+        .toBe(`#song-${POST_ID}`);
+      await expect(
+        page.getByRole("heading", { name: "Harbor Signal" }),
+      ).toBeVisible();
+    } finally {
+      capsGate.resolve();
+      await server.close();
+    }
+  });
+
+  for (const routeHash of ["#/", "#/dance-home"] as const) {
+    test(`invalid bootstrap identity fails closed with zero video clips on ${routeHash}`, async ({
+      page,
+    }) => {
+      const server = await startDanceHomeServer({});
+      const clientGate = deferred();
+      try {
+        await page.route("**/.well-known/pirate-client.json", async (route) => {
+          await clientGate.promise;
+          await route.fulfill({ json: { schema: "invalid" } });
+        });
+        await page.goto(`${server.origin}/${routeHash}`, {
+          waitUntil: "domcontentloaded",
+        });
+        await page.waitForTimeout(600);
+        if (routeHash === "#/") {
+          // Default Home must never mount unvalidated clips before identity passes.
+          await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+        }
+        clientGate.resolve();
+        await expect(
+          page.getByText(
+            "This is not the live community. Open its canonical address.",
+          ),
+        ).toBeVisible();
+        await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+        await expect(page.locator("[data-media-post]")).toHaveCount(0);
+      } finally {
+        clientGate.resolve();
+        await server.close();
+      }
+    });
+  }
+
+  test("song-only public listening remains usable on default Home when capabilities fail (503) or stall", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({});
+    const stalledGate = deferred();
+    try {
+      // 1. Capabilities 503 failure -> song list renders immediately, zero clips.
+      await page.route("**/api/capabilities", async (route) => {
+        await route.fulfill({ status: 503, json: { error: "unavailable" } });
+      });
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+      ).toBeVisible();
+      await expect(page.locator("[data-community-post]")).toHaveCount(1);
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+
+      // 2. Capabilities stalled indefinitely -> bounded fallback renders usable song list, zero clips.
+      await page.unroute("**/api/capabilities");
+      await page.route("**/api/capabilities", async (route) => {
+        await stalledGate.promise;
+        await route.continue();
+      });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+      ).toBeVisible({ timeout: 5000 });
+      await expect(page.locator("[data-community-post]")).toHaveCount(1);
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Play Harbor Signal", exact: true }),
+      ).toBeVisible();
+    } finally {
+      stalledGate.resolve();
+      await server.close();
+    }
+  });
+
+  test("refresh and scope invalidation clear stale vertical Home clips on community switch and post-load mismatch", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({ signedIn: true });
+    let activeCommunityId: string = COMMUNITY_ID;
+    let activeName = "Harbor Sound";
+    let responseCommunityId: string | null = null;
+    let publicVideoEnabled = false;
+    let publicGate: Promise<void> | null = null;
+
+    try {
+      await page.route("**/.well-known/pirate-client.json", async (route) => {
+        const res = await route.fetch();
+        const body = await res.json();
+        body.communityId = activeCommunityId;
+        await route.fulfill({ response: res, json: body });
+      });
+      await page.route("**/api/public/community", async (route) => {
+        if (publicGate) await publicGate;
+        const res = await route.fetch();
+        const body = await res.json();
+        body.communityId = responseCommunityId ?? activeCommunityId;
+        body.name = activeName;
+        await route.fulfill({ response: res, json: body });
+      });
+      await page.route("**/api/capabilities", async (route) => {
+        const res = await route.fetch();
+        const body = await res.json();
+        body.publicVideo = publicVideoEnabled;
+        await route.fulfill({ response: res, json: body });
+      });
+
+      // 1. In-app refresh on /#/publish switches from song-only Community A to video-enabled Community B.
+      await page.goto(`${server.origin}/#/publish`, {
+        waitUntil: "domcontentloaded",
+      });
+      const tryAgain = page.getByRole("button", {
+        name: "Try again",
+        exact: true,
+      });
+      await expect(tryAgain).toBeVisible();
+
+      let releasePublic!: () => void;
+      publicGate = new Promise<void>((r) => (releasePublic = r));
+      publicVideoEnabled = true;
+      activeCommunityId = OTHER_COMMUNITY_ID;
+      activeName = "Video Community B";
+      await tryAgain.click();
+      // Capabilities for Community B arrived while Community B bootstrap is held -> navigating to /#/ must NOT render unvalidated clips yet.
+      await page.waitForTimeout(300);
+      releasePublic();
+      publicGate = null;
+      await page.waitForTimeout(300);
+      await page.evaluate(() => {
+        location.hash = "#/";
+      });
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
+
+      // 2. Reload onto Community A with publicVideo=false clears video feed cleanly back to song-only Home.
+      publicVideoEnabled = false;
+      activeCommunityId = COMMUNITY_ID;
+      activeName = "Song Only Community";
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(
+        page.getByRole("heading", { name: "Song Only Community", level: 1 }),
+      ).toBeVisible();
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+
+      // 3. Post-load identity mismatch during in-app refresh with publicVideo=true clears stale scope on both #/ and #/dance-home.
+      await page.evaluate(() => {
+        location.hash = "#/publish";
+      });
+      await expect(tryAgain).toBeVisible();
+      publicVideoEnabled = true;
+      responseCommunityId = "0x" + "5".repeat(64);
+      await tryAgain.click();
+      await expect(
+        page.getByText(
+          "This is not the live community. Open its canonical address.",
+        ),
+      ).toBeVisible();
+      await page.evaluate(() => {
+        location.hash = "#/";
+      });
+      await expect(
+        page.getByText(
+          "This is not the live community. Open its canonical address.",
+        ),
+      ).toBeVisible();
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
+      await page.evaluate(() => {
+        location.hash = "#/dance-home";
+      });
+      await expect(
+        page.getByText(
+          "This is not the live community. Open its canonical address.",
+        ),
+      ).toBeVisible();
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
     } finally {
       await server.close();
     }

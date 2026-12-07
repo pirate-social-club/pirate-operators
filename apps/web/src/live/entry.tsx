@@ -126,7 +126,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
-    [earlyPublicVideo, setEarlyPublicVideo] = createSignal(false),
+    [capabilitiesStalled, setCapabilitiesStalled] = createSignal(false),
+    [homeFallbackLocked, setHomeFallbackLocked] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -705,6 +706,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       )
     );
   }
+  const CAPABILITIES_STALL_MS = 2000;
+  let capabilitiesStallTimer: ReturnType<typeof setTimeout> | undefined;
+  function clearCapabilitiesStallTimer() {
+    if (capabilitiesStallTimer !== undefined) {
+      clearTimeout(capabilitiesStallTimer);
+      capabilitiesStallTimer = undefined;
+    }
+  }
+  onCleanup(clearCapabilitiesStallTimer);
   function clearScopedState(options: {
     clearPublic: boolean;
     clearCapabilities: boolean;
@@ -720,8 +730,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setRewardOffers(null);
     setHistoryGeneration((value) => value + 1);
     if (options.clearCapabilities) {
+      clearCapabilitiesStallTimer();
       setCapabilities(null);
       setCapabilitiesReady(false);
+      setCapabilitiesStalled(false);
+      setHomeFallbackLocked(false);
     }
     if (options.clearPublic) {
       committedGen = 0;
@@ -738,8 +751,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     currentPosts: CommunityFeed | null = feed(),
   ) {
     if (gen !== bootGeneration || committedGen !== gen) return;
+    clearCapabilitiesStallTimer();
     setCapabilities(caps);
     setCapabilitiesReady(true);
+    setCapabilitiesStalled(false);
     if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
     membership.sync();
     if (!walletPage && currentPosts && sessionReady() && opening()) {
@@ -770,13 +785,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       resolved = null;
     }
     if (request !== capabilitiesRead || gen !== bootGeneration) return;
-    setEarlyPublicVideo(resolved?.publicVideo === true);
     stagedCapabilities = { gen, caps: resolved, ready: true };
     if (committedGen === gen) {
       commitCapabilities(gen, resolved);
     } else if (error()) {
+      clearCapabilitiesStallTimer();
       setCapabilities(null);
       setCapabilitiesReady(true);
+      setCapabilitiesStalled(false);
       offersRequest++;
       setRewardOffers(null);
       setOpening(false);
@@ -880,6 +896,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
     const gen = ++bootGeneration;
     stagedCapabilities = { gen, caps: null, ready: false };
+    clearCapabilitiesStallTimer();
+    setCapabilitiesStalled(false);
+    setHomeFallbackLocked(false);
+    capabilitiesStallTimer = setTimeout(() => {
+      if (gen === bootGeneration && !capabilitiesReady()) {
+        setCapabilitiesStalled(true);
+        setHomeFallbackLocked(true);
+      }
+    }, CAPABILITIES_STALL_MS);
     setBootPending(true);
     setPublicRefreshing(true);
     setError(false);
@@ -1560,23 +1585,25 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }
     return undefined;
   };
+  const homeIdentityFailed = () => error() && !boot();
   const showVerticalHome = () =>
     !walletPage &&
     !practiceOpen() &&
+    !homeIdentityFailed() &&
     (view() === "dance-home" ||
       (view() === "home" &&
-        (capabilitiesReady()
-          ? capabilities()?.publicVideo === true
-          : earlyPublicVideo())));
-  const homeBootstrapPending = () =>
+        Boolean(boot()) &&
+        capabilitiesReady() &&
+        capabilities()?.publicVideo === true &&
+        !homeFallbackLocked()));
+  const homeRoutePending = () =>
     !walletPage &&
     !practiceOpen() &&
     view() === "home" &&
+    !homeIdentityFailed() &&
     !showVerticalHome() &&
-    !capabilitiesReady() &&
-    !boot() &&
-    bootPending() &&
-    !error();
+    ((!boot() && bootPending() && !capabilitiesReady()) ||
+      (Boolean(boot()) && !capabilitiesReady() && !capabilitiesStalled()));
   const walletEnabled = () =>
     !capabilitiesReady() || capabilities()?.rewards === true;
   return (
@@ -1847,6 +1874,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           when={
             loadError() &&
             !(view() === "home" && !feed() && !bootPending()) &&
+            !(view() === "dance-home" && homeIdentityFailed()) &&
             !(view() === "publish" && composerBootstrapFailed())
           }
         >
@@ -1879,13 +1907,31 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           when={showVerticalHome()}
           fallback={
             <Show
-              when={!homeBootstrapPending()}
+              when={!(view() === "dance-home" && homeIdentityFailed())}
               fallback={
-                <main class="grid min-h-[100dvh] place-items-center bg-background">
-                  <Spinner label="Loading…" />
+                <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
+                  <ErrorState
+                    error
+                    centered
+                    headingLevel="h1"
+                    tone="blocked"
+                    title="Couldn’t load this community"
+                    description={
+                      loadError() ||
+                      "This is not the live community. Open its canonical address."
+                    }
+                  />
                 </main>
               }
             >
+              <Show
+                when={!homeRoutePending()}
+                fallback={
+                  <main class="grid min-h-[100dvh] place-items-center bg-background">
+                    <Spinner label="Loading…" />
+                  </main>
+                }
+              >
         <MountedCommunityProfiles
           integration={profileIntegration}
           view={view()}
@@ -2083,6 +2129,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             />
           )}
         </MountedCommunityProfiles>
+              </Show>
             </Show>
           }
         >
