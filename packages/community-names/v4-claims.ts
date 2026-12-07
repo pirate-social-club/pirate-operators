@@ -1,0 +1,810 @@
+// Independently owned V4 quote, grant-only free-claim preparation, resolution,
+// and canonical receipt reconciliation.
+// Provenance: adapted from pirate-social-club/pirate-registry commit
+// a5393f1c5ae89e0775cd4564e4d7f1340fb282c6 (packages/sdk/src/{shared-names-v4,shared-v4-receipts}.ts
+// and packages/resolver/src/shared-v4-read.ts); no workspace link back to pirate-registry.
+import { createHash } from "node:crypto";
+import {
+  decodeFunctionData,
+  encodeFunctionData,
+  getAddress,
+  hashTypedData,
+  hexToBytes,
+  keccak256,
+  parseEventLogs,
+  parseTransaction,
+  recoverTransactionAddress,
+  type Abi,
+  type Address,
+  type Hex,
+  type TransactionSerialized,
+} from "viem";
+import {
+  addrKey,
+  decodeRdata,
+  decodeRRset,
+  dnsKey,
+  DNS_TYPES,
+  requireCanonicalSharedLabel,
+  requireNonzeroAddress,
+  requireNonzeroBytes32,
+  requireUint64,
+  requireV4,
+  RRTYPE,
+  sharedNameKeyFor,
+  sharedNamespaceIdFor,
+  sharedTokenIdFor,
+  textKey,
+  type DnsType,
+} from "./v4-codec.ts";
+import {
+  verifySharedSourceV4,
+  type PinnedBlock,
+  type SharedRegistrySourceV4,
+  type SharedV4SourceOptions,
+  type V4ChainId,
+} from "./v4-source.ts";
+
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
+const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
+const MAX_AUTHORITY_LIFETIME = 30n * 86400n;
+
+export interface ScopeAuthorizationV4 {
+  namespaceId: Hex;
+  communityId: Hex;
+  installationId: Hex;
+  controller: Address;
+  namespaceAuthorizationHash: Hex;
+  namespaceAuthorizationRevision: bigint;
+  evidenceHash: Hex;
+}
+
+export interface ScopeStateV4 {
+  submitter: Address;
+  grantSigner: Address;
+  totalClaimLimit: bigint;
+  totalClaims: bigint;
+  revision: bigint;
+  enabled: boolean;
+  authorizationHash: Hex;
+  namespaceAuthorizationHash: Hex;
+  namespaceAuthorizationRevision: bigint;
+}
+
+export interface SharedV4SourceSelection {
+  schema: "pirate.shared-registry-v4-preparation/1";
+  protocolVersion: 4;
+  chainId: V4ChainId;
+  registry: Address;
+  sourceCommit: string;
+  sourceSha256: string;
+  abiSha256: string;
+  runtimeCodeHash: Hex;
+}
+
+export interface FreeClaimV4 {
+  requestId: Hex;
+  communityId: Hex;
+  namespaceId: Hex;
+  label: string;
+  recipient: Address;
+  generation: bigint;
+  authorityRevision: bigint;
+  policyRevision: bigint;
+  scopeRevision: bigint;
+  scopeAuthorizationHash: Hex;
+  issuedAt: bigint;
+  deadline: bigint;
+  years_: number;
+  maxCost: bigint;
+}
+
+export interface AuthorityStateV4 {
+  tld: string;
+  authorizationHash: Hex;
+  evidenceHash: Hex;
+  observedAt: bigint;
+  validUntil: bigint;
+  maxAuthorityLifetime: bigint;
+  revision: bigint;
+  freshnessVersion: bigint;
+  migrationRequired: boolean;
+  issuanceEnabled: boolean;
+  opened: boolean;
+  migrationManifestHash: Hex;
+}
+
+export interface SharedV4QuoteSnapshot {
+  chainId: number;
+  registry: Address;
+  label: string;
+  block: { tag: "safe"; number: bigint; hash: Hex; timestamp: bigint };
+  authority: Omit<AuthorityStateV4, "tld">;
+  externalValidUntil: { namespace: bigint; scope: bigint };
+  scope: ScopeStateV4;
+  quote: {
+    authorityRevision: bigint;
+    policyRevision: bigint;
+    scopeRevision: bigint;
+    generation: bigint;
+    status: number;
+    reservedFor: Address;
+    initialPrice: bigint;
+    paidPrice: bigint;
+    renewalToken: Address;
+    annualRenewalPrice: bigint;
+    namespaceClaimsRemaining: bigint;
+    scopeClaimsRemaining: bigint;
+    minFreeLabelLength: number;
+    issuanceEnabled: boolean;
+    salesEnabled: boolean;
+    scopeAuthorizationHash: Hex;
+    authorityValidUntil: bigint;
+  };
+}
+
+export interface SharedV4Timing {
+  signingMarginSeconds: number;
+  inclusionMarginSeconds: number;
+}
+
+export interface V4NamespaceContext {
+  tld: string;
+  namespaceId: Hex;
+  source: SharedRegistrySourceV4;
+  block: PinnedBlock;
+  authority: AuthorityStateV4;
+}
+
+export interface V4NamespaceProofPort {
+  verifyNamespace(context: V4NamespaceContext): Promise<{
+    namespaceAuthorizationHash: Hex;
+    validUntil: bigint;
+    finish(): Promise<void>;
+  }>;
+}
+
+export interface V4ScopeProofPort extends V4NamespaceProofPort {
+  verifyScope(context: V4NamespaceContext & { authorization: ScopeAuthorizationV4 }): Promise<{
+    evidenceHash: Hex;
+    validUntil: bigint;
+    finish(): Promise<void>;
+  }>;
+}
+
+function assertSelectedSource(abi: Abi, source: SharedV4SourceSelection): void {
+  requireV4(
+    source.schema === "pirate.shared-registry-v4-preparation/1" &&
+      source.protocolVersion === 4 &&
+      (source.chainId === 31337 || source.chainId === 6343 || source.chainId === 4326),
+    "v4_profile_required",
+  );
+  requireV4(
+    /^[0-9a-f]{40}$/.test(source.sourceCommit) &&
+      /^[0-9a-f]{64}$/.test(source.sourceSha256) &&
+      /^[0-9a-f]{64}$/.test(source.abiSha256),
+    "v4_profile_pin",
+  );
+  requireNonzeroAddress(source.registry, "v4_zero_address");
+  requireNonzeroBytes32(source.runtimeCodeHash, "v4_invalid_digest");
+  requireV4(
+    createHash("sha256").update(JSON.stringify(abi)).digest("hex") === source.abiSha256,
+    "v4_abi_pin",
+  );
+}
+
+function abiTupleFields(abi: Abi, fnName: string, expectedNames: readonly string[], expectedInputCount?: number) {
+  const fn = abi.find((item) => item.type === "function" && item.name === fnName);
+  requireV4(fn?.type === "function", "v4_compiled_interface_required");
+  if (expectedInputCount !== undefined) {
+    requireV4(fn.inputs.length === expectedInputCount, "v4_compiled_interface_required");
+  }
+  const tuple = fn.inputs[0];
+  requireV4(tuple?.type === "tuple" && "components" in tuple, "v4_compiled_interface_required");
+  const fields = tuple.components.map((field) => ({ name: field.name ?? "", type: field.type }));
+  requireV4(
+    fields.map((field) => field.name).join(",") === expectedNames.join(",") &&
+      fields.every((field) => ["bytes32", "address", "string", "uint64", "uint8", "uint256"].includes(field.type)),
+    "v4_compiled_interface_required",
+  );
+  return fields;
+}
+
+function eip712Domain(source: SharedV4SourceSelection) {
+  return {
+    name: "PirateSharedNames",
+    version: "4",
+    chainId: source.chainId,
+    verifyingContract: getAddress(source.registry),
+  };
+}
+
+export function scopeAuthorizationTypedDataV4(
+  abi: Abi,
+  source: SharedV4SourceSelection,
+  authorization: ScopeAuthorizationV4,
+) {
+  assertSelectedSource(abi, source);
+  for (const digest of [
+    authorization.namespaceId,
+    authorization.communityId,
+    authorization.installationId,
+    authorization.namespaceAuthorizationHash,
+    authorization.evidenceHash,
+  ]) {
+    requireNonzeroBytes32(digest, "v4_invalid_digest");
+  }
+  const fields = abiTupleFields(
+    abi,
+    "scopeAuthorizationHash",
+    [
+      "namespaceId", "communityId", "installationId", "controller",
+      "namespaceAuthorizationHash", "namespaceAuthorizationRevision", "evidenceHash",
+    ],
+    1,
+  );
+  requireUint64(authorization.namespaceAuthorizationRevision, true, "v4_invalid_uint64");
+  return {
+    domain: eip712Domain(source),
+    primaryType: "ScopeAuthorization" as const,
+    types: { ScopeAuthorization: fields },
+    message: {
+      namespaceId: authorization.namespaceId,
+      communityId: authorization.communityId,
+      installationId: authorization.installationId,
+      controller: requireNonzeroAddress(authorization.controller, "v4_zero_address"),
+      namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
+      namespaceAuthorizationRevision: authorization.namespaceAuthorizationRevision,
+      evidenceHash: authorization.evidenceHash,
+    },
+  };
+}
+
+export function claimTypedDataV4(abi: Abi, source: SharedV4SourceSelection, claim: FreeClaimV4) {
+  assertSelectedSource(abi, source);
+  const fields = abiTupleFields(
+    abi,
+    "claimFreeName",
+    [
+      "requestId", "communityId", "namespaceId", "label", "recipient", "generation",
+      "authorityRevision", "policyRevision", "scopeRevision", "scopeAuthorizationHash",
+      "issuedAt", "deadline", "years_", "maxCost",
+    ],
+    2,
+  );
+  return {
+    domain: eip712Domain(source),
+    primaryType: "FreeClaim" as const,
+    types: { FreeClaim: fields },
+    message: { ...claim },
+  };
+}
+
+export function prepareSharedClaimV4(
+  abi: Abi,
+  source: SharedV4SourceSelection,
+  snapshot: SharedV4QuoteSnapshot,
+  authorization: ScopeAuthorizationV4,
+  input: { requestId: Hex; label: string; recipient: Address },
+  now: bigint,
+  timing: SharedV4Timing,
+) {
+  assertSelectedSource(abi, source);
+  requireNonzeroBytes32(input.requestId, "v4_invalid_digest");
+  requireCanonicalSharedLabel(input.label);
+  requireCanonicalSharedLabel(snapshot.label);
+  requireV4(input.label === snapshot.label, "v4_label_mismatch");
+  const recipient = requireNonzeroAddress(input.recipient, "v4_zero_address");
+  const { block, scope, quote, authority, externalValidUntil } = snapshot;
+  requireNonzeroBytes32(block.hash, "v4_snapshot_binding");
+  requireV4(
+    snapshot.chainId === source.chainId &&
+      getAddress(snapshot.registry) === getAddress(source.registry) &&
+      block.tag === "safe" &&
+      block.number >= 0n,
+    "v4_snapshot_binding",
+  );
+  requireUint64(externalValidUntil.namespace, true, "v4_snapshot_binding");
+  requireUint64(externalValidUntil.scope, true, "v4_snapshot_binding");
+  requireUint64(now, false, "v4_clock");
+  requireUint64(block.timestamp, false, "v4_clock");
+  requireV4(now >= block.timestamp, "v4_clock");
+  const authorizationHash = hashTypedData(scopeAuthorizationTypedDataV4(abi, source, authorization));
+  for (const val of [authority.observedAt, authority.validUntil, authority.maxAuthorityLifetime]) requireUint64(val);
+  requireNonzeroBytes32(authority.evidenceHash, "v4_invalid_digest");
+  for (const val of [
+    scope.revision, scope.namespaceAuthorizationRevision, quote.generation,
+    quote.authorityRevision, quote.policyRevision, authority.revision, authority.freshnessVersion,
+  ]) {
+    requireUint64(val, true);
+  }
+  const minLen = Number(quote.minFreeLabelLength);
+  requireV4(Number.isInteger(minLen) && minLen >= 1 && minLen <= 63, "v4_policy");
+  requireV4(input.label.length >= minLen, "invalid_label", `label shorter than minFreeLabelLength (${minLen})`);
+  requireV4(
+    authority.issuanceEnabled &&
+      !authority.migrationRequired &&
+      authority.validUntil > now &&
+      externalValidUntil.namespace > now &&
+      authority.observedAt <= block.timestamp &&
+      authority.validUntil > authority.observedAt &&
+      authority.maxAuthorityLifetime > 0n &&
+      authority.maxAuthorityLifetime <= MAX_AUTHORITY_LIFETIME &&
+      authority.validUntil - authority.observedAt <= MAX_AUTHORITY_LIFETIME,
+    "authority_stale",
+  );
+  requireV4(scope.enabled && externalValidUntil.scope > now, "authority_stale");
+  requireV4(
+    scope.authorizationHash === authorizationHash &&
+      quote.scopeAuthorizationHash === authorizationHash &&
+      scope.namespaceAuthorizationHash === authorization.namespaceAuthorizationHash &&
+      authority.authorizationHash === authorization.namespaceAuthorizationHash &&
+      scope.namespaceAuthorizationRevision === authorization.namespaceAuthorizationRevision &&
+      authority.revision === authorization.namespaceAuthorizationRevision &&
+      quote.authorityRevision === authority.revision &&
+      quote.scopeRevision === scope.revision &&
+      quote.authorityValidUntil === authority.validUntil,
+    "v4_scope_binding",
+  );
+  requireV4(
+    requireNonzeroAddress(scope.submitter, "v4_roles") !== requireNonzeroAddress(scope.grantSigner, "v4_roles"),
+    "v4_roles",
+  );
+  requireV4(
+    scope.totalClaimLimit > scope.totalClaims &&
+      quote.namespaceClaimsRemaining > 0n &&
+      quote.scopeClaimsRemaining === scope.totalClaimLimit - scope.totalClaims,
+    "budget_exhausted",
+  );
+  requireV4(quote.status === 0 || quote.status === 3, "name_taken", "label is already active or in grace");
+  requireV4(
+    quote.reservedFor === ZERO_ADDRESS || getAddress(quote.reservedFor) === recipient,
+    "name_reserved",
+    `label reserved for ${quote.reservedFor}`,
+  );
+  requireV4(quote.issuanceEnabled && quote.initialPrice === 0n, "not_free", "label is not free-eligible");
+  requireNonzeroAddress(quote.renewalToken, "v4_renewal_terms");
+  requireV4(quote.annualRenewalPrice >= 0n && quote.annualRenewalPrice < 1n << 128n, "v4_renewal_terms");
+  const totalMargin = timing.signingMarginSeconds + timing.inclusionMarginSeconds;
+  requireV4(
+    Number.isSafeInteger(timing.signingMarginSeconds) &&
+      timing.signingMarginSeconds > 0 &&
+      Number.isSafeInteger(timing.inclusionMarginSeconds) &&
+      timing.inclusionMarginSeconds > 0 &&
+      totalMargin <= 900,
+    "v4_timing",
+  );
+  const verifiedValidUntil = [authority.validUntil, externalValidUntil.namespace, externalValidUntil.scope].reduce(
+    (min, value) => (value < min ? value : min),
+  );
+  const deadline = block.timestamp + 900n < verifiedValidUntil - 1n ? block.timestamp + 900n : verifiedValidUntil - 1n;
+  requireV4(deadline - now >= BigInt(totalMargin), "v4_claim_window_insufficient");
+  const claim: Readonly<FreeClaimV4> = Object.freeze({
+    requestId: input.requestId,
+    communityId: authorization.communityId,
+    namespaceId: authorization.namespaceId,
+    label: snapshot.label,
+    recipient,
+    generation: quote.generation,
+    authorityRevision: quote.authorityRevision,
+    policyRevision: quote.policyRevision,
+    scopeRevision: scope.revision,
+    scopeAuthorizationHash: authorizationHash,
+    issuedAt: block.timestamp,
+    deadline,
+    years_: 1,
+    maxCost: 0n,
+  });
+  const nameKey = sharedNameKeyFor(authorization.namespaceId, snapshot.label);
+  const expectedTokenId = sharedTokenIdFor(nameKey, quote.generation);
+  return Object.freeze({
+    schema: "pirate.member-name-claim/4" as const,
+    transactionReady: false as const,
+    source: Object.freeze({ ...source }),
+    authorization: Object.freeze({ ...authorization }),
+    claim,
+    nameKey,
+    expectedTokenId,
+    requestHash: hashTypedData(claimTypedDataV4(abi, source, claim)),
+    quoteBlock: Object.freeze({ ...block }),
+    renewalToken: getAddress(quote.renewalToken),
+    annualRenewalPrice: quote.annualRenewalPrice,
+    authorityValidUntil: authority.validUntil,
+    verifiedValidUntil,
+    externalValidUntil: Object.freeze({ ...externalValidUntil }),
+    grantSigner: getAddress(scope.grantSigner),
+    submitter: getAddress(scope.submitter),
+    timing: Object.freeze({ ...timing }),
+    submitBy: deadline - BigInt(timing.inclusionMarginSeconds),
+  });
+}
+
+export type PreparedSharedClaimV4 = ReturnType<typeof prepareSharedClaimV4>;
+
+type VerifiedSource = Awaited<ReturnType<typeof verifySharedSourceV4>>;
+
+function readV4<T>(v: VerifiedSource, method: string, args: readonly unknown[]): Promise<T> {
+  return v.reader.read(v.source.registry, v.abi, method, args) as Promise<T>;
+}
+
+function assertBeforeExpiry(current: bigint, expiry: bigint): void {
+  requireV4(typeof expiry === "bigint" && current < expiry, "authority_stale", "V4 proof expired");
+}
+
+async function resolutionNamespaceContext(v: VerifiedSource, tld: string, proofs: V4NamespaceProofPort) {
+  const namespaceId = sharedNamespaceIdFor(tld);
+  const authority = await readV4<AuthorityStateV4>(v, "authority", [namespaceId]);
+  requireV4(authority.tld === tld, "namespace_mismatch", "registry namespace differs");
+  requireV4(!authority.migrationRequired, "migration_required", "namespace requires explicit migration");
+  requireV4(
+    authority.revision > 0n && authority.authorizationHash !== ZERO_DIGEST,
+    "authority_stale",
+    "V4 namespace has never been attested",
+  );
+  const context: V4NamespaceContext = { tld, namespaceId, source: v.source, block: v.reader.block, authority };
+  const proof = await proofs.verifyNamespace(structuredClone(context));
+  requireV4(
+    proof.namespaceAuthorizationHash === authority.authorizationHash && typeof proof.finish === "function",
+    "namespace_mismatch",
+    "external namespace delegation differs",
+  );
+  assertBeforeExpiry(v.checkTime(), proof.validUntil);
+  return {
+    context,
+    proofValidUntil: proof.validUntil,
+    async finish() {
+      await proof.finish();
+      assertBeforeExpiry(v.checkTime(), proof.validUntil);
+    },
+  };
+}
+
+export async function quoteScopeClaim(
+  options: SharedV4SourceOptions,
+  input: { tld: string; label: string; authorization: ScopeAuthorizationV4 },
+  proofs: V4ScopeProofPort,
+) {
+  const { tld, label, authorization } = structuredClone(input);
+  requireCanonicalSharedLabel(label);
+  const namespaceId = sharedNamespaceIdFor(tld);
+  requireV4(authorization.namespaceId === namespaceId, "namespace_mismatch", "scope names another namespace");
+  const v = await verifySharedSourceV4(options);
+  const ns = await resolutionNamespaceContext(v, tld, proofs);
+  const { authority } = ns.context;
+  requireV4(
+    authority.issuanceEnabled &&
+      authority.freshnessVersion > 0n &&
+      authority.evidenceHash !== ZERO_DIGEST &&
+      authority.observedAt <= v.reader.block.timestamp &&
+      authority.maxAuthorityLifetime > 0n &&
+      authority.maxAuthorityLifetime <= MAX_AUTHORITY_LIFETIME &&
+      authority.validUntil > authority.observedAt &&
+      authority.validUntil - authority.observedAt <= MAX_AUTHORITY_LIFETIME,
+    "authority_stale",
+    "V4 namespace issuance authority unavailable",
+  );
+  assertBeforeExpiry(v.checkTime(), authority.validUntil);
+  const [scope, quote, policy, authorizationHash] = await Promise.all([
+    readV4<ScopeStateV4>(v, "scope", [namespaceId, authorization.communityId]),
+    readV4<SharedV4QuoteSnapshot["quote"]>(v, "quote", [namespaceId, authorization.communityId, label]),
+    readV4<{ totalClaimLimit: bigint; totalClaims: bigint; revision: bigint; minFreeLabelLength: number; configured: boolean }>(
+      v, "policy", [namespaceId],
+    ),
+    readV4<Hex>(v, "scopeAuthorizationHash", [authorization]),
+  ]);
+  requireV4(
+    authorizationHash !== ZERO_DIGEST &&
+      authorizationHash === hashTypedData(scopeAuthorizationTypedDataV4(v.abi, v.preparationSource, authorization)) &&
+      scope.authorizationHash === authorizationHash &&
+      quote.scopeAuthorizationHash === authorizationHash &&
+      authorization.namespaceAuthorizationHash === authority.authorizationHash &&
+      scope.namespaceAuthorizationHash === authority.authorizationHash &&
+      authorization.namespaceAuthorizationRevision === authority.revision &&
+      scope.namespaceAuthorizationRevision === authority.revision &&
+      quote.authorityRevision === authority.revision &&
+      quote.scopeRevision === scope.revision &&
+      quote.authorityValidUntil === authority.validUntil &&
+      quote.policyRevision === policy.revision &&
+      Number(quote.minFreeLabelLength) === Number(policy.minFreeLabelLength) &&
+      quote.namespaceClaimsRemaining === policy.totalClaimLimit - policy.totalClaims &&
+      quote.scopeClaimsRemaining === scope.totalClaimLimit - scope.totalClaims &&
+      getAddress(quote.renewalToken) === v.source.constructor.paymentToken,
+    "source_mismatch",
+    "inconsistent V4 scope, policy or quote",
+  );
+  requireV4(policy.configured && scope.enabled && scope.revision > 0n, "authority_stale", "V4 scope unavailable");
+  const scopeProof = await proofs.verifyScope(structuredClone({ ...ns.context, authorization }));
+  requireV4(
+    scopeProof.evidenceHash === authorization.evidenceHash && typeof scopeProof.finish === "function",
+    "source_mismatch",
+    "external scope proof mismatch",
+  );
+  assertBeforeExpiry(v.checkTime(), scopeProof.validUntil);
+  await scopeProof.finish();
+  await ns.finish();
+  await v.finish();
+  const observedAt = v.checkTime();
+  const verifiedValidUntil = [authority.validUntil, ns.proofValidUntil, scopeProof.validUntil].reduce(
+    (min, value) => (value < min ? value : min),
+  );
+  assertBeforeExpiry(observedAt, verifiedValidUntil);
+  const snapshot: SharedV4QuoteSnapshot = {
+    chainId: v.source.chainId,
+    registry: v.source.registry,
+    label,
+    block: { ...v.reader.block, tag: "safe" },
+    authority,
+    externalValidUntil: { namespace: ns.proofValidUntil, scope: scopeProof.validUntil },
+    scope: { ...scope, submitter: getAddress(scope.submitter), grantSigner: getAddress(scope.grantSigner) },
+    quote,
+  };
+  return {
+    preparationSource: v.preparationSource,
+    selectionSha256: v.selectionSha256,
+    authorization,
+    snapshot,
+    observedAt,
+    verifiedValidUntil,
+  };
+}
+
+export async function resolveSharedNameV4(
+  options: SharedV4SourceOptions,
+  input: { name: string; dnsTypes?: DnsType[]; textKeys?: string[]; coinTypes?: bigint[] },
+  proofs: V4NamespaceProofPort,
+) {
+  const { name, dnsTypes, textKeys, coinTypes } = structuredClone(input);
+  requireV4(/^[a-zA-Z0-9.-]+$/.test(name), "label_invalid", "expected ASCII DNS name");
+  const labels = (name.endsWith(".") ? name.slice(0, -1) : name).toLowerCase().split(".");
+  requireV4(labels.length >= 2, "label_invalid", "name requires label and TLD");
+  labels.forEach((part) => requireCanonicalSharedLabel(part));
+  const tld = labels.at(-1)!;
+  const label = labels.at(-2)!;
+  const relative = labels.slice(0, -2).join(".");
+  const v = await verifySharedSourceV4(options);
+  const ns = await resolutionNamespaceContext(v, tld, proofs);
+  const { namespaceId } = ns.context;
+  const [tokenId, generation, status] = await readV4<readonly [bigint, bigint, number]>(
+    v, "currentToken", [namespaceId, label],
+  );
+  requireV4(status === 1 && generation > 0n, "not_active", "V4 name is inactive");
+  requireV4(
+    tokenId === sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), generation),
+    "identity_mismatch",
+    "V4 token identity differs",
+  );
+  const [holder, expiry, tokenNamespace, recordVersion] = await Promise.all([
+    readV4<Address>(v, "effectiveOwner", [tokenId]),
+    readV4<bigint>(v, "expiresAt", [tokenId]),
+    readV4<Hex>(v, "namespaceOf", [tokenId]),
+    readV4<bigint>(v, "recordVersion", [tokenId]),
+  ]);
+  requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
+  const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
+  for (const type of dnsTypes ?? DNS_TYPES) {
+    const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey(relative, RRTYPE[type])]);
+    if (raw === "0x") continue;
+    const set = decodeRRset(raw);
+    dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
+  }
+  requireV4(!dns.CNAME || Object.keys(dns).length === 1, "record_malformed", "CNAME coexists with other records");
+  const text: Record<string, string> = Object.create(null);
+  for (const key of textKeys ?? []) {
+    const raw = await readV4<Hex>(v, "record", [tokenId, textKey(key)]);
+    if (raw !== "0x") text[key] = new TextDecoder("utf-8", { fatal: true }).decode(hexToBytes(raw));
+  }
+  const addr: Record<string, string> = {};
+  for (const coin of coinTypes ?? [60n]) {
+    const raw = await readV4<Hex>(v, "record", [tokenId, addrKey(coin)]);
+    if (raw === "0x") continue;
+    requireV4(
+      (coin === 60n || (coin & 0x80000000n) !== 0n) && hexToBytes(raw).length === 20,
+      "record_malformed",
+      "unsupported or malformed address record",
+    );
+    addr[coin.toString()] = getAddress(raw);
+  }
+  await ns.finish();
+  await v.finish();
+  const now = v.checkTime();
+  const usableUntil = expiry < ns.proofValidUntil ? expiry : ns.proofValidUntil;
+  requireV4(now < usableUntil, "not_active", "V4 name or external proof expired during resolution");
+  for (const set of Object.values(dns)) if (set) set.ttl = Math.min(set.ttl, Number(usableUntil - now));
+  return {
+    name: labels.join("."),
+    usable: true as const,
+    namespaceId,
+    usableUntil,
+    token: { tokenId, generation, holder: getAddress(holder), expiry, recordVersion },
+    records: { dns, text, addr },
+    source: v.selectionSha256,
+    registry: v.source.registry,
+    chainId: v.source.chainId,
+    block: v.reader.block,
+    authority: ns.context.authority,
+  };
+}
+
+export interface SharedV4RecoveryOriginal {
+  selectionSha256: string;
+  prepared: PreparedSharedClaimV4;
+  signed?: {
+    route: "direct";
+    raw: TransactionSerialized;
+    hash: Hex;
+    sender: Address;
+    nonce: number;
+  };
+}
+
+interface ClaimEventArgs {
+  namespaceId: Hex;
+  communityId: Hex;
+  requestId: Hex;
+  requestHash: Hex;
+  nameKey: Hex;
+  label: string;
+  tokenId: bigint;
+  generation: bigint;
+  recipient: Address;
+  expiry: bigint;
+  annualRenewalPrice: bigint;
+}
+
+export async function reconcileSharedClaimV4(
+  options: SharedV4SourceOptions,
+  original: SharedV4RecoveryOriginal,
+  authorizeRecovery: (original: SharedV4RecoveryOriginal) => Promise<void> = async () => {},
+) {
+  const saved = structuredClone(original);
+  await authorizeRecovery(structuredClone(saved));
+  const { prepared: op, signed } = saved;
+  requireV4(op.schema === "pirate.member-name-claim/4" && op.transactionReady === false, "operation_version");
+  requireV4(saved.selectionSha256 === options.expectedSourceSha256, "source_mismatch");
+  const v = await verifySharedSourceV4(options);
+  const { source, reader, abi } = v;
+  const c = op.claim;
+  requireV4(
+    op.source.schema === v.preparationSource.schema &&
+      op.source.protocolVersion === 4 &&
+      op.source.sourceCommit === source.sourceCommit &&
+      op.source.sourceSha256 === source.sourceSha256 &&
+      op.source.abiSha256 === source.abiSha256 &&
+      op.source.chainId === source.chainId &&
+      getAddress(op.source.registry) === source.registry &&
+      op.source.runtimeCodeHash === source.runtimeCodeHash &&
+      getAddress(op.renewalToken) === source.constructor.paymentToken,
+    "source_mismatch",
+  );
+  requireV4(
+    c.communityId === op.authorization.communityId &&
+      c.namespaceId === op.authorization.namespaceId &&
+      c.authorityRevision === op.authorization.namespaceAuthorizationRevision &&
+      c.scopeAuthorizationHash === hashTypedData(scopeAuthorizationTypedDataV4(abi, v.preparationSource, op.authorization)) &&
+      op.requestHash === hashTypedData(claimTypedDataV4(abi, v.preparationSource, c)),
+    "digest_mismatch",
+  );
+  const nameKey = sharedNameKeyFor(c.namespaceId, c.label);
+  const tokenId = sharedTokenIdFor(nameKey, c.generation);
+  if (signed) {
+    requireV4(keccak256(signed.raw) === signed.hash, "digest_mismatch");
+    const tx = parseTransaction(signed.raw);
+    requireV4(
+      tx.chainId === source.chainId &&
+        tx.to != null &&
+        getAddress(tx.to) === source.registry &&
+        (tx.value ?? 0n) === 0n &&
+        tx.nonce === signed.nonce &&
+        tx.data !== undefined &&
+        getAddress(await recoverTransactionAddress({ serializedTransaction: signed.raw })) === getAddress(signed.sender),
+      "digest_mismatch",
+    );
+    const call = decodeFunctionData({ abi, data: tx.data });
+    requireV4(call.functionName === "claimFreeName" && call.args?.length === 2, "digest_mismatch");
+    const [claimArg, grantSig] = call.args as readonly [FreeClaimV4, Hex];
+    requireV4(
+      hashTypedData(claimTypedDataV4(abi, v.preparationSource, claimArg)) === op.requestHash &&
+        encodeFunctionData({ abi, functionName: "claimFreeName", args: [c, grantSig] }) === tx.data,
+      "digest_mismatch",
+    );
+  }
+  const recorded = await readV4<{ requestHash: Hex; tokenId: bigint; blockNumber: bigint }>(
+    v, "claimReceipt", [c.communityId, c.requestId],
+  );
+  const provenance = {
+    observedBlock: reader.block,
+    selectionSha256: v.selectionSha256,
+    registry: source.registry,
+    chainId: source.chainId,
+    requestHash: op.requestHash,
+    expectedTransactionHash: signed?.hash,
+    automaticReissueAllowed: false as const,
+  };
+  if (recorded.requestHash === ZERO_DIGEST) {
+    requireV4(recorded.tokenId === 0n && recorded.blockNumber === 0n, "receipt_mismatch");
+    await v.finish();
+    return {
+      ...provenance,
+      state: reader.block.timestamp > c.deadline ? ("expired-unconsumed" as const) : ("pending" as const),
+      reason: "no_canonical_claim_receipt" as const,
+    };
+  }
+  requireV4(recorded.requestHash === op.requestHash && recorded.tokenId === tokenId, "receipt_conflict");
+  requireV4(
+    recorded.blockNumber >= BigInt(source.deployment.blockNumber) && recorded.blockNumber <= reader.block.number,
+    "receipt_unconfirmed",
+  );
+  requireV4((await readV4<Hex>(v, "namespaceOf", [tokenId])) === c.namespaceId, "receipt_mismatch");
+  const claimBlock = await reader.client.getBlock({ blockNumber: recorded.blockNumber });
+  requireV4(
+    claimBlock.number === recorded.blockNumber &&
+      claimBlock.hash !== null &&
+      claimBlock.timestamp >= c.issuedAt &&
+      claimBlock.timestamp <= c.deadline,
+    "receipt_reorg",
+  );
+  const entry = abi.find((item) => item.type === "event" && item.name === "FreeNameClaimed");
+  requireV4(entry?.type === "event", "abi_mismatch");
+  const logs = await reader.client.getLogs({
+    address: source.registry,
+    blockHash: claimBlock.hash,
+    event: entry,
+    args: { namespaceId: c.namespaceId, communityId: c.communityId, requestId: c.requestId },
+  });
+  const events = parseEventLogs({ abi, eventName: "FreeNameClaimed", logs, strict: true })
+    .map((event) => ({ event, args: event.args as ClaimEventArgs | undefined }))
+    .filter(({ args }) => args?.communityId === c.communityId && args?.requestId === c.requestId);
+  requireV4(events.length === 1, "receipt_ambiguous");
+  const { event, args } = events[0]!;
+  requireV4(
+    args !== undefined &&
+      !event.removed &&
+      getAddress(event.address) === source.registry &&
+      event.blockHash === claimBlock.hash &&
+      event.blockNumber === claimBlock.number &&
+      event.transactionHash !== null &&
+      typeof event.logIndex === "number" &&
+      args.namespaceId === c.namespaceId &&
+      args.requestHash === op.requestHash &&
+      args.nameKey === nameKey &&
+      args.tokenId === tokenId &&
+      args.generation === c.generation &&
+      args.label === c.label &&
+      getAddress(args.recipient) === getAddress(c.recipient) &&
+      args.expiry === claimBlock.timestamp + 365n * 24n * 60n * 60n &&
+      args.annualRenewalPrice === op.annualRenewalPrice,
+    "receipt_mismatch",
+  );
+  const receipt = await reader.client.getTransactionReceipt({ hash: event.transactionHash });
+  requireV4(
+    receipt.status === "success" &&
+      receipt.transactionHash === event.transactionHash &&
+      receipt.blockHash === claimBlock.hash &&
+      receipt.blockNumber === claimBlock.number,
+    "receipt_reorg",
+  );
+  const canonical = await reader.client.getBlock({ blockNumber: recorded.blockNumber });
+  requireV4(
+    canonical.number === claimBlock.number &&
+      canonical.hash === claimBlock.hash &&
+      canonical.timestamp === claimBlock.timestamp,
+    "receipt_reorg",
+  );
+  await v.finish();
+  return {
+    ...provenance,
+    state: "consumed" as const,
+    transactionHash: receipt.transactionHash,
+    transactionHashChanged: signed !== undefined && signed.hash !== receipt.transactionHash,
+    original: {
+      tokenId,
+      generation: c.generation,
+      recipient: getAddress(c.recipient),
+      expiry: args.expiry,
+      annualRenewalPrice: args.annualRenewalPrice,
+      renewalToken: source.constructor.paymentToken,
+    },
+    claimBlock: { number: recorded.blockNumber, hash: claimBlock.hash },
+    resolutionEligibility: "not-checked" as const,
+  };
+}
