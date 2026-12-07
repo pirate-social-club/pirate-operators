@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import { storyArtworkSrc } from "../karaoke/story-fixtures.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import {
@@ -53,7 +54,7 @@ const EARN_ACTIVITIES: readonly SongEarnActivity[] = [
   },
 ];
 
-// Paper Screens/Posts/Post (node BWD-0) song post fixture.
+// Paper Screens/Posts/Post (node BWD-0) song post fixture with populated metadata.
 const SONG_POST: CommunityPost = {
   id: "harbor-lights-post",
   kind: "song",
@@ -62,6 +63,8 @@ const SONG_POST: CommunityPost = {
   title: "Harbor Lights",
   mediaTitle: "Harbor Lights",
   mediaArtist: "The Tidewater",
+  mediaSrc: storyArtworkSrc,
+  durationMs: 212_000,
   body: "Late-night loop, take two.",
   readPlayback: readStoryPlayback,
 };
@@ -166,7 +169,8 @@ const meta = {
     communityName: "Harbor Collective",
     post: SONG_POST,
     ageLabel: "2h",
-    voteCount: 18,
+    likeCount: 18,
+    onLike: fn(),
     commentCount: 24,
     giftCount: 3,
     earnActivities: EARN_ACTIVITIES,
@@ -214,11 +218,27 @@ export const EarnSheet: Story = {
   },
 };
 
+export const ZeroEngagementPopulatedMetadata: Story = {
+  args: {
+    signedIn: true,
+    post: SONG_POST,
+    ageLabel: "Just now",
+    likeCount: 0,
+    onLike: fn(),
+    commentCount: 0,
+    giftCount: undefined,
+    earnActivities: undefined,
+    comments: [],
+    commentComposer: MEMBER_COMPOSER,
+  },
+};
+
 export const AnonymousSongOnlyLongTitle: Story = {
   args: {
     signedIn: false,
     post: LONG_TITLE_ANONYMOUS_SONG_POST,
     ageLabel: undefined,
+    likeCount: undefined,
     voteCount: undefined,
     commentCount: undefined,
     giftCount: undefined,
@@ -233,6 +253,7 @@ export const Loading: Story = {
   args: {
     loading: true,
     post: undefined,
+    likeCount: undefined,
     voteCount: undefined,
     commentCount: undefined,
     giftCount: undefined,
@@ -244,6 +265,7 @@ export const Loading: Story = {
 export const Unavailable: Story = {
   args: {
     post: undefined,
+    likeCount: undefined,
     voteCount: undefined,
     commentCount: undefined,
     giftCount: undefined,

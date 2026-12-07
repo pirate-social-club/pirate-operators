@@ -4,8 +4,8 @@ export interface CommunityShellStoryState {
   name: string;
   communityId: string;
   view: "home" | "notifications";
-  walletPage: false;
-  rewards: true;
+  walletPage: boolean;
+  rewards: boolean;
   practiceOpen: false;
   signedIn: boolean;
   ready: boolean;

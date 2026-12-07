@@ -15,6 +15,7 @@ import {
   IconChatCircleDots,
   IconDotsThree,
   IconGift,
+  IconHeart,
   IconButton,
   IconMicrophoneStage,
   IconVideoCamera,
@@ -105,7 +106,10 @@ export interface SongDetailScreenProps {
   readonly error?: boolean;
   /** Live community activity links (rendered when gift/earnSheet is absent). */
   readonly activities?: readonly SongDetailActivity[];
-  /** Optional engagement pills and earn sheet matching Paper Screens/Posts/Post (BWD-0). */
+  /** Optional engagement pills and earn sheet. Standard heart/comment pills take precedence when likeCount is set. */
+  readonly likeCount?: number;
+  readonly liked?: boolean;
+  readonly onLike?: () => void;
   readonly voteCount?: number;
   readonly commentCount?: number;
   readonly giftCount?: number;
@@ -274,6 +278,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           : "unavailable";
   const activities = () => props.activities ?? [];
   const hasPills = () =>
+    props.likeCount !== undefined ||
     props.voteCount !== undefined ||
     props.commentCount !== undefined ||
     props.giftCount !== undefined;
@@ -518,8 +523,37 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                         role="group"
                         aria-label="Post actions"
                       >
-                        <Show when={props.voteCount !== undefined}>
-                          <VotePill count={props.voteCount!} label={title()} />
+                        <Show
+                          when={props.likeCount !== undefined}
+                          fallback={
+                            <Show when={props.voteCount !== undefined}>
+                              <VotePill count={props.voteCount!} label={title()} />
+                            </Show>
+                          }
+                        >
+                          <button
+                            type="button"
+                            aria-label={`Likes, ${props.likeCount}`}
+                            aria-pressed={props.liked ? "true" : "false"}
+                            disabled={!props.onLike}
+                            class={cn(
+                              "flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-4 text-muted-foreground transition-colors",
+                              props.onLike
+                                ? "cursor-pointer hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                                : "cursor-default",
+                            )}
+                            onClick={() => props.onLike?.()}
+                          >
+                            <IconHeart
+                              class={cn(
+                                "size-[22px] shrink-0",
+                                props.liked ? "text-destructive-text" : "",
+                              )}
+                            />
+                            <span class="text-base leading-6 font-medium tabular-nums">
+                              {props.likeCount}
+                            </span>
+                          </button>
                         </Show>
                         <Show when={props.commentCount !== undefined}>
                           <div class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-4 text-muted-foreground">

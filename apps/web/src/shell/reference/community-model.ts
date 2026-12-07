@@ -17,6 +17,16 @@ export interface CommunityPost {
   readonly mediaSrc?: string;
   readonly mediaTitle?: string;
   readonly mediaArtist?: string;
+  /** Optional known duration in milliseconds; omitted when unknown. */
+  readonly durationMs?: number;
+  /** Measured engagement counts (0 = measured zero; undefined = unknown). */
+  readonly likeCount?: number;
+  readonly commentCount?: number;
+  readonly rewardCount?: number;
+  readonly liked?: boolean;
+  readonly onLike?: () => void;
+  readonly onComment?: () => void;
+  readonly onRewards?: () => void;
   readonly readPlayback: (id: string) => Promise<SongPlaybackGrant>;
   readonly video?: JSX.Element;
 }

@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { Show } from "solid-js";
+import { ErrorState } from "../design-system.ts";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -17,14 +18,48 @@ function ShellRouteFixture(props: CommunityShellStoryState) {
       <Show
         when={client.snapshot().view === "notifications"}
         fallback={
-          <main class="mx-auto max-w-3xl p-6">
-            <h1 class="text-2xl font-semibold">Community feed fixture</h1>
-            <p class="mt-3 text-muted-foreground">
-              Presentation fixture inside the production community shell.
-              Navigation destinations are real app links; this story does not
-              exercise routing or load a community.
-            </p>
-          </main>
+          <Show
+            when={client.snapshot().walletPage}
+            fallback={
+              <main class="mx-auto max-w-3xl p-6">
+                <h1 class="text-2xl font-semibold">Community feed fixture</h1>
+                <p class="mt-3 text-muted-foreground">
+                  Presentation fixture inside the production community shell.
+                  Navigation destinations are real app links; this story does
+                  not exercise routing or load a community.
+                </p>
+              </main>
+            }
+          >
+            <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
+              <Show
+                when={client.snapshot().rewards}
+                fallback={
+                  <ErrorState
+                    centered
+                    headingLevel="h1"
+                    tone="blocked"
+                    title="Wallet is not enabled on this community"
+                    description="Rewards and claims are turned off on this host right now."
+                    primaryAction={{ label: "Go home", href: "/#/" }}
+                  />
+                }
+              >
+                <ErrorState
+                  centered
+                  headingLevel="h1"
+                  tone="blocked"
+                  title="Sign in to view your wallet"
+                  description="Sign in with your account to view balances, credits, and reward claims."
+                  primaryAction={{
+                    label: "Sign in",
+                    onClick: () => void client.signIn(),
+                  }}
+                  secondaryAction={{ label: "Go home", href: "/#/" }}
+                />
+              </Show>
+            </main>
+          </Show>
         }
       >
         <NotificationsPage />
@@ -69,6 +104,12 @@ export const Anonymous: Story = {};
 export const SignedIn: Story = { args: { signedIn: true } };
 export const NotificationsEmpty: Story = {
   args: { signedIn: true, view: "notifications" },
+};
+export const WalletSignedOut: Story = {
+  args: { signedIn: false, walletPage: true, rewards: true },
+};
+export const WalletDisabled: Story = {
+  args: { signedIn: false, walletPage: true, rewards: false },
 };
 export const ResolvingSession: Story = { args: { ready: false } };
 export const Busy: Story = { args: { busy: true } };

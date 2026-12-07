@@ -77,10 +77,6 @@ const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
   export: "ChooseHandle",
 });
-const LazyPublicVideoFeedSection = lazy(
-  () => import("../media/public-video-feed-section.tsx"),
-  { export: "PublicVideoFeedSection" },
-);
 const LazyDanceHomeRoute = lazy(
   () => import("../media/dance-home-route.tsx"),
   { export: "DanceHomeRoute" },
@@ -1560,6 +1556,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }
     return undefined;
   };
+  const showVerticalHome = () =>
+    !walletPage &&
+    !practiceOpen() &&
+    (view() === "dance-home" ||
+      (view() === "home" &&
+        capabilitiesReady() &&
+        capabilities()?.publicVideo === true));
+  const walletEnabled = () =>
+    !capabilitiesReady() || capabilities()?.rewards === true;
   return (
     <CommunityAppShell
       name={name()}
@@ -1567,6 +1572,10 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       publicProfileAuthor={publicProfileAuthor(fragment())}
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={view()}
+      immersiveFeed={
+        showVerticalHome() &&
+        (!capabilitiesReady() || capabilities()?.publicVideo === true)
+      }
       walletPage={walletPage}
       rewards={Boolean(boot() && capabilities()?.rewards === true)}
       practiceOpen={practiceOpen()}
@@ -1616,7 +1625,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage && session() && !settling()}>
+      <Show when={walletPage && walletEnabled() && session() && !settling()}>
         <DeferredFeatureBoundary
           feature={
             location.pathname === "/operator/rewards"
@@ -1655,10 +1664,46 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           </Show>
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage && (!session() || settling())}>
-        <main class="live-main">
-          <h1>Sign in to view your wallet</h1>
-          <p role="status">{status()}</p>
+      <Show when={walletPage && !walletEnabled()}>
+        <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
+          <ErrorState
+            centered
+            headingLevel="h1"
+            tone="blocked"
+            title="Wallet is not enabled on this community"
+            description="Rewards and claims are turned off on this host right now."
+            primaryAction={{
+              label: "Go home",
+              href: "/#/",
+            }}
+          />
+        </main>
+      </Show>
+      <Show when={walletPage && walletEnabled() && (!session() || settling())}>
+        <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
+          <ErrorState
+            centered
+            headingLevel="h1"
+            tone="blocked"
+            title="Sign in to view your wallet"
+            description={
+              status() ||
+              "Sign in with your account to view balances, credits, and reward claims."
+            }
+            primaryAction={
+              boot() && capabilities()?.signIn === true
+                ? {
+                    label: "Sign in",
+                    onClick: () => void run(signIn),
+                    disabled: busy() || settling(),
+                  }
+                : undefined
+            }
+            secondaryAction={{
+              label: "Go home",
+              href: "/#/",
+            }}
+          />
         </main>
       </Show>
       <Show when={dancing().kind !== "none"}>
@@ -1817,7 +1862,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           </p>
         </Show>
         <Show
-          when={view() === "dance-home"}
+          when={showVerticalHome()}
           fallback={
         <MountedCommunityProfiles
           integration={profileIntegration}
@@ -1888,21 +1933,6 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   ? {
                       publicPosting: "allowed" as const,
                       publicComposer: () => null,
-                    }
-                  : {}),
-                ...(capabilities()?.publicVideo &&
-                props.integrations?.publicFeed === undefined
-                  ? {
-                      publicFeed: () => (
-                        <DeferredFeatureBoundary
-                          feature="Community videos"
-                          loadingFallback={null}
-                        >
-                          <LazyPublicVideoFeedSection
-                            refreshKey={videoFeedVersion()}
-                          />
-                        </DeferredFeatureBoundary>
-                      ),
                     }
                   : {}),
               }}
@@ -2041,20 +2071,20 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   centered
                   headingLevel="h1"
                   tone="blocked"
-                  title="Dance home preview is unavailable on this host"
-                  description="Public video feeds are not enabled here. Community songs remain available."
+                  title="Video feed is unavailable on this community"
+                  description="Public video posts are not enabled here. Community songs remain available."
                   primaryAction={{
-                    label: "Browse songs",
-                    onClick: () => navigateInApp("/#/"),
+                    label: "Your songs",
+                    onClick: () => navigateInApp("/#/songs"),
                   }}
                 />
               </main>
             }
           >
             <DeferredFeatureBoundary
-              feature="Dance home feed"
-              exitLabel="Browse songs"
-              onExit={() => navigateInApp("/#/")}
+              feature="For You feed"
+              exitLabel="Your songs"
+              onExit={() => navigateInApp("/#/songs")}
             >
               <LazyDanceHomeRoute
                 communityId={boot()?.communityId ?? ""}
@@ -2062,8 +2092,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 catalogPending={bootPending()}
                 csrf={() => session()?.csrf ?? ""}
                 onOpenSong={(href) => navigateInApp(href)}
-                onBrowseSongs={() => navigateInApp("/#/")}
-                showUnsupportedLabels
+                onBrowseSongs={() => navigateInApp("/#/songs")}
+                refreshKey={videoFeedVersion()}
+                moreBelowHeader={
+                  !session() &&
+                  Boolean(boot() && capabilities()?.signIn === true)
+                }
               />
             </DeferredFeatureBoundary>
           </Show>

@@ -249,15 +249,15 @@ test.describe("Dance Home preview cold-start song resolution", () => {
 
       await chips.nth(2).scrollIntoViewIfNeeded();
       await chips.nth(2).click();
-      await page.getByRole("button", { name: "Songs", exact: true }).click();
+      await page.getByRole("button", { name: "Your Songs", exact: true }).click();
       await expect
         .poll(() => page.evaluate(() => location.hash))
-        .toBe("#/");
+        .toBe("#/songs");
 
       bootstrapGate.resolve();
       identityGate.resolve();
       await page.waitForTimeout(400);
-      expect(await page.evaluate(() => location.hash)).toBe("#/");
+      expect(await page.evaluate(() => location.hash)).toBe("#/songs");
     } finally {
       await server.close();
     }
@@ -288,6 +288,65 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       await expect
         .poll(() => page.evaluate(() => location.hash))
         .toBe("#/songs");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("candidate default Home (/#/) renders the vertical feed cleanly with mobile Wallet access states and real song linking", async ({
+    page,
+  }) => {
+    const server = await startDanceHomeServer({});
+    try {
+      await page.goto(`${server.origin}/#/`, {
+        waitUntil: "domcontentloaded",
+      });
+      const chips = page.locator("[data-media-song-link]");
+      await expect(chips).toHaveCount(3);
+      await expect(page.getByText(/Public video preview/i)).toHaveCount(0);
+      await expect(page.getByText(/Not wired/i)).toHaveCount(0);
+      await expect(page.getByText(/Reference dances/i)).toHaveCount(0);
+
+      // Mobile bottom nav includes all five Paper destinations including Wallet.
+      const footer = page.getByRole("navigation", {
+        name: "Primary navigation",
+        exact: true,
+      });
+      for (const label of [
+        "For You",
+        "Your Songs",
+        "Wallet",
+        "Notifications",
+        "Profile",
+      ]) {
+        await expect(
+          footer.getByRole("button", { name: label, exact: true }),
+        ).toBeVisible();
+      }
+
+      // Opening the third visible song chip from default Home opens the exact song detail.
+      await chips.nth(2).scrollIntoViewIfNeeded();
+      await chips.nth(2).click();
+      await expect
+        .poll(() => page.evaluate(() => location.hash))
+        .toBe(`#song-${POST_ID}`);
+      await expect(
+        page.getByRole("heading", { name: "Harbor Signal" }),
+      ).toBeVisible();
+      await expect(page.getByText("Unknown author")).toHaveCount(0);
+
+      // Wallet tab reaches the honest disabled/access state on a rewards-off host.
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await expect(chips).toHaveCount(3);
+      await footer.getByRole("button", { name: "Wallet", exact: true }).click();
+      await expect
+        .poll(() => page.evaluate(() => location.pathname))
+        .toBe("/wallet");
+      await expect(
+        page.getByRole("heading", {
+          name: "Wallet is not enabled on this community",
+        }),
+      ).toBeVisible();
     } finally {
       await server.close();
     }

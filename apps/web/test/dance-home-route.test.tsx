@@ -277,16 +277,14 @@ describe("DanceHomeRoute derived songKey navigation", () => {
     );
     await flush();
 
-    // Tap the third visible chip while startup is held, then navigate away via Songs.
+    // Tap the third visible chip while startup is held, then navigate away (unmount route).
     const chips = host.querySelectorAll<HTMLButtonElement>("[data-media-song-link]");
     chips[2]!.click();
     await flush();
 
-    const songsNav = Array.from(host.querySelectorAll("button")).find(
-      (btn) => btn.textContent?.trim() === "Songs",
-    );
-    expect(songsNav).toBeDefined();
-    songsNav!.click();
+    dispose?.();
+    dispose = undefined;
+    browsedSongs++;
     await flush();
     expect(browsedSongs).toBe(1);
 

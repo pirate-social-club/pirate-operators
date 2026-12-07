@@ -35,6 +35,7 @@ export function CommunityAppShell(props: {
   publicProfileAuthor?: string;
   ownPublicProfile?: boolean;
   view: AppView;
+  immersiveFeed?: boolean;
   walletPage: boolean;
   rewards: boolean;
   practiceOpen: boolean;
@@ -124,16 +125,7 @@ export function CommunityAppShell(props: {
   const items = (): SidebarItem[] => [
     { id: "home", label: "For You", href: "/#/", iconKind: "home" },
     { id: "songs", label: "Your Songs", href: "/#/songs", iconKind: "songs" },
-    ...(props.rewards
-      ? [
-          {
-            id: "wallet",
-            label: "Wallet",
-            href: "/wallet",
-            iconKind: "wallet" as const,
-          },
-        ]
-      : []),
+    { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
     {
       id: "notifications",
       label: "Notifications",
@@ -280,6 +272,7 @@ export function CommunityAppShell(props: {
           <SidebarContent
             class={
               props.composing ||
+              props.immersiveFeed ||
               props.view === "dance-home" ||
               policy().hideMobileFooter
                 ? "min-h-[100dvh] bg-background md:min-h-screen"
@@ -290,7 +283,33 @@ export function CommunityAppShell(props: {
               inert={props.practiceOpen || props.busy || !props.ready}
               aria-busy={!props.ready || props.busy ? "true" : "false"}
             >
-              <Show when={!policy().hideMobileHeader && !props.composing}>
+              <Show when={props.immersiveFeed && !props.composing}>
+                <header class="pointer-events-none fixed inset-x-0 top-[env(safe-area-inset-top,0px)] z-40 flex h-16 items-center justify-between px-4 md:hidden">
+                  <IconButton
+                    ref={(element: HTMLButtonElement) => {
+                      menuTrigger = element;
+                    }}
+                    aria-label="Open navigation"
+                    aria-expanded={menuOpen() ? "true" : "false"}
+                    aria-haspopup="dialog"
+                    onClick={() => setMenuOpen(true)}
+                    variant="ghost"
+                    class="pointer-events-auto -ms-1.5 text-primary-foreground hover:bg-background/20"
+                  >
+                    <IconList class="size-6" />
+                  </IconButton>
+                  <Show when={!props.signedIn && props.ready && props.canSignIn}>
+                    <button
+                      type="button"
+                      class="pointer-events-auto cursor-pointer rounded-lg px-2 py-2 text-base font-semibold leading-6 text-primary-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={props.onSignIn}
+                    >
+                      Sign in
+                    </button>
+                  </Show>
+                </header>
+              </Show>
+              <Show when={!props.immersiveFeed && !policy().hideMobileHeader && !props.composing}>
                 <div class="md:hidden">
                   <AppHeader
                     forceMobile
@@ -337,7 +356,7 @@ export function CommunityAppShell(props: {
               id="app-content"
               tabindex={-1}
               class={
-                policy().hideMobileHeader || props.composing
+                props.immersiveFeed || policy().hideMobileHeader || props.composing
                   ? "min-h-[100dvh] w-full md:min-h-screen"
                   : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] md:min-h-screen md:pt-0"
               }
@@ -347,7 +366,7 @@ export function CommunityAppShell(props: {
             <div inert={props.practiceOpen}>
               <MobileFooterNav
                 forceMobile
-                showWallet={props.rewards}
+                showWallet
                 showNotifications
                 signedIn={props.signedIn}
                 accountHandle={memberHandle()}

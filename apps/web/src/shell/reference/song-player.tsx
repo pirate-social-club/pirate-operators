@@ -61,6 +61,9 @@ export interface SongPlayerProps {
   readonly variant?: "default" | "tile";
   readonly artworkSrc?: string;
   readonly artist?: string;
+  readonly titleHref?: string;
+  readonly nativeNavigation?: boolean;
+  readonly headingLevel?: "h1" | "span";
   /** Targeted private detail owns its grant for this mount only. */
   readonly cacheAccess?: boolean;
   /** Optional CORS attribute for cross-origin anonymous media mirrors. */
@@ -71,6 +74,9 @@ function SongTileControls(props: {
   readonly title: string;
   readonly artist?: string;
   readonly artworkSrc?: string;
+  readonly titleHref?: string;
+  readonly nativeNavigation?: boolean;
+  readonly headingLevel?: "h1" | "span";
   readonly playing: boolean;
   readonly buffering: boolean;
   readonly position?: number;
@@ -100,8 +106,25 @@ function SongTileControls(props: {
             : props.position * 1000,
         )
       : 0;
+  const titleContent = () => (
+    <Show when={props.titleHref} fallback={props.title}>
+      {(href) => (
+        <a
+          href={href()}
+          rel={props.nativeNavigation ? "external" : undefined}
+          class={
+            props.headingLevel === "span"
+              ? "hover:underline after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+              : "hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          }
+        >
+          {props.title}
+        </a>
+      )}
+    </Show>
+  );
   return (
-    <div class="flex w-full min-w-0 flex-col rounded-xl border border-border-soft bg-muted p-3">
+    <div class="relative flex w-full min-w-0 flex-col rounded-xl border border-border-soft bg-muted p-3">
       <div class="flex min-w-0 items-center gap-3">
         <div class="grid size-14 shrink-0 place-items-center overflow-hidden rounded-lg bg-surface-skeleton">
           <Show
@@ -119,9 +142,18 @@ function SongTileControls(props: {
           </Show>
         </div>
         <div class="flex min-w-0 flex-1 flex-col">
-          <h1 class="break-words text-base leading-6 font-semibold text-foreground">
-            {props.title}
-          </h1>
+          <Show
+            when={props.headingLevel === "span"}
+            fallback={
+              <h1 class="break-words text-base leading-6 font-semibold text-foreground">
+                {titleContent()}
+              </h1>
+            }
+          >
+            <span class="break-words text-base leading-6 font-semibold text-foreground">
+              {titleContent()}
+            </span>
+          </Show>
           <Show when={props.artist}>
             {(artist) => (
               <span class="truncate text-sm leading-5 text-muted-foreground">
@@ -133,7 +165,7 @@ function SongTileControls(props: {
         <MediaControlButton
           aria-label={`${props.playing ? "Pause" : "Play"} ${props.title}`}
           aria-busy={props.buffering ? "true" : "false"}
-          class="relative size-11 shrink-0 border-transparent bg-transparent text-primary-foreground shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90"
+          class="relative z-10 size-11 shrink-0 border-transparent bg-transparent text-primary-foreground shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90"
           disabled={props.buffering}
           onClick={() => (props.playing ? props.onPause() : props.onPlay())}
           size="md"
@@ -157,7 +189,7 @@ function SongTileControls(props: {
         <div
           dir="ltr"
           data-song-time
-          class="mt-2.5 flex min-w-0 items-center gap-2 border-t border-border-soft pt-2.5"
+          class="relative z-10 mt-2.5 flex min-w-0 items-center gap-2 border-t border-border-soft pt-2.5"
         >
           <span class="shrink-0 text-xs tabular-nums text-muted-foreground">
             {timeLabel(props.position)}
@@ -182,7 +214,7 @@ function SongTileControls(props: {
       </Show>
       <Show when={props.issue}>
         {(message) => (
-          <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-2.5">
+          <div class="relative z-10 mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-2.5">
             <Type role="status" variant="caption">
               {message()}
             </Type>
@@ -336,6 +368,9 @@ function SharedSongPlayerInstance(
           title={props.title}
           artist={props.artist}
           artworkSrc={props.artworkSrc}
+          titleHref={props.titleHref}
+          nativeNavigation={props.nativeNavigation}
+          headingLevel={props.headingLevel}
           playing={active()?.playing() ?? false}
           buffering={buffering()}
           position={active()?.position()}
@@ -583,6 +618,9 @@ function SongPlayerInstance(props: SongPlayerProps) {
           title={props.title}
           artist={props.artist}
           artworkSrc={props.artworkSrc}
+          titleHref={props.titleHref}
+          nativeNavigation={props.nativeNavigation}
+          headingLevel={props.headingLevel}
           playing={playing()}
           buffering={buffering()}
           position={position()}

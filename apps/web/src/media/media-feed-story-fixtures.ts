@@ -8,6 +8,7 @@ import {
 } from "../../../../packages/community-media/contracts.ts";
 import { songKeyOf } from "../../../../packages/protocol/records.ts";
 import type { MediaClient } from "./client.ts";
+import type { MediaFeedCardMeta } from "./MediaFeed.tsx";
 
 const STORY_COMMUNITY_ID = `0x${"a".repeat(64)}` as const;
 const STORY_POSTS_CONTRACT = `0x${"1".repeat(40)}` as const;
@@ -49,6 +50,61 @@ export const danceHomeFixtureItems: readonly MediaFeedItem[] = [
     durationMs: 4000,
   },
 ];
+
+/** Fixture-only presentation metadata for Paper Screens/Posts/Feed (8YJ-0).
+ * Production media feed items omit social/author fields when unavailable. */
+export function createFixtureMetaForItem(
+  onAction: (action: string, item: MediaFeedItem) => void,
+): (item: MediaFeedItem) => MediaFeedCardMeta | undefined {
+  const details: Record<
+    string,
+    { authorName: string; caption: string; artist: string }
+  > = {
+    "00000000-0000-4000-8000-000000000101": {
+      authorName: "wavemaker",
+      caption: "Late-night loop, take two.",
+      artist: "The Tidewater",
+    },
+    "00000000-0000-4000-8000-000000000102": {
+      authorName: "harbor.8s28",
+      caption: "Chorus footwork rehearsal in one take.",
+      artist: "The Tidewater",
+    },
+    "00000000-0000-4000-8000-000000000103": {
+      authorName: "nightowl.8s28",
+      caption: "Slow groove warm-up.",
+      artist: "Breakwater Trio",
+    },
+  };
+  return (item) => {
+    const entry = details[item.id];
+    if (!entry) return undefined;
+    return {
+      authorName: entry.authorName,
+      caption: entry.caption,
+      artist: entry.artist,
+      onAuthorClick: () => onAction("author", item),
+      onShareClick: () => onAction("share", item),
+      activities: [
+        {
+          id: "study",
+          label: "Study",
+          onClick: () => onAction("study", item),
+        },
+        {
+          id: "karaoke",
+          label: "Karaoke",
+          onClick: () => onAction("karaoke", item),
+        },
+        {
+          id: "dance",
+          label: "Dance",
+          onClick: () => onAction("dance", item),
+        },
+      ],
+    };
+  };
+}
 
 export function createFixtureMediaClient(
   mode: "ready" | "empty" | "error" = "ready",

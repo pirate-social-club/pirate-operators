@@ -21,7 +21,8 @@ export function DanceHomeRoute(props: {
   csrf: () => string;
   onOpenSong: (href: string) => void;
   onBrowseSongs: () => void;
-  showUnsupportedLabels?: boolean;
+  moreBelowHeader?: boolean;
+  refreshKey?: number;
   transport?: typeof fetch;
 }) {
   const transport = () => props.transport ?? fetch;
@@ -129,8 +130,8 @@ export function DanceHomeRoute(props: {
       client={client()}
       onSong={handleSong}
       onBrowseSongs={handleBrowseSongs}
-      showUnsupportedLabels={props.showUnsupportedLabels ?? true}
-      moreBelowHeader={false}
+      moreBelowHeader={props.moreBelowHeader ?? false}
+      refreshKey={props.refreshKey}
     />
   );
 }
