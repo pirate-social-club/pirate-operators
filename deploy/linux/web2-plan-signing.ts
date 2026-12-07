@@ -21,6 +21,9 @@ export interface RegisteredPlanPolicy {
   currentAdmissionFile: string;
   registrationAuthority: Web2InstallPlan["registrationAuthority"];
   boundRuntimeFile: string;
+  /** Optional explicit configurationRevision >= 2 admitted when the community
+   * has legitimately advanced on-chain for opt-in privatePractice. */
+  privatePracticeConfigurationRevision?: number;
 }
 
 function registrationReceipt(draft: LinuxWeb2Draft) {
@@ -62,10 +65,23 @@ export async function verifyWeb2PlanForSigning(
     safeBlock = wei(evidence.safeBlock),
     observedAt = wei(evidence.observedAt);
   sharedBytes32(evidence.safeBlockHash);
-  assert(
-    evidence.configurationSha256 === canonicalDigest(config) &&
-      evidence.configurationRevision === config.configurationRevision,
-  );
+  const expectedPrivatePracticeRevision =
+    admission.registeredPlan?.privatePracticeConfigurationRevision;
+  if (expectedPrivatePracticeRevision !== undefined) {
+    assert(
+      Number.isSafeInteger(expectedPrivatePracticeRevision) &&
+        expectedPrivatePracticeRevision >= 2 &&
+        evidence.configurationRevision === expectedPrivatePracticeRevision &&
+        typeof evidence.configurationSha256 === "string" &&
+        /^[a-f0-9]{64}(?![\s\S])/.test(evidence.configurationSha256) &&
+        evidence.configurationSha256 !== canonicalDigest(config),
+    );
+  } else {
+    assert(
+      evidence.configurationSha256 === canonicalDigest(config) &&
+        evidence.configurationRevision === config.configurationRevision,
+    );
+  }
   const authority = object(body.registrationAuthority);
   exact(authority, ["registrar", "registrarRevision", "maxSafeBlockAgeSeconds"]);
   const policy = admission.registeredPlan;

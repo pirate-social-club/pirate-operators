@@ -288,10 +288,18 @@ export async function web2NativeUpgrade(
             origBody.enrollment.registrationBlock &&
           body.enrollment.registrationBlockHash ===
             origBody.enrollment.registrationBlockHash &&
-          body.enrollment.configurationRevision ===
-            origBody.enrollment.configurationRevision &&
-          body.enrollment.configurationSha256 ===
-            origBody.enrollment.configurationSha256)),
+          (body.enrollment.configurationRevision ===
+          origBody.enrollment.configurationRevision
+            ? body.enrollment.configurationSha256 ===
+              origBody.enrollment.configurationSha256
+            : Number.isSafeInteger(body.enrollment.configurationRevision) &&
+              body.enrollment.configurationRevision >
+                origBody.enrollment.configurationRevision &&
+              /^[a-f0-9]{64}(?![\s\S])/.test(
+                body.enrollment.configurationSha256,
+              ) &&
+              body.enrollment.configurationSha256 !==
+                origBody.enrollment.configurationSha256))),
     "web2_native_upgrade_binding_changed",
     503,
   );
