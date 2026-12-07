@@ -35,18 +35,11 @@ export function communityMigrations(
     dance?: boolean;
     /** Fresh private stores, independent of V4 login/public result authority. */
     privateDance?: boolean;
-    /** 30-day reward claim expiry anchored to reward_offers.settled_at. */
-    rewardClaimExpiry?: boolean;
   },
 ) {
   insist(
     !selected.ownerPublishing || selected.rewards,
     "owner_publishing_rewards_selection_required",
-    409,
-  );
-  insist(
-    !selected.rewardClaimExpiry || selected.rewards,
-    "reward_claim_expiry_rewards_selection_required",
     409,
   );
   insist(
@@ -94,9 +87,7 @@ export function communityMigrations(
     .filter(
       (p) => p !== DANCE_PRIVATE_VERDICT_MIGRATION || selected.privateDance,
     )
-    .filter(
-      (p) => p !== REWARD_CLAIM_EXPIRY_MIGRATION || selected.rewardClaimExpiry,
-    )
+    .filter((p) => p !== REWARD_CLAIM_EXPIRY_MIGRATION || selected.rewards)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,

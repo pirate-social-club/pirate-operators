@@ -18,6 +18,7 @@ import type {
   RewardSources,
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
+import { MAX_QUALIFIER_RESULTS } from "../packages/rewards/offers.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import { resolveRewardQualifiers } from "./reward-sources.ts";
 
@@ -28,7 +29,6 @@ const VALID_KARAOKE_STATUSES = new Set([
   "payment_missing",
 ]);
 const SCAN_BATCH_SIZE = 200;
-const MAX_SCAN_BATCHES = 100;
 
 export interface Web2SimulatedSongRewardSourcesInput {
   db: D1Database;
@@ -42,9 +42,15 @@ export interface Web2SimulatedSongRewardSourcesInput {
 /**
  * Offline simulated Web2 song-reward source:
  * - Models one ticket per song and drawing (enforced at attachment).
- * - Qualifies singers from operator-signed Karaoke results in `karaoke_state`
- *   matching community, song key, offer window, and >= 70% score with >= 90%
- *   measured lines (resolved to accounts via `credential_bindings`).
+ * - Implements the owner ruling that anyone who genuinely sings earns an equal
+ *   share: qualifies operator-signed Karaoke results in `karaoke_state` matching
+ *   community, song key, and `[opensAt, cutoffAt)` with actual singing audio and
+ *   at least one assessed line (no minimum score or measured-line cutoff), while
+ *   excluding forged, unattempted/empty, and out-of-window rows and deduplicating
+ *   repeated takes per account.
+ * - Pushes community, song-key, and offer-window filtering into SQL so unrelated
+ *   history never consumes scan budget or hides an in-window singer, and fails
+ *   closed rather than silently truncating if matching results exceed the bound.
  * - Uses simulated purchase and settlement evidence only; no live network,
  *   private key, or real financial operation occurs here.
  */
@@ -87,11 +93,12 @@ export function web2SimulatedSongRewardSources(
     async qualifiers(offer: RewardOfferInput): Promise<QualificationEntry[]> {
       const prefix = "publicKaraokeResult:";
       const upperBound = prefix + "\uffff";
+      const songLower = bytes32(offer.songKey).toLowerCase();
       const candidates: Omit<QualificationEntry, "accountId">[] = [];
       let cursorKey: string | null = null;
 
       type KaraokeStateRow = { key: string; value: string };
-      for (let batch = 0; batch < MAX_SCAN_BATCHES; batch++) {
+      for (;;) {
         const rows: KaraokeStateRow[] = (
           await input.db
             .prepare(
@@ -102,6 +109,10 @@ export function web2SimulatedSongRewardSources(
                  AND (? IS NULL OR key > ?)
                  AND json_valid(value)
                  AND lower(json_extract(value, '$.result.body.communityId')) = ?
+                 AND lower(json_extract(value, '$.result.body.songHash')) = ?
+                 AND json_type(value, '$.result.body.endedAt') IN ('integer', 'real')
+                 AND CAST(json_extract(value, '$.result.body.endedAt') AS INTEGER) * 1000 >= ?
+                 AND CAST(json_extract(value, '$.result.body.endedAt') AS INTEGER) * 1000 < ?
                ORDER BY key ASC
                LIMIT ?`,
             )
@@ -111,6 +122,9 @@ export function web2SimulatedSongRewardSources(
               cursorKey,
               cursorKey,
               communityLower,
+              songLower,
+              offer.opensAt,
+              offer.cutoffAt,
               SCAN_BATCH_SIZE,
             )
             .all<KaraokeStateRow>()
@@ -154,7 +168,7 @@ export function web2SimulatedSongRewardSources(
           }
           if (
             body.communityId.toLowerCase() !== communityLower ||
-            body.songHash.toLowerCase() !== offer.songKey.toLowerCase()
+            body.songHash.toLowerCase() !== songLower
           ) {
             continue;
           }
@@ -174,14 +188,16 @@ export function web2SimulatedSongRewardSources(
             continue;
           }
           const score = rewardScore(body.lines);
+          const hasAssessedLine = body.lines.some(
+            (line) => line.status === "assessed",
+          );
           if (
             body.linesTotal !== score.linesTotal ||
             body.unmeasuredCount !== score.unmeasuredCount ||
             body.rewardScoreBps !== score.rewardScoreBps ||
-            score.rewardScoreBps === null ||
-            score.rewardScoreBps < 7000 ||
             score.linesTotal <= 0 ||
-            score.unmeasuredCount * 10000 > 1000 * score.linesTotal
+            body.lastAudioAt === null ||
+            !hasAssessedLine
           ) {
             continue;
           }
@@ -196,6 +212,11 @@ export function web2SimulatedSongRewardSources(
               signature: parsed.result.signature,
             }),
           });
+          insist(
+            candidates.length <= MAX_QUALIFIER_RESULTS,
+            "reward_entry_limit",
+            409,
+          );
         }
         if (rows.length < SCAN_BATCH_SIZE) break;
       }

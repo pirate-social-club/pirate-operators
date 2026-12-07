@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { CommunityError, hashText } from "../packages/community/common.ts";
+import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import {
   REWARD_CLAIM_EXPIRY_MS,
   isRewardCreditExpired,
@@ -46,7 +46,7 @@ test("settled_at is stamped once in the settlement batch and preserved across re
   }
 });
 
-test("unclaimed credit expires 30 days after settled_at, refusing claim and palm verification while accepted credits stay claim-safe", async () => {
+test("unclaimed credit expires 30 days after settled_at, refusing claim and palm verification while accepted credits stay payable", async () => {
   const f = await manualRewardsFixture();
   try {
     const [singer1, singer2] = f.principals;
@@ -178,11 +178,19 @@ test("unclaimed credit expires 30 days after settled_at, refusing claim and palm
     // Advance exactly 30 days from settled_at: Singer 2's unclaimed share expires.
     f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
     assert.equal(
-      isRewardCreditExpired("unclaimed", settledAt, settledAt + REWARD_CLAIM_EXPIRY_MS),
+      isRewardCreditExpired(
+        "unclaimed",
+        settledAt,
+        settledAt + REWARD_CLAIM_EXPIRY_MS,
+      ),
       true,
     );
     assert.equal(
-      isRewardCreditExpired("accepted", settledAt, settledAt + REWARD_CLAIM_EXPIRY_MS),
+      isRewardCreditExpired(
+        "accepted",
+        settledAt,
+        settledAt + REWARD_CLAIM_EXPIRY_MS,
+      ),
       false,
     );
 
@@ -239,7 +247,11 @@ test("unclaimed credit expires 30 days after settled_at, refusing claim and palm
     const s2After = (await (
       await call(1, "/api/rewards/credits")
     ).json()) as {
-      items: { credit_id: string; paid_atomic: string; claim: { status: string } }[];
+      items: {
+        credit_id: string;
+        paid_atomic: string;
+        claim: { status: string };
+      }[];
     };
     assert.equal(s2After.items[0]!.claim.status, "expired");
     assert.equal(s2After.items[0]!.paid_atomic, "0");
@@ -267,28 +279,129 @@ test("unclaimed credit expires 30 days after settled_at, refusing claim and palm
       accepted: "555000",
     });
 
-    // Singer 1's accepted credit can still be prepared and paid; Singer 2 cannot.
-    const s1ClaimRepeat = await call(
-      0,
-      `/api/rewards/credits/${s1Credits.items[0]!.credit_id}/claim`,
-      "POST",
-    );
-    assert.equal(s1ClaimRepeat.status, 200);
-    assert.equal(
-      ((await s1ClaimRepeat.json()) as { outcome: string }).outcome,
-      "accepted",
-    );
+    // Singer 1's accepted credit remains payable after Singer 2's credit expires; Singer 2 cannot be paid.
+    const fundingHash = rewardHash(255);
+    f.transfers.set(fundingHash, {
+      ...f.receipt(fundingHash, rewardTestProfile.payoutWallet, "1000000"),
+      blockNumber: "90",
+      sender: `0x${"77".repeat(20)}`,
+    });
+    await f.payments.fund("fund_exp_01", fundingHash, 2, {
+      kind: "prefunding",
+      sourceUsdcAtomic: "0",
+      sourceTransactionHash: null,
+      feeUsdcAtomic: "0",
+    });
+    const payment = await f.payments.prepare("pay_exp_s1", singer1.accountId);
+    assert.equal(payment.amountAtomic, "555000");
+    await f.payments.dispatch(payment.paymentId, "pay", "att_exp_01");
+    const payHash = rewardHash(256);
+    f.guard(payment, payHash, [f.receipt(payHash, singer1.wallet, "555000")]);
+    await f.payments.attach(payment.paymentId, payHash, "att_exp_01");
+    assert.equal((await f.payments.reconcile(payment.paymentId)).state, "confirmed");
     await assert.rejects(
-      f.payments.prepare("payment_exp_01", singer2.accountId),
+      f.payments.prepare("payment_exp_02", singer2.accountId),
       /reward_payment_credit_limit/,
     );
-    assert.equal(singer1.accountId, "learner_01");
   } finally {
     await f.dispose();
   }
 });
 
-test("0024_reward_claim_expiry gives previously settled offers a one-time 30-day migration-time grace period", async () => {
+test("crossing the 30-day deadline closes already-open intents without polling provider.subject and handles mid-poll crossing cleanly", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const [singer1, singer2] = f.principals;
+    await f.settle("offer_boundary_01", "25");
+    const offer = await f.store.offer("offer_boundary_01");
+    const settledAt = offer.settled_at!;
+
+    let subjectCalls = 0;
+    let advanceDuringPoll = false;
+    const claims = new RewardClaims(
+      f.store,
+      {
+        open: f.provider.open,
+        subject: async (...args) => {
+          subjectCalls += 1;
+          if (advanceDuringPoll) {
+            // Cross the 30-day deadline while provider.subject is in flight.
+            f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
+          }
+          return f.provider.subject(...args);
+        },
+      },
+      f.now,
+    );
+
+    // Case A: Singer 2 opens a pending intent 10 seconds before the 30-day deadline
+    // (so the 5-minute intent TTL extends PAST the 30-day credit deadline).
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 10_000);
+    const openIntent = await claims.intent(singer2);
+    assert.equal(openIntent.state, "pending");
+    f.subjects.set("provider_1", "2002");
+
+    // Cross the 30-day deadline BEFORE calling readIntent(poll=true):
+    // must expire the open intent, refuse with 410 reward_credit_expired, and NEVER call provider.subject.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
+    await assert.rejects(
+      claims.readIntent(singer2, openIntent.intent_id, true),
+      /reward_credit_expired/,
+    );
+    assert.equal(
+      subjectCalls,
+      0,
+      "readIntent must not poll provider.subject after the last eligible credit expires",
+    );
+    const closedRow = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url FROM reward_verification_intents WHERE intent_id=?",
+        openIntent.intent_id,
+      )
+      .first<{ state: string; key_hex: string; launch_url: string }>();
+    assert.deepEqual(closedRow, { state: "expired", key_hex: "", launch_url: "" });
+    const subjectRow = await f.store
+      .statement(
+        "SELECT 1 AS present FROM reward_subjects WHERE program_id=? AND account_id=?",
+        rewardTestProfile.programId,
+        singer2.accountId,
+      )
+      .first();
+    assert.equal(subjectRow, null);
+
+    // Case B: Singer 1 opens a pending intent before the deadline, starts polling before
+    // the deadline, and the clock crosses the 30-day deadline DURING provider.subject().
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 5_000);
+    const raceIntent = await claims.intent(singer1);
+    assert.equal(raceIntent.state, "pending");
+    f.subjects.set("provider_2", "1002");
+    advanceDuringPoll = true;
+    await assert.rejects(
+      claims.readIntent(singer1, raceIntent.intent_id, true),
+      /reward_credit_expired/,
+    );
+    assert.equal(subjectCalls, 1);
+    const raceRow = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url FROM reward_verification_intents WHERE intent_id=?",
+        raceIntent.intent_id,
+      )
+      .first<{ state: string; key_hex: string; launch_url: string }>();
+    assert.deepEqual(raceRow, { state: "expired", key_hex: "", launch_url: "" });
+    const raceSubject = await f.store
+      .statement(
+        "SELECT 1 AS present FROM reward_subjects WHERE program_id=? AND account_id=?",
+        rewardTestProfile.programId,
+        singer1.accountId,
+      )
+      .first();
+    assert.equal(raceSubject, null);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("pre-0024 database fails closed with reward_schema_migration_required, and 0024 applies migration-time 30-day grace", async () => {
   const runtime = await communityRuntime();
   try {
     const sql0011 = await readFile(
@@ -321,11 +434,18 @@ test("0024_reward_claim_expiry gives previously settled offers a one-time 30-day
         .bind(principal.accountId, wallet),
     ]);
 
+    // Pre-0024 DB without settled_at column fails closed cleanly on init.
     const store = new RewardStore(runtime.db, rewardTestProfile);
-    await store.init();
+    await assert.rejects(store.init(), /reward_schema_migration_required/);
+
     // Simulate a legacy settled offer created before 0024 existed (cutoff 90 days ago).
     const oldCutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
     await runtime.db.batch([
+      runtime.db
+        .prepare(
+          "INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?)",
+        )
+        .bind(rewardTestProfile.programId, hashJson(rewardTestProfile)),
       runtime.db
         .prepare(
           `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,opens_at,cutoff_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state,entries_json,winnings_usdc_atomic,payout_atomic,remainder_atomic,settlement_evidence)
@@ -382,6 +502,9 @@ test("0024_reward_claim_expiry gives previously settled offers a one-time 30-day
     );
     const afterMigration = Date.now();
 
+    // Verify store.init() succeeds after 0024 applies.
+    await store.init();
+
     const migrated = await store.offer("offer_legacy_01");
     assert.equal(typeof migrated.settled_at, "number");
     assert.ok(
@@ -421,10 +544,7 @@ test("0024_reward_claim_expiry gives previously settled offers a one-time 30-day
       now,
     );
     assert.equal(creditAfter.claim.status, "expired");
-    await assert.rejects(
-      claims.intent(principal),
-      /reward_credit_expired/,
-    );
+    await assert.rejects(claims.intent(principal), /reward_credit_expired/);
     assert.equal(openings, 1);
     await assert.rejects(
       claims.claim(principal, "credit_legacy_01"),
@@ -448,7 +568,10 @@ test("subject_conflict on an active credit never resurrects an already-expired c
     // Singer A verifies palm with subject "777".
     const intentA = await f.claims.intent(a);
     f.subjects.set("provider_1", "777");
-    assert.equal((await f.claims.readIntent(a, intentA.intent_id)).state, "verified");
+    assert.equal(
+      (await f.claims.readIntent(a, intentA.intent_id)).state,
+      "verified",
+    );
 
     // Singer B scans the same palm ("777") on the fresh offer: conflict holds ONLY the unexpired credit.
     const intentB = await f.claims.intent(b);

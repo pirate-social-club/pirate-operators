@@ -68,6 +68,10 @@ export class RewardStore {
     return this.db.prepare(sql).bind(...values);
   }
   async init() {
+    const expiryColumn = await this.statement(
+      "SELECT 1 AS present FROM pragma_table_info('reward_offers') WHERE name='settled_at' LIMIT 1",
+    ).first<{ present: number }>();
+    insist(expiryColumn?.present === 1, "reward_schema_migration_required", 503);
     const hash = hashJson(this.profile);
     await this.statement(
       "INSERT INTO reward_programs(program_id,profile_hash) VALUES(?,?) ON CONFLICT DO NOTHING",

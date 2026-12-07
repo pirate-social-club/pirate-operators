@@ -72,7 +72,6 @@ export function web2PrivatePracticeMigrations(
     media: true as const,
     dance: true as const,
     ...(flags.dance ? { privateDance: true as const } : {}),
-    ...(flags.rewards ? { rewardClaimExpiry: true as const } : {}),
   };
 }
 
@@ -146,6 +145,8 @@ export interface Web2PrivatePracticeDanceSelection {
 export interface Web2PrivatePracticeRewardsSelection {
   profile: RewardsProfile;
   simulatedPrizeUsdcAtomic: string;
+  simulatedVeryBridgeUrl?: string;
+  simulatedVeryVerifierUrl?: string;
 }
 
 export interface Web2PrivatePracticeReleaseInput {
@@ -246,7 +247,6 @@ export interface Web2PrivatePracticeReleaseBindings {
     media: true;
     dance: true;
     privateDance?: true;
-    rewardClaimExpiry?: true;
   };
   actorModules: Array<{ source: string; output: string }>;
   actors: NativeGraph["actors"];
@@ -659,6 +659,40 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         text: simulatedPrize,
       },
     );
+    if (
+      rewards.simulatedVeryBridgeUrl !== undefined ||
+      rewards.simulatedVeryVerifierUrl !== undefined
+    ) {
+      assert(
+        typeof rewards.simulatedVeryBridgeUrl === "string" &&
+          typeof rewards.simulatedVeryVerifierUrl === "string",
+        "web2_simulated_very_endpoints_invalid",
+      );
+      for (const raw of [
+        rewards.simulatedVeryBridgeUrl,
+        rewards.simulatedVeryVerifierUrl,
+      ]) {
+        const parsed = new URL(raw);
+        assert(
+          parsed.protocol === "https:" &&
+            (parsed.hostname === "127.0.0.1" ||
+              parsed.hostname === "localhost" ||
+              parsed.hostname.endsWith(".example") ||
+              parsed.hostname.endsWith(".test")),
+          "web2_simulated_very_endpoints_invalid",
+        );
+      }
+      applicationBindings.push(
+        {
+          name: "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
+          text: rewards.simulatedVeryBridgeUrl,
+        },
+        {
+          name: "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
+          text: rewards.simulatedVeryVerifierUrl,
+        },
+      );
+    }
   }
 
   const rawProfile = {

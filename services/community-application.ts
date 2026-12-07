@@ -205,6 +205,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
   WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
+  WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL?: string;
+  WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
   REWARDS_RESULT_SUCCESSORS_JSON?: string;
@@ -1072,13 +1074,48 @@ async function communityFetchBusiness(
               categorical,
             })
           : undefined);
+      const simulatedVeryEndpoints =
+        web2 &&
+        profile.mode === "simulated" &&
+        (env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL !== undefined ||
+          env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL !== undefined)
+          ? (() => {
+              insist(
+                typeof env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === "string" &&
+                  typeof env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === "string",
+                "web2_simulated_very_endpoints_invalid",
+                503,
+              );
+              const checkLocal = (raw: string) => {
+                const parsed = new URL(raw);
+                insist(
+                  parsed.protocol === "https:" &&
+                    (parsed.hostname === "127.0.0.1" ||
+                      parsed.hostname === "localhost" ||
+                      parsed.hostname.endsWith(".example") ||
+                      parsed.hostname.endsWith(".test")),
+                  "web2_simulated_very_endpoints_invalid",
+                  503,
+                );
+                return raw;
+              };
+              return {
+                bridge: checkLocal(env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL),
+                verifier: checkLocal(
+                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL,
+                ),
+              };
+            })()
+          : undefined;
       const result = await rewardsCommunityApi(
         request,
         {
           db: env.DB,
           profile,
           chain: ports.rewards?.chain ?? rewardChain(),
-          verification: ports.rewards?.verification ?? rewardVeryProvider(),
+          verification:
+            ports.rewards?.verification ??
+            rewardVeryProvider(fetch, simulatedVeryEndpoints),
           sources,
           now: ports.now,
           confirmedCutoffTimestamp:

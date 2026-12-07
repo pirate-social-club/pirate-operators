@@ -950,7 +950,14 @@ test("deployment packages add the publishing migrations only when owner publishi
   const baseline = names.filter(
     (name) => name < "0011_" || name === "0019_community_profiles.sql",
   );
-  assert.deepEqual(deployed, [...baseline, "0011_manual_rewards.sql"].sort());
+  assert.deepEqual(
+    deployed,
+    [
+      ...baseline,
+      "0011_manual_rewards.sql",
+      "0024_reward_claim_expiry.sql",
+    ].sort(),
+  );
   assert.equal(deployed.includes("0012_owner_budget_windows.sql"), false);
   assert.deepEqual(
     communityMigrations(names, {
@@ -1015,7 +1022,8 @@ test("the V4 sign-in migration is opt-in and appends only after the deployed 001
     publishing.filter((name) => name < "0019_"),
     names.filter((name) => name < "0013_"),
   );
-  assert.equal(publishing.at(-1), "0019_community_profiles.sql");
+  assert.equal(publishing.at(-1), "0024_reward_claim_expiry.sql");
+  assert.ok(publishing.includes("0019_community_profiles.sql"));
   assert.deepEqual(
     communityMigrations(names, {
       rewards: true,
@@ -1421,7 +1429,6 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       publicationConsent: true,
     },
     { rewards: true, ownerPublishing: false, v4: false },
-    { rewards: true, ownerPublishing: false, v4: false, rewardClaimExpiry: true },
     { rewards: true, ownerPublishing: true, v4: false },
     { rewards: true, ownerPublishing: true, v4: true },
     {

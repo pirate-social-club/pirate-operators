@@ -25,7 +25,7 @@ import {
 } from "./validation.ts";
 
 /** Raw results read for one offer; repeats collapse per account below. */
-const MAX_QUALIFIER_RESULTS = 20000;
+export const MAX_QUALIFIER_RESULTS = 20000;
 /** Accounts entered per offer; settlement writes one credit each in one batch. */
 export const MAX_REWARD_ENTRIES = 500;
 

@@ -38,21 +38,20 @@ for (const [mode, port] of [
       const f = await studyPublicationFixture(port);
       const stalled = stalledChain(mode);
       try {
-        const sql = await readFile(
-          new URL(
-            "../apps/community-wizard/infra/migrations/0011_manual_rewards.sql",
-            import.meta.url,
-          ),
-          "utf8",
-        );
-        await f.db.batch(
-          sql
-            .replace(/--[^\n]*/g, "")
-            .split(";")
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .map((s) => f.db.prepare(s)),
-        );
+        for (const file of [
+          "../apps/community-wizard/infra/migrations/0011_manual_rewards.sql",
+          "../apps/community-wizard/infra/migrations/0024_reward_claim_expiry.sql",
+        ]) {
+          const sql = await readFile(new URL(file, import.meta.url), "utf8");
+          await f.db.batch(
+            sql
+              .replace(/--[^\n]*/g, "")
+              .split(";")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((s) => f.db.prepare(s)),
+          );
+        }
         // One confirmed funding record makes the treasury audit read the chain.
         const store = new RewardStore(f.db, rewardTestProfile);
         await store.init();
