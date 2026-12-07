@@ -22,7 +22,7 @@ test(
   "recorded sign-in without the required original-authority store still reports pending",
   { timeout: 90000 },
   async () => {
-    const f = await studyCommunityFixture(20348, { v4: true });
+    const f = await studyCommunityFixture(20355, { v4: true });
     try {
       await f.login();
       await f.recordSignIns();
@@ -46,7 +46,7 @@ test(
   "real Store/index/source/bootstrap serves original authorization and retains cold/missing-source/legacy holds",
   { timeout: 90000 },
   async () => {
-    const f = await studyCommunityFixture(20349, {
+    const f = await studyCommunityFixture(20356, {
       v4: true,
       linkedOperator: true,
     });
