@@ -135,6 +135,22 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect(heading("Register your community")).toBeVisible();
     await initiateWindow("Approve");
     await expect(heading("Install on this server")).toBeVisible();
+
+    // Resumed enrollment: revoking the saved speech key (even followed by an
+    // unavailable probe) pauses continuation on Connect speech until repaired.
+    f.elevenlabs.accepted.delete("sk_fixture_acceptance_speech");
+    await f.send("speech-check", {});
+    f.elevenlabs.unavailable = true;
+    await f.send("speech-check", {});
+    f.elevenlabs.unavailable = false;
+    await page.reload();
+    await expect(heading("Connect speech")).toBeVisible();
+    await expect(page.getByText("ElevenLabs declined the saved key. Enter a new one.", { exact: true })).toBeVisible();
+    f.elevenlabs.accepted.add("sk_fixture_acceptance_speech_2");
+    await page.getByLabel("ElevenLabs key").fill("sk_fixture_acceptance_speech_2");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading("Install on this server")).toBeVisible();
+
     await initiateWindow("Approve");
     await expect(heading("Registering your community")).toBeVisible();
     await expect.poll(async () => (await f.state()).enrollment?.operations.some((op) => op.kind === "registration")).toBe(true);
@@ -205,13 +221,28 @@ test("installed setup requires verified speech key, then paired operator connect
     expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
     expect((await f.state()).telegram?.generation).toBe(1);
 
-    // Replace with valid bot 2 -> live page shows @harbornightsbot; old bot webhook deleted.
+    // Replace with valid bot 2 under transient setWebhook failure:
+    // bot 1's active token stays untouched on disk, reload resumes Check again,
+    // and recovered replacement promotes @harbornightsbot AND deletes bot 1's webhook.
+    f.telegram.setWebhookFailOnce = true;
     await page.getByLabel("Bot token").fill(bot2Token);
     await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
+    expect((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim()).toBe(bot1Token);
+    expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
+    expect((await f.state()).telegram?.pendingReplacement?.username).toBe("@harbornightsbot");
+
+    await page.reload();
+    await expect(heading("Connect Telegram")).toBeVisible();
+    await expect(page.getByText("Token saved. Couldn’t finish connecting. Check again.", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Check again", exact: true }).click();
+
     await expect(heading("Your community is live")).toBeVisible();
     await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
     expect((await f.state()).telegram?.username).toBe("@harbornightsbot");
     expect((await f.state()).telegram?.generation).toBe(2);
+    expect((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim()).toBe(bot2Token);
     expect(f.telegram.calls.some((c) => c.method === "deleteWebhook" && c.botId === "9121969577")).toBe(true);
     expect((await page.content()).includes(bot2Token)).toBe(false);
 
@@ -219,18 +250,39 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.reload();
     await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true })).toBeVisible();
 
-    // 5. Disconnect removes secret custody, calls deleteWebhook, and returns to Add Telegram.
+    // 5. Disconnect with transient deleteWebhook failure disables local delivery
+    //    immediately (removes active secret files) while keeping private g2
+    //    retry custody and error state across reload; retrying completes disconnect.
     await page.getByRole("button", { name: "Telegram bot @harbornightsbot", exact: true }).click();
     await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
+    f.telegram.deleteWebhookFailOnce = true;
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+    await expect(page.getByText("Couldn’t disconnect from Telegram. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await checkLayout("telegram-disconnect-error");
+    expect((await f.state()).telegram?.state).toBe("disconnecting");
+    expect((await f.state()).telegram?.cleanupPending).toBe(true);
+    await expect(lstat(f.telegramDirectory + "/bot-token.secret")).rejects.toThrow(/ENOENT/);
+    await expect(lstat(f.telegramDirectory + "/webhook-secret.secret")).rejects.toThrow(/ENOENT/);
+    expect((await lstat(f.telegramDirectory + "/bot-token-g2.secret")).mode & 0o777).toBe(0o600);
+
+    await page.reload();
+    await expect(heading("Telegram")).toBeVisible();
+    await expect(page.getByText("Couldn’t disconnect from Telegram. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+
     await expect(heading("Your community is live")).toBeVisible();
     await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();
     await expect(page.getByText("@harbornightsbot")).toHaveCount(0);
     await checkLayout("live-telegram-disconnected");
     expect((await f.state()).telegram?.state).toBe("disconnected");
-    expect(f.telegram.calls.some((c) => c.method === "deleteWebhook" && c.botId === "9221969588")).toBe(true);
+    expect((await f.state()).telegram?.cleanupPending).toBeUndefined();
+    expect(f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9221969588").length).toBe(2);
     await expect(lstat(f.telegramDirectory + "/bot-token.secret")).rejects.toThrow(/ENOENT/);
     await expect(lstat(f.telegramDirectory + "/webhook-secret.secret")).rejects.toThrow(/ENOENT/);
+    await expect(lstat(f.telegramDirectory + "/bot-token-g2.secret")).rejects.toThrow(/ENOENT/);
+    await expect(lstat(f.telegramDirectory + "/webhook-secret-g2.secret")).rejects.toThrow(/ENOENT/);
 
     // Reload preserves disconnected state.
     await page.reload();

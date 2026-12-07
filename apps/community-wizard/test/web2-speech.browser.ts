@@ -134,6 +134,29 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     expect((await f.state()).speechCredential?.generation).toBe(2);
     expect(await f.preparationCount()).toBe(0);
 
+    // Saved-key provider recheck: revoking generation 2 and clicking "Check saved key"
+    // surfaces the decline; a later unavailable probe keeps generation 2 declined
+    // across reload until ElevenLabs accepts it again (or a new key is saved).
+    await steps.getByRole("button", { name: "Speech", exact: true }).click();
+    await expect(heading("Connect speech")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check saved key", exact: true })).toBeVisible();
+    f.elevenlabs.accepted.delete("sk_fixture_speech_beta");
+    await page.getByRole("button", { name: "Check saved key", exact: true }).click();
+    await expect(page.getByText("ElevenLabs declined the saved key. Enter a new one.", { exact: true })).toBeVisible();
+
+    f.elevenlabs.unavailable = true;
+    await page.getByRole("button", { name: "Check saved key", exact: true }).click();
+    await expect(page.getByText("Couldn’t reach ElevenLabs. Try again.", { exact: true })).toBeVisible();
+    f.elevenlabs.unavailable = false;
+
+    await page.reload();
+    await expect(heading("Connect speech")).toBeVisible();
+    await expect(page.getByText("ElevenLabs declined the saved key. Enter a new one.", { exact: true })).toBeVisible();
+
+    f.elevenlabs.accepted.add("sk_fixture_speech_beta");
+    await page.getByRole("button", { name: "Check saved key", exact: true }).click();
+    await expect(heading("Connect your wallet")).toBeVisible();
+
     // An ended pairing ends the session from a speech action.
     await steps.getByRole("button", { name: "Speech", exact: true }).click();
     await page.route(

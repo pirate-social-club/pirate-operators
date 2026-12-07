@@ -81,6 +81,14 @@ export const SpeechSaveUnconfirmed: Story = {
   name: "speech-save-unconfirmed",
   render: () => <SpeechPage error="unconfirmed" onBack={back} value="SPEECHFIXTURE016" />,
 };
+export const SpeechKeyRevoked: Story = {
+  name: "speech-key-revoked",
+  render: () => <SpeechPage error="revoked" onCheckSaved={back} value="" />,
+};
+export const SpeechSavedNotChecked: Story = {
+  name: "speech-saved-not-checked",
+  render: () => <SpeechPage error="saved-unchecked" onBack={back} onCheckSaved={back} value="" />,
+};
 export const ApprovalNotFinished: Story = {
   name: "approval-not-finished",
   render: () => <ApprovalPage error="not-finished" kind="register" rows={registerRows} />,

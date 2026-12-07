@@ -2,10 +2,11 @@
 // the community is live. Reference: Paper "Pirate", Community setup page,
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
+import { Show } from "solid-js";
 import { Button, buttonVariants } from "@/components/actions/button/button";
 import { IconTelegramLogo } from "@/components/media/icons";
 import { cn } from "@/lib/cn";
-import { SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
+import { SetupAlert, SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 
 export interface TelegramRowProps {
   /** The bot's @username once connected. */
@@ -78,6 +79,8 @@ export interface TelegramBotPageProps {
   onReplace?: () => void;
   onDisconnect?: () => void;
   disconnecting?: boolean;
+  /** Shown when Telegram could not confirm disconnecting; retry stays available. */
+  disconnectError?: string;
 }
 
 /** The connected bot: try it in Telegram, replace it, or disconnect it. */
@@ -85,11 +88,18 @@ export function TelegramBotPage(props: TelegramBotPageProps) {
   return (
     <SetupShell>
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
+      <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Button class="px-6" loading={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
           Disconnect
         </Button>
-        <Button class="px-6" disabled={props.disconnecting} onClick={props.onReplace} size="lg" variant="outline">
+        <Button
+          class="px-6"
+          disabled={props.disconnecting || Boolean(props.disconnectError)}
+          onClick={props.onReplace}
+          size="lg"
+          variant="outline"
+        >
           Replace
         </Button>
         <a

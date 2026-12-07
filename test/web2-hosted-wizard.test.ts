@@ -856,3 +856,322 @@ test("live paired Wizard connects a Telegram bot, preserves 0600 custody, replac
     await f.close();
   }
 });
+
+test("revoked community speech key blocks resume-prepare, install, and publishing until repaired", async () => {
+  // 1. Speech declined after initial prepare blocks resume-prepare across restart.
+  const interrupted = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    preVerifySpeech: false,
+  });
+  try {
+    interrupted.elevenlabs.accepted.add("sk_speech_resume_1");
+    await interrupted.send("speech-save", {
+      apiKey: "sk_speech_resume_1",
+      requestId: "1".repeat(32),
+      baseGeneration: null,
+    });
+    interrupted.dropPrepareReply();
+    const lost = await interrupted.prepare();
+    assert.equal(lost.phase, "unknown");
+    // Revoke speech key before resume-prepare, then probe while ElevenLabs is
+    // unavailable (503): last definitive "declined" must stay preserved across
+    // the unavailable probe and across restart, keeping resume-prepare blocked.
+    interrupted.elevenlabs.accepted.delete("sk_speech_resume_1");
+    const checked = await interrupted.send("speech-check", {});
+    assert.equal(checked.speechCredential?.observation?.outcome, "declined");
+    assert.equal(checked.speechCredential?.definitiveObservation?.outcome, "declined");
+    interrupted.elevenlabs.unavailable = true;
+    const unavailableProbe = await interrupted.send("speech-check", {});
+    assert.equal(unavailableProbe.speechCredential?.observation?.outcome, "unavailable");
+    assert.equal(unavailableProbe.speechCredential?.definitiveObservation?.outcome, "declined");
+    interrupted.elevenlabs.unavailable = false;
+    await interrupted.restart();
+    const afterRestartView = await interrupted.state();
+    assert.equal(afterRestartView.speechCredential?.observation?.outcome, "unavailable");
+    assert.equal(afterRestartView.speechCredential?.definitiveObservation?.outcome, "declined");
+    const blockedResume = await interrupted.post("resume-prepare", {});
+    assert.equal(blockedResume.status, 409);
+    assert.equal(blockedResume.body.code, "web2_speech_credential_required");
+    // Repairing speech unblocks resume-prepare.
+    interrupted.elevenlabs.accepted.add("sk_speech_resume_2");
+    await interrupted.send("speech-save", {
+      apiKey: "sk_speech_resume_2",
+      requestId: "2".repeat(32),
+      baseGeneration: 1,
+    });
+    const resumed = await interrupted.send("resume-prepare", {});
+    assert.equal(resumed.phase, "prepared");
+  } finally {
+    await interrupted.close();
+  }
+
+  // 2. Speech declined after prepare blocks installation-prepare, install,
+  //    publishing-prepare, and publishing-attach until repaired.
+  const f = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    preVerifySpeech: false,
+  });
+  try {
+    let gen = 1;
+    const revokeSpeech = async (key: string) => {
+      f.elevenlabs.accepted.delete(key);
+      const res = await f.send("speech-check", {});
+      assert.equal(res.speechCredential?.observation?.outcome, "declined");
+      await f.restart();
+    };
+    const repairSpeech = async (key: string, reqChar: string) => {
+      f.elevenlabs.accepted.add(key);
+      const res = await f.send("speech-save", {
+        apiKey: key,
+        requestId: reqChar.repeat(32),
+        baseGeneration: gen,
+      });
+      assert.equal(res.speechCredential?.state, "saved");
+      gen = res.speechCredential!.generation!;
+    };
+
+    f.elevenlabs.accepted.add("sk_speech_stage_1");
+    await f.send("speech-save", {
+      apiKey: "sk_speech_stage_1",
+      requestId: "a".repeat(32),
+      baseGeneration: null,
+    });
+    let view = await f.prepare();
+    view = await f.send("authorize", { signature: await f.sign(view.challenge!) });
+
+    // Declined speech blocks installation-prepare.
+    await revokeSpeech("sk_speech_stage_1");
+    const blockedInstallPrep = await f.post("installation-prepare", {});
+    assert.equal(blockedInstallPrep.status, 409);
+    assert.equal(blockedInstallPrep.body.code, "web2_speech_credential_required");
+    assert.equal((await f.state()).installPlan, null);
+
+    await repairSpeech("sk_speech_stage_2", "b");
+    view = await f.send("installation-prepare", {});
+    assert(view.installPlan);
+
+    // Declined speech blocks both cached installation-prepare and install apply.
+    await revokeSpeech("sk_speech_stage_2");
+    const blockedCachedPrep = await f.post("installation-prepare", {});
+    assert.equal(blockedCachedPrep.status, 409);
+    assert.equal(blockedCachedPrep.body.code, "web2_speech_credential_required");
+    const installSig = await f.sign(view.installationChallenge!);
+    const blockedInstall = await f.post("install", {
+      planId: view.installPlan.planId,
+      planDigest: view.installPlan.planDigest,
+      approved: true,
+      installationSignature: installSig,
+    });
+    assert.equal(blockedInstall.status, 409);
+    assert.equal(blockedInstall.body.code, "web2_speech_credential_required");
+    assert.equal(f.applies(), 0);
+    // Read-only status observation stays available even while speech is declined.
+    const statusWhileDeclined = await f.send("installation-observe", {});
+    assert.equal(statusWhileDeclined.observation?.state, "prepared");
+
+    await repairSpeech("sk_speech_stage_3", "c");
+    view = await f.send("install", {
+      planId: view.installPlan.planId,
+      planDigest: view.installPlan.planDigest,
+      approved: true,
+      installationSignature: installSig,
+    });
+    assert.equal(f.applies(), 1);
+    await f.mine();
+    view = await f.send("reconcile", {});
+
+    // Declined speech blocks publishing-prepare.
+    await revokeSpeech("sk_speech_stage_3");
+    const blockedPubPrep = await f.post("publishing-prepare", {
+      ownerWallet: f.prepareInput.controller,
+      rolesReviewed: true,
+    });
+    assert.equal(blockedPubPrep.status, 409);
+    assert.equal(blockedPubPrep.body.code, "web2_speech_credential_required");
+
+    await repairSpeech("sk_speech_stage_4", "d");
+    view = await f.send("publishing-prepare", {
+      ownerWallet: f.prepareInput.controller,
+      rolesReviewed: true,
+    });
+    view = await f.send("publishing-authorize", {
+      signature: await f.sign(view.publishing!.typedData),
+      requestDigest: view.publishing!.requestDigest,
+      reviewed: true,
+    });
+
+    // Declined speech blocks publishing-attach until repaired.
+    await revokeSpeech("sk_speech_stage_4");
+    const blockedPubAttach = await f.post("publishing-attach", {});
+    assert.equal(blockedPubAttach.status, 409);
+    assert.equal(blockedPubAttach.body.code, "web2_speech_credential_required");
+
+    await repairSpeech("sk_speech_stage_5", "e");
+    view = await f.send("publishing-attach", {});
+    assert.equal(view.publishing?.live, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("Telegram replacement preserves prior token until webhook confirms and recovers cleanup and disconnect across restart", async () => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  const bot1Token = "9121969577:FixtureRecoveryBotOne_0123456789abc";
+  const bot2Token = "9221969588:FixtureRecoveryBotTwo_0123456789abc";
+  f.telegram.bots.set(bot1Token, { id: "9121969577", username: "harborlightsbot" });
+  f.telegram.bots.set(bot2Token, { id: "9221969588", username: "harbornightsbot" });
+  try {
+    let view = await f.prepare();
+    view = await f.send("authorize", { signature: await f.sign(view.challenge!) });
+    view = await f.install();
+    await f.mine();
+    view = await f.send("reconcile", {});
+    view = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+    view = await f.send("publishing-authorize", {
+      signature: await f.sign(view.publishing!.typedData),
+      requestDigest: view.publishing!.requestDigest,
+      reviewed: true,
+    });
+    view = await f.send("publishing-attach", {});
+    assert.equal(view.publishing?.live, true);
+
+    // Connect bot 1 cleanly.
+    const connected1 = await f.send("telegram-connect", {
+      botToken: bot1Token,
+      requestId: "1".repeat(32),
+      baseGeneration: 0,
+    });
+    assert.equal(connected1.telegram?.state, "connected");
+    assert.equal(connected1.telegram?.username, "@harborlightsbot");
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim(), bot1Token);
+
+    // Replace with bot 2 while setWebhook fails: active bot 1 token and
+    // generation 1 files must NOT be overwritten; bot 2 is staged in g2 files.
+    f.telegram.setWebhookFailOnce = true;
+    const unconfirmedReplace = await f.send("telegram-connect", {
+      botToken: bot2Token,
+      requestId: "2".repeat(32),
+      baseGeneration: 1,
+    });
+    assert.equal(unconfirmedReplace.outcome?.action, "telegram-connect");
+    assert.equal(unconfirmedReplace.outcome?.state, "unconfirmed");
+    assert.equal(unconfirmedReplace.telegram?.state, "connected");
+    assert.equal(unconfirmedReplace.telegram?.username, "@harborlightsbot");
+    assert.deepEqual(unconfirmedReplace.telegram?.pendingReplacement, {
+      botId: "9221969588",
+      username: "@harbornightsbot",
+    });
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim(), bot1Token);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token-g1.secret", "utf8")).trim(), bot1Token);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token-g2.secret", "utf8")).trim(), bot2Token);
+    assert.equal((await lstat(f.telegramDirectory + "/bot-token-g2.secret")).mode & 0o777, 0o600);
+    assert.equal(f.telegram.calls.filter((c) => c.method === "deleteWebhook").length, 0);
+
+    // Restart preserves bot 1 active and bot 2 staged.
+    await f.restart();
+    const afterRestart = await f.state();
+    assert.equal(afterRestart.telegram?.state, "connected");
+    assert.equal(afterRestart.telegram?.username, "@harborlightsbot");
+    assert.equal(afterRestart.telegram?.pendingReplacement?.username, "@harbornightsbot");
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim(), bot1Token);
+
+    // Recover replacement while bot 1's old-webhook cleanup transiently fails:
+    // bot 2 promotes atomically via state.json, deleteWebhook is attempted for
+    // bot 1, and g1 files + cleanupPending survive restart for retry.
+    f.telegram.deleteWebhookFailOnce = true;
+    const recoveredReplace = await f.send("telegram-check", { requestId: "2".repeat(32) });
+    assert.equal(recoveredReplace.outcome?.action, "telegram-check");
+    assert.equal(recoveredReplace.outcome?.state, "connected");
+    assert.equal(
+      recoveredReplace.outcome?.action === "telegram-check" && recoveredReplace.outcome.state === "connected"
+        ? recoveredReplace.outcome.cleanupPending
+        : undefined,
+      true,
+    );
+    assert.equal(recoveredReplace.telegram?.state, "connected");
+    assert.equal(recoveredReplace.telegram?.username, "@harbornightsbot");
+    assert.equal(recoveredReplace.telegram?.generation, 2);
+    assert.equal(recoveredReplace.telegram?.pendingReplacement, undefined);
+    assert.equal(recoveredReplace.telegram?.cleanupPending, true);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim(), bot2Token);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token-g2.secret", "utf8")).trim(), bot2Token);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token-g1.secret", "utf8")).trim(), bot1Token);
+    assert.equal((await lstat(f.telegramDirectory + "/bot-token-g1.secret")).mode & 0o777, 0o600);
+    assert.equal(
+      f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length,
+      1,
+    );
+
+    // Simulate a crash after state.json switched to g2 before active delivery
+    // file sync: startup reconciles bot-token.secret strictly from state.json.
+    await writeFile(f.telegramDirectory + "/bot-token.secret", bot1Token + "\n", { mode: 0o600 });
+    await f.restart();
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token.secret", "utf8")).trim(), bot2Token);
+    assert.equal((await f.state()).telegram?.cleanupPending, true);
+    const drained = await f.send("telegram-check", {});
+    assert.equal(drained.telegram?.cleanupPending, undefined);
+    assert.equal(
+      f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length,
+      2,
+    );
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token-g1.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/webhook-secret-g1.secret"), /ENOENT/);
+
+    // Disconnect when deleteWebhook fails transiently disables local delivery
+    // immediately (removes active bot-token.secret and webhook-secret.secret)
+    // while retaining private g2 retry credential and state "disconnecting"
+    // (cleanupPending: true) across restart.
+    f.telegram.deleteWebhookFailOnce = true;
+    const unconfirmedDisconnect = await f.send("telegram-disconnect", { baseGeneration: 2 });
+    assert.deepEqual(unconfirmedDisconnect.outcome, {
+      action: "telegram-disconnect",
+      state: "unconfirmed",
+      botId: "9221969588",
+      username: "@harbornightsbot",
+      generation: 2,
+      webhookDeleted: false,
+    });
+    assert.equal(unconfirmedDisconnect.telegram?.state, "disconnecting");
+    assert.equal(unconfirmedDisconnect.telegram?.cleanupPending, true);
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/webhook-secret.secret"), /ENOENT/);
+    assert.equal((await readFile(f.telegramDirectory + "/bot-token-g2.secret", "utf8")).trim(), bot2Token);
+    assert.equal((await lstat(f.telegramDirectory + "/bot-token-g2.secret")).mode & 0o777, 0o600);
+
+    await f.restart();
+    const pendingDisconnect = await f.state();
+    assert.equal(pendingDisconnect.telegram?.state, "disconnecting");
+    assert.equal(pendingDisconnect.telegram?.cleanupPending, true);
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+    const blockedConnect = await f.post("telegram-connect", {
+      botToken: bot1Token,
+      requestId: "3".repeat(32),
+      baseGeneration: 2,
+    });
+    assert.equal(blockedConnect.status, 409);
+    assert.equal(blockedConnect.body.code, "web2_telegram_disconnect_pending");
+
+    // Retrying disconnect confirms deletion and removes g2 private retry files.
+    const confirmedDisconnect = await f.send("telegram-disconnect", { baseGeneration: 2 });
+    assert.deepEqual(confirmedDisconnect.outcome, {
+      action: "telegram-disconnect",
+      state: "disconnected",
+      generation: 2,
+      webhookDeleted: true,
+    });
+    assert.equal(confirmedDisconnect.telegram?.state, "disconnected");
+    assert.equal(confirmedDisconnect.telegram?.cleanupPending, undefined);
+    assert.equal(
+      f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9221969588").length,
+      2,
+    );
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/webhook-secret.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token-g2.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/webhook-secret-g2.secret"), /ENOENT/);
+  } finally {
+    await f.close();
+  }
+});

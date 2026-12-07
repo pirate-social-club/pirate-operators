@@ -217,6 +217,12 @@ export interface SetupKeyFormProps {
   /** Save, or Check again once a save may have landed. */
   action: string;
   onAction?: () => void;
+  /** Optional secondary outline action beside the primary button (e.g. recheck saved key). */
+  secondaryAction?: {
+    label: string;
+    onClick: () => void;
+    disabled?: boolean;
+  };
   busy?: boolean;
 }
 
@@ -241,7 +247,28 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
         type="password"
         value={props.value}
       />
-      <SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />
+      <Show
+        when={props.secondaryAction}
+        fallback={<SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />}
+      >
+        {(secondary) => (
+          <div class="flex flex-wrap justify-end gap-3 pt-2">
+            <Button
+              class="px-6"
+              disabled={props.busy || secondary().disabled}
+              onClick={secondary().onClick}
+              size="lg"
+              type="button"
+              variant="outline"
+            >
+              {secondary().label}
+            </Button>
+            <Button class="px-7" loading={props.busy} onClick={props.onAction} size="lg" type="button">
+              {props.action}
+            </Button>
+          </div>
+        )}
+      </Show>
     </>
   );
 }

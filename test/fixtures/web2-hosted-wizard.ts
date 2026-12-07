@@ -542,6 +542,7 @@ export async function hostedWizardFixture(
       setWebhookUnavailable: false,
       setWebhookFailOnce: false,
       deleteWebhookUnavailable: false,
+      deleteWebhookFailOnce: false,
       calls: [] as Array<{
         method: string;
         botId: string;
@@ -587,6 +588,10 @@ export async function hostedWizardFixture(
         });
       }
       if (method === "deleteWebhook") {
+        if (telegram.deleteWebhookFailOnce) {
+          telegram.deleteWebhookFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
         if (telegram.deleteWebhookUnavailable)
           return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
         if (!bot)

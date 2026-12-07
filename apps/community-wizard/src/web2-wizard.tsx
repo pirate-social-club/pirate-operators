@@ -95,10 +95,11 @@ export function Web2Wizard() {
   const [speechKey, setSpeechKey] = createSignal("");
   const [speechError, setSpeechError] = createSignal<SpeechPageError>();
   const [pendingSpeech, setPendingSpeech] = createSignal(pendingSpeechRequest());
-  const [telegramScreen, setTelegramScreen] = createSignal<"none" | "connect" | "bot">("none");
+  const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError>();
+  const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
   const [installing, setInstalling] = createSignal(false);
@@ -117,7 +118,9 @@ export function Web2Wizard() {
   };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const speech = () => view()?.speechCredential;
-  const speechReady = () => speech()?.state === "saved" && speech()?.observation?.outcome !== "declined";
+  const speechDefinitiveOutcome = () =>
+    speech()?.definitiveObservation?.outcome ?? speech()?.observation?.outcome;
+  const speechReady = () => speech()?.state === "saved" && speechDefinitiveOutcome() === "ok";
   const telegram = () => view()?.telegram ?? null;
   const continuation = () => Boolean(view()?.selection);
   const installRunning = () => view()?.observation?.state === "running";
@@ -154,8 +157,9 @@ export function Web2Wizard() {
         return false;
       }
       const message = e instanceof Error ? e.message : "This step did not complete.";
+      const speechBlocked = (e as { code?: string })?.code === "web2_speech_credential_required";
       if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
-      else setFailure({ kind: "stopped", message });
+      else if (!speechBlocked) setFailure({ kind: "stopped", message });
       try {
         setSnapshot(await api.state());
       } catch (lost) {
@@ -355,7 +359,15 @@ export function Web2Wizard() {
     else setStorageError("unreachable");
   }
   // Required community speech key ----------------------------------------
-  const speechDone = () => (continuation() ? setSpeechDetour(false) : go("wallet"));
+  const speechDone = () => {
+    if (continuation()) {
+      attempted.clear();
+      setFailure(null);
+      setSpeechDetour(false);
+    } else {
+      go("wallet");
+    }
+  };
   async function speechAct(
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
@@ -414,12 +426,26 @@ export function Web2Wizard() {
     if (outcome.state === "saved") speechDone();
     else setSpeechError(outcome.state === "declined" ? "rejected" : "unreachable");
   }
+  async function checkSavedSpeech() {
+    setSpeechError(undefined);
+    const outcome = await speechAct("speech-check", {});
+    if (!outcome) {
+      setSpeechError("unreachable");
+      return;
+    }
+    if (outcome.state === "ok") speechDone();
+    else setSpeechError(outcome.state === "declined" ? "revoked" : "unreachable");
+  }
   const speechPageError = (): SpeechPageError | undefined =>
     !busy() && pendingSpeech() && !speechKey().trim()
       ? "unconfirmed"
       : speechError() ??
-        (speech()?.state === "saved" && speech()?.observation?.outcome === "declined"
-          ? "revoked"
+        (speech()?.state === "saved"
+          ? speechDefinitiveOutcome() === "declined"
+            ? "revoked"
+            : speech()?.observation?.outcome === "unavailable"
+              ? "saved-unchecked"
+              : undefined
           : undefined);
 
   // Community Telegram bot (once live) -----------------------------------
@@ -450,16 +476,17 @@ export function Web2Wizard() {
       setBusy(false);
     }
   }
-  const activeTelegramScreen = (): "none" | "connect" | "bot" => {
+  const activeTelegramScreen = (): "live" | "connect" | "bot" => {
     const chosen = telegramScreen();
-    if (chosen !== "none") return chosen;
+    if (chosen !== "auto") return chosen;
     const tg = telegram();
-    if (tg && (tg.state === "pending" || pendingTelegram())) return "connect";
-    return "none";
+    if (tg?.state === "disconnecting") return "bot";
+    if (tg && (tg.state === "pending" || tg.pendingReplacement || pendingTelegram())) return "connect";
+    return "live";
   };
   const telegramPageError = (): TelegramError | undefined => {
     const tg = telegram();
-    const unconfirmed = Boolean(pendingTelegram() || tg?.state === "pending");
+    const unconfirmed = Boolean(pendingTelegram() || tg?.state === "pending" || tg?.pendingReplacement);
     if (!busy() && unconfirmed && !telegramToken().trim()) return "unconfirmed";
     return telegramError();
   };
@@ -468,7 +495,7 @@ export function Web2Wizard() {
     const entered = telegramToken().trim();
     const tg = telegram();
     const pendingId = pendingTelegram();
-    const unconfirmed = Boolean(pendingId || tg?.state === "pending");
+    const unconfirmed = Boolean(pendingId || tg?.state === "pending" || tg?.pendingReplacement);
     if (unconfirmed && !entered) {
       const outcome = await telegramAct("telegram-check", pendingId ? { requestId: pendingId } : {});
       if (!outcome) return;
@@ -476,7 +503,7 @@ export function Web2Wizard() {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
         setTelegramReplacing(false);
-        setTelegramScreen("none");
+        setTelegramScreen("live");
       } else if (outcome.state === "not-saved") {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
@@ -506,7 +533,7 @@ export function Web2Wizard() {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
-      setTelegramScreen("none");
+      setTelegramScreen("live");
       return;
     }
     if (outcome.state === "unconfirmed") return;
@@ -516,16 +543,26 @@ export function Web2Wizard() {
   }
   async function disconnectTelegram() {
     const tg = telegram();
-    if (!tg || tg.state === "disconnected") return;
+    if (!tg || (tg.state !== "connected" && tg.state !== "disconnecting")) return;
     setTelegramError(undefined);
+    setTelegramDisconnectError(undefined);
     const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (outcome?.state === "disconnected") {
+    if (!outcome) {
+      setTelegramDisconnectError("Couldn’t disconnect from Telegram. Try again.");
+      return;
+    }
+    if (outcome.state === "unconfirmed") {
+      setTelegramDisconnectError("Couldn’t disconnect from Telegram. Try again.");
+      return;
+    }
+    if (outcome.state === "disconnected") {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
       setTelegramToken("");
       setTelegramError(undefined);
-      setTelegramScreen("none");
+      setTelegramDisconnectError(undefined);
+      setTelegramScreen("live");
     }
   }
   // Saves made on this page settle in saveStorage instead.
@@ -805,11 +842,26 @@ export function Web2Wizard() {
       fundedRecipients: v.fundingAvailable ? v.recipients.length : 0,
     });
   };
+  const recoveringEffect = () => {
+    const v = view();
+    if (!v) return false;
+    return Boolean(
+      v.publishing?.pending ||
+        v.installationUnconfirmed ||
+        v.observation?.state === "starting" ||
+        v.registrationRetryRequired,
+    );
+  };
+  const speechNeedsRepair = () =>
+    continuation() &&
+    stage().page !== "live" &&
+    !recoveringEffect() &&
+    (!speechReady() || Boolean(pendingSpeech()));
   // Steps that need no decision run once per stage. Try again forgets the
   // attempt so the stage can run again.
   createEffect(
     () => {
-      if (!snapshot() || !continuation() || storageDetour() || speechDetour() || busy() || failure()) return undefined;
+      if (!snapshot() || !continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || busy() || failure()) return undefined;
       const s = stage();
       return s.page === "wait" ? s.auto : undefined;
     },
@@ -930,9 +982,9 @@ export function Web2Wizard() {
               <StatusPage kind="stopped" onAction={tryAgain} />
             </div>
           </Match>
-          <Match when={!continuation() || storageDetour() || speechDetour()}>
+          <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair()}>
             <Switch>
-              <Match when={storageDetour() || (!speechDetour() && activeScreen() === "storage")}>
+              <Match when={storageDetour() || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
                   busy={busy()}
                   error={storagePageError()}
@@ -945,16 +997,25 @@ export function Web2Wizard() {
                   value={token()}
                 />
               </Match>
-              <Match when={speechDetour() || activeScreen() === "speech"}>
+              <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
                   busy={busy()}
                   error={speechPageError()}
-                  onBack={() => {
-                    setSpeechKey("");
-                    setSpeechError(undefined);
-                    if (speechDetour()) setSpeechDetour(false);
-                    else go("storage");
-                  }}
+                  onBack={
+                    speechNeedsRepair()
+                      ? undefined
+                      : () => {
+                          setSpeechKey("");
+                          setSpeechError(undefined);
+                          if (speechDetour()) setSpeechDetour(false);
+                          else go("storage");
+                        }
+                  }
+                  onCheckSaved={
+                    speech()?.state === "saved" && !pendingSpeech()
+                      ? () => void checkSavedSpeech()
+                      : undefined
+                  }
                   onContinue={() => void saveSpeech()}
                   onInput={(value) => {
                     setSpeechKey(value);
@@ -1075,7 +1136,9 @@ export function Web2Wizard() {
                             setTelegramReplacing(false);
                             setTelegramScreen("bot");
                           }}
-                          username={tg().state === "connected" ? tg().username : undefined}
+                          username={
+                            tg().state === "connected" || tg().state === "disconnecting" ? tg().username : undefined
+                          }
                         />
                       )}
                     </Show>
@@ -1096,7 +1159,7 @@ export function Web2Wizard() {
                         clearPendingTelegramRequest();
                         setPendingTelegram(null);
                         setTelegramReplacing(false);
-                        setTelegramScreen("none");
+                        setTelegramScreen("live");
                       }
                     }}
                     onContinue={() => void saveTelegram()}
@@ -1107,18 +1170,32 @@ export function Web2Wizard() {
                     value={telegramToken()}
                   />
                 </Match>
-                <Match when={activeTelegramScreen() === "bot" && telegram()?.state === "connected" && telegram()!.username}>
+                <Match
+                  when={
+                    activeTelegramScreen() === "bot" &&
+                    (telegram()?.state === "connected" || telegram()?.state === "disconnecting") &&
+                    telegram()!.username
+                  }
+                >
                   {(username) => (
                     <TelegramBotPage
+                      disconnectError={
+                        telegramDisconnectError() ??
+                        (telegram()?.state === "disconnecting"
+                          ? "Couldn’t disconnect from Telegram. Try again."
+                          : undefined)
+                      }
                       disconnecting={busy()}
                       onBack={() => {
                         setTelegramReplacing(false);
-                        setTelegramScreen("none");
+                        setTelegramDisconnectError(undefined);
+                        setTelegramScreen("live");
                       }}
                       onDisconnect={() => void disconnectTelegram()}
                       onReplace={() => {
                         setTelegramToken("");
                         setTelegramError(undefined);
+                        setTelegramDisconnectError(undefined);
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}

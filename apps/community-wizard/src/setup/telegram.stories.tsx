@@ -51,3 +51,13 @@ export const TelegramNotConfirmed: Story = {
   name: "telegram-not-confirmed",
   render: () => <ConnectTelegramPage error="unconfirmed" onBack={back} value={token} />,
 };
+export const TelegramDisconnectError: Story = {
+  name: "telegram-disconnect-error",
+  render: () => (
+    <TelegramBotPage
+      disconnectError="Couldn’t disconnect from Telegram. Try again."
+      onBack={back}
+      username={bot}
+    />
+  ),
+};

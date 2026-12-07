@@ -295,6 +295,18 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
+  async function requireVerifiedSpeech() {
+    insist(input.speechCredential, "speech_credential_unavailable", 503);
+    speechCache = await speech.read();
+    const definitive =
+      speechCache?.definitiveObservation?.outcome ??
+      speechCache?.observation?.outcome;
+    insist(
+      speechCache?.state === "saved" && definitive === "ok",
+      "web2_speech_credential_required",
+      409,
+    );
+  }
   let busy = false,
     active: Promise<unknown> = Promise.resolve();
   function unsignedCommitment() {
@@ -428,6 +440,7 @@ export async function createWeb2Setup(
     if (action === "installation-prepare" && journal.installPlan && journal.pending !== "installation-prepare") {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
+      await requireVerifiedSpeech();
       checkInstallationPlan(journal.installPlan, journal.installDraft);
       return snapshot();
     }
@@ -486,15 +499,8 @@ export async function createWeb2Setup(
           controller: inputAddress(body.controller, "controller"),
           publisher: inputAddress(body.publisher, "publisher"),
         };
+        await requireVerifiedSpeech();
         if (!journal.request) {
-          insist(input.speechCredential, "speech_credential_unavailable", 503);
-          speechCache = await speech.read();
-          insist(
-            speechCache?.state === "saved" &&
-              speechCache.observation?.outcome !== "declined",
-            "web2_speech_credential_required",
-            409,
-          );
           insist(
             input.publisherProof && serverPublisher,
             "publisher_custody_binding_unavailable",
@@ -762,6 +768,7 @@ export async function createWeb2Setup(
           "safe_registration_required",
           409,
         );
+        if (action !== "publishing-reconcile") await requireVerifiedSpeech();
         const draft = enrollmentDraft();
         await publishing.act(action, body, draft);
       } else if (
@@ -781,6 +788,8 @@ export async function createWeb2Setup(
         );
         if (action !== "installation-prepare")
           insist(journal.installPlan, "web2_installation_review_required", 409);
+        if (action === "installation-prepare" || action === "install")
+          await requireVerifiedSpeech();
         if (!journal.installDraft) journal.installDraft = enrollmentDraft();
         if (!journal.installPlan) {
           journal.revision++;
@@ -987,14 +996,6 @@ export async function createWeb2Setup(
             ? journal.request.origin
             : null;
         insist(liveOrigin, "web2_telegram_origin_required", 409);
-        insist(input.speechCredential, "speech_credential_unavailable", 503);
-        speechCache = await speech.read();
-        insist(
-          speechCache?.state === "saved" &&
-            speechCache.observation?.outcome !== "declined",
-          "web2_speech_credential_required",
-          409,
-        );
         outcome = await telegram.act(action, body, { origin: liveOrigin });
       } else {
         outcome = await telegram.act(action, body, {

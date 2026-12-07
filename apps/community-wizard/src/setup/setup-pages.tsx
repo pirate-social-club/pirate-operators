@@ -230,6 +230,7 @@ const SPEECH_PAGE_ERRORS = {
   revoked: "ElevenLabs declined the saved key. Enter a new one.",
   "not-saved": "Not saved. Enter the key again.",
   unreachable: "Couldn’t reach ElevenLabs. Try again.",
+  "saved-unchecked": "Key saved. Couldn’t reach ElevenLabs to check it. Try again.",
   unconfirmed: "Couldn’t confirm the key was saved. Check again.",
 } as const;
 export type SpeechPageError = keyof typeof SPEECH_PAGE_ERRORS;
@@ -237,9 +238,15 @@ const SPEECH_FIELD_ERRORS: SpeechPageError[] = ["empty", "rejected", "revoked", 
 
 /** The community speech key, its own required step after storage.
  * "unconfirmed" means the save reply was lost: Check again asks the server
- * whether it landed. */
+ * whether it landed. When a key is already saved, Check saved key re-verifies
+ * it directly against ElevenLabs. */
 export function SpeechPage(
-  props: FieldPageProps & { error?: SpeechPageError; elevenLabsUrl?: string; onBack?: () => void },
+  props: FieldPageProps & {
+    error?: SpeechPageError;
+    elevenLabsUrl?: string;
+    onBack?: () => void;
+    onCheckSaved?: () => void;
+  },
 ) {
   const fieldError = () => props.error && SPEECH_FIELD_ERRORS.includes(props.error);
   return (
@@ -258,6 +265,11 @@ export function SpeechPage(
         onAction={props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
+        secondaryAction={
+          props.onCheckSaved
+            ? { label: "Check saved key", onClick: props.onCheckSaved }
+            : undefined
+        }
         title="Connect speech"
         value={props.value}
       />
