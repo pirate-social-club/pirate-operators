@@ -663,7 +663,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           if (!enrollment.active) {
             validateEnrollment(enrollment);
             if (!props.wallet)
-              throw new Error("Connect your MOSS account to continue Karaoke.");
+              throw new Error("Sign in to continue Karaoke.");
             const signature = await props.wallet.signConsent(enrollment);
             if (!isCurrentOwner()) return;
             const accepted = await post<{ state: string }>(

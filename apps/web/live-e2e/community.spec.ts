@@ -79,7 +79,9 @@ test("an existing session can sign out after a reload during a directory outage"
   );
   await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.locator(".live-status")).toHaveText("Signed out.");
+  await expect(
+    page.getByRole("status").filter({ hasText: "Signed out." }),
+  ).toHaveText("Signed out.");
   await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
 });
 
@@ -367,6 +369,18 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     exact: true,
   });
   await expect(nav).toBeVisible();
+  for (const label of [
+    "For You",
+    "Your Songs",
+    "Wallet",
+    "Notifications",
+    "Profile",
+  ]) {
+    await expect(nav.getByRole("link", { name: label, exact: true })).toBeVisible();
+  }
+  await expect(
+    nav.getByRole("heading", { name: "Communities", exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Open navigation", exact: true }),
   ).toHaveCount(0);
@@ -405,6 +419,13 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await page.keyboard.press("Enter");
   await expect(page.locator("#app-content")).toBeFocused();
   expect(new URL(page.url()).hash).toBe("#/songs");
+  await nav.getByRole("link", { name: "Notifications", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Notifications", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Nothing yet.", { exact: true }),
+  ).toBeVisible();
   await nav.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Fixture member", exact: true }),
@@ -502,8 +523,11 @@ test("reference PostCard owns the compact SongPlayer and post detail owns its ac
     page.locator("[data-public-post-state=content] [data-song-player]"),
   ).toHaveAttribute("data-song-player", "0x" + "3".repeat(64));
   await expect(
-    page.getByText("A fixture lyric line", { exact: true }),
+    page.getByRole("heading", { name: "Published fixture song", level: 1 }),
   ).toBeVisible();
+  await expect(
+    page.getByText("A fixture lyric line", { exact: true }),
+  ).toHaveCount(0);
   await expect(
     page
       .getByRole("navigation", { name: "Song activities" })
@@ -564,6 +588,17 @@ test("mobile community, library, post and composer use the accepted route chrome
       exact: true,
     });
     await expect(footer).toBeVisible();
+    for (const label of [
+      "For You",
+      "Your Songs",
+      "Wallet",
+      "Notifications",
+      "Profile",
+    ]) {
+      await expect(
+        footer.getByRole("button", { name: label, exact: true }),
+      ).toBeVisible();
+    }
     await expect(
       page.getByRole("navigation", { name: "Main navigation", exact: true }),
     ).toBeHidden();
@@ -602,12 +637,21 @@ test("mobile community, library, post and composer use the accepted route chrome
     ).toBe(true);
     const bottom = await footer.boundingBox();
     expect(bottom!.y + bottom!.height).toBeLessThanOrEqual(844);
+    await footer
+      .getByRole("button", { name: "Notifications", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Nothing yet.", { exact: true }),
+    ).toBeVisible();
     await footer.getByRole("button", { name: "Profile", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Fixture member", exact: true }),
     ).toBeVisible();
     await expect(page.locator("[data-profile-layout]")).toBeVisible();
-    await footer.getByRole("button", { name: "Home", exact: true }).click();
+    await footer.getByRole("button", { name: "For You", exact: true }).click();
     await page
       .locator("[data-community-post]")
       .getByRole("link", { name: "Published fixture song", exact: true })
@@ -617,21 +661,48 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("button", { name: "Open navigation", exact: true }),
     ).toHaveCount(0);
     const detail = page.locator("[data-public-post-state=content]");
-    const author = detail.getByText("Unknown author", { exact: true });
-    await expect(author).toBeInViewport();
-    const authorBox = await author.boundingBox();
-    expect(authorBox!.y).toBeGreaterThanOrEqual(64);
-    const lyricsBox = await detail
-      .getByText("A fixture lyric line", { exact: true })
+    await expect(
+      detail.getByText("Unknown author", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      detail.getByText("A fixture lyric line", { exact: true }),
+    ).toHaveCount(0);
+    const songHeading = detail.getByRole("heading", {
+      name: "Published fixture song",
+      level: 1,
+    });
+    await expect(songHeading).toBeInViewport();
+    const songHeadingBox = await songHeading.boundingBox();
+    expect(songHeadingBox!.y).toBeGreaterThanOrEqual(64);
+    // When author is unknown, Post options sits in the mobile header row beside Back rather than an orphan row above the song card.
+    const postOptions = detail.locator("header").getByRole("button", {
+      name: "Post options",
+      exact: true,
+    });
+    await expect(postOptions).toBeVisible();
+    const optionsBox = await postOptions.boundingBox();
+    const backBox = await detail
+      .locator("header")
+      .getByRole("button", { name: "Back", exact: true })
       .boundingBox();
+    expect(Math.abs(optionsBox!.y - backBox!.y)).toBeLessThanOrEqual(8);
+    expect(optionsBox!.y + optionsBox!.height).toBeLessThanOrEqual(
+      songHeadingBox!.y,
+    );
     const activitiesBox = await detail
       .getByRole("navigation", { name: "Song activities" })
       .boundingBox();
-    expect(activitiesBox!.y).toBeLessThan(lyricsBox!.y);
+    expect(songHeadingBox!.y).toBeLessThan(activitiesBox!.y);
     await page.reload();
     await expect(
-      detail.getByText("Unknown author", { exact: true }),
+      detail.getByRole("heading", {
+        name: "Published fixture song",
+        level: 1,
+      }),
     ).toBeInViewport();
+    await expect(
+      detail.getByText("Unknown author", { exact: true }),
+    ).toHaveCount(0);
     await page.goto(origin + "/#/publish");
     await expect(footer).toBeHidden();
     await expect(
@@ -681,6 +752,11 @@ test("Study opens from Your songs with bare chrome, and resumes the same lesson 
   const state = await serveStudy(page);
   const studyOrigin = new URL(state.url).origin;
   await page.goto(studyOrigin + "/#/songs");
+  await page
+    .getByRole("list", { name: "Songs to learn", exact: true })
+    .getByRole("button")
+    .first()
+    .click();
   await page.getByRole("button", { name: "Study", exact: true }).click();
   await readyStudy(page);
   const lessonId = new URL(page.url()).searchParams.get("lesson");
@@ -738,6 +814,11 @@ test("Karaoke retains its song route across reload and reads server attempt stat
     route.fulfill({ status: 302, headers: { location: "/fixture-song.wav" } }),
   );
   await page.goto(origin + "/#/songs");
+  await page
+    .getByRole("list", { name: "Songs to learn", exact: true })
+    .getByRole("button")
+    .first()
+    .click();
   await page.getByRole("button", { name: "Karaoke", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Start karaoke", exact: true }),
@@ -859,11 +940,11 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await expect(
     page.getByText("No posts in this community yet.", { exact: true }),
   ).toBeVisible();
-  // The 2026-11-21 owner ruling keeps the mobile banner to More only; the
-  // sign-in path runs through the footer profile tab to the account page.
+  // A signed-out visitor on a phone can find Sign in right on the first screen
+  // and also through the footer profile tab; no private composer mounts.
   await expect(
-    page.getByRole("button", { name: "Sign in", exact: true }),
-  ).toHaveCount(0);
+    page.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })
     .first()
@@ -924,11 +1005,16 @@ for (const policy of ["same-origin", "strict-origin"]) {
       "data-referrer",
       policy === "same-origin" ? "" : origin + "/",
     );
-    if (policy === "strict-origin")
-      await expect(page.locator(".live-status")).toHaveText(
-        "MOSS sign-in was cancelled.",
-      );
-    else await expect(page.locator(".live-status")).toHaveText("Opening MOSS…");
+    if (policy === "strict-origin") {
+      await expect(
+        page.locator('[data-sign-in-state="failed"]'),
+      ).toContainText("Couldn’t sign in. Try again.");
+    } else {
+      await expect(
+        page.locator('[data-sign-in-state="waiting"]'),
+      ).toContainText("Finish in the new window, then come back here.");
+    }
+    await expect(page.locator(".live-status")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Connect creator wallet" }),
     ).toHaveCount(0);

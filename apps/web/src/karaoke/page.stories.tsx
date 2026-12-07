@@ -206,6 +206,8 @@ export const StartUnconfirmed: Story = {
       title="Couldn't check if Karaoke started"
       tone="retryable"
       error
+      asMain
+      mainLabel="Karaoke"
       exitIcon="back"
       exitLabel="Exit karaoke"
       onExit={() => {}}

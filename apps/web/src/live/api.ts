@@ -163,7 +163,7 @@ const messages: Record<string, string> = {
   owner_authorization_unavailable:
     "Release processing is temporarily unavailable. Your saved release stays saved.",
   invalid_login_signature:
-    "MOSS could not verify the sign-in. Please try again.",
+    "Could not verify your sign-in. Please try again.",
   expired_or_replayed_challenge:
     "The sign-in request expired. Please sign in again.",
   csrf_required: "Please reload this page, then try again.",

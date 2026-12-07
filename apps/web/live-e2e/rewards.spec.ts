@@ -118,10 +118,19 @@ async function fixture(
         apiBase: "/api",
       });
     if (path === "/api/public/community")
-      return json({ name: "Fixture community" });
+      return json({ communityId: "fixture", name: "Fixture community" });
     if (path === "/api/capabilities")
-      return json({ signIn: true, rewards: true });
-    if (path === "/api/feed") return json({ posts: [] });
+      return json({
+        schema: "pirate.community-capabilities/1",
+        signIn: true,
+        rewards: true,
+      });
+    if (path === "/api/feed")
+      return json({
+        schema: "pirate.community-feed/1",
+        communityId: "fixture",
+        posts: [],
+      });
     if (req.method() === "POST")
       expect(req.headers()["x-csrf-token"]).toBe("fixture-csrf");
     if (path === "/api/rewards/wallet")

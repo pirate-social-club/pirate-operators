@@ -4,8 +4,23 @@ import { createCommunityProfileIntegration } from "../shell/profiles/integration
 import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
 import { render } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
-import { Button } from "../design-system.ts";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  getOwner,
+  lazy,
+  onCleanup,
+  runWithOwner,
+  Show,
+} from "solid-js";
+import { Button, ErrorState, toast } from "../design-system.ts";
+import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import type { ComposerUnavailableState } from "../media/community-host.tsx";
+import {
+  DeferredFeatureBoundary,
+  DeferredFeatureError,
+} from "../ui/deferred-feature-boundary.tsx";
 import {
   get,
   post,
@@ -17,25 +32,16 @@ import {
   type CommunitySessionView,
 } from "./api.ts";
 import "./style.css";
-import {
-  CommunityComposerHost,
-  CommunityPendingSongs,
-  type CommunityHostContext,
-} from "../media/community-host.tsx";
-import { PublicVideoFeedSection } from "../media/public-video-feed-section.tsx";
-import { createCommunityComposerScope } from "../media/community-composer-scope.ts";
-import { LearningPageMount } from "./learning-pages.tsx";
-import { DancePageMount } from "./dance-pages.tsx";
+import type { CommunityHostContext } from "../media/community-contracts.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionOwner } from "./learning-action-owner.ts";
-import { StudyLoading } from "../study/screen.tsx";
+import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
-import { LiveRewardWallet } from "./rewards.tsx";
-import { LiveRewardOperator } from "./reward-operator.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
+import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import {
   appView,
   activityRoute,
@@ -48,7 +54,6 @@ import {
   memberJoinUrl,
 } from "../shell/routing.ts";
 import { CommunityPages } from "../shell/community-pages.tsx";
-import { ChooseHandle } from "../shell/choose-handle.tsx";
 import {
   acceptedJoin, createCommunityMembership, MemberActionError, type MembershipState,
 } from "../shell/community-membership.ts";
@@ -56,6 +61,26 @@ import type {
   ShellFeatureContext,
   ShellIntegrations,
 } from "../shell/interfaces.ts";
+
+const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
+  export: "LearningPageMount",
+});
+const LazyDancePageMount = lazy(() => import("./dance-pages.tsx"), {
+  export: "DancePageMount",
+});
+const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
+  export: "LiveRewardWallet",
+});
+const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
+  export: "LiveRewardOperator",
+});
+const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
+  export: "ChooseHandle",
+});
+const LazyPublicVideoFeedSection = lazy(
+  () => import("../media/public-video-feed-section.tsx"),
+  { export: "PublicVideoFeedSection" },
+);
 
 async function moss() {
   const { mega } = await import("@megaeth-labs/wallet-sdk");
@@ -90,14 +115,17 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
   const [name, setName] = createSignal(""),
+    [description, setDescription] = createSignal(""),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
     [routeNotice, setRouteNotice] = createSignal(""),
     [boot, setBoot] = createSignal<CommunityClientConfig | null>(null),
     [session, setSession] = createSignal<CommunitySessionView | null>(null),
+    [sessionReady, setSessionReady] = createSignal(false),
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
+    [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -107,6 +135,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     [rewardOffers, setRewardOffers] =
       createSignal<RewardAvailableOffers | null>(null),
     [busy, setBusy] = createSignal(false),
+    [publicRefreshing, setPublicRefreshing] = createSignal(false),
     [learningActions, setLearningActions] =
       createSignal<LearningActions | null>(null),
     [singing, setSinging] = createSignal<{
@@ -118,6 +147,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       title: string;
     } | null>(null),
     [status, setStatus] = createSignal(""),
+    [statusError, setStatusError] = createSignal(false),
+    [loadError, setLoadError] = createSignal<string | null>(null),
     [error, setError] = createSignal(false),
     [bootPending, setBootPending] = createSignal(true);
   // Practice deep links hold their loading state until the community resolves
@@ -130,9 +161,111 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   // True while sign-in is settling its permission. The wallet pages and the
   // practice buttons wait, so nothing mounts with the first of two sessions.
   const [settling, setSettling] = createSignal(false);
+  const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
+    null,
+  );
+  const [signInError, setSignInError] = createSignal<string | null>(null);
+  let signInAttempt = 0;
+  let cancelSignInWait: (() => void) | null = null;
+  class SignInCancelledByUser extends Error {
+    constructor() {
+      super("Sign-in was cancelled.");
+      this.name = "SignInCancelledByUser";
+    }
+  }
+  function cancelSignIn() {
+    if (signInSheet() === "working") return;
+    signInAttempt++;
+    const cancel = cancelSignInWait;
+    cancelSignInWait = null;
+    cancel?.();
+    setSignInSheet(null);
+    setSignInError(null);
+    if (settling()) {
+      setSettling(false);
+      membership.sync();
+    }
+  }
+  function awaitWhileSignInActive<T>(
+    attempt: number,
+    task: Promise<T>,
+  ): Promise<T> {
+    if (attempt !== signInAttempt)
+      return Promise.reject(new SignInCancelledByUser());
+    return new Promise<T>((resolve, reject) => {
+      const onCancel = () => reject(new SignInCancelledByUser());
+      cancelSignInWait = onCancel;
+      task.then(
+        (value) => {
+          if (cancelSignInWait === onCancel) cancelSignInWait = null;
+          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
+          else resolve(value);
+        },
+        (err) => {
+          if (cancelSignInWait === onCancel) cancelSignInWait = null;
+          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
+          else reject(err);
+        },
+      );
+    });
+  }
   const actionOwner = createLearningActionOwner(setLearningActions);
-  onCleanup(actionOwner.clear);
+  onCleanup(() => {
+    signInAttempt++;
+    cancelSignInWait?.();
+    cancelSignInWait = null;
+    actionOwner.clear();
+  });
   let sessionRead = 0;
+  let bootGeneration = 0;
+  let committedGen = 0;
+  let capabilitiesRead = 0;
+  let stagedCapabilities: {
+    gen: number;
+    caps: CommunityCapabilities | null;
+    ready: boolean;
+  } | null = null;
+  interface PirateNavState {
+    readonly version: 1;
+    readonly origin: string;
+    readonly index: number;
+    readonly canBackInApp: boolean;
+  }
+  function readNavState(): PirateNavState | null {
+    const raw = history.state?.pirateNav;
+    if (
+      raw &&
+      typeof raw === "object" &&
+      raw.version === 1 &&
+      raw.origin === location.origin &&
+      typeof raw.index === "number" &&
+      typeof raw.canBackInApp === "boolean"
+    )
+      return raw as PirateNavState;
+    return null;
+  }
+  function stampNavState(index: number, canBackInApp: boolean) {
+    const base =
+      history.state && typeof history.state === "object" ? history.state : {};
+    history.replaceState(
+      {
+        ...base,
+        pirateNav: {
+          version: 1,
+          origin: location.origin,
+          index,
+          canBackInApp,
+        } satisfies PirateNavState,
+      },
+      "",
+      location.href,
+    );
+  }
+  const initialNav = readNavState();
+  let navDepth = initialNav ? initialNav.index : 0;
+  if (!initialNav) {
+    stampNavState(0, false);
+  }
   const danceAuthority = createDanceSessionOwner();
   const [danceRevision, setDanceRevision] = createSignal(0);
   const danceSession = {
@@ -154,7 +287,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       } : null)) setDanceRevision(value => value + 1);
     },
   );
-  onCleanup(() => { sessionRead++; danceAuthority.dispose(); });
+  onCleanup(() => { sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   const learningRoute = createMemo(() => {
     const study = studying(),
       sing = singing();
@@ -181,7 +314,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
-  const danceNavigation = () => boot() ? {
+  const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
+  const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
       new URL(location.href), boot()!.communityId, { kind: "post", postId },
     ).href,
@@ -250,6 +384,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setHistoryGeneration(value => value + 1);
     setSession(null);
     joinIntent++; membership.sync();
+    setStatusError(false);
     setStatus("Sign in to do this dance.");
   }
   function pauseFeed() {
@@ -269,7 +404,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const url = activityUrl(new URL(location.href), "study", song.postId);
     url.searchParams.delete("lesson");
     if (lessonId) url.searchParams.set("lesson", lessonId);
-    if (url.href !== location.href) history.pushState(null, "", url);
+    if (url.href !== location.href) {
+      navDepth += 1;
+      history.pushState(
+        {
+          pirateNav: {
+            version: 1,
+            origin: location.origin,
+            index: navDepth,
+            canBackInApp: true,
+          } satisfies PirateNavState,
+        },
+        "",
+        url,
+      );
+    }
     lastLocation = location.href;
     setSinging(null);
     setStudyLesson(lessonId);
@@ -281,7 +430,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     actionOwner.clear();
     pauseFeed();
     const url = activityUrl(new URL(location.href), "sing", song.postId);
-    if (url.href !== location.href) history.pushState(null, "", url);
+    if (url.href !== location.href) {
+      navDepth += 1;
+      history.pushState(
+        {
+          pirateNav: {
+            version: 1,
+            origin: location.origin,
+            index: navDepth,
+            canBackInApp: true,
+          } satisfies PirateNavState,
+        },
+        "",
+        url,
+      );
+    }
     lastLocation = location.href;
     setStudying(null);
     setStudyLesson(undefined);
@@ -295,7 +458,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setSinging(null);
     setStudyLesson(undefined);
     setRouteNotice("");
-    history.replaceState(null, "", withoutActivity(new URL(location.href)));
+    history.replaceState(
+      history.state,
+      "",
+      withoutActivity(new URL(location.href)),
+    );
     lastLocation = location.href;
     requestAnimationFrame(() =>
       document.getElementById("app-content")?.focus(),
@@ -358,6 +525,13 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
     if (lastLocation === location.href) return;
+    const existingNav = readNavState();
+    if (existingNav) {
+      navDepth = existingNav.index;
+    } else {
+      navDepth += 1;
+      stampNavState(navDepth, true);
+    }
     lastLocation = location.href;
     const wasMemberRoute = fragment() === "#/join";
     memberClosing = false;
@@ -423,6 +597,42 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     lastLocation = location.href;
     void run(signIn);
   }
+  function navigateInApp(href: string) {
+    const target = fragmentNavigationHref(href, new URL(location.href));
+    const current = new URL(location.href);
+    const next = new URL(target, location.href);
+    if (
+      next.origin === current.origin &&
+      next.pathname === current.pathname &&
+      next.search === current.search
+    ) {
+      if (next.href !== current.href) {
+        navDepth += 1;
+        history.pushState(
+          {
+            pirateNav: {
+              version: 1,
+              origin: location.origin,
+              index: navDepth,
+              canBackInApp: true,
+            } satisfies PirateNavState,
+          },
+          "",
+          next,
+        );
+        syncLocation();
+      }
+      return;
+    }
+    location.assign(target);
+  }
+  function backToCommunity() {
+    if (readNavState()?.canBackInApp === true && history.length > 1) {
+      history.back();
+      return;
+    }
+    navigateInApp("/#/");
+  }
   async function refreshSession() {
     const request = ++sessionRead;
     const before = session();
@@ -441,50 +651,261 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       invalidateDance();
       composerRuntime.invalidate();
       actionOwner.clear();
+      offersRequest++;
+      setRewardOffers(null);
       setHistoryGeneration((value) => value + 1);
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
+    setSessionReady(true);
     membership.sync();
+    const posts = feed();
+    if (!walletPage && posts && capabilitiesReady() && opening()) {
+      syncActivity(posts, capabilities());
+      setOpening(false);
+    }
+    if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
+    else if (!next) {
+      offersRequest++;
+      setRewardOffers(null);
+    }
   }
-  async function refresh() {
-    setBootPending(true);
-    try {
-      await refreshSession();
-      const [config, community, caps, posts] = await Promise.all([
-        get<CommunityClientConfig>("/.well-known/pirate-client.json"),
-        get<{ name: string }>("/api/public/community"),
-        get<CommunityCapabilities>("/api/capabilities"),
-        get<CommunityFeed>("/api/feed"),
-      ]);
-      if (
-        config.schema !== "pirate.community-client-config/1" ||
-        config.canonicalOrigin !== location.origin ||
-        config.fixture === true
+  class IdentityValidationError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = "IdentityValidationError";
+    }
+  }
+  interface PublicCommunityPayload {
+    readonly communityId?: string;
+    readonly name?: string;
+    readonly description?: string;
+    readonly posts?: unknown;
+  }
+  function isValidFeedPosts(value: unknown): value is CommunityFeed["posts"] {
+    return (
+      Array.isArray(value) &&
+      value.every(
+        (item) =>
+          !!item &&
+          typeof item === "object" &&
+          !!(item as { manifest?: unknown }).manifest &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest ===
+            "object" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .postId === "string" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .authorId === "string" &&
+          typeof (item as { manifest: Record<string, unknown> }).manifest
+            .title === "string" &&
+          typeof (item as { audioUrl?: unknown }).audioUrl === "string",
       )
-        throw new Error(
+    );
+  }
+  function clearScopedState(options: {
+    clearPublic: boolean;
+    clearCapabilities: boolean;
+  }) {
+    invalidateDance();
+    composerRuntime.invalidate();
+    actionOwner.clear();
+    joinIntent++;
+    membership.clear();
+    profileIntegration.controller()?.clear();
+    savedKaraokeHistory.clear();
+    offersRequest++;
+    setRewardOffers(null);
+    setHistoryGeneration((value) => value + 1);
+    if (options.clearCapabilities) {
+      setCapabilities(null);
+      setCapabilitiesReady(false);
+    }
+    if (options.clearPublic) {
+      committedGen = 0;
+      setBoot(null);
+      setFeed(null);
+      setName("");
+      setDescription("");
+      document.title = "Community";
+    }
+  }
+  function commitCapabilities(
+    gen: number,
+    caps: CommunityCapabilities | null,
+    currentPosts: CommunityFeed | null = feed(),
+  ) {
+    if (gen !== bootGeneration || committedGen !== gen) return;
+    setCapabilities(caps);
+    setCapabilitiesReady(true);
+    if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
+    membership.sync();
+    if (!walletPage && currentPosts && sessionReady() && opening()) {
+      syncActivity(currentPosts, caps);
+      setOpening(false);
+    }
+    if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
+    else {
+      offersRequest++;
+      setRewardOffers(null);
+    }
+  }
+  async function refreshCapabilities(gen: number) {
+    const request = ++capabilitiesRead;
+    let resolved: CommunityCapabilities | null = null;
+    try {
+      const caps = await get<CommunityCapabilities>("/api/capabilities");
+      if (request !== capabilitiesRead || gen !== bootGeneration) return;
+      resolved =
+        caps &&
+        typeof caps === "object" &&
+        caps.schema === "pirate.community-capabilities/1"
+          ? caps
+          : null;
+    } catch {
+      if (request !== capabilitiesRead || gen !== bootGeneration) return;
+      // Unknown or failed capabilities fail closed without blocking public reads.
+      resolved = null;
+    }
+    if (request !== capabilitiesRead || gen !== bootGeneration) return;
+    stagedCapabilities = { gen, caps: resolved, ready: true };
+    if (committedGen === gen) {
+      commitCapabilities(gen, resolved);
+    } else if (error()) {
+      setCapabilities(null);
+      setCapabilitiesReady(true);
+      offersRequest++;
+      setRewardOffers(null);
+      setOpening(false);
+    }
+  }
+  async function loadPublicCommunity(gen: number) {
+    const [config, community] = await Promise.all([
+      get<CommunityClientConfig>("/.well-known/pirate-client.json"),
+      get<PublicCommunityPayload>("/api/public/community"),
+    ]);
+    if (
+      !config ||
+      typeof config !== "object" ||
+      config.schema !== "pirate.community-client-config/1" ||
+      config.canonicalOrigin !== location.origin ||
+      config.fixture === true ||
+      typeof config.communityId !== "string" ||
+      !config.communityId
+    )
+      throw new IdentityValidationError(
+        "This is not the live community. Open its canonical address.",
+      );
+    if (
+      !community ||
+      typeof community !== "object" ||
+      typeof community.communityId !== "string" ||
+      community.communityId !== config.communityId ||
+      typeof community.name !== "string" ||
+      !community.name.trim()
+    )
+      throw new IdentityValidationError(
+        "This is not the live community. Open its canonical address.",
+      );
+    let posts: CommunityFeed;
+    if (community.posts !== undefined) {
+      if (!isValidFeedPosts(community.posts))
+        throw new IdentityValidationError(
           "This is not the live community. Open its canonical address.",
         );
-      if (boot()?.communityId !== config.communityId) {
-        invalidateDance();
-        setHistoryGeneration((value) => value + 1);
-      }
-      setBoot(config);
+      posts = {
+        schema: "pirate.community-feed/1",
+        communityId: config.communityId,
+        posts: community.posts,
+      };
+    } else {
+      const rawFeed = await get<CommunityFeed>("/api/feed");
+      if (
+        !rawFeed ||
+        typeof rawFeed !== "object" ||
+        rawFeed.schema !== "pirate.community-feed/1" ||
+        typeof rawFeed.communityId !== "string" ||
+        rawFeed.communityId !== config.communityId ||
+        !isValidFeedPosts(rawFeed.posts)
+      )
+        throw new IdentityValidationError(
+          "The published feed does not match this community.",
+        );
+      posts = {
+        schema: "pirate.community-feed/1",
+        communityId: config.communityId,
+        posts: rawFeed.posts,
+      };
+    }
+    if (gen !== bootGeneration) return;
+    const switched =
+      boot() !== null && boot()!.communityId !== config.communityId;
+    const stagedReady =
+      stagedCapabilities !== null &&
+      stagedCapabilities.gen === gen &&
+      stagedCapabilities.ready;
+    if (switched) {
+      clearScopedState({
+        clearPublic: false,
+        clearCapabilities: !stagedReady,
+      });
+    }
+    committedGen = gen;
+    setBoot(config);
+    setName(community.name);
+    setDescription(
+      typeof community.description === "string" ? community.description : "",
+    );
+    document.title = community.name;
+    setFeed(posts);
+    setError(false);
+    if (stagedReady) {
+      commitCapabilities(gen, stagedCapabilities!.caps, posts);
+    } else {
       membership.sync();
-      setName(community.name);
-      document.title = `${community.name} · Pirate`;
-      setCapabilities(caps);
-      setFeed(posts);
-      if (caps.publicVideo) setVideoFeedVersion((value) => value + 1);
-      if (!walletPage) syncActivity(posts, caps);
-      // Reward offers are optional. Study must never wait for them.
-      if (session() && caps.rewards && !walletPage) void loadRewardOffers();
-      else {
-        offersRequest++;
-        setRewardOffers(null);
+    }
+    if (!walletPage) {
+      const requested = activityRoute(new URL(location.href));
+      const capsNow = stagedReady ? stagedCapabilities!.caps : capabilities();
+      const capsReadyNow = stagedReady || capabilitiesReady();
+      if (requested.kind === "none" || (capsReadyNow && sessionReady())) {
+        syncActivity(posts, capsNow);
+        setOpening(false);
+      }
+    }
+  }
+  async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
+    const gen = ++bootGeneration;
+    stagedCapabilities = { gen, caps: null, ready: false };
+    setBootPending(true);
+    setPublicRefreshing(true);
+    setError(false);
+    setLoadError(null);
+    const sessionTask = refreshSession();
+    void refreshCapabilities(gen);
+    try {
+      await loadPublicCommunity(gen);
+      if (gen === bootGeneration && options.clearStatusOnSuccess) {
+        setStatus("");
+        setStatusError(false);
+      }
+    } catch (failure) {
+      if (gen === bootGeneration) {
+        if (failure instanceof IdentityValidationError) {
+          stagedCapabilities = null;
+          clearScopedState({ clearPublic: true, clearCapabilities: true });
+        }
+        setError(true);
+        setLoadError(
+          failure instanceof Error
+            ? failure.message
+            : "The community is temporarily unavailable. Please try again.",
+        );
+        setOpening(false);
       }
     } finally {
-      setBootPending(false);
+      if (gen === bootGeneration) setBootPending(false);
+      await sessionTask;
+      if (gen === bootGeneration) setPublicRefreshing(false);
     }
   }
   let offersRequest = 0;
@@ -498,11 +919,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   async function run(action: () => Promise<void>) {
     if (busy()) return;
     setBusy(true);
-    setError(false);
+    setStatusError(false);
     try {
       await action();
     } catch (failure) {
-      setError(true);
+      setStatusError(true);
       setStatus(
         failure instanceof Error
           ? failure.message
@@ -512,45 +933,76 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setBusy(false);
     }
   }
-  async function signInOnce(mega: Awaited<ReturnType<typeof moss>>) {
-    setStatus("Continue in MOSS to sign in.");
-    const account = await mega.connect();
-    if (!account?.address) throw new Error("MOSS sign-in was cancelled.");
+  async function signInOnce(
+    mega: Awaited<ReturnType<typeof moss>>,
+    attempt: number,
+  ) {
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    setSignInSheet("waiting");
+    const account = await awaitWhileSignInActive(attempt, mega.connect());
+    if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
-    const challenge = await post<{
-      id: string;
-      message: string;
-      kind?: "sign-in-v4";
-    }>("/api/auth/challenge", { address: account.address });
-    const signed = await mega.signMessage(challenge.message);
+    const challenge = await awaitWhileSignInActive(
+      attempt,
+      post<{
+        id: string;
+        message: string;
+        kind?: "sign-in-v4";
+      }>("/api/auth/challenge", { address: account.address }),
+    );
+    const signed = await awaitWhileSignInActive(
+      attempt,
+      mega.signMessage(challenge.message),
+    );
     if (signed.status !== "success" || !signed.signature)
-      throw new Error("The sign-in message was not signed.");
+      throw new Error("Couldn’t sign in. Try again.");
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    setSignInSheet("working");
     await post("/api/auth/verify", {
       id: challenge.id,
       signature: signed.signature,
     });
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     await refreshSession();
   }
   async function signIn() {
+    if (!boot() || capabilities()?.signIn !== true) {
+      setSignInError(null);
+      setSignInSheet("unavailable");
+      return;
+    }
+    const previousCancel = cancelSignInWait;
+    cancelSignInWait = null;
+    const attempt = ++signInAttempt;
+    previousCancel?.();
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
+    toast.clear();
+    setSignInError(null);
+    setSignInSheet("waiting");
     setSettling(true);
     membership.sync();
     try {
-      await settleSignIn();
+      await settleSignIn(attempt);
+    } catch (failure) {
+      if (failure instanceof SignInCancelledByUser || attempt !== signInAttempt)
+        return;
+      setSignInError("Couldn’t sign in. Try again.");
+      setSignInSheet("failed");
     } finally {
-      setSettling(false);
-      membership.sync();
+      if (attempt === signInAttempt) {
+        setSettling(false);
+        membership.sync();
       }
+    }
   }
-  async function settleSignIn() {
-    setStatus("Opening MOSS…");
-    const mega = await moss();
-    await signInOnce(mega);
+  async function settleSignIn(attempt: number) {
+    const mega = await awaitWhileSignInActive(attempt, moss());
+    await signInOnce(mega, attempt);
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -558,30 +1010,42 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
     if (current?.publicResults === "off") {
-      const cleared = await post(
-        "/api/learning/public-results/on",
-        {},
-        current.csrf,
-      ).then(
-        () => true,
-        () => false,
+      const cleared = await awaitWhileSignInActive(
+        attempt,
+        post("/api/learning/public-results/on", {}, current.csrf).then(
+          () => true,
+          () => false,
+        ),
       );
-      // Declining this second prompt leaves the first sign-in in place.
-      if (cleared) await signInOnce(mega).catch(() => undefined);
+      // Declining this second prompt leaves the first sign-in in place,
+      // whereas explicit cancellation unwinds without reopening "working".
+      if (cleared) {
+        try {
+          await signInOnce(mega, attempt);
+        } catch (error) {
+          if (
+            error instanceof SignInCancelledByUser ||
+            attempt !== signInAttempt
+          ) {
+            throw new SignInCancelledByUser();
+          }
+        }
+      }
     }
+    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    setSignInSheet("working");
     await refresh();
-    setStatus(session() ? "Signed in. Choose a song to study or sing." : "");
+    if (attempt !== signInAttempt) return;
+    setSignInSheet(null);
+    setSignInError(null);
+    if (session()) {
+      toast.success("Signed in. Choose a song to study or sing.");
+    }
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
-  void run(async () => {
-    try {
-      await refresh();
-    } finally {
-      setOpening(false);
-    }
-    setStatus("");
-  });
+  // Initial boot does not hold the user-action busy flag so startup never spins Post.
+  void refresh({ clearStatusOnSuccess: true });
   const profileIntegration = createCommunityProfileIntegration({
     communityId: () => boot()?.communityId ?? "",
     identity: () =>
@@ -593,6 +1057,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           }
         : null,
     ready: () => !walletPage && !!boot() && !settling(),
+    skipAnonymousOwnerRead: true,
   });
   const historySession = () => {
     const current = settling() ? null : session(),
@@ -632,6 +1097,26 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         }
       : null;
   });
+  const canPublishSong = () => {
+    const config = boot(),
+      caps = capabilities(),
+      current = settling() ? null : session();
+    return Boolean(
+      config &&
+        caps &&
+        caps.upload === true &&
+        caps.publication === true &&
+        current?.publisher === true,
+    );
+  };
+  const canOpenComposer = () =>
+    canPublishSong() ||
+    Boolean(
+      boot() &&
+        !settling() &&
+        session() &&
+        capabilities()?.publicVideo === true,
+    );
   let composerScope = "",
     composerGeneration = "";
   const composerContext = (): CommunityHostContext | null => {
@@ -640,7 +1125,12 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const accountId = profileIntegration.ownerAccountId();
     const caps = capabilities(),
       songs = feed();
-    if (!config || !current || !accountId || !caps || !songs) {
+    const allowed =
+      (Boolean(current?.publisher) &&
+        caps?.upload === true &&
+        caps?.publication === true) ||
+      caps?.publicVideo === true;
+    if (!config || !current || !accountId || !caps || !songs || !allowed) {
       composerScope = "";
       return null;
     }
@@ -673,30 +1163,178 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     };
   };
   const composerBootstrapFailed = () =>
-    !bootPending() && error() && (!boot() || !capabilities() || !feed());
-  // One application Solid owner. No route/renderer/getter constructs a scope.
-  const composerRuntime = createCommunityComposerScope({
-    current: composerContext,
-    loading: () =>
-      settling() ||
-      bootPending() ||
-      (!error() &&
-        session() !== null &&
-        Boolean(boot()) &&
-        profileIntegration.state().view.kind === "loading"),
-    refreshFeed: async () => {
-      const owner = composerRuntime.runtime();
-      if (!owner) return;
-      const posts = await get<CommunityFeed>("/api/feed");
-      if (!owner.active()) return;
-      if (
-        posts.schema !== "pirate.community-feed/1" ||
-        posts.communityId !== owner.owner.communityId
-      )
-        throw new Error("The published feed changed community.");
-      setFeed(posts);
-    },
+    !bootPending() && error() && (!boot() || !feed());
+  const composerUnavailable = (): ComposerUnavailableState | null => {
+    if (composerBootstrapFailed()) {
+      return {
+        tone: "retryable",
+        title: "Couldn’t load this community",
+        description:
+          loadError() ||
+          status() ||
+          "The community is temporarily unavailable. Please try again.",
+        actionLabel: "Try again",
+        actionDisabled: publicRefreshing() || bootPending(),
+        onAction: () => {
+          setLoadError(null);
+          setStatus("");
+          setStatusError(false);
+          void refresh({ clearStatusOnSuccess: true });
+        },
+      };
+    }
+    if (
+      !bootPending() &&
+      sessionReady() &&
+      capabilitiesReady() &&
+      boot() &&
+      !session()
+    ) {
+      return {
+        tone: "blocked",
+        title: "Sign in to post a song",
+        description: "Sign in to open the song composer.",
+        actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
+        actionDisabled: busy() || settling(),
+        onAction:
+          capabilities()?.signIn === true ? () => void run(signIn) : undefined,
+      };
+    }
+    if (
+      !bootPending() &&
+      sessionReady() &&
+      capabilitiesReady() &&
+      boot() &&
+      session() &&
+      !canOpenComposer()
+    ) {
+      return {
+        tone: "blocked",
+        title: "Publishing isn’t available",
+        description:
+          "Song publishing is currently unavailable in this community.",
+        actionLabel: "Try again",
+        actionDisabled: publicRefreshing() || bootPending(),
+        onAction: () => {
+          setStatus("");
+          void refresh({ clearStatusOnSuccess: true });
+        },
+      };
+    }
+    if (
+      !bootPending() &&
+      sessionReady() &&
+      capabilitiesReady() &&
+      boot() &&
+      session() &&
+      canOpenComposer()
+    ) {
+      const profileView = profileIntegration.state().view;
+      if (profileView.kind === "unavailable") {
+        return {
+          tone: "retryable",
+          title: "Couldn’t load your profile",
+          description:
+            "Your community profile is temporarily unavailable. Try again.",
+          actionLabel: "Try again",
+          actionDisabled: false,
+          onAction: () => {
+            void profileIntegration.controller()?.load();
+          },
+        };
+      }
+      if (profileView.kind === "anonymous") {
+        return {
+          tone: "blocked",
+          title: "Sign in required",
+          description: "Sign in again to open the song composer.",
+          actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
+          actionDisabled: busy() || settling(),
+          onAction:
+            capabilities()?.signIn === true
+              ? () => void run(signIn)
+              : undefined,
+        };
+      }
+    }
+    return null;
+  };
+  // One application Solid owner, lazily loaded when publishing is needed.
+  const appOwner = getOwner();
+  type ComposerFeatureModule = typeof import("./composer-feature.tsx");
+  const [composerModule, setComposerModule] =
+    createSignal<ComposerFeatureModule | null>(null);
+  const [composerScopeInstance, setComposerScopeInstance] = createSignal<
+    import("./composer-feature.tsx").CommunityComposerScope | null
+  >(null);
+  const [composerLoadFailed, setComposerLoadFailed] = createSignal(false);
+  let composerLoadStarted = false;
+  let composerDisposed = false;
+  onCleanup(() => {
+    composerDisposed = true;
   });
+  function ensureComposerLoaded() {
+    if (composerLoadStarted || composerDisposed) return;
+    composerLoadStarted = true;
+    setComposerLoadFailed(false);
+    void import("./composer-feature.tsx").then(
+      (mod) => {
+        if (composerDisposed || !appOwner) return;
+        const scope = runWithOwner(appOwner, () =>
+          mod.createCommunityComposerScope({
+            current: composerContext,
+            loading: () =>
+              settling() ||
+              bootPending() ||
+              (!error() && !sessionReady()) ||
+              (!error() && !capabilitiesReady()) ||
+              (!error() &&
+                session() !== null &&
+                Boolean(boot()) &&
+                profileIntegration.state().view.kind === "loading"),
+            refreshFeed: async () => {
+              const owner = scope.runtime();
+              if (!owner) return;
+              const posts = await get<CommunityFeed>("/api/feed");
+              if (!owner.active()) return;
+              if (
+                posts.schema !== "pirate.community-feed/1" ||
+                posts.communityId !== owner.owner.communityId ||
+                !isValidFeedPosts(posts.posts)
+              )
+                throw new Error("The published feed changed community.");
+              setFeed(posts);
+            },
+          }),
+        );
+        setComposerModule(() => mod);
+        setComposerScopeInstance(() => scope);
+      },
+      () => {
+        if (composerDisposed) return;
+        setComposerLoadFailed(true);
+      },
+    );
+  }
+  const composerReady = createMemo(() => {
+    const mod = composerModule(),
+      scope = composerScopeInstance();
+    return mod && scope ? { mod, scope } : null;
+  });
+  const composerRuntime = {
+    invalidate: () => composerScopeInstance()?.invalidate(),
+    viewClosed: () => composerScopeInstance()?.viewClosed(),
+    count: () => composerScopeInstance()?.count() ?? 0,
+  };
+  createEffect(
+    () =>
+      view() === "publish" ||
+      Boolean(session()?.publisher) ||
+      Boolean(capabilities()?.publicVideo),
+    (needed) => {
+      if (needed) ensureComposerLoaded();
+    },
+  );
   const [memberState, setMemberState] = createSignal<MembershipState>({
     ownerKey: null, join: null, name: null, joining: false, naming: false,
     nameOpen: false, joinUncertain: false, nameUncertain: false, error: null,
@@ -704,7 +1342,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   let joinIntent = 0;
   let joinReturnFocus: HTMLElement | undefined;
   let memberClosing = false;
-  const membershipSupported = () => capabilities() !== null && capabilities()?.membership !== false;
+  const membershipSupported = () =>
+    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -854,10 +1493,11 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     profileIntegration.controller()?.clear();
     savedKaraokeHistory.clear();
     try {
+      toast.clear();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
       actionOwner.clear();
-      setStatus("Signed out.");
+      toast.info("Signed out.");
     } finally {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
@@ -877,6 +1517,45 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
   });
+  const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
+  createEffect(
+    () => memberView().nameOpen,
+    (open) => {
+      if (open) setChooseHandleLoaded(true);
+    },
+  );
+  const accountHandle = () => {
+    const current = session();
+    if (!current || settling()) return undefined;
+    const nameView = memberView().name;
+    const claimed =
+      nameView?.state === "consumed"
+        ? safeAccountHandle(nameView.claim.name)
+        : undefined;
+    if (claimed) return claimed;
+    const profileState = profileIntegration.state().view;
+    if (
+      profileState.kind === "ready" &&
+      profileState.owner.communityId === boot()?.communityId &&
+      profileState.owner.profile.authorId === current.authorId
+    ) {
+      return safeAccountHandle(profileState.owner.profile.displayName);
+    }
+    return undefined;
+  };
+  const accountAvatarSrc = () => {
+    const current = session();
+    if (!current || settling()) return undefined;
+    const profileState = profileIntegration.state().view;
+    if (
+      profileState.kind === "ready" &&
+      profileState.owner.communityId === boot()?.communityId &&
+      profileState.owner.profile.authorId === current.authorId
+    ) {
+      return profileState.owner.profile.avatarRef ?? undefined;
+    }
+    return undefined;
+  };
   return (
     <CommunityAppShell
       name={name()}
@@ -885,46 +1564,92 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={view()}
       walletPage={walletPage}
-      rewards={capabilities()?.rewards === true}
+      rewards={Boolean(boot() && capabilities()?.rewards === true)}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
       ready={!!boot()}
       busy={busy() || settling()}
-      canSignIn={capabilities()?.signIn === true}
-      accountSeed={session()?.mossAddress}
-      composing={
-        view() === "publish" &&
-        !!session() &&
-        (session()?.publisher === true || capabilities()?.publicVideo === true)
-      }
+      canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+      accountHandle={accountHandle()}
+      accountAvatarSrc={accountAvatarSrc()}
+      composing={view() === "publish" && canOpenComposer()}
       onSignIn={() => void run(signIn)}
     >
-      <Show when={membershipSupported()}><ChooseHandle
-        communityName={name()}
-        state={memberView()}
-        returnFocus={() => joinReturnFocus?.isConnected ? joinReturnFocus :
-          document.querySelector<HTMLElement>("[data-community-name-entry]") ?? undefined}
-        onClose={closeMemberRoute}
-        onPrepare={(label) => { void membership.prepareName(label); }}
-        onConsent={() => { void membership.consent(); }}
-        onCheck={() => { void membership.checkName(); }}
-        onReconcile={() => { void membership.reconcile(); }}
-      /></Show>
-      <Show when={walletPage && session() && !settling()}>
-        <Show
-          when={location.pathname === "/operator/rewards"}
-          fallback={
-            <LiveRewardWallet
-              csrf={session()!.csrf}
-              onExit={() => location.assign("/")}
-            />
-          }
+      <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
+        <DeferredFeatureBoundary
+          feature="Name picker"
+          loadingFallback={null}
+          exitLabel="Close"
+          onExit={() => {
+            setChooseHandleLoaded(false);
+            closeMemberRoute();
+          }}
+          class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
         >
-          <LiveRewardOperator
-            csrf={session()!.csrf}
-            onExit={() => location.assign("/wallet")}
+          <LazyChooseHandle
+            communityName={name()}
+            state={memberView()}
+            returnFocus={() =>
+              joinReturnFocus?.isConnected
+                ? joinReturnFocus
+                : document.querySelector<HTMLElement>(
+                    "[data-community-name-entry]",
+                  ) ?? undefined
+            }
+            onClose={closeMemberRoute}
+            onPrepare={(label) => {
+              void membership.prepareName(label);
+            }}
+            onConsent={() => {
+              void membership.consent();
+            }}
+            onCheck={() => {
+              void membership.checkName();
+            }}
+            onReconcile={() => {
+              void membership.reconcile();
+            }}
           />
-        </Show>
+        </DeferredFeatureBoundary>
+      </Show>
+      <Show when={walletPage && session() && !settling()}>
+        <DeferredFeatureBoundary
+          feature={
+            location.pathname === "/operator/rewards"
+              ? "Reward controls"
+              : "Wallet"
+          }
+          asMain
+          loadingFallback={
+            <main class="live-main">
+              <p role="status">Loading wallet…</p>
+            </main>
+          }
+          exitLabel={
+            location.pathname === "/operator/rewards"
+              ? "Back to wallet"
+              : "Back to community"
+          }
+          exitHref={
+            location.pathname === "/operator/rewards" ? "/wallet" : "/"
+          }
+          class="live-main"
+        >
+          <Show
+            when={location.pathname === "/operator/rewards"}
+            fallback={
+              <LazyRewardWallet
+                csrf={session()!.csrf}
+                onExit={() => location.assign("/")}
+              />
+            }
+          >
+            <LazyRewardOperator
+              csrf={session()!.csrf}
+              onExit={() => location.assign("/wallet")}
+            />
+          </Show>
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={walletPage && (!session() || settling())}>
         <main class="live-main">
@@ -932,93 +1657,152 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           <p role="status">{status()}</p>
         </main>
       </Show>
-      <DancePageMount
-        communityId={boot()?.communityId ?? ""}
-        route={dancing()}
-        session={danceSession}
-        capability={selectedDanceCapability(capabilities(), boot()?.communityId ?? "")}
-        loading={!boot() || !capabilities()}
-        onCreateDance={capabilities()?.publicVideo ? openNewDanceComposer : undefined}
-        onOpenQueue={() => openDance({ kind: "queue" })}
-        onBack={closeDance}
-        onSignIn={() => void run(signIn)}
-        onReview={review => openDance({ kind: "review", reviewId: review.reviewId })}
-        onManage={reviewId => openDance({ kind: "review", reviewId })}
-        onAccessLost={danceAccessLost}
-      />
-      <LearningPageMount
-        communityId={boot()?.communityId ?? ""}
-        route={learningRoute()}
-        account={learningAccount()}
-        csrf={session()?.csrf ?? ""}
-        wallet={mossWallet}
-        serviceMode={capabilities()?.learningServiceMode}
-        studyRuntime={capabilities()?.studyRuntime}
-        signInPermission={learningPermission()}
-        actions={actionOwner}
-        historyGeneration={historyGeneration()}
-        onKaraokeHistory={(ticket, generation) => {
-          if (generation !== historyGeneration()) return;
-          if (ticket) savedKaraokeHistory.remember(ticket, generation);
-          else savedKaraokeHistory.clear();
-        }}
-        onExit={closeStudy}
-        onConnect={() => void run(signIn)}
-        onLessonOpened={(lessonId) => {
-          const current = studying();
-          if (!current) return;
-          savedKaraokeHistory.clear();
-          savedStudyHistory.remember(lessonId, current.postId);
-          if (studyLesson() === lessonId) return;
-          const url = activityUrl(
-            new URL(location.href),
-            "study",
-            current.postId,
-          );
-          url.searchParams.set("lesson", lessonId);
-          if (activityRoute(url).kind !== "study") return;
-          history.replaceState(null, "", url);
-          lastLocation = location.href;
-          setStudyLesson(lessonId);
-        }}
-      />
+      <Show when={dancing().kind !== "none"}>
+        <DeferredFeatureBoundary
+          feature="Dance"
+          asMain
+          loadingLabel="Loading Dance…"
+          exitLabel="Back to community"
+          onExit={closeDance}
+        >
+          <LazyDancePageMount
+            communityId={boot()?.communityId ?? ""}
+            route={dancing()}
+            session={danceSession}
+            capability={selectedDanceCapability(
+              capabilities(),
+              boot()?.communityId ?? "",
+            )}
+            loading={!boot() || !capabilitiesReady()}
+            onCreateDance={
+              capabilities()?.publicVideo ? openNewDanceComposer : undefined
+            }
+            onOpenQueue={() => openDance({ kind: "queue" })}
+            onBack={closeDance}
+            onSignIn={() => void run(signIn)}
+            onReview={(review) =>
+              openDance({ kind: "review", reviewId: review.reviewId })
+            }
+            onManage={(reviewId) => openDance({ kind: "review", reviewId })}
+            onAccessLost={danceAccessLost}
+          />
+        </DeferredFeatureBoundary>
+      </Show>
+      <Show when={learningRoute()}>
+        <DeferredFeatureBoundary
+          feature={learningRoute()?.kind === "sing" ? "Karaoke" : "Study"}
+          asMain
+          exitLabel="Back to community"
+          onExit={closeStudy}
+          class="live-study-overlay flex items-center justify-center px-5 py-8"
+          loadingFallback={
+            <div class="live-study-overlay">
+              <Show
+                when={learningRoute()?.kind === "sing"}
+                fallback={
+                  <StudyRouteLoadingState
+                    label="Loading Study"
+                    onExit={closeStudy}
+                  />
+                }
+              >
+                <KaraokeRouteLoadingState
+                  label="Loading karaoke"
+                  onExit={closeStudy}
+                />
+              </Show>
+            </div>
+          }
+        >
+          <LazyLearningPageMount
+            communityId={boot()?.communityId ?? ""}
+            route={learningRoute()}
+            account={learningAccount()}
+            csrf={session()?.csrf ?? ""}
+            wallet={mossWallet}
+            serviceMode={capabilities()?.learningServiceMode}
+            studyRuntime={capabilities()?.studyRuntime}
+            signInPermission={learningPermission()}
+            actions={actionOwner}
+            historyGeneration={historyGeneration()}
+            onKaraokeHistory={(ticket, generation) => {
+              if (generation !== historyGeneration()) return;
+              if (ticket) savedKaraokeHistory.remember(ticket, generation);
+              else savedKaraokeHistory.clear();
+            }}
+            onExit={closeStudy}
+            onConnect={() => void run(signIn)}
+            onLessonOpened={(lessonId) => {
+              const current = studying();
+              if (!current) return;
+              savedKaraokeHistory.clear();
+              savedStudyHistory.remember(lessonId, current.postId);
+              if (studyLesson() === lessonId) return;
+              const url = activityUrl(
+                new URL(location.href),
+                "study",
+                current.postId,
+              );
+              url.searchParams.set("lesson", lessonId);
+              if (activityRoute(url).kind !== "study") return;
+              history.replaceState(null, "", url);
+              lastLocation = location.href;
+              setStudyLesson(lessonId);
+            }}
+          />
+        </DeferredFeatureBoundary>
+      </Show>
       <Show when={opening() && !studying() && !singing()}>
         <div class="live-study-overlay">
           <Show
             when={initialPractice.kind === "sing"}
-            fallback={<StudyLoading onExit={closeStudy} />}
+            fallback={
+              <StudyRouteLoadingState
+                label="Loading Study"
+                onExit={closeStudy}
+              />
+            }
           >
-            <KaraokeRouteLoadingState label="Loading karaoke" onExit={closeStudy} />
+            <KaraokeRouteLoadingState
+              label="Loading karaoke"
+              onExit={closeStudy}
+            />
           </Show>
         </div>
       </Show>
       <Show when={!walletPage && !practiceOpen()}>
-        <Show
-          when={
-            status() && !(view() === "publish" && composerBootstrapFailed())
-          }
-        >
+        <Show when={status()}>
           <p
-            class={`live-status${error() ? " live-error" : ""}`}
+            class={`live-status${statusError() ? " live-error" : ""}`}
             role="status"
             aria-live="polite"
           >
             {status()}
           </p>
         </Show>
-        <Show when={error() && feed()}>
-          <Button
-            variant="outline"
-            disabled={busy()}
-            onClick={() =>
-              void run(async () => {
-                await refresh();
-                setStatus("");
-              })
-            }
+        <Show
+          when={
+            loadError() &&
+            !(view() === "home" && !feed() && !bootPending()) &&
+            !(view() === "publish" && composerBootstrapFailed())
+          }
+        >
+          <p
+            class="live-status live-error"
+            role="status"
+            aria-live="polite"
           >
-            Try again
-          </Button>
+            {loadError()}
+          </p>
+          <Show when={feed()}>
+            <Button
+              variant="outline"
+              disabled={publicRefreshing() || busy()}
+              onClick={() => void refresh({ clearStatusOnSuccess: true })}
+            >
+              Try again
+            </Button>
+          </Show>
         </Show>
         <Show when={routeNotice()}>
           <p role="status" class="px-5 py-3 text-sm">
@@ -1042,9 +1826,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           }
           signIn={profileSignIn}
           logout={profileLogout}
-          canSignIn={capabilities()?.signIn === true}
+          canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
           canSignOut={!!session() && !settling()}
-          walletAvailable={capabilities()?.rewards === true}
+          walletAvailable={Boolean(boot() && capabilities()?.rewards === true)}
           canChooseName={shellMembership()?.canChooseName === true}
           chooseName={() => shellMembership()?.chooseName()}
           learningPolicy={capabilities()?.learningPolicy}
@@ -1070,16 +1854,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               view={view()}
               hash={fragment()}
               name={name()}
+              description={description()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
+              accountHandle={accountHandle()}
+              accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
               busy={busy()}
               error={error()}
-              study={capabilities()?.study === true}
-              publisher={session()?.publisher === true}
-              canSignIn={capabilities()?.signIn === true}
-              rewards={capabilities()?.rewards === true}
+              feedErrorMessage={loadError()}
+              study={Boolean(boot() && capabilities()?.study === true)}
+              karaoke={Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false)}
+              publisher={canPublishSong()}
+              canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+              rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
               integrations={{
                 ...props.integrations,
@@ -1098,19 +1887,21 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 props.integrations?.publicFeed === undefined
                   ? {
                       publicFeed: () => (
-                        <PublicVideoFeedSection
-                          refreshKey={videoFeedVersion()}
-                        />
+                        <DeferredFeatureBoundary
+                          feature="Community videos"
+                          loadingFallback={null}
+                        >
+                          <LazyPublicVideoFeedSection
+                            refreshKey={videoFeedVersion()}
+                          />
+                        </DeferredFeatureBoundary>
                       ),
                     }
                   : {}),
               }}
               context={featureContext}
-              onNavigate={(href) =>
-                location.assign(
-                  fragmentNavigationHref(href, new URL(location.href)),
-                )
-              }
+              onBack={backToCommunity}
+              onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
               onSignIn={() => void run(signIn)}
               onSignOut={() =>
@@ -1121,14 +1912,17 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   joinIntent++; membership.clear();
                   invalidateDance();
                   composerRuntime.invalidate();
+                  offersRequest++;
+                  setRewardOffers(null);
                   savedKaraokeHistory.clear();
+                  toast.clear();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
-                  setStatus("Signed out.");
+                  toast.info("Signed out.");
                 })
               }
-              onRefresh={() => void run(refresh)}
+              onRefresh={() => void refresh({ clearStatusOnSuccess: true })}
               onDownload={
                 learningActions()
                   ? () =>
@@ -1142,49 +1936,105 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                   : undefined
               }
               pendingSongs={() => (
-                <CommunityPendingSongs
-                  scope={composerRuntime}
-                  onOpenStatus={() => location.assign("/#/publish")}
-                />
+                <Show when={composerReady()}>
+                  {(ready) => {
+                    const Pending = ready().mod.CommunityPendingSongs;
+                    return (
+                      <Pending
+                        scope={ready().scope}
+                        onOpenStatus={() => navigateInApp("/#/publish")}
+                      />
+                    );
+                  }}
+                </Show>
               )}
               pendingSongCount={composerRuntime.count()}
               composer={() => (
-                <CommunityComposerHost
-                  open={view() === "publish"}
-                  scope={composerRuntime}
-                  unavailable={() =>
-                    composerBootstrapFailed()
-                      ? {
-                          message:
-                            status() ||
-                            "The community is temporarily unavailable. Please try again.",
-                          retrying: busy(),
-                          onRetry: () =>
-                            void run(async () => {
-                              setStatus("");
-                              await refresh();
-                            }),
-                        }
-                      : null
+                <Show
+                  when={composerReady()}
+                  fallback={
+                    <Show
+                      when={composerUnavailable()}
+                      fallback={
+                        <Show
+                          when={composerLoadFailed()}
+                          fallback={
+                            <div class="px-5 py-8" role="status">
+                              <p class="text-sm text-muted-foreground">
+                                Loading composer…
+                              </p>
+                            </div>
+                          }
+                        >
+                          <DeferredFeatureError
+                            feature="Song composer"
+                            exitLabel="Back to community"
+                            onExit={() => navigateInApp("/#/")}
+                          />
+                        </Show>
+                      }
+                    >
+                      {(failure) => (
+                        <div class="mx-auto max-w-xl px-5 py-8">
+                          <ErrorState
+                            error
+                            headingLevel="h1"
+                            tone={failure().tone}
+                            title={failure().title}
+                            description={failure().description}
+                            primaryAction={
+                              failure().actionLabel && failure().onAction
+                                ? {
+                                    label: failure().actionLabel!,
+                                    onClick: failure().onAction,
+                                    disabled: failure().actionDisabled,
+                                  }
+                                : undefined
+                            }
+                          />
+                        </div>
+                      )}
+                    </Show>
                   }
-                  videoEnabled={capabilities()?.publicVideo === true}
-                  initialVideo={composerInitialVideo()}
-                  onMediaPosted={() => {
-                    setComposerInitialVideo(undefined);
-                    setVideoFeedVersion((value) => value + 1);
+                >
+                  {(ready) => {
+                    const Host = ready().mod.CommunityComposerHost;
+                    return (
+                      <Host
+                        open={view() === "publish"}
+                        scope={ready().scope}
+                        unavailable={composerUnavailable}
+                        videoEnabled={capabilities()?.publicVideo === true}
+                        initialVideo={composerInitialVideo()}
+                        onMediaPosted={() => {
+                          setComposerInitialVideo(undefined);
+                          setVideoFeedVersion((value) => value + 1);
+                        }}
+                        onOpenChange={(open) => {
+                          if (!open) {
+                            setComposerInitialVideo(undefined);
+                            navigateInApp("/#/");
+                          }
+                        }}
+                      />
+                    );
                   }}
-                  onOpenChange={(open) => {
-                    if (!open) {
-                      setComposerInitialVideo(undefined);
-                      location.assign("/#/");
-                    }
-                  }}
-                />
+                </Show>
               )}
             />
           )}
         </MountedCommunityProfiles>
       </Show>
+      <SignInSheet
+        open={signInSheet() !== null}
+        state={signInSheet() ?? "choose"}
+        errorMessage={signInError()}
+        onContinue={() => void run(signIn)}
+        onCancel={cancelSignIn}
+        onOpenChange={(open) => {
+          if (!open) cancelSignIn();
+        }}
+      />
     </CommunityAppShell>
   );
 }

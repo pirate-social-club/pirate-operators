@@ -5,6 +5,8 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
+import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
+export type { SongUploadProgress };
 import {
   CATALOG_RELEASE_POLICY,
   requiresDeclaredRating,
@@ -120,16 +122,19 @@ export class CommunitySongController {
   private readonly store: ScopedStorage<CommunitySongDraft>;
   private readonly http: CommunityHttp;
   private readonly changed: (record: CommunitySongDraft | null) => void;
+  private readonly progress: (progress: SongUploadProgress | null) => void;
   constructor(ports: {
     owner: CommunityOwner;
     store: ScopedStorage<CommunitySongDraft>;
     http: CommunityHttp;
     onChange?: (record: CommunitySongDraft | null) => void;
+    onProgress?: (progress: SongUploadProgress | null) => void;
   }) {
     this.owner = ports.owner;
     this.store = ports.store;
     this.http = ports.http;
     this.changed = ports.onChange ?? (() => {});
+    this.progress = ports.onProgress ?? (() => {});
   }
   get current() {
     return this.record;
@@ -140,6 +145,7 @@ export class CommunitySongController {
   pause() {
     this.generation++;
     this.uploadAbort?.abort();
+    this.progress(null);
   }
   private assertActive() {
     this.owner.assert();
@@ -329,9 +335,19 @@ export class CommunitySongController {
       return this.record;
     });
   }
+  private reportUploadProgress(draft: CommunitySongDraft) {
+    if (!this.owner.active() || this.operationGeneration !== this.generation)
+      return;
+    const completedFiles =
+      (draft.master ? 1 : 0) +
+      (draft.stems.instrumental ? 1 : 0) +
+      (draft.stems.vocals ? 1 : 0);
+    this.progress({ completedFiles, totalFiles: 3 });
+  }
   private async prepareSaved() {
     let draft = this.require();
-    if (!draft.submissionId)
+    if (!draft.submissionId) {
+      this.reportUploadProgress(draft);
       await this.command(
         "reserve",
         () =>
@@ -349,8 +365,10 @@ export class CommunitySongController {
           };
         },
       );
+    }
     await this.recoverUploads();
     draft = this.require();
+    this.reportUploadProgress(draft);
     if (!draft.master) {
       this.uploadAbort = new AbortController();
       try {
@@ -375,6 +393,7 @@ export class CommunitySongController {
       } finally {
         this.uploadAbort = undefined;
       }
+      this.reportUploadProgress(this.require());
     }
     for (const slot of ["instrumental", "vocals"] as const) {
       draft = this.require();
@@ -432,39 +451,47 @@ export class CommunitySongController {
       } finally {
         this.uploadAbort = undefined;
       }
+      this.reportUploadProgress(this.require());
     }
+    this.reportUploadProgress(this.require());
   }
   prepare(input?: SongReleaseInput) {
     return this.exclusive(async () => {
-      if (!this.record) {
-        if (!input) throw new Error("Choose the recording and stems first.");
-        const captured = await this.capture(input);
-        this.assertActive();
-        await this.save({
-          version: "pirate.community-song-draft/1",
-          accountId: this.owner.accountId,
-          communityId: this.owner.communityId,
-          authorId: this.owner.authorId,
-          requestId: crypto.randomUUID(),
-          ...captured,
-          master: false,
-          stems: { instrumental: false, vocals: false },
-          pending: null,
-        });
-      } else if (input) {
-        const next = await this.capture(input, this.record.body.rating);
-        if (
-          next.bodyDigest !== this.record.bodyDigest ||
-          next.hashes.instrumental !== this.record.hashes.instrumental ||
-          next.hashes.vocals !== this.record.hashes.vocals
-        )
-          throw new Error(
-            "Finish the saved release before choosing another recording or policy.",
-          );
+      if (this.record) this.reportUploadProgress(this.record);
+      else this.progress({ completedFiles: 0, totalFiles: 3 });
+      try {
+        if (!this.record) {
+          if (!input) throw new Error("Choose the recording and stems first.");
+          const captured = await this.capture(input);
+          this.assertActive();
+          await this.save({
+            version: "pirate.community-song-draft/1",
+            accountId: this.owner.accountId,
+            communityId: this.owner.communityId,
+            authorId: this.owner.authorId,
+            requestId: crypto.randomUUID(),
+            ...captured,
+            master: false,
+            stems: { instrumental: false, vocals: false },
+            pending: null,
+          });
+        } else if (input) {
+          const next = await this.capture(input, this.record.body.rating);
+          if (
+            next.bodyDigest !== this.record.bodyDigest ||
+            next.hashes.instrumental !== this.record.hashes.instrumental ||
+            next.hashes.vocals !== this.record.hashes.vocals
+          )
+            throw new Error(
+              "Finish the saved release before choosing another recording or policy.",
+            );
+        }
+        if (this.require().jobId) return this.require();
+        await this.prepareSaved();
+        return this.require();
+      } finally {
+        this.progress(null);
       }
-      if (this.require().jobId) return this.require();
-      await this.prepareSaved();
-      return this.require();
     });
   }
   publish() {

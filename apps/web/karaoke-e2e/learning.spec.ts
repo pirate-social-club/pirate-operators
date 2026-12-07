@@ -86,7 +86,7 @@ async function openPublishedKaraoke(page: Page) {
   expect(postId).toMatch(/^0x[0-9a-f]{64}$/i);
   if (new URL(page.url()).hash !== `#song-${postId}`) {
     if (new URL(page.url()).hash && new URL(page.url()).hash !== "#/")
-      await page.getByRole("link", { name: "Home", exact: true }).click();
+      await page.getByRole("link", { name: "For You", exact: true }).click();
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
     const feed = await (await page.request.get("/api/feed")).json();
@@ -118,7 +118,10 @@ async function openLearningSettings(page: Page) {
   const document = await documentOwner(page);
   const rawSearch = await rawFragmentContext(page);
   expect(new URL(page.url()).search).toBe(rawSearch);
-  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  if ((page.viewportSize()?.width ?? 1280) < 768)
+    await page.getByRole("button", { name: "Profile", exact: true }).first().click();
+  else
+    await page.getByRole("link", { name: "Profile", exact: true }).click();
   expect(new URL(page.url()).search).toBe(rawSearch);
   expect(await documentOwner(page)).toBe(document);
   expect(new URL(page.url()).search).toMatch(/[?&]filter=a%20b(?:&|$)/);

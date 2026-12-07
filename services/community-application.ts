@@ -98,6 +98,7 @@ import {
   publicSongResource,
   type PublicReadPorts,
 } from "./community-public.ts";
+import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -340,24 +341,86 @@ function dependencies(
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
   // Each deployment version selects its own closed authenticated reader.
-  const readHistory=async():Promise<CommunityConfig[]>=>{
+  interface HistoryRead {
+    history: CommunityConfig[];
+    web2Registration?: {
+      profile: ReturnType<typeof parseWeb2ProfileDocument>;
+      through: bigint;
+      evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
+    };
+  }
+  const readHistorySnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
-      const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
-        policy={now: () => BigInt(Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds)};
-      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,cache:configurationBytes,origin:deployment.origin})
-        : await readWeb2Community(client,profile,policy,transport,configurationBytes);
+      const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
+        policy = {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+        };
+      const read = privatePractice
+        ? await readAndCacheWeb2Configuration({
+            db: env.DB,
+            client,
+            profile,
+            policy,
+            transport,
+            cache: configurationBytes,
+            origin: deployment.origin,
+          })
+        : await readWeb2Community(client, profile, policy, transport, configurationBytes);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
-      return [...read.history];
+      return {
+        history: [...read.history],
+        web2Registration: {
+          profile,
+          through: read.blockNumber,
+          evidence: read.configurationEvidence,
+        },
+      };
     }
-    const directory = {...deployment.directoryProfile, deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock)};
-    return readConfigurationHistory(client,directory,transport,directoryHistoryCache(env.DB,client,directory));
+    const directory = {
+      ...deployment.directoryProfile,
+      deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+    };
+    return {
+      history: await readConfigurationHistory(
+        client,
+        directory,
+        transport,
+        directoryHistoryCache(env.DB, client, directory),
+      ),
+    };
   };
-  let history:Promise<CommunityConfig[]>|undefined;
-  const configurationHistory=()=>history??=timing.measure("configuration",readHistory),
-    ordinaryPublicReads={
+  const readHistory = async (): Promise<CommunityConfig[]> =>
+    (await readHistorySnapshot()).history;
+  let historySnapshot: Promise<HistoryRead> | undefined;
+  const loadHistorySnapshot = () =>
+    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+  const configurationHistory = async (): Promise<CommunityConfig[]> =>
+    (await loadHistorySnapshot()).history;
+  let registrationBlockPromise: Promise<bigint | undefined> | undefined;
+  const registrationBlock = () =>
+    (registrationBlockPromise ??= timing.measure("registration_block", async () => {
+      const snapshot = await loadHistorySnapshot();
+      if (isWeb2Deployment(deployment)) {
+        insist(snapshot.web2Registration, "community_authority_unavailable", 503);
+        return authenticatedRegistrationBlock({
+          client,
+          profile: snapshot.web2Registration.profile,
+          through: snapshot.web2Registration.through,
+          currentEvidence: snapshot.web2Registration.evidence,
+        });
+      }
+      const directory = {
+        ...deployment.directoryProfile,
+        deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+      };
+      return authenticatedRegistrationBlock({ client, profile: directory });
+    }));
+  const ordinaryPublicReads = {
       client,
       transport,
       profile: publicPostsProfile(deployment),
+      registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
       manifestAvailable: async (hash: import("viem").Hex) => !!(await publicResultManifest(hash)),
@@ -515,6 +578,44 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
+const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";
+const HASHED_STATIC_ASSET_PATH =
+  /^\/app\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+
+/**
+ * Apply application security headers to static asset responses while limiting
+ * immutable caching strictly to successful, non-HTML, inventoried content-hashed
+ * assets explicitly marked immutable by the asset store.
+ */
+export function applyStaticAssetHeaders(
+  asset: Response,
+  pathname: string,
+  security: Headers | HeadersInit,
+): Response {
+  const assetHeaders = new Headers(asset.headers);
+  const securityHeaders = new Headers(security);
+  const upstreamCacheControl = asset.headers.get("cache-control");
+  const contentType = (asset.headers.get("content-type") ?? "").toLowerCase();
+  for (const [name, value] of securityHeaders) {
+    if (name.toLowerCase() === "cache-control") continue;
+    assetHeaders.set(name, value);
+  }
+  const allowImmutable =
+    asset.status === 200 &&
+    upstreamCacheControl === IMMUTABLE_STATIC_CACHE &&
+    HASHED_STATIC_ASSET_PATH.test(pathname) &&
+    !contentType.includes("text/html");
+  assetHeaders.set(
+    "cache-control",
+    allowImmutable ? IMMUTABLE_STATIC_CACHE : "no-store",
+  );
+  return new Response(asset.body, {
+    status: asset.status,
+    statusText: asset.statusText,
+    headers: assetHeaders,
+  });
+}
+
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 export async function web2PublishingActivationEnvironment(
   env: CommunityEnv,
@@ -888,14 +989,8 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request),
-        assetHeaders = new Headers(asset.headers);
-      for (const [name, value] of security) assetHeaders.set(name, value);
-      return new Response(asset.body, {
-        status: asset.status,
-        statusText: asset.statusText,
-        headers: assetHeaders,
-      });
+      const asset = await env.ASSETS.fetch(request);
+      return applyStaticAssetHeaders(asset, url.pathname, security);
     }
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
@@ -1598,14 +1693,8 @@ async function communityFetchBusiness(
       "method_not_allowed",
       405,
     );
-    const asset = await env.ASSETS.fetch(request),
-      assetHeaders = new Headers(asset.headers);
-    for (const [name, value] of security) assetHeaders.set(name, value);
-    return new Response(asset.body, {
-      status: asset.status,
-      statusText: asset.statusText,
-      headers: assetHeaders,
-    });
+    const asset = await env.ASSETS.fetch(request);
+    return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
     return reply(
       {
@@ -1629,7 +1718,7 @@ export async function communityScheduled(
     const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -1670,7 +1759,7 @@ export async function communityScheduled(
     failures.push(error);
   }
   try {
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
   } catch (error) {
     failures.push(error);
   }
@@ -1775,38 +1864,43 @@ export async function communityQueue(
 ) {
   const deployment=provided?.deployment??deploymentProfile(env);
   const ports = provided ?? dependencies(env);
-  let config = await (isWeb2Deployment(deployment) ? freshAuthority(ports,deployment)() : ports.configuration());
-  insist(
-    config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin,
-    "community_configuration_changed",
-    503,
-  );
+  const web2 = isWeb2Deployment(deployment);
+  let config: CommunityConfig | undefined;
+  if (!web2) {
+    config = await ports.configuration();
+    insist(
+      config.communityId === deployment.directoryProfile.communityId &&
+        config.app.origin === deployment.origin,
+      "community_configuration_changed",
+      503,
+    );
+  }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
   for (const message of batch.messages) {
     try {
       const job = message.body;
-      if (isWeb2Deployment(deployment)) {
+      if (web2) {
         config = await freshAuthority(ports,deployment)();
         insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
           config.app.origin === deployment.origin, "community_configuration_changed", 503);
         publication = undefined;
       }
+      const activeConfig = config!;
       if (job.kind === "community-media/1") {
         const web2PrivateDance =
-          isWeb2Deployment(deployment) &&
+          web2 &&
           !!communityPrivatePractice(env, deployment)?.activities.dance &&
           (!!provided?.privateDance || !!env.DANCE_PRIVATE_V2_INPUTS);
         insist(
-          !isWeb2Deployment(deployment) ||
+          !web2 ||
             !!env.DANCE_PRODUCTION_INPUTS ||
             !!provided?.privateDance ||
             web2PrivateDance,
           "feature_unavailable",
           503,
         );
-        privateDance ??= await ports.privateDance?.(config);
+        privateDance ??= await ports.privateDance?.(activeConfig);
         if (web2PrivateDance && !env.DANCE_PRODUCTION_INPUTS) {
           const activePractice = communityPrivatePractice(env, deployment);
           insist(
@@ -1819,16 +1913,16 @@ export async function communityQueue(
           );
         }
         insist(
-          privateDance && privateDance.communityId === config.communityId,
+          privateDance && privateDance.communityId === activeConfig.communityId,
           "media_processor_unavailable",
           503,
         );
         await privateDance.process(job);
       } else {
         publication ??=
-          ports.releaseRuntime?.(config) ??
-          firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
-        await runCommunityJob(publication, env.JOBS, job.jobId);
+          ports.releaseRuntime?.(activeConfig) ??
+          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
+        await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
     } catch {

@@ -174,7 +174,10 @@ export async function runDancePrivateNormalEntryBrowserCase(
         mirrors: [],
       });
     if (url.pathname === "/api/public/community")
-      return json({ name: "Normal private fixture" });
+      return json({
+        communityId: scope.communityId,
+        name: "Normal private fixture",
+      });
     if (url.pathname === "/api/capabilities")
       return json(
         capability(
