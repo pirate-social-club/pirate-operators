@@ -278,8 +278,11 @@ export async function web2NativeUpgrade(
       nativeCanonical(JSON.parse(release.graph.directoryRuntimeBinding)) ===
         nativeCanonical(draft.deployment) &&
       body.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" &&
-      regOp?.state === "consumed" &&
-      regOp.transactionHash === body.enrollment.transactionHash &&
+      (regOp !== undefined
+        ? regOp.state === "consumed" &&
+          regOp.transactionHash === body.enrollment.transactionHash
+        : origBody.enrollment.schema ===
+          "pirate.linux-web2-installation-authorization/1") &&
       (origBody.enrollment.schema !==
         "pirate.linux-web2-enrollment-evidence/1" ||
         (body.enrollment.transactionHash ===

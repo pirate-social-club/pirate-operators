@@ -99,7 +99,7 @@ import { checkRegisteredInstallApproval } from "./web2-installation-reselection.
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import { needsRegistrationWitness } from "./web2-plan-signing.ts";
 import {
-  authenticateWeb2Enrollment,
+  authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   type Web2ChainAuthority,
   type Web2HostAdmission,
@@ -2228,12 +2228,15 @@ export async function executeWeb2StatePreservingUpgrade(
   // Not already completed: require live policy window and fresh remote chain authority.
   await checkLive();
 
-  // Re-authenticate on-chain registration at fresh safe block and verify controller approval.
+  // Re-authenticate on-chain registration at fresh safe block (supporting both
+  // pre-registered drafts and chain-first pre-registration installs like the
+  // live phone host where web2-original.json predates on-chain registration)
+  // and verify controller approval.
   const privatePracticeRevision = successorPolicy.privatePractice
     ? web2PrivatePracticeRevisionBinding(successorPolicy.privatePractice)
     : undefined;
   let registrationWitness: Hex | undefined;
-  const freshEvidence = await authenticateWeb2Enrollment(
+  const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
     {
       ...chain,
       ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
@@ -2244,6 +2247,12 @@ export async function executeWeb2StatePreservingUpgrade(
         registrationWitness = raw;
     },
   );
+  insist(
+    freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
+    "web2_upgrade_registration_not_confirmed",
+    409,
+  );
+  const freshEvidence = freshInstallEnrollment;
   if (
     originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
   ) {
