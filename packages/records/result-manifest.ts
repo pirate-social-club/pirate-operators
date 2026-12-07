@@ -4,7 +4,7 @@ import { CID } from "multiformats/cid";
 import { create } from "multiformats/hashes/digest";
 import { hexToBytes, type Hex } from "viem";
 import { canonical, check, digest } from "../protocol/index.ts";
-import { fetchPublicIpfs } from "../community/ipfs.ts";
+import { fetchPublicIpfs, type IpfsTransport } from "../community/ipfs.ts";
 import type { KaraokeManifest } from "../protocol/payments.ts";
 export const RESULT_MANIFEST_MAX_BYTES = 262144;
 export function resultManifestUri(hash: Hex) {
@@ -17,12 +17,14 @@ export function resultManifestBytes(manifest: KaraokeManifest) {
 }
 export async function publicResultManifest(
   hash: Hex,
+  transport?: IpfsTransport,
 ): Promise<KaraokeManifest | undefined> {
   try {
     const { bytes } = await fetchPublicIpfs(
       resultManifestUri(hash),
       hash,
       RESULT_MANIFEST_MAX_BYTES,
+      transport,
     );
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       manifest = JSON.parse(text) as KaraokeManifest;

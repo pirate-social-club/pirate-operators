@@ -56,7 +56,7 @@ import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import {
   wireCaptureFromPrivateV2,
   type DancePrivateVerdictPublisher,
-} from "./dance-private-verdict-publisher.ts";
+} from "./dance-verdict-publisher-wire.ts";
 import { verifyCanonicalDanceVerdictV2Log } from "./reward-dance-v2-reader.ts";
 
 const REVIEW_WINDOW_MS = 604_800_000;
@@ -523,6 +523,32 @@ export function createCanonicalChainVerdictPublisher(
         409,
       );
 
+      // Check for an already-committed verdict before resolving grants so
+      // lagging chain time always returns retryable 503 dance_chain_time_pending
+      // rather than a false 403 from checkGrant(boundAt > block.timestamp).
+      const submissionId = danceSubmissionId(
+        domain,
+        baseCapture.learner,
+        baseCapture.captureId,
+      );
+      const priorVerdict = await client.readContract({
+        address: verifier,
+        abi: danceVerdictsAbi,
+        functionName: "verdicts",
+        args: [submissionId],
+      });
+      if (priorVerdict[5] === 0) {
+        const latestBlock = await client.getBlock({ blockTag: "latest" });
+        const chainNowMs = latestBlock.timestamp * 1000n;
+        insist(
+          chainNowMs >= baseCapture.reservedAtMs &&
+            chainNowMs >= trustedSubmittedAtMs &&
+            chainNowMs >= intentAcceptedAtMs,
+          "dance_chain_time_pending",
+          503,
+        );
+      }
+
       const learnerIdentity = await ensureIdentityBound(
         baseCapture.accountCommitment,
         baseCapture.learner,
@@ -658,14 +684,6 @@ export function createCanonicalChainVerdictPublisher(
         },
       );
 
-      // Check for an already-committed verdict (idempotent replay or conflict).
-      const priorVerdict = await client.readContract({
-        address: verifier,
-        abi: danceVerdictsAbi,
-        functionName: "verdicts",
-        args: [wireSubmission.submissionId],
-      });
-
       let candidateLogs: DanceLog[];
       if (priorVerdict[5] !== 0) {
         insist(
@@ -684,16 +702,6 @@ export function createCanonicalChainVerdictPublisher(
         });
         candidateLogs = existingLogs.map(toDanceLog);
       } else {
-        // Wait for chain time to reach the recorded submission and decision times
-        // rather than mutating/clamping timestamps.
-        const latestBlock = await client.getBlock({ blockTag: "latest" });
-        const chainNowMs = latestBlock.timestamp * 1000n;
-        insist(
-          chainNowMs >= trustedSubmittedAtMs && chainNowMs >= intentAcceptedAtMs,
-          "dance_chain_time_pending",
-          503,
-        );
-
         const existingMedia = await client.readContract({
           address: verifier,
           abi: danceVerdictsAbi,

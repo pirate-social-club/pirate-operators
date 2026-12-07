@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { insist } from "../../packages/community/common.ts";
 import {
   createCommunitySpeechCredential,
   type CommunitySpeechCredential,
@@ -7,6 +8,10 @@ import {
 } from "./community-speech-credential.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
+import { verifyRecord } from "./installed-records.ts";
+import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
+import { communitySpeechService } from "./community-speech-service.ts";
+import { listenCommunitySpeech } from "./community-speech-socket.ts";
 
 /** Packaged construction of the community speech-provider (ElevenLabs) vault
  * for the Linux Web2 backend's wizard and launcher. Mirrors
@@ -40,4 +45,57 @@ export async function openCommunitySpeechVault(input: {
     installationId: input.installationId,
     ...(input.send ? { send: input.send } : {}),
   });
+}
+
+export interface CommunityPackageSpeech {
+  channel: Awaited<ReturnType<typeof createManagedKeyClient>>;
+  keyRef: string;
+  keyGeneration: number;
+  upstreamOrigin?: string;
+  send?: SpeechProbeTransport;
+}
+
+/** Opens the host speech vault AND binds the private Unix-domain speech
+ * proxy socket consumed by the installed Worker's COMMUNITY_SPEECH_SERVICE
+ * binding. Mirrors openInstalledCommunityStorage in community-release-bootstrap.ts. */
+export async function openInstalledCommunitySpeech(
+  stateRoot: string,
+  binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
+  speech: CommunityPackageSpeech,
+) {
+  const policy = verifyRecord(binding.policy, binding.trust);
+  const { installationId } = policy;
+  insist(
+    binding.lease.installationId === installationId,
+    "community_speech_installation_changed",
+    403,
+  );
+  const vault = await openCommunitySpeechVault({
+    stateRoot,
+    lease: binding.lease,
+    channel: speech.channel,
+    keyRef: speech.keyRef,
+    keyGeneration: speech.keyGeneration,
+    installationId,
+    ...(speech.send ? { send: speech.send } : {}),
+  });
+  try {
+    const listener = await listenCommunitySpeech(
+      policy.graph.readbackKeyFile,
+      communitySpeechService({
+        vault,
+        ...(speech.upstreamOrigin ? { upstreamOrigin: speech.upstreamOrigin } : {}),
+        ...(speech.send ? { send: speech.send } : {}),
+      }),
+    );
+    return {
+      vault,
+      socketPath: listener.socketPath,
+      async close() {
+        await listener.close();
+      },
+    };
+  } catch (error) {
+    throw error;
+  }
 }

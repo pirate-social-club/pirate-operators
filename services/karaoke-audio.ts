@@ -31,6 +31,10 @@ import { liveLineScores } from "./karaoke-feedback.ts";
 export interface KaraokeAudioEnv extends Env {
   /** Pirate's realtime speech credential; absent means speech is not configured. */
   ELEVENLABS_API_KEY?: string;
+  /** Host-side Unix-socket speech vault proxy for Linux Web2 installations. */
+  COMMUNITY_SPEECH_SERVICE?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
 }
 
 const LEARNER_FORBIDDEN = new Set(["words", "provider_failed"]);
@@ -191,7 +195,9 @@ export class KaraokeAudioState extends ServiceState {
       this.store.get<KaraokeManifest>(`manifest:${ticket.manifestSha256}`);
     if (!manifest) return undefined;
     const key = `audioRelay:${ticketId}`;
-    const apiKey = (this.env as KaraokeAudioEnv).ELEVENLABS_API_KEY;
+    const audioEnv = this.env as KaraokeAudioEnv;
+    const apiKey = audioEnv.ELEVENLABS_API_KEY;
+    const speechService = audioEnv.COMMUNITY_SPEECH_SERVICE;
     let queued = false;
     const relay: KaraokeAudioRelay = new KaraokeAudioRelay({
       sessionId: ticketId,
@@ -202,14 +208,14 @@ export class KaraokeAudioState extends ServiceState {
         endMs,
       })),
       createAdapter:
-        live && apiKey
+        live && (apiKey || speechService)
           ? () =>
               admittedKaraokeAdapter({
                 env: this.env as Env & SpeechAdmissionEnv,
                 store: this.store,
                 ticketId,
                 learnerGeneration: attempt.generation,
-                apiKey,
+                ...(speechService ? { speechService } : { apiKey }),
                 admissionRequired:
                   isLearningProfile(this.env) ||
                   !!(this.env as SpeechAdmissionEnv).SPEECH_ADMISSION_CONFIG,

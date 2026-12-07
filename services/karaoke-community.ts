@@ -65,6 +65,7 @@ export interface KaraokeEnv {
   KARAOKE_COMMUNITY_ADDRESS?: string;
   KARAOKE_PAYMENT_CHAIN_ID?: string;
   KARAOKE_PAYMENT_TOKEN?: string;
+  KARAOKE_PAYMENT_ASSET?: string;
   KARAOKE_RPC_URL?: string;
   KARAOKE_SIGNATURE_CHAIN_ID?: string;
   /**
@@ -87,7 +88,7 @@ const configured = (env: KaraokeEnv, config: CommunityConfig) =>
     /^0x[0-9a-fA-F]{64}$/.test(env.KARAOKE_SIGNER_PRIVATE_KEY ?? "") &&
     env.KARAOKE_COMMUNITY_ADDRESS &&
     env.KARAOKE_PAYMENT_CHAIN_ID &&
-    env.KARAOKE_PAYMENT_TOKEN &&
+    (env.KARAOKE_PAYMENT_TOKEN || env.KARAOKE_PAYMENT_ASSET) &&
     env.KARAOKE_RPC_URL &&
     (env.KARAOKE_SERVICE_MODE === "internal" ||
       config.operatorPayments !== "0x0000000000000000000000000000000000000000")
@@ -138,7 +139,7 @@ function runtimeEnv(env: KaraokeEnv, config: CommunityConfig): Env {
     COMMUNITY_ID: config.communityId,
     COMMUNITY_ADDRESS: env.KARAOKE_COMMUNITY_ADDRESS,
     PAYMENT_CHAIN_ID: env.KARAOKE_PAYMENT_CHAIN_ID,
-    PAYMENT_TOKEN: env.KARAOKE_PAYMENT_TOKEN,
+    PAYMENT_TOKEN: env.KARAOKE_PAYMENT_TOKEN ?? env.KARAOKE_PAYMENT_ASSET,
     PAYMENTS_CONTRACT: config.operatorPayments,
     RPC_URL: env.KARAOKE_RPC_URL,
     SIGNATURE_CHAIN_ID: env.KARAOKE_SIGNATURE_CHAIN_ID,
@@ -513,14 +514,21 @@ export async function karaokeAttempt(
         proof,
       };
     }
-    await settleTicket(env, store, wallet, ticketId, true);
-    await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
+    // Persist the signed public result index and lastTicket BEFORE settleTicket
+    // clears state.open so a failure leaves the ticket open for durable retry.
     await store.set(
       `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
       { postId, result },
     );
+    await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
+    await settleTicket(env, store, wallet, ticketId, true);
   }
   insist(result, "karaoke_result_pending", 409);
+  // Idempotent repair on retry after settlement if the public index entry is absent.
+  const publicIndexKey = `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`;
+  if (!(await store.get(publicIndexKey))) {
+    await store.set(publicIndexKey, { postId, result });
+  }
   const record = await call<{
     attemptId: Hex;
     consented: boolean;

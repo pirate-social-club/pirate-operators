@@ -76,7 +76,10 @@ export type KaraokeSttSocketConnect = (input: {
 
 export const makeElevenLabsKaraokeSocketConnect = (
   fetchRequest: typeof fetch,
-  options: { readonly tokenTimeoutMs?: number } = {},
+  options: {
+    readonly tokenTimeoutMs?: number;
+    readonly tokenFetch?: typeof fetch;
+  } = {},
 ): KaraokeSttSocketConnect => {
   const tokenTimeoutMs = options.tokenTimeoutMs ?? 20_000;
   if (
@@ -107,11 +110,18 @@ export const makeElevenLabsKaraokeSocketConnect = (
     };
     let token: string;
     try {
-      const mint = fetchRequest(new URL(TOKEN_PATH, upgradeUrl), {
-        method: "POST",
-        headers: { "xi-api-key": input.apiKey },
-        signal: controller.signal,
-      }).then((response) => {
+      const mint = (
+        options.tokenFetch
+          ? options.tokenFetch(new URL(TOKEN_PATH, upgradeUrl), {
+              method: "POST",
+              signal: controller.signal,
+            })
+          : fetchRequest(new URL(TOKEN_PATH, upgradeUrl), {
+              method: "POST",
+              headers: { "xi-api-key": input.apiKey },
+              signal: controller.signal,
+            })
+      ).then((response) => {
         if (controller.signal.aborted) {
           try {
             void response.body?.cancel().catch(() => undefined);

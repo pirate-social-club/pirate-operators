@@ -2,6 +2,7 @@ import { check, digest } from "../packages/protocol/index.ts";
 import {
   ElevenLabsKaraokeSttAdapter,
   KaraokeTokenRefusal,
+  makeElevenLabsKaraokeSocketConnect,
   type KaraokeSttSocketConnect,
 } from "../packages/karaoke/elevenlabs-realtime.ts";
 import type { ResultStore } from "./learning-transactions.ts";
@@ -26,13 +27,23 @@ export function admittedKaraokeAdapter(options: {
   store: Pick<ResultStore, "get" | "set" | "transaction">;
   ticketId: string;
   learnerGeneration: number;
-  apiKey: string;
+  apiKey?: string;
+  speechService?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
   admissionRequired: boolean;
   connect?: KaraokeSttSocketConnect;
 }) {
+  const connect =
+    options.connect ??
+    (options.speechService
+      ? makeElevenLabsKaraokeSocketConnect(fetch, {
+          tokenFetch: (input, init) => options.speechService!.fetch(input, init),
+        })
+      : undefined);
   const adapter = new ElevenLabsKaraokeSttAdapter({
-    apiKey: options.apiKey,
-    connect: options.connect,
+    apiKey: options.apiKey ?? "host-managed-speech-vault",
+    connect,
   });
   if (!options.admissionRequired) return adapter;
   const start = adapter.start.bind(adapter);

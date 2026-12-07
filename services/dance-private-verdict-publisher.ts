@@ -60,21 +60,16 @@ import {
 import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import type { DancePrivateReview } from "./dance-private-review.ts";
 import type { RewardDanceV2Proofs } from "./reward-dance-v2-reader.ts";
+import {
+  wireCaptureFromPrivateV2 as baseWireCaptureFromPrivateV2,
+  type DancePrivateVerdictPublisher,
+} from "./dance-verdict-publisher-wire.ts";
 
+export type { DancePrivateVerdictPublisher } from "./dance-verdict-publisher-wire.ts";
 export {
   createCanonicalChainVerdictPublisher,
   type CanonicalChainVerdictPublisherInputs,
 } from "./dance-canonical-verdict-publisher.ts";
-export interface DancePrivateVerdictPublisher {
-  readonly mode: "local-simulated-chain/1" | "canonical-chain/1";
-  readonly source: DanceSourcePin;
-  publish(input: {
-    review: DancePrivateReview;
-    intent: DanceDecisionIntent;
-    verdict: DanceVerdict;
-    committedAtMs: number;
-  }): Promise<DanceCanonicalEvidence>;
-}
 
 const same = (a: string | null | undefined, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
@@ -102,85 +97,10 @@ export function wireCaptureFromPrivateV2(input: {
   capture: PrivateCaptureV2;
   songPostId: Hex;
 }): WireDanceCapture {
-  const { source, capture, songPostId } = input;
-  const domain = source.domain;
-  const learner = capture.learner.wallet.toLowerCase() as Address;
-  const accountCommitment = danceAccountCommitment(
-    domain,
-    capture.learner.accountId,
-    learner,
-  );
-  const groupId = danceSingletonId(domain, accountCommitment);
-  const referenceSelection: WireDanceCapture["referenceSelection"] =
-    capture.reference
-      ? {
-          present: true,
-          id: hashJson({
-            schema: "pirate.dance-ref/2",
-            id: capture.reference.id,
-          }),
-          revision: BigInt(capture.reference.revision),
-          epoch: BigInt(capture.reference.epoch),
-          segmentLayoutSha256: capture.reference.segmentLayoutSha256 as Hex,
-          segmentId: hashJson({
-            schema: "pirate.dance-segment/2",
-            id: capture.reference.segmentId,
-          }),
-          startSample: BigInt(capture.startSample),
-          durationSamples: BigInt(capture.durationSamples),
-        }
-      : {
-          present: false,
-          id: zeroHash,
-          revision: 0n,
-          epoch: 0n,
-          segmentLayoutSha256: zeroHash,
-          segmentId: zeroHash,
-          startSample: BigInt(capture.startSample),
-          durationSamples: BigInt(capture.durationSamples),
-        };
-  const offer: WireDanceCapture["offer"] = capture.offer
-    ? {
-        present: true,
-        offerIdCommitment: danceOfferId(domain, capture.offer.offerId),
-        inputHash: capture.offer.inputHash as Hex,
-        sourceHash: capture.offer.sourceHash as Hex,
-        opensAtMs: BigInt(capture.offer.opensAtMs),
-        cutoffAtMs: BigInt(capture.offer.cutoffAtMs),
-      }
-    : {
-        present: false,
-        offerIdCommitment: zeroHash,
-        inputHash: zeroHash,
-        sourceHash: zeroHash,
-        opensAtMs: 0n,
-        cutoffAtMs: 0n,
-      };
-  return {
-    captureId: capture.captureId,
-    accountCommitment,
-    learner,
-    identityEpoch: 1n,
-    groupId,
-    groupEpoch: 1n,
-    publicationGrantId: localGrantId("learner", capture.captureId),
-    reservedAtMs: BigInt(capture.reservedAtMs),
-    song: {
-      chainId: domain.chainId,
-      posts: source.pin.posts,
-      communityId: domain.communityId,
-      postId: bytes32(songPostId),
-      revision: BigInt(capture.songRevision),
-      manifestSha256: capture.manifestSha256 as Hex,
-      audioSha256: capture.audioSha256 as Hex,
-    },
-    rulesSha256: capture.rulesHash as Hex,
-    termsSha256: capture.termsHash as Hex,
-    rubricSha256: capture.rubricHash as Hex,
-    mediaPolicySha256: capture.mediaPolicyHash as Hex,
-    referenceSelection,
-    offer,
-  };
+  return baseWireCaptureFromPrivateV2({
+    ...input,
+    publicationGrantId: localGrantId("learner", input.capture.captureId),
+  });
 }
 
 /** Real D1 retained-capture proof adapter for services/reward-dance-v2-reader.ts.

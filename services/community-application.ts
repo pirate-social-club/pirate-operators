@@ -51,6 +51,8 @@ import { readConfigurationHistory } from "../packages/community/directory-reader
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import { communityPrivatePractice, requirePrivateKaraoke, requirePrivateStudy } from "./community-private-practice.ts";
+import { privateStudyV5Profile } from "./study-v5-profile.ts";
+import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
@@ -192,6 +194,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_PUBLISHER_PRIVATE_KEY: string;
   /** Pirate's provider key for the one forced alignment per lyric revision. */
   ALIGNMENT_ELEVENLABS_API_KEY?: string;
+  /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
+  COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
@@ -517,7 +521,12 @@ function dependencies(
       profile: publicPostsProfile(deployment),
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
-      manifestAvailable: async (hash: import("viem").Hex) => !!(await publicResultManifest(hash)),
+      ...(!isWeb2Deployment(deployment)
+        ? {
+            manifestAvailable: async (hash: import("viem").Hex) =>
+              !!(await publicResultManifest(hash, transport)),
+          }
+        : {}),
     };
   return {
     deployment,
@@ -1137,6 +1146,7 @@ async function communityFetchBusiness(
           signed,
           {
             apiKey: env.ALIGNMENT_ELEVENLABS_API_KEY ?? env.ELEVENLABS_API_KEY,
+            speechService: env.COMMUNITY_SPEECH_SERVICE,
             transport: ports.alignmentTransport,
             now: ports.now,
             beforeSend:
@@ -1450,11 +1460,14 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/public/study/results") {
       insist(request.method === "GET", "method_not_allowed", 405);
-      if (web2) requirePrivateStudy(env, config, privatePractice);
+      insist(web2, "feature_unavailable", 404);
+      requirePrivateStudy(env, config, privatePractice);
+      const studyProfile = privateStudyV5Profile(env, config.communityId);
       return reply(
         await readPublicStudyResults({
           db: env.DB,
           communityId: config.communityId,
+          profileHash: digest(studyProfile) as Hex,
           wallet: url.searchParams.get("wallet"),
           postId: url.searchParams.get("postId"),
         }),
@@ -1462,7 +1475,8 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/public/karaoke/results") {
       insist(request.method === "GET", "method_not_allowed", 405);
-      if (web2) requirePrivateKaraoke(env, config, privatePractice);
+      insist(web2, "feature_unavailable", 404);
+      requirePrivateKaraoke(env, config, privatePractice);
       insist(
         env.KARAOKE_OPERATOR_ADDRESS &&
           /^0x[0-9a-fA-F]{40}$/.test(env.KARAOKE_OPERATOR_ADDRESS),

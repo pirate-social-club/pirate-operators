@@ -253,9 +253,20 @@ export async function runWeb2Native(configPath: string) {
     const bootId = randomBytes(32).toString("hex"),
       socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
+    const communitySpeech = graph.applicationBindings.some(
+      (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+    );
     await writeExclusive(
       file,
-      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true),
+      renderFullNativeConfig(
+        graph,
+        mode,
+        bootId,
+        nativeOriginalFile,
+        socket,
+        true,
+        communitySpeech,
+      ),
     );
     await syncDirectory(scratch);
     await current();

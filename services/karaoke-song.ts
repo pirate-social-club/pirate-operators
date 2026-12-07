@@ -174,6 +174,9 @@ async function verifiedRequest(
 export interface AlignmentRunPorts {
   beforeSend?: () => Promise<void>;
   apiKey?: string;
+  speechService?: {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
   transport?: ProviderTransport;
   now?: () => number;
 }
@@ -207,18 +210,22 @@ export async function runSongAlignment(
     "vocals",
   );
   insist(stem.sha256 === request.vocalSha256, "alignment_vocal_changed", 409);
+  const useManagedSpeech =
+    !ports.transport && !ports.apiKey && Boolean(ports.speechService);
   const authorize = async () => {
     insist(
       Math.floor(now() / 1000) < request.expiresAt,
       "alignment_request_expired",
       409,
     );
-    insist(
-      typeof ports.apiKey === "string" &&
-        /^[\x21-\x7e]{16,16384}$/.test(ports.apiKey),
-      "alignment_key_unavailable",
-      503,
-    );
+    if (!useManagedSpeech) {
+      insist(
+        typeof ports.apiKey === "string" &&
+          /^[\x21-\x7e]{16,16384}$/.test(ports.apiKey),
+        "alignment_key_unavailable",
+        503,
+      );
+    }
   };
   return alignmentOperation(
     db,
@@ -245,11 +252,17 @@ export async function runSongAlignment(
           vocalSha256: stem.sha256,
           durationMs: stem.duration_ms,
           lyrics,
-          apiKey: ports.apiKey!,
+          ...(useManagedSpeech
+            ? { managedCredential: true }
+            : { apiKey: ports.apiKey }),
           deadline: Math.min(request.expiresAt * 1000, Date.now() + 120000),
           authorize,
           received,
-          transport: ports.transport ?? providerFetch,
+          transport: useManagedSpeech
+            ? {
+                request: (req: Request) => ports.speechService!.fetch(req),
+              }
+            : (ports.transport ?? providerFetch),
         });
       },
       interpret(receipt) {
