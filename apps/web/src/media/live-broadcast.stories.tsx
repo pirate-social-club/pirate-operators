@@ -80,7 +80,7 @@ const goLive = async (canvasElement: HTMLElement) => {
 };
 
 const meta = {
-  title: "Live/Broadcast",
+  title: "Live/Flows/Broadcast",
   tags: ["flow"],
   component: LiveBroadcastFixture,
   parameters: {
