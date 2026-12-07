@@ -49,7 +49,9 @@ import {
 } from "./web2-runtime-binding.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
 
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
@@ -61,6 +63,7 @@ export interface Web2LocalInstallationConfiguration {
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
   communityStorage?: CommunityPackageStorage;
+  communitySpeech?: CommunityPackageSpeech;
   /** Release only the foreground control lock after its listeners have stopped.
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
@@ -69,6 +72,7 @@ export interface Web2BootstrapInputs {
     dist: string;
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
+    speechCredential?: CommunitySpeechCredential;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -299,8 +303,16 @@ export async function launchWeb2LocalInstallation(
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
+  let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   try {
     if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
+    if (inputs.communitySpeech) {
+      speech = await openInstalledCommunitySpeech(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communitySpeech,
+      );
+    }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
       frontPort: runtime.frontPort,
@@ -317,6 +329,7 @@ export async function launchWeb2LocalInstallation(
           installation: installation.port,
           authorization,
           ...(storage ? {mediaStorage:storage.vault} : {}),
+          ...(speech ? {speechCredential:speech.vault} : {}),
         }),
     });
     const pairingCode = secret.toString("base64url");
@@ -333,12 +346,14 @@ export async function launchWeb2LocalInstallation(
     return {
       origin: paired.origin + "/?setup=linux-web2",
       pairingCode,
+      ...(speech ? { speechCredential: speech.vault } : {}),
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
           // Stop explicit service ingress first; closing only setup never does so.
           await installation.shutdownService();
           await closeSetup();
+          await speech?.close();
           await storage?.close();
           await inputs.closeControl();
         })().catch((error) => {
@@ -351,6 +366,7 @@ export async function launchWeb2LocalInstallation(
     const cleanup = async () => {
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
+      await speech?.close();
       await storage?.close();
       await inputs.closeControl();
     };

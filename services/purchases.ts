@@ -39,7 +39,7 @@ export function operatorQuote(env: Env): OperatorQuote {
     recipient: env.OPERATOR_ADDRESS,
     chainId: supportedChain(Number(env.PAYMENT_CHAIN_ID ?? 31337)),
     payments: (env.PAYMENTS_CONTRACT ?? zero) as Address,
-    token: (env.PAYMENT_TOKEN ?? zero) as Address,
+    token: (env.PAYMENT_TOKEN ?? env.PAYMENT_ASSET ?? zero) as Address,
     admissionPrice: "2000",
     segmentPrice: env.SERVICE_MODE === "internal" ? "0" : env.SEGMENT_PRICE ?? "1000",
     scoringPolicy: "karaoke-scoring/5",

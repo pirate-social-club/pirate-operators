@@ -10,7 +10,13 @@ import {
   type Web2MediaStorageView,
   type Web2StorageOutcome,
 } from "./web2-storage-setup.ts";
+import {
+  createWeb2SpeechSetup,
+  type Web2SpeechCredentialView,
+  type Web2SpeechOutcome,
+} from "./web2-speech-setup.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
+import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
   DnsView,
   Web2DnsSetup,
@@ -120,6 +126,9 @@ export interface Web2WizardView {
    * is configured at all; otherwise the exact committed generation state,
    * with the durable provider observation kept visibly separate. */
   mediaStorage: Web2MediaStorageView | null;
+  /** Secret-free community ElevenLabs speech credential state. Null when no
+   * speech vault is configured on this host. */
+  speechCredential: Web2SpeechCredentialView | null;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
@@ -128,7 +137,7 @@ export interface Web2WizardView {
 /** What an action reply adds to the view: storage actions carry their typed
  * outcome alongside the composed snapshot, so the browser never casts. */
 export type Web2ActionView = Web2WizardView & {
-  outcome?: Web2StorageOutcome;
+  outcome?: Web2StorageOutcome | Web2SpeechOutcome;
 };
 export interface Web2SetupInputs {
   policy: HostedPolicy;
@@ -158,6 +167,8 @@ export interface Web2SetupInputs {
   /** Community-owned media credential custody, constructed by the bootstrap
    * with the real key channel. Absent only where no vault exists. */
   mediaStorage?: CommunityMediaStorage;
+  /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
+  speechCredential?: CommunitySpeechCredential;
   dns?: Web2DnsSetup;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
@@ -241,10 +252,14 @@ export async function createWeb2Setup(
   const storage = createWeb2StorageSetup({
     storage: input.mediaStorage ?? null,
   });
+  const speech = createWeb2SpeechSetup({
+    speech: input.speechCredential ?? null,
+  });
   // The vault is the durable record; this cache mirrors it for the synchronous
   // view. It refreshes at startup (restart recovery) and after each storage
   // action, the only paths through which generations change.
   let storageCache = await storage.read();
+  let speechCache = await speech.read();
   let busy = false,
     active: Promise<unknown> = Promise.resolve();
   function unsignedCommitment() {
@@ -282,6 +297,7 @@ export async function createWeb2Setup(
       serverPublisher,
       publishing: publishing.snapshot(),
       mediaStorage: storageCache,
+      speechCredential: speechCache,
       dns: input.dns?.snapshot() ?? null,
       notice,
       policy: {
@@ -823,6 +839,20 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
+  async function runSpeech(action: string, value: unknown) {
+    const body = object(structuredClone(value));
+    delete body.revision;
+    busy = true;
+    let outcome: Web2SpeechOutcome;
+    try {
+      outcome = await speech.act(action, body);
+      speechCache = await speech.read();
+    } finally {
+      busy = false;
+    }
+    const view: Web2ActionView = Object.assign(snapshot(), { outcome });
+    return view;
+  }
   // DNS actions never touch the enrollment journal: the DNS module carries
   // its own journaled proof state, and verification must be possible before
   // any wallet connection or enrollment preparation. They share the busy
@@ -851,9 +881,11 @@ export async function createWeb2Setup(
         return Promise.reject(new CommunityError("web2_revision_changed", 409));
       const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
         ? runStorage(action, value)
-        : action.startsWith("dns-")
-          ? runDns(action, value)
-          : run(action, value);
+        : action.startsWith("speech-")
+          ? runSpeech(action, value)
+          : action.startsWith("dns-")
+            ? runDns(action, value)
+            : run(action, value);
       active = task.catch(() => {});
       return task;
     },

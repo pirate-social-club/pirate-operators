@@ -9,7 +9,7 @@ import {
   type StudyLine,
   type StudySelection,
 } from "./contracts.ts";
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import type { AdmittedStudyGrader } from "./grader-revision.ts";
 import type { LyricManifest } from "../community/lyric-manifest.ts";
 export interface StudyPrivateV5Entry {
@@ -17,6 +17,8 @@ export interface StudyPrivateV5Entry {
   version: 5;
   publication: { kind: "private" };
   profileHash: Hex;
+  /** Immutable learner wallet bound at lesson creation/assessment. */
+  learner?: Address;
   /** Original validated server source survives outages, crash and reload. */
   source: LyricManifest;
 }

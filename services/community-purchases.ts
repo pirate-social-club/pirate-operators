@@ -413,7 +413,8 @@ export async function trustedQuote(env: Env, store: AsyncStore) {
       quote.chainId === Number(env.PAYMENT_CHAIN_ID) &&
       (quote.serviceMode === "internal") ===
         (env.SERVICE_MODE === "internal") &&
-      quote.token.toLowerCase() === env.PAYMENT_TOKEN?.toLowerCase() &&
+      quote.token.toLowerCase() ===
+        (env.PAYMENT_TOKEN ?? env.PAYMENT_ASSET)?.toLowerCase() &&
       quote.payments.toLowerCase() === env.PAYMENTS_CONTRACT?.toLowerCase() &&
       quote.validFrom <= now &&
       now < quote.validUntil,
