@@ -93,14 +93,14 @@ export function SongRightsStep(props: Props) {
           when={catalog()}
           fallback={
             <div class="space-y-1.5">
-              <Type as="h3" variant="h3">
+              <Type as="h2" variant="h3">
                 {formatReleasePolicy(props.release.policy())}
               </Type>
             </div>
           }
         >
           <div class="space-y-1.5">
-            <Type as="h3" variant="h3">
+            <Type as="h2" variant="h3">
               Derivative use
             </Type>
             <Type as="p" variant="caption" class="text-muted-foreground">
