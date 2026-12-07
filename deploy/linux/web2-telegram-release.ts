@@ -260,6 +260,12 @@ export function applyWeb2TelegramToGraph(
   };
   if (speech.mode === "direct-endpoint") {
     assert(
+      !graph.applicationBindings.some(
+        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+      ),
+      "elevenlabs_key_must_stay_in_host_speech_vault",
+    );
+    assert(
       !graph.secretBindings.some(
         (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
       ),
@@ -388,7 +394,7 @@ export async function verifyWeb2TelegramSecretCustody(
   const botToken = await readPrivateSecretText(botTokenBinding.path, 4096);
   assert(
     botToken.startsWith(`${botId}:`) &&
-      botToken.length > botId.length + 1 &&
+      botToken.length >= botId.length + 22 &&
       !/\s/.test(botToken),
     "web2_telegram_bot_token_invalid",
   );
@@ -406,6 +412,12 @@ export async function verifyWeb2TelegramSecretCustody(
     (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
   );
   if (directSpeechBinding) {
+    assert(
+      !graph.applicationBindings.some(
+        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+      ),
+      "elevenlabs_key_must_stay_in_host_speech_vault",
+    );
     assert(
       directSpeechBinding.path !== botTokenBinding.path &&
         directSpeechBinding.path !== webhookSecretBinding.path,

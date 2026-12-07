@@ -554,6 +554,69 @@ test("opt-in Telegram Web2 policy enforces closed fields, secret custody, disabl
   assert.equal(web2TelegramUsesSpeechService(directSpeechResult.graph), false);
   await verifyWeb2TelegramSecretCustody(directSpeechResult.graph);
 
+  // Private-practice + Telegram direct-endpoint must fail closed so ElevenLabs keys stay in the host speech vault.
+  assert.throws(
+    () =>
+      applyWeb2TelegramToGraph(
+        {
+          ...baseGraph,
+          allowedOrigins: [
+            ...baseGraph.allowedOrigins,
+            "https://speech.fixture.test",
+          ],
+          applicationBindings: [
+            ...baseGraph.applicationBindings,
+            {
+              name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+              text: JSON.stringify({ schema: "pirate.community-private-practice-profile/1" }),
+            },
+          ],
+        },
+        {
+          schema: "pirate.web2-telegram-policy/1",
+          enabled: true,
+          stateRoot: tgRoot,
+          botId: BOT_ID,
+          generation: 1,
+          botTokenFile: tokenFile,
+          webhookSecretFile: secretFile,
+          apiOrigin: "https://telegram.fixture.test",
+          speech: {
+            mode: "direct-endpoint",
+            apiKeyFile: speechKeyFile,
+            endpoint: "https://speech.fixture.test/v1/speech-to-text",
+          },
+        },
+      ),
+    /elevenlabs_key_must_stay_in_host_speech_vault/,
+  );
+  await assert.rejects(
+    () =>
+      verifyWeb2TelegramSecretCustody({
+        ...directSpeechResult.graph,
+        applicationBindings: [
+          ...directSpeechResult.graph.applicationBindings,
+          {
+            name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+            text: JSON.stringify({ schema: "pirate.community-private-practice-profile/1" }),
+          },
+        ],
+      }),
+    /elevenlabs_key_must_stay_in_host_speech_vault/,
+  );
+
+  // Truncated bot token (< botId.length + 22) fails closed at startup custody without exposing token bytes.
+  await writeFile(tokenFile, `${BOT_ID}:short_token\n`, { mode: 0o600 });
+  await assert.rejects(
+    () => verifyWeb2TelegramSecretCustody(enabledResult.graph),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.equal(msg.includes("short_token"), false);
+      return /web2_telegram_bot_token_invalid/.test(msg);
+    },
+  );
+  await writeFile(tokenFile, `${BOT_TOKEN}\n`, { mode: 0o600 });
+
   // buildCompleteLinuxArtifacts refuses telegram:true without Web2 profile.
   await assert.rejects(
     () =>
