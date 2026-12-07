@@ -37,9 +37,6 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionOwner } from "./learning-action-owner.ts";
 import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
-import { LiveWatchPage } from "../media/live-watch.tsx";
-import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
-import { browserLivePorts } from "../media/live-host-ports.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 
@@ -84,6 +81,12 @@ const LazyPublicVideoFeedSection = lazy(
   () => import("../media/public-video-feed-section.tsx"),
   { export: "PublicVideoFeedSection" },
 );
+const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
+  export: "LiveWatchPage",
+});
+const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
+  export: "LiveBroadcastMount",
+});
 
 async function moss() {
   const { mega } = await import("@megaeth-labs/wallet-sdk");
@@ -113,7 +116,18 @@ const mossWallet: KaraokeWallet = {
 };
 export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
-  if (slug) return <LiveWatchPage slug={slug} onBack={() => location.assign("/#/")} />;
+  if (slug) {
+    return (
+      <DeferredFeatureBoundary
+        feature="Live watch"
+        loadingFallback={null}
+        exitLabel="Back to community"
+        onExit={() => location.assign("/#/")}
+      >
+        <LazyLiveWatchPage slug={slug} onBack={() => location.assign("/#/")} />
+      </DeferredFeatureBoundary>
+    );
+  }
   return <CommunityPage integrations={props.integrations} />;
 }
 
@@ -1995,88 +2009,97 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               pendingSongCount={composerRuntime.count()}
               composer={() => (
                 <Show
-                  when={canOpenComposer()}
+                  when={
+                    !canOpenComposer() &&
+                    view() === "publish" &&
+                    !settling() &&
+                    session()?.liveHost === true
+                  }
                   fallback={
-                    // The designated live host who is not the song publisher:
-                    // the post form holds only Live.
-                    <Show when={view() === "publish" && !settling() && session()?.liveHost === true}>
-                      <LiveBroadcastFlow
-                        onClose={() => navigateInApp("/#/")}
-                        ports={browserLivePorts(() => session()!.csrf)}
-                      />
+                    <Show
+                      when={composerReady()}
+                      fallback={
+                        <Show
+                          when={composerUnavailable()}
+                          fallback={
+                            <Show
+                              when={composerLoadFailed()}
+                              fallback={
+                                <div class="px-5 py-8" role="status">
+                                  <p class="text-sm text-muted-foreground">
+                                    Loading composer…
+                                  </p>
+                                </div>
+                              }
+                            >
+                              <DeferredFeatureError
+                                feature="Song composer"
+                                exitLabel="Back to community"
+                                onExit={() => navigateInApp("/#/")}
+                              />
+                            </Show>
+                          }
+                        >
+                          {(failure) => (
+                            <div class="mx-auto max-w-xl px-5 py-8">
+                              <ErrorState
+                                error
+                                headingLevel="h1"
+                                tone={failure().tone}
+                                title={failure().title}
+                                description={failure().description}
+                                primaryAction={
+                                  failure().actionLabel && failure().onAction
+                                    ? {
+                                        label: failure().actionLabel!,
+                                        onClick: failure().onAction,
+                                        disabled: failure().actionDisabled,
+                                      }
+                                    : undefined
+                                }
+                              />
+                            </div>
+                          )}
+                        </Show>
+                      }
+                    >
+                      {(ready) => {
+                        const Host = ready().mod.CommunityComposerHost;
+                        return (
+                          <Host
+                            open={view() === "publish"}
+                            scope={ready().scope}
+                            unavailable={composerUnavailable}
+                            videoEnabled={capabilities()?.publicVideo === true}
+                            initialVideo={composerInitialVideo()}
+                            onMediaPosted={() => {
+                              setComposerInitialVideo(undefined);
+                              setVideoFeedVersion((value) => value + 1);
+                            }}
+                            onOpenChange={(open) => {
+                              if (!open) {
+                                setComposerInitialVideo(undefined);
+                                navigateInApp("/#/");
+                              }
+                            }}
+                          />
+                        );
+                      }}
                     </Show>
                   }
                 >
-                  <Show
-                    when={composerReady()}
-                    fallback={
-                      <Show
-                        when={composerUnavailable()}
-                        fallback={
-                          <Show
-                            when={composerLoadFailed()}
-                            fallback={
-                              <div class="px-5 py-8" role="status">
-                                <p class="text-sm text-muted-foreground">
-                                  Loading composer…
-                                </p>
-                              </div>
-                            }
-                          >
-                            <DeferredFeatureError
-                              feature="Song composer"
-                              exitLabel="Back to community"
-                              onExit={() => navigateInApp("/#/")}
-                            />
-                          </Show>
-                        }
-                      >
-                        {(failure) => (
-                          <div class="mx-auto max-w-xl px-5 py-8">
-                            <ErrorState
-                              error
-                              headingLevel="h1"
-                              tone={failure().tone}
-                              title={failure().title}
-                              description={failure().description}
-                              primaryAction={
-                                failure().actionLabel && failure().onAction
-                                  ? {
-                                      label: failure().actionLabel!,
-                                      onClick: failure().onAction,
-                                      disabled: failure().actionDisabled,
-                                    }
-                                  : undefined
-                              }
-                            />
-                          </div>
-                        )}
-                      </Show>
-                    }
+                  {/* The designated live host who is not the song publisher: the post form holds only Live. */}
+                  <DeferredFeatureBoundary
+                    feature="Live broadcast"
+                    loadingFallback={null}
+                    exitLabel="Back to community"
+                    onExit={() => navigateInApp("/#/")}
                   >
-                    {(ready) => {
-                      const Host = ready().mod.CommunityComposerHost;
-                      return (
-                        <Host
-                          open={view() === "publish"}
-                          scope={ready().scope}
-                          unavailable={composerUnavailable}
-                          videoEnabled={capabilities()?.publicVideo === true}
-                          initialVideo={composerInitialVideo()}
-                          onMediaPosted={() => {
-                            setComposerInitialVideo(undefined);
-                            setVideoFeedVersion((value) => value + 1);
-                          }}
-                          onOpenChange={(open) => {
-                            if (!open) {
-                              setComposerInitialVideo(undefined);
-                              navigateInApp("/#/");
-                            }
-                          }}
-                        />
-                      );
-                    }}
-                  </Show>
+                    <LazyLiveBroadcastMount
+                      onClose={() => navigateInApp("/#/")}
+                      csrf={() => session()!.csrf}
+                    />
+                  </DeferredFeatureBoundary>
                 </Show>
               )}
             />
@@ -2085,10 +2108,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       <Show when={liveWatchPostId()}>
         {(postId) => (
-          <LiveWatchPage
-            postId={postId()}
-            onBack={() => navigateInApp("/#/")}
-          />
+          <DeferredFeatureBoundary
+            feature="Live watch"
+            loadingFallback={null}
+            exitLabel="Back to community"
+            onExit={() => navigateInApp("/#/")}
+          >
+            <LazyLiveWatchPage
+              postId={postId()}
+              onBack={() => navigateInApp("/#/")}
+            />
+          </DeferredFeatureBoundary>
         )}
       </Show>
       <SignInSheet

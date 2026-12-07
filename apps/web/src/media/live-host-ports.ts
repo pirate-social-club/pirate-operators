@@ -1,6 +1,5 @@
 import { liveClient } from "./live-client.ts";
 import type { LiveBroadcastPorts } from "./live-broadcast.tsx";
-import { startLiveCapture } from "./live-capture.ts";
 
 /** Browser camera, same-origin Live API and capture for the host flow. */
 export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
@@ -16,6 +15,9 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
         audio: true,
       }),
     ...liveClient(csrf),
-    startCapture: startLiveCapture,
+    startCapture: async (input) => {
+      const { startLiveCapture } = await import("./live-capture.ts");
+      return startLiveCapture(input);
+    },
   };
 }
