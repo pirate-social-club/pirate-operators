@@ -87,13 +87,17 @@ export interface TelegramSpeechJob {
   dispatchToken?: string;
   submissionStarted?: boolean;
   reservation?: { keyGeneration: string; started: boolean };
-  resolution?: { state: "succeeded" | "refused"; evidenceDigest: string };
+  resolution?: {
+    state: "succeeded" | "refused" | "unknown";
+    evidenceDigest: string;
+  };
   releaseTo?: "cancelled" | "refused";
   retryOnRefusal?: boolean;
 }
 type SpeechReceipt =
   | { state: "assessed"; transcript: StudyTranscript }
-  | { state: "unavailable"; error: string };
+  | { state: "unavailable"; error: string }
+  | { state: "unconfirmed"; error: string };
 
 const activeSubmission = (job: TelegramSpeechJob) =>
   job.state === "dispatching" || job.state === "uncertain";
@@ -346,7 +350,12 @@ export class TelegramTrialSpeech {
     const next = this.advance(current, {
       state: "settling",
       resolution: {
-        state: assessed ? "succeeded" : "refused",
+        state:
+          receipt.state === "unconfirmed"
+            ? "unknown"
+            : assessed
+              ? "succeeded"
+              : "refused",
         evidenceDigest: digest(
           assessed ? receipt.transcript : { failure: receipt.error },
         ),
@@ -380,6 +389,11 @@ export class TelegramTrialSpeech {
       }
     }
     if (receipt) return this.recordOutcome(job, receipt);
+    if (!this.transcriber.recover)
+      return this.recordOutcome(job, {
+        state: "unconfirmed",
+        error: "telegram_grade_unconfirmed",
+      });
     return this.advance(job, { state: "uncertain" });
   }
   private async submit(

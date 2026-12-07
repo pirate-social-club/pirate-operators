@@ -1,0 +1,2563 @@
+import assert from "node:assert/strict";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { createRequire } from "node:module";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { build as esbuild } from "esbuild";
+import { Miniflare } from "miniflare";
+import {
+  createWalletClient,
+  encodeFunctionData,
+  http,
+  sha256,
+  type Address,
+  type Hex,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { foundry } from "viem/chains";
+import {
+  renderFullNativeConfig,
+  type NativeGraph,
+} from "../deploy/linux/full-native-config.ts";
+import {
+  signRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
+import {
+  linuxWeb2DraftFrom,
+  type LinuxWeb2Draft,
+} from "../packages/community-setup/linux-web2-profile.ts";
+import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { createLyrics } from "../packages/community/lyric-manifest.ts";
+import {
+  CATALOG_OWNER_POLICY_HASH,
+  CATALOG_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import {
+  ABSENT_REGISTRATION,
+  validatePost,
+} from "../packages/community/post-manifest.ts";
+import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import {
+  web2ApplicationReleaseBody,
+  web2NativeOriginal,
+} from "../packages/community/web2-native-business-binding.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { studySong } from "../packages/study/lesson.ts";
+import { studySourceLines } from "../packages/study/public-source.ts";
+import type { ChatActor } from "../packages/telegram/contracts.ts";
+import type {
+  TelegramDeliveryPort,
+  TelegramNativeMessage,
+} from "../packages/telegram/messages.ts";
+import {
+  publicReferenceAudioKey,
+  telegramReferenceAudioPort,
+} from "../services/public-reference-audio.ts";
+import { CommunitySpeechAdmission } from "../services/study-speech-admission.ts";
+import { telegramApi } from "../services/telegram-api.ts";
+import {
+  pinnedTelegramReferenceCommand,
+  telegramReferenceReadiness,
+  telegramWebhookRegistrationAfterReferenceReadiness,
+} from "../services/telegram-reference-readiness.ts";
+import {
+  selectedTelegramReferenceAudio,
+  selectedTelegramStudyPost,
+  telegramSelectedPostCatalog,
+  verifiedTelegramReferenceAudio,
+} from "../services/telegram-selected-post-catalog.ts";
+import { telegramSelectedPostMount } from "../services/telegram-selected-post-mount.ts";
+import { telegramSignupFreeMount } from "../services/telegram-signup-free-mount.ts";
+import type { TelegramVoiceFiles } from "../services/telegram-speech.ts";
+import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { journalFixture } from "./telegram-fixture.ts";
+
+const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
+const WORKSPACE_ROOT = process.cwd();
+
+const WEBHOOK_SECRET = "S".repeat(48);
+const BOT_ID = "9121969577";
+const BOT_TOKEN = `${BOT_ID}:${"T".repeat(35)}`;
+
+const TWELVE_STUDY_LINES = [
+  "Morning light crosses the harbor wall",
+  "Steady rhythm carries the simple tune",
+  "Listen closely to every clear word",
+  "Repeat the melody with calm breath",
+  "Silver waves roll past the stone pier",
+  "Quiet streets wake before the rain",
+  "Open windows welcome the cool breeze",
+  "Footsteps echo down the narrow lane",
+  "Lanterns glow beside the market gate",
+  "Warm strings answer the distant drum",
+  "Fresh clouds drift over the northern hill",
+  "Evening bells close the busy square",
+].join("\n");
+
+function shaHex(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function makeOggBytes(label: string): Uint8Array<ArrayBuffer> {
+  const payload = Buffer.from(`OggS\x00\x02${label.padEnd(64, ".")}`, "utf8");
+  const out = new Uint8Array(new ArrayBuffer(payload.length));
+  out.set(payload);
+  return out;
+}
+
+function makeAlarmStorage(path = ":memory:") {
+  const j = journalFixture(path);
+  let alarmAt: number | null = null;
+  const alarmMethods = {
+    async getAlarm() {
+      return alarmAt;
+    },
+    async setAlarm(at: number | Date) {
+      alarmAt = typeof at === "number" ? at : at.getTime();
+    },
+    async deleteAlarm() {
+      alarmAt = null;
+    },
+  };
+  return {
+    ...j,
+    storage: {
+      ...j.storage,
+      ...alarmMethods,
+      async transaction<T>(
+        closure: (txn: typeof alarmMethods) => Promise<T>,
+      ): Promise<T> {
+        return closure(alarmMethods);
+      },
+    } as unknown as Parameters<typeof telegramSignupFreeMount>[0]["storage"],
+    getAlarmAt: () => alarmAt,
+  };
+}
+
+async function reservePort(host = "127.0.0.1"): Promise<number> {
+  const srv = createHttpServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, host, () => resolve());
+  });
+  const addr = srv.address();
+  assert(addr && typeof addr !== "string");
+  const port = addr.port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+function httpsCall(input: {
+  port: number;
+  ca: Buffer;
+  serverName: string;
+  host: string;
+  path: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+}) {
+  return new Promise<{
+    status: number;
+    headers: Record<string, string | string[] | undefined>;
+    body: Buffer;
+  }>((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        hostname: "127.0.0.1",
+        port: input.port,
+        servername: input.serverName,
+        ca: input.ca,
+        method: input.method ?? "GET",
+        path: input.path,
+        headers: {
+          host: input.host,
+          ...(input.headers ?? {}),
+        },
+        timeout: 20_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.from(c)));
+        res.once("error", reject);
+        res.once("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.once("error", reject);
+    req.once("timeout", () => req.destroy(new Error("https_call_timeout")));
+    if (input.body !== undefined) req.write(input.body);
+    req.end();
+  });
+}
+
+function unixPost(
+  socketPath: string,
+  path: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { socketPath, path, method: "POST", timeout: 20_000 },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.from(c)));
+        res.once("error", reject);
+        res.once("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.once("error", reject);
+    req.once("timeout", () => req.destroy(new Error("unix_post_timeout")));
+    req.end();
+  });
+}
+
+async function waitForUnixPost(
+  socketPath: string,
+  path: string,
+  timeoutMs = 20_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const res = await unixPost(socketPath, path);
+      if (res.status === 200) return res;
+      lastError = new Error(`unix_status_${res.status}:${res.body}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw lastError instanceof Error ? lastError : new Error("unix_socket_timeout");
+}
+
+async function waitForCondition(
+  fn: () => boolean | Promise<boolean>,
+  timeoutMs = 15_000,
+  label = "condition",
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`timeout_waiting_for_${label}`);
+}
+
+async function findFilesRecursive(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await findFilesRecursive(full)));
+    else out.push(full);
+  }
+  return out;
+}
+
+test("bot scope is strictly enforced across webhook acceptance, queue draining, SQLite custody, rotation replay, API delivery, and selected-post catalog", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-scope-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "telegram.sqlite");
+  const communityA = ("0x" + "1".repeat(64)) as Hex;
+  const communityB = ("0x" + "2".repeat(64)) as Hex;
+  const origin = "https://scope-community.example";
+  const postId = ("0x" + "3".repeat(64)) as Hex;
+  const postsContract = ("0x" + "4".repeat(40)) as Address;
+  const lyrics = createLyrics(
+    { chainId: 6343, postsContract, communityId: communityA, postId },
+    TWELVE_STUDY_LINES,
+    "en",
+  );
+  const parsedLines = studySourceLines(lyrics).lines.map((entry) => entry.line);
+  const song = studySong({
+    chainId: 6343,
+    communityId: communityA,
+    postsContract,
+    postId,
+    lyricRevision: lyrics.revision,
+  });
+  const songKey = digest(song);
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage }> = [];
+  let speechCalls = 0;
+
+  const makeDelivery = (): TelegramDeliveryPort & TelegramVoiceFiles => ({
+    async send(who, message) {
+      sent.push({ actor: who, message });
+      return { messageId: 100 + sent.length };
+    },
+    async read() {
+      return new Request("https://telegram-audio.invalid/answer", {
+        method: "PUT",
+        headers: {
+          "content-type": "audio/ogg",
+          "x-study-duration-ms": "2000",
+        },
+        body: makeOggBytes("voice-1"),
+      });
+    },
+  });
+
+  const makeCatalog = () => ({
+    async list() {
+      return {
+        songs: [
+          {
+            key: songKey,
+            title: "Scope Test Song",
+            song,
+            publicAudio: {
+              url: `${origin}/api/public/posts/${postId}/audio`,
+              sha256: ("0x" + "5".repeat(64)) as Hex,
+              byteLength: 1024,
+              filename: "scope.mp3",
+            },
+            offers: { state: "unavailable" as const },
+            streak: null,
+            resumable: false,
+          },
+        ],
+        drawAt: null,
+      };
+    },
+    async song() {
+      return (await this.list()).songs[0]!;
+    },
+    async lines() {
+      return parsedLines;
+    },
+    async referenceAudio() {
+      return null;
+    },
+  });
+
+  const s1 = makeAlarmStorage(dbPath);
+  const admission1 = new CommunitySpeechAdmission(s1.storage, {
+    communityId: communityA,
+    keyGeneration: "scope-v1",
+    dailyUnits: 61,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 60,
+  });
+  const mount1 = telegramSignupFreeMount({
+    storage: s1.storage,
+    registration: {
+      communityId: communityA,
+      botId: BOT_ID,
+      generation: 1,
+      enabled: true,
+    },
+    origin,
+    webhookOrigin: origin,
+    webhookSecret: WEBHOOK_SECRET,
+    catalog: makeCatalog(),
+    speech: {
+      admission: admission1,
+      keyGeneration: "scope-v1",
+      transcriber: {
+        providerRetention: "stored",
+        async transcribe() {
+          speechCalls++;
+          return { text: parsedLines[0]!.text, language: "en" };
+        },
+      },
+    },
+    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+    files: makeDelivery(),
+    delivery: makeDelivery(),
+  });
+
+  // Wrong webhook origin -> 404.
+  const wrongOrigin = await mount1.fetch(
+    new Request("https://wrong-host.example/api/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({ update_id: 1 }),
+    }),
+  );
+  assert.equal(wrongOrigin.status, 404);
+
+  // Wrong secret -> 403.
+  const wrongSecret = await mount1.fetch(
+    new Request(`${origin}/api/telegram/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": "wrong-secret",
+      },
+      body: JSON.stringify({ update_id: 1 }),
+    }),
+  );
+  assert.equal(wrongSecret.status, 403);
+
+  // Immutable parse rejection (group chat) -> HTTP 200 { ok: true, ignored } so Telegram queue drains.
+  const groupUpdate = await mount1.fetch(
+    new Request(`${origin}/api/telegram/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 2,
+        message: {
+          message_id: 20,
+          date: 1796600000,
+          chat: { id: -999, type: "group" },
+          from: { id: 7001, is_bot: false },
+          text: "/start",
+        },
+      }),
+    }),
+  );
+  assert.equal(groupUpdate.status, 200);
+  const groupBody = (await groupUpdate.json()) as {
+    ok: boolean;
+    ignored?: string;
+  };
+  assert.equal(groupBody.ok, true);
+  assert.ok(groupBody.ignored);
+  assert.equal(sent.length, 0);
+
+  // Valid /start queued under generation 1 (do NOT tick yet!).
+  const startRes = await mount1.fetch(
+    new Request(`${origin}/api/telegram/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify({
+        update_id: 3,
+        message: {
+          message_id: 21,
+          date: 1796600001,
+          chat: { id: 7001, type: "private" },
+          from: { id: 7001, is_bot: false },
+          text: "/start",
+        },
+      }),
+    }),
+  );
+  assert.equal(startRes.status, 200);
+  s1.close();
+
+  // Single-community SQLite custody: opening the same DB under communityB fails closed.
+  const sWrongComm = makeAlarmStorage(dbPath);
+  assert.throws(
+    () =>
+      telegramSignupFreeMount({
+        storage: sWrongComm.storage,
+        registration: {
+          communityId: communityB,
+          botId: BOT_ID,
+          generation: 1,
+          enabled: true,
+        },
+        origin,
+        webhookSecret: WEBHOOK_SECRET,
+        catalog: makeCatalog(),
+        speech: {
+          admission: admission1,
+          keyGeneration: "scope-v1",
+          transcriber: {
+            providerRetention: "stored",
+            async transcribe() {
+              return { text: "", language: "en" };
+            },
+          },
+        },
+        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+        files: makeDelivery(),
+        delivery: makeDelivery(),
+      }),
+    /telegram_wrong_community/,
+  );
+  sWrongComm.close();
+
+  // Changing botId without bumping generation fails closed.
+  const sSameGenOtherBot = makeAlarmStorage(dbPath);
+  assert.throws(
+    () =>
+      telegramSignupFreeMount({
+        storage: sSameGenOtherBot.storage,
+        registration: {
+          communityId: communityA,
+          botId: "9999999999",
+          generation: 1,
+          enabled: true,
+        },
+        origin,
+        webhookSecret: WEBHOOK_SECRET,
+        catalog: makeCatalog(),
+        speech: {
+          admission: new CommunitySpeechAdmission(sSameGenOtherBot.storage, {
+            communityId: communityA,
+            keyGeneration: "scope-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          }),
+          keyGeneration: "scope-v1",
+          transcriber: {
+            providerRetention: "stored",
+            async transcribe() {
+              return { text: "", language: "en" };
+            },
+          },
+        },
+        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+        files: makeDelivery(),
+        delivery: makeDelivery(),
+      }),
+    /telegram_bot_change_requires_generation/,
+  );
+  sSameGenOtherBot.close();
+
+  // Rotate bot to generation 2 on the same DB: queued gen-1 update must NEVER execute or deliver!
+  const sGen2 = makeAlarmStorage(dbPath);
+  const mount2 = telegramSignupFreeMount({
+    storage: sGen2.storage,
+    registration: {
+      communityId: communityA,
+      botId: "9999999999",
+      generation: 2,
+      enabled: true,
+    },
+    origin,
+    webhookSecret: WEBHOOK_SECRET,
+    catalog: makeCatalog(),
+    speech: {
+      admission: new CommunitySpeechAdmission(sGen2.storage, {
+        communityId: communityA,
+        keyGeneration: "scope-v1",
+        dailyUnits: 61,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 60,
+      }),
+      keyGeneration: "scope-v1",
+      transcriber: {
+        providerRetention: "stored",
+        async transcribe() {
+          speechCalls++;
+          return { text: parsedLines[0]!.text, language: "en" };
+        },
+      },
+    },
+    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+    files: makeDelivery(),
+    delivery: makeDelivery(),
+  });
+  await mount2.alarm();
+  assert.equal(
+    sent.length,
+    0,
+    "stale generation-1 update must not deliver under generation-2 bot",
+  );
+  assert.equal(speechCalls, 0);
+  sGen2.close();
+
+  // Re-opening stale generation 1 after generation 2 fails closed with telegram_generation_stale.
+  const sStale = makeAlarmStorage(dbPath);
+  assert.throws(
+    () =>
+      telegramSignupFreeMount({
+        storage: sStale.storage,
+        registration: {
+          communityId: communityA,
+          botId: BOT_ID,
+          generation: 1,
+          enabled: true,
+        },
+        origin,
+        webhookSecret: WEBHOOK_SECRET,
+        catalog: makeCatalog(),
+        speech: {
+          admission: new CommunitySpeechAdmission(sStale.storage, {
+            communityId: communityA,
+            keyGeneration: "scope-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          }),
+          keyGeneration: "scope-v1",
+          transcriber: {
+            providerRetention: "stored",
+            async transcribe() {
+              return { text: "", language: "en" };
+            },
+          },
+        },
+        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+        files: makeDelivery(),
+        delivery: makeDelivery(),
+      }),
+    /telegram_generation_stale/,
+  );
+  sStale.close();
+
+  // telegramApi enforces exact bot scope (botId + generation + communityId) before outbound send.
+  const scopedApi = telegramApi(
+    {
+      botId: BOT_ID,
+      botToken: BOT_TOKEN,
+      communityOrigin: origin,
+      scope: { communityId: communityA, botId: BOT_ID, generation: 2 },
+    },
+    async () => {
+      throw new Error("should_not_call_transport");
+    },
+  );
+  await assert.rejects(
+    () =>
+      scopedApi.send(
+        {
+          communityId: communityA,
+          botId: BOT_ID,
+          generation: 1,
+          chatId: "7001",
+          userId: "7001",
+        },
+        { kind: "text", text: "stale" },
+      ),
+    /telegram_wrong_bot/,
+  );
+});
+
+test("selected-post catalog, reference-audio readiness, and speech admission policy widening enforce fail-closed invariants", async (t) => {
+  const origin = "https://catalog-community.example";
+  const communityId = ("0x" + "a".repeat(64)) as Hex;
+  const postsContract = ("0x" + "b".repeat(40)) as Address;
+  const postId = ("0x" + "c".repeat(64)) as Hex;
+  const txHash = ("0x" + "d".repeat(64)) as Hex;
+  const lyrics = createLyrics(
+    { chainId: 6343, postsContract, communityId, postId },
+    TWELVE_STUDY_LINES,
+    "en",
+  );
+  const lyricsBytes = new TextEncoder().encode(canonical(lyrics));
+  const lyricsPin = await preparePin(lyricsBytes, "application/json");
+  const audioBytes = new Uint8Array(4096).fill(0x55);
+  const audioPin = await preparePin(audioBytes, "audio/mpeg");
+  const post = validatePost({
+    schema: "pirate.community-post/4",
+    chainId: 6343,
+    communityId,
+    postsContract,
+    postId,
+    authorId: ("0x" + "e".repeat(64)) as Hex,
+    kind: "song",
+    revision: 1,
+    configurationRevision: 1,
+    publishedAt: 1796600000,
+    title: "Catalog Pin Song",
+    language: "en",
+    rating: "general",
+    media: [
+      {
+        role: "audio",
+        uri: audioPin.uri,
+        sha256: audioPin.sha256,
+        byteLength: audioBytes.byteLength,
+        mediaType: "audio/mpeg",
+      },
+      {
+        role: "lyrics",
+        uri: lyricsPin.uri,
+        sha256: lyricsPin.sha256,
+        byteLength: lyricsBytes.byteLength,
+        mediaType: "application/json",
+      },
+    ],
+    admission: {
+      policyVersion: CATALOG_OWNER_POLICY_VERSION,
+      policySha256: CATALOG_OWNER_POLICY_HASH,
+      decision: "publish",
+      rating: "general",
+      coverDisplayed: false,
+      evidenceSha256: hashText("catalog-pin-ev") as Hex,
+      automatedContent: "deferred",
+      declarationSource: "operator_declared",
+    },
+    registration: ABSENT_REGISTRATION,
+    terms: { revision: 1, allowsDerivatives: false },
+    recognition: {
+      namespace: hashText("catalog-pin-ns") as Hex,
+      profileSha256: hashText("catalog-pin-prof") as Hex,
+      intentSha256: hashText("catalog-pin-intent") as Hex,
+      reservationId: hashText("catalog-pin-res") as Hex,
+      recordingId: hashText("catalog-pin-rec") as Hex,
+    },
+  });
+  const selection = {
+    schema: "pirate.telegram-public-study-post/1",
+    origin,
+    chainId: 6343,
+    communityId,
+    postsContract,
+    postId,
+    transactionHash: txHash,
+    manifestSha256: hashJson(post),
+    audioSha256: audioPin.sha256,
+    lyricsSha256: lyricsPin.sha256,
+    lyricRevision: lyrics.revision,
+  };
+  const parsedSelection = selectedTelegramStudyPost(selection);
+  const parsedLines = studySourceLines(lyrics).lines.map((entry) => entry.line);
+
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } }",
+    compatibilityDate: "2026-08-06",
+    r2Buckets: ["MEDIA"],
+  });
+  t.after(() => mf.dispose());
+  const bucket = (await mf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+  const clipMap = new Map<string, Uint8Array<ArrayBuffer>>();
+  const referenceSelection = {
+    schema: "pirate.telegram-reference-audio-selection/1",
+    chainId: 6343,
+    communityId,
+    postsContract,
+    postId,
+    lyricRevision: lyrics.revision,
+    clips: await Promise.all(
+      parsedLines.map(async (line, idx) => {
+        const bytes = makeOggBytes(`ref-line-${idx}`);
+        clipMap.set(line.lineId, bytes);
+        await bucket.put(publicReferenceAudioKey(line), bytes, {
+          customMetadata: {
+            communityid: line.communityId,
+            postid: line.postId,
+            lineid: line.lineId,
+            lineversion: String(line.lineVersion),
+            lyricrevision: String(line.lyricRevision),
+          },
+        });
+        return {
+          lineId: line.lineId,
+          lineVersion: line.lineVersion,
+          sha256: sha256(bytes),
+          byteLength: bytes.byteLength,
+        };
+      }),
+    ),
+  };
+  selectedTelegramReferenceAudio(referenceSelection, parsedSelection);
+
+  const readSite = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.pathname === `/api/public/posts/${postId}/proof`) {
+      return Response.json({
+        schema: "pirate.community-publication-proof/1",
+        transactionHash: txHash,
+        post,
+      });
+    }
+    return new Response("not_found", { status: 404 });
+  };
+  const readIpfs = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.pathname === `/ipfs/${lyricsPin.uri.slice("ipfs://".length)}`) {
+      return new Response(lyricsBytes, {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not_found", { status: 404 });
+  };
+
+  // Selected-post catalog enforces bot scope when bound.
+  const catalog = telegramSelectedPostCatalog({
+    selection,
+    scope: { communityId, botId: BOT_ID, generation: 1 },
+    readSite,
+    readIpfs,
+    referenceAudio: verifiedTelegramReferenceAudio(
+      referenceSelection,
+      parsedSelection,
+      telegramReferenceAudioPort({ bucket, origin }),
+    ),
+  });
+  const goodActor: ChatActor = {
+    communityId,
+    botId: BOT_ID,
+    generation: 1,
+    chatId: "8001",
+    userId: "8001",
+  };
+  const wrongBotActor: ChatActor = { ...goodActor, botId: "12345" };
+  const list = await catalog.list(goodActor, null);
+  assert.equal(list.songs.length, 1);
+  assert.equal(list.songs[0]!.title, "Catalog Pin Song");
+  await assert.rejects(
+    () => catalog.list(wrongBotActor, null),
+    /telegram_wrong_bot/,
+  );
+
+  // Readiness check: incomplete pair fails closed; bare text-only passes; full 12-clip reference mode passes and gates registration.
+  const publicAudio = {
+    async readPublicAudio(audio: {
+      url: string;
+      sha256: string;
+      byteLength: number;
+    }) {
+      const lineId = audio.url.split("/").at(-1)!;
+      const clip = clipMap.get(lineId);
+      assert(clip);
+      return clip;
+    },
+  };
+  await assert.rejects(
+    () =>
+      telegramReferenceReadiness({
+        selection,
+        reference: referenceSelection,
+        publicAudio,
+        readSite,
+        readIpfs,
+      }),
+    /telegram_reference_binding_incomplete/,
+  );
+  const bare = await telegramReferenceReadiness({
+    selection,
+    publicAudio,
+    readSite,
+    readIpfs,
+  });
+  assert.equal(bare.mode, "text-only");
+  assert.equal(bare.ready, true);
+
+  let registrarCalls = 0;
+  const regResult = await telegramWebhookRegistrationAfterReferenceReadiness({
+    selection,
+    reference: referenceSelection,
+    bucket,
+    publicAudio,
+    readSite,
+    readIpfs,
+    registrar: async () => {
+      registrarCalls++;
+    },
+  });
+  assert.equal(regResult.readiness.mode, "reference");
+  assert.equal(regResult.readiness.ready, true);
+  assert.equal(regResult.readiness.checked, parsedLines.length);
+  assert.equal(regResult.registered, true);
+  assert.equal(registrarCalls, 1);
+
+  const cmd = pinnedTelegramReferenceCommand(
+    {
+      schema: "pirate.telegram-reference-readback/1",
+      operation: "readback",
+      selectedPost: selection,
+      referenceAudio: referenceSelection,
+    },
+    selection,
+    referenceSelection,
+  );
+  assert.equal(cmd.operation, "readback");
+
+  // Speech admission policy widening carries charged reservations across {1,1,0} -> {6,1,5} -> {61,1,60} and rejects arbitrary caps.
+  const s = makeAlarmStorage();
+  const basePolicy = { communityId, keyGeneration: "k1" };
+  new CommunitySpeechAdmission(s.storage, {
+    ...basePolicy,
+    dailyUnits: 1,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 0,
+  });
+  const adm6 = new CommunitySpeechAdmission(s.storage, {
+    ...basePolicy,
+    dailyUnits: 6,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 5,
+  });
+  const res1 = adm6.reserve({
+    communityId,
+    keyGeneration: "k1",
+    channel: "telegram-trial",
+    requestId: "req-1",
+    payloadDigest: ("0x" + "1".repeat(64)) as Hex,
+    units: 1,
+  });
+  assert.equal(res1.state, "reserved");
+  const adm61 = new CommunitySpeechAdmission(s.storage, {
+    ...basePolicy,
+    dailyUnits: 61,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 60,
+  });
+  const resReplay = adm61.reserve({
+    communityId,
+    keyGeneration: "k1",
+    channel: "telegram-trial",
+    requestId: "req-1",
+    payloadDigest: ("0x" + "1".repeat(64)) as Hex,
+    units: 1,
+  });
+  assert.equal(resReplay.state, "reserved");
+  assert.throws(
+    () =>
+      new CommunitySpeechAdmission(s.storage, {
+        ...basePolicy,
+        dailyUnits: 99,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 98,
+      }),
+    /speech_admission_policy_changed/,
+  );
+  s.close();
+
+  // Verify telegramSelectedPostMount wires webhookOrigin + bot scope cleanly.
+  const sm = makeAlarmStorage();
+  const selectedMount = telegramSelectedPostMount({
+    storage: sm.storage,
+    selection,
+    webhookOrigin: "https://webhook-host.example",
+    webhookSecret: WEBHOOK_SECRET,
+    registration: { communityId, botId: BOT_ID, generation: 1, enabled: true },
+    readSite,
+    readIpfs,
+    speech: {
+      admission: new CommunitySpeechAdmission(sm.storage, {
+        communityId,
+        keyGeneration: "k1",
+        dailyUnits: 61,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 60,
+      }),
+      keyGeneration: "k1",
+      transcriber: {
+        providerRetention: "stored",
+        async transcribe() {
+          return { text: parsedLines[0]!.text, language: "en" };
+        },
+      },
+    },
+    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+    files: {
+      async read() {
+        throw new Error("unused");
+      },
+    },
+    delivery: {
+      async send() {
+        return { messageId: 1 };
+      },
+    },
+  });
+  assert.equal(
+    (
+      await selectedMount.fetch(
+        new Request("https://wrong.example/api/telegram/webhook", {
+          method: "POST",
+        }),
+      )
+    ).status,
+    404,
+  );
+  sm.close();
+});
+
+test(
+  "installed Linux workerd runtime mounts /api/telegram/webhook, SQLite DO, and real alarms: /start shows songs first, one choice completes a full 10-line graded lesson without signup, and cold restart + redelivery has exact 1 effect",
+  { timeout: 180_000 },
+  async (t) => {
+    const workerdBin = require.resolve("@cloudflare/workerd-linux-64/bin/workerd");
+    const workerdCapnp = require.resolve("workerd/workerd.capnp");
+    const miniflareWorkersRoot = join(
+      WORKSPACE_ROOT,
+      "node_modules/miniflare/dist/src/workers",
+    );
+
+    // Short path under /tmp so AF_UNIX socket stays well under 108 bytes.
+    const root = await mkdtemp("/tmp/pw2-tg-");
+    const releaseRoot = join(root, "rel");
+    const dirs = {
+      database: join(root, "s/db"),
+      objects: join(root, "s/obj"),
+      jobs: join(root, "s/jobs"),
+      scheduler: join(root, "s/sched"),
+      readiness: join(root, "s/rdy"),
+      telegram: join(root, "s/tg"),
+      secrets: join(root, "sec"),
+      tls: join(root, "tls"),
+      assets: join(releaseRoot, "assets"),
+    };
+    for (const d of [releaseRoot, ...Object.values(dirs)]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+    }
+
+    let activeWorkerd: ChildProcess | undefined;
+    const stopWorkerd = async () => {
+      if (!activeWorkerd || activeWorkerd.exitCode !== null) return;
+      const proc = activeWorkerd;
+      const exited = new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          resolve();
+        }, 15_000);
+        proc.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      proc.kill("SIGTERM");
+      await exited;
+      activeWorkerd = undefined;
+    };
+
+    const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
+    hosted.state.clock = Math.floor(Date.now() / 1000) - 5;
+
+    // Simulated Telegram + speech + RPC + IPFS HTTP server routed by workerd's fixtureTransport!
+    const telegramEvents: Array<{
+      method: string;
+      chatId?: string;
+      text?: string;
+      caption?: string;
+      messageId?: number;
+      targetMessageId?: number;
+      replyMarkup?: unknown;
+      voiceBytes?: number;
+      voiceMagic?: string;
+    }> = [];
+    let nextTgMessageId = 500;
+    let failPinOnceForChat: string | null = null;
+    let pinFailuresInjected = 0;
+    let speechCallCount = 0;
+    const voiceTranscripts = new Map<string, string>();
+    const voiceBlobs = new Map<string, Uint8Array<ArrayBuffer>>();
+    const hostedUrl = new URL(hosted.proxyUrl);
+
+    const pickFixturePeer = () => {
+      for (const addrs of Object.values(networkInterfaces())) {
+        for (const addr of addrs ?? []) {
+          if (addr.family !== "IPv4" || addr.internal) continue;
+          const octets = addr.address.split(".").map(Number);
+          if (
+            octets[0] === 10 ||
+            (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
+            (octets[0] === 192 && octets[1] === 168)
+          ) {
+            return addr.address;
+          }
+        }
+      }
+      throw new Error("no_rfc1918_interface_for_fixture_transport");
+    };
+    const fixturePeer = pickFixturePeer();
+    const fixturePort = await reservePort(fixturePeer);
+    const fixtureServer = createHttpServer(async (req, res) => {
+      try {
+        const url = new URL(req.url ?? "/", `http://${fixturePeer}:${fixturePort}`);
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const bodyBuf = Buffer.concat(chunks);
+
+        if (url.pathname.startsWith("/fixture/telegram/file/bot")) {
+          const filePath = url.pathname.split("/").at(-1)!;
+          const blob = voiceBlobs.get(filePath);
+          if (!blob) {
+            res.writeHead(404);
+            res.end("not_found");
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "audio/ogg",
+            "content-length": String(blob.byteLength),
+          });
+          res.end(blob);
+          return;
+        }
+
+        if (url.pathname.startsWith("/fixture/telegram/bot")) {
+          const method = url.pathname.split("/").at(-1)!;
+          const contentType = req.headers["content-type"] ?? "";
+          if (method === "getFile") {
+            const parsed = JSON.parse(bodyBuf.toString("utf8")) as {
+              file_id: string;
+            };
+            const blob = voiceBlobs.get(parsed.file_id);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                result: {
+                  file_path: parsed.file_id,
+                  file_size: blob?.byteLength ?? 0,
+                  file_unique_id: `uniq-${parsed.file_id}`,
+                },
+              }),
+            );
+            return;
+          }
+          if (method === "sendVoice") {
+            const formReq = new Request("http://local/upload", {
+              method: "POST",
+              headers: { "content-type": contentType },
+              body: bodyBuf,
+            });
+            const form = await formReq.formData();
+            const voiceFile = form.get("voice") as File | null;
+            const voiceArr = voiceFile
+              ? new Uint8Array(await voiceFile.arrayBuffer())
+              : new Uint8Array();
+            const msgId = ++nextTgMessageId;
+            telegramEvents.push({
+              method,
+              chatId: String(form.get("chat_id") ?? ""),
+              caption: form.get("caption") ? String(form.get("caption")) : undefined,
+              replyMarkup: form.get("reply_markup")
+                ? JSON.parse(String(form.get("reply_markup")))
+                : undefined,
+              messageId: msgId,
+              voiceBytes: voiceArr.byteLength,
+              voiceMagic: new TextDecoder().decode(voiceArr.subarray(0, 4)),
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: { message_id: msgId } }));
+            return;
+          }
+          const parsed = JSON.parse(bodyBuf.toString("utf8")) as Record<
+            string,
+            unknown
+          >;
+          if (method === "pinChatMessage") {
+            if (failPinOnceForChat && String(parsed.chat_id) === failPinOnceForChat) {
+              failPinOnceForChat = null;
+              pinFailuresInjected++;
+              res.writeHead(429, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error_code: 429,
+                  description: "simulated_transient_pin_retry",
+                  parameters: { retry_after: 2 },
+                }),
+              );
+              return;
+            }
+            telegramEvents.push({
+              method,
+              chatId: String(parsed.chat_id),
+              targetMessageId: Number(parsed.message_id),
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, result: true }));
+            return;
+          }
+          const msgId =
+            method === "editMessageText"
+              ? Number(parsed.message_id)
+              : ++nextTgMessageId;
+          telegramEvents.push({
+            method,
+            chatId: String(parsed.chat_id),
+            text: typeof parsed.text === "string" ? parsed.text : undefined,
+            replyMarkup: parsed.reply_markup,
+            messageId: msgId,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, result: { message_id: msgId } }));
+          return;
+        }
+
+        if (url.pathname.startsWith("/fixture/speech")) {
+          speechCallCount++;
+          const contentType = req.headers["content-type"] ?? "";
+          const formReq = new Request("http://local/speech", {
+            method: "POST",
+            headers: { "content-type": contentType },
+            body: bodyBuf,
+          });
+          const form = await formReq.formData();
+          const file = form.get("file") as File;
+          const raw = Buffer.from(await file.arrayBuffer()).toString("utf8");
+          const matched = [...voiceTranscripts.entries()].find(([tag]) =>
+            raw.includes(tag),
+          );
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              text: matched ? matched[1] : "unrecognized speech",
+              language_code: "en",
+              language_probability: 0.99,
+            }),
+          );
+          return;
+        }
+
+        if (url.pathname.startsWith("/fixture/ipfs/ipfs/")) {
+          const cid = url.pathname.slice("/fixture/ipfs/ipfs/".length);
+          const pinned = hosted.pins.get(`ipfs://${cid}`);
+          if (!pinned) {
+            res.writeHead(404);
+            res.end("not_found");
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": String(pinned.byteLength),
+          });
+          res.end(pinned);
+          return;
+        }
+
+        // Forward /fixture/rpc to hostedFixture JSON-RPC proxy.
+        const stripped =
+          url.pathname.replace(/^\/fixture\/rpc/, "") + url.search;
+        const fwd = httpRequest(
+          {
+            hostname: hostedUrl.hostname,
+            port: Number(hostedUrl.port),
+            path: stripped || "/",
+            method: req.method,
+            headers: { ...req.headers, host: hostedUrl.host },
+          },
+          (up) => {
+            res.writeHead(up.statusCode ?? 502, up.headers);
+            up.pipe(res);
+          },
+        );
+        fwd.on("error", (err) => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end(String(err));
+        });
+        fwd.end(bodyBuf);
+      } catch (error) {
+        if (!res.headersSent) res.writeHead(500);
+        res.end(String(error));
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      fixtureServer.once("error", reject);
+      fixtureServer.listen(fixturePort, fixturePeer, () => resolve());
+    });
+
+    t.after(async () => {
+      await stopWorkerd();
+      await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+      await hosted.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // Generate disposable self-signed TLS key/cert for workerd HTTPS ingress.
+    const originHost = "telegram-linux.example";
+    const origin = `https://${originHost}`;
+    const tlsKeyFile = join(dirs.tls, "server.key");
+    const tlsCertFile = join(dirs.tls, "server.crt");
+    await execFileAsync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      tlsKeyFile,
+      "-out",
+      tlsCertFile,
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${originHost}`,
+      "-addext",
+      `subjectAltName=DNS:${originHost},IP:127.0.0.1`,
+    ]);
+    const tlsCa = await readFile(tlsCertFile);
+
+    // Bundle real installed Linux runtime workers into releaseRoot.
+    const bundleWorker = async (
+      entry: string,
+      outName: string,
+      external: string[] = ["node:*", "cloudflare:workers"],
+    ) => {
+      const built = await esbuild({
+        absWorkingDir: WORKSPACE_ROOT,
+        entryPoints: [entry],
+        bundle: true,
+        write: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2024",
+        external,
+        logLevel: "silent",
+      });
+      await writeFile(join(releaseRoot, outName), built.outputFiles![0]!.contents);
+    };
+    await Promise.all([
+      bundleWorker("services/linux-community.ts", "application.mjs", ["node:*"]),
+      bundleWorker("deploy/linux/durable-queue-worker.ts", "queue.mjs"),
+      bundleWorker("deploy/linux/durable-maintenance-worker.ts", "maintenance.mjs"),
+      bundleWorker(
+        "deploy/linux/web2-fixture-egress.worker.ts",
+        "web2-fixture-egress.worker.mjs",
+      ),
+      bundleWorker("deploy/linux/full-startup.worker.ts", "full-startup.worker.mjs"),
+      bundleWorker(
+        "deploy/linux/selected-handler-observer.worker.ts",
+        "selected-handler-observer.worker.mjs",
+      ),
+      bundleWorker(
+        "deploy/linux/maintenance.bootstrap.mjs",
+        "maintenance.bootstrap.mjs",
+        ["node:*"],
+      ),
+      copyFile(
+        join(WORKSPACE_ROOT, "deploy/linux/assets.worker.mjs"),
+        join(releaseRoot, "assets.worker.mjs"),
+      ),
+      copyFile(
+        join(WORKSPACE_ROOT, "deploy/linux/deny.worker.mjs"),
+        join(releaseRoot, "deny.worker.mjs"),
+      ),
+      copyFile(
+        join(WORKSPACE_ROOT, "deploy/linux/full-gateway.worker.mjs"),
+        join(releaseRoot, "full-gateway.worker.mjs"),
+      ),
+      copyFile(
+        join(miniflareWorkersRoot, "d1/database.worker.js"),
+        join(releaseRoot, "database.worker.js"),
+      ),
+      copyFile(
+        join(miniflareWorkersRoot, "r2/bucket.worker.js"),
+        join(releaseRoot, "bucket.worker.js"),
+      ),
+      copyFile(
+        join(miniflareWorkersRoot, "shared/object-entry.worker.js"),
+        join(releaseRoot, "object-entry.worker.js"),
+      ),
+      copyFile(
+        join(miniflareWorkersRoot, "shared/index.worker.js"),
+        join(releaseRoot, "shared.worker.js"),
+      ),
+      copyFile(
+        join(miniflareWorkersRoot, "shared/zod.worker.js"),
+        join(releaseRoot, "zod.worker.js"),
+      ),
+      copyFile(workerdCapnp, join(releaseRoot, "workerd.capnp")),
+    ]);
+    await writeFile(
+      join(dirs.assets, "index.html"),
+      "<!doctype html><html><body>Telegram Linux Test</body></html>\n",
+    );
+    await writeFile(
+      join(releaseRoot, "asset-index.json"),
+      JSON.stringify({
+        "index.html": {
+          sha256: shaHex(
+            "<!doctype html><html><body>Telegram Linux Test</body></html>\n",
+          ),
+          contentType: "text/html; charset=utf-8",
+        },
+      }),
+    );
+
+    // Build base 19 Web2 migrations + 3 fresh overlays into migration-plan.json.
+    const migrationDir = join(
+      WORKSPACE_ROOT,
+      "apps/community-wizard/infra/migrations",
+    );
+    const baseMigrations = [
+      "0001_setup.sql",
+      "0002_first_song.sql",
+      "0003_publication_journal.sql",
+      "0004_creator_connection.sql",
+      "0005_input_capabilities.sql",
+      "0006_song_stems.sql",
+      "0007_owner_curated.sql",
+      "0008_karaoke.sql",
+      "0009_study.sql",
+      "0010_study_retention.sql",
+      "0011_manual_rewards.sql",
+      "0012_owner_budget_windows.sql",
+      "0013_learning_authorization.sql",
+      "0014_reward_closure_snapshots.sql",
+      "0015_community_media.sql",
+      "0016_dance.sql",
+      "0017_dance_canonical_controls.sql",
+      "0018_learning_authority.sql",
+      "0019_community_profiles.sql",
+    ];
+    const split = await execFileAsync("/usr/bin/python3", [
+      "-B",
+      join(WORKSPACE_ROOT, "deploy/linux/split-migrations.py"),
+      migrationDir,
+      JSON.stringify(baseMigrations),
+    ]);
+    const migrations = JSON.parse(split.stdout) as Array<{
+      name: string;
+      sha256: string;
+      sql: string;
+      statements: string[];
+    }>;
+    const releaseSha256 = shaHex("telegram-installed-linux-release-v1");
+    const overlayNames = [
+      "packages/community/catalog-phase-rebuild.sql",
+      "packages/community/catalog-obligation.sql",
+      "packages/community/native-business.sql",
+    ];
+    const overlaySplit = await execFileAsync("/usr/bin/python3", [
+      "-B",
+      join(WORKSPACE_ROOT, "deploy/linux/split-migrations.py"),
+      WORKSPACE_ROOT,
+      JSON.stringify(overlayNames),
+      "web2-first-song/1",
+    ]);
+    const rawOverlays = JSON.parse(overlaySplit.stdout) as Array<{
+      name: string;
+      sha256: string;
+      sql: string;
+      statements: string[];
+    }>;
+    const web2Schema: Web2SchemaPlan = {
+      schema: "pirate.linux-web2-schema/1",
+      overlays: rawOverlays,
+    };
+    const migrationPlanFile = join(releaseRoot, "migration-plan.json");
+    await writeFile(
+      migrationPlanFile,
+      JSON.stringify({
+        schema: "pirate.linux-migration-plan/1",
+        qualificationOnly: true,
+        releaseSha256,
+        migrations,
+        web2Schema,
+      }),
+    );
+
+    // Register Web2 community on local Anvil + Directory V3 via hostedFixture!
+    const recognitionSigner = privateKeyToAccount(`0x${"57".repeat(32)}`);
+    const recognitionPublicProfile = {
+      schema: "pirate.recognition-profile/1" as const,
+      namespace: hashText("tg-linux-recognition-namespace") as Hex,
+      origin: "https://recognition.tg-linux.example",
+      signer: recognitionSigner.address.toLowerCase() as Address,
+      providerBindingSha256: hashText("tg-linux-provider-binding") as Hex,
+    };
+    const recognitionProfile = {
+      ...recognitionPublicProfile,
+      sha256: hashJson(recognitionPublicProfile) as Hex,
+    };
+    const input = await hosted.permissionless();
+    input.config.app.origin = origin;
+    input.config.feed.endpoint = origin + "/api/feed";
+    input.config.policies.admission = {
+      version: CATALOG_OWNER_POLICY_VERSION,
+      sha256: CATALOG_OWNER_POLICY_HASH,
+    };
+    input.config.policies.recognition = recognitionProfile;
+    const configurationBytes = new TextEncoder().encode(canonical(input.config));
+    const configurationPin = await preparePin(
+      configurationBytes,
+      "application/json",
+    );
+    hosted.pins.set(configurationPin.uri, configurationBytes);
+    input.body.config = input.config;
+    input.body.uri = configurationPin.uri;
+    const prepared = await hosted.prepare(input);
+    const redeemed = await hosted.post("/redeem", prepared.registrationAuth);
+    assert.equal(redeemed.status, 200);
+    await hosted.mine();
+    const registrationTxHash = (
+      redeemed.body as {
+        operations: Array<{ kind: string; transactionHash?: Hex }>;
+      }
+    ).operations.find((op) => op.kind === "registration")?.transactionHash;
+    assert(registrationTxHash);
+    const regReceipt = await hosted.client.getTransactionReceipt({
+      hash: registrationTxHash,
+    });
+
+    const communityId = input.config.communityId;
+    const installationId = input.config.installationId;
+    const durableScope = shaHex("scope:" + installationId);
+    const deployment = {
+      schema: "pirate.community-deployment/2" as const,
+      origin,
+      name: input.config.app.label,
+      planId: hashText("tg-linux-plan").slice(2),
+      postingPeriod: "tg-linux-period",
+      rpcUrl: "https://rpc.fixture.test",
+      ipfsGateways: ["https://ipfs.fixture.test"],
+      managedOrigin: "https://managed.fixture.test",
+      directoryProfile: web2ProfileDocument(input.profile),
+      posts: hosted.posts,
+      freshness: { maxSafeBlockAgeSeconds: "3600" },
+    };
+    const draft: LinuxWeb2Draft = linuxWeb2DraftFrom({
+      schema: "pirate.linux-web2-draft/1",
+      name: deployment.name,
+      origin: deployment.origin,
+      deployment,
+      configuration: input.config,
+      enrollment: {
+        schema: "pirate.hosted-enrollment-status/1",
+        enrollmentId: prepared.e.id,
+        communityId,
+        installationId,
+        profile: deployment.directoryProfile,
+        configurationUri: input.body.uri,
+        operations: [
+          {
+            kind: "registration",
+            state: "consumed",
+            transactionHash: registrationTxHash,
+            receipt: {
+              transactionHash: regReceipt.transactionHash,
+              blockNumber: String(regReceipt.blockNumber),
+              blockHash: regReceipt.blockHash,
+              status: regReceipt.status,
+            },
+          },
+        ],
+      },
+      authorization: {
+        enrollment: enrollmentDocument(prepared.e),
+        controllerSignature: prepared.auth.controllerSignature,
+      },
+    });
+
+    // Create signed Web2NativeOriginal bound to this exact deployment.
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const signingKey = privateKey.export({ format: "der", type: "pkcs8" });
+    const trust: TrustAnchor = {
+      keyId: "tg-linux-test-issuer",
+      spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+    };
+    const readbackKeyFile = join(dirs.secrets, "readback.key");
+    const botTokenFile = join(dirs.secrets, "telegram-bot.token");
+    const webhookSecretFile = join(dirs.secrets, "telegram-webhook.secret");
+    const speechKeyFile = join(dirs.secrets, "speech.key");
+    const publisherKeyFile = join(dirs.secrets, "publisher.key");
+    await writeFile(readbackKeyFile, shaHex("readback-key"), { mode: 0o600 });
+    await writeFile(botTokenFile, BOT_TOKEN, { mode: 0o600 });
+    await writeFile(webhookSecretFile, WEBHOOK_SECRET, { mode: 0o600 });
+    await writeFile(speechKeyFile, "fixture-speech-key-1234567890", {
+      mode: 0o600,
+    });
+    await writeFile(publisherKeyFile, "0x" + "5".padStart(64, "0") + "\n", {
+      mode: 0o600,
+    });
+
+    const listenPort = await reservePort("127.0.0.1");
+    const probePlanFile = join(dirs.secrets, "probe-plan.json");
+    await writeFile(probePlanFile, JSON.stringify({ probes: [] }), {
+      mode: 0o600,
+    });
+
+    const graph: NativeGraph = {
+      installationId,
+      durableScope,
+      releaseRoot,
+      schemaPath: join(releaseRoot, "workerd.capnp"),
+      stateRoots: {
+        database: dirs.database,
+        objects: dirs.objects,
+        jobs: dirs.jobs,
+        scheduler: dirs.scheduler,
+        readiness: dirs.readiness,
+        telegram: dirs.telegram,
+      },
+      socket: join(root, "ctrl.sock"),
+      applicationBindings: [
+        { name: "COMMUNITY_NAME", text: deployment.name },
+        { name: "PLAN_ID", text: deployment.planId },
+        { name: "APPLICATION_PROFILE_HASH", text: "0x" + "1".repeat(64) },
+        { name: "TELEGRAM_BOT_ID", text: BOT_ID },
+        { name: "TELEGRAM_BOT_GENERATION", text: "1" },
+        { name: "TELEGRAM_API_ORIGIN", text: "https://telegram.fixture.test" },
+        {
+          name: "TELEGRAM_SPEECH_ENDPOINT",
+          text: "https://speech.fixture.test/v1/speech-to-text",
+        },
+      ],
+      actors: [],
+      requiredRoles: [
+        "application",
+        "database",
+        "objects",
+        "jobs",
+        "scheduler",
+        "assets",
+        "telegram",
+      ],
+      queueConfiguration: {
+        version: 1,
+        scope: durableScope,
+        name: "community-jobs",
+        batchSize: 1,
+        maxAttempts: 3,
+        leaseMs: 30_000,
+        retryDelaySeconds: 5,
+        defaultDelaySeconds: 0,
+        maxEntries: 1000,
+        maxBytes: 1_048_576,
+      },
+      maintenanceConfiguration: {
+        version: 1,
+        scope: durableScope,
+        name: "community-maintenance",
+        intervalSeconds: 60,
+        retryDelaySeconds: 15,
+        leaseMs: 30_000,
+      },
+      directoryRuntimeBinding: JSON.stringify(deployment),
+      allowedOrigins: [
+        "https://rpc.fixture.test",
+        "https://ipfs.fixture.test",
+        "https://telegram.fixture.test",
+        "https://speech.fixture.test",
+      ],
+      secretBindings: [
+        { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: publisherKeyFile },
+        { name: "TELEGRAM_BOT_TOKEN", path: botTokenFile },
+        { name: "TELEGRAM_WEBHOOK_SECRET", path: webhookSecretFile },
+        { name: "ALIGNMENT_ELEVENLABS_API_KEY", path: speechKeyFile },
+      ],
+      listenAddress: `127.0.0.1:${listenPort}`,
+      tls: { keyFile: tlsKeyFile, certificateFile: tlsCertFile },
+      migrationPlanFile,
+      probePlanFile,
+      readbackKeyFile,
+      fixtureTransport: {
+        schema: "pirate.linux-local-fixture-transport/1",
+        peer: fixturePeer,
+        routes: [
+          {
+            origin: "https://rpc.fixture.test",
+            upstream: `http://${fixturePeer}:${fixturePort}/fixture/rpc`,
+          },
+          {
+            origin: "https://ipfs.fixture.test",
+            upstream: `http://${fixturePeer}:${fixturePort}/fixture/ipfs`,
+          },
+          {
+            origin: "https://telegram.fixture.test",
+            upstream: `http://${fixturePeer}:${fixturePort}/fixture/telegram`,
+          },
+          {
+            origin: "https://speech.fixture.test",
+            upstream: `http://${fixturePeer}:${fixturePort}/fixture/speech`,
+          },
+        ],
+      },
+    };
+
+    const fullRelease = {
+      schema: "pirate.complete-linux-web2-release/1" as const,
+      sourceHead: "a".repeat(40),
+      sourceTree: "b".repeat(40),
+      root: releaseRoot,
+      sourceRoot: join(releaseRoot, "source"),
+      execution: {
+        node: "toolchain/node" as const,
+        nodeSha256: "c".repeat(64),
+        nodeVersion: "v24.18.1" as const,
+        loader: "toolchain/node_modules/tsx/dist/loader.mjs" as const,
+        tsxVersion: "4.20.6" as const,
+        backend: "source/backend.ts" as const,
+      },
+      files: { "application.mjs": shaHex("app") },
+      sourceHashes: { "services/linux-community.ts": shaHex("linux") },
+      requiredRoles: graph.requiredRoles,
+      graph,
+      artifactDigest: "0x" + "d".repeat(64),
+      sourceDigest: "0x" + "e".repeat(64),
+      imageId: "sha256:" + "f".repeat(64),
+    };
+    const signedAppRelease = signRecord(
+      web2ApplicationReleaseBody(fullRelease),
+      trust,
+      signingKey,
+    );
+    const originalPlanBody = {
+      schema: "pirate.linux-web2-install-plan/1" as const,
+      installationId,
+      planId: "web2-" + draft.enrollment.enrollmentId.slice(2),
+      generation: 1,
+      durableScope,
+      hostFingerprint: "h".repeat(64),
+      releaseArtifactDigest: fullRelease.artifactDigest,
+      releaseSourceDigest: fullRelease.sourceDigest,
+      targetDigest: "t".repeat(64),
+      draft,
+      enrollment: {
+        schema: "pirate.linux-web2-enrollment-evidence/1" as const,
+        transactionHash: registrationTxHash,
+        registrationBlock: String(regReceipt.blockNumber),
+        registrationBlockHash: regReceipt.blockHash,
+        safeBlock: String(regReceipt.blockNumber),
+        safeBlockHash: regReceipt.blockHash,
+        observedAt: String(hosted.state.clock),
+        configurationRevision: input.config.configurationRevision,
+        configurationSha256: hashText(canonical(draft.configuration)),
+      },
+      registrationAuthority: {
+        registrar: hosted.directory,
+        registrarRevision: String(hosted.policy.registrarRevision),
+        maxSafeBlockAgeSeconds: "3600",
+      },
+    };
+    const signedOriginalPlan = signRecord(originalPlanBody, trust, signingKey);
+    const nativeOriginalRaw = JSON.stringify({
+      schema: "pirate.web2-native-application-original/1",
+      record: signedOriginalPlan,
+      release: signedAppRelease,
+      trust,
+      durableScope,
+    });
+    await web2NativeOriginal(nativeOriginalRaw);
+    const nativeOriginalFile = join(dirs.secrets, "web2-original-native.json");
+    await writeFile(nativeOriginalFile, nativeOriginalRaw, {
+      mode: 0o600,
+    });
+
+    const spawnWorkerd = async (capnpPath: string, label: string) => {
+      const stderrLines: string[] = [];
+      const child = spawn(
+        workerdBin,
+        ["serve", "--experimental", "--import-path", "/", "--verbose", capnpPath],
+        {
+          cwd: releaseRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      activeWorkerd = child;
+      child.stderr?.on("data", (d) => stderrLines.push(String(d)));
+      child.stdout?.on("data", (d) => stderrLines.push(String(d)));
+      child.once("exit", (code) => {
+        if (activeWorkerd === child) activeWorkerd = undefined;
+        if (code !== 0 && code !== null) {
+          console.error(
+            `[workerd:${label}] exit=${code}\n${stderrLines.join("")}`,
+          );
+        }
+      });
+      return { child, stderr: () => stderrLines.join("") };
+    };
+
+    // 1. Initialize fresh Linux D1 + R2 using real maintenance.bootstrap.mjs in workerd!
+    const initCapnp = join(root, "init.capnp");
+    await rm(graph.socket, { force: true });
+    await writeFile(
+      initCapnp,
+      renderFullNativeConfig(
+        graph,
+        "initialize",
+        undefined,
+        nativeOriginalFile,
+        graph.socket,
+      ),
+    );
+    await spawnWorkerd(initCapnp, "init");
+    const initRes = await waitForUnixPost(graph.socket, "/initialize", 25_000);
+    const initJson = JSON.parse(initRes.body) as {
+      initialized: boolean;
+      migrations: number;
+    };
+    assert.equal(initJson.initialized, true);
+    assert.equal(initJson.migrations, 19);
+    await stopWorkerd();
+
+    // 2. Publish one real song on-chain + pin audio/lyrics + seed publication obligation + admitted R2 reference clips!
+    const postId = ("0x" + randomBytes(32).toString("hex")) as Hex;
+    const ownerAuthorId = hashText("tg-linux-owner-author") as Hex;
+    const ownerAccountId = "11111111-1111-4111-8111-111111111111";
+    const ownerWallet = hosted.accounts.controller.address.toLowerCase();
+    const lyricsObj = createLyrics(
+      {
+        chainId: 6343,
+        postsContract: input.config.postsContract,
+        communityId,
+        postId,
+      },
+      TWELVE_STUDY_LINES,
+      "en",
+    );
+    const lyricsBytes = new TextEncoder().encode(canonical(lyricsObj));
+    const audioBytes = new Uint8Array(4096).fill(0x41);
+    const lyricsPin = await preparePin(lyricsBytes, "application/json");
+    const audioPin = await preparePin(audioBytes, "audio/mpeg");
+    hosted.pins.set(lyricsPin.uri, lyricsBytes);
+    hosted.pins.set(audioPin.uri, audioBytes);
+    const reservationId = hashText("tg-linux-res") as Hex;
+    const recordingId = hashText("tg-linux-rec") as Hex;
+    const intentJson = canonical({
+      communityId,
+      postId,
+      reservationId,
+      recordingId,
+    });
+    const intentSha256 = hashText(intentJson) as Hex;
+    const postManifest = validatePost({
+      schema: "pirate.community-post/4",
+      chainId: 6343,
+      postsContract: input.config.postsContract,
+      communityId,
+      postId,
+      authorId: ownerAuthorId,
+      kind: "song",
+      revision: 1,
+      configurationRevision: input.config.configurationRevision,
+      publishedAt: hosted.state.clock,
+      title: "Harbor Study Song",
+      language: "en",
+      rating: "general",
+      media: [
+        {
+          role: "audio",
+          uri: audioPin.uri,
+          sha256: audioPin.sha256,
+          byteLength: audioBytes.byteLength,
+          mediaType: "audio/mpeg",
+        },
+        {
+          role: "lyrics",
+          uri: lyricsPin.uri,
+          sha256: lyricsPin.sha256,
+          byteLength: lyricsBytes.byteLength,
+          mediaType: "application/json",
+        },
+      ],
+      admission: {
+        policyVersion: CATALOG_OWNER_POLICY_VERSION,
+        policySha256: CATALOG_OWNER_POLICY_HASH,
+        decision: "publish",
+        rating: "general",
+        coverDisplayed: false,
+        evidenceSha256: hashText("tg-linux-ev") as Hex,
+        automatedContent: "deferred",
+        declarationSource: "operator_declared",
+      },
+      registration: ABSENT_REGISTRATION,
+      terms: { revision: 1, allowsDerivatives: false },
+      recognition: {
+        namespace: input.config.policies.recognition!.namespace,
+        profileSha256: input.config.policies.recognition!.sha256,
+        intentSha256,
+        reservationId,
+        recordingId,
+      },
+    });
+    const postManifestBytes = new TextEncoder().encode(canonical(postManifest));
+    const postManifestPin = await preparePin(
+      postManifestBytes,
+      "application/json",
+    );
+    hosted.pins.set(postManifestPin.uri, postManifestBytes);
+    const publisherWallet = createWalletClient({
+      account: hosted.accounts.publisher,
+      chain: { ...foundry, id: 6343 },
+      transport: http(hosted.proxyUrl, { retryCount: 0 }),
+    });
+    const publishTxHash = await publisherWallet.sendTransaction({
+      to: input.config.postsContract,
+      data: encodeFunctionData({
+        abi: postsAbi,
+        functionName: "publishRevision",
+        args: [
+          communityId,
+          postId,
+          0n,
+          BigInt(input.config.configurationRevision),
+          ownerAuthorId,
+          0,
+          postManifestPin.sha256,
+          postManifestPin.uri,
+        ],
+      }),
+    });
+    await hosted.mine();
+
+    // Seed owner publisher row + publication_catalog_obligations in the freshly initialized D1 SQLite file.
+    const dbFiles = (await findFilesRecursive(dirs.database)).filter((f) =>
+      f.endsWith(".sqlite"),
+    );
+    let seededD1Path = "";
+    for (const dbFile of dbFiles) {
+      const sql = new DatabaseSync(dbFile);
+      try {
+        const hasTable = sql
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE name='publication_catalog_obligations'",
+          )
+          .get();
+        if (hasTable) {
+          const nowSec = hosted.state.clock;
+          const subId = "88888888-8888-4888-8888-888888888888";
+          const jobId = "99999999-9999-4999-8999-999999999999";
+          sql
+            .prepare(
+              `INSERT INTO community_accounts(account_id, author_id, created_at) VALUES(?,?,?)`,
+            )
+            .run(ownerAccountId, ownerAuthorId, nowSec);
+          sql
+            .prepare(
+              `INSERT INTO media_submissions(
+                submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+                metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+                object_key,upload_state,object_etag,created_at,sealed_at
+              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            )
+            .run(
+              subId,
+              ownerAccountId,
+              ownerAuthorId,
+              postId,
+              "idem-tg-linux-1",
+              hashText("req-tg-linux-1"),
+              JSON.stringify({
+                title: postManifest.title,
+                language: postManifest.language,
+                rating: postManifest.rating,
+                lyricsText: lyricsObj.sourceText,
+              }),
+              ownerWallet,
+              JSON.stringify({ mode: "owner_curated" }),
+              audioPin.sha256,
+              audioBytes.byteLength,
+              `submissions/${subId}/audio.mp3`,
+              "sealed",
+              "etag-tg-linux-1",
+              nowSec,
+              nowSec,
+            );
+          sql
+            .prepare(
+              `INSERT INTO publication_jobs(
+                job_id,submission_id,input_hash,authority_json,phase,
+                progress_json,revision,due_at,created_at,updated_at
+              ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+            )
+            .run(
+              jobId,
+              subId,
+              hashText("job-tg-linux-1"),
+              JSON.stringify({
+                policy: { version: CATALOG_OWNER_POLICY_VERSION },
+              }),
+              "published",
+              JSON.stringify({ transactionHash: publishTxHash }),
+              1,
+              nowSec,
+              nowSec,
+              nowSec,
+            );
+          sql
+            .prepare(
+              `INSERT INTO publication_catalog_obligations(
+                job_id,intent_json,intent_sha256,reservation_id,state,posting_json,chain_receipt_json,promotion_receipt_json
+              ) VALUES(?,?,?,?,?,?,?,?)`,
+            )
+            .run(
+              jobId,
+              intentJson,
+              intentSha256,
+              reservationId,
+              "complete",
+              JSON.stringify({ postId, transactionHash: publishTxHash }),
+              JSON.stringify({
+                transactionHash: publishTxHash,
+                status: "success",
+              }),
+              JSON.stringify({ promoted: true, reservationId }),
+            );
+          seededD1Path = dbFile;
+        }
+      } finally {
+        sql.close();
+      }
+    }
+    assert.ok(seededD1Path, "expected initialized D1 application sqlite file");
+
+    // Put admitted reference OggS clips for all 12 study lines into the real persisted workerd R2 directory
+    // using the exact same R2BucketObject uniqueKey ("objects-v1-<scope>") and objectName ("objects-<scope>")
+    // as renderFullNativeConfig.
+    const parsedLines = studySourceLines(lyricsObj).lines.map(
+      (entry) => entry.line,
+    );
+    assert.equal(parsedLines.length, 12);
+    {
+      const seedItems = parsedLines.map((line, idx) => ({
+        key: publicReferenceAudioKey(line),
+        bytesBase64: Buffer.from(makeOggBytes(`linux-ref-${idx}`)).toString(
+          "base64",
+        ),
+        customMetadata: {
+          communityid: line.communityId,
+          postid: line.postId,
+          lineid: line.lineId,
+          lineversion: String(line.lineVersion),
+          lyricrevision: String(line.lyricRevision),
+        },
+      }));
+      const seedDataFile = join(root, "r2-seed.json");
+      const seedWorkerFile = join(releaseRoot, "r2-seed.worker.mjs");
+      const seedSock = join(root, "r2-seed.sock");
+      const seedCapnp = join(root, "r2-seed.capnp");
+      await writeFile(seedDataFile, JSON.stringify(seedItems));
+      await writeFile(
+        seedWorkerFile,
+        `export default {
+  async fetch(_req, env) {
+    const items = JSON.parse(env.SEED_ITEMS_JSON);
+    for (const item of items) {
+      const bin = Uint8Array.from(atob(item.bytesBase64), (c) => c.charCodeAt(0));
+      await env.MEDIA.put(item.key, bin, { customMetadata: item.customMetadata });
+    }
+    return Response.json({ seeded: items.length });
+  },
+};\n`,
+      );
+      const q = (v: string) => JSON.stringify(v);
+      const seedCapnpText = `using Workerd=import ${q(graph.schemaPath)};
+const config :Workerd.Config=(extensions=[(modules=[
+  (name="miniflare:shared",esModule=embed ${q(join(releaseRoot, "shared.worker.js"))}),
+  (name="miniflare:zod",esModule=embed ${q(join(releaseRoot, "zod.worker.js"))})
+])],services=[
+  (name="media-entry",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "object-entry.worker.js"))})],compatibilityDate="2026-11-04",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers"],bindings=[(name="MINIFLARE_NAMESPACE",text=${q("objects-" + durableScope)}),(name="MINIFLARE_OBJECT",durableObjectNamespace=(serviceName="media-backend",className="R2BucketObject"))],globalOutbound="deny")),
+  (name="media-backend",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "bucket.worker.js"))})],compatibilityDate="2026-11-04",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers","experimental"],bindings=[(name="MINIFLARE_BLOBS",service="object-storage")],durableObjectNamespaces=[(className="R2BucketObject",uniqueKey=${q("objects-v1-" + durableScope)},enableSql=true)],durableObjectStorage=(localDisk="object-storage"),globalOutbound="deny")),
+  (name="object-storage",disk=(path=${q(dirs.objects)},writable=true,allowDotfiles=true)),
+  (name="seed",worker=(modules=[(name="entry.mjs",esModule=embed ${q(seedWorkerFile)})],compatibilityDate="2026-11-04",bindings=[(name="MEDIA",r2Bucket="media-entry"),(name="SEED_ITEMS_JSON",text=embed ${q(seedDataFile)})],globalOutbound="deny")),
+  (name="deny",network=(allow=[]))
+],sockets=[(name="seed",address=${q("unix:" + seedSock)},http=(),service="seed")]);\n`;
+      await writeFile(seedCapnp, seedCapnpText);
+      const seedProc = await spawnWorkerd(seedCapnp, "r2-seed");
+      const seedRes = await waitForUnixPost(seedSock, "/seed", 15_000);
+      assert.equal(seedRes.status, 200, `r2 seed failed: ${seedProc.stderr()}`);
+      assert.equal(
+        (JSON.parse(seedRes.body) as { seeded: number }).seeded,
+        12,
+      );
+      await stopWorkerd();
+    }
+
+    // Helper to boot real workerd in serve mode and open full-gateway via startup socket!
+    const startServeBoot = async (label: string) => {
+      const bootId = randomBytes(32).toString("hex");
+      const serveCapnp = join(root, `srv-${bootId.slice(0, 8)}.capnp`);
+      await rm(graph.socket, { force: true });
+      await writeFile(
+        serveCapnp,
+        renderFullNativeConfig(
+          graph,
+          "serve",
+          bootId,
+          nativeOriginalFile,
+          graph.socket,
+        ),
+      );
+      const proc = await spawnWorkerd(serveCapnp, label);
+      let ready: { status: number; body: string };
+      try {
+        ready = await waitForUnixPost(graph.socket, "/initialize", 25_000);
+      } catch (err) {
+        throw new Error(
+          `startup(${label}) failed: ${String(err)}\nstderr:\n${proc.stderr()}`,
+        );
+      }
+      assert.equal(ready.status, 200, `startup failed: ${proc.stderr()}`);
+      return proc;
+    };
+
+    const postWebhook = (payload: unknown, secret = WEBHOOK_SECRET) =>
+      httpsCall({
+        port: listenPort,
+        ca: tlsCa,
+        serverName: originHost,
+        host: originHost,
+        path: "/api/telegram/webhook",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": secret,
+        },
+        body: JSON.stringify(payload),
+      });
+
+    // 3. Start REAL installed Linux workerd (Boot #1)!
+    await startServeBoot("boot-1");
+
+    // Verify wrong secret, GET method, and group chat update handling on real workerd.
+    assert.equal(
+      (await postWebhook({ update_id: 900 }, "bad-secret")).status,
+      403,
+    );
+    assert.equal(
+      (
+        await httpsCall({
+          port: listenPort,
+          ca: tlsCa,
+          serverName: originHost,
+          host: originHost,
+          path: "/api/telegram/webhook",
+          method: "GET",
+        })
+      ).status,
+      405,
+    );
+    const ignoredGroup = await postWebhook({
+      update_id: 901,
+      message: {
+        message_id: 1,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: -500, type: "group" },
+        from: { id: 5001, is_bot: false },
+        text: "/start",
+      },
+    });
+    assert.equal(ignoredGroup.status, 200);
+    assert.equal(
+      (JSON.parse(ignoredGroup.body.toString("utf8")) as { ok: boolean }).ok,
+      true,
+    );
+    assert.equal(telegramEvents.length, 0);
+
+    // 4. Learner sends /start -> real workerd alarm delivers terse Songs picker + pin!
+    const startUpdate = {
+      update_id: 1001,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 5001, type: "private" },
+        from: { id: 5001, is_bot: false },
+        text: "/start",
+      },
+    };
+    assert.equal((await postWebhook(startUpdate)).status, 200);
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "sendMessage" && e.chatId === "5001",
+        ) &&
+        telegramEvents.some(
+          (e) => e.method === "pinChatMessage" && e.chatId === "5001",
+        ),
+      15_000,
+      "start_picker_and_pin",
+    );
+    const pickerEvent = telegramEvents.find(
+      (e) => e.method === "sendMessage" && e.chatId === "5001",
+    )!;
+    const pinEvent = telegramEvents.find(
+      (e) => e.method === "pinChatMessage" && e.chatId === "5001",
+    )!;
+    assert.ok(
+      pickerEvent.text?.startsWith("Songs"),
+      `expected terse Songs picker, got: ${pickerEvent.text}`,
+    );
+    assert.doesNotMatch(
+      pickerEvent.text!,
+      /Connect account|voice-access|consent|trial screen/i,
+    );
+    assert.equal(pinEvent.targetMessageId, pickerEvent.messageId);
+    const inlineKeyboard = (
+      pickerEvent.replyMarkup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    assert.equal(
+      inlineKeyboard.length,
+      1,
+      "signup-free picker must omit Connect account button",
+    );
+    assert.equal(inlineKeyboard[0]![0]!.text, "Harbor Study Song");
+    const songCallbackData = inlineKeyboard[0]![0]!.callback_data!;
+    assert.ok(songCallbackData);
+
+    // 5. Learner picks the song -> real workerd alarm delivers combined ForceReply voice prompt with verified OggS bytes!
+    const pickUpdate = {
+      update_id: 1002,
+      callback_query: {
+        id: "cb-1002",
+        from: { id: 5001, is_bot: false },
+        data: songCallbackData,
+        message: {
+          message_id: pickerEvent.messageId!,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 5001, type: "private" },
+          from: { id: Number(BOT_ID), is_bot: true },
+        },
+      },
+    };
+    assert.equal((await postWebhook(pickUpdate)).status, 200);
+    await waitForCondition(
+      () =>
+        telegramEvents.filter(
+          (e) => e.method === "sendVoice" && e.chatId === "5001",
+        ).length >= 1,
+      15_000,
+      "first_voice_prompt",
+    );
+    const firstPrompt = telegramEvents.find(
+      (e) => e.method === "sendVoice" && e.chatId === "5001",
+    )!;
+    assert.equal(firstPrompt.voiceMagic, "OggS");
+    assert.ok(firstPrompt.caption?.startsWith("Say it back:\n"));
+    assert.deepEqual(firstPrompt.replyMarkup, {
+      force_reply: true,
+      selective: true,
+    });
+    const firstPromptLine = firstPrompt.caption!.slice("Say it back:\n".length);
+
+    // 6. Learner replies with an INCORRECT voice note first -> stays on the SAME lyric, zero transcript leaked!
+    const privateWrongSentinel = "PRIVATE_LEARNER_MISTAKE_SENTINEL_9941";
+    const wrongFileId = "voice-wrong-1";
+    voiceBlobs.set(wrongFileId, makeOggBytes(wrongFileId));
+    voiceTranscripts.set(wrongFileId, privateWrongSentinel);
+    const wrongVoiceUpdate = {
+      update_id: 1003,
+      message: {
+        message_id: 11,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 5001, type: "private" },
+        from: { id: 5001, is_bot: false },
+        reply_to_message: {
+          message_id: firstPrompt.messageId!,
+          from: { id: Number(BOT_ID), is_bot: true },
+        },
+        voice: {
+          file_id: wrongFileId,
+          file_unique_id: `uniq-${wrongFileId}`,
+          duration: 2,
+          mime_type: "audio/ogg",
+          file_size: voiceBlobs.get(wrongFileId)!.byteLength,
+        },
+      },
+    };
+    assert.equal((await postWebhook(wrongVoiceUpdate)).status, 200);
+    await waitForCondition(
+      () =>
+        telegramEvents.filter(
+          (e) => e.method === "sendVoice" && e.chatId === "5001",
+        ).length >= 2,
+      15_000,
+      "retry_same_line_prompt",
+    );
+    const incorrectVerdict = telegramEvents.find(
+      (e) =>
+        e.method === "sendMessage" &&
+        e.chatId === "5001" &&
+        e.text === "Incorrect. Try again.",
+    );
+    assert.ok(incorrectVerdict, "expected terse incorrect verdict");
+    assert.ok(
+      !JSON.stringify(telegramEvents).includes(privateWrongSentinel),
+      "learner transcript must never leak into Telegram messages",
+    );
+    const retryPrompt = telegramEvents.filter(
+      (e) => e.method === "sendVoice" && e.chatId === "5001",
+    )[1]!;
+    assert.equal(
+      retryPrompt.caption!.slice("Say it back:\n".length),
+      firstPromptLine,
+      "incorrect attempt must stay on the same lyric",
+    );
+
+    // 7. Learner completes all 10 exercises of the full lesson with correct voice replies!
+    let nextUpdateId = 1004;
+    let nextMsgId = 12;
+    let completedVoiceUpdate: Record<string, unknown> | undefined;
+    const firstLessonLines: string[] = [];
+    for (let step = 0; step < 10; step++) {
+      const prompts = telegramEvents.filter(
+        (e) => e.method === "sendVoice" && e.chatId === "5001",
+      );
+      const currentPrompt = prompts.at(-1)!;
+      const expectedLine = currentPrompt.caption!.slice("Say it back:\n".length);
+      firstLessonLines.push(expectedLine);
+      const fileId = `voice-ok-${step}`;
+      voiceBlobs.set(fileId, makeOggBytes(fileId));
+      voiceTranscripts.set(fileId, expectedLine);
+      const voiceUpdate = {
+        update_id: nextUpdateId++,
+        message: {
+          message_id: nextMsgId++,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 5001, type: "private" },
+          from: { id: 5001, is_bot: false },
+          reply_to_message: {
+            message_id: currentPrompt.messageId!,
+            from: { id: Number(BOT_ID), is_bot: true },
+          },
+          voice: {
+            file_id: fileId,
+            file_unique_id: `uniq-${fileId}`,
+            duration: 2,
+            mime_type: "audio/ogg",
+            file_size: voiceBlobs.get(fileId)!.byteLength,
+          },
+        },
+      };
+      if (step === 0) completedVoiceUpdate = voiceUpdate;
+      const beforeVoiceCount = prompts.length;
+      assert.equal((await postWebhook(voiceUpdate)).status, 200);
+      if (step < 9) {
+        await waitForCondition(
+          () =>
+            telegramEvents.filter(
+              (e) => e.method === "sendVoice" && e.chatId === "5001",
+            ).length >=
+            beforeVoiceCount + 1,
+          15_000,
+          `prompt_after_line_${step + 1}`,
+        );
+      } else {
+        await waitForCondition(
+          () =>
+            telegramEvents.some(
+              (e) =>
+                e.method === "sendMessage" &&
+                e.chatId === "5001" &&
+                e.text?.startsWith("Great work!"),
+            ),
+          15_000,
+          "lesson_completed_result",
+        );
+      }
+    }
+    const resultEvent = telegramEvents.find(
+      (e) =>
+        e.method === "sendMessage" &&
+        e.chatId === "5001" &&
+        e.text?.startsWith("Great work!"),
+    )!;
+    assert.ok(resultEvent);
+    const resultButtons = (
+      resultEvent.replyMarkup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    assert.equal(
+      resultButtons[0]![0]!.text,
+      "Songs",
+      "signup-free completion must show Songs button, not Connect",
+    );
+    assert.equal(speechCallCount, 11, "1 incorrect + 10 correct voice replies");
+
+    // 8. COLD WORKERD RESTART #1: verify zero new community accounts, zero private speech sentinel on disk, and exact 1 effect on redelivery!
+    await stopWorkerd();
+
+    {
+      const d1Sql = new DatabaseSync(seededD1Path, { readOnly: true });
+      try {
+        const accountCount = (
+          d1Sql
+            .prepare("SELECT COUNT(*) AS c FROM community_accounts")
+            .get() as { c: number }
+        ).c;
+        assert.equal(
+          accountCount,
+          1,
+          "signup-free Telegram lesson must create zero additional community_accounts beyond the pre-existing song publisher",
+        );
+      } finally {
+        d1Sql.close();
+      }
+    }
+    const tgDiskFiles = await findFilesRecursive(dirs.telegram);
+    assert.ok(
+      tgDiskFiles.some((f) => f.endsWith(".sqlite")),
+      "expected persisted SQLite Durable Object file under stateRoots.telegram",
+    );
+    for (const file of tgDiskFiles) {
+      const raw = await readFile(file);
+      assert.ok(
+        !raw.includes(Buffer.from(privateWrongSentinel, "utf8")),
+        `private transcript sentinel leaked into persisted file ${file}`,
+      );
+    }
+
+    const eventsBeforeRestart = telegramEvents.length;
+    const speechBeforeRestart = speechCallCount;
+    await startServeBoot("boot-2");
+
+    // Redeliver exact same /start, song pick, and voice answer after cold restart -> ZERO new effects!
+    assert.equal((await postWebhook(startUpdate)).status, 200);
+    assert.equal((await postWebhook(pickUpdate)).status, 200);
+    assert.equal((await postWebhook(completedVoiceUpdate!)).status, 200);
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(
+      telegramEvents.length,
+      eventsBeforeRestart,
+      "redelivered updates after cold restart must produce zero duplicate Telegram deliveries",
+    );
+    assert.equal(
+      speechCallCount,
+      speechBeforeRestart,
+      "redelivered voice update after cold restart must produce zero duplicate speech calls",
+    );
+
+    // Conflicting payload reusing update_id 1001 -> HTTP 409 telegram_update_conflict.
+    const conflictRes = await postWebhook({
+      ...startUpdate,
+      message: { ...startUpdate.message, text: "/songs" },
+    });
+    assert.equal(conflictRes.status, 409);
+
+    // Start second lesson after restart: guest practice history must prioritize the 2 previously unpractised lines!
+    const unpractisedLines = new Set(
+      parsedLines
+        .map((l) => l.text)
+        .filter((text) => !firstLessonLines.includes(text)),
+    );
+    assert.equal(unpractisedLines.size, 2);
+    const songsBtnData = resultButtons[0]![0]!.callback_data!;
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: nextUpdateId++,
+          callback_query: {
+            id: "cb-songs-2",
+            from: { id: 5001, is_bot: false },
+            data: songsBtnData,
+            message: {
+              message_id: resultEvent.messageId!,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 5001, type: "private" },
+              from: { id: Number(BOT_ID), is_bot: true },
+            },
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "editMessageText" && e.chatId === "5001",
+        ),
+      15_000,
+      "second_songs_picker",
+    );
+    const editPicker = telegramEvents.find(
+      (e) => e.method === "editMessageText" && e.chatId === "5001",
+    )!;
+    const songBtn2 = (
+      editPicker.replyMarkup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard[0]![0]!.callback_data;
+    const voiceCountBeforeLesson2 = telegramEvents.filter(
+      (e) => e.method === "sendVoice" && e.chatId === "5001",
+    ).length;
+    assert.equal(
+      (
+        await postWebhook({
+          update_id: nextUpdateId++,
+          callback_query: {
+            id: "cb-pick-2",
+            from: { id: 5001, is_bot: false },
+            data: songBtn2,
+            message: {
+              message_id: editPicker.messageId!,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: 5001, type: "private" },
+              from: { id: Number(BOT_ID), is_bot: true },
+            },
+          },
+        })
+      ).status,
+      200,
+    );
+    await waitForCondition(
+      () =>
+        telegramEvents.filter(
+          (e) => e.method === "sendVoice" && e.chatId === "5001",
+        ).length >=
+        voiceCountBeforeLesson2 + 1,
+      15_000,
+      "lesson_2_first_prompt",
+    );
+    const lesson2FirstLine = telegramEvents
+      .filter((e) => e.method === "sendVoice" && e.chatId === "5001")
+      .at(-1)!
+      .caption!.slice("Say it back:\n".length);
+    assert.ok(
+      unpractisedLines.has(lesson2FirstLine),
+      `expected second lesson to start on an unpractised line (${[...unpractisedLines].join(" | ")}), got: ${lesson2FirstLine}`,
+    );
+
+    // 9. COLD WORKERD RESTART #2 MID-DELIVERY: uncertain pin on learner #2 recovers with 1 picker and 1 pin!
+    failPinOnceForChat = "5002";
+    const learner2Start = {
+      update_id: 2001,
+      message: {
+        message_id: 1,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 5002, type: "private" },
+        from: { id: 5002, is_bot: false },
+        text: "/start",
+      },
+    };
+    assert.equal((await postWebhook(learner2Start)).status, 200);
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "sendMessage" && e.chatId === "5002",
+        ) && pinFailuresInjected === 1,
+      15_000,
+      "learner2_picker_sent_and_pin_failed_once",
+    );
+    const learner2Picker = telegramEvents.find(
+      (e) => e.method === "sendMessage" && e.chatId === "5002",
+    )!;
+    await stopWorkerd();
+    await startServeBoot("boot-3");
+    // Redeliver /start after cold restart; alarm retries ONLY pin targeting original messageId!
+    assert.equal((await postWebhook(learner2Start)).status, 200);
+    await waitForCondition(
+      () =>
+        telegramEvents.some(
+          (e) => e.method === "pinChatMessage" && e.chatId === "5002",
+        ),
+      15_000,
+      "learner2_pin_recovered_after_restart",
+    );
+    assert.equal(
+      telegramEvents.filter(
+        (e) => e.method === "sendMessage" && e.chatId === "5002",
+      ).length,
+      1,
+      "uncertain pin recovery across cold restart must not send a second Songs picker",
+    );
+    const learner2Pin = telegramEvents.find(
+      (e) => e.method === "pinChatMessage" && e.chatId === "5002",
+    )!;
+    assert.equal(learner2Pin.targetMessageId, learner2Picker.messageId);
+  },
+);

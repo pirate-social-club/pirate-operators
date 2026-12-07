@@ -228,6 +228,17 @@ test("a native serve configuration requires a fresh actual boot identity and gat
  assert(config.includes('(name="BOOT_ID",text="'+"2".repeat(64)+'")'));
  assert(config.includes('name="private-startup"'));
  assert(!renderFullNativeConfig(g,"cold-reconcile").includes('name="private-startup"'));
+ assert(!config.includes("TELEGRAM_SIGNUP_FREE"));
+ const tg=graph();
+ tg.stateRoots={...tg.stateRoots,telegram:"/fixture/telegram"};
+ tg.requiredRoles=[...tg.requiredRoles,"telegram"];
+ const tgServe=renderFullNativeConfig(tg,"serve","3".repeat(64));
+ assert(tgServe.includes('(name="telegram-storage",disk=(path="/fixture/telegram",writable=true,allowDotfiles=true))'));
+ assert(tgServe.includes('(name="TELEGRAM_SIGNUP_FREE",durableObjectNamespace=(serviceName="application",className="TelegramSignupFreeState"))'));
+ assert(tgServe.includes('(className="TelegramSignupFreeState",uniqueKey="telegram-signup-free-v1-'+tg.durableScope+'",enableSql=true)'));
+ assert(tgServe.includes('durableObjectStorage=(localDisk="telegram-storage")'));
+ assert(!renderFullNativeConfig(tg,"initialize").includes("telegram-storage"));
+ assert(!renderFullNativeConfig(tg,"cold-reconcile").includes("telegram-storage"));
 });
 
 test("an authenticated original profile with a different runtime or migration set is never called compatible",{timeout:20000},async()=>{
