@@ -183,6 +183,10 @@ export async function runWeb2UpgradeOperation(
   const control = await acquireWeb2ServiceControl(
     cfg.controlDirectory,
     cfg.installationId,
+    {
+      ownerKind: "web2-upgrade-cli",
+      reclaimDeadOwnerKind: "web2-upgrade-cli",
+    },
   );
   const lease = control.lease;
   let keyClient: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;

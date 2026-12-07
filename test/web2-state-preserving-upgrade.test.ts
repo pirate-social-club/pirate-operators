@@ -7264,6 +7264,64 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   await lstat(join(f.dirs.plan, "web2-upgrade-completed.json"));
   await lstat(join(f.dirs.plan, "web2-restore-journal.json"));
 
+  // Dead-CLI control-lock reclamation regression:
+  // (a) an ordinary web2-service.ts lock (no ownerKind: "web2-upgrade-cli") MUST NOT be reclaimed!
+  const controlLockPath = join(f.dirs.control, "active-web2-service.json");
+  const myProc = await processIdentity(process.pid);
+  assert(myProc);
+  await writeFile(
+    controlLockPath,
+    JSON.stringify({
+      schema: "pirate.web2-service-control/1",
+      installationId: f.installationId,
+      operationId: "web2-service-ordinary-dead",
+      holder: { ...myProc, hostPid: 99999999, startTicks: "1" },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const serviceLockBlocked = await runOperatorCli(
+    appendCliPath,
+    "restore-backup",
+  );
+  assert.notEqual(serviceLockBlocked.exitCode, 0);
+  assert.match(
+    serviceLockBlocked.stderr,
+    /web2_service_control_lock_not_reclaimable/,
+  );
+  // (b) a live web2-upgrade-cli lock MUST NOT be reclaimed!
+  await writeFile(
+    controlLockPath,
+    JSON.stringify({
+      schema: "pirate.web2-service-control/1",
+      installationId: f.installationId,
+      operationId: "web2-service-cli-live",
+      ownerKind: "web2-upgrade-cli",
+      holder: myProc,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const liveCliLockBlocked = await runOperatorCli(
+    appendCliPath,
+    "restore-backup",
+  );
+  assert.notEqual(liveCliLockBlocked.exitCode, 0);
+  assert.match(
+    liveCliLockBlocked.stderr,
+    /web2_service_control_owner_still_active/,
+  );
+  // (c) a proven-dead web2-upgrade-cli lock (e.g. after SIGKILL) IS reclaimed cleanly on resume!
+  await writeFile(
+    controlLockPath,
+    JSON.stringify({
+      schema: "pirate.web2-service-control/1",
+      installationId: f.installationId,
+      operationId: "web2-service-cli-sigkilled",
+      ownerKind: "web2-upgrade-cli",
+      holder: { ...myProc, hostPid: 99999999, startTicks: "1" },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+
   // Final resume via installed operator CLI --action restore-backup completes cleanly!
   const restoreRes = await runOperatorCli(appendCliPath, "restore-backup");
   assert.equal(restoreRes.exitCode, 0, restoreRes.stderr);

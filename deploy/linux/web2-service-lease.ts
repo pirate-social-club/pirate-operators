@@ -12,13 +12,21 @@ import {
   privateDirectory,
   privateFile,
   processIdentity,
+  sameProcess,
   syncDirectory,
   type OperationLease,
+  type ProcessIdentity,
 } from "./backend-state.ts";
+
+export interface AcquireWeb2ServiceControlOptions {
+  ownerKind?: "web2-upgrade-cli";
+  reclaimDeadOwnerKind?: "web2-upgrade-cli";
+}
 
 export async function acquireWeb2ServiceControl(
   directory: string,
   installationId: string,
+  options?: AcquireWeb2ServiceControlOptions,
 ) {
   await privateDirectory(directory);
   assert(installationReference(installationId));
@@ -31,17 +39,82 @@ export async function acquireWeb2ServiceControl(
       schema: "pirate.web2-service-control/1",
       installationId,
       operationId,
+      ...(options?.ownerKind ? { ownerKind: options.ownerKind } : {}),
       holder,
     }) + "\n",
   );
-  const lock = await open(
-    path,
-    constants.O_CREAT |
-      constants.O_EXCL |
-      constants.O_WRONLY |
-      constants.O_NOFOLLOW,
-    0o600,
-  );
+  let reclaimedPrior: {
+    previousOperationId: string | null;
+    previousOwnerKind: string;
+    previousHostPid: number;
+  } | null = null;
+  const openExclusive = () =>
+    open(
+      path,
+      constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_WRONLY |
+        constants.O_NOFOLLOW,
+      0o600,
+    );
+  let lock: Awaited<ReturnType<typeof open>>;
+  try {
+    lock = await openExclusive();
+  } catch (err) {
+    if (
+      (err as NodeJS.ErrnoException)?.code !== "EEXIST" ||
+      !options?.reclaimDeadOwnerKind
+    ) {
+      throw err;
+    }
+    const existingFile = await privateFile(path, 65536);
+    let existingInfo: Awaited<ReturnType<typeof existingFile.stat>>;
+    let prior: {
+      schema?: string;
+      installationId?: string;
+      operationId?: string;
+      ownerKind?: string;
+      holder?: ProcessIdentity;
+    };
+    try {
+      existingInfo = await existingFile.stat();
+      prior = JSON.parse((await existingFile.readFile()).toString("utf8"));
+    } finally {
+      await existingFile.close();
+    }
+    assert(
+      prior.schema === "pirate.web2-service-control/1" &&
+        prior.installationId === installationId &&
+        prior.ownerKind === options.reclaimDeadOwnerKind &&
+        prior.holder !== undefined &&
+        prior.holder.pidNamespace === holder.pidNamespace,
+      "web2_service_control_lock_not_reclaimable",
+    );
+    assert(
+      prior.holder.hostPid !== process.pid,
+      "web2_service_control_owner_still_active",
+    );
+    const live = await processIdentity(prior.holder.hostPid);
+    assert(
+      !sameProcess(prior.holder, live),
+      "web2_service_control_owner_still_active",
+    );
+    const current = await lstat(path);
+    assert(
+      current.dev === existingInfo.dev &&
+        current.ino === existingInfo.ino &&
+        current.nlink === 1,
+      "web2_service_control_changed_before_reclaim",
+    );
+    await unlink(path);
+    await syncDirectory(directory);
+    reclaimedPrior = {
+      previousOperationId: prior.operationId ?? null,
+      previousOwnerKind: prior.ownerKind,
+      previousHostPid: prior.holder.hostPid,
+    };
+    lock = await openExclusive();
+  }
   const identity = await lock.stat();
   try {
     await lock.writeFile(bytes);
@@ -61,6 +134,12 @@ export async function acquireWeb2ServiceControl(
     { kind: "web2-service-control", controlDirectory: directory },
     holder.pidNamespace,
   );
+  if (reclaimedPrior) {
+    await original.record(
+      "web2-service-control-dead-cli-lock-reclaimed",
+      reclaimedPrior,
+    );
+  }
   let closed = false,
     closing = false,
     unlinked = false;
