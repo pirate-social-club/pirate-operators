@@ -1470,6 +1470,217 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
   }
 });
 
+test("a wake arriving during lease release waits for release and still publishes the new playlist", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdRelease = false;
+  let releaseInFlight = false;
+  let releasePausedResolve: () => void = () => {};
+  let releaseResumeResolve: () => void = () => {};
+  let acquiresDuringHeldRelease = 0;
+  const leaseReleasePaused = new Promise<void>((resolve) => { releasePausedResolve = resolve; });
+  const leaseReleaseResume = new Promise<void>((resolve) => { releaseResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isLeaseRelease = query.includes("UPDATE live_swarm_publications SET lease_owner=NULL");
+      const isLeaseAcquire = query.includes("UPDATE live_swarm_publications SET lease_owner=?");
+      if (!isLeaseRelease && !isLeaseAcquire) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (isLeaseAcquire && releaseInFlight) acquiresDuringHeldRelease++;
+          if (isLeaseRelease && holdRelease) {
+            releaseInFlight = true;
+            releasePausedResolve();
+            await leaseReleaseResume;
+            releaseInFlight = false;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transport = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"66".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-release-race-${broadcastId}`,
+      postPath: `/posts/live-release-race-${broadcastId}/`,
+      title: "Lease release race",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await transport.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    await put("init.m4s", "fixture-init");
+    await put("segment-1.m4s", "fixture-segment-one");
+    await transport.drain(broadcast);
+    // Pause the next lease release UPDATE, trigger a duplicate upload so pump()
+    // exits into finally, then accept live.m3u8 while the release is in flight.
+    holdRelease = true;
+    await put("segment-1.m4s", "fixture-segment-one");
+    await leaseReleasePaused;
+    await put("live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(acquiresDuringHeldRelease, 0, "a second pump must not acquire the lease before the prior lease release commits");
+    holdRelease = false;
+    releaseResumeResolve();
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "playlist publication did not finish after wake during lease release");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdRelease = false;
+    releaseResumeResolve();
+    transport.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
+test("an in-flight confirmation does not resurrect an expired lease and block a replacement transport", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let holdTouch = false;
+  let touchPausedResolve: () => void = () => {};
+  let touchResumeResolve: () => void = () => {};
+  const touchPaused = new Promise<void>((resolve) => { touchPausedResolve = resolve; });
+  const touchResume = new Promise<void>((resolve) => { touchResumeResolve = resolve; });
+  const wrappedDb = {
+    ...community.db,
+    batch: community.db.batch.bind(community.db),
+    exec: community.db.exec.bind(community.db),
+    dump: community.db.dump.bind(community.db),
+    prepare(query: string) {
+      const statement = community.db.prepare(query);
+      const isTouchLease = query.includes("UPDATE live_swarm_publications SET lease_expires_at_ms=?, updated_at_ms=?");
+      if (!isTouchLease) return statement;
+      const wrapStatement = (target: D1PreparedStatement): D1PreparedStatement => ({
+        ...target,
+        bind(...values: unknown[]) {
+          return wrapStatement(target.bind(...values));
+        },
+        first: target.first.bind(target),
+        all: target.all.bind(target),
+        raw: target.raw.bind(target),
+        async run() {
+          if (holdTouch) {
+            holdTouch = false;
+            touchPausedResolve();
+            await touchResume;
+          }
+          return target.run();
+        },
+      });
+      return wrapStatement(statement);
+    },
+  } as unknown as D1Database;
+  const swarm = swarmConfiguration({
+    LIVE_HOST_WALLET: publisher.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
+  })!;
+  const transportOne = createSwarmLiveTransport(wrappedDb, community.media, swarm);
+  let transportTwo: ReturnType<typeof createSwarmLiveTransport> | null = null;
+  try {
+    const broadcastId = crypto.randomUUID();
+    const postId = `0x${"77".repeat(32)}`;
+    const now = Date.now();
+    const broadcast = {
+      schema: "pirate.community-live-broadcast/1" as const,
+      id: broadcastId,
+      setupId: crypto.randomUUID(),
+      communityId: baselineConfiguration.communityId,
+      accountId: "host-account",
+      postId,
+      slug: `live-touch-expired-${broadcastId}`,
+      postPath: `/posts/live-touch-expired-${broadcastId}/`,
+      title: "Expired lease touch race",
+      state: "live" as const,
+      startedAtMs: now,
+      replayUntilMs: now + 60_000,
+      playlistPath: "live.m3u8" as const,
+      mediaTransport: "swarm" as const,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    const put = async (target: ReturnType<typeof createSwarmLiveTransport>, path: string, content: string) => {
+      const bytes = new TextEncoder().encode(content);
+      await target.accept({ broadcast, path, bytes, contentType: "application/octet-stream" });
+    };
+    await put(transportOne, "init.m4s", "fixture-init");
+    await transportOne.drain(broadcast);
+    // Pause transportOne's touchLease() after segment-1.m4s confirms, expire the lease,
+    // let the paused touchLease() SQL execute, then replace the transport and publish live.m3u8.
+    holdTouch = true;
+    await put(transportOne, "segment-1.m4s", "fixture-segment-one");
+    await touchPaused;
+    await community.db.prepare(
+      `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).run();
+    touchResumeResolve();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const leaseRow = await community.db.prepare(
+      `SELECT lease_expires_at_ms FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    assert.equal(Number(leaseRow?.lease_expires_at_ms ?? 0), 0, "touchLease must not extend an already-expired lease");
+    transportOne.close();
+    transportTwo = createSwarmLiveTransport(community.db, community.media, swarm);
+    await put(transportTwo, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(async () => (await community.db.prepare(
+      `SELECT status FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>())?.status === "confirmed",
+    "replacement transport did not publish playlist after in-flight touchLease");
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+  } finally {
+    holdTouch = false;
+    touchResumeResolve();
+    transportOne.close();
+    transportTwo?.close();
+    await community.dispose();
+    await fixture.close();
+  }
+});
+
 test("overlapping and late retry uploads keep one durable ingest identity per path revision", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);

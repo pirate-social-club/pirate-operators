@@ -368,7 +368,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     return rows.results.map(eventRow);
   }
   async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime) {
+    if (closed) return false;
     await ensurePublication(broadcast);
+    if (closed) return false;
     runtime.leaseOwner ??= crypto.randomUUID();
     const now = Date.now(), result = await db.prepare(
       `UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=?, updated_at_ms=?
@@ -377,17 +379,17 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     return result.meta.changes === 1;
   }
   async function hasLease(broadcast: LiveBroadcastView, runtime: Runtime) {
-    if (!runtime.leaseOwner) return false;
+    if (closed || !runtime.leaseOwner) return false;
     const row = await publication(broadcast);
     return row.leaseOwner === runtime.leaseOwner && row.leaseExpiresAtMs > Date.now();
   }
   async function touchLease(broadcast: LiveBroadcastView, runtime: Runtime) {
-    if (!runtime.leaseOwner) return;
+    if (closed || !runtime.leaseOwner) return;
     const now = Date.now();
     await db.prepare(
       `UPDATE live_swarm_publications SET lease_expires_at_ms=?, updated_at_ms=?
-       WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
-    ).bind(now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner).run();
+       WHERE community_id=? AND broadcast_id=? AND lease_owner=? AND lease_expires_at_ms>?`,
+    ).bind(now + LEASE_MS, now, broadcast.communityId, broadcast.id, runtime.leaseOwner, now).run();
   }
   async function allocateSequence(broadcast: LiveBroadcastView) {
     await ensurePublication(broadcast);
@@ -641,9 +643,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
   async function pump(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
     if (closed || runtime.pumping) return;
     runtime.pumping = true;
+    let acquired = false;
     try {
       queueAdmissionRecovery(broadcast, runtime);
-      let acquired = false;
       for (let leaseAttempt = 0; leaseAttempt < 8 && !closed; leaseAttempt++) {
         if (await acquireLease(broadcast, runtime)) { acquired = true; break; }
         await sleep(Math.min(1_000, 100 * (leaseAttempt + 1)));
@@ -651,6 +653,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
       if (!acquired) return;
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
+        if (throughSequence === undefined) runtime.rewakeAfterPump = false;
         const rows = await actionableEvents(broadcast, runtime, throughSequence);
         const observedWork = runtime.workVersion;
         let startedMedia = false;
@@ -683,12 +686,17 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
         return;
       }
     } finally {
-      runtime.pumping = false;
-      if (runtime.leaseOwner && !closed)
-        await db.prepare(
-          `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
-           WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
-        ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run().catch(() => undefined);
+      try {
+        if (acquired && runtime.leaseOwner && !closed)
+          await db.prepare(
+            `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
+             WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+          ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run().catch(() => undefined);
+      } finally {
+        // Clear pumping only after the lease release commits so a concurrent
+        // wake() queues rewakeAfterPump instead of racing the release UPDATE.
+        runtime.pumping = false;
+      }
       if (runtime.rewakeAfterPump) {
         runtime.rewakeAfterPump = false;
         wake(broadcast, runtime);
