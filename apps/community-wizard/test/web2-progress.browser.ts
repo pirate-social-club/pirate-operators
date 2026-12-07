@@ -1,0 +1,221 @@
+import { test, expect, type Page } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
+import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+
+// C12: setup waits show only runner-substantiated progress, at phone width,
+// and reopening or a second tab only observes. A lost install reply is
+// observed (never applied again) through a slow start; registration and
+// funding rows follow recorded operation states; a failed restart leaves a
+// plain activation wait. Every Wizard POST is traced per tab with its status,
+// beside the host's applies and the service's deliveries and broadcasts.
+test("setup waits show recorded progress; reopen and a second tab only observe", async ({ page, context }, info) => {
+  test.setTimeout(240000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const signingOrigin = "https://signing.fixture.example";
+  let restartPlan: { planId: string; planDigest: string; installationId: string } | null = null;
+  let restarts = 0;
+  let releaseRestart = () => {};
+  const restartHeld = new Promise<void>((resolve) => (releaseRestart = resolve));
+  const f = await hostedWizardFixture({
+    publishing: true,
+    signingOrigin,
+    scriptedInstallation: true,
+    fundedEnrollment: true,
+    // The first restart fails after the grant is attached; the second is
+    // held so the activation wait can be seen, then succeeds.
+    activatePublishing: async () => {
+      restarts++;
+      if (restarts === 1) throw new Error("fixture restart failed");
+      await restartHeld;
+      return { ...restartPlan!, state: "running" as const };
+    },
+  });
+  try {
+    await context.addCookies([
+      { name: "wizard_fixture", value: "paired", url: f.origin },
+    ]);
+    // Controlled normal SDK iframe transport. No passkey/account emulator.
+    const penpal = await readFile(new URL(import.meta.resolve("penpal")), "utf8");
+    let cancel = false, changeAfterSign = false, accountChanged = false;
+    await context.exposeBinding("wizardFixtureAccount",()=>({status:"connected",network:"testnet",address:accountChanged?f.nominatedOwner:f.prepareInput.controller}));
+    const signedTypes: string[] = [];
+    await context.exposeBinding("wizardFixtureSign", async (_,typed: unknown) => {
+      const data = typed as { primaryType: string };
+      signedTypes.push(data.primaryType);
+      if (cancel) { cancel = false; return { status: "cancelled" }; }
+      const signature=await f.sign(typed);
+      if(changeAfterSign){changeAfterSign=false;accountChanged=true;}
+      return { status: "success", signature };
+    });
+    await context.route(signingOrigin+"/**",async route=>{
+      const path=new URL(route.request().url()).pathname;
+      const file=path==="/operator-signing"?"moss-signing.html":path.slice(1);
+      if(!/^(moss-signing\.html|assets\/[a-zA-Z0-9_.-]+)$/.test(file))return route.fulfill({status:404});
+      await route.fulfill({contentType:file.endsWith(".html")?"text/html":file.endsWith(".css")?"text/css":"text/javascript",headers:{
+        "referrer-policy":"strict-origin","x-content-type-options":"nosniff","cache-control":"no-store","x-frame-options":"DENY","cross-origin-opener-policy":"unsafe-none",
+        "content-security-policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://*.megaeth.com; frame-src https://*.megaeth.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "permissions-policy":'publickey-credentials-get=(self "https://account.megaeth.com"), publickey-credentials-create=(self "https://account.megaeth.com")',
+      },body:await readFile("apps/community-wizard/dist/"+file)});
+    });
+    const initiateWindow=async(label:string)=>{
+      const opening=page.waitForEvent("popup");
+      await page.getByRole("button",{name:label,exact:true}).click();
+      const popup=await opening;
+      // The initiating Wizard action starts native MOSS directly. Both success
+      // and native cancellation return through the same owned-window close.
+      if(!popup.isClosed())await popup.waitForEvent("close");
+    };
+    await context.route("https://account.megaeth.com/**", async (route) => {
+      if (new URL(route.request().url()).pathname === "/fixture-penpal.mjs") {
+        await route.fulfill({ contentType: "text/javascript", body: penpal });
+        return;
+      }
+      await route.fulfill({ contentType: "text/html", body: `<!doctype html><script type="module">
+        import {connect,WindowMessenger} from "/fixture-penpal.mjs";
+        const account={status:"connected",network:"testnet",address:${JSON.stringify(f.prepareInput.controller)}};
+        const connection=connect({messenger:new WindowMessenger({remoteWindow:parent,allowedOrigins:[${JSON.stringify(signingOrigin)}]}),methods:{
+          status:()=>window.wizardFixtureAccount(),connect:async()=>window.wizardFixtureAccount(),
+          signData:async({data})=>window.wizardFixtureSign(data)
+        }});
+        const remote=await connection.promise; await remote.ready();
+        </script>` });
+    });
+    type Entry = { tab: string; action: string; status: number; code?: string };
+    const trace: Entry[] = [];
+    const watch = (p: Page, tab: string) =>
+      p.on("response", async (r) => {
+        const url = new URL(r.url());
+        if (!url.pathname.startsWith("/api/web2/") || r.request().method() !== "POST") return;
+        const body = (await r.json().catch(() => ({}))) as { code?: string };
+        trace.push({ tab, action: url.pathname.slice("/api/web2/".length), status: r.status(), ...(body.code ? { code: body.code } : {}) });
+      });
+    const count = (action: string, status?: number, tab?: string) =>
+      trace.filter((t) => t.action === action && (status === undefined || t.status === status) && (tab === undefined || t.tab === tab)).length;
+    // Waits are checked at phone width. Pages with the setup steps sidebar
+    // are not laid out for a phone yet (outside C12), so approvals run at
+    // desktop width and one is captured at 390 px as a record of that.
+    const phone = { width: 390, height: 844 };
+    const desktop = { width: 1280, height: 800 };
+    watch(page, "A");
+    const heading = (p: Page, name: string) => p.getByRole("heading", { level: 1, name, exact: true });
+    const rows = (p: Page) =>
+      p.locator('section[aria-busy="true"] ol > li').evaluateAll((items) =>
+        items.map((li) => `${li.getAttribute("aria-current") ? "now" : li.querySelector(".text-success") ? "done" : "todo"} ${li.textContent!.trim()}`),
+      );
+    const shot = (p: Page, name: string) => p.screenshot({ path: info.outputPath(`installed-${name}.png`) });
+    const stopped = (p: Page) => p.locator("[data-reason]").count();
+    await page.goto(f.origin + "/?setup=linux-web2");
+
+    await expect(heading(page, "Register your community")).toBeVisible();
+    await page.setViewportSize(phone);
+    await shot(page, "register-approve-390-known-layout-gap");
+    await page.setViewportSize(desktop);
+    await initiateWindow("Approve");
+    await expect(heading(page, "Install on this server")).toBeVisible();
+    const before = f.broadcasts();
+    const recipients = (await f.state()).recipients.length;
+    expect(recipients).toBeGreaterThan(0);
+
+    // The host applies but the reply is lost, and the app is slow to start.
+    f.loseNextApplyReply();
+    f.startSlowly(8);
+    await initiateWindow("Approve");
+    await expect(heading(page, "Setup stopped")).toBeVisible();
+    expect(f.applies()).toBe(1);
+    expect((await f.state()).installationUnconfirmed).toBe(true);
+    // Reopening only observes: the host shows the app starting.
+    await page.setViewportSize(phone);
+    await page.reload();
+    await expect(heading(page, "Installing your community")).toBeVisible();
+    await expect.poll(() => rows(page)).toEqual(["done Setting up the app", "now Starting it"]);
+    await shot(page, "installing-starting");
+    // A second tab sees the same recorded progress and also only observes.
+    const b = await context.newPage();
+    await b.setViewportSize(phone);
+    watch(b, "B");
+    await b.goto(f.origin + "/?setup=linux-web2");
+    await expect.poll(() => rows(b)).toEqual(["done Setting up the app", "now Starting it"]);
+    expect(f.applies()).toBe(1);
+    expect(count("install")).toBe(1);
+
+    // Once running is recorded, one foreground registration is sent, with
+    // its marker stored first; both tabs then observe its confirmation.
+    await expect(heading(page, "Registering your community")).toBeVisible({ timeout: 60000 });
+    await expect(heading(b, "Registering your community")).toBeVisible({ timeout: 15000 });
+    await expect.poll(() => f.redeemDeliveries()).toBe(1);
+    await expect.poll(() => f.broadcasts()).toBe(before + 1);
+    const confirming = ["done Recording your community", "now Waiting for the network to confirm", "todo Topping up network fees"];
+    await expect.poll(() => rows(page)).toEqual(confirming);
+    await expect.poll(() => rows(b)).toEqual(confirming);
+    await shot(page, "registering-confirming");
+    await b.reload();
+    await expect.poll(() => rows(b)).toEqual(confirming);
+    expect(f.redeemDeliveries()).toBe(1);
+    expect(count("redeem")).toBe(0);
+    expect(f.applies()).toBe(1);
+
+    // Mining confirms the registration; one top-up request funds every
+    // recipient, sent by one tab only.
+    await f.mine();
+    await expect.poll(() => f.broadcasts(), { timeout: 15000 }).toBe(before + 1 + recipients);
+    const funding = ["done Recording your community", "done Waiting for the network to confirm", "now Topping up network fees"];
+    await expect.poll(() => rows(page)).toEqual(funding);
+    await expect.poll(() => rows(b)).toEqual(funding);
+    await shot(page, "registering-funding");
+    expect(count("topup", 200)).toBe(1);
+    expect(await stopped(page)).toBe(0);
+    expect(await stopped(b)).toBe(0);
+    await b.close();
+    await f.mine();
+    await page.setViewportSize(desktop);
+    await expect(heading(page, "Turn on publishing")).toBeVisible({ timeout: 15000 });
+    expect(f.broadcasts()).toBe(before + 1 + recipients);
+
+    // Activation: the attach succeeds and the restart fails, so setup stops
+    // with the grant attached. A reopen resumes the local restart once (no
+    // new attach), shown as a plain wait: no runner fact separates its steps.
+    const plan = (await f.state()).installPlan!;
+    restartPlan = { planId: plan.planId, planDigest: plan.planDigest, installationId: plan.installationId };
+    await initiateWindow("Approve");
+    await expect(heading(page, "Setup stopped")).toBeVisible();
+    const publishing = (await f.state()).publishing!;
+    expect([publishing.grantAttached, publishing.activationPending]).toEqual([true, true]);
+    await page.setViewportSize(phone);
+    await page.reload();
+    await expect(heading(page, "Turning on publishing")).toBeVisible();
+    expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
+    await shot(page, "activating");
+    releaseRestart();
+    await expect(heading(page, "Your community is live")).toBeVisible({ timeout: 15000 });
+    expect(count("publishing-attach")).toBe(1);
+    expect(count("publishing-reconcile")).toBe(1);
+    expect(restarts).toBe(2);
+
+    // Totals across both tabs.
+    const summary = {
+      applies: f.applies(),
+      redeemDeliveries: f.redeemDeliveries(),
+      broadcasts: f.broadcasts() - before,
+      recipients,
+      posts: Object.fromEntries(
+        [...new Set(trace.map((t) => `${t.tab} ${t.action} ${t.status}${t.code ? " " + t.code : ""}`))].map((k) => [
+          k,
+          trace.filter((t) => `${t.tab} ${t.action} ${t.status}${t.code ? " " + t.code : ""}` === k).length,
+        ]),
+      ),
+    };
+    console.log("C12-TRACE " + JSON.stringify(summary));
+    await info.attach("c12-trace.json", { body: JSON.stringify({ summary, trace }, null, 2), contentType: "application/json" });
+    expect(summary.applies).toBe(1);
+    expect(summary.redeemDeliveries).toBe(1);
+    expect(summary.broadcasts).toBe(1 + recipients);
+    expect(count("install", 200)).toBe(0);
+    expect(count("redeem")).toBe(0);
+    expect(count("installation-status")).toBe(0);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});

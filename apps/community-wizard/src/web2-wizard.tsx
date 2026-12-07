@@ -15,6 +15,7 @@ import {
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
+import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
 import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import "./setup/setup.css";
 
@@ -440,6 +441,22 @@ export function Web2Wizard() {
           setInstalling(false);
         }
       };
+      // An approved install was sent and the host has not been seen running.
+      // Only observe: installation-observe records what the host reports and
+      // cannot apply, redeem, top up or restart.
+      const observeInstall = () => send("installation-observe");
+      if (v.installationUnconfirmed) {
+        const state = v.observation?.state;
+        if (state === "starting" || state === "unavailable")
+          return { page: "wait", kind: "installing", auto: ["install-observe", observeInstall, { every: OBSERVE_MS }] };
+        // The host shows no start after an apply whose outcome is unknown.
+        // Read once; only Try again sends the approved install again.
+        return {
+          page: "wait",
+          kind: "installing",
+          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", retry: install }],
+        };
+      }
       if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
       return { page: "approve", kind: "install", approve: install };
     }
@@ -515,6 +532,14 @@ export function Web2Wizard() {
     if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
     return { page: "live", origin: v.selection!.origin };
   };
+  const progress = (kind: WaitKind) => {
+    const v = view()!;
+    return waitProgress(kind, {
+      observation: v.observation,
+      operations: v.enrollment?.operations,
+      fundedRecipients: v.fundingAvailable ? v.recipients.length : 0,
+    });
+  };
   // Steps that need no decision run once per stage. Try again forgets the
   // attempt so the stage can run again.
   createEffect(
@@ -534,8 +559,16 @@ export function Web2Wizard() {
         temporaryFailures.set(key, count);
         return (e as { status?: number })?.status === 503 && count <= OBSERVE_TEMPORARY_LIMIT;
       };
+      // Another tab moved first: the runner refused this step on its revision
+      // check before any effect. Re-read and let the step be asked again.
+      const conflict = (e: unknown) => {
+        if ((e as { code?: string })?.code !== "web2_revision_changed") return false;
+        attempted.delete(key);
+        return true;
+      };
+      const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
       const attempt = () =>
-        void perform(run, false, observe ? temporary : undefined).then((ok) => {
+        void perform(run, false, settle).then((ok) => {
           if (ok) temporaryFailures.delete(key);
         });
       if (!attempted.has(key)) {
@@ -698,7 +731,7 @@ export function Web2Wizard() {
             )}
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
-            {(s) => <WaitPage domain={new URL(view()!.selection!.origin).host} kind={s().kind} />}
+            {(s) => <WaitPage kind={s().kind} progress={progress(s().kind)} />}
           </Match>
           <Match when={stage().page === "failed" && (stage() as Extract<Stage, { page: "failed" }>)}>
             {(s) => (

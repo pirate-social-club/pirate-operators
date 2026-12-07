@@ -196,10 +196,25 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
       return state.installationApproved && !state.busy;
     }).toBe(true);
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration);
-    // Reloading retries the approved install without a second signature.
+    expect(f.applies()).toBe(1);
+    // The apply's outcome is unknown. A reopen only observes: the host shows
+    // the plan prepared, so setup stops, and a second reopen still sends no
+    // install. Only Try again sends the approved install again, without a
+    // second signature.
     f.dropRedeemReply();
+    const notConfirmed = async () => {
+      await expect(page.locator("[data-reason]")).toHaveAttribute("data-reason", "Install was not confirmed.");
+      expect(f.applies()).toBe(1);
+      expect(f.broadcasts()).toBe(broadcastsBeforeRegistration);
+      expect((await f.state()).installationUnconfirmed).toBe(true);
+    };
     await page.reload();
+    await notConfirmed();
+    await page.reload();
+    await notConfirmed();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect.poll(() => f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
+    expect(f.applies()).toBe(2);
     // The redeem reached the service and only its reply was lost: a status
     // read finds the registration, and reopening sends no further redeem.
     await expect(heading("Registering your community")).toBeVisible();
