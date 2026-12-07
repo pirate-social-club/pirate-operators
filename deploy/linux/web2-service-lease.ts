@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, open, unlink } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   acquireOperation,
@@ -140,19 +140,84 @@ export async function acquireWeb2ServiceControl(
     previousOwnerKind: string;
     previousHostPid: number;
   } | null = null;
-  const openExclusive = () =>
-    open(
-      path,
+  /** Publish the complete, fsynced owner record atomically with exclusive-create
+   * semantics (`link(2)` fails with `EEXIST` if `path` exists), so process loss
+   * never leaves an empty or half-written `active-web2-service.json`. */
+  const publishLockFileAtomically = async () => {
+    const tmpPath = join(
+      directory,
+      `.active-web2-service.${process.pid}.${randomUUID()}.tmp`,
+    );
+    const tmp = await open(
+      tmpPath,
       constants.O_CREAT |
         constants.O_EXCL |
         constants.O_WRONLY |
         constants.O_NOFOLLOW,
       0o600,
     );
-  const acquireLockFile = async () => {
-    let lock: Awaited<ReturnType<typeof open>>;
+    let idStat: Awaited<ReturnType<typeof tmp.stat>>;
     try {
-      lock = await openExclusive();
+      await tmp.writeFile(bytes);
+      await tmp.sync();
+      idStat = await tmp.stat();
+    } catch (writeErr) {
+      await tmp.close().catch(() => {});
+      await unlink(tmpPath).catch(() => {});
+      throw writeErr;
+    }
+    await tmp.close();
+    try {
+      await link(tmpPath, path);
+    } finally {
+      await unlink(tmpPath).catch(() => {});
+    }
+    await syncDirectory(directory);
+    return idStat;
+  };
+  /** If a previous publisher was SIGKILLed between `link(tmpPath, path)` and
+   * `unlink(tmpPath)`, `path` already holds complete fsynced JSON with
+   * `nlink === 2` while a matching `.active-web2-service.*.tmp` sibling shares
+   * its exact `(dev, ino)`. Unlink only that orphaned sibling under flock(2) so
+   * `privateFile(path)` (`nlink === 1`) can inspect and validate the owner. */
+  const cleanupOrphanedTempLink = async () => {
+    let lockStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      lockStat = await lstat(path);
+    } catch {
+      return;
+    }
+    if (!lockStat.isFile() || lockStat.nlink !== 2) return;
+    const entries = await readdir(directory);
+    for (const entry of entries) {
+      if (
+        !entry.startsWith(".active-web2-service.") ||
+        !entry.endsWith(".tmp")
+      ) {
+        continue;
+      }
+      const candidate = join(directory, entry);
+      let candStat: Awaited<ReturnType<typeof lstat>>;
+      try {
+        candStat = await lstat(candidate);
+      } catch {
+        continue;
+      }
+      if (
+        candStat.isFile() &&
+        !candStat.isSymbolicLink() &&
+        candStat.dev === lockStat.dev &&
+        candStat.ino === lockStat.ino
+      ) {
+        await unlink(candidate);
+        await syncDirectory(directory);
+        return;
+      }
+    }
+  };
+  const acquireLockFile = async () => {
+    try {
+      return await publishLockFileAtomically();
     } catch (err) {
       if (
         (err as NodeJS.ErrnoException)?.code !== "EEXIST" ||
@@ -160,21 +225,13 @@ export async function acquireWeb2ServiceControl(
       ) {
         throw err;
       }
+      await cleanupOrphanedTempLink();
       let existingFile: Awaited<ReturnType<typeof privateFile>>;
       try {
         existingFile = await privateFile(path, 65536);
       } catch (readErr) {
         if ((readErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-          lock = await openExclusive();
-          const idStat = await lock.stat();
-          try {
-            await lock.writeFile(bytes);
-            await lock.sync();
-          } finally {
-            await lock.close();
-          }
-          await syncDirectory(directory);
-          return idStat;
+          return await publishLockFileAtomically();
         }
         throw readErr;
       }
@@ -223,21 +280,10 @@ export async function acquireWeb2ServiceControl(
         previousOwnerKind: prior.ownerKind,
         previousHostPid: prior.holder.hostPid,
       };
-      lock = await openExclusive();
+      return await publishLockFileAtomically();
     }
-    const idStat = await lock.stat();
-    try {
-      await lock.writeFile(bytes);
-      await lock.sync();
-    } finally {
-      await lock.close();
-    }
-    await syncDirectory(directory);
-    return idStat;
   };
-  const identity = options?.reclaimDeadOwnerKind
-    ? await withExclusiveReclaimLock(directory, acquireLockFile)
-    : await acquireLockFile();
+  const identity = await withExclusiveReclaimLock(directory, acquireLockFile);
   // Every boot owns a fresh append-only evidence namespace. Existing install
   // originals, resource IDs and backup barriers are not rebound or removed.
   const boot = await mkdtemp(join(directory, "service-boot-"));

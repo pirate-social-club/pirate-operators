@@ -3769,6 +3769,7 @@ export interface Web2RestoreJournal {
   backupManifestPath: string;
   backupManifestSha256: string;
   observedSuccessors?: ObservedRestoreSuccessor[];
+  boundSuccessorIds?: Record<string, string | null>;
   reobserveCount?: number;
   queueState?: {
     sqliteFilesChecked: number;
@@ -4508,6 +4509,7 @@ export async function restoreWeb2PreMigrationBackup(
       Pick<
         Web2RestoreJournal,
         | "observedSuccessors"
+        | "boundSuccessorIds"
         | "reobserveCount"
         | "queueState"
         | "preservedSuccessorDir"
@@ -4547,7 +4549,38 @@ export async function restoreWeb2PreMigrationBackup(
 
   // W1 safe pre-swap recovery: when resuming at preserving_successor or
   // swapping_database, if the SAME authenticated successor container (exact
-  // container Id) restarted or changed lifetime before swap, determine whether
+  const assertBoundSuccessorIdsMatch = (
+    boundIds: Record<string, string | null>,
+    rows: ReadonlyArray<{ key: string; id: string | null }>,
+  ) => {
+    const boundKeys = Object.keys(boundIds);
+    insist(
+      boundKeys.length === rows.length,
+      "web2_restore_successor_custody_missing",
+      409,
+    );
+    for (const row of rows) {
+      insist(
+        Object.prototype.hasOwnProperty.call(boundIds, row.key),
+        "web2_restore_successor_custody_missing",
+        409,
+      );
+      const expectedId = boundIds[row.key]!;
+      if (expectedId !== null) {
+        insist(
+          row.id !== null && row.id === expectedId,
+          "web2_restore_successor_custody_changed",
+          409,
+        );
+      } else {
+        insist(row.id === null, "web2_restore_successor_custody_changed", 409);
+      }
+    }
+  };
+
+  // Pre-swap W1 recovery: if restore was interrupted after Phase 1 and BEFORE
+  // the database swap actually started, and the SAME authenticated successor
+  // container (exact same container Id) restarted or changed lifetime before swap, determine whether
   // the database swap actually started from durable on-disk evidence (never the
   // journal phase label alone). Only when swapEvidence.state === "not_started"
   // may we re-fence, rewind to stopping_successor, stop and re-verify the
@@ -4595,6 +4628,19 @@ export async function restoreWeb2PreMigrationBackup(
       const byKey = new Map(
         restoreJournal.observedSuccessors.map((o) => [o.key, o]),
       );
+      const boundIds: Record<string, string | null> =
+        restoreJournal.boundSuccessorIds
+          ? { ...restoreJournal.boundSuccessorIds }
+          : Object.fromEntries(
+              restoreJournal.observedSuccessors.map((o) => [o.key, o.id]),
+            );
+      assertBoundSuccessorIdsMatch(
+        boundIds,
+        succStates.map((row) => ({
+          key: row.spec.key,
+          id: row.actual !== null ? String(row.actual.Id) : null,
+        })),
+      );
       for (const row of succStates) {
         const obs = byKey.get(row.spec.key);
         insist(
@@ -4637,6 +4683,7 @@ export async function restoreWeb2PreMigrationBackup(
         swapEvidence,
       });
       await advanceRestore("stopping_successor", {
+        boundSuccessorIds: boundIds,
         reobserveCount: nextReobserveCount,
         preservedSuccessorDir: undefined,
         preservedSuccessorManifestSha256: undefined,
@@ -4650,6 +4697,13 @@ export async function restoreWeb2PreMigrationBackup(
   // and bind exact observed successor identity/lifetime into the restore journal.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
     await checkLive();
+    const priorBoundIds: Record<string, string | null> | undefined =
+      restoreJournal.boundSuccessorIds ??
+      (Array.isArray(restoreJournal.observedSuccessors)
+        ? Object.fromEntries(
+            restoreJournal.observedSuccessors.map((o) => [o.key, o.id]),
+          )
+        : undefined);
     if (restoreJournal.phase !== "stopping_successor") {
       await advanceRestore("stopping_successor");
     }
@@ -4661,11 +4715,32 @@ export async function restoreWeb2PreMigrationBackup(
         lease,
       );
       try {
+        if (priorBoundIds !== undefined) {
+          const liveStates = await succController.inspectRollbackSafety(
+            signal ?? AbortSignal.timeout(45_000),
+          );
+          assertBoundSuccessorIdsMatch(
+            priorBoundIds,
+            liveStates.map((row) => ({
+              key: row.spec.key,
+              id: row.actual !== null ? String(row.actual.Id) : null,
+            })),
+          );
+        }
         const stopResult = await succController.stopForRestore(
           signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
           checkLive,
         );
         observedSuccessors = stopResult.observed;
+        if (priorBoundIds !== undefined) {
+          assertBoundSuccessorIdsMatch(
+            priorBoundIds,
+            observedSuccessors.map((obs) => ({
+              key: obs.key,
+              id: obs.id,
+            })),
+          );
+        }
       } finally {
         await succController.dispose();
       }
@@ -4688,8 +4763,12 @@ export async function restoreWeb2PreMigrationBackup(
     const queueBeforePreserve = await inspectQueueStateForRestore(
       priorPolicy.graph.stateRoots.jobs!,
     );
+    const boundSuccessorIds: Record<string, string | null> =
+      priorBoundIds ??
+      Object.fromEntries(observedSuccessors.map((obs) => [obs.key, obs.id]));
     await advanceRestore("preserving_successor", {
       observedSuccessors,
+      boundSuccessorIds,
       queueState: {
         sqliteFilesChecked: queueBeforePreserve.sqliteFilesChecked,
         pendingMessages: queueBeforePreserve.pendingMessages,
