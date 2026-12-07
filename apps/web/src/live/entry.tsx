@@ -81,6 +81,10 @@ const LazyPublicVideoFeedSection = lazy(
   () => import("../media/public-video-feed-section.tsx"),
   { export: "PublicVideoFeedSection" },
 );
+const LazyDanceHomeRoute = lazy(
+  () => import("../media/dance-home-route.tsx"),
+  { export: "DanceHomeRoute" },
+);
 
 async function moss() {
   const { mega } = await import("@megaeth-labs/wallet-sdk");
@@ -1812,6 +1816,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             </a>
           </p>
         </Show>
+        <Show
+          when={view() === "dance-home"}
+          fallback={
         <MountedCommunityProfiles
           integration={profileIntegration}
           view={view()}
@@ -2024,6 +2031,47 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             />
           )}
         </MountedCommunityProfiles>
+          }
+        >
+          <Show
+            when={!capabilitiesReady() || capabilities()?.publicVideo === true}
+            fallback={
+              <main class="flex min-h-[100dvh] items-center justify-center bg-background px-6 py-12">
+                <ErrorState
+                  centered
+                  headingLevel="h1"
+                  tone="blocked"
+                  title="Dance home preview is unavailable on this host"
+                  description="Public video feeds are not enabled here. Community songs remain available."
+                  primaryAction={{
+                    label: "Browse songs",
+                    onClick: () => navigateInApp("/#/"),
+                  }}
+                />
+              </main>
+            }
+          >
+            <DeferredFeatureBoundary
+              feature="Dance home feed"
+              exitLabel="Browse songs"
+              onExit={() => navigateInApp("/#/")}
+            >
+              <LazyDanceHomeRoute
+                csrf={() => session()?.csrf ?? ""}
+                onSong={(songKey) => {
+                  const matched = feed()?.posts.find(
+                    (post) => post.manifest.postId === songKey,
+                  );
+                  navigateInApp(
+                    matched ? `#song-${matched.manifest.postId}` : "/#/songs",
+                  );
+                }}
+                onBrowseSongs={() => navigateInApp("/#/")}
+                showUnsupportedLabels
+              />
+            </DeferredFeatureBoundary>
+          </Show>
+        </Show>
       </Show>
       <SignInSheet
         open={signInSheet() !== null}

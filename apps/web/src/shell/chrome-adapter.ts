@@ -21,6 +21,12 @@ export function communityChrome(
       "/p/" + publicAuthor,
       ownPublicProfile ? "/p/" + publicAuthor : undefined,
     );
+  if (view === "dance-home") {
+    return {
+      ...resolveApplicationChrome("/"),
+      hideMobileHeader: true,
+    };
+  }
   const path =
     view === "home" || view === "publish"
       ? `/c/${communityId || "current"}`

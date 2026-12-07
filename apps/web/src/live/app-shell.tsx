@@ -88,11 +88,13 @@ export function CommunityAppShell(props: {
   // ApplicationChrome highlights Home for the community's own home route.
   // All other routes keep the exact copied policy (including no active song tab).
   const active = () =>
-    !props.walletPage && (props.view === "home" || props.view === "publish")
+    !props.walletPage &&
+    (props.view === "home" || props.view === "dance-home" || props.view === "publish")
       ? "home"
       : policy().activeItemId;
   const mobileActive = () =>
-    !props.walletPage && (props.view === "home" || props.view === "publish")
+    !props.walletPage &&
+    (props.view === "home" || props.view === "dance-home" || props.view === "publish")
       ? ("home" as const)
       : policy().mobileActiveItem;
   const desktop = createMediaQuery("(min-width: 768px)");
@@ -277,7 +279,9 @@ export function CommunityAppShell(props: {
           </Sheet>
           <SidebarContent
             class={
-              props.composing || policy().hideMobileFooter
+              props.composing ||
+              props.view === "dance-home" ||
+              policy().hideMobileFooter
                 ? "min-h-[100dvh] bg-background md:min-h-screen"
                 : "min-h-[100dvh] bg-background pb-20 md:min-h-screen md:pb-0"
             }

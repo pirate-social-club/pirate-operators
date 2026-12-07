@@ -8,9 +8,11 @@ export { FormNote } from "@/patterns/forms/form-layout/form-layout";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {
   IconArrowsClockwise,
+  IconHeart,
   IconImage,
   IconMusicNote,
   IconPlay,
+  IconShareNetwork,
   IconUploadSimple,
   IconWarningCircle,
   IconX,

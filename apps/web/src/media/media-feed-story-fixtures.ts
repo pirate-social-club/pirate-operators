@@ -1,0 +1,74 @@
+import clip1Url from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4";
+import clip2Url from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-2.mp4";
+import clip3Url from "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-3.mp4";
+import {
+  MEDIA_VERSION,
+  type MediaFeedItem,
+  type MediaFeedPage,
+} from "../../../../packages/community-media/contracts.ts";
+import type { MediaClient } from "./client.ts";
+
+/** Cleared public fixture clips conforming to pirate.community-media/1. */
+export const danceHomeFixtureItems: readonly MediaFeedItem[] = [
+  {
+    id: "00000000-0000-4000-8000-000000000101",
+    songKey: "0x" + "1".repeat(64),
+    songRevision: 1,
+    title: "Midnight Waves",
+    readyAt: 1796582400000,
+    playbackUrl: clip1Url,
+    durationMs: 4000,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000102",
+    songKey: "0x" + "2".repeat(64),
+    songRevision: 1,
+    title: "Harbor Lights",
+    readyAt: 1796582100000,
+    playbackUrl: clip2Url,
+    durationMs: 4000,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000103",
+    songKey: "0x" + "3".repeat(64),
+    songRevision: 1,
+    title: "Low Tide",
+    readyAt: 1796581800000,
+    playbackUrl: clip3Url,
+    durationMs: 4000,
+  },
+];
+
+export function createFixtureMediaClient(
+  mode: "ready" | "empty" | "error" = "ready",
+): MediaClient {
+  const unsupported = (): never => {
+    throw new Error("Preview story client only serves GET /api/media/feed.");
+  };
+  return {
+    async feed(cursor?: string): Promise<MediaFeedPage> {
+      if (mode === "error") throw new Error("Feed unavailable");
+      if (mode === "empty") {
+        return { version: MEDIA_VERSION, items: [], cursor: null };
+      }
+      if (!cursor) {
+        return {
+          version: MEDIA_VERSION,
+          items: danceHomeFixtureItems.slice(0, 2),
+          cursor: "page-2",
+        };
+      }
+      return {
+        version: MEDIA_VERSION,
+        items: danceHomeFixtureItems.slice(2),
+        cursor: null,
+      };
+    },
+    capability: unsupported,
+    reserve: unsupported,
+    upload: unsupported,
+    status: unsupported,
+    retry: unsupported,
+    withdraw: unsupported,
+  };
+}

@@ -18,6 +18,7 @@ const supportPaths = [
   "src/telegram/guest-trial-fixtures.ts",
   "src/wallet/wallet-story-fixtures.ts",
   "src/wallet/reward-operator-story-fixtures.ts",
+  "src/media/media-feed-story-fixtures.ts",
   "test/dance-story-fixtures.tsx",
   "test/dance-repair-story-fixtures.tsx",
   "test/dance-async-resize-story-fixtures.tsx",
