@@ -1,7 +1,10 @@
 import { sha256 as sha256Hex } from "viem";
 import {
+  sameScope,
   telegramCheck,
   telegramId,
+  validateScope,
+  type BotScope,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
 import {
@@ -13,9 +16,20 @@ import type {
   TelegramPublicAudio,
   TelegramVoiceInput,
 } from "../packages/telegram/study-contracts.ts";
-import { httpsOrigin, readJson } from "../packages/telegram/security.ts";
+import {
+  exactReturn,
+  httpsOrigin,
+  readJson,
+} from "../packages/telegram/security.ts";
 import type { TelegramVoiceFiles } from "./telegram-speech.ts";
 import { MAX_STUDY_AUDIO_BYTES } from "../packages/study/contracts.ts";
+
+export interface TelegramPublicAudioReader {
+  readPublicAudio(audio: TelegramPublicAudio): Promise<Uint8Array>;
+}
+export interface TelegramWebhookRegistrar {
+  registerWebhook(input: { url: string; secretToken: string }): Promise<void>;
+}
 
 async function bytes(response: Response, max: number) {
   telegramCheck(
@@ -51,17 +65,35 @@ async function bytes(response: Response, max: number) {
 /** Explicit transport only. Managed bot tokens are runtime inputs and never
  * returned, logged or placed in messages. Local tests supply a simulation. */
 export function telegramApi(
-  config: { botId: string; botToken: string; communityOrigin: string },
+  config: {
+    botId: string;
+    botToken: string;
+    communityOrigin: string;
+    scope?: BotScope;
+    apiOrigin?: string;
+    publicAudioTransport?: typeof fetch;
+  },
   transport: typeof fetch,
-): TelegramDeliveryPort & TelegramVoiceFiles {
+): TelegramDeliveryPort &
+  TelegramVoiceFiles &
+  TelegramPublicAudioReader &
+  TelegramWebhookRegistrar {
   telegramId(config.botId);
+  const boundScope = config.scope ? validateScope(config.scope) : undefined;
+  if (boundScope) {
+    telegramCheck(boundScope.botId === config.botId, "telegram_wrong_bot", 403);
+  }
   telegramCheck(
     config.botToken.startsWith(config.botId + ":") &&
       config.botToken.length >= config.botId.length + 22,
     "telegram_bot_token_invalid",
   );
   const mediaOrigin = httpsOrigin(config.communityOrigin),
-    base = `https://api.telegram.org/bot${config.botToken}/`;
+    apiOrigin = config.apiOrigin
+      ? httpsOrigin(config.apiOrigin)
+      : "https://api.telegram.org",
+    publicTransport = config.publicAudioTransport ?? transport,
+    base = `${apiOrigin}/bot${config.botToken}/`;
   async function call<T>(
     method: string,
     payload: Record<string, unknown> | FormData,
@@ -115,6 +147,9 @@ export function telegramApi(
   }
   function actor(who: ChatActor) {
     telegramCheck(who.botId === config.botId, "telegram_wrong_bot", 403);
+    if (boundScope) {
+      telegramCheck(sameScope(who, boundScope), "telegram_wrong_bot", 403);
+    }
     return who.chatId;
   }
   async function publicBytes(audio: TelegramPublicAudio) {
@@ -137,7 +172,7 @@ export function telegramApi(
       "telegram_public_audio_invalid",
     );
     const data = await bytes(
-      await transport(url.href, {
+      await publicTransport(url.href, {
         redirect: "manual",
         signal: AbortSignal.timeout(15_000),
       }),
@@ -151,6 +186,21 @@ export function telegramApi(
     return data;
   }
   return {
+    async readPublicAudio(audio: TelegramPublicAudio) {
+      return publicBytes(audio);
+    },
+    async registerWebhook(input: { url: string; secretToken: string }) {
+      const url = exactReturn(input.url);
+      telegramCheck(
+        /^[A-Za-z0-9_-]{32,256}$/.test(input.secretToken),
+        "telegram_webhook_secret_required",
+      );
+      const result = await call<boolean>("setWebhook", {
+        url,
+        secret_token: input.secretToken,
+      });
+      telegramCheck(result === true, "telegram_response_invalid", 503);
+    },
     async send(
       who: ChatActor,
       message: TelegramNativeMessage,
@@ -251,6 +301,18 @@ export function telegramApi(
             message.audio.filename,
           );
           if (message.kind === "song") form.set("title", message.title);
+          if (message.kind === "voice" && message.caption) {
+            telegramCheck(
+              message.caption.length <= 1024,
+              "telegram_message_invalid",
+            );
+            form.set("caption", message.caption);
+          }
+          if (message.kind === "voice" && message.forceReply)
+            form.set(
+              "reply_markup",
+              JSON.stringify({ force_reply: true, selective: true }),
+            );
           result = await call(voice ? "sendVoice" : "sendAudio", form);
         }
       }
@@ -288,7 +350,7 @@ export function telegramApi(
       );
       const audio = await bytes(
         await transport(
-          `https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`,
+          `${apiOrigin}/file/bot${config.botToken}/${file.file_path}`,
           { redirect: "manual", signal: AbortSignal.timeout(10_000) },
         ),
         MAX_STUDY_AUDIO_BYTES,

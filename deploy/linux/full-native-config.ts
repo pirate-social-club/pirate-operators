@@ -36,7 +36,8 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   assert(g.listenAddress.length>0 && g.tls.keyFile.startsWith("/") && g.tls.certificateFile.startsWith("/"));
   assert(g.applicationBindings.every(x=>!/KEY|SECRET|TOKEN|PASSWORD/.test(x.name)),"public_release_contains_secret_binding");
   assert(g.secretBindings.every(x=>/^[A-Z][A-Z0-9_]*$/.test(x.name) && x.path.startsWith("/")));
-  const scope=g.durableScope,roles=new Set(["application","database","objects","jobs","scheduler","assets",...g.actors.map(x=>x.role)]);
+  const telegramEnabled = typeof g.stateRoots.telegram === "string" && g.stateRoots.telegram.length > 0;
+  const scope=g.durableScope,roles=new Set(["application","database","objects","jobs","scheduler","assets",...(telegramEnabled?["telegram"]:[]),...g.actors.map(x=>x.role)]);
   assert((g.queueConfiguration as {scope?:string}).scope===scope && (g.maintenanceConfiguration as {scope?:string}).scope===scope,"original_durable_scope_binding_required");
   assert(g.requiredRoles.every(x=>roles.has(x)),"selected_service_graph_incomplete");
   for(const key of ["database","objects","jobs","scheduler"])assert(g.stateRoots[key]?.startsWith("/"),"native_durable_root_required");
@@ -98,21 +99,29 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     services.push(worker(actor.service,actor.module,actor.bindings.map(binding).join(","),
       actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,"egress"));
   }
+  if (telegramEnabled) {
+    assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
+    services.push(disk("telegram-storage", g.stateRoots.telegram!));
+  }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
   if (communitySpeech) services.push('(name="community-speech",external=(address='+q("unix:"+communitySpeechSocket(g.readbackKeyFile))+',http=()))');
   assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
-    "NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY"].includes(x.name)));
-  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE"].includes(x.name)),"reserved_native_authority_binding");
+    "NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY",...(telegramEnabled?["TELEGRAM_SIGNUP_FREE"]:[])].includes(x.name)));
+  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
   if(nativeOriginalFile)assert(nativeOriginalFile.startsWith("/"));
   services.push(worker("application","application.mjs",
     '(name="DB",wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")])),'
     +'(name="MEDIA",r2Bucket="media-entry"),(name="JOBS",queue=(name="queue")),(name="ASSETS",service="assets"),'
     +'(name="COMMUNITY_DEPLOYMENT_PROFILE_JSON",text='+q(g.directoryRuntimeBinding)+'),'
+    +(telegramEnabled?doBinding("TELEGRAM_SIGNUP_FREE","application","TelegramSignupFreeState")+',':'')
     +(communityPins?'(name="COMMUNITY_PIN_SERVICE",service="community-pinner"),':'')
     +(communitySpeech?'(name="COMMUNITY_SPEECH_SERVICE",service="community-speech"),':'')
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
-    +[...g.applicationBindings.map(binding),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),"",undefined,"egress"));
+    +[...g.applicationBindings.map(binding),...g.secretBindings.map(x=>'(name='+q(x.name)+',text=embed '+q(x.path)+')')].join(","),
+    telegramEnabled?ns("application","TelegramSignupFreeState","telegram-signup-free-v1-"+scope):"",
+    telegramEnabled?"telegram-storage":undefined,
+    "egress"));
   assert(g.stateRoots.readiness?.startsWith("/"),"persistent_handler_readback_root_required");
   services.push(disk("readback-storage",g.stateRoots.readiness!));
   services.push(worker("readiness","selected-handler-observer.worker.mjs",

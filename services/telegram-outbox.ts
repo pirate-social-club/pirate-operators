@@ -1,7 +1,9 @@
 import { digest } from "../packages/protocol/index.ts";
 import {
   actorKey,
+  sameScope,
   telegramCheck,
+  type BotScope,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
 import {
@@ -193,7 +195,53 @@ export class TelegramOutbox {
       }
     }
   }
-  async drain(actor: ChatActor, limit = 20) {
+  /** Cancel and retire stale-scope outbox rows without invoking delivery or
+   * recovery for retired bots or generations. Returns the first current-scope
+   * actor remaining on this shared queue, or null once retired. */
+  retireStaleScope(
+    actor: ChatActor,
+    scope: BotScope,
+    limit = 20,
+  ): ChatActor | null {
+    telegramCheck(
+      Number.isSafeInteger(limit) && limit > 0 && limit <= 50,
+      "telegram_drain_limit_invalid",
+    );
+    const readyKey = `outbox-ready:${actorKey(actor)}`;
+    const headKey = `outbox-head:${actorKey(actor)}`;
+    return this.grants.store.transaction(() => {
+      let currentActor: ChatActor | null = null;
+      for (let i = 0; i < limit; i++) {
+        const head = this.grants.store.get<number>(headKey) ?? 1;
+        const key = `outbox:${actorKey(actor)}:${String(head).padStart(16, "0")}`;
+        const stored = this.grants.store.get<TelegramOutbound>(key);
+        if (!stored) {
+          this.grants.store.delete(readyKey);
+          return null;
+        }
+        if (stored.state === "sent" || stored.state === "cancelled") {
+          this.grants.store.set(headKey, head + 1);
+          continue;
+        }
+        if (sameScope(stored.actor, scope)) {
+          this.grants.store.set(readyKey, stored.actor);
+          currentActor = stored.actor;
+          break;
+        }
+        this.grants.store.set(key, { ...stored, state: "cancelled" });
+        this.grants.store.set(headKey, head + 1);
+      }
+      if (!currentActor) {
+        const nextHead = this.grants.store.get<number>(headKey) ?? 1;
+        const nextKey = `outbox:${actorKey(actor)}:${String(nextHead).padStart(16, "0")}`;
+        if (!this.grants.store.get<TelegramOutbound>(nextKey)) {
+          this.grants.store.delete(readyKey);
+        }
+      }
+      return currentActor;
+    });
+  }
+  async drain(actor: ChatActor, limit = 20, scope?: BotScope) {
     telegramCheck(
       Number.isSafeInteger(limit) && limit > 0 && limit <= 50,
       "telegram_drain_limit_invalid",
@@ -211,6 +259,11 @@ export class TelegramOutbox {
       const value = scrubTelegramVerdict(stored);
       if (value !== stored) this.grants.store.set(key, value);
       if (value.state === "sent" || value.state === "cancelled") {
+        this.grants.store.set(headKey, head + 1);
+        continue;
+      }
+      if (scope && !sameScope(value.actor, scope)) {
+        this.grants.store.set(key, { ...value, state: "cancelled" });
         this.grants.store.set(headKey, head + 1);
         continue;
       }

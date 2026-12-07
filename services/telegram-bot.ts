@@ -2,7 +2,9 @@ import { digest } from "../packages/protocol/index.ts";
 import {
   TelegramError,
   actorKey,
+  sameScope,
   telegramCheck,
+  validateScope,
   type BotScope,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
@@ -47,7 +49,7 @@ export class TelegramBot {
   }) {
     this.views = options.views;
     this.outbox = options.outbox;
-    this.scope = options.scope;
+    this.scope = validateScope(options.scope);
     this.webhookSecret = options.webhookSecret;
     telegramCheck(
       /^[A-Za-z0-9_-]{32,256}$/.test(options.webhookSecret),
@@ -65,10 +67,27 @@ export class TelegramBot {
         "telegram_webhook_unauthorized",
         403,
       );
-      const update = parseTelegramUpdate(await readJson(request), this.scope);
       this.views.linking.grants.current(this.scope);
-      const key = `update:${this.scope.communityId}:${this.scope.botId}:${this.scope.generation}:${update.id}`,
-        fingerprint = digest(update),
+      let update: TelegramUpdate;
+      try {
+        update = parseTelegramUpdate(await readJson(request), this.scope);
+      } catch (error) {
+        if (!(error instanceof TelegramError) || this.views.linkingAvailable)
+          throw error;
+        return Response.json(
+          { ok: true, ignored: error.code },
+          { headers: privateHeaders() },
+        );
+      }
+      telegramCheck(
+        sameScope(update.actor, this.scope),
+        "telegram_wrong_bot",
+        403,
+      );
+      this.views.linking.grants.current(this.scope);
+      const key = `update:${this.scope.communityId}:${this.scope.botId}:${update.id}`,
+        { generation: _generation, ...actorIdentity } = update.actor,
+        fingerprint = digest({ ...update, actor: actorIdentity }),
         grants = this.views.linking.grants;
       grants.store.transaction(() => {
         const previous = grants.store.get<UpdateReceipt>(key);
@@ -125,7 +144,9 @@ export class TelegramBot {
       return [
         {
           kind: "text",
-          text: "Reply to the lesson line with a voice message between 1 and 60 seconds.",
+          text: this.views.linkingAvailable
+            ? "Reply to the lesson line with a voice message between 1 and 60 seconds."
+            : "To practice this line, reply to the voice note with a voice message between 1 and 60 seconds.",
         },
       ];
     if (update.kind === "voice") {
@@ -187,6 +208,13 @@ export class TelegramBot {
       case "rewards":
         return [await this.views.rewards(actor)];
       case "connect":
+        if (!this.views.linkingAvailable)
+          return [
+            {
+              kind: "text",
+              text: "Account linking is unavailable in this trial.",
+            },
+          ];
         return [
           {
             kind: "text",
@@ -253,6 +281,24 @@ export class TelegramBot {
         update.kind === "callback" ||
         (update.kind === "command" &&
           ["start", "songs", "resume"].includes(update.command));
+    let scopeCurrent = sameScope(update.actor, this.scope);
+    if (scopeCurrent) {
+      try {
+        grants.current(this.scope);
+      } catch {
+        scopeCurrent = false;
+      }
+    }
+    if (!scopeCurrent) {
+      grants.store.transaction(() => {
+        const current = grants.store.get<UpdateReceipt>(key);
+        if (current && current.state !== "complete") {
+          grants.store.set(key, { ...current, state: "complete" });
+        }
+        grants.store.delete(`update-ready:${key}`);
+      });
+      return;
+    }
     const claimed = grants.store.transaction(() => {
       const current = grants.store.get<UpdateReceipt>(key)!;
       if (current.state === "complete" || current.retryAt > grants.now())
@@ -296,8 +342,10 @@ export class TelegramBot {
                   ? "Your learning permission changed. Use /resume for a new lesson."
                   : code === "telegram_reply_to_current_prompt"
                     ? "Reply to the current lesson line to continue."
-                    : code === "telegram_choose_song" ||
-                        code === "telegram_button_stale"
+                    : code === "telegram_trial_budget_exhausted"
+                      ? "The daily speech practice limit is reached. Try again tomorrow."
+                      : code === "telegram_choose_song" ||
+                          code === "telegram_button_stale"
                       ? "Use /songs to continue."
                       : code === "telegram_answer_pending"
                         ? "Checking your answer. Your progress is saved."
@@ -380,9 +428,25 @@ export class TelegramBot {
   }
   async processWork(id: string) {
     const grants = this.views.linking.grants;
+    const storedJob = grants.store.get<TelegramStudyWork>(`speech-job:${id}`);
+    if (storedJob && storedJob.actor.communityId !== this.scope.communityId) {
+      grants.store.delete(`job-ready:${id}`);
+      return;
+    }
     const job = await this.views.study.work(id);
     if (job.state === "cancelled") {
       grants.store.delete(`job-ready:${id}`);
+      return;
+    }
+    if (!sameScope(job.actor, this.scope)) {
+      if (job.state === "applied" || job.state === "refused") {
+        grants.store.delete(`job-ready:${id}`);
+      }
+      return;
+    }
+    try {
+      grants.current(this.scope);
+    } catch {
       return;
     }
     if (job.state !== "applied" || job.rendered) return;
@@ -424,7 +488,7 @@ export class TelegramBot {
       limit,
     )) {
       const receipt = grants.store.get<UpdateReceipt>(item.value);
-      if (receipt)
+      if (receipt && sameScope(receipt.update.actor, this.scope))
         actors.set(actorKey(receipt.update.actor), receipt.update.actor);
       await this.processUpdate(item.value).catch(() => undefined);
     }
@@ -436,16 +500,31 @@ export class TelegramBot {
       const job = grants.store.get<TelegramStudyWork>(
         `speech-job:${item.value}`,
       );
-      if (job) actors.set(actorKey(job.actor), job.actor);
+      if (job && sameScope(job.actor, this.scope))
+        actors.set(actorKey(job.actor), job.actor);
       await this.processWork(item.value).catch(() => undefined);
+    }
+    let scopeCurrent = false;
+    try {
+      grants.current(this.scope);
+      scopeCurrent = true;
+    } catch {
+      scopeCurrent = false;
     }
     for (const item of telegramScan<ChatActor>(
       grants.store,
       "outbox-ready:",
       limit,
-    ))
-      actors.set(actorKey(item.value), item.value);
-    for (const actor of actors.values()) await this.outbox.drain(actor);
+    )) {
+      if (sameScope(item.value, this.scope)) {
+        actors.set(actorKey(item.value), item.value);
+      } else if (scopeCurrent) {
+        const remaining = this.outbox.retireStaleScope(item.value, this.scope);
+        if (remaining) actors.set(actorKey(remaining), remaining);
+      }
+    }
+    for (const actor of actors.values())
+      await this.outbox.drain(actor, 20, scopeCurrent ? this.scope : undefined);
     return { actors: actors.size };
   }
 }

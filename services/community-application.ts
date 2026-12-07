@@ -1,3 +1,25 @@
+import {
+  makeStudyTranscriber,
+  StudySpeechError,
+} from "../packages/study/speech-transcriber.ts";
+import {
+  TelegramError,
+  telegramCheck,
+  telegramId,
+} from "../packages/telegram/contracts.ts";
+import {
+  publicReferenceAudioResource,
+  telegramReferenceAudioPort,
+} from "./public-reference-audio.ts";
+import { CommunitySpeechAdmission } from "./study-speech-admission.ts";
+import { telegramApi } from "./telegram-api.ts";
+import { telegramPublishedCatalog } from "./telegram-catalog.ts";
+import {
+  selectedTelegramStudyPost,
+  telegramSelectedPostCatalog,
+  verifiedTelegramReferenceAudio,
+} from "./telegram-selected-post-catalog.ts";
+import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
@@ -220,6 +242,19 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
+  TELEGRAM_SIGNUP_FREE?: DurableObjectNamespace;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_BOT_ID?: string;
+  TELEGRAM_BOT_GENERATION?: string;
+  /** Optional HTTPS API origin override for offline simulated Telegram transport. */
+  TELEGRAM_API_ORIGIN?: string;
+  /** Optional HTTPS speech endpoint override for offline simulated transcriber. */
+  TELEGRAM_SPEECH_ENDPOINT?: string;
+  /** Optional pinned single-post study catalog JSON (pirate.telegram-public-study-post/1). */
+  TELEGRAM_SELECTED_POST_JSON?: string;
+  /** Optional pinned reference-audio selection JSON (pirate.telegram-reference-audio-selection/1). */
+  TELEGRAM_REFERENCE_AUDIO_JSON?: string;
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
@@ -1631,6 +1666,23 @@ async function communityFetchBusiness(
       };
       return reply(feed);
     }
+    if (
+      url.pathname === "/api/telegram/webhook" &&
+      !url.search &&
+      env.TELEGRAM_SIGNUP_FREE
+    ) {
+      return env.TELEGRAM_SIGNUP_FREE.getByName(config.communityId).fetch(
+        request,
+      );
+    }
+    const referenceAudio = await publicReferenceAudioResource(
+      request,
+      env.MEDIA,
+      env.DB,
+      config,
+      publicReads,
+    );
+    if (referenceAudio) return referenceAudio;
     const publicResource = await publicSongResource(
       request,
       env.DB,
@@ -2206,3 +2258,169 @@ export default {
     await communityScheduled(env);
   },
 } satisfies ExportedHandler<CommunityEnv, CommunityQueueJob>;
+
+/** Per-community SQLite Durable Object owning the signup-free Telegram journal,
+ * speech admission budget, and alarm scheduler. Deliberately absent unless the
+ * deployment binds TELEGRAM_SIGNUP_FREE. */
+export class TelegramSignupFreeStateImplementation {
+  #composition?: Promise<ReturnType<typeof telegramSignupFreeMount>>;
+  private readonly ctx: DurableObjectState;
+  private readonly env: CommunityEnv;
+  constructor(ctx: DurableObjectState, env: CommunityEnv) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  private compose() {
+    return (this.#composition ??= (async () => {
+      const env = this.env,
+        ports = dependencies(env),
+        config = await ports.configuration(),
+        deployment = ports.deployment ?? deploymentProfile(env),
+        origin = deployment.origin,
+        botToken = env.TELEGRAM_BOT_TOKEN ?? "",
+        webhookSecret = env.TELEGRAM_WEBHOOK_SECRET ?? "",
+        rawBotId = env.TELEGRAM_BOT_ID ?? "",
+        rawGeneration = env.TELEGRAM_BOT_GENERATION ?? "",
+        generation = Number(rawGeneration);
+      telegramCheck(
+        typeof botToken === "string" &&
+          botToken.length > 0 &&
+          typeof webhookSecret === "string" &&
+          /^[A-Za-z0-9_-]{32,256}$/.test(webhookSecret) &&
+          String(generation) === rawGeneration &&
+          Number.isSafeInteger(generation) &&
+          generation > 0,
+        "telegram_signup_free_configuration_invalid",
+        503,
+      );
+      const botId = telegramId(rawBotId),
+        registration = {
+          communityId: config.communityId,
+          botId,
+          generation,
+          enabled: true,
+        },
+        publicReads = ports.publicReads ?? {
+          client: megaethReadClient(),
+          profile: publicPostsProfile(deployment),
+        },
+        selfFetch: typeof fetch = (input, init) =>
+          communityFetch(new Request(input, init), env, ports),
+        api = telegramApi(
+          {
+            botId,
+            botToken,
+            communityOrigin: origin,
+            scope: registration,
+            ...(env.TELEGRAM_API_ORIGIN
+              ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
+              : {}),
+            publicAudioTransport: selfFetch,
+          },
+          fetch,
+        ),
+        keyGeneration = "telegram-signup-free-v1",
+        now = ports.now ?? Date.now,
+        admission = new CommunitySpeechAdmission(
+          this.ctx.storage,
+          {
+            communityId: config.communityId,
+            keyGeneration,
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          now,
+        );
+      let catalog;
+      if (env.TELEGRAM_SELECTED_POST_JSON) {
+        const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
+          selection = selectedTelegramStudyPost(selected);
+        telegramCheck(
+          selection.communityId === config.communityId &&
+            selection.origin === origin,
+          "telegram_wrong_community",
+          503,
+        );
+        const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
+          ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
+          : undefined;
+        catalog = telegramSelectedPostCatalog({
+          selection: selected,
+          scope: registration,
+          readSite: selfFetch,
+          readIpfs: publicReads.transport,
+          referenceAudio: rawReference
+            ? verifiedTelegramReferenceAudio(
+                rawReference,
+                selection,
+                telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+              )
+            : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+        });
+      } else {
+        catalog = telegramPublishedCatalog({
+          db: env.DB,
+          config,
+          reads: publicReads,
+          origin,
+          now,
+          publicOffers: async () => ({ state: "unavailable" }),
+          nextDrawAt: async () => null,
+          songProgress: async () => {
+            throw new Error("linked_song_progress_unavailable");
+          },
+          referenceAudio: telegramReferenceAudioPort({
+            bucket: env.MEDIA,
+            origin,
+          }),
+        });
+      }
+      return telegramSignupFreeMount({
+        storage: this.ctx.storage,
+        registration,
+        origin,
+        webhookOrigin: origin,
+        webhookSecret,
+        catalog,
+        speech: {
+          admission,
+          keyGeneration,
+          transcriber: makeStudyTranscriber(
+            env.ALIGNMENT_ELEVENLABS_API_KEY ?? "",
+            fetch,
+            20_000,
+            env.TELEGRAM_SPEECH_ENDPOINT || undefined,
+          ),
+        },
+        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+        files: api,
+        delivery: api,
+        now,
+      });
+    })().catch((error) => {
+      this.#composition = undefined;
+      throw error;
+    }));
+  }
+  async fetch(request: Request) {
+    try {
+      return await (await this.compose()).fetch(request);
+    } catch (error) {
+      if (error instanceof TelegramError)
+        return Response.json(
+          { error: error.code },
+          { status: error.status, headers: { "cache-control": "no-store" } },
+        );
+      if (error instanceof StudySpeechError)
+        return Response.json(
+          { error: error.code },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        );
+      throw error;
+    }
+  }
+  async alarm() {
+    await (await this.compose()).alarm();
+  }
+}
