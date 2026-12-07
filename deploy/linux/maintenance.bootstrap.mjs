@@ -74,7 +74,16 @@ export default {
       throw new Error('Native object readback changed');
     return Response.json({
       initialized: true,
-      ...(upgradedResult ? { upgraded: true, generation: upgradedResult.generation, upgradeDigest: upgradedResult.upgradeDigest } : {}),
+      ...(upgradedResult
+        ? {
+            upgraded: true,
+            generation: upgradedResult.generation,
+            upgradeDigest: upgradedResult.upgradeDigest,
+            ...(upgradedResult.appendedMigrations?.length
+              ? { appendedMigrations: upgradedResult.appendedMigrations }
+              : {}),
+          }
+        : {}),
       migrations: plan.migrations.length,
       releaseSha256: plan.releaseSha256,
       nativeObjectKey: key,

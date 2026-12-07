@@ -29,6 +29,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import {
   createWalletClient,
   encodeFunctionData,
@@ -87,8 +88,15 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
+  assertNoInProgressWeb2Upgrade,
   deriveWeb2SuccessorInputs,
+  executeWeb2StatePreservingUpgrade,
+  inspectWeb2UpgradeStatus,
+  restoreWeb2PreMigrationBackup,
   type CompletedWeb2UpgradeReceipt,
+  type Web2RestoreCompletedReceipt,
+  type Web2RestoreOutcome,
+  type Web2RestorePhase,
   type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeJournal,
   type Web2UpgradeOfflineStatus,
@@ -207,7 +215,10 @@ async function generateSelfSignedTls(
   return { keyFile, certificateFile, caSha256 };
 }
 
-async function loadMigrationAndSchemaPlan(releaseSha256: string) {
+async function loadMigrationAndSchemaPlan(
+  releaseSha256: string,
+  options: { privateDance?: boolean; overlayCommit?: string } = {},
+) {
   const migrationDir = join(
     process.cwd(),
     "apps/community-wizard/infra/migrations",
@@ -222,19 +233,42 @@ async function loadMigrationAndSchemaPlan(releaseSha256: string) {
     rewardClosure: true,
     media: true,
     dance: true,
+    ...(options.privateDance ? { privateDance: true } : {}),
   });
-  const [{ stdout: migOut }, { stdout: overlayOut }] = await Promise.all([
-    execFileAsync(
-      "/usr/bin/python3",
-      [
-        "-B",
-        "deploy/linux/split-migrations.py",
-        migrationDir,
-        JSON.stringify(files),
-      ],
-      { maxBuffer: 4 * 1024 * 1024 },
-    ),
-    execFileAsync(
+  const { stdout: migOut } = await execFileAsync(
+    "/usr/bin/python3",
+    [
+      "-B",
+      "deploy/linux/split-migrations.py",
+      migrationDir,
+      JSON.stringify(files),
+    ],
+    { maxBuffer: 4 * 1024 * 1024 },
+  );
+  let overlays: Web2SchemaPlan["overlays"];
+  if (options.overlayCommit) {
+    const separators = [
+      "-- catalog-phase-statement\n",
+      "-- catalog-obligation-statement\n",
+      "-- native-transition-statement\n",
+    ] as const;
+    overlays = await Promise.all(
+      OVERLAY_PATHS.map(async (name, idx) => {
+        const { stdout: sql } = await execFileAsync(
+          "git",
+          ["show", `${options.overlayCommit}:${name}`],
+          { maxBuffer: 4 * 1024 * 1024 },
+        );
+        const sep = separators[idx]!;
+        const parts = sql.split(sep);
+        const statements = parts
+          .map((p, i) => (i === 0 ? p : sep + p))
+          .filter((s) => s.trim());
+        return { name, sha256: hash(sql), sql, statements };
+      }),
+    );
+  } else {
+    const { stdout: overlayOut } = await execFileAsync(
       "/usr/bin/python3",
       [
         "-B",
@@ -244,8 +278,9 @@ async function loadMigrationAndSchemaPlan(releaseSha256: string) {
         "web2-first-song/1",
       ],
       { maxBuffer: 4 * 1024 * 1024 },
-    ),
-  ]);
+    );
+    overlays = JSON.parse(overlayOut);
+  }
   const migrations = JSON.parse(migOut) as Array<{
     name: string;
     sha256: string;
@@ -254,7 +289,7 @@ async function loadMigrationAndSchemaPlan(releaseSha256: string) {
   }>;
   const web2Schema: Web2SchemaPlan = {
     schema: "pirate.linux-web2-schema/1",
-    overlays: JSON.parse(overlayOut),
+    overlays,
   };
   return {
     schema: "pirate.linux-migration-plan/1" as const,
@@ -943,7 +978,8 @@ function extractCookieHeader(
 
 async function runOperatorCli(
   configPath: string,
-  action: "upgrade" | "rollback" | "status",
+  action: "upgrade" | "rollback" | "status" | "restore-backup",
+  extraArgs: string[] = [],
 ): Promise<{
   exitCode: number;
   stdout: string;
@@ -952,7 +988,14 @@ async function runOperatorCli(
   try {
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      [OPERATOR_CLI_SCRIPT, "--config", configPath, "--action", action],
+      [
+        OPERATOR_CLI_SCRIPT,
+        "--config",
+        configPath,
+        "--action",
+        action,
+        ...extraArgs,
+      ],
       {
         maxBuffer: 4 * 1024 * 1024,
         timeout: 90_000,
@@ -977,9 +1020,10 @@ async function runOperatorCli(
 
 async function createDisposableInstallationFixture(
   t: TestContext,
-  options: { seedPost?: boolean } = {},
+  options: { seedPost?: boolean; appendPrivateDance?: boolean } = {},
 ) {
   const seedPost = options.seedPost ?? true;
+  const appendPrivateDance = options.appendPrivateDance ?? false;
   const baseTmp = await releaseSafeTempRoot();
   const root = await mkdtemp(join(baseTmp, "pirate-web2-upgrade-"));
   await chmod(root, 0o700);
@@ -1215,11 +1259,18 @@ process.on("SIGINT", stop);
     registrarRevision: BigInt(hosted.policy.registrarRevision),
   };
 
-  // Build real gen-1 and gen-2 immutable release trees with identical schema overlays.
+  // Build real gen-1 and gen-2 immutable release trees (either identical schema
+  // overlays or bounded b427d02b -> privateDance 0022+0023 append-only migration).
   const gen1ReleaseSha256 = hash("release-tree:" + GEN1_SOURCE_HEAD);
   const gen2ReleaseSha256 = hash("release-tree:" + GEN2_SOURCE_HEAD);
-  const gen1MigrationPlan = await loadMigrationAndSchemaPlan(gen1ReleaseSha256);
-  const gen2MigrationPlan = await loadMigrationAndSchemaPlan(gen2ReleaseSha256);
+  const gen1MigrationPlan = await loadMigrationAndSchemaPlan(
+    gen1ReleaseSha256,
+    appendPrivateDance ? { overlayCommit: GEN1_SOURCE_HEAD } : {},
+  );
+  const gen2MigrationPlan = await loadMigrationAndSchemaPlan(
+    gen2ReleaseSha256,
+    appendPrivateDance ? { privateDance: true } : {},
+  );
   const gen1ImageId = "sha256:" + hash("image:gen1");
   const gen2ImageId = "sha256:" + hash("image:gen2");
 
@@ -2125,8 +2176,18 @@ process.on("SIGINT", stop);
       readback: seedPost
         ? { expectedPostId: postId, timeoutMs: 25_000 }
         : { timeoutMs: 25_000 },
+      ...(!Object.hasOwn(overrides, "serviceConfigurationFile") &&
+      !Object.hasOwn(overrides, "allowHeadlessWithoutServiceBoot")
+        ? { allowHeadlessWithoutServiceBoot: true }
+        : {}),
       ...overrides,
     };
+    if (cfg.serviceConfigurationFile === undefined) {
+      delete cfg.serviceConfigurationFile;
+    }
+    if (cfg.allowHeadlessWithoutServiceBoot === undefined) {
+      delete cfg.allowHeadlessWithoutServiceBoot;
+    }
     await writeFile(targetPath, JSON.stringify(cfg, null, 2) + "\n", {
       mode: 0o600,
     });
@@ -5724,7 +5785,7 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
       deployment: wizardDeployment,
       configuration: {
         operatorPayments: f.input.config.operatorPayments,
-        signingKeyId: f.input.config.signingKeyId,
+        signingKeyId: f.input.config.feed.signingKeyId,
         policies: f.input.config.policies,
       },
       policy: f.policyDoc,
@@ -6304,4 +6365,519 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   );
   assert.equal(legitEmptyReceipt.predecessorBaseline?.emptyFeed, true);
   assert.equal(legitEmptyReceipt.predecessorBaseline?.samplePost, undefined);
+});
+
+test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, Dance writes + R2 media, interrupted restore across every journal stage, successor preservation, and idempotent repeat restore", async (t) => {
+  const f = await createDisposableInstallationFixture(t, {
+    appendPrivateDance: true,
+  });
+
+  // Set up persisted single operator boot entry (mode 0700/0600) pointing at gen-1.
+  const serviceBootDir = join(f.root, "installed-service-boot");
+  const serviceSecretsDir = join(serviceBootDir, "service-secrets");
+  const serviceWizardDir = join(f.root, "append-boot-wizard");
+  const serviceNonceDir = join(f.root, "append-boot-nonces");
+  await mkdir(serviceSecretsDir, { recursive: true, mode: 0o700 });
+  await chmod(serviceBootDir, 0o700);
+  await mkdir(serviceWizardDir, { recursive: true, mode: 0o700 });
+  await mkdir(serviceNonceDir, { recursive: true, mode: 0o700 });
+  const frontPort = await reserveLoopbackPort();
+  const innerPort = await reserveLoopbackPort();
+  const serviceConfigPath = join(serviceBootDir, "web2-local-installation.json");
+  const runtimeProfilePath = join(serviceBootDir, "web2-runtime-profile.json");
+  const backendConfigPath = join(serviceSecretsDir, "backend.json");
+  const {
+    schema: _ds,
+    name: _dn,
+    origin: _do,
+    planId: _dp,
+    directoryProfile: _ddp,
+    ...wizardDeployment
+  } = f.deployment;
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify(
+      {
+        schema: "pirate.production-web2-bootstrap/1",
+        installationId: f.installationId,
+        controlDirectory: f.dirs.control,
+        bootstrap: f.gen1Bootstrap,
+        trust: f.trust,
+        bindingPolicy: f.priorPolicy,
+        keyAuthenticationFile: f.keyAuthenticationFile,
+        keyAgent: { socket: f.keySocket, web2SigningDirectory: f.dirs.web2Signing },
+        managedInputsFile: join(serviceSecretsDir, "managed-inputs.json"),
+        managedInputsTrust: f.trust,
+        rpcTransportUrl: f.hosted.proxyUrl,
+        signingOrigin: f.origin,
+        wizardDirectory: serviceWizardDir,
+        media: { keyRef: "media-vault", keyGeneration: 1 },
+        dns: { serverIpv4: "127.0.0.1" },
+        canonicalIngress: { port: f.ingress.httpsPort, caFile: f.ingressTlsCertFile },
+        wizard: {
+          notice: "Append test boot entry",
+          deployment: wizardDeployment,
+          configuration: {
+            operatorPayments: f.input.config.operatorPayments,
+            signingKeyId: f.input.config.feed.signingKeyId,
+            policies: f.input.config.policies,
+          },
+          policy: f.policyDoc,
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    runtimeProfilePath,
+    JSON.stringify(
+      {
+        schema: "pirate.linux-web2-runtime/1",
+        installationId: f.installationId,
+        backendConfigurationFile: join(f.dirs.gen1Release, "source/backend.ts"),
+        wizardDirectory: serviceWizardDir,
+        pairingNonceDirectory: serviceNonceDir,
+        frontPort,
+        innerPort,
+      },
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    serviceConfigPath,
+    JSON.stringify(
+      {
+        schema: "pirate.web2-local-installation/1",
+        release: f.gen1Bootstrap,
+        trust: f.trust,
+        runtimeProfileFile: runtimeProfilePath,
+      },
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Runtime-only session cookie file for private /api/session & /api/profile/owner checks.
+  const sessionCookieFile = join(serviceBootDir, "session.cookie");
+  await writeFile(sessionCookieFile, f.sessionCookie + "\n", { mode: 0o600 });
+
+  // Fetch gen-1 audio range BEFORE upgrade so pre-upgrade audio digest is recorded & cached.
+  const preAudio = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: `/api/public/posts/${f.postId}/audio`,
+    headers: { range: "bytes=0-1023" },
+  });
+  assert.equal(preAudio.status, 206);
+  const preAudioRange0Sha = hash(preAudio.body);
+
+  const appendCliPath = await f.writeCliConfig(
+    {
+      serviceConfigurationFile: serviceConfigPath,
+      readback: {
+        sessionCookieFile,
+        expectedSessionAuthorId: f.gen1Session.authorId,
+        expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+        timeoutMs: 25_000,
+      },
+    },
+    join(f.root, "append-upgrade-cli.json"),
+  );
+
+  // --- Part 0 (N1 finding): Omitting serviceConfigurationFile on web2-first-song/1
+  //     without explicit allowHeadlessWithoutServiceBoot refuses pre-stop with ZERO effects! ---
+  const missingBootCliPath = await f.writeCliConfig(
+    {
+      serviceConfigurationFile: undefined,
+      allowHeadlessWithoutServiceBoot: undefined,
+    },
+    join(f.root, "missing-boot-cli.json"),
+  );
+  const countsBeforeN1 = (await f.docker.readState()).counts;
+  const n1Res = await runOperatorCli(missingBootCliPath, "upgrade");
+  assert.notEqual(n1Res.exitCode, 0);
+  assert.match(n1Res.stderr, /web2_upgrade_service_boot_entry_required/);
+  assert.deepEqual((await f.docker.readState()).counts, countsBeforeN1);
+  await assert.rejects(
+    () => lstat(join(f.dirs.plan, "web2-upgrade-journal.json")),
+    /ENOENT/,
+  );
+
+  // --- Part A: Interrupt append-only upgrade at backed_up, inspect status, and roll back cleanly ---
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(
+        () =>
+          executeWeb2StatePreservingUpgrade({
+            lease: ctrl.lease,
+            trust: f.trust,
+            chain: f.chain,
+            now: Date.now,
+            priorPolicy: f.priorPolicy,
+            successorBootstrap: f.gen2Bootstrap,
+            successorPolicy: f.successorPolicy,
+            controllerApproval: f.gen2Approval,
+            serviceConfigurationFile: serviceConfigPath,
+            readback: {
+              sessionCookieFile,
+              expectedSessionAuthorId: f.gen1Session.authorId,
+              expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+              timeoutMs: 25_000,
+            },
+            onPhasePersisted: (phase) => {
+              if (phase === "backed_up") {
+                throw new Error("injected_pause_at_backed_up");
+              }
+            },
+            signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+            signApplicationRelease: async (body) =>
+              signRecord(body, f.trust, f.signingKey),
+            signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
+            signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+          }),
+        /injected_pause_at_backed_up/,
+      );
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+  const statusAtBackedUp = await inspectWeb2UpgradeStatus({
+    trust: f.trust,
+    priorPolicy: f.priorPolicy,
+    successorPolicy: f.successorPolicy,
+  });
+  assert.equal(statusAtBackedUp.state, "in_progress");
+  assert.equal(statusAtBackedUp.journalPhase, "backed_up");
+  assert.equal(statusAtBackedUp.forwardOnlyBoundaryCrossed, false);
+  assert(statusAtBackedUp.backupManifestPath);
+  assert(statusAtBackedUp.backupManifestSha256);
+
+  // Rollback from backed_up restores untouched gen-1 cleanly.
+  const rbFromBackedUp = await runOperatorCli(appendCliPath, "rollback");
+  assert.equal(rbFromBackedUp.exitCode, 0, rbFromBackedUp.stderr);
+  assert.equal(JSON.parse(rbFromBackedUp.stdout.trim()).rolledBack, true);
+
+  // --- Part B: Full append-only upgrade via installed operator CLI ---
+  const upgRes = await runOperatorCli(appendCliPath, "upgrade");
+  assert.equal(upgRes.exitCode, 0, upgRes.stderr);
+  const upgOutcome = JSON.parse(
+    upgRes.stdout.trim(),
+  ) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(upgOutcome.generation, 2);
+  assert.equal(upgOutcome.schemaMigrationMode, "append_only");
+  assert.deepEqual(
+    upgOutcome.appendedMigrations?.map((m) => m.name),
+    [
+      "0022_dance_private_practice.sql",
+      "0023_dance_private_verdict_release.sql",
+    ],
+  );
+  assert(upgOutcome.backupManifestPath);
+  assert(upgOutcome.backupManifestSha256);
+
+  // Completed receipt binds durable backup manifest digest; boot entry promoted to gen-2.
+  const completedReceipt = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
+    join(f.dirs.plan, "web2-upgrade-completed.json"),
+  );
+  assert.equal(
+    completedReceipt.backupManifestSha256,
+    upgOutcome.backupManifestSha256,
+  );
+  assert.equal(completedReceipt.schemaMigrationMode, "append_only");
+  const bootGen2 = await resolveWeb2ServiceBootCommand(serviceConfigPath);
+  assert.equal(bootGen2.releaseRoot, f.dirs.gen2Release);
+
+  // Verify gen-2 serves preserved session, profile, post, 206 audio, and new mirrors.
+  const g2Audio = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: `/api/public/posts/${f.postId}/audio`,
+    headers: { range: "bytes=0-1023" },
+  });
+  assert.equal(g2Audio.status, 206);
+  assert.equal(hash(g2Audio.body), preAudioRange0Sha);
+  const g2Sess = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/session",
+    headers: { cookie: f.sessionCookie },
+  });
+  assert.equal(g2Sess.status, 200);
+  assert.equal(JSON.parse(g2Sess.body.toString("utf8")).authenticated, true);
+
+  // --- Part C: Post-upgrade Dance submission writes (0022+0023 tables/triggers) + Dance R2 media ---
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      const lc = await createLocalController(
+        f.successorPolicy.body.target,
+        ctrl.lease,
+      );
+      try {
+        await lc.stop(AbortSignal.timeout(30_000), async () => {});
+        const backupManifest = await readPrivateJSON<{
+          applicationDatabaseRelPath: string;
+        }>(completedReceipt.backupManifestPath!);
+        const sql = new DatabaseSync(
+          join(f.dirs.database, backupManifest.applicationDatabaseRelPath),
+        );
+        try {
+          const acc = sql
+            .prepare("SELECT account_id FROM community_accounts LIMIT 1")
+            .get() as { account_id: string };
+          sql
+            .prepare(
+              "INSERT INTO dance_host_context(community_id, revision, body_json) VALUES(?, 1, '{\"profile\":\"private-dance-v1\"}')",
+            )
+            .run(f.input.config.communityId);
+          sql
+            .prepare(
+              "INSERT INTO dance_host_accounts(community_id, account_id, revision, body_json) VALUES(?, ?, 1, '{\"active\":true}')",
+            )
+            .run(f.input.config.communityId, acc.account_id);
+          sql
+            .prepare(
+              "INSERT INTO dance_host_song_keys(community_id, song_key, post_id) VALUES(?, 'dance-song-key-1', ?)",
+            )
+            .run(f.input.config.communityId, f.postId);
+          // 0022 trigger increments dance_host_context.revision automatically on account insert!
+          const ctx = sql
+            .prepare("SELECT revision FROM dance_host_context WHERE community_id=?")
+            .get(f.input.config.communityId) as { revision: number };
+          assert.equal(ctx.revision, 2);
+        } finally {
+          sql.close();
+        }
+        const mfDanceR2 = new Miniflare({
+          modules: true,
+          script: "export default { fetch() { return new Response('ok'); } }",
+          compatibilityDate: "2026-08-06",
+          r2Buckets: { MEDIA: `objects-${f.durableScope}` },
+          r2Persist: f.dirs.objects,
+        });
+        const danceBucket = await mfDanceR2.getR2Bucket("MEDIA");
+        await danceBucket.put(
+          "dance/submissions/dance-sub-1/private-video.mp4",
+          new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+        );
+        await mfDanceR2.dispose();
+        await rm(join(f.dirs.maintenance, "maintenance-guard.json"), {
+          force: true,
+        });
+        await lc.start(AbortSignal.timeout(30_000), async () => {});
+      } finally {
+        await lc.dispose();
+      }
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+
+  // --- Part D: Mismatched backup digest refused before any restore mutation ---
+  const badDigestRes = await runOperatorCli(appendCliPath, "restore-backup", [
+    "--expected-manifest-sha256",
+    "0".repeat(64),
+  ]);
+  assert.notEqual(badDigestRes.exitCode, 0);
+  assert.match(badDigestRes.stderr, /web2_restore_backup_binding_mismatch/);
+
+  // --- Part E: Interrupted restore across EVERY critical restore journal boundary ---
+  const runInterruptedRestore = async (opts: {
+    failAtPhase?: Web2RestorePhase;
+    crashDuringDatabaseSwap?: boolean;
+  }) => {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await restoreWeb2PreMigrationBackup({
+        lease: ctrl.lease,
+        trust: f.trust,
+        priorPolicy: f.priorPolicy,
+        successorPolicy: f.successorPolicy,
+        readback: {
+          sessionCookieFile,
+          expectedSessionAuthorId: f.gen1Session.authorId,
+          expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+          timeoutMs: 25_000,
+        },
+        now: Date.now,
+        injectCrashDuringDatabaseSwap: opts.crashDuringDatabaseSwap,
+        onRestorePhasePersisted: (phase) => {
+          if (opts.failAtPhase && phase === opts.failAtPhase) {
+            throw new Error(`injected_restore_crash_${phase}`);
+          }
+        },
+      });
+    } finally {
+      await ctrl.closeControl();
+    }
+  };
+
+  // Crash 1: after preserving_successor (before DB swap)
+  await assert.rejects(
+    () => runInterruptedRestore({ failAtPhase: "swapping_database" }),
+    /injected_restore_crash_swapping_database/,
+  );
+  // While web2-restore-journal.json exists, control-service startup & upgrade MUST refuse!
+  await assert.rejects(
+    () => assertNoInProgressWeb2Upgrade(f.dirs.plan),
+    /web2_restore_in_progress_control_service_refused/,
+  );
+  const upgDuringRestore = await runOperatorCli(appendCliPath, "upgrade");
+  assert.notEqual(upgDuringRestore.exitCode, 0);
+  assert.match(upgDuringRestore.stderr, /web2_restore_in_progress/);
+
+  // Crash 2: mid-database swap (right after moving live DB aside!)
+  await assert.rejects(
+    () => runInterruptedRestore({ crashDuringDatabaseSwap: true }),
+    /injected_restore_crash_during_database_swap/,
+  );
+
+  // Crash 3: after restoring_control_files -> recovery records MUST STILL EXIST before readback!
+  await assert.rejects(
+    () => runInterruptedRestore({ failAtPhase: "starting_predecessor" }),
+    /injected_restore_crash_starting_predecessor/,
+  );
+  await lstat(join(f.dirs.plan, "web2-upgrade-completed.json"));
+  await lstat(join(f.dirs.plan, "web2-upgrade.json"));
+  await lstat(join(f.dirs.plan, "web2-restore-journal.json"));
+
+  // Crash 4: after starting_predecessor -> recovery records STILL EXIST until verifying_predecessor!
+  await assert.rejects(
+    () => runInterruptedRestore({ failAtPhase: "verifying_predecessor" }),
+    /injected_restore_crash_verifying_predecessor/,
+  );
+  await lstat(join(f.dirs.plan, "web2-upgrade-completed.json"));
+  await lstat(join(f.dirs.plan, "web2-restore-journal.json"));
+
+  // Final resume via installed operator CLI --action restore-backup completes cleanly!
+  const restoreRes = await runOperatorCli(appendCliPath, "restore-backup");
+  assert.equal(restoreRes.exitCode, 0, restoreRes.stderr);
+  const restoreOutcome = JSON.parse(
+    restoreRes.stdout.trim(),
+  ) as Web2RestoreOutcome;
+  assert.equal(restoreOutcome.restored, true);
+  assert.equal(restoreOutcome.idempotentReplay, false);
+  assert.equal(restoreOutcome.restoredGeneration, 1);
+  assert(restoreOutcome.preUpgradeObjectsVerified >= 1);
+  assert(restoreOutcome.postUpgradeAddedObjectsCount >= 1);
+
+  // Recovery records deleted ONLY AFTER verified predecessor readback!
+  await assert.rejects(
+    () => lstat(join(f.dirs.plan, "web2-upgrade-completed.json")),
+    /ENOENT/,
+  );
+  await assert.rejects(
+    () => lstat(join(f.dirs.plan, "web2-upgrade.json")),
+    /ENOENT/,
+  );
+  await assert.rejects(
+    () => lstat(join(f.dirs.plan, "web2-restore-journal.json")),
+    /ENOENT/,
+  );
+
+  // Durable restore receipt accounts for post-upgrade Dance R2 video object!
+  const restoreReceipt = await readPrivateJSON<Web2RestoreCompletedReceipt>(
+    join(f.dirs.plan, "web2-restore-completed.json"),
+  );
+  assert(
+    restoreReceipt.postUpgradeAddedObjects.some(
+      (o) =>
+        o.relativePath === "r2:dance/submissions/dance-sub-1/private-video.mp4",
+    ),
+  );
+  assert.equal(restoreReceipt.postUpgradeObjectsRetainedOnDisk, true);
+
+  // Preserved successor snapshot retains rewound post-upgrade Dance DB rows!
+  const preservedManifest = await readPrivateJSON<{
+    databaseFiles: Array<{ backupRelPath: string; kind: string }>;
+  }>(
+    join(
+      restoreReceipt.preservedSuccessorDir,
+      "web2-preserved-successor.json",
+    ),
+  );
+  const preservedAppDb = preservedManifest.databaseFiles.find(
+    (entry) => entry.kind === "sqlite",
+  )!;
+  const preservedSql = new DatabaseSync(
+    join(restoreReceipt.preservedSuccessorDir, preservedAppDb.backupRelPath),
+    { readOnly: true },
+  );
+  try {
+    const danceCtx = preservedSql
+      .prepare("SELECT revision FROM dance_host_context WHERE community_id=?")
+      .get(f.input.config.communityId) as { revision: number } | undefined;
+    assert.equal(danceCtx?.revision, 2);
+  } finally {
+    preservedSql.close();
+  }
+
+  // Service boot entry restored back to gen-1!
+  const bootRestored = await resolveWeb2ServiceBootCommand(serviceConfigPath);
+  assert.equal(bootRestored.releaseRoot, f.dirs.gen1Release);
+
+  // Restored gen-1 serves original session, profile, song, proof, and 206 audio!
+  const restoredClient = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/.well-known/pirate-client.json",
+  });
+  assert.equal(restoredClient.status, 200);
+  assert.deepEqual(JSON.parse(restoredClient.body.toString("utf8")).mirrors, []);
+  const restoredAudio = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: `/api/public/posts/${f.postId}/audio`,
+    headers: { range: "bytes=0-1023" },
+  });
+  assert.equal(restoredAudio.status, 206);
+  assert.equal(hash(restoredAudio.body), preAudioRange0Sha);
+  const restoredSess = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/session",
+    headers: { cookie: f.sessionCookie },
+  });
+  assert.equal(restoredSess.status, 200);
+  assert.equal(
+    JSON.parse(restoredSess.body.toString("utf8")).authorId,
+    f.gen1Session.authorId,
+  );
+
+  // --- Part F: Repeated idempotent restore returns idempotentReplay: true with ZERO mutations ---
+  const countsBeforeRepeat = (await f.docker.readState()).counts;
+  const repeatRes = await runOperatorCli(appendCliPath, "restore-backup");
+  assert.equal(repeatRes.exitCode, 0, repeatRes.stderr);
+  const repeatOutcome = JSON.parse(
+    repeatRes.stdout.trim(),
+  ) as Web2RestoreOutcome;
+  assert.equal(repeatOutcome.restored, true);
+  assert.equal(repeatOutcome.idempotentReplay, true);
+  assert.deepEqual((await f.docker.readState()).counts, countsBeforeRepeat);
+
+  // Mismatched repeat restore digest MUST fail closed!
+  const badRepeatRes = await runOperatorCli(appendCliPath, "restore-backup", [
+    "--expected-manifest-sha256",
+    "9".repeat(64),
+  ]);
+  assert.notEqual(badRepeatRes.exitCode, 0);
+  assert.match(badRepeatRes.stderr, /web2_restore_backup_binding_mismatch/);
 });

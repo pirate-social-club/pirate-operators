@@ -31,8 +31,10 @@ import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
   executeWeb2StatePreservingUpgrade,
   inspectWeb2UpgradeStatus,
+  restoreWeb2PreMigrationBackup,
   rollbackStoppedWeb2Upgrade,
   tryRecoverCompletedWeb2Upgrade,
+  type Web2RestoreOutcome,
   type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeOfflineStatus,
   type Web2UpgradeReadbackExpectation,
@@ -52,10 +54,17 @@ export interface Web2UpgradeOperationConfiguration {
   rpcTransportUrl?: string;
   policy?: unknown;
   serviceConfigurationFile?: string;
+  allowHeadlessWithoutServiceBoot?: boolean;
+  backupManifestPath?: string;
+  expectedBackupManifestSha256?: string;
   readback?: Web2UpgradeReadbackExpectation;
 }
 
-export type Web2UpgradeOperationAction = "upgrade" | "rollback" | "status";
+export type Web2UpgradeOperationAction =
+  | "upgrade"
+  | "rollback"
+  | "status"
+  | "restore-backup";
 
 const configurationBytes = memoryIpfsCache({
   entries: 64,
@@ -92,13 +101,21 @@ export async function runWeb2UpgradeOperation(
   configurationFile: string,
   action: Web2UpgradeOperationAction,
   signal?: AbortSignal,
+  restoreOverrides?: {
+    backupManifestPath?: string;
+    expectedBackupManifestSha256?: string;
+  },
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
+  | Web2RestoreOutcome
   | { rolledBack: true; installationId: string; restoredGeneration: number }
 > {
   assert(
-    action === "upgrade" || action === "rollback" || action === "status",
+    action === "upgrade" ||
+      action === "rollback" ||
+      action === "status" ||
+      action === "restore-backup",
     "web2_upgrade_cli_action_invalid",
   );
   const cfg = await readPrivateJSON<Web2UpgradeOperationConfiguration>(
@@ -124,6 +141,13 @@ export async function runWeb2UpgradeOperation(
     ...(Object.hasOwn(row, "serviceConfigurationFile")
       ? ["serviceConfigurationFile"]
       : []),
+    ...(Object.hasOwn(row, "allowHeadlessWithoutServiceBoot")
+      ? ["allowHeadlessWithoutServiceBoot"]
+      : []),
+    ...(Object.hasOwn(row, "backupManifestPath") ? ["backupManifestPath"] : []),
+    ...(Object.hasOwn(row, "expectedBackupManifestSha256")
+      ? ["expectedBackupManifestSha256"]
+      : []),
     ...(Object.hasOwn(row, "readback") ? ["readback"] : []),
   ]);
   assert(
@@ -134,7 +158,9 @@ export async function runWeb2UpgradeOperation(
       cfg.controlDirectory.startsWith("/") &&
       (cfg.serviceConfigurationFile === undefined ||
         (typeof cfg.serviceConfigurationFile === "string" &&
-          cfg.serviceConfigurationFile.startsWith("/"))),
+          cfg.serviceConfigurationFile.startsWith("/"))) &&
+      (cfg.allowHeadlessWithoutServiceBoot === undefined ||
+        typeof cfg.allowHeadlessWithoutServiceBoot === "boolean"),
     "web2_upgrade_cli_configuration_invalid",
   );
   screenConfiguration(cfg);
@@ -184,6 +210,37 @@ export async function runWeb2UpgradeOperation(
       };
     }
 
+    if (action === "restore-backup") {
+      return await restoreWeb2PreMigrationBackup(
+        {
+          lease,
+          trust: cfg.trust,
+          priorPolicy: cfg.priorPolicy,
+          ...(cfg.successorPolicy
+            ? { successorPolicy: cfg.successorPolicy }
+            : {}),
+          ...(restoreOverrides?.backupManifestPath ?? cfg.backupManifestPath
+            ? {
+                backupManifestPath:
+                  restoreOverrides?.backupManifestPath ??
+                  cfg.backupManifestPath,
+              }
+            : {}),
+          ...(restoreOverrides?.expectedBackupManifestSha256 ??
+          cfg.expectedBackupManifestSha256
+            ? {
+                expectedBackupManifestSha256:
+                  restoreOverrides?.expectedBackupManifestSha256 ??
+                  cfg.expectedBackupManifestSha256,
+              }
+            : {}),
+          ...(cfg.readback ? { readback: cfg.readback } : {}),
+          now: Date.now,
+        },
+        signal,
+      );
+    }
+
     assert(
       cfg.successorBootstrap &&
         cfg.successorPolicy &&
@@ -205,6 +262,12 @@ export async function runWeb2UpgradeOperation(
         controllerApproval: approval,
         ...(cfg.serviceConfigurationFile
           ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
+          : {}),
+        ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
+          ? {
+              allowHeadlessWithoutServiceBoot:
+                cfg.allowHeadlessWithoutServiceBoot,
+            }
           : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
       },
@@ -326,6 +389,12 @@ export async function runWeb2UpgradeOperation(
         ...(cfg.serviceConfigurationFile
           ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
           : {}),
+        ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
+          ? {
+              allowHeadlessWithoutServiceBoot:
+                cfg.allowHeadlessWithoutServiceBoot,
+            }
+          : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
         signRelease: (body) =>
           signDynamic("full-release", body, successorPolicy.generation),
@@ -351,13 +420,27 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const args = process.argv.slice(2);
+  let configArg: string | undefined;
+  let actionArg: string | undefined;
+  let backupArg: string | undefined;
+  let expectedDigestArg: string | undefined;
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    assert(typeof value === "string" && value.length > 0, "web2_upgrade_cli_args_invalid");
+    if (flag === "--config") configArg = value;
+    else if (flag === "--action") actionArg = value;
+    else if (flag === "--backup") backupArg = value;
+    else if (flag === "--expected-manifest-sha256") expectedDigestArg = value;
+    else assert(false, "web2_upgrade_cli_args_invalid");
+  }
   assert(
-    args.length === 4 &&
-      args[0] === "--config" &&
-      args[1]?.startsWith("/") &&
-      args[2] === "--action" &&
-      (args[3] === "upgrade" || args[3] === "rollback" || args[3] === "status"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status>",
+    configArg?.startsWith("/") &&
+      (actionArg === "upgrade" ||
+        actionArg === "rollback" ||
+        actionArg === "status" ||
+        actionArg === "restore-backup"),
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup> [--backup <path>] [--expected-manifest-sha256 <sha256>]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -366,9 +449,17 @@ if (
   process.once("SIGTERM", abort);
   try {
     const result = await runWeb2UpgradeOperation(
-      args[1],
-      args[3],
+      configArg!,
+      actionArg,
       cancellation.signal,
+      backupArg || expectedDigestArg
+        ? {
+            ...(backupArg ? { backupManifestPath: backupArg } : {}),
+            ...(expectedDigestArg
+              ? { expectedBackupManifestSha256: expectedDigestArg }
+              : {}),
+          }
+        : undefined,
     );
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {

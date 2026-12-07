@@ -4,7 +4,7 @@
  * across interrupted upgrades, lost Docker replies, retries, rollback, and cold restarts. */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { open, readFile, realpath, rename, rm } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -60,7 +60,25 @@ import {
   createLocalController,
 } from "./local-target-controller.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import type { Web2SchemaPlan } from "./web2-initialization.ts";
+import {
+  selectWeb2PrivateDance,
+  validateWeb2SchemaPlan,
+  type Web2SchemaPlan,
+} from "./web2-initialization.ts";
+import {
+  validateAppendOnlyMigrationTransition,
+  type MigrationPlanEntry,
+} from "./web2-append-only-migrations.ts";
+import {
+  createAndVerifyPreMigrationBackup,
+  preserveSuccessorStateForRestore,
+  swapDatabaseDirectoryAtomically,
+  verifyAppendOnlySchemaEquivalence,
+  verifyPreMigrationBackupArchive,
+  type MigrationPlanDocument,
+  type ObjectInventoryRecord,
+  type PreservedControlFileRecord,
+} from "./web2-append-only-backup.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import { needsRegistrationWitness } from "./web2-plan-signing.ts";
@@ -83,6 +101,8 @@ export type Web2UpgradePhase =
   | "staged"
   | "stopping"
   | "stopped"
+  | "backing_up"
+  | "backed_up"
   | "rolling_back"
   | "retiring_prior"
   | "retired_prior"
@@ -123,6 +143,11 @@ export interface Web2UpgradeJournal {
   controllerApprovalDigest: string;
   targetDigest: string;
   serviceConfigurationFile?: string;
+  schemaMigrationMode?: "append_only";
+  appendProfileId?: string;
+  appendedMigrations?: Array<{ name: string; sha256: string }>;
+  backupManifestPath?: string;
+  backupManifestSha256?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
   upgradeDigest?: string;
   rollbackFromPhase?: Web2UpgradePhase;
@@ -147,6 +172,11 @@ export interface CompletedWeb2UpgradeReceipt {
   controllerApprovalDigest: string;
   targetDigest: string;
   serviceConfigurationFile?: string;
+  schemaMigrationMode?: "append_only";
+  appendProfileId?: string;
+  appendedMigrations?: Array<{ name: string; sha256: string }>;
+  backupManifestPath?: string;
+  backupManifestSha256?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
   upgradeDigest: string;
 }
@@ -161,13 +191,7 @@ interface StagedWeb2UpgradeArtifacts {
   plan: SignedRecord<Web2InstallPlan>;
 }
 
-interface MigrationPlanFile {
-  schema: "pirate.linux-migration-plan/1";
-  qualificationOnly: true;
-  releaseSha256: string;
-  migrations: Array<{ name: string; sha256: string }>;
-  web2Schema: Web2SchemaPlan;
-}
+type MigrationPlanFile = MigrationPlanDocument;
 
 export interface Web2UpgradeReadbackExpectation {
   /** Expected published post ID verified visible on /api/feed, /proof, and Range /audio after start. */
@@ -202,7 +226,18 @@ export interface Web2StatePreservingUpgradeInputs {
    * validated pre-stop and atomically promoted to the verified successor after
    * durable upgrade completion, with crash/retry reconciliation. */
   serviceConfigurationFile?: string;
+  /** Explicit opt-in ONLY for legitimate headless deployments that do not
+   * install web2-local-installation.json. On the web2-first-song/1 profile,
+   * omitting serviceConfigurationFile without this flag fails closed pre-stop
+   * so an upgrade cannot leave the persisted service boot entry unpromoted. */
+  allowHeadlessWithoutServiceBoot?: boolean;
   readback?: Web2UpgradeReadbackExpectation;
+  /** Optional programmatic test hook invoked after persisting a journal phase
+   * transition (never exposed in CLI configuration). */
+  onPhasePersisted?: (
+    phase: Web2UpgradePhase,
+    journal: Web2UpgradeJournal,
+  ) => Promise<void> | void;
   signRelease(body: FullRelease): Promise<SignedRecord<FullRelease>>;
   signApplicationRelease(
     body: Web2NativeOriginal["release"]["body"],
@@ -225,6 +260,10 @@ export interface Web2StatePreservingUpgradeOutcome {
   upgradeDigest: string;
   previousReleaseSha256: string;
   releaseSha256: string;
+  schemaMigrationMode?: "append_only";
+  appendedMigrations?: Array<{ name: string; sha256: string }>;
+  backupManifestPath?: string;
+  backupManifestSha256?: string;
 }
 
 const PHASE_ORDER: Record<Web2UpgradePhase, number> = {
@@ -233,13 +272,15 @@ const PHASE_ORDER: Record<Web2UpgradePhase, number> = {
   stopping: 2,
   stopped: 3,
   rolling_back: 3,
-  retiring_prior: 4,
-  retired_prior: 5,
-  committed: 6,
-  creating: 7,
-  created: 8,
-  starting: 9,
-  completed: 10,
+  backing_up: 4,
+  backed_up: 5,
+  retiring_prior: 6,
+  retired_prior: 7,
+  committed: 8,
+  creating: 9,
+  created: 10,
+  starting: 11,
+  completed: 12,
 };
 
 async function writeAtomicPrivateJson(path: string, value: unknown) {
@@ -722,7 +763,8 @@ async function capturePredecessorBaseline(input: {
   }
 
   const externalOrigin = "https://mirror-readback.invalid";
-  const deadline = Date.now() + Math.min(input.timeoutMs, 15_000);
+  const baselineBudgetMs = Math.max(5_000, Math.min(input.timeoutMs, 120_000));
+  const deadline = Date.now() + baselineBudgetMs;
   let lastError: unknown;
   try {
     while (Date.now() <= deadline) {
@@ -1602,13 +1644,19 @@ function matchesCompletedReceipt(
   receipt: CompletedWeb2UpgradeReceipt,
   expected: Omit<
     CompletedWeb2UpgradeReceipt,
-    "schema" | "upgradeDigest" | "predecessorBaseline"
+    | "schema"
+    | "upgradeDigest"
+    | "predecessorBaseline"
+    | "backupManifestPath"
+    | "backupManifestSha256"
   >,
 ): boolean {
   const {
     schema: receiptSchema,
     upgradeDigest: _u,
     predecessorBaseline: _b,
+    backupManifestPath: _bp,
+    backupManifestSha256: _bs,
     ...saved
   } = receipt;
   return (
@@ -1705,6 +1753,7 @@ export async function executeWeb2StatePreservingUpgrade(
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
+    allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     readback: inputs.readback,
   });
   const chain = ownWeb2ChainAuthority(inputs.chain);
@@ -1768,6 +1817,12 @@ export async function executeWeb2StatePreservingUpgrade(
   );
   const journalPath = join(planDirectory, "web2-upgrade-journal.json");
   const completedPath = join(planDirectory, "web2-upgrade-completed.json");
+  const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
+  insist(
+    (await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath)) === null,
+    "web2_restore_in_progress",
+    409,
+  );
   const activationFile = join(
     dirname(successorPolicy.currentAdmissionFile),
     "web2-publishing-activation.json",
@@ -1854,7 +1909,10 @@ export async function executeWeb2StatePreservingUpgrade(
   await web2NativeOriginal(nativeCanonical(originalNative));
   const originalNativeDigest = nativeDigest(originalNative);
 
-  // Verify exact migration & Web2 schema overlay equality before stopping anything.
+  // Verify migration & Web2 schema transition before stopping anything:
+  // either identical same-schema (zero appended migrations, byte-identical overlays)
+  // OR a reviewed bounded pure-append migration profile whose upgraded sqlite_schema
+  // matches a fresh successor installation byte-for-byte.
   const priorMigrationPlan = await readVerifiedMigrationPlan(
     priorPolicy.graph.migrationPlanFile,
   );
@@ -1862,22 +1920,55 @@ export async function executeWeb2StatePreservingUpgrade(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
   );
-  insist(
-    canonical(
-      priorMigrationPlan.migrations.map(({ name, sha256 }) => ({ name, sha256 })),
-    ) ===
-      canonical(
-        successorMigrationPlan.migrations.map(({ name, sha256 }) => ({
-          name,
-          sha256,
-        })),
-      ) &&
+  const migrationTransition = await validateAppendOnlyMigrationTransition(
+    priorMigrationPlan.migrations,
+    successorMigrationPlan.migrations,
+  );
+  let priorSchemaManifestSha256: string | undefined;
+  if (migrationTransition.mode === "same_schema") {
+    insist(
       canonical(priorMigrationPlan.web2Schema) ===
         canonical(successorMigrationPlan.web2Schema),
-    "web2_upgrade_schema_drift_refused",
-    409,
-  );
+      "web2_upgrade_schema_drift_refused",
+      409,
+    );
+  } else {
+    const equiv = await verifyAppendOnlySchemaEquivalence(
+      priorMigrationPlan,
+      successorMigrationPlan,
+    );
+    const validatedPriorSchema = await validateWeb2SchemaPlan(
+      priorMigrationPlan.web2Schema,
+      { privateDance: equiv.priorPrivateDance },
+    );
+    priorSchemaManifestSha256 = validatedPriorSchema.manifestSha256;
+  }
+  const appendedMigrationRefs = migrationTransition.appended.map((m) => ({
+    name: m.name,
+    sha256: m.sha256,
+  }));
+  const appendJournalFields =
+    migrationTransition.mode === "append_only"
+      ? {
+          schemaMigrationMode: "append_only" as const,
+          appendProfileId: migrationTransition.profileId!,
+          appendedMigrations: appendedMigrationRefs,
+        }
+      : {};
 
+  if (
+    captured.serviceConfigurationFile &&
+    captured.allowHeadlessWithoutServiceBoot === true
+  ) {
+    insist(false, "web2_upgrade_conflicting_headless_flag", 400);
+  }
+  if (
+    bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
+    !captured.serviceConfigurationFile &&
+    captured.allowHeadlessWithoutServiceBoot !== true
+  ) {
+    insist(false, "web2_upgrade_service_boot_entry_required", 409);
+  }
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
@@ -1896,6 +1987,8 @@ export async function executeWeb2StatePreservingUpgrade(
     | "rollbackFromPhase"
     | "rollbackEffectsApplied"
     | "predecessorBaseline"
+    | "backupManifestPath"
+    | "backupManifestSha256"
   > = {
     schema: "pirate.web2-state-preserving-upgrade-journal/1",
     installationId: lease.installationId,
@@ -1914,11 +2007,16 @@ export async function executeWeb2StatePreservingUpgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...appendJournalFields,
   };
 
   const expectedReceiptBase: Omit<
     CompletedWeb2UpgradeReceipt,
-    "schema" | "upgradeDigest" | "predecessorBaseline"
+    | "schema"
+    | "upgradeDigest"
+    | "predecessorBaseline"
+    | "backupManifestPath"
+    | "backupManifestSha256"
   > = {
     installationId: lease.installationId,
     durableScope: successorPolicy.graph.durableScope,
@@ -1936,9 +2034,13 @@ export async function executeWeb2StatePreservingUpgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...appendJournalFields,
   };
 
-  const makeOutcome = (upgradeDigest: string): Web2StatePreservingUpgradeOutcome => ({
+  const makeOutcome = (
+    upgradeDigest: string,
+    backupInfo?: { manifestPath: string; manifestSha256: string },
+  ): Web2StatePreservingUpgradeOutcome => ({
     installationId: lease.installationId,
     previousGeneration: priorPolicy.generation,
     generation: successorPolicy.generation,
@@ -1946,6 +2048,18 @@ export async function executeWeb2StatePreservingUpgrade(
     upgradeDigest,
     previousReleaseSha256: priorMigrationPlan.releaseSha256,
     releaseSha256: successorMigrationPlan.releaseSha256,
+    ...(migrationTransition.mode === "append_only"
+      ? {
+          schemaMigrationMode: "append_only" as const,
+          appendedMigrations: appendedMigrationRefs,
+          ...(backupInfo
+            ? {
+                backupManifestPath: backupInfo.manifestPath,
+                backupManifestSha256: backupInfo.manifestSha256,
+              }
+            : {}),
+        }
+      : {}),
   });
 
   // Verify local durable completion evidence BEFORE requiring live policy expiry
@@ -1977,6 +2091,8 @@ export async function executeWeb2StatePreservingUpgrade(
           rollbackFromPhase: _r,
           rollbackEffectsApplied: _e,
           predecessorBaseline: savedJournalBaseline,
+          backupManifestPath: _bp,
+          backupManifestSha256: _bs,
           ...savedBase
         } = journal;
         insist(
@@ -2044,7 +2160,16 @@ export async function executeWeb2StatePreservingUpgrade(
       });
       if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
       await cleanupStagingFiles(planDirectory, transientPaths);
-      return makeOutcome(existingCompleted.upgradeDigest);
+      return makeOutcome(
+        existingCompleted.upgradeDigest,
+        existingCompleted.backupManifestPath &&
+          existingCompleted.backupManifestSha256
+          ? {
+              manifestPath: existingCompleted.backupManifestPath,
+              manifestSha256: existingCompleted.backupManifestSha256,
+            }
+          : undefined,
+      );
     }
     if (existingCompleted.generation >= successorPolicy.generation) {
       insist(false, "web2_upgrade_completed_conflict", 409);
@@ -2135,6 +2260,8 @@ export async function executeWeb2StatePreservingUpgrade(
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
       predecessorBaseline: savedJournalBaseline,
+      backupManifestPath: _bp,
+      backupManifestSha256: _bs,
       ...savedBase
     } = journal;
     insist(
@@ -2170,6 +2297,12 @@ export async function executeWeb2StatePreservingUpgrade(
           phase: journal.rollbackFromPhase,
           ...(journal.upgradeDigest
             ? { upgradeDigest: journal.upgradeDigest }
+            : {}),
+          ...(journal.backupManifestPath
+            ? { backupManifestPath: journal.backupManifestPath }
+            : {}),
+          ...(journal.backupManifestSha256
+            ? { backupManifestSha256: journal.backupManifestSha256 }
             : {}),
         };
         await writeAtomicPrivateJson(journalPath, restored);
@@ -2218,15 +2351,27 @@ export async function executeWeb2StatePreservingUpgrade(
     journal = { ...baseJournal, predecessorBaseline, phase: "prepared" };
     await writeAtomicPrivateJson(journalPath, journal);
     await lease.record("web2-upgrade-prepared", journal);
+    if (inputs.onPhasePersisted) await inputs.onPhasePersisted("prepared", journal);
   }
 
-  const advance = async (phase: Web2UpgradePhase, upgradeDigest?: string) => {
+  const advance = async (
+    phase: Web2UpgradePhase,
+    upgradeDigest?: string,
+    extra?: { backupManifestPath?: string; backupManifestSha256?: string },
+  ) => {
     journal = {
       ...journal!,
       phase,
       ...(upgradeDigest ? { upgradeDigest } : {}),
+      ...(extra?.backupManifestPath
+        ? { backupManifestPath: extra.backupManifestPath }
+        : {}),
+      ...(extra?.backupManifestSha256
+        ? { backupManifestSha256: extra.backupManifestSha256 }
+        : {}),
     };
     await writeAtomicPrivateJson(journalPath, journal);
+    if (inputs.onPhasePersisted) await inputs.onPhasePersisted(phase, journal);
   };
 
   const buildGraph = (): NativeGraph => ({
@@ -2443,6 +2588,130 @@ export async function executeWeb2StatePreservingUpgrade(
     await advance("stopped", upgradeDigest);
   }
 
+  // --- Stage 2.5 (append-only schema upgrades): quiesced pre-migration SQLite
+  // backup inside the writer stop barrier, preserving actual prior private
+  // control files and object-storage inventory, verified by trial-restoring to
+  // a separate temporary directory BEFORE retiring gen-1 or running any DDL. ---
+  let backupInfo: { manifestPath: string; manifestSha256: string } | undefined =
+    journal.backupManifestPath && journal.backupManifestSha256
+      ? {
+          manifestPath: journal.backupManifestPath,
+          manifestSha256: journal.backupManifestSha256,
+        }
+      : undefined;
+  if (migrationTransition.mode === "append_only") {
+    const backupsRoot = join(
+      priorPolicy.target.maintenanceDirectory,
+      "backups",
+    );
+    if (PHASE_ORDER[journal.phase] < PHASE_ORDER.backed_up) {
+      await checkLive();
+      if (journal.phase !== "backing_up") {
+        await advance("backing_up", upgradeDigest);
+      }
+      const backupDirName = `${lease.installationId}-gen${priorPolicy.generation}-to-gen${successorPolicy.generation}-${upgradeDigest.slice(0, 16)}`;
+      const controlFilesToPreserve: Array<{
+        key: PreservedControlFileRecord["key"];
+        sourcePath: string;
+        required: boolean;
+      }> = [
+        {
+          key: "hostAdmission",
+          sourcePath: priorPolicy.currentAdmissionFile,
+          required: true,
+        },
+        {
+          key: "web2Launch",
+          sourcePath: launchPath,
+          required: true,
+        },
+        {
+          key: "web2BoundRuntime",
+          sourcePath: join(planDirectory, "web2-bound-runtime.json"),
+          required: false,
+        },
+      ];
+      if (serviceBootPromotion) {
+        controlFilesToPreserve.push(
+          {
+            key: "serviceBackend",
+            sourcePath: serviceBootPromotion.backendConfigurationFile,
+            required: true,
+          },
+          {
+            key: "serviceRuntimeProfile",
+            sourcePath: serviceBootPromotion.runtimeProfileFile,
+            required: true,
+          },
+          {
+            key: "serviceLocalInstallation",
+            sourcePath: serviceBootPromotion.serviceConfigurationFile,
+            required: true,
+          },
+        );
+      }
+      const createdBackup = await createAndVerifyPreMigrationBackup({
+        backupsRoot,
+        backupDirName,
+        databaseRoot: priorPolicy.graph.stateRoots.database!,
+        objectsRoot: priorPolicy.graph.stateRoots.objects!,
+        installationId: lease.installationId,
+        durableScope: successorPolicy.graph.durableScope,
+        originalDigest: originalNativeDigest,
+        previousGeneration: priorPolicy.generation,
+        targetGeneration: successorPolicy.generation,
+        previousReleaseSha256: priorMigrationPlan.releaseSha256,
+        targetReleaseSha256: successorMigrationPlan.releaseSha256,
+        priorPolicyDigest: canonicalDigest(captured.priorPolicy),
+        successorPolicyDigest: canonicalDigest(captured.successorPolicy),
+        priorMigrations: priorMigrationPlan.migrations,
+        priorMigrationLedgerDigest: migrationTransition.priorLedgerDigest,
+        priorSchemaManifestSha256,
+        appendedMigrations: appendedMigrationRefs,
+        appendProfileId: migrationTransition.profileId!,
+        predecessorBaseline,
+        controlFilesToPreserve,
+      });
+      backupInfo = {
+        manifestPath: createdBackup.manifestPath,
+        manifestSha256: createdBackup.manifestSha256,
+      };
+      await advance("backed_up", upgradeDigest, {
+        backupManifestPath: createdBackup.manifestPath,
+        backupManifestSha256: createdBackup.manifestSha256,
+      });
+      await lease.record("web2-upgrade-pre-migration-backup-verified", {
+        installationId: lease.installationId,
+        generation: successorPolicy.generation,
+        backupManifestPath: createdBackup.manifestPath,
+        backupManifestSha256: createdBackup.manifestSha256,
+        sqliteFilesChecked:
+          createdBackup.manifest.trialRestoreVerified.sqliteFilesChecked,
+        objectCount: createdBackup.manifest.objectInventory.length,
+      });
+    } else {
+      insist(
+        backupInfo !== undefined,
+        "web2_upgrade_backup_manifest_missing",
+        409,
+      );
+      if (PHASE_ORDER[journal.phase] < PHASE_ORDER.starting) {
+        // Re-verify durable backup archive on pre-start retry so tampering
+        // between backed_up and starting is refused before any DDL runs.
+        await verifyPreMigrationBackupArchive({
+          manifestPath: backupInfo.manifestPath,
+          expectedManifestSha256: backupInfo.manifestSha256,
+          installationId: lease.installationId,
+          durableScope: successorPolicy.graph.durableScope,
+          originalDigest: originalNativeDigest,
+          priorPolicyDigest: canonicalDigest(captured.priorPolicy),
+          objectsRoot: priorPolicy.graph.stateRoots.objects!,
+          trialVerifyRoot: backupsRoot,
+        });
+      }
+    }
+  }
+
   // --- Stage 3: Retire stopped prior container (durable state roots remain untouched!) ---
   if (PHASE_ORDER[journal.phase] < PHASE_ORDER.retired_prior) {
     await checkLive();
@@ -2599,12 +2868,21 @@ export async function executeWeb2StatePreservingUpgrade(
   const receipt: CompletedWeb2UpgradeReceipt = {
     schema: "pirate.web2-state-preserving-upgrade-completed/1",
     ...expectedReceiptBase,
+    ...(backupInfo
+      ? {
+          backupManifestPath: backupInfo.manifestPath,
+          backupManifestSha256: backupInfo.manifestSha256,
+        }
+      : {}),
     predecessorBaseline,
     upgradeDigest,
   };
   await writeAtomicPrivateJson(completedPath, receipt);
+  await rm(join(planDirectory, "web2-restore-completed.json"), {
+    force: true,
+  }).catch(() => {});
   if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
-  const outcome = makeOutcome(upgradeDigest);
+  const outcome = makeOutcome(upgradeDigest, backupInfo);
   await lease.record("web2-state-preserving-upgrade-completed", outcome);
   if (journal.phase !== "completed") await advance("completed", upgradeDigest);
   await cleanupStagingFiles(planDirectory, transientPaths);
@@ -2650,6 +2928,13 @@ export async function rollbackStoppedWeb2Upgrade(
   const upgradePath = join(planDirectory, "web2-upgrade.json");
 
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
+  insist(
+    (await optionalWeb2Record<Web2RestoreJournal>(
+      join(planDirectory, "web2-restore-journal.json"),
+    )) === null,
+    "web2_restore_in_progress",
+    409,
+  );
   insist(journal !== null, "web2_upgrade_journal_missing", 409);
   insist(
     journal.installationId === lease.installationId &&
@@ -2669,6 +2954,8 @@ export async function rollbackStoppedWeb2Upgrade(
     "staged",
     "stopping",
     "stopped",
+    "backing_up",
+    "backed_up",
     "retiring_prior",
     "retired_prior",
     "committed",
@@ -2943,6 +3230,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     | "successorPolicy"
     | "controllerApproval"
     | "serviceConfigurationFile"
+    | "allowHeadlessWithoutServiceBoot"
     | "readback"
   >,
   signal?: AbortSignal,
@@ -2959,6 +3247,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
+    allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     readback: inputs.readback,
   });
   const priorPolicy = verifyRecord(captured.priorPolicy, captured.trust);
@@ -2968,6 +3257,12 @@ export async function tryRecoverCompletedWeb2Upgrade(
   );
   const planDirectory = successorPolicy.bindingDirectory;
   const completedPath = join(planDirectory, "web2-upgrade-completed.json");
+  const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
+  insist(
+    (await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath)) === null,
+    "web2_restore_in_progress",
+    409,
+  );
   const existingCompleted =
     await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
   if (!existingCompleted) return { recovered: false };
@@ -3038,6 +3333,35 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
   );
+  const migrationTransition = await validateAppendOnlyMigrationTransition(
+    priorMigrationPlan.migrations,
+    successorMigrationPlan.migrations,
+  );
+  const appendedMigrationRefs = migrationTransition.appended.map((m) => ({
+    name: m.name,
+    sha256: m.sha256,
+  }));
+  const appendJournalFields =
+    migrationTransition.mode === "append_only"
+      ? {
+          schemaMigrationMode: "append_only" as const,
+          appendProfileId: migrationTransition.profileId!,
+          appendedMigrations: appendedMigrationRefs,
+        }
+      : {};
+  if (
+    captured.serviceConfigurationFile &&
+    captured.allowHeadlessWithoutServiceBoot === true
+  ) {
+    insist(false, "web2_upgrade_conflicting_headless_flag", 400);
+  }
+  if (
+    bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
+    !captured.serviceConfigurationFile &&
+    captured.allowHeadlessWithoutServiceBoot !== true
+  ) {
+    insist(false, "web2_upgrade_service_boot_entry_required", 409);
+  }
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
@@ -3050,7 +3374,11 @@ export async function tryRecoverCompletedWeb2Upgrade(
     : undefined;
   const expectedReceiptBase: Omit<
     CompletedWeb2UpgradeReceipt,
-    "schema" | "upgradeDigest" | "predecessorBaseline"
+    | "schema"
+    | "upgradeDigest"
+    | "predecessorBaseline"
+    | "backupManifestPath"
+    | "backupManifestSha256"
   > = {
     installationId: lease.installationId,
     durableScope: successorPolicy.graph.durableScope,
@@ -3068,6 +3396,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...appendJournalFields,
   };
   if (!matchesCompletedReceipt(existingCompleted, expectedReceiptBase)) {
     if (existingCompleted.generation >= successorPolicy.generation) {
@@ -3102,6 +3431,8 @@ export async function tryRecoverCompletedWeb2Upgrade(
       | "rollbackFromPhase"
       | "rollbackEffectsApplied"
       | "predecessorBaseline"
+      | "backupManifestPath"
+      | "backupManifestSha256"
     > = {
       schema: "pirate.web2-state-preserving-upgrade-journal/1",
       installationId: lease.installationId,
@@ -3120,6 +3451,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       ...(captured.serviceConfigurationFile
         ? { serviceConfigurationFile: captured.serviceConfigurationFile }
         : {}),
+      ...appendJournalFields,
     };
     const {
       phase: _p,
@@ -3127,6 +3459,8 @@ export async function tryRecoverCompletedWeb2Upgrade(
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
       predecessorBaseline: savedJournalBaseline,
+      backupManifestPath: _bp,
+      backupManifestSha256: _bs,
       ...savedBase
     } = journal;
     insist(
@@ -3208,6 +3542,20 @@ export async function tryRecoverCompletedWeb2Upgrade(
       upgradeDigest: existingCompleted.upgradeDigest,
       previousReleaseSha256: priorMigrationPlan.releaseSha256,
       releaseSha256: successorMigrationPlan.releaseSha256,
+      ...(existingCompleted.schemaMigrationMode === "append_only"
+        ? {
+            schemaMigrationMode: "append_only" as const,
+            ...(existingCompleted.appendedMigrations
+              ? { appendedMigrations: existingCompleted.appendedMigrations }
+              : {}),
+            ...(existingCompleted.backupManifestPath
+              ? { backupManifestPath: existingCompleted.backupManifestPath }
+              : {}),
+            ...(existingCompleted.backupManifestSha256
+              ? { backupManifestSha256: existingCompleted.backupManifestSha256 }
+              : {}),
+          }
+        : {}),
     },
   };
 }
@@ -3216,11 +3564,14 @@ export interface Web2UpgradeOfflineStatus {
   schema: "pirate.web2-state-preserving-upgrade-status/1";
   installationId: string;
   offline: true;
-  state: "completed" | "in_progress" | "rolling_back" | "idle";
+  state: "completed" | "in_progress" | "rolling_back" | "restoring" | "idle";
   forwardOnlyBoundaryCrossed: boolean;
   journalPhase: Web2UpgradePhase | null;
+  restoreJournalPhase?: Web2RestorePhase | null;
   rollbackFromPhase: Web2UpgradePhase | null;
   rollbackEffectsApplied: boolean | null;
+  backupManifestPath?: string | null;
+  backupManifestSha256?: string | null;
   completedOutcome: Web2StatePreservingUpgradeOutcome | null;
   activeGeneration: number | null;
   activeUpgradeDigest: string | null;
@@ -3255,6 +3606,9 @@ export async function inspectWeb2UpgradeStatus(inputs: {
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(
     join(planDirectory, "web2-upgrade-journal.json"),
   );
+  const restoreJournal = await optionalWeb2Record<Web2RestoreJournal>(
+    join(planDirectory, "web2-restore-journal.json"),
+  );
   const launch = await optionalWeb2Record<Web2LaunchConfiguration>(
     join(planDirectory, "web2-launch.json"),
   );
@@ -3271,10 +3625,16 @@ export async function inspectWeb2UpgradeStatus(inputs: {
       initReceipt.generation > priorPolicy.generation);
 
   let state: Web2UpgradeOfflineStatus["state"] = "idle";
-  if (journal?.phase === "rolling_back") state = "rolling_back";
+  if (restoreJournal !== null) state = "restoring";
+  else if (journal?.phase === "rolling_back") state = "rolling_back";
   else if (completed !== null && (!journal || journal.phase === "completed"))
     state = "completed";
   else if (journal !== null) state = "in_progress";
+
+  const backupManifestPath =
+    completed?.backupManifestPath ?? journal?.backupManifestPath ?? null;
+  const backupManifestSha256 =
+    completed?.backupManifestSha256 ?? journal?.backupManifestSha256 ?? null;
 
   return {
     schema: "pirate.web2-state-preserving-upgrade-status/1",
@@ -3283,11 +3643,14 @@ export async function inspectWeb2UpgradeStatus(inputs: {
     state,
     forwardOnlyBoundaryCrossed,
     journalPhase: journal?.phase ?? null,
+    ...(restoreJournal ? { restoreJournalPhase: restoreJournal.phase } : {}),
     rollbackFromPhase: journal?.rollbackFromPhase ?? null,
     rollbackEffectsApplied:
       journal?.phase === "rolling_back"
         ? (journal.rollbackEffectsApplied ?? true)
         : null,
+    ...(backupManifestPath ? { backupManifestPath } : {}),
+    ...(backupManifestSha256 ? { backupManifestSha256 } : {}),
     completedOutcome: completed
       ? {
           installationId: completed.installationId,
@@ -3297,6 +3660,20 @@ export async function inspectWeb2UpgradeStatus(inputs: {
           upgradeDigest: completed.upgradeDigest,
           previousReleaseSha256: completed.previousReleaseSha256,
           releaseSha256: completed.releaseSha256,
+          ...(completed.schemaMigrationMode === "append_only"
+            ? {
+                schemaMigrationMode: "append_only" as const,
+                ...(completed.appendedMigrations
+                  ? { appendedMigrations: completed.appendedMigrations }
+                  : {}),
+                ...(completed.backupManifestPath
+                  ? { backupManifestPath: completed.backupManifestPath }
+                  : {}),
+                ...(completed.backupManifestSha256
+                  ? { backupManifestSha256: completed.backupManifestSha256 }
+                  : {}),
+              }
+            : {}),
         }
       : null,
     activeGeneration: launch?.minimumGeneration ?? null,
@@ -3311,6 +3688,897 @@ export async function inspectWeb2UpgradeStatus(inputs: {
           }
         : null,
   };
+}
+
+export type Web2RestorePhase =
+  | "validating"
+  | "stopping_successor"
+  | "preserving_successor"
+  | "swapping_database"
+  | "removing_successor"
+  | "restoring_control_files"
+  | "starting_predecessor"
+  | "verifying_predecessor"
+  | "completed";
+
+const RESTORE_PHASE_ORDER: Record<Web2RestorePhase, number> = {
+  validating: 0,
+  stopping_successor: 1,
+  preserving_successor: 2,
+  swapping_database: 3,
+  removing_successor: 4,
+  restoring_control_files: 5,
+  starting_predecessor: 6,
+  verifying_predecessor: 7,
+  completed: 8,
+};
+
+export interface Web2RestoreJournal {
+  schema: "pirate.web2-pre-migration-restore-journal/1";
+  restoreId: string;
+  phase: Web2RestorePhase;
+  installationId: string;
+  durableScope: string;
+  originalDigest: string;
+  restoredGeneration: number;
+  priorPolicyDigest: string;
+  backupManifestPath: string;
+  backupManifestSha256: string;
+  preservedSuccessorDir?: string;
+  preservedSuccessorManifestSha256?: string;
+  preUpgradeObjectsVerified?: number;
+  postUpgradeAddedObjects?: ObjectInventoryRecord[];
+}
+
+export interface Web2RestoreCompletedReceipt {
+  schema: "pirate.web2-pre-migration-restore-completed/1";
+  restoredAt: string;
+  restoreId: string;
+  installationId: string;
+  durableScope: string;
+  originalDigest: string;
+  restoredGeneration: number;
+  priorPolicyDigest: string;
+  backupManifestPath: string;
+  backupManifestSha256: string;
+  preservedSuccessorDir: string;
+  preservedSuccessorManifestSha256: string;
+  preUpgradeObjectsVerified: number;
+  postUpgradeAddedObjects: ObjectInventoryRecord[];
+  postUpgradeObjectsRetainedOnDisk: true;
+  rewoundDatabaseNote: string;
+}
+
+export interface Web2RestoreOutcome {
+  restored: true;
+  idempotentReplay: boolean;
+  restoreId: string;
+  installationId: string;
+  restoredGeneration: number;
+  backupManifestPath: string;
+  backupManifestSha256: string;
+  preservedSuccessorDir: string;
+  preservedSuccessorManifestSha256: string;
+  preUpgradeObjectsVerified: number;
+  postUpgradeAddedObjectsCount: number;
+}
+
+async function verifyRestoredPredecessorReadback(input: {
+  ingress: PublicIngress;
+  expectedOrigin: string;
+  expectedCommunityId: string;
+  expectedMirrors: string[];
+  predecessorBaseline: Web2UpgradePredecessorBaseline;
+  sessionCookieFile?: string;
+  expectedSessionAuthorId?: Hex;
+  expectedProfileDisplayName?: string;
+  timeoutMs: number;
+  checkLive: () => Promise<void>;
+}) {
+  const ca = await readFile(input.ingress.upstreamCaFile);
+  assert.equal(
+    hash(ca),
+    input.ingress.upstreamCaSha256,
+    "web2_restore_upstream_ca_digest_changed",
+  );
+  let sessionCookieBytes: Buffer | undefined;
+  let sessionCookieHeader: string | undefined;
+  if (input.sessionCookieFile !== undefined) {
+    const file = await privateFile(input.sessionCookieFile, 16 * 1024);
+    try {
+      sessionCookieBytes = await file.readFile();
+    } finally {
+      await file.close();
+    }
+    sessionCookieHeader = sessionCookieBytes.toString("utf8").trim();
+    insist(
+      sessionCookieHeader.length > 0 && !/[\r\n]/.test(sessionCookieHeader),
+      "web2_restore_readback_session_cookie_invalid",
+      400,
+    );
+  }
+  const deadline = Date.now() + input.timeoutMs;
+  let lastError: unknown;
+  try {
+    while (Date.now() <= deadline) {
+      await input.checkLive();
+      try {
+        const clientRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/.well-known/pirate-client.json",
+          {},
+        );
+        insist(
+          clientRes.status === 200,
+          "web2_restore_readback_client_unavailable",
+          503,
+        );
+        const clientJson = JSON.parse(clientRes.body.toString("utf8")) as {
+          canonicalOrigin?: string;
+          communityId?: string;
+          mirrors?: string[];
+        };
+        insist(
+          clientJson.canonicalOrigin === input.expectedOrigin &&
+            clientJson.communityId === input.expectedCommunityId &&
+            Array.isArray(clientJson.mirrors) &&
+            canonical(clientJson.mirrors) === canonical(input.expectedMirrors),
+          "web2_restore_readback_client_mismatch",
+          503,
+        );
+
+        const communityRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/api/public/community",
+          {},
+        );
+        insist(
+          communityRes.status === 200,
+          "web2_restore_readback_community_unavailable",
+          503,
+        );
+        const communityJson = JSON.parse(
+          communityRes.body.toString("utf8"),
+        ) as { communityId?: string };
+        insist(
+          communityJson.communityId === input.expectedCommunityId,
+          "web2_restore_readback_community_mismatch",
+          503,
+        );
+
+        const feedRes = await fetchUpstreamHttps(input.ingress, ca, "/api/feed", {});
+        insist(
+          feedRes.status === 200,
+          "web2_restore_readback_feed_unavailable",
+          503,
+        );
+        const feedJson = JSON.parse(feedRes.body.toString("utf8")) as {
+          posts?: Array<{ manifest?: { postId?: string } }>;
+        };
+        insist(Array.isArray(feedJson.posts), "web2_restore_readback_feed_invalid", 503);
+
+        if (input.predecessorBaseline.samplePost) {
+          const sample = input.predecessorBaseline.samplePost;
+          insist(
+            feedJson.posts.length > 0,
+            "web2_restore_readback_baseline_post_missing",
+            503,
+          );
+          const proofRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${sample.postId}/proof`,
+            {},
+          );
+          insist(
+            proofRes.status === 200 && hash(proofRes.body) === sample.proofSha256,
+            "web2_restore_readback_baseline_proof_mismatch",
+            503,
+          );
+          const audioRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            `/api/public/posts/${sample.postId}/audio`,
+            { range: sample.audioRange },
+          );
+          insist(
+            audioRes.status === 206 &&
+              audioRes.body.byteLength === sample.audioByteLength &&
+              hash(audioRes.body) === sample.audioRangeSha256,
+            "web2_restore_readback_baseline_audio_mismatch",
+            503,
+          );
+        }
+
+        if (sessionCookieHeader !== undefined) {
+          const sessionRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            "/api/session",
+            { cookie: sessionCookieHeader },
+          );
+          insist(
+            sessionRes.status === 200,
+            "web2_restore_readback_session_unavailable",
+            503,
+          );
+          const sessionJson = JSON.parse(sessionRes.body.toString("utf8")) as {
+            authenticated?: boolean;
+            authorId?: string;
+          };
+          insist(
+            sessionJson.authenticated === true &&
+              typeof sessionJson.authorId === "string" &&
+              (input.expectedSessionAuthorId === undefined ||
+                sessionJson.authorId.toLowerCase() ===
+                  input.expectedSessionAuthorId.toLowerCase()),
+            "web2_restore_readback_session_mismatch",
+            503,
+          );
+
+          const profileRes = await fetchUpstreamHttps(
+            input.ingress,
+            ca,
+            "/api/profile/owner",
+            { cookie: sessionCookieHeader },
+          );
+          insist(
+            profileRes.status === 200,
+            "web2_restore_readback_profile_unavailable",
+            503,
+          );
+          const profileJson = JSON.parse(profileRes.body.toString("utf8")) as {
+            accountId?: string;
+            profile?: { displayName?: string };
+          };
+          insist(
+            typeof profileJson.accountId === "string" &&
+              profileJson.accountId.length > 0 &&
+              (input.expectedProfileDisplayName === undefined ||
+                profileJson.profile?.displayName ===
+                  input.expectedProfileDisplayName),
+            "web2_restore_readback_profile_mismatch",
+            503,
+          );
+        }
+        return;
+      } catch (err) {
+        lastError = err;
+        if (Date.now() + 250 > deadline) break;
+        await delay(250);
+      }
+    }
+    throw lastError ?? new CommunityError("web2_restore_readback_timeout", 503);
+  } finally {
+    sessionCookieBytes?.fill(0);
+    sessionCookieHeader = undefined;
+  }
+}
+
+/** Explicitly restore a verified pre-migration SQLite backup, rewinding an
+ * upgraded (or failed post-start) schema-migrating installation back to its
+ * prior generation. Preserves the successor state before replacing the database,
+ * drives every step through a resumable restore journal, and removes recovery
+ * records ONLY AFTER confirming the restored predecessor serves the original
+ * session, profile, song, proof, and audio ranges. */
+export async function restoreWeb2PreMigrationBackup(
+  inputs: {
+    lease: OperationLease;
+    trust: TrustAnchor;
+    priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+    successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
+    backupManifestPath?: string;
+    expectedBackupManifestSha256?: string;
+    readback?: Pick<
+      Web2UpgradeReadbackExpectation,
+      | "sessionCookieFile"
+      | "expectedSessionAuthorId"
+      | "expectedProfileDisplayName"
+      | "timeoutMs"
+    >;
+    now: () => number;
+    /** Optional programmatic test hooks for interruption testing (never exposed in CLI config). */
+    onRestorePhasePersisted?: (
+      phase: Web2RestorePhase,
+      journal: Web2RestoreJournal,
+    ) => Promise<void> | void;
+    injectCrashDuringDatabaseSwap?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<Web2RestoreOutcome> {
+  const { lease, now } = inputs;
+  await lease.assertHeld();
+  const checkLive = async () => {
+    assert(!signal?.aborted, "web2_restore_cancelled");
+    await lease.assertHeld();
+    assert(Number.isSafeInteger(now()), "web2_restore_clock_invalid");
+  };
+
+  const priorPolicy = verifyRecord(inputs.priorPolicy, inputs.trust);
+  const successorPolicy = inputs.successorPolicy
+    ? verifyRecord(inputs.successorPolicy, inputs.trust)
+    : undefined;
+  insist(
+    priorPolicy.installationId === lease.installationId,
+    "web2_restore_installation_mismatch",
+    409,
+  );
+  const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
+  const planDirectory = priorPolicy.bindingDirectory;
+  const originalPath = join(planDirectory, "web2-original.json");
+  const originalNativePath = join(planDirectory, "web2-original-native.json");
+  const launchPath = join(planDirectory, "web2-launch.json");
+  const upgradePath = join(planDirectory, "web2-upgrade.json");
+  const upgradeCompletedPath = join(planDirectory, "web2-upgrade-completed.json");
+  const upgradeJournalPath = join(planDirectory, "web2-upgrade-journal.json");
+  const restoreJournalPath = join(planDirectory, "web2-restore-journal.json");
+  const restoreCompletedPath = join(planDirectory, "web2-restore-completed.json");
+  const initReceiptPath = join(
+    priorPolicy.graph.stateRoots.readiness!,
+    "web2-initialize-receipt.json",
+  );
+  const signedOriginalPlan =
+    await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath);
+  const originalPlan = verifyRecord(signedOriginalPlan, inputs.trust);
+  const originalNative = await optionalWeb2Record<Web2NativeOriginal>(
+    originalNativePath,
+  );
+  let originalDigest: string;
+  if (originalNative) {
+    await web2NativeOriginal(nativeCanonical(originalNative));
+    originalDigest = nativeDigest(originalNative);
+  } else {
+    const existingLaunch = await readPrivateJSON<Web2LaunchConfiguration>(
+      launchPath,
+      16 * 1024 ** 2,
+    );
+    const derivedNative: Web2NativeOriginal = {
+      schema: "pirate.web2-native-application-original/1",
+      record: signedOriginalPlan,
+      release: existingLaunch.applicationRelease,
+      trust: inputs.trust,
+      durableScope: priorPolicy.graph.durableScope,
+    };
+    await web2NativeOriginal(nativeCanonical(derivedNative));
+    originalDigest = nativeDigest(derivedNative);
+  }
+
+  const upgradeCompleted =
+    await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath);
+  const upgradeJournal =
+    await optionalWeb2Record<Web2UpgradeJournal>(upgradeJournalPath);
+  let restoreJournal =
+    await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
+  const existingRestoreCompleted =
+    await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+
+  // Resolve trusted backup manifest path and SHA-256 digest from durable
+  // on-disk receipts/journals FIRST so an untrusted archive cannot be swapped in.
+  const trustedFromState =
+    restoreJournal !== null
+      ? {
+          path: restoreJournal.backupManifestPath,
+          sha256: restoreJournal.backupManifestSha256,
+        }
+      : upgradeCompleted?.backupManifestPath &&
+          upgradeCompleted?.backupManifestSha256
+        ? {
+            path: upgradeCompleted.backupManifestPath,
+            sha256: upgradeCompleted.backupManifestSha256,
+          }
+        : upgradeJournal?.backupManifestPath &&
+            upgradeJournal?.backupManifestSha256
+          ? {
+              path: upgradeJournal.backupManifestPath,
+              sha256: upgradeJournal.backupManifestSha256,
+            }
+          : existingRestoreCompleted !== null
+            ? {
+                path: existingRestoreCompleted.backupManifestPath,
+                sha256: existingRestoreCompleted.backupManifestSha256,
+              }
+            : null;
+
+  const backupManifestPath =
+    inputs.backupManifestPath ?? trustedFromState?.path;
+  const expectedBackupManifestSha256 =
+    inputs.expectedBackupManifestSha256 ?? trustedFromState?.sha256;
+
+  insist(
+    typeof backupManifestPath === "string" &&
+      backupManifestPath.startsWith("/") &&
+      typeof expectedBackupManifestSha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(expectedBackupManifestSha256),
+    "web2_restore_trusted_backup_binding_required",
+    409,
+  );
+  if (trustedFromState) {
+    insist(
+      backupManifestPath === trustedFromState.path &&
+        expectedBackupManifestSha256 === trustedFromState.sha256,
+      "web2_restore_backup_binding_mismatch",
+      409,
+    );
+  }
+
+  const priorIngress = publicIngressFrom(priorPolicy.ingress);
+  const priorMirrors = extractConfiguredMirrors(priorPolicy.graph);
+
+  // Repeated idempotent restore: if restore already completed for this exact
+  // trusted backup and no restore/upgrade journal is open, verify gen-1 is
+  // running and passes live readback, then return with zero mutations.
+  if (
+    existingRestoreCompleted &&
+    !restoreJournal &&
+    !upgradeCompleted &&
+    !upgradeJournal
+  ) {
+    insist(
+      existingRestoreCompleted.installationId === lease.installationId &&
+        existingRestoreCompleted.durableScope === priorPolicy.graph.durableScope &&
+        existingRestoreCompleted.originalDigest === originalDigest &&
+        existingRestoreCompleted.restoredGeneration === priorPolicy.generation &&
+        existingRestoreCompleted.priorPolicyDigest === priorPolicyDigest &&
+        existingRestoreCompleted.backupManifestPath === backupManifestPath &&
+        existingRestoreCompleted.backupManifestSha256 ===
+          expectedBackupManifestSha256,
+      "web2_restore_completed_conflict",
+      409,
+    );
+    const verifiedArchive = await verifyPreMigrationBackupArchive({
+      manifestPath: backupManifestPath,
+      expectedManifestSha256: expectedBackupManifestSha256,
+      installationId: lease.installationId,
+      durableScope: priorPolicy.graph.durableScope,
+      originalDigest,
+      priorPolicyDigest,
+      objectsRoot: priorPolicy.graph.stateRoots.objects!,
+      trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
+    });
+    const baseline = validatePredecessorBaseline(
+      verifiedArchive.manifest.predecessorBaseline,
+      originalPlan.draft.enrollment.communityId,
+      priorPolicy.origin,
+    );
+    const priorController = await createLocalController(
+      priorPolicy.target,
+      lease,
+    );
+    try {
+      const inspected = await priorController.inspect(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      assert(
+        inspected.resources.every((r) => r.actual?.State.Running === true),
+        "web2_restore_completed_predecessor_not_running",
+      );
+    } finally {
+      await priorController.dispose();
+    }
+    await verifyRestoredPredecessorReadback({
+      ingress: priorIngress,
+      expectedOrigin: priorPolicy.origin,
+      expectedCommunityId: originalPlan.draft.enrollment.communityId,
+      expectedMirrors: priorMirrors,
+      predecessorBaseline: baseline,
+      sessionCookieFile: inputs.readback?.sessionCookieFile,
+      expectedSessionAuthorId: inputs.readback?.expectedSessionAuthorId,
+      expectedProfileDisplayName: inputs.readback?.expectedProfileDisplayName,
+      timeoutMs: inputs.readback?.timeoutMs ?? 30_000,
+      checkLive,
+    });
+    return {
+      restored: true,
+      idempotentReplay: true,
+      restoreId: existingRestoreCompleted.restoreId,
+      installationId: lease.installationId,
+      restoredGeneration: existingRestoreCompleted.restoredGeneration,
+      backupManifestPath: existingRestoreCompleted.backupManifestPath,
+      backupManifestSha256: existingRestoreCompleted.backupManifestSha256,
+      preservedSuccessorDir: existingRestoreCompleted.preservedSuccessorDir,
+      preservedSuccessorManifestSha256:
+        existingRestoreCompleted.preservedSuccessorManifestSha256,
+      preUpgradeObjectsVerified:
+        existingRestoreCompleted.preUpgradeObjectsVerified,
+      postUpgradeAddedObjectsCount:
+        existingRestoreCompleted.postUpgradeAddedObjects.length,
+    };
+  }
+
+  // Validate backup archive BEFORE touching any container or file!
+  const verifiedBackup = await verifyPreMigrationBackupArchive({
+    manifestPath: backupManifestPath,
+    expectedManifestSha256: expectedBackupManifestSha256,
+    installationId: lease.installationId,
+    durableScope: priorPolicy.graph.durableScope,
+    originalDigest,
+    priorPolicyDigest,
+    objectsRoot: priorPolicy.graph.stateRoots.objects!,
+    trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
+  });
+  const baseline = validatePredecessorBaseline(
+    verifiedBackup.manifest.predecessorBaseline,
+    originalPlan.draft.enrollment.communityId,
+    priorPolicy.origin,
+  );
+
+  if (restoreJournal) {
+    insist(
+      restoreJournal.schema === "pirate.web2-pre-migration-restore-journal/1" &&
+        restoreJournal.installationId === lease.installationId &&
+        restoreJournal.durableScope === priorPolicy.graph.durableScope &&
+        restoreJournal.originalDigest === originalDigest &&
+        restoreJournal.restoredGeneration === priorPolicy.generation &&
+        restoreJournal.priorPolicyDigest === priorPolicyDigest &&
+        restoreJournal.backupManifestPath === backupManifestPath &&
+        restoreJournal.backupManifestSha256 === expectedBackupManifestSha256 &&
+        Object.hasOwn(RESTORE_PHASE_ORDER, restoreJournal.phase),
+      "web2_restore_journal_conflict",
+      409,
+    );
+  } else {
+    const restoreId = `restore-${expectedBackupManifestSha256.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
+    restoreJournal = {
+      schema: "pirate.web2-pre-migration-restore-journal/1",
+      restoreId,
+      phase: "validating",
+      installationId: lease.installationId,
+      durableScope: priorPolicy.graph.durableScope,
+      originalDigest,
+      restoredGeneration: priorPolicy.generation,
+      priorPolicyDigest,
+      backupManifestPath,
+      backupManifestSha256: expectedBackupManifestSha256,
+    };
+    await writeAtomicPrivateJson(restoreJournalPath, restoreJournal);
+    await lease.record("web2-restore-started", {
+      restoreId,
+      installationId: lease.installationId,
+      restoredGeneration: priorPolicy.generation,
+      backupManifestSha256: expectedBackupManifestSha256,
+    });
+    if (inputs.onRestorePhasePersisted) {
+      await inputs.onRestorePhasePersisted("validating", restoreJournal);
+    }
+  }
+
+  const advanceRestore = async (
+    phase: Web2RestorePhase,
+    extra?: Partial<
+      Pick<
+        Web2RestoreJournal,
+        | "preservedSuccessorDir"
+        | "preservedSuccessorManifestSha256"
+        | "preUpgradeObjectsVerified"
+        | "postUpgradeAddedObjects"
+      >
+    >,
+  ) => {
+    restoreJournal = {
+      ...restoreJournal!,
+      ...extra,
+      phase,
+    };
+    await writeAtomicPrivateJson(restoreJournalPath, restoreJournal);
+    if (inputs.onRestorePhasePersisted) {
+      await inputs.onRestorePhasePersisted(phase, restoreJournal);
+    }
+  };
+
+  // Phase 1: stop any running successor (or prior) container under maintenance guard.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.preserving_successor) {
+    await checkLive();
+    if (restoreJournal.phase !== "stopping_successor") {
+      await advanceRestore("stopping_successor");
+    } else {
+      await reclaimMaintenanceGuardForRetry(
+        priorPolicy.target.maintenanceDirectory,
+        lease,
+      );
+    }
+    let stoppedSuccessor = false;
+    if (successorPolicy) {
+      const succController = await createLocalController(
+        successorPolicy.target,
+        lease,
+      );
+      try {
+        const safeInspect = await succController.inspectRollbackSafety(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        if (safeInspect.some((r) => r.actual !== null)) {
+          await succController.stop(
+            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
+            checkLive,
+          );
+          stoppedSuccessor = true;
+        }
+      } finally {
+        await succController.dispose();
+      }
+    }
+    if (!stoppedSuccessor) {
+      const priorController = await createLocalController(
+        priorPolicy.target,
+        lease,
+      );
+      try {
+        const safePrior = await priorController.inspectRollbackSafety(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        if (safePrior.some((r) => r.actual?.State.Running === true)) {
+          await priorController.stop(
+            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
+            checkLive,
+          );
+        }
+      } finally {
+        await priorController.dispose();
+      }
+    }
+    await advanceRestore("preserving_successor");
+  }
+
+  // Phase 2: preserve successor database, control files, upgrade receipts, and
+  // object-storage diff BEFORE replacing stateRoots.database.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.swapping_database) {
+    await checkLive();
+    const controlFilesToSnapshot: Array<{ label: string; path: string }> = [
+      { label: "host-admission", path: priorPolicy.currentAdmissionFile },
+      { label: "web2-launch", path: launchPath },
+      {
+        label: "web2-bound-runtime",
+        path: join(planDirectory, "web2-bound-runtime.json"),
+      },
+      { label: "web2-upgrade", path: upgradePath },
+      { label: "web2-upgrade-completed", path: upgradeCompletedPath },
+      { label: "web2-upgrade-journal", path: upgradeJournalPath },
+      { label: "web2-initialize-receipt", path: initReceiptPath },
+    ];
+    for (const ctrl of verifiedBackup.manifest.preservedControlFiles) {
+      if (
+        ctrl.key === "serviceBackend" ||
+        ctrl.key === "serviceRuntimeProfile" ||
+        ctrl.key === "serviceLocalInstallation"
+      ) {
+        controlFilesToSnapshot.push({
+          label: ctrl.key,
+          path: ctrl.originalPath,
+        });
+      }
+    }
+    const preserved = await preserveSuccessorStateForRestore({
+      preservedRoot: join(
+        priorPolicy.target.maintenanceDirectory,
+        "restore-preserved",
+      ),
+      restoreId: restoreJournal.restoreId,
+      installationId: lease.installationId,
+      backupManifestSha256: expectedBackupManifestSha256,
+      databaseRoot: priorPolicy.graph.stateRoots.database!,
+      controlFilesToSnapshot,
+      objectDiff: verifiedBackup.objectDiff,
+    });
+    await advanceRestore("swapping_database", {
+      preservedSuccessorDir: preserved.preservedDir,
+      preservedSuccessorManifestSha256: preserved.manifestSha256,
+      preUpgradeObjectsVerified: verifiedBackup.objectDiff.preUpgradeObjectsVerified,
+      postUpgradeAddedObjects: verifiedBackup.objectDiff.postUpgradeAddedObjects,
+    });
+  }
+
+  // Phase 3: atomically swap stateRoots.database from verified backup.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.removing_successor) {
+    await checkLive();
+    await swapDatabaseDirectoryAtomically({
+      backupDir: verifiedBackup.backupDir,
+      manifest: verifiedBackup.manifest,
+      databaseRoot: priorPolicy.graph.stateRoots.database!,
+      restoreId: restoreJournal.restoreId,
+      injectCrashAfterMoveOld: inputs.injectCrashDuringDatabaseSwap,
+    });
+    await advanceRestore("removing_successor");
+  }
+
+  // Phase 4: remove stopped successor container if present.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.restoring_control_files) {
+    await checkLive();
+    if (successorPolicy) {
+      const succController = await createLocalController(
+        successorPolicy.target,
+        lease,
+      );
+      try {
+        const state = await succController.inspect(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        if (state.resources.some((r) => r.actual !== null)) {
+          await succController.retireStopped(
+            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+            checkLive,
+          );
+        }
+      } finally {
+        await succController.dispose();
+      }
+    }
+    await advanceRestore("restoring_control_files");
+  }
+
+  // Phase 5: restore actual preserved private gen-1 host & service boot control
+  // files bottom-up while RETAINING recovery/upgrade records until readback passes!
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.starting_predecessor) {
+    await checkLive();
+    const restoreOrder: Array<PreservedControlFileRecord["key"]> = [
+      "hostAdmission",
+      "web2Launch",
+      "web2BoundRuntime",
+      "serviceBackend",
+      "serviceRuntimeProfile",
+      "serviceLocalInstallation",
+    ];
+    const byKey = new Map(
+      verifiedBackup.manifest.preservedControlFiles.map((c) => [c.key, c]),
+    );
+    for (const key of restoreOrder) {
+      const ctrl = byKey.get(key);
+      if (!ctrl) continue;
+      const src = join(verifiedBackup.backupDir, ctrl.backupRelPath);
+      const rawBytes = await readFile(src);
+      insist(
+        rawBytes.byteLength === ctrl.size && hash(rawBytes) === ctrl.sha256,
+        "web2_restore_backup_control_file_corrupt",
+        409,
+      );
+      await privateDirectory(dirname(ctrl.originalPath));
+      const tmp = ctrl.originalPath + ".tmp-" + randomBytes(8).toString("hex");
+      const fh = await open(tmp, "wx", 0o600);
+      try {
+        try {
+          await fh.writeFile(rawBytes);
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        await rename(tmp, ctrl.originalPath);
+        await syncDirectory(dirname(ctrl.originalPath));
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw err;
+      }
+      const verifyBack = await readFile(ctrl.originalPath);
+      assert.equal(
+        hash(verifyBack),
+        ctrl.sha256,
+        "web2_restore_control_file_verify_failed",
+      );
+    }
+    await advanceRestore("starting_predecessor");
+  }
+
+  // Phase 6: release maintenance guard and recreate/start prior gen-1 container.
+  if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
+    await checkLive();
+    await releaseMaintenanceGuard(
+      priorPolicy.target.maintenanceDirectory,
+      signal ?? AbortSignal.timeout(15_000),
+    );
+    const priorController = await createLocalController(
+      priorPolicy.target,
+      lease,
+    );
+    try {
+      const before = await priorController.inspect(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      if (before.resources.some((r) => r.actual === null)) {
+        await priorController.reconcileCreatedForUpgrade(
+          signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+          checkLive,
+          { allowStopped: true },
+        );
+      }
+      await priorController.start(
+        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+        checkLive,
+      );
+      const after = await priorController.inspect(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      assert(
+        after.resources.every((r) => r.actual?.State.Running === true),
+        "web2_restore_predecessor_not_running",
+      );
+    } finally {
+      await priorController.dispose();
+    }
+    await advanceRestore("verifying_predecessor");
+  }
+
+  // Phase 7: verify restored gen-1 ACTUALLY serves the original session,
+  // profile, published song, proof, and byte-matched audio ranges BEFORE
+  // deleting any upgrade or restore recovery records!
+  await verifyRestoredPredecessorReadback({
+    ingress: priorIngress,
+    expectedOrigin: priorPolicy.origin,
+    expectedCommunityId: originalPlan.draft.enrollment.communityId,
+    expectedMirrors: priorMirrors,
+    predecessorBaseline: baseline,
+    sessionCookieFile: inputs.readback?.sessionCookieFile,
+    expectedSessionAuthorId: inputs.readback?.expectedSessionAuthorId,
+    expectedProfileDisplayName: inputs.readback?.expectedProfileDisplayName,
+    timeoutMs: inputs.readback?.timeoutMs ?? 30_000,
+    checkLive,
+  });
+
+  // Phase 8: persist durable restore receipt FIRST, then delete upgrade and
+  // restore recovery records ONLY AFTER readback is verified!
+  const preservedSuccessorDir = restoreJournal.preservedSuccessorDir!;
+  const preservedSuccessorManifestSha256 =
+    restoreJournal.preservedSuccessorManifestSha256!;
+  const preUpgradeObjectsVerified =
+    restoreJournal.preUpgradeObjectsVerified ??
+    verifiedBackup.objectDiff.preUpgradeObjectsVerified;
+  const postUpgradeAddedObjects =
+    restoreJournal.postUpgradeAddedObjects ??
+    verifiedBackup.objectDiff.postUpgradeAddedObjects;
+
+  const restoreReceipt: Web2RestoreCompletedReceipt = {
+    schema: "pirate.web2-pre-migration-restore-completed/1",
+    restoredAt: new Date(now()).toISOString(),
+    restoreId: restoreJournal.restoreId,
+    installationId: lease.installationId,
+    durableScope: priorPolicy.graph.durableScope,
+    originalDigest,
+    restoredGeneration: priorPolicy.generation,
+    priorPolicyDigest,
+    backupManifestPath,
+    backupManifestSha256: expectedBackupManifestSha256,
+    preservedSuccessorDir,
+    preservedSuccessorManifestSha256,
+    preUpgradeObjectsVerified,
+    postUpgradeAddedObjects,
+    postUpgradeObjectsRetainedOnDisk: true,
+    rewoundDatabaseNote:
+      "Active SQLite database was rewound to the verified pre-migration backup; post-upgrade database writes (including post-upgrade Dance submissions) are preserved in preservedSuccessorDir, and post-upgrade object-storage files remain intact on disk as unreferenced post-upgrade artifacts.",
+  };
+  await writeAtomicPrivateJson(restoreCompletedPath, restoreReceipt);
+  if (restoreJournal.phase !== "completed") {
+    await advanceRestore("completed");
+  }
+  await cleanupStagingFiles(planDirectory, [
+    upgradeCompletedPath,
+    upgradePath,
+    upgradeJournalPath,
+    join(planDirectory, "web2-upgrade-staged.json"),
+    join(planDirectory, "web2-upgrade-bound-runtime.json"),
+    join(planDirectory, "web2-upgrade-admission.json"),
+    join(planDirectory, "web2-upgrade-prior-admission.json"),
+    join(planDirectory, "web2-upgrade-prior-launch.json"),
+    restoreJournalPath,
+  ]);
+  await rm(initReceiptPath, { force: true }).catch(() => {});
+  await syncDirectory(dirname(initReceiptPath));
+
+  const outcome: Web2RestoreOutcome = {
+    restored: true,
+    idempotentReplay: false,
+    restoreId: restoreReceipt.restoreId,
+    installationId: lease.installationId,
+    restoredGeneration: restoreReceipt.restoredGeneration,
+    backupManifestPath: restoreReceipt.backupManifestPath,
+    backupManifestSha256: restoreReceipt.backupManifestSha256,
+    preservedSuccessorDir: restoreReceipt.preservedSuccessorDir,
+    preservedSuccessorManifestSha256:
+      restoreReceipt.preservedSuccessorManifestSha256,
+    preUpgradeObjectsVerified: restoreReceipt.preUpgradeObjectsVerified,
+    postUpgradeAddedObjectsCount:
+      restoreReceipt.postUpgradeAddedObjects.length,
+  };
+  await lease.record("web2-restore-completed", outcome);
+  return outcome;
 }
 
 /** Deterministic release-tooling helper that derives the unsigned successor
@@ -3495,6 +4763,12 @@ const RUNTIME_ADDED_OWNER_BINDINGS = new Set([
 export async function assertNoInProgressWeb2Upgrade(
   planDirectory: string,
 ): Promise<void> {
+  const restoreJournal = await optionalWeb2Record<Web2RestoreJournal>(
+    join(planDirectory, "web2-restore-journal.json"),
+  );
+  if (restoreJournal) {
+    insist(false, "web2_restore_in_progress_control_service_refused", 409);
+  }
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(
     join(planDirectory, "web2-upgrade-journal.json"),
   );

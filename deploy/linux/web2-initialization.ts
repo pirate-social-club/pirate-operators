@@ -1,5 +1,6 @@
 import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
 import { web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
+import { validateAppendOnlyMigrationTransition } from "./web2-append-only-migrations.ts";
 
 /** Explicit fresh-Web2 schema selection, not a numbered migration or upgrade.
  * The installed release pins the complete plan. Owning SQL guards and the
@@ -256,20 +257,132 @@ export async function upgradeWeb2Schema(
       .prepare("SELECT ordinal,name,sha256,release_sha256 FROM _pirate_linux_migrations ORDER BY ordinal")
       .all<{ ordinal: number; name: string; sha256: string; release_sha256: string }>()
   ).results;
-  if (savedMigrations.length !== options.migrations.length)
-    throw Error("Migration ledger changed");
-  for (const [i, m] of options.migrations.entries()) {
-    const row = savedMigrations[i]!;
-    if (row.ordinal !== i + 1 || row.name !== m.name || row.sha256 !== m.sha256)
+  for (let i = 0; i < savedMigrations.length; i++) {
+    if (savedMigrations[i]!.ordinal !== i + 1)
       throw Error("Migration ledger changed");
   }
+  const transition = await validateAppendOnlyMigrationTransition(
+    savedMigrations,
+    options.migrations,
+  ).catch((err) => {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg === "web2_upgrade_migration_not_pure_append")
+      throw Error("Migration ledger changed");
+    throw err;
+  });
 
   const originalCanonical = nativeCanonical(verified.original),
     upgradeCanonical = nativeCanonical(verified.upgrade),
     communityId = verified.original.record.body.draft.enrollment.communityId,
     origin = verified.original.record.body.draft.origin,
     targetGeneration = verified.upgrade.record.body.generation,
+    priorMigrationCount = savedMigrations.length,
     migrationCount = options.migrations.length;
+
+  const populatedTables = [
+    "community_accounts",
+    "community_sessions",
+    "community_profiles",
+    "native_business_bindings",
+    "publication_catalog_obligations",
+  ] as const;
+
+  const readPopulatedCounts = async () => {
+    const counts: Array<{ table: string; count: number }> = [];
+    for (const table of populatedTables) {
+      const exists = await db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name=?")
+        .bind(table)
+        .first();
+      if (!exists) continue;
+      const row = await db
+        .prepare(`SELECT count(*) AS c FROM ${table}`)
+        .first<{ c: number }>();
+      counts.push({ table, count: Number(row?.c ?? 0) });
+    }
+    return counts;
+  };
+
+  const buildAppendStatements = () => {
+    const stmts: D1PreparedStatement[] = [];
+    for (const [offset, migration] of transition.appended.entries()) {
+      for (const sql of migration.statements) {
+        if (sql.trim()) stmts.push(db.prepare(sql));
+      }
+      stmts.push(
+        db
+          .prepare(
+            "INSERT INTO _pirate_linux_migrations(ordinal,name,sha256,release_sha256) VALUES(?,?,?,?)",
+          )
+          .bind(
+            priorMigrationCount + offset + 1,
+            migration.name,
+            migration.sha256,
+            options.releaseSha256,
+          ),
+      );
+    }
+    return stmts;
+  };
+
+  const buildPostGuard = (populatedCounts: Array<{ table: string; count: number }>) => {
+    const populatedChecks = populatedCounts
+      .map((entry) => `AND (SELECT count(*) FROM ${entry.table})=${entry.count}`)
+      .join(" ");
+    const priorPreservedCheck =
+      transition.mode === "append_only"
+        ? `AND NOT EXISTS(
+            SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
+            WHERE NOT EXISTS(
+              SELECT 1 FROM sqlite_schema AS s
+              WHERE s.type=json_extract(p.value,'$[0]')
+                AND s.name=json_extract(p.value,'$[1]')
+                AND s.tbl_name=json_extract(p.value,'$[2]')
+                AND CAST(s.sql AS BLOB) IS CAST(json_extract(p.value,'$[3]') AS BLOB)
+            )
+          )`
+        : "";
+    return db
+      .prepare(
+        `INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN
+          NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+          AND EXISTS(SELECT 1 FROM native_application_original WHERE singleton=1 AND original_digest=? AND original_json=?)
+          AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
+          AND (SELECT count(*) FROM _pirate_linux_migrations)=?
+          AND (SELECT count(*) FROM _pirate_linux_migrations WHERE release_sha256=?)=?
+          ${priorPreservedCheck}
+          ${populatedChecks}
+          THEN 1 ELSE 0 END`,
+      )
+      .bind(
+        verified.originalDigest,
+        originalCanonical,
+        communityId,
+        origin,
+        migrationCount,
+        options.releaseSha256,
+        migrationCount,
+      );
+  };
+
+  const resolveExpectedPriorManifest = async () => {
+    if (transition.mode === "same_schema") return manifestSha256;
+    if (transition.requiresPrivateDance !== (options.privateDance === true)) {
+      throw Error("web2_upgrade_private_dance_mismatch");
+    }
+    const priorSchemaRow = await db
+      .prepare(
+        "SELECT manifest_sha256,release_sha256 FROM _pirate_web2_schema WHERE singleton=1",
+      )
+      .first<{ manifest_sha256: string; release_sha256: string }>();
+    if (
+      !priorSchemaRow ||
+      priorSchemaRow.release_sha256 !== options.previousReleaseSha256
+    ) {
+      throw Error("web2_schema_refusal");
+    }
+    return priorSchemaRow.manifest_sha256;
+  };
 
   const hasActiveTable = await db
     .prepare(
@@ -290,6 +403,8 @@ export async function upgradeWeb2Schema(
       )
     )
       throw Error("Migration ledger changed");
+    const expectedPriorManifest = await resolveExpectedPriorManifest();
+    const populatedCounts = await readPopulatedCounts();
     await db.batch([
       db.prepare(guard),
       db
@@ -305,16 +420,17 @@ export async function upgradeWeb2Schema(
           THEN 1 ELSE 0 END`,
         )
         .bind(
-          manifestSha256,
+          expectedPriorManifest,
           options.previousReleaseSha256,
           verified.originalDigest,
           originalCanonical,
           communityId,
           origin,
-          migrationCount,
+          priorMigrationCount,
           options.previousReleaseSha256,
-          migrationCount,
+          priorMigrationCount,
         ),
+      ...buildAppendStatements(),
       db.prepare(
         `CREATE TABLE _pirate_web2_active_release(
           singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -339,14 +455,12 @@ export async function upgradeWeb2Schema(
       db
         .prepare("UPDATE _pirate_linux_migrations SET release_sha256=?")
         .bind(options.releaseSha256),
+      buildPostGuard(populatedCounts),
       db
         .prepare(
-          `UPDATE _pirate_web2_schema SET release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
+          `UPDATE _pirate_web2_schema SET manifest_sha256=?,release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
         )
-        .bind(options.releaseSha256),
-      db.prepare(
-        "INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check) THEN 1 ELSE 0 END",
-      ),
+        .bind(manifestSha256, options.releaseSha256),
       db.prepare("DROP TABLE _pirate_web2_transition_guard"),
     ]);
     return {
@@ -354,6 +468,10 @@ export async function upgradeWeb2Schema(
       alreadyUpgraded: false,
       generation: targetGeneration,
       upgradeDigest: verified.upgradeDigest,
+      appendedMigrations: transition.appended.map((m) => ({
+        name: m.name,
+        sha256: m.sha256,
+      })),
     };
   }
 
@@ -379,6 +497,7 @@ export async function upgradeWeb2Schema(
     active.upgrade_json === upgradeCanonical
   ) {
     if (
+      transition.mode !== "same_schema" ||
       !savedMigrations.every((r) => r.release_sha256 === options.releaseSha256)
     )
       throw Error("Migration ledger changed");
@@ -416,6 +535,7 @@ export async function upgradeWeb2Schema(
       alreadyUpgraded: true,
       generation: targetGeneration,
       upgradeDigest: verified.upgradeDigest,
+      appendedMigrations: [],
     };
   }
 
@@ -433,6 +553,8 @@ export async function upgradeWeb2Schema(
       )
     )
       throw Error("Migration ledger changed");
+    const expectedPriorManifest = await resolveExpectedPriorManifest();
+    const populatedCounts = await readPopulatedCounts();
     await db.batch([
       db.prepare(guard),
       db
@@ -449,7 +571,7 @@ export async function upgradeWeb2Schema(
           THEN 1 ELSE 0 END`,
         )
         .bind(
-          manifestSha256,
+          expectedPriorManifest,
           options.previousReleaseSha256,
           verified.originalDigest,
           originalCanonical,
@@ -459,10 +581,11 @@ export async function upgradeWeb2Schema(
           verified.upgrade.previousGeneration,
           verified.upgrade.previousUpgradeDigest,
           options.previousReleaseSha256,
-          migrationCount,
+          priorMigrationCount,
           options.previousReleaseSha256,
-          migrationCount,
+          priorMigrationCount,
         ),
+      ...buildAppendStatements(),
       db
         .prepare(
           "UPDATE _pirate_web2_active_release SET generation=?,upgrade_digest=?,release_sha256=?,upgrade_json=? WHERE singleton=1",
@@ -476,14 +599,12 @@ export async function upgradeWeb2Schema(
       db
         .prepare("UPDATE _pirate_linux_migrations SET release_sha256=?")
         .bind(options.releaseSha256),
+      buildPostGuard(populatedCounts),
       db
         .prepare(
-          `UPDATE _pirate_web2_schema SET release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
+          `UPDATE _pirate_web2_schema SET manifest_sha256=?,release_sha256=?,schema_json=${schemaDocument} WHERE singleton=1`,
         )
-        .bind(options.releaseSha256),
-      db.prepare(
-        "INSERT INTO _pirate_web2_transition_guard SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check) THEN 1 ELSE 0 END",
-      ),
+        .bind(manifestSha256, options.releaseSha256),
       db.prepare("DROP TABLE _pirate_web2_transition_guard"),
     ]);
     return {
@@ -491,6 +612,10 @@ export async function upgradeWeb2Schema(
       alreadyUpgraded: false,
       generation: targetGeneration,
       upgradeDigest: verified.upgradeDigest,
+      appendedMigrations: transition.appended.map((m) => ({
+        name: m.name,
+        sha256: m.sha256,
+      })),
     };
   }
 
