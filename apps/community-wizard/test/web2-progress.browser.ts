@@ -5,7 +5,10 @@ import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.t
 
 // C12: setup waits show only runner-substantiated progress, at phone width,
 // and reopening or a second tab only observes. A lost install reply is
-// observed (never applied again) through a slow start; registration and
+// observed (never applied again): a host reading unavailable (the Linux
+// adapter's shape) stops after the startup budget, and the scripted fixture's
+// slow start shows the starting row. A lost registration request with an
+// unavailable host reads status and the host only. Registration and
 // funding rows follow recorded operation states; a failed restart leaves a
 // plain activation wait. Every Wizard POST is traced per tab with its status,
 // beside the host's applies and the service's deliveries and broadcasts.
@@ -106,6 +109,8 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
       );
     const shot = (p: Page, name: string) => p.screenshot({ path: info.outputPath(`installed-${name}.png`) });
     const stopped = (p: Page) => p.locator("[data-reason]").count();
+    // Fake timers with natural flow, so the startup budget can be passed.
+    await context.clock.install();
     await page.goto(f.origin + "/?setup=linux-web2");
 
     await expect(heading(page, "Register your community")).toBeVisible();
@@ -120,17 +125,52 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
 
     // The host applies but the reply is lost, and the app is slow to start.
     f.loseNextApplyReply();
-    f.startSlowly(8);
     await initiateWindow("Approve");
     await expect(heading(page, "Setup stopped")).toBeVisible();
     expect(f.applies()).toBe(1);
     expect((await f.state()).installationUnconfirmed).toBe(true);
-    // Reopening only observes: the host shows the app starting.
+    const reason = (p: Page) => p.locator("[data-reason]").getAttribute("data-reason", { timeout: 1000 }).catch(() => null);
+    const post = (p: Page, action: string) =>
+      p.evaluate(async (action) => {
+        const state = await (await fetch("/api/web2/state", { cache: "no-store" })).json();
+        const reply = await fetch("/api/web2/" + action, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Wizard-Token": state.csrf },
+          body: JSON.stringify({ revision: state.view.revision }),
+        });
+        return reply.status;
+      }, action);
+
+    // The Linux adapter reports prepared, running or unavailable, never
+    // starting, and its read failures arrive as HTTP 200 unavailable. A
+    // reopen observes that host as a plain wait within the startup budget,
+    // then stops; nothing is applied again.
+    f.reportInstallationUnavailable(true);
     await page.setViewportSize(phone);
     await page.reload();
     await expect(heading(page, "Installing your community")).toBeVisible();
+    await expect.poll(() => count("installation-observe", 200)).toBeGreaterThanOrEqual(2);
+    expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
+    await shot(page, "installing-unavailable");
+    await context.clock.fastForward(331_000);
+    await expect.poll(() => reason(page), { timeout: 15000 }).toBe("Install was not confirmed.");
+    const observedAtStop = count("installation-observe");
+    await page.waitForTimeout(4000);
+    expect(count("installation-observe")).toBe(observedAtStop);
+    expect(f.applies()).toBe(1);
+    expect(count("install")).toBe(1);
+
+    // Fixture-only stage: the scripted host reports starting, which the Linux
+    // adapter never does. Try again observes again (no install is sent).
+    f.reportInstallationUnavailable(false);
+    f.startSlowly(8);
+    // The foreground registration's own request will be lost before delivery.
+    f.loseRedeemBeforeDelivery(1);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(heading(page, "Installing your community")).toBeVisible();
     await expect.poll(() => rows(page)).toEqual(["done Setting up the app", "now Starting it"]);
-    await shot(page, "installing-starting");
+    await shot(page, "installing-starting-fixture");
     // A second tab sees the same recorded progress and also only observes.
     const b = await context.newPage();
     await b.setViewportSize(phone);
@@ -140,12 +180,47 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     expect(f.applies()).toBe(1);
     expect(count("install")).toBe(1);
 
-    // Once running is recorded, one foreground registration is sent, with
-    // its marker stored first; both tabs then observe its confirmation.
-    await expect(heading(page, "Registering your community")).toBeVisible({ timeout: 60000 });
-    await expect(heading(b, "Registering your community")).toBeVisible({ timeout: 15000 });
+    // Once running is recorded, one foreground registration is sent with its
+    // marker stored first. Its request is lost, so both tabs read status only
+    // and stop; nothing reaches the service.
+    await expect.poll(() => reason(page), { timeout: 60000 }).toBe("Registration was not confirmed.");
+    await b.reload();
+    await expect.poll(() => reason(b), { timeout: 15000 }).toBe("Registration was not confirmed.");
+    expect(f.redeemDeliveries()).toBe(0);
+    expect(f.broadcasts()).toBe(before);
+
+    // A host status read then records the host unavailable. Reopening reads
+    // registration status and the host only, never install, redeem or
+    // re-apply, and stops once the startup budget has passed.
+    f.reportInstallationUnavailable(true);
+    expect(await post(page, "installation-observe")).toBe(200);
+    const marked = await f.state();
+    expect([marked.observation?.state, marked.registrationRetryRequired]).toEqual(["unavailable", true]);
+    const registrationReads = count("registration-status");
+    await page.reload();
+    await b.reload();
+    await expect(heading(page, "Registering your community")).toBeVisible();
+    await expect.poll(() => count("registration-status")).toBeGreaterThanOrEqual(registrationReads + 2);
+    await context.clock.fastForward(331_000);
+    await expect.poll(() => reason(page), { timeout: 15000 }).toBe("Your community is not running on this server.");
+    await expect.poll(() => reason(b), { timeout: 15000 }).toBe("Your community is not running on this server.");
+    expect(count("install")).toBe(1);
+    expect(count("redeem")).toBe(0);
+    expect(f.applies()).toBe(1);
+    expect(f.redeemDeliveries()).toBe(0);
+
+    // The host is back. Try again observes it running, then stops for the
+    // explicit registration retry; only that Try again sends it, once.
+    f.reportInstallationUnavailable(false);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect.poll(() => reason(page), { timeout: 15000 }).toBe("Registration was not confirmed.");
+    expect(f.redeemDeliveries()).toBe(0);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect.poll(() => f.redeemDeliveries()).toBe(1);
     await expect.poll(() => f.broadcasts()).toBe(before + 1);
+    await b.reload();
+    await expect(heading(page, "Registering your community")).toBeVisible();
+    await expect(heading(b, "Registering your community")).toBeVisible({ timeout: 15000 });
     const confirming = ["done Recording your community", "now Waiting for the network to confirm", "todo Topping up network fees"];
     await expect.poll(() => rows(page)).toEqual(confirming);
     await expect.poll(() => rows(b)).toEqual(confirming);
@@ -153,7 +228,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await b.reload();
     await expect.poll(() => rows(b)).toEqual(confirming);
     expect(f.redeemDeliveries()).toBe(1);
-    expect(count("redeem")).toBe(0);
+    expect(count("redeem")).toBe(1);
     expect(f.applies()).toBe(1);
 
     // Mining confirms the registration; one top-up request funds every
@@ -211,8 +286,9 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     expect(summary.applies).toBe(1);
     expect(summary.redeemDeliveries).toBe(1);
     expect(summary.broadcasts).toBe(1 + recipients);
+    expect(count("install")).toBe(1);
     expect(count("install", 200)).toBe(0);
-    expect(count("redeem")).toBe(0);
+    expect(count("redeem")).toBe(1);
     expect(count("installation-status")).toBe(0);
   } finally {
     await f.close();
