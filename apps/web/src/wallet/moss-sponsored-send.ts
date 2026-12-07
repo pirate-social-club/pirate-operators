@@ -90,8 +90,8 @@ export function mossSponsoredSendDependencies(options: {
         symbol: "test USDm",
         label: "MegaETH testnet",
         feeDescription: adapter
-          ? "MOSS uses the quoted fee reserve. Unused reserve returns to your wallet."
-          : "Choose a recipient and amount in MOSS. Review the amount they receive and the fee before approval. MOSS can pay gas in USDm when you have no ETH. Max reserves a fee allowance; unused allowance returns to your wallet.",
+          ? "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet."
+          : "Choose a recipient and amount in your wallet. Review the amount they receive and the fee before approval. Your wallet can pay gas in USDm when you have no ETH. Max reserves a fee allowance; unused allowance returns to your wallet.",
       },
       async sender(key) {
         const view = check();

@@ -11,7 +11,13 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import { Button, IconArrowLeft, IconButton, Type } from "../design-system.ts";
+import {
+  Button,
+  IconArrowLeft,
+  IconButton,
+  IconCaretRight,
+  Type,
+} from "../design-system.ts";
 import { privateAccessLost } from "../client.ts";
 import type { AnyDanceReview } from "../capture.ts";
 import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";
@@ -35,6 +41,18 @@ import {
   type DanceScope,
   type DanceSourcePorts,
 } from "./ports.ts";
+
+function danceVerdictToneClass(result: DanceResult): string {
+  if (result.kind === "review" && result.review.canonical?.canonical) {
+    return result.review.canonical.verdict === "pass"
+      ? "text-success"
+      : "text-destructive-text";
+  }
+  if (result.kind === "review" && result.review.state === "expired") {
+    return "text-white/75";
+  }
+  return "text-white";
+}
 
 export interface DanceSongPageProps {
   /** A host may explicitly present reference browsing without posting. */
@@ -555,7 +573,8 @@ export function DanceSongPage(props: DanceSongPageProps) {
                               <Show when={latest()} keyed>
                                 {(result) => (
                                   <a
-                                    class="rounded-lg border border-white/30 p-3 underline"
+                                    data-dance-verdict-pill
+                                    class="flex h-12 items-center justify-between rounded-lg bg-black/55 px-4 text-sm no-underline backdrop-blur-sm transition-colors hover:bg-black/65 focus-visible:outline-2 focus-visible:outline-white"
                                     href={danceReviewPath(
                                       props.communityId,
                                       detail()!.latest!.reviewId,
@@ -567,7 +586,20 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       }
                                     }}
                                   >
-                                    {danceResultPresentation(result).title}
+                                    <span class="text-white/75">
+                                      Your video
+                                    </span>
+                                    <span class="inline-flex items-center gap-1 font-semibold">
+                                      <span
+                                        class={danceVerdictToneClass(result)}
+                                      >
+                                        {danceResultPresentation(result).title}
+                                      </span>
+                                      <IconCaretRight
+                                        aria-hidden="true"
+                                        class="size-4 text-white/70"
+                                      />
+                                    </span>
                                   </a>
                                 )}
                               </Show>

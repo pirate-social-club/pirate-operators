@@ -233,7 +233,7 @@ export function LiveKaraoke(props: {
           }
         } else
           stopFailedScoring(
-            "The scoring connection stopped. Press Start karaoke to try again.",
+            "The scoring connection stopped. Press Start to try again.",
           );
       }
     },
@@ -257,7 +257,7 @@ export function LiveKaraoke(props: {
         return null;
       return (
         state.micError?.message ??
-        "The scoring connection stopped. Press Start karaoke to try again."
+        "The scoring connection stopped. Press Start to try again."
       );
     },
     (message) => {
@@ -292,7 +292,7 @@ export function LiveKaraoke(props: {
         }
       }
       stopFailedScoring(
-        "Live scoring isn't responding. Playback stopped. Press Start karaoke to try again.",
+        "Live scoring isn't responding. Playback stopped. Press Start to try again.",
       );
     }
   }

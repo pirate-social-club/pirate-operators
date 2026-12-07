@@ -107,7 +107,7 @@ export function KaraokePage(props: KaraokePageProps) {
         <ActivityStatusShell
           title="Sign in to sing"
           description="This song is available to everyone, but recording a scored take requires an account."
-          exitIcon="back"
+          exitIcon="close"
           exitLabel="Back"
           onExit={props.onExit}
           asMain
@@ -854,7 +854,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         <ActivityStatusShell
           title="Sign in to sing"
           description={authMessage()}
-          exitIcon="back"
+          exitIcon="close"
           exitLabel="Back"
           onExit={props.onExit}
           asMain
@@ -872,7 +872,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             <ActivityStatusShell
               title="Loading karaoke…"
               loading
-              exitIcon="back"
+              exitIcon="close"
               exitLabel="Back"
               onExit={props.onExit}
               asMain
@@ -887,7 +887,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                 title="Karaoke unavailable"
                 tone="retryable"
                 error
-                exitIcon="back"
+                exitIcon="close"
                 exitLabel="Back"
                 onExit={props.onExit}
                 asMain
@@ -907,9 +907,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       fallback={
                         <ActivityStatusShell
                           title="Couldn't check if Karaoke started"
-                          tone="retryable"
+                          tone="uncertain"
                           error
-                          exitIcon="back"
+                          exitIcon="close"
                           exitLabel="Exit karaoke"
                           onExit={props.onExit}
                           primaryAction={{ label: "Check again", onClick: () => void recoverUnknownStart() }}
@@ -920,7 +920,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       <ActivityStatusShell
                         title="Starting karaoke…"
                         loading
-                        exitIcon="back"
+                        exitIcon="close"
                         exitLabel="Exit karaoke"
                         onExit={props.onExit}
                       />

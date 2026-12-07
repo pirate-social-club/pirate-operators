@@ -9,6 +9,7 @@ import {
   type PrivatePracticeProfile,
 } from "./community-private-practice-profile.ts";
 import { studyVersion, type StudyEnv } from "./study-community.ts";
+import { karaokeAvailable } from "./karaoke-community.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 export interface CommunityPrivatePracticeEnv extends StudyEnv {
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
@@ -46,6 +47,22 @@ export function requirePrivateStudy(
       hashJson(privateStudyV5Profile(env, config.communityId)) ===
         selected.profileHash,
     "study_private_v5_runtime_required",
+    503,
+  );
+}
+export function requirePrivateKaraoke(
+  env: StudyEnv,
+  config: CommunityConfig,
+  selection: PrivatePracticeProfile | null,
+) {
+  const selected = selection?.activities.karaoke;
+  insist(
+    selected &&
+      env.KARAOKE_SERVICE_MODE === "internal" &&
+      karaokeAvailable(env, config) &&
+      hashJson(privateStudyV5Profile(env, config.communityId)) ===
+        selected.profileHash,
+    "karaoke_private_v5_runtime_required",
     503,
   );
 }

@@ -9,8 +9,8 @@
    leaves intrinsic sizing alone. */
 .karaoke-line { width: 100%; max-width: 48rem; margin-inline: auto; overflow-wrap: break-word; text-wrap: balance; }
 .karaoke-line-cue, .karaoke-line-next { color: var(--muted-foreground); }
-.karaoke-line-next { opacity: .82; }
 .karaoke-token { position: relative; display: inline-block; color: var(--foreground); white-space: pre-wrap; }
+.karaoke-line-cue .karaoke-token, .karaoke-line-next .karaoke-token { color: inherit; }
 .karaoke-token[data-token-state="complete"] { color: var(--warning); }
 .karaoke-token-fill { position: absolute; inset: 0 auto 0 0; overflow: hidden; color: var(--warning); white-space: nowrap; pointer-events: none; }
 .karaoke-stage-rating { position: absolute; left: 50%; top: calc(50% - 8rem); z-index: 1; display: flex; flex-direction: column; align-items: center; gap: .125rem; padding: .5rem 1.25rem; border-radius: var(--radius-xl); pointer-events: none; text-align: center; transform: translate(-50%, -50%); animation: karaoke-rating-pop 1.6s cubic-bezier(.22, 1, .36, 1) forwards; }

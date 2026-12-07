@@ -196,6 +196,54 @@ export async function runWeb2Native(configPath: string) {
         planId: plan.planId,
       });
     await admission();
+    const privatePracticeBinding = (() => {
+      const hasProfile = graph.applicationBindings.some(
+        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+      );
+      if (!hasProfile) return undefined;
+      const studyText = graph.applicationBindings.find(
+        (entry) => entry.name === "STUDY_PRIVATE_V5_PROFILE",
+      )?.text;
+      const danceSourceText = graph.applicationBindings.find(
+        (entry) => entry.name === "DANCE_PRIVATE_V2_SOURCE_JSON",
+      )?.text;
+      const dancePolicyText = graph.applicationBindings.find(
+        (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
+      )?.text;
+      const studyContract = studyText
+        ? (JSON.parse(studyText) as { contract?: string }).contract
+        : undefined;
+      const danceContract = danceSourceText
+        ? (
+            JSON.parse(danceSourceText) as {
+              pin?: { consentRegistry?: string };
+            }
+          ).pin?.consentRegistry
+        : undefined;
+      if (studyContract && danceContract) {
+        assert(
+          studyContract.toLowerCase() === danceContract.toLowerCase(),
+          "web2_launch_private_practice_learning_contract_mismatch",
+        );
+      }
+      const learningContract = (studyContract ?? danceContract) as
+        | `0x${string}`
+        | undefined;
+      assert(
+        learningContract && /^0x[0-9a-fA-F]{40}$/.test(learningContract),
+        "web2_launch_private_practice_learning_contract_required",
+      );
+      const configurationRevision = dancePolicyText
+        ? (JSON.parse(dancePolicyText) as { configurationRevision?: number })
+            .configurationRevision
+        : undefined;
+      return {
+        learningContract: learningContract.toLowerCase() as `0x${string}`,
+        ...(configurationRevision !== undefined
+          ? { configurationRevision }
+          : {}),
+      };
+    })();
     await authenticateWeb2InstallEnrollment(
       {
         client,
@@ -207,6 +255,9 @@ export async function runWeb2Native(configPath: string) {
         deployment: directory,
         registrar: plan.registrationAuthority.registrar,
         registrarRevision: BigInt(plan.registrationAuthority.registrarRevision),
+        ...(privatePracticeBinding
+          ? { privatePracticeRevision: privatePracticeBinding }
+          : {}),
       },
       plan.draft,
     );
@@ -253,9 +304,20 @@ export async function runWeb2Native(configPath: string) {
     const bootId = randomBytes(32).toString("hex"),
       socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
+    const communitySpeech = graph.applicationBindings.some(
+      (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+    );
     await writeExclusive(
       file,
-      renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true),
+      renderFullNativeConfig(
+        graph,
+        mode,
+        bootId,
+        nativeOriginalFile,
+        socket,
+        true,
+        communitySpeech,
+      ),
     );
     await syncDirectory(scratch);
     await current();

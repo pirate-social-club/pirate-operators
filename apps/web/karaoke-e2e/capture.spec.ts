@@ -52,7 +52,7 @@ async function sing(page: Page, during?: () => Promise<void>) {
   );
   const before = (await operator(page)).simulator;
   await page.goto("/");
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect.poll(() => playing(page), { timeout: 15000 }).toBe(true);
   await during?.();
   await expect(page.getByRole("region", { name: "Results" })).toBeVisible({

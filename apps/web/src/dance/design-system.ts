@@ -7,6 +7,11 @@ export { Type } from "@/components/data-display/type/type";
 export { FormNote } from "@/patterns/forms/form-layout/form-layout";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {
+  ErrorState,
+  StatusGlyph,
+  type StatusGlyphKind,
+} from "../ui/error-state.tsx";
+export {
   Modal,
   ModalContent,
   ModalHeader,

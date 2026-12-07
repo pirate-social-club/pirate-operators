@@ -1,5 +1,12 @@
 // Independently ported 2026-11-11; exact source/blob and adaptations: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
-import { For, Show, createSignal, onSettled } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onSettled,
+} from "solid-js";
 import { Button, Type } from "../../design-system.ts";
 import type {
   ClaimOutcome,
@@ -32,10 +39,16 @@ export type WalletWinningsProps = Readonly<{
 /** Spec 015 §5.2a: held pool winnings and the verify-to-claim action. */
 export function WalletWinnings(props: WalletWinningsProps) {
   const [credits, setCredits] = createSignal<readonly RewardCredit[]>();
+  const [loaded, setLoaded] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const [leaving, setLeaving] = createSignal(false);
   const [busy, setBusy] = createSignal<string>();
   const [notice, setNotice] = createSignal("");
+  let alive = true;
+  let lastResumed: string | undefined;
+  onCleanup(() => {
+    alive = false;
+  });
   const navigate = (url: string) =>
     (props.navigate ?? ((next: string) => window.location.assign(next)))(url);
 
@@ -94,13 +107,27 @@ export function WalletWinnings(props: WalletWinningsProps) {
   onSettled(() => {
     void Promise.resolve()
       .then(load)
-      .then((loaded) => {
-        const resume = props.resumeCreditId;
-        if (resume === undefined || !loaded) return;
+      .then((ok) => {
+        if (alive && ok) setLoaded(true);
+      });
+  });
+
+  createEffect(
+    () => [loaded(), props.resumeCreditId, props.disabled] as const,
+    ([isLoaded, resume, isDisabled]) => {
+      if (!resume) {
+        lastResumed = undefined;
+        return;
+      }
+      if (!isLoaded || isDisabled || resume === lastResumed) return;
+      lastResumed = resume;
+      void Promise.resolve().then(() => {
+        if (!alive) return;
         props.onResumeConsumed?.();
         return claim(resume, true);
       });
-  });
+    },
+  );
 
   const views = () =>
     winningViews(
@@ -152,7 +179,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
                   disabled={props.disabled || busy() !== undefined || leaving()}
                   onClick={() => void claim(view.creditId, false)}
                 >
-                  {busy() === view.creditId ? "Claiming…" : "Verify to claim"}
+                  {busy() === view.creditId ? "Claiming…" : "Claim"}
                 </Button>
               </Show>
             </div>

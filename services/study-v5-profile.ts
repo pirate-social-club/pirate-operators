@@ -4,9 +4,12 @@ import { studyPrivateV5Profile } from "../packages/study/private-v5.ts";
 import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
 import type { SpeechAdmissionPolicy } from "./study-speech-admission.ts";
 
+import type { StudySpeechServiceBinding } from "../packages/study/speech-transcriber.ts";
+
 export interface StudyPrivateV5Env extends SpeechAdmissionEnv {
   STUDY_PRIVATE_V5_PROFILE?: string;
   ELEVENLABS_API_KEY?: string;
+  COMMUNITY_SPEECH_SERVICE?: StudySpeechServiceBinding;
 }
 /** No legacy unbounded/zero daily limit. Both trusted processes must select the
  * exact reviewed generation and nonzero reserved website Study budget. */
