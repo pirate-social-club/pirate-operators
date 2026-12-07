@@ -23,7 +23,7 @@ const { validateCommunityDeploymentProfile } = await import(pathToFileURL(join(r
 await communityBuildEnvironment();
 const profileBytes = await regular(profilePath);
 const profile = validateCommunityDeploymentProfile(JSON.parse(profileBytes));
-const selectors = { rewards: false, ownerPublishing: false, v4: false, rewardClosure: false, media: false, dance: false };
+const selectors = { rewards: false, ownerPublishing: false, v4: false, rewardClosure: false, media: false, dance: false, liveSwarm: false };
 const artifact = await buildCommunityArtifacts({ sourceRoot: root, assetDirectory: 'apps/web/dist/live', target: 'linux', migrations: selectors });
 assert.equal(artifact.entrypoint, 'services/linux-community.ts');
 const native = await regular(nativeBinary);

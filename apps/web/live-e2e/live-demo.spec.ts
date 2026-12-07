@@ -1,0 +1,1094 @@
+import { expect, test, type Browser } from "@playwright/test";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+const physicalDevices = process.env.PIRATE_LIVE_TEST_DEVICES === "physical";
+const realSwarm = !!process.env.PIRATE_LIVE_REAL_SWARM;
+// PIRATE_LIVE_REAL_SWARM=1 with PIRATE_LIVE_SWARM_FIXTURE=1 rehearses the public run's wall-clock
+// path against the local Swarm fixture. Such a receipt is fixture evidence, never network evidence.
+const fixtureSwarm = process.env.PIRATE_LIVE_SWARM_FIXTURE === "1" || !realSwarm;
+const fixtureUploadDelayMs = Number(process.env.PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS ?? 0);
+const replayVerificationWindowMs = Number(process.env.PIRATE_LIVE_REPLAY_VERIFICATION_WINDOW_MS ?? 60_000);
+const endResponseTimeoutMs = Number(process.env.PIRATE_LIVE_END_RESPONSE_TIMEOUT_MS ?? replayVerificationWindowMs);
+// Launch pass bar, 2026-12-03: the viewer stays no more than 60 s behind the host, including at End,
+// and the delay is not growing over the last minutes. "Not growing" is read here as a least-squares
+// slope of at most 1 s per minute over the final 180 s; the threshold is the Live pair's reading.
+const passBar = { maxDelayMs: 60_000, trendWindowMs: 180_000, maxTrendMsPerMinute: 1_000 };
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+const gitText = (args: string[]) => {
+  try { return execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim(); } catch (error) { return `unavailable: ${error instanceof Error ? error.message : String(error)}`; }
+};
+const sourceIdentity = () => {
+  const approvedBase = process.env.PIRATE_LIVE_APPROVED_BASE;
+  const productChanges = approvedBase
+    ? gitText(["diff", "--name-only", approvedBase, "--", ".", ":(exclude)apps/web/live-e2e"]).split("\n").filter(Boolean)
+    : undefined;
+  return {
+    productCommit: gitText(["rev-parse", "HEAD"]),
+    uncommittedPaths: gitText(["status", "--porcelain"]).split("\n").filter(Boolean),
+    ...(approvedBase ? { approvedBase, productChangesSinceApprovedBase: productChanges, productDiffEmpty: productChanges!.length === 0 } : {}),
+  };
+};
+type ViewerSample = { label?: string; atMs: number; playheadSeconds: number; displayedFrameAgeMs?: number };
+const summarizeDelay = (samples: ViewerSample[], endAtMs?: number) => {
+  const aged = samples.filter((sample): sample is ViewerSample & { displayedFrameAgeMs: number } => typeof sample.displayedFrameAgeMs === "number");
+  if (!aged.length) return { agedSamples: 0, passBar, passes: null };
+  const ages = aged.map(sample => sample.displayedFrameAgeMs).sort((a, b) => a - b);
+  const percentile = (portion: number) => ages[Math.min(ages.length - 1, Math.ceil(ages.length * portion) - 1)];
+  const endSample = [...aged].reverse().find(sample => sample.label === "end-click") ?? aged.at(-1)!;
+  const windowEnd = endAtMs ?? endSample.atMs;
+  const trendSamples = aged.filter(sample => sample.atMs >= windowEnd - passBar.trendWindowMs && sample.atMs <= windowEnd);
+  let trendMsPerMinute: number | null = null;
+  if (trendSamples.length >= 10) {
+    const meanX = trendSamples.reduce((sum, s) => sum + s.atMs, 0) / trendSamples.length;
+    const meanY = trendSamples.reduce((sum, s) => sum + s.displayedFrameAgeMs, 0) / trendSamples.length;
+    const covariance = trendSamples.reduce((sum, s) => sum + (s.atMs - meanX) * (s.displayedFrameAgeMs - meanY), 0);
+    const variance = trendSamples.reduce((sum, s) => sum + (s.atMs - meanX) ** 2, 0);
+    trendMsPerMinute = variance ? Math.round(covariance / variance * 60_000) : null;
+  }
+  const mean = (rows: typeof aged) => rows.length ? Math.round(rows.reduce((sum, s) => sum + s.displayedFrameAgeMs, 0) / rows.length) : null;
+  const maxDelayMs = ages.at(-1)!;
+  const delayAtEndMs = endSample.displayedFrameAgeMs;
+  const trendCovered = trendSamples.length ? trendSamples.at(-1)!.atMs - trendSamples[0]!.atMs : 0;
+  return {
+    agedSamples: aged.length,
+    medianDelayMs: percentile(0.5), observedP95DelayMs: percentile(0.95), maxDelayMs,
+    delayAtEndMs, delayAtEndSampleLabel: endSample.label ?? "interval", delayAtEndSampleAtMs: endSample.atMs,
+    trendWindowSamples: trendSamples.length, trendWindowCoveredMs: trendCovered, trendMsPerMinute,
+    meanDelayLast60sMs: mean(aged.filter(s => s.atMs > windowEnd - 60_000 && s.atMs <= windowEnd)),
+    meanDelay120to180sBeforeEndMs: mean(aged.filter(s => s.atMs > windowEnd - 180_000 && s.atMs <= windowEnd - 120_000)),
+    passBar,
+    passes: maxDelayMs <= passBar.maxDelayMs && delayAtEndMs <= passBar.maxDelayMs
+      && trendMsPerMinute !== null && trendCovered >= passBar.trendWindowMs * 0.9 && trendMsPerMinute <= passBar.maxTrendMsPerMinute,
+  };
+};
+const writeReceipt = async (path: string, receipt: Record<string, unknown>) => {
+  try {
+    await writeFile(path, JSON.stringify(receipt, null, 2));
+  } catch (error) {
+    // A receipt too large to serialize must still leave the measurements behind.
+    const { finalJournal: _journal, journalSamples: _samples, viewerRequests: _requests, ...rest } = receipt;
+    await writeFile(path, JSON.stringify({ ...rest, receiptTrimmed: true, receiptWriteError: error instanceof Error ? error.message : String(error) }));
+  }
+};
+test("owner broadcasts through the local community service and the public feed link becomes a seekable replay", async ({ playwright }) => {
+  test.setTimeout(Number(process.env.PIRATE_LIVE_TEST_TIMEOUT_MS ?? 90_000));
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: { ...process.env, PIRATE_LIVE_OWNER_ADDRESS: publisher.address, PIRATE_LIVE_DEMO_PORT: "0", ...(process.env.PIRATE_LIVE_REAL_SWARM ? {} : { PIRATE_LIVE_SWARM_FIXTURE: "1" }) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  let journalTimer: ReturnType<typeof setInterval> | undefined, probeTimer: ReturnType<typeof setInterval> | undefined, viewerTimer: ReturnType<typeof setInterval> | undefined;
+  const serverErrors: string[] = [], artifact: Record<string, unknown> = {};
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    expect(pin).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, ...(physicalDevices ? [] : ["--use-fake-device-for-media-stream"]),
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const guest = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await host.newPage();
+    const viewer = await guest.newPage();
+    let broadcastId = "", endPublication: unknown;
+    const publicationSamples: Array<Record<string, unknown>> = [];
+    const samplePublication = async (label: string) => {
+      if (!broadcastId) return;
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}`).catch(() => null);
+      if (!response?.ok()) return;
+      const body = await response.json() as { broadcast: { publication?: Record<string, unknown> } };
+      publicationSamples.push({ label, atMs: Date.now(), publication: body.broadcast.publication });
+    };
+    type JournalEvent = {
+      sequence: number; path: string; kind: string; status: string; byteLength: number;
+      captureCompletedAtMs?: number; receivedAtMs: number; serviceReceivedAtMs?: number; confirmedAtMs?: number; nodeAcknowledgedAtMs?: number;
+      reference?: string; feedIndex?: string; payloadSha256?: string; ingestSha256?: string; playlist?: { highestContiguousMediaSegment: number; closing: boolean; segmentDurations?: Array<{ segment: number; durationSeconds: number }> };
+    };
+    type Journal = { gatewayUrl: string; feedOwner: string; feedTopic: string; events: JournalEvent[] };
+    const journalSamples: Array<Record<string, unknown>> = [];
+    const gatewayObservations: Array<Record<string, unknown>> = [];
+    const gatewayProbeAttempts: Array<Record<string, unknown>> = [];
+    const viewerSamples: Array<Record<string, unknown>> = [], stallIntervals: Array<Record<string, number>> = [];
+    Object.assign(artifact, { journalSamples, gatewayObservations, gatewayProbeAttempts, viewerSamples, stallIntervals });
+    const observedGatewayReferences = new Set<string>(), gatewayInFlight = new Set<string>();
+    const gatewayProbePromises: Promise<void>[] = [];
+    // The whole journal grows with the broadcast, so the sampler and the gateway probe share one
+    // request per second, and only a compact summary of each sample is kept in the receipt.
+    let journalFetch: { startedAtMs: number; settled: boolean; promise: Promise<Journal | null> } | null = null;
+    const journalFetchStats = { requests: 0, totalMs: 0, maxMs: 0, maxBytes: 0 };
+    Object.assign(artifact, { journalFetchStats });
+    const fetchJournal = async (maxAgeMs = 0): Promise<Journal | null> => {
+      if (!broadcastId) return null;
+      if (maxAgeMs > 0 && journalFetch && (!journalFetch.settled || Date.now() - journalFetch.startedAtMs <= maxAgeMs)) return journalFetch.promise;
+      const startedAtMs = Date.now();
+      const current = { startedAtMs, settled: false, promise: Promise.resolve<Journal | null>(null) };
+      current.promise = (async () => {
+        try {
+          const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`).catch(() => null);
+          const body = response?.ok() ? await response.body() : null;
+          const elapsedMs = Date.now() - startedAtMs;
+          journalFetchStats.requests++;
+          journalFetchStats.totalMs += elapsedMs;
+          journalFetchStats.maxMs = Math.max(journalFetchStats.maxMs, elapsedMs);
+          journalFetchStats.maxBytes = Math.max(journalFetchStats.maxBytes, body?.byteLength ?? 0);
+          latestJournal = body ? JSON.parse(body.toString("utf8")) as Journal : null;
+          return latestJournal;
+        } finally {
+          current.settled = true;
+        }
+      })();
+      journalFetch = current;
+      return current.promise;
+    };
+    const sampleJournal = async (label: string, maxAgeMs = 0) => {
+      const journal = await fetchJournal(maxAgeMs);
+      if (!journal) return;
+      const inventory = new Set(journal.events.filter(row => row.kind === "media" && row.path.startsWith("segment-") && ["pending", "uploading"].includes(row.status)).map(row => row.path)).size;
+      const statusCounts: Record<string, number> = {};
+      let confirmedMediaBytes = 0, highestConfirmedPlayableSegment = 0, lastNodeAcknowledgedAtMs = 0;
+      for (const row of journal.events) {
+        statusCounts[`${row.kind}:${row.status}`] = (statusCounts[`${row.kind}:${row.status}`] ?? 0) + 1;
+        if (row.kind === "media" && row.status === "confirmed") confirmedMediaBytes += row.byteLength;
+        if (row.kind === "playlist" && row.status === "confirmed")
+          highestConfirmedPlayableSegment = Math.max(highestConfirmedPlayableSegment, row.playlist?.highestContiguousMediaSegment ?? 0);
+        lastNodeAcknowledgedAtMs = Math.max(lastNodeAcknowledgedAtMs, row.nodeAcknowledgedAtMs ?? 0);
+      }
+      journalSamples.push({
+        label, atMs: Date.now(), pendingOrUploadingMediaSegments: inventory, events: journal.events.length,
+        statusCounts, confirmedMediaBytes, highestConfirmedPlayableSegment, lastNodeAcknowledgedAtMs: lastNodeAcknowledgedAtMs || null,
+      });
+    };
+    const probeGatewayReferences = async () => {
+      const journal = await fetchJournal(1_000);
+      if (!journal) return;
+      for (const row of journal.events) {
+        if (row.kind !== "media" || row.status !== "confirmed" || !row.reference) continue;
+        if (observedGatewayReferences.has(row.reference) || gatewayInFlight.has(row.reference)) continue;
+        gatewayInFlight.add(row.reference);
+        const reference = row.reference, path = row.path, firstProbeAtMs = Date.now();
+        gatewayProbePromises.push((async () => {
+          const attemptAtMs = Date.now();
+          try {
+            const response = await guest.request.get(`${journal.gatewayUrl.replace(/\/+$/, "")}/bzz/${reference}/`, { timeout: 5_000 });
+            gatewayProbeAttempts.push({ path, reference, attemptAtMs, completedAtMs: Date.now(), status: response.status(), ok: response.ok() });
+            if (!response.ok()) return;
+            const body = await response.body();
+            if (!observedGatewayReferences.has(reference)) {
+              observedGatewayReferences.add(reference);
+              gatewayObservations.push({
+                path, reference, firstProbeAtMs, firstSuccessfulAtMs: Date.now(), byteLength: body.byteLength,
+                sha256: createHash("sha256").update(body).digest("hex"),
+              });
+            }
+          } catch (error) {
+            gatewayProbeAttempts.push({
+              path, reference, attemptAtMs, completedAtMs: Date.now(),
+              error: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            gatewayInFlight.delete(reference);
+          }
+        })());
+      }
+    };
+    let latestJournal: Journal | null = null;
+    let playbackStarted = false, lastViewerTime = 0, openStallStart = 0;
+    const sampleViewer = async (label = "interval") => {
+      const state = await video.evaluate((node: HTMLVideoElement) => ({
+        currentTime: node.currentTime, paused: node.paused, readyState: node.readyState,
+        frames: node.getVideoPlaybackQuality().totalVideoFrames,
+      })).catch(() => null);
+      if (!state) return;
+      const atMs = Date.now();
+      const estimateDisplayedCaptureAtMs = () => {
+        if (!state.frames || !latestJournal) return undefined;
+        const mediaRow = (segment: number) => latestJournal!.events.find(row => row.path === `segment-${segment}.m4s` && row.captureCompletedAtMs);
+        const playlists = latestJournal.events.filter(row => row.kind === "playlist" && row.playlist?.segmentDurations?.length);
+        for (const playlist of [...playlists].reverse()) {
+          const durations = [...playlist.playlist!.segmentDurations!].sort((a, b) => a.segment - b.segment);
+          let mediaTime = 0;
+          for (const row of durations) {
+            const end = mediaTime + row.durationSeconds;
+            if (state.currentTime <= end || row === durations.at(-1)) {
+              const media = mediaRow(row.segment);
+              if (!media?.captureCompletedAtMs) break;
+              const offset = Math.max(0, Math.min(row.durationSeconds, state.currentTime - mediaTime));
+              return {
+                value: media.captureCompletedAtMs - row.durationSeconds * 1_000 + offset * 1_000,
+                method: "segment-completion-minus-playlist-extinf",
+              };
+            }
+            mediaTime = end;
+          }
+        }
+        const firstSegment = mediaRow(1);
+        return firstSegment?.captureCompletedAtMs === undefined ? undefined : {
+          value: firstSegment.captureCompletedAtMs - 2_000 + state.currentTime * 1_000,
+          method: "single-segment-target-duration-fallback",
+        };
+      };
+      const displayedCapture = estimateDisplayedCaptureAtMs();
+      const displayedCaptureAtMs = displayedCapture?.value;
+      if (state.currentTime > 0) playbackStarted = true;
+      if (playbackStarted) {
+        const advancing = state.currentTime > lastViewerTime + 0.02;
+        if (!advancing && !openStallStart) openStallStart = atMs;
+        if (advancing && openStallStart) {
+          stallIntervals.push({ startedAtMs: openStallStart, endedAtMs: atMs, durationMs: atMs - openStallStart });
+          openStallStart = 0;
+        }
+      }
+      lastViewerTime = state.currentTime;
+      viewerSamples.push({
+        label, atMs, playheadSeconds: state.currentTime, paused: state.paused, readyState: state.readyState, decodedFrames: state.frames,
+        ...(displayedCaptureAtMs === undefined ? {} : {
+          estimatedDisplayedFrameCaptureAtMs: Math.round(displayedCaptureAtMs),
+          displayedFrameAgeMs: Math.round(atMs - displayedCaptureAtMs),
+          displayedFrameCaptureTimeEstimation: displayedCapture!.method,
+        }),
+      });
+    };
+    page.setDefaultTimeout(12_000);
+    viewer.setDefaultTimeout(12_000);
+    const title = "Local community broadcast";
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    Object.assign(artifact, { challengeStatus: challenge.status(), ...sourceIdentity(), evidenceKind: realSwarm && !fixtureSwarm ? "public Swarm network" : "local Swarm API fixture", runConfiguration: { realSwarm, fixtureSwarm, wallClockLoop: realSwarm, endResponseTimeoutMs, passBar, fixtureUploadDelayMs, physicalDevices, requestedLiveSeconds: Number(process.env.PIRATE_LIVE_MIN_LIVE_SECONDS ?? 3), replayVerificationWindowMs, captureSource: physicalDevices ? "physical camera and microphone" : "Chromium synthetic camera and microphone", encoding: { container: "HLS/CMAF", videoCodec: "H.264", audioCodec: "Opus", videoBitrate: 1_100_000, audioBitrate: 96_000, targetDurationSeconds: 2 }, sampling: { viewerMs: 1_000, journalMs: 1_000, gatewayProbeMs: 500 } } });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    const preview = page.locator("[data-live-broadcast] video");
+    await expect.poll(() => preview.evaluate((node: HTMLVideoElement) =>
+      (node.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length ?? 0),
+      { message: "preview has active camera and microphone tracks" }).toBe(2);
+    const capture = await preview.evaluate((node: HTMLVideoElement) => {
+      const stream = node.srcObject as MediaStream;
+      const { width, height, frameRate } = stream.getVideoTracks()[0]!.getSettings();
+      const { sampleRate, channelCount } = stream.getAudioTracks()[0]!.getSettings();
+      return { width, height, frameRate, sampleRate, channelCount };
+    });
+    await page.getByLabel("Live title").fill(title);
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string } };
+    broadcastId = goLiveBody.broadcast.id;
+    journalTimer = setInterval(() => void sampleJournal("interval", 900), 1_000);
+    probeTimer = setInterval(() => void probeGatewayReferences(), 500);
+    await expect(page.locator("[data-live-broadcasting]")).toBeVisible();
+    const goLiveAtMs = Date.now();
+    await samplePublication("go-live");
+    await page.getByRole("button", { name: "Copy post link" }).click();
+    const postUrl = await page.evaluate(() => navigator.clipboard.readText());
+    expect(new URL(postUrl).origin).toBe(origin);
+    expect(new URL(postUrl).pathname).toMatch(/^\/posts\/[a-z0-9-]+\/$/);
+    Object.assign(artifact, {
+      origin, postUrl, capture, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
+      funding: "local fixture",
+      storage: realSwarm && !fixtureSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
+      swarm: realSwarm ? {
+        nodeUrl: process.env.LIVE_SWARM_NODE_URL,
+        gatewayUrl: process.env.LIVE_SWARM_GATEWAY_URL,
+        postageBatchId: process.env.LIVE_SWARM_POSTAGE_BATCH_ID,
+      } : undefined,
+      signIn: "signed SIWE fixture wallet",
+      transportSelection: "normal community owner runtime",
+    });
+    await viewer.goto(origin);
+    const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
+    // Since private admission the post reaches the feed only after the first playable playlist
+    // confirms, which took about 15 s on the public network in November.
+    await expect(card).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_FEED_CARD_TIMEOUT_MS ?? (realSwarm ? 90_000 : 5_000)) });
+    Object.assign(artifact, { goLiveToPublicCardMs: Date.now() - goLiveAtMs });
+    expect(new URL((await card.getAttribute("href"))!, origin).href).toBe(postUrl);
+    await card.click();
+    const viewerRequests: string[] = [];
+    viewer.on("request", req => { try { viewerRequests.push(new URL(req.url()).href); } catch { /* blob and data object URLs are not gateway media */ } });
+    const watch = viewer.locator("[data-live-watch]");
+    await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
+    await expect(viewer.getByRole("button", { name: "Sign in" })).toHaveCount(0);
+    const video = viewer.locator("video");
+    viewerTimer = setInterval(() => void sampleViewer(), 1_000);
+    const requestedLiveSeconds = Number(process.env.PIRATE_LIVE_MIN_LIVE_SECONDS ?? 3);
+    if (realSwarm) {
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: Number(process.env.PIRATE_LIVE_FIRST_PICTURE_TIMEOUT_MS ?? 30_000) },
+      ).toBeGreaterThan(0);
+      while (Date.now() - goLiveAtMs < requestedLiveSeconds * 1000) {
+        await page.waitForTimeout(5_000);
+        await samplePublication("live");
+      }
+    } else if (fixtureUploadDelayMs > 0) {
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: 25_000 },
+      ).toBeGreaterThan(0.5);
+      const advancedFrom = await video.evaluate(node => (node as HTMLVideoElement).currentTime);
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: 20_000 },
+      ).toBeGreaterThan(advancedFrom + 3);
+      Object.assign(artifact, { fixtureUploadDelayMs, playbackAdvancedFrom: advancedFrom });
+    } else {
+      await expect.poll(
+        () => video.evaluate(node => (node as HTMLVideoElement).currentTime),
+        { timeout: Number(process.env.PIRATE_LIVE_PLAYBACK_TIMEOUT_MS ?? 20_000) },
+      ).toBeGreaterThan(requestedLiveSeconds);
+    }
+    const timeBeforeEnd = await video.evaluate(node => (node as HTMLVideoElement).currentTime);
+    const liveMeasurements = await watch.evaluate(node => ({ ...((node as HTMLElement).dataset) }));
+    expect(broadcastId).toMatch(/^[a-f0-9-]{36}$/);
+    const ownerBroadcast = await host.request.get(origin + `/api/live/broadcast/${broadcastId}`);
+    expect(ownerBroadcast.ok()).toBe(true);
+    const livePublication = ((await ownerBroadcast.json()) as { broadcast: { publication?: Record<string, unknown> } }).broadcast.publication;
+    expect(livePublication).toMatchObject({ mode: "swarm", playback: "direct-gateway" });
+    if (fixtureUploadDelayMs > 0) {
+      expect(Number(livePublication!.confirmedPlaylistUpdates)).toBeGreaterThanOrEqual(2);
+      expect(Number(livePublication!.pendingFiles) + Number(livePublication!.activeUploads)).toBeGreaterThan(0);
+    }
+    publicationSamples.push({ label: "before-end", atMs: Date.now(), publication: livePublication });
+    Object.assign(artifact, { requestedLiveSeconds, timeBeforeEnd, liveMeasurements, livePublication, publicationSamples, viewerRequests, broadcastWallClockMs: Date.now() - goLiveAtMs });
+    const decoded = await video.evaluate((node: HTMLVideoElement) => ({
+      frames: node.getVideoPlaybackQuality().totalVideoFrames,
+      audioBytes: (node as HTMLVideoElement & { webkitAudioDecodedByteCount: number }).webkitAudioDecodedByteCount,
+    }));
+    expect(decoded.frames).toBeGreaterThan(0);
+    expect(decoded.audioBytes).toBeGreaterThan(0);
+    expect(viewerRequests.some(url => new URL(url).pathname.startsWith("/bzz/"))).toBe(true);
+    const playbackElement = await video.elementHandle();
+    if (viewerTimer) clearInterval(viewerTimer);
+    const endResponsePromise = page.waitForResponse(
+      response => response.url().includes("/end") && response.request().method() === "POST",
+      { timeout: endResponseTimeoutMs },
+    );
+    // The delay at End is part of the launch pass bar, so the last viewer sample is taken at the click.
+    await sampleViewer("end-click");
+    const endClickAtMs = Date.now();
+    Object.assign(artifact, { endClickAtMs, endResponseDeadlineAtMs: endClickAtMs + endResponseTimeoutMs, delaySummary: summarizeDelay(viewerSamples as ViewerSample[], endClickAtMs) });
+    await page.getByRole("button", { name: "End live", exact: true }).click();
+    void sampleJournal("end-click");
+    let endResponse;
+    try {
+      endResponse = await endResponsePromise;
+    } catch (error) {
+      Object.assign(artifact, {
+        incompleteFinalization: true,
+        endResponseError: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
+    const endBody = await endResponse.json() as { broadcast: { endedAtMs?: number; terminalWriteCompletedAtMs?: number; publication?: unknown } };
+    const endResponseAtMs = Date.now();
+    endPublication = endBody.broadcast.publication;
+    await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_END_TIMEOUT_MS ?? (fixtureUploadDelayMs > 0 ? 60_000 : 15_000)) });
+    expect(endPublication).toMatchObject({ mode: "swarm", failedFiles: 0 });
+    const encoderStoppedText = await page.locator("[data-live-ended]").getAttribute("data-capture-encoder-stopped-at-ms");
+    const encoderStoppedAtMs = encoderStoppedText ? Number(encoderStoppedText) : null;
+    Object.assign(artifact, { endPublication, endClickAtMs, endResponseAtMs, terminalWritePreWriteAtMs: endBody.broadcast.endedAtMs ?? null, terminalWriteCompletedAtMs: endBody.broadcast.terminalWriteCompletedAtMs ?? null });
+    await expect(watch).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: Number(process.env.PIRATE_LIVE_VIEWER_END_TIMEOUT_MS ?? 8_000) });
+    expect(await playbackElement!.evaluate(node => node === document.querySelector("video"))).toBe(true);
+    expect(viewer.url()).toBe(postUrl);
+    const feed = await (await guest.request.get(origin + "/api/feed")).json();
+    const post = feed.livePosts.find((row: { title: string }) => row.title === title);
+    expect(post).toMatchObject({ postUrl: new URL(postUrl).pathname, state: "ended" });
+    const playlist = await guest.request.get(origin + "/api/public/live/" + post.postId + "/live.m3u8");
+    const finalPlaylistText = await playlist.text();
+    const finalPlaylistHasEndlist = finalPlaylistText.includes("#EXT-X-ENDLIST");
+    if (journalTimer) clearInterval(journalTimer);
+    if (probeTimer) clearInterval(probeTimer);
+    if (viewerTimer) clearInterval(viewerTimer);
+    await sampleJournal("after-end");
+    await probeGatewayReferences();
+    await Promise.allSettled(gatewayProbePromises);
+    let gatewayProbeFailure: string | undefined;
+    try {
+      await expect.poll(async () => {
+        await probeGatewayReferences();
+        await Promise.allSettled(gatewayProbePromises);
+        const journal = await fetchJournal();
+        if (!journal) return -1;
+        return journal.events.filter(row =>
+          row.kind === "media" && row.reference && !observedGatewayReferences.has(row.reference)).length;
+      }, { timeout: Number(process.env.PIRATE_LIVE_GATEWAY_PROBE_TIMEOUT_MS ?? 10_000), intervals: [500] }).toBe(0);
+    } catch (error) {
+      gatewayProbeFailure = error instanceof Error ? error.message : String(error);
+    }
+    const verificationFailures: string[] = [];
+    if (gatewayProbeFailure) verificationFailures.push(`gateway probe incomplete: ${gatewayProbeFailure}`);
+    const finalJournal = await fetchJournal();
+    if (!finalJournal) verificationFailures.push("final publication journal unavailable");
+    const journalEvents = finalJournal?.events ?? [];
+    const mediaRows = journalEvents.filter(row => row.kind === "media" && row.reference);
+    const playlistReferences = [...finalPlaylistText.matchAll(/\/bzz\/([0-9a-f]{64})\//g)].map(match => match[1]);
+    const closingPlaylist = journalEvents.filter(row => row.kind === "playlist" && row.playlist?.closing).at(-1);
+    const independentPublicVerification: Record<string, unknown> = { feedObserved: false };
+    if (!closingPlaylist?.payloadSha256) {
+      verificationFailures.push("closing playlist payload intent unavailable");
+    } else if (finalJournal) {
+      const feedVerificationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
+      const feedAttempts: Array<Record<string, unknown>> = [];
+      const feedIndexValue = (value: unknown) => typeof value === "string" && /^[0-9a-f]+$/i.test(value) ? BigInt(`0x${value}`) : null;
+      const expectedIndexValue = feedIndexValue(closingPlaylist.feedIndex);
+      const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      for (;;) {
+        const feedFetchStartedAtMs = Date.now();
+        let feedResponse: Awaited<ReturnType<typeof guest.request.get>> | null = null;
+        let feedFetchError: string | null = null;
+        try {
+          feedResponse = await guest.request.get(
+            // No trailing slash: the public gateway answers 404 for `/feeds/{owner}/{topic}/` (2026-12-03 rerun).
+            `${finalJournal.gatewayUrl.replace(/\/+$/, "")}/feeds/${finalJournal.feedOwner}/${finalJournal.feedTopic}`,
+            { timeout: Math.min(10_000, Math.max(1, feedVerificationDeadlineAtMs - Date.now())) },
+          );
+        } catch (error) {
+          feedFetchError = error instanceof Error ? error.message : String(error);
+        }
+        const feedFetchCompletedAtMs = Date.now();
+        const attempt: Record<string, unknown> = {
+          feedFetchStartedAtMs,
+          feedFetchCompletedAtMs,
+          feedFetchElapsedFromEndClickMs: feedFetchCompletedAtMs - endClickAtMs,
+          feedStatus: feedResponse?.status() ?? null,
+          ...(feedFetchError ? { feedFetchError } : {}),
+        };
+        let retryable = false, terminal = false;
+        if (feedResponse?.ok()) {
+          const observedFeedIndex = feedResponse.headers()["swarm-feed-index"] ?? null;
+          const payload = await feedResponse.body();
+          const payloadSha256 = createHash("sha256").update(payload).digest("hex");
+          Object.assign(attempt, { observedFeedIndex, payloadSha256 });
+          const observedIndexValue = feedIndexValue(observedFeedIndex);
+          if (observedFeedIndex === closingPlaylist.feedIndex) {
+            if (payloadSha256 === closingPlaylist.payloadSha256) {
+              let resolved = payload, playlistReference: string | undefined,
+                playlistReferenceStatus: number | null = null, playlistReferenceError: string | null = null;
+              let decoded: { schema?: string; reference?: string } | null = null;
+              try {
+                decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
+              } catch {
+                decoded = null;
+              }
+              if (decoded?.schema === "pirate.live-playlist-reference/1" && decoded.reference) {
+                playlistReference = decoded.reference;
+                try {
+                  const playlistResponse = await guest.request.get(`${finalJournal.gatewayUrl.replace(/\/+$/, "")}/bzz/${playlistReference}/`, { timeout: Math.min(10_000, Math.max(1, feedVerificationDeadlineAtMs - Date.now())) });
+                  playlistReferenceStatus = playlistResponse.status();
+                  if (playlistResponse.ok()) resolved = await playlistResponse.body();
+                } catch (error) {
+                  playlistReferenceError = error instanceof Error ? error.message : String(error);
+                }
+              }
+              Object.assign(attempt, {
+                ...(playlistReference ? { playlistReference, playlistReferenceStatus } : {}),
+                ...(playlistReferenceError ? { playlistReferenceError } : {}),
+                resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
+              });
+              Object.assign(independentPublicVerification, {
+                feedObserved: true,
+                expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+                observedFeedIndex,
+                feedIndexMatches: true,
+                payloadSha256,
+                expectedPayloadSha256: closingPlaylist.payloadSha256,
+                payloadMatchesIntent: true,
+                ...(playlistReference ? { playlistReference, playlistReferenceStatus } : {}),
+                ...(playlistReferenceError ? { playlistReferenceError } : {}),
+                resolvedPlaylistMatchesServiceRead: new TextDecoder().decode(resolved) === finalPlaylistText,
+              });
+              retryable = !!(playlistReference && (playlistReferenceError || playlistReferenceStatus !== 200));
+            } else {
+              Object.assign(independentPublicVerification, {
+                feedObserved: true,
+                expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+                observedFeedIndex,
+                feedIndexMatches: true,
+                payloadSha256,
+                expectedPayloadSha256: closingPlaylist.payloadSha256,
+                payloadMatchesIntent: false,
+                hashConflictAtExpectedIndex: true,
+                resolvedPlaylistMatchesServiceRead: false,
+              });
+              terminal = true;
+            }
+          } else {
+            retryable = expectedIndexValue !== null && observedIndexValue !== null && observedIndexValue < expectedIndexValue;
+            if (!retryable) terminal = true;
+          }
+        } else {
+          retryable = true;
+        }
+        feedAttempts.push(attempt);
+        if (!retryable || terminal || Date.now() + 500 > feedVerificationDeadlineAtMs) break;
+        await sleep(Math.min(500, Math.max(1, feedVerificationDeadlineAtMs - Date.now())));
+      }
+      const firstAttempt = feedAttempts[0], lastAttempt = feedAttempts.at(-1);
+      Object.assign(independentPublicVerification, {
+        feedFetchStartedAtMs: firstAttempt?.feedFetchStartedAtMs ?? null,
+        feedFetchCompletedAtMs: lastAttempt?.feedFetchCompletedAtMs ?? null,
+        feedFetchElapsedFromEndClickMs: lastAttempt?.feedFetchCompletedAtMs ? Number(lastAttempt.feedFetchCompletedAtMs) - endClickAtMs : null,
+        replayVerificationWindowMs,
+        replayVerificationDeadlineAtMs: feedVerificationDeadlineAtMs,
+        feedObservedWithinReplayWindow: !!lastAttempt?.feedFetchCompletedAtMs && Number(lastAttempt.feedFetchCompletedAtMs) <= feedVerificationDeadlineAtMs,
+        feedStatus: lastAttempt?.feedStatus ?? null,
+        feedAttempts,
+        ...(lastAttempt?.feedFetchError ? { feedFetchError: lastAttempt.feedFetchError } : {}),
+        ...(independentPublicVerification.feedObserved ? {} : {
+          observedFeedIndex: lastAttempt?.observedFeedIndex ?? null,
+          expectedFeedIndex: closingPlaylist.feedIndex ?? null,
+          payloadSha256: lastAttempt?.payloadSha256 ?? null,
+        }),
+      });
+    }
+    if (!finalPlaylistHasEndlist) verificationFailures.push("service-read final playlist lacks ENDLIST");
+    if (!independentPublicVerification.feedObserved) verificationFailures.push(`public feed unobserved; last status ${String(independentPublicVerification.feedStatus ?? "none")}`);
+    if (independentPublicVerification.feedIndexMatches !== true)
+      verificationFailures.push(`public feed index mismatch: expected ${String(independentPublicVerification.expectedFeedIndex ?? "none")}, observed ${String(independentPublicVerification.observedFeedIndex ?? "none")}`);
+    if (independentPublicVerification.payloadMatchesIntent !== true)
+      verificationFailures.push(`public feed payload mismatch: expected ${String(independentPublicVerification.expectedPayloadSha256 ?? "none")}, observed ${String(independentPublicVerification.payloadSha256 ?? "none")}`);
+    if (independentPublicVerification.resolvedPlaylistMatchesServiceRead !== true)
+      verificationFailures.push("resolved public playlist does not match the service-read final playlist");
+    if (independentPublicVerification.feedObservedWithinReplayWindow !== true)
+      verificationFailures.push("public feed was not observed inside the declared replay verification window");
+
+    const rowForPath = (path: string) => mediaRows.filter(row => row.path === path).at(-1);
+    const segmentTotal = closingPlaylist?.playlist?.highestContiguousMediaSegment ?? 0;
+    const expectedOrderedReferences = ["init.m4s", ...Array.from({ length: segmentTotal }, (_, index) => `segment-${index + 1}.m4s`)]
+      .map(path => rowForPath(path)?.reference);
+    const attemptsForReference = (reference: string | undefined) => gatewayProbeAttempts.filter(attempt => attempt.reference === reference);
+    const unresolvedMediaReferences = mediaRows
+      .filter(row => row.reference && !observedGatewayReferences.has(row.reference))
+      .map(row => ({
+        path: row.path, reference: row.reference,
+        attemptCount: attemptsForReference(row.reference).length,
+        lastAttempt: attemptsForReference(row.reference).at(-1) ?? null,
+      }));
+    const mediaReceipts = mediaRows.map(row => {
+      const gateway = gatewayObservations.find(observation => observation.reference === row.reference) as Record<string, unknown> | undefined;
+      const attempts = attemptsForReference(row.reference);
+      return {
+        ...row,
+        gateway: gateway ? {
+          ...gateway,
+          attempts,
+          byteLengthMatchesIngest: gateway.byteLength === row.byteLength,
+          digestMatchesIngest: gateway.sha256 === row.ingestSha256,
+        } : { unobserved: true, attempts, lastAttempt: attempts.at(-1) ?? null },
+      };
+    });
+    const playlistOrderMatchesRecording = playlistReferences.length === expectedOrderedReferences.length &&
+      playlistReferences.every((reference, index) => reference === expectedOrderedReferences[index]);
+    const playlistOrderMismatches = expectedOrderedReferences.map((reference, index) => ({
+      position: index,
+      path: index === 0 ? "init.m4s" : `segment-${index}.m4s`,
+      expectedReference: reference ?? null,
+      observedReference: playlistReferences[index] ?? null,
+    })).filter(row => row.expectedReference !== row.observedReference);
+    if (playlistReferences.length > expectedOrderedReferences.length)
+      playlistOrderMismatches.push({ position: expectedOrderedReferences.length, path: "extra", expectedReference: null, observedReference: playlistReferences[expectedOrderedReferences.length] ?? null });
+    if (!playlistReferences.length) verificationFailures.push("final playlist contains no gateway media references");
+    if (!playlistOrderMatchesRecording)
+      verificationFailures.push(`final playlist order mismatch: ${JSON.stringify(playlistOrderMismatches)}`);
+    for (const row of mediaReceipts) {
+      const gateway = row.gateway as { unobserved?: boolean; byteLengthMatchesIngest?: boolean; digestMatchesIngest?: boolean };
+      if (gateway.unobserved) verificationFailures.push(`unresolved media reference ${row.path}:${row.reference}`);
+      else if (gateway.byteLengthMatchesIngest !== true) verificationFailures.push(`media byte length mismatch ${row.path}:${row.reference}`);
+      else if (gateway.digestMatchesIngest !== true) verificationFailures.push(`media ingest digest mismatch ${row.path}:${row.reference}`);
+    }
+    const lastMediaAcknowledgedAtMs = Math.max(0, ...mediaRows.map(row => row.nodeAcknowledgedAtMs ?? 0));
+    const receiptVerificationCompletedAtMs = Date.now();
+    Object.assign(artifact, {
+      journalSamples, finalJournal, mediaReceipts, unresolvedMediaReferences, playlistReferences, expectedOrderedReferences,
+      playlistOrderMatchesRecording, playlistOrderMismatches, independentPublicVerification, verificationFailures,
+      gatewayProbeAttempts, receiptVerificationCompletedAtMs, gatewayProbeFailure, encoderStoppedAtMs, lastMediaAcknowledgedAtMs,
+      drainFromEncoderStopMs: encoderStoppedAtMs ? lastMediaAcknowledgedAtMs - encoderStoppedAtMs : null,
+    });
+
+    const requests: string[] = [];
+    let replayOpenStartedAtMs: number | null = null, replayFirstFrameAtMs: number | null = null,
+      seek: { from: number; target: number; landed: number; duration: number } | null = null,
+      replayFailure: string | null = null;
+    if (!verificationFailures.length) {
+      try {
+        const later = await guest.newPage();
+        later.on("request", req => requests.push(new URL(req.url()).pathname));
+        replayOpenStartedAtMs = Date.now();
+        const replayObservationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
+        await later.goto(postUrl, { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) });
+        const replay = later.locator("video");
+        await expect.poll(
+          () => replay.evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames),
+          { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) },
+        ).toBeGreaterThan(0);
+        replayFirstFrameAtMs = Date.now();
+        if (replayFirstFrameAtMs > replayObservationDeadlineAtMs)
+          throw new Error(`verified replay first frame missed the replay deadline by ${replayFirstFrameAtMs - replayObservationDeadlineAtMs} ms`);
+        await expect.poll(() => replay.evaluate(node => {
+          const duration = (node as HTMLVideoElement).duration;
+          return Number.isFinite(duration) ? duration : 0;
+        }), { timeout: Number(process.env.PIRATE_LIVE_REPLAY_TIMEOUT_MS ?? 5_000) }).toBeGreaterThan(requestedLiveSeconds);
+        seek = await replay.evaluate(async (node: HTMLVideoElement) => {
+          node.pause();
+          const from = node.currentTime;
+          const target = from < node.duration / 2 ? node.duration * 0.7 : node.duration * 0.25;
+          const seeked = new Promise<void>(resolve => node.addEventListener("seeked", () => resolve(), { once: true }));
+          node.currentTime = target;
+          await seeked;
+          return { from, target, landed: node.currentTime, duration: node.duration };
+        });
+        expect(Math.abs(seek.from - seek.target)).toBeGreaterThan(1);
+        expect(seek.landed).toBeCloseTo(seek.target, 1);
+        await replay.evaluate((node: HTMLVideoElement) => node.play());
+        await expect.poll(() => replay.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeGreaterThan(seek!.landed + 0.25);
+        expect(requests).not.toContain("/api/feed");
+        expect(await guest.cookies()).toHaveLength(0);
+      } catch (error) {
+        replayFailure = error instanceof Error ? error.message : String(error);
+      }
+    } else {
+      replayFailure = "signed-out replay not opened because independent public verification already failed";
+    }
+    if (openStallStart) stallIntervals.push({ startedAtMs: openStallStart, endedAtMs: endClickAtMs, durationMs: endClickAtMs - openStallStart });
+    const ages = viewerSamples.map(sample => sample.displayedFrameAgeMs).filter((value): value is number => typeof value === "number").sort((a, b) => a - b);
+    const percentile = (portion: number) => ages.length ? ages[Math.min(ages.length - 1, Math.ceil(ages.length * portion) - 1)] : null;
+    const viewerSummary = {
+      samples: viewerSamples.length,
+      medianDisplayedFrameAgeMs: percentile(0.5),
+      observedP95DisplayedFrameAgeMs: percentile(0.95),
+      maxStallMs: stallIntervals.length ? Math.max(...stallIntervals.map(row => row.durationMs)) : 0,
+      playheadAtEndSeconds: timeBeforeEnd,
+      ...summarizeDelay(viewerSamples as ViewerSample[], endClickAtMs),
+    };
+    Object.assign(artifact, {
+      origin, postUrl, captureDevices: physicalDevices ? "physical" : "Chromium test devices",
+      funding: "local fixture",
+      storage: realSwarm && !fixtureSwarm ? "real Swarm node plus independent public API gateway" : "local D1/R2 publication journal plus explicit local Swarm API fixture",
+      swarm: realSwarm ? {
+        nodeUrl: process.env.LIVE_SWARM_NODE_URL,
+        gatewayUrl: process.env.LIVE_SWARM_GATEWAY_URL,
+        postageBatchId: process.env.LIVE_SWARM_POSTAGE_BATCH_ID,
+      } : undefined,
+      signIn: "signed SIWE fixture wallet",
+      capture, decoded, requestedLiveSeconds, broadcastWallClockMs: Date.now() - goLiveAtMs,
+      timeBeforeEnd, liveMeasurements, livePublication, publicationSamples, endPublication,
+      transportSelection: "normal community owner runtime", viewerRequests, seek,
+      viewerSamples, stallIntervals, viewerSummary, journalSamples, finalJournal, mediaReceipts, unresolvedMediaReferences,
+      playlistReferences, expectedOrderedReferences, playlistOrderMatchesRecording, playlistOrderMismatches,
+      independentPublicVerification, verificationFailures, replayFailure, gatewayObservations, gatewayProbeAttempts, receiptVerificationCompletedAtMs,
+      replayVerificationDeadlineAtMs: endClickAtMs + replayVerificationWindowMs,
+      replayOpenStartedAtMs, replayFirstFrameAtMs,
+      replayOpenToFirstFrameMs: replayOpenStartedAtMs !== null && replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - replayOpenStartedAtMs : null,
+      endClickToVerifiedReplayFirstFrameMs: replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - endClickAtMs : null,
+      replayFirstFrameWithinDeadline: replayFirstFrameAtMs !== null ? replayFirstFrameAtMs <= endClickAtMs + replayVerificationWindowMs : null,
+      encoderStoppedAtMs, lastMediaAcknowledgedAtMs, drainFromEncoderStopMs: encoderStoppedAtMs ? lastMediaAcknowledgedAtMs - encoderStoppedAtMs : null,
+      terminalWritePreWriteAtMs: endBody.broadcast.endedAtMs ?? null, terminalWriteCompletedAtMs: endBody.broadcast.terminalWriteCompletedAtMs ?? null,
+      terminalWriteToVerifiedReplayFirstFrameMs: endBody.broadcast.terminalWriteCompletedAtMs && replayFirstFrameAtMs !== null ? replayFirstFrameAtMs - endBody.broadcast.terminalWriteCompletedAtMs : null,
+      receiptOutcome: verificationFailures.length || (replayFailure && !verificationFailures.length) ? "failed" : "passed",
+      replayOpenedWithoutFeed: replayFirstFrameAtMs !== null, finalState: post.state, serverErrors,
+    });
+    await writeReceipt(test.info().outputPath("live-service-journey.json"), artifact);
+    artifactWritten = true;
+    await Promise.all([host.close(), guest.close()]);
+    const failures = [
+      ...(verificationFailures.length ? [`independent public verification failed: ${verificationFailures.join("; ")}`] : []),
+      ...(replayFailure && !verificationFailures.length ? [`verified replay failed: ${replayFailure}`] : []),
+    ];
+    if (failures.length) throw new Error(failures.join("\n"));
+  } finally {
+    if (journalTimer) clearInterval(journalTimer);
+    if (probeTimer) clearInterval(probeTimer);
+    if (viewerTimer) clearInterval(viewerTimer);
+    if (!artifactWritten && (Object.keys(artifact).length || serverErrors.length))
+      await writeReceipt(test.info().outputPath("live-service-journey.json"), { ...artifact, incomplete: true, delaySummary: summarizeDelay(artifact.viewerSamples as ViewerSample[] ?? []), serverErrors });
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});
+test("publisher lease recovery admits one watchable post while browsers stay idle", async ({ playwright }) => {
+  test.setTimeout(45_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "2500",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const guest = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await host.newPage();
+    const viewer = await guest.newPage();
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    const title = "Recovered publisher broadcast";
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill(title);
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    await viewer.goto(origin);
+
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(async () => {
+      const current = await journal();
+      const status = (path: string) => current?.events.filter(row => row.path === path).at(-1)?.status;
+      return status("init.m4s") === "uploading" && status("segment-1.m4s") === "uploading";
+    }, { timeout: 12_000 }).toBe(true);
+    const beforeRestart = await journal();
+    const restart = await host.request.post(origin + "/api/local-live-debug/restart-live-transport", {
+      data: { broadcastId, leaseMs: 1_800 },
+    });
+    expect(restart.ok()).toBe(true);
+    const restartedAtMs = Date.now();
+
+    const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
+    await expect(card).toHaveCount(1, { timeout: 18_000 });
+    await expect(card).toBeVisible({ timeout: 1_000 });
+    const cardVisibleAtMs = Date.now();
+    const visibleCardCount = await card.count();
+    expect(visibleCardCount).toBe(1);
+    const cardUrl = new URL((await card.getAttribute("href"))!, origin);
+    const expectedPostUrl = new URL(goLiveBody.broadcast.postPath, origin);
+    expect(cardUrl.href).toBe(expectedPostUrl.href);
+    await card.click();
+    const watch = viewer.locator("[data-live-watch]");
+    await expect(watch).toHaveAttribute("data-live-broadcast-state", "live");
+    const video = viewer.locator("video");
+    await expect.poll(
+      () => video.evaluate(node => (node as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames),
+      { timeout: 12_000 },
+    ).toBeGreaterThan(0);
+    const firstFrameAtMs = Date.now();
+    const afterRecovery = await journal();
+    const confirmedPlaylistCount = afterRecovery?.events.filter(row => row.kind === "playlist" && row.status === "confirmed").length ?? 0;
+    expect(confirmedPlaylistCount).toBeGreaterThan(0);
+    Object.assign(artifact, {
+      schema: "pirate.live-scheduler-restart-browser/1",
+      broadcastId,
+      postId: goLiveBody.broadcast.postId,
+      postUrl: cardUrl.href,
+      expectedPostUrl: expectedPostUrl.href,
+      beforeRestart,
+      afterRecovery,
+      restartedAtMs,
+      cardVisibleAtMs,
+      restartToVisibleCardMs: cardVisibleAtMs - restartedAtMs,
+      restartToFirstFrameMs: firstFrameAtMs - restartedAtMs,
+      visibleCardCount,
+      confirmedPlaylistCount,
+      fixtureUploadDelayMs: 2_500,
+      shortenedLeaseMs: 1_800,
+      serverErrors,
+    });
+    await writeFile(test.info().outputPath("live-scheduler-restart-browser.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    await Promise.all([host.close(), guest.close()]);
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-scheduler-restart-browser.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});
+test("host retries a lost service acknowledgement and still finishes replay", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const page = await host.newPage();
+    let droppedStatus = 0;
+    const mediaRequests: string[] = [], uiErrors: string[] = [];
+    page.on("pageerror", error => uiErrors.push(error.message));
+    await page.route("**/api/live/broadcast/*/file/*", async route => {
+      const name = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      mediaRequests.push(name);
+      if (name === "segment-2.m4s" && !droppedStatus) {
+        const response = await route.fetch();
+        droppedStatus = response.status();
+        await route.abort("connectionreset");
+        return;
+      }
+      await route.continue();
+    });
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill("Recovered host upload");
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(() => droppedStatus, { timeout: 15_000 }).toBe(201);
+    await expect.poll(async () => {
+      const current = await journal();
+      return current?.events.filter(row => row.path === "segment-3.m4s" && row.status === "confirmed").length ?? 0;
+    }, { timeout: 18_000 }).toBe(1);
+    const beforeEnd = await journal();
+    const segmentTwoRows = beforeEnd?.events.filter(row => row.path === "segment-2.m4s") ?? [];
+    expect(segmentTwoRows).toHaveLength(1);
+    expect(mediaRequests.filter(name => name === "segment-2.m4s").length).toBeGreaterThan(1);
+    const hostFailureMessages = await page.getByText("The live upload stopped. End the live and try again.", { exact: true }).count();
+    expect(hostFailureMessages).toBe(0);
+    const endPromise = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 20_000 });
+    await page.getByRole("button", { name: "End live", exact: true }).click();
+    const endResponse = await endPromise;
+    const endBody = await endResponse.json() as { broadcast?: { state?: string; publication?: { failedFiles?: number } } };
+    const afterEnd = await journal();
+    Object.assign(artifact, {
+      schema: "pirate.live-host-lost-response/1",
+      droppedStatus,
+      browserRequests: mediaRequests,
+      segmentTwoJournalRows: segmentTwoRows.length,
+      endStatus: endResponse.status(),
+      endState: endBody.broadcast?.state,
+      failedFiles: endBody.broadcast?.publication?.failedFiles,
+      beforeEnd: beforeEnd?.events.map(({ path, status }) => ({ path, status })),
+      afterEnd: afterEnd?.events.map(({ path, status }) => ({ path, status })),
+      hostFailureMessageVisible: hostFailureMessages > 0,
+      uiErrors,
+      serverErrors,
+    });
+    await writeFile(test.info().outputPath("live-host-lost-response.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    expect(endResponse.status()).toBe(200);
+    expect(endBody.broadcast?.state).toBe("ended");
+    expect(endBody.broadcast?.publication?.failedFiles).toBe(0);
+    expect(uiErrors).toEqual([]);
+    await host.close();
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-host-lost-response.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});
+
+test("a second End click after an outage re-uploads the closing playlist and finishes replay", async ({ playwright }) => {
+  test.setTimeout(60_000);
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const server = spawn(process.execPath, ["harness/live-demo.ts"], {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: {
+      ...process.env,
+      PIRATE_LIVE_OWNER_ADDRESS: publisher.address,
+      PIRATE_LIVE_DEMO_PORT: "0",
+      PIRATE_LIVE_SWARM_FIXTURE: "1",
+      PIRATE_LIVE_SWARM_FIXTURE_DELAY_MS: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let browser: Browser | undefined;
+  const serverErrors: string[] = [];
+  server.stderr?.on("data", chunk => {
+    serverErrors.push(String(chunk));
+    if (serverErrors.length > 80) serverErrors.splice(0, serverErrors.length - 80);
+  });
+  const artifact: Record<string, unknown> = { productCommit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim() };
+  let artifactWritten = false;
+  try {
+    let origin = "", pin = "";
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("local TLS public key pin: ")) pin = line.slice("local TLS public key pin: ".length);
+      if (line.startsWith("local live demo ready: ")) {
+        origin = new URL(line.slice("local live demo ready: ".length)).origin;
+        break;
+      }
+    }
+    expect(origin).toBeTruthy();
+    browser = await playwright.chromium.launch({ executablePath: process.env.PIRATE_LIVE_TEST_CHROME, args: [
+      "--use-fake-ui-for-media-stream", `--ignore-certificate-errors-spki-list=${pin}`, "--use-fake-device-for-media-stream",
+    ] });
+    const host = await browser.newContext({ ignoreHTTPSErrors: true });
+    await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
+    const page = await host.newPage();
+    let allowClosing = false;
+    const closingRequests: Array<{ digest: string; result: string }> = [];
+    const captureErrors: string[] = [];
+    page.on("pageerror", error => captureErrors.push(error.message));
+    await page.route("**/api/live/broadcast/*/file/live.m3u8", async route => {
+      const raw = route.request().postDataBuffer() ?? Buffer.alloc(0);
+      if (!raw.toString().includes("#EXT-X-ENDLIST")) return route.continue();
+      const entry = { digest: createHash("sha256").update(raw).digest("hex"), result: "forwarded" };
+      closingRequests.push(entry);
+      if (!allowClosing) {
+        entry.result = "temporarily-offline";
+        return route.abort("connectionreset");
+      }
+      return route.continue();
+    });
+    const challenge = await host.request.post(origin + "/api/auth/challenge", {
+      headers: { origin }, data: { address: publisher.address },
+    });
+    expect(challenge.ok()).toBe(true);
+    const { id, message } = await challenge.json();
+    const login = await host.request.post(origin + "/api/auth/verify", {
+      headers: { origin }, data: { id, signature: await publisher.signMessage({ message }) },
+    });
+    expect(login.ok()).toBe(true);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    await page.getByLabel("Live title").fill("Recovered end broadcast");
+    const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postId: string; postPath: string } };
+    const broadcastId = goLiveBody.broadcast.id;
+    const journal = async () => {
+      const response = await host.request.get(origin + `/api/live/broadcast/${broadcastId}/journal`);
+      return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
+    };
+    await expect.poll(async () => (await journal())?.events.filter(row => row.kind === "playlist" && row.status === "confirmed").length, { timeout: 20_000 }).toBeGreaterThan(0);
+    const clickEnd = async () => {
+      const pending = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 25_000 });
+      await page.getByRole("button", { name: "End live", exact: true }).click();
+      const response = await pending;
+      const body = await response.json() as { error?: string; broadcast?: { state?: string } };
+      return { status: response.status(), error: body.error, state: body.broadcast?.state };
+    };
+    const first = await clickEnd();
+    expect(first.status).toBe(503);
+    const requestsDuringOutage = closingRequests.length;
+    expect(requestsDuringOutage).toBeGreaterThan(0);
+    allowClosing = true;
+    const second = await clickEnd();
+    const closingRows = (await journal())?.events.filter(row => (row.playlist as { closing?: boolean } | undefined)?.closing) ?? [];
+    const publicResponse = await host.request.get(origin + "/api/public/live/" + goLiveBody.broadcast.postId);
+    const publicData = await publicResponse.json() as { broadcast?: { state?: string } };
+    Object.assign(artifact, {
+      schema: "pirate.live-retry-end-after-outage/1",
+      originalPostPath: goLiveBody.broadcast.postPath,
+      first,
+      second,
+      closingRequests,
+      requestsDuringOutage,
+      captureErrors,
+      publicState: publicData.broadcast?.state,
+      closingRows: closingRows.map(row => ({ status: row.status, sequence: row.sequence })),
+    });
+    await writeFile(test.info().outputPath("live-retry-end-after-outage.json"), JSON.stringify(artifact, null, 2));
+    artifactWritten = true;
+    expect(second.status).toBe(200);
+    expect(second.state).toBe("ended");
+    expect(publicData.broadcast?.state).toBe("ended");
+    expect(closingRows.length).toBe(1);
+    expect(closingRows[0]?.status).toBe("confirmed");
+    expect(new Set(closingRequests.map(row => row.digest)).size).toBe(1);
+    expect(closingRequests.length).toBeGreaterThan(requestsDuringOutage);
+    await host.close();
+  } finally {
+    if (!artifactWritten)
+      await writeFile(test.info().outputPath("live-retry-end-after-outage.json"), JSON.stringify({ ...artifact, incomplete: true, serverErrors }, null, 2));
+    await browser?.close();
+    server.kill("SIGTERM");
+  }
+});

@@ -1,3 +1,4 @@
+import type { PublicLivePostView } from "../../api-contract.ts";
 import type { JSX } from "@solidjs/web";
 import type { SongPlaybackGrant } from "../playback-access.ts";
 
@@ -7,6 +8,7 @@ export interface CommunityPost {
   readonly kind: "song" | "text" | "video";
   readonly title: string;
   readonly body: string;
+  readonly live?: PublicLivePostView;
   /** Opaque commitment for lookup/recovery only; never a display identity. */
   readonly technicalAuthorId?: string;
   readonly authorHandle?: string;

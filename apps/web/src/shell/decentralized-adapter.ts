@@ -43,13 +43,28 @@ function authorJoinResolver(
     };
   };
 }
+function projectLivePosts(feed: CommunityFeed): CommunityPost[] {
+  return (feed.livePosts ?? []).map((live): CommunityPost => ({
+    id: live.postId,
+    kind: "video",
+    title: live.title,
+    body: live.title,
+    live,
+    technicalAuthorId: live.authorId,
+    authorHandle: "Community live",
+    publishedAt: new Date(live.startedAtMs).toISOString(),
+    readPlayback: async () => {
+      throw new Error("Live posts open their watch page");
+    },
+  }));
+}
 /** Preserve server ordering. No rating, time, engagement or profile is inferred. */
 export function projectSongPosts(
   feed: CommunityFeed,
   authors?: ShellPostAuthors,
 ): CommunityPost[] {
   const joinOf = authorJoinResolver(feed, authors);
-  return feed.posts.map((song): CommunityPost => {
+  const songPosts = feed.posts.map((song): CommunityPost => {
     const join = joinOf(song.manifest.authorId);
     return {
       id: song.manifest.postId,
@@ -64,6 +79,7 @@ export function projectSongPosts(
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
+  return [...projectLivePosts(feed), ...songPosts];
 }
 
 /** Instance-scoped stable projector for one mounted shell. Referential
@@ -83,7 +99,7 @@ export function createPostProjector(): (
   >();
   return (feed, authors) => {
     const joinOf = authorJoinResolver(feed, authors);
-    return feed.posts.map((song): CommunityPost => {
+    const songPosts = feed.posts.map((song): CommunityPost => {
       const join = joinOf(song.manifest.authorId);
       const cached = projections.get(song);
       if (cached) {
@@ -118,6 +134,7 @@ export function createPostProjector(): (
       projections.set(song, { post, last: join, setJoin });
       return post;
     });
+    return [...projectLivePosts(feed), ...songPosts];
   };
 }
 

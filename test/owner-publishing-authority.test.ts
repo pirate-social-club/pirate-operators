@@ -1417,7 +1417,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
   const names = (await chain(COMMUNITY)).map((path) => path.split("/").at(-1)!);
   assert.deepEqual(
     names.map((name) => Number(name.slice(0, 4))),
-    Array.from({ length: 24 }, (_, index) => index + 1),
+    Array.from({ length: 27 }, (_, index) => index + 1),
   );
   const profiles = [
     { rewards: false, ownerPublishing: false, v4: false },
@@ -1439,6 +1439,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       media: true,
       dance: true,
     },
+    { rewards: false, ownerPublishing: false, v4: false, liveSwarm: true },
   ];
   for (const selected of profiles) {
     const runtime = new Miniflare({
@@ -1492,6 +1493,10 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
           table,
         );
       assert.equal(present.has("community_profiles"), true);
+      assert.equal(
+        present.has("live_swarm_publications"),
+        "liveSwarm" in selected && selected.liveSwarm === true,
+      );
       for (const table of [
         "publication_v1_heads",
         "publication_v1_commands",

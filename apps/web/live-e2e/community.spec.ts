@@ -1,8 +1,9 @@
 // Explicit HTTP/browser fixtures against the actual built default App.
 // Actual SDK/Penpal cases below retain the real pinned transport unchanged.
 // No cryptography/D1/provider/device/publication/release acceptance is claimed.
-import { test, expect, type Page } from "@playwright/test";
-import { readFile } from "node:fs/promises";
+import { test, expect } from "@playwright/test";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { serveStudy } from "./study-fixture.ts";
 import {
   origin,
@@ -11,6 +12,7 @@ import {
   catalogAudioPath,
   catalogPostId,
   serveCommunity as serve,
+  createLiveFixtureStore,
 } from "./community-fixture.ts";
 import {
   chooseRelease,
@@ -33,6 +35,219 @@ test("Web2 owner can open the composer with membership disabled and no join or n
   expect(state.events.filter(event => event.path === "/api/community/join" || event.path.startsWith("/api/member-name"))).toEqual([]);
   await page.screenshot({path: test.info().outputPath("web2-owner-composer.png"), fullPage: true});
   await test.info().attach("membership-disabled-requests", {body: JSON.stringify(state.events, null, 2), contentType: "application/json"});
+});
+
+test("phone Live uses the full composer viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 16;
+      canvas.height = 16;
+      canvas.getContext("2d")?.fillRect(0, 0, 16, 16);
+      return canvas.captureStream(1);
+    };
+  });
+  await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    joined: false,
+  });
+  await page.goto(origin + "/#/join");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  const composer = page.getByRole("main", { name: "Create a post", exact: true });
+  await expect(composer).toBeVisible();
+  expect(await composer.boundingBox()).toMatchObject({ x: 16, width: 358 });
+  await page.getByRole("button", { name: "Live", exact: true }).click();
+  const live = page.locator("[data-live-broadcast]");
+  await expect(live).toBeVisible();
+  expect(await live.boundingBox()).toMatchObject({
+    x: 0,
+    y: 0,
+    width: 390,
+    height: 844,
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(844);
+  await page.screenshot({
+    path: test.info().outputPath("live-mobile-full-viewport.png"),
+    fullPage: true,
+  });
+});
+
+test("a publisher who is not the designated host sees no Live", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await serve(page, true, false, true, "strict-origin", { membership: false, liveHost: false });
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Live", exact: true })).toHaveCount(0);
+});
+
+test("a designated host who is not the publisher gets a Live-only post form with no payment step", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 16;
+      canvas.height = 16;
+      canvas.getContext("2d")?.fillRect(0, 0, 16, 16);
+      return canvas.captureStream(1);
+    };
+  });
+  await serve(page, true, false, false, "strict-origin", { membership: false, liveHost: true });
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator("[data-live-broadcast]")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeDisabled();
+  await page.getByLabel("Live title").fill("Host only live");
+  await expect(page.getByRole("button", { name: "Go live", exact: true })).toBeEnabled();
+  await expect(page.getByText(/payment|xBZZ/i)).toHaveCount(0);
+});
+
+test("owner broadcasts, signed-out viewer watches live, and the same post becomes the replay", async ({ page, browser }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const liveStore = createLiveFixtureStore();
+  await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    joined: false,
+    liveStore,
+  });
+  await page.goto(origin + "/#/join");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await page.getByRole("button", { name: "Live", exact: true }).click();
+  const host = page.locator("[data-live-broadcast]");
+  await expect(host).toBeVisible();
+  await page.getByLabel("Live title").fill("Browser integration live");
+  await page.getByRole("button", { name: "Go live", exact: true }).click();
+  await expect(page.locator("[data-live-broadcasting]")).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => {
+    const broadcast = [...liveStore.broadcasts.values()][0];
+    return broadcast ? [...broadcast.files.keys()] : [];
+  }, { timeout: 15_000 }).toEqual(expect.arrayContaining([
+    "master.m3u8",
+    "live.m3u8",
+    "init.m4s",
+    "segment-1.m4s",
+  ]));
+  const broadcast = [...liveStore.broadcasts.values()][0]!;
+  const postUrl = `${origin}/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`;
+
+  const viewerContext = await browser.newContext();
+  const viewer = await viewerContext.newPage();
+  const liveMediaResponses: Array<{ path: string; status: number; atMs: number }> = [];
+  viewer.on("response", response => {
+    const url = new URL(response.url());
+    if (url.pathname.startsWith("/api/public/live/"))
+      liveMediaResponses.push({ path: url.pathname, status: response.status(), atMs: Date.now() });
+  });
+  await serve(viewer, false, false, false, "strict-origin", {
+    membership: false,
+    liveStore,
+  });
+  await viewer.goto(postUrl);
+  await expect(viewer.locator("[data-live-watch]")).toBeVisible();
+  const playbackDiagnostics = async () => ({
+    measurements: await viewer.evaluate(() =>
+      (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
+    ).catch((error: unknown) => ({ evaluationError: error instanceof Error ? error.message : String(error) })),
+    video: await viewer.locator("video").evaluate((node: HTMLVideoElement) => ({
+      readyState: node.readyState,
+      networkState: node.networkState,
+      paused: node.paused,
+      ended: node.ended,
+      currentTime: node.currentTime,
+      duration: node.duration,
+      autoplay: node.autoplay,
+      muted: node.muted,
+      videoWidth: node.videoWidth,
+      videoHeight: node.videoHeight,
+      decodedFrames: node.getVideoPlaybackQuality().totalVideoFrames,
+      droppedFrames: node.getVideoPlaybackQuality().droppedVideoFrames,
+      error: node.error ? { code: node.error.code, message: node.error.message } : null,
+      buffered: Array.from({ length: node.buffered.length }, (_, index) => ({
+        start: node.buffered.start(index), end: node.buffered.end(index),
+      })),
+    })).catch((error: unknown) => ({ evaluationError: error instanceof Error ? error.message : String(error) })),
+    liveMediaResponses,
+    fixtureFiles: [...broadcast.files.entries()].map(([path, body]) => ({
+      path,
+      byteLength: body.byteLength,
+      sha256: createHash("sha256").update(body).digest("hex"),
+      ...(path.endsWith(".m3u8") ? { text: body.toString("utf8") } : { firstBytesHex: body.subarray(0, 32).toString("hex") }),
+    })),
+  });
+  try {
+    await expect.poll(async () => viewer.evaluate(() =>
+      (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
+        .__pirateLiveMeasurements?.firstPictureMs
+    ), { timeout: 20_000 }).toBeGreaterThan(0);
+  } catch (error) {
+    const diagnostics = await playbackDiagnostics();
+    await writeFile(test.info().outputPath("live-first-picture-diagnostics.json"), JSON.stringify(diagnostics, null, 2));
+    await test.info().attach("live-first-picture-diagnostics", {
+      body: JSON.stringify(diagnostics, null, 2),
+      contentType: "application/json",
+    });
+    throw error;
+  }
+  await expect.poll(async () => viewer.evaluate(() =>
+    (window as unknown as { __pirateLiveMeasurements?: { cameraDelayMs?: number } })
+      .__pirateLiveMeasurements?.cameraDelayMs
+  ), { timeout: 10_000 }).toBeGreaterThan(0);
+  const liveMeasurement = await viewer.evaluate(() =>
+    (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
+  );
+  await expect(viewer.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "End live", exact: true }).click();
+  await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
+  expect(broadcast.state).toBe("ended");
+  const finalPlaylist = broadcast.files.get("live.m3u8")?.toString("utf8") ?? "";
+  expect(finalPlaylist).toContain("#EXT-X-ENDLIST");
+
+  await expect(viewer.locator("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 5_000 });
+  await viewer.reload();
+  await expect(viewer.locator("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended");
+  await expect.poll(async () => viewer.evaluate(() =>
+    (window as unknown as { __pirateLiveMeasurements?: { firstPictureMs?: number } })
+      .__pirateLiveMeasurements?.firstPictureMs
+  ), { timeout: 20_000 }).toBeGreaterThan(0);
+  const replayVideo = viewer.locator("video");
+  await replayVideo.evaluate((element: HTMLVideoElement) => element.pause());
+  const pausedAt = await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime);
+  await viewer.waitForTimeout(400);
+  expect(await replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(true);
+  expect(Math.abs(await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime) - pausedAt)).toBeLessThan(0.05);
+  const pausedSeekTarget = await replayVideo.evaluate((element: HTMLVideoElement) =>
+    Math.min(element.duration - 0.1, element.currentTime + Math.min(1, Math.max(0.25, element.duration / 3)))
+  );
+  await replayVideo.evaluate((element: HTMLVideoElement, target: number) => {
+    element.currentTime = target;
+  }, pausedSeekTarget);
+  await viewer.waitForTimeout(400);
+  expect(await replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(true);
+  expect(Math.abs(await replayVideo.evaluate((element: HTMLVideoElement) => element.currentTime) - pausedSeekTarget)).toBeLessThan(0.1);
+  await replayVideo.evaluate((element: HTMLVideoElement) => void element.play());
+  await expect.poll(async () => replayVideo.evaluate((element: HTMLVideoElement) => element.paused)).toBe(false);
+  const replayMeasurement = await viewer.evaluate(() =>
+    (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements
+  );
+  const receipt = {
+    postUrl,
+    playbackDiagnostics: await playbackDiagnostics(),
+    liveMeasurement,
+    replayMeasurement,
+    files: [...broadcast.files.entries()].map(([path, body]) => ({ path, bytes: body.byteLength })),
+    finalPlaylist,
+  };
+  const receiptPath = test.info().outputPath("live-broadcast-journey.json");
+  await writeFile(receiptPath, JSON.stringify(receipt, null, 2));
+  await test.info().attach("live-broadcast-journey", {
+    body: JSON.stringify(receipt, null, 2),
+    contentType: "application/json",
+  });
+  await viewer.screenshot({ path: test.info().outputPath("live-replay.png"), fullPage: true });
+  await viewerContext.close();
 });
 
 test("fresh anonymous browser loads the real client, offers sign-in and preserves the empty feed on reload", async ({
