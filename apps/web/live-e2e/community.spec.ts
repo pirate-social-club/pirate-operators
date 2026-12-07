@@ -889,6 +889,7 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
     .locator(".live-study-overlay")
     .getByRole("button", { name: "Sign in", exact: true })
     .click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   expect(state.counts.starts).toBe(1);
@@ -1043,6 +1044,7 @@ for (const policy of ["same-origin", "strict-origin"]) {
       .locator("..")
       .getByRole("button", { name: "Sign in", exact: true })
       .click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const body = page.frameLocator("iframe").locator("body");
     await expect(body).toHaveAttribute(
       "data-referrer",
@@ -1050,8 +1052,8 @@ for (const policy of ["same-origin", "strict-origin"]) {
     );
     if (policy === "strict-origin") {
       await expect(
-        page.locator('[data-sign-in-state="failed"]'),
-      ).toContainText("Couldn’t sign in. Try again.");
+        page.locator('[data-sign-in-state="choose"]'),
+      ).toBeVisible();
     } else {
       await expect(
         page.locator('[data-sign-in-state="waiting"]'),

@@ -181,6 +181,7 @@ export function CommunityAccountSettings(
           )}
         </Show>
 
+        <Show when={!props.profile || Boolean(owner())}>
         <div
           data-settings-list
           class="flex flex-col divide-y divide-border-soft border-t border-border-soft"
@@ -256,49 +257,51 @@ export function CommunityAccountSettings(
             )}
           </Show>
 
-          <nav
-            aria-label="Community documents"
-            class="flex flex-col divide-y divide-border-soft"
-          >
-            <a
-              class={settingsRowClass}
-              href="/terms"
-              target="_blank"
-              rel="noopener"
+          <Show when={!props.profile}>
+            <nav
+              aria-label="Community documents"
+              class="flex flex-col divide-y divide-border-soft"
             >
-              Terms
-            </a>
-            <a
-              class={settingsRowClass}
-              href="/privacy"
-              target="_blank"
-              rel="noopener"
-            >
-              Privacy
-            </a>
-            <Show when={props.learningPolicy}>
-              {(policy) => (
-                <>
-                  <a
-                    class={settingsRowClass}
-                    href={policy().termsUrl}
-                    target="_blank"
-                    rel="noopener"
-                  >
-                    Learning terms
-                  </a>
-                  <a
-                    class={settingsRowClass}
-                    href={policy().privacyUrl}
-                    target="_blank"
-                    rel="noopener"
-                  >
-                    Learning privacy
-                  </a>
-                </>
-              )}
-            </Show>
-          </nav>
+              <a
+                class={settingsRowClass}
+                href="/terms"
+                target="_blank"
+                rel="noopener"
+              >
+                Terms
+              </a>
+              <a
+                class={settingsRowClass}
+                href="/privacy"
+                target="_blank"
+                rel="noopener"
+              >
+                Privacy
+              </a>
+              <Show when={props.learningPolicy}>
+                {(policy) => (
+                  <>
+                    <a
+                      class={settingsRowClass}
+                      href={policy().termsUrl}
+                      target="_blank"
+                      rel="noopener"
+                    >
+                      Learning terms
+                    </a>
+                    <a
+                      class={settingsRowClass}
+                      href={policy().privacyUrl}
+                      target="_blank"
+                      rel="noopener"
+                    >
+                      Learning privacy
+                    </a>
+                  </>
+                )}
+              </Show>
+            </nav>
+          </Show>
 
           <Show when={owner()}>
             <button
@@ -321,6 +324,7 @@ export function CommunityAccountSettings(
             </button>
           </Show>
         </div>
+        </Show>
 
         <Show when={owner() && error()}>
           <Type role="alert" class="pt-3 text-destructive-text">

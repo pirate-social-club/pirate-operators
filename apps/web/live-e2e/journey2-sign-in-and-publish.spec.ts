@@ -449,8 +449,12 @@ for (const viewport of [
       const headingBefore = await page.locator("h1").first().boundingBox();
       expect(headingBefore).not.toBeNull();
 
-      // 2. Waiting state opens in kit Modal with zero layout shift and can be cancelled.
+      // 2. Choose sheet opens first (Paper 115-0), Continue enters waiting state with zero layout shift and can be cancelled.
       await signInButton.click();
+      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible({
+        timeout: 5000,
+      });
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
         timeout: 5000,
       });
@@ -482,6 +486,10 @@ for (const viewport of [
         .getByRole("button", { name: "Sign in", exact: true })
         .first()
         .click();
+      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible({
+        timeout: 5000,
+      });
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
         timeout: 5000,
       });
@@ -704,6 +712,8 @@ for (const viewport of [
         .getByRole("button", { name: "Sign in", exact: true })
         .first()
         .click();
+      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
 
       // First prompt verifies immediately, clears public-results, then opens second prompt.
       await secondSignSeen;

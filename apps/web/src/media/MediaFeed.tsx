@@ -15,10 +15,11 @@ import {
   IconMusicNote,
   IconShareNetwork,
   IconVideoCamera,
-  Spinner,
   createMediaQuery,
 } from "../design-system.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
+import { VerticalFeedSkeleton } from "./vertical-feed-skeleton.tsx";
+export { VerticalFeedSkeleton } from "./vertical-feed-skeleton.tsx";
 
 export interface MediaFeedActivityAction {
   readonly id: "study" | "karaoke" | "dance";
@@ -202,58 +203,60 @@ export function MediaFeedCard(props: {
 
   return (
     <article
-      class="relative flex h-[100dvh] w-full snap-start items-center justify-center bg-background md:h-screen md:gap-5"
+      class="relative flex h-[100dvh] w-full snap-start items-center justify-center bg-background md:h-screen"
       data-media-post={props.item.id}
     >
-      <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
-        <VideoPlayer
-          videoUrl={props.item.playbackUrl}
-          posterUrl={props.meta?.posterUrl}
-          isPlaying={playing()}
-          isMuted={props.context?.muted() ?? muted()}
-          priorityLoad={props.context?.active() ?? true}
-          onTogglePlay={() => {
-            const wasPlaying = playing();
-            props.context?.markUserInteracted();
-            setStarted(true);
-            setPaused(wasPlaying);
-          }}
-          onPlayFailed={() => setPaused(true)}
-        />
-        <div
-          aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 top-0 z-30 h-24 bg-gradient-to-b from-background/50 to-transparent md:hidden"
-        />
-        <div
-          aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
-        />
-        <MediaMore
-          isMuted={props.context?.muted() ?? muted()}
-          belowHeader={props.moreBelowHeader ?? false}
-          actions={moreActions()}
-          onToggleMute={() => {
-            props.context?.markUserInteracted();
-            const next = !(props.context?.muted() ?? muted());
-            setMuted(next);
-            props.context?.reportMuteToggle(next);
-          }}
-        />
-        {/* Post info bottom-left: clears 64px footer nav on mobile, bottom-4 inside 9:16 card on desktop */}
-        <div class="pointer-events-none absolute bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] left-0 right-0 z-40 py-6 pl-6 pr-20 md:bottom-4 md:left-6 md:right-20 md:p-0">
-          {infoOverlay()}
-        </div>
-        {/* Mobile: action rail at bottom-right clearing the 64px footer nav */}
-        <Show when={!desktop()}>
-          <div class="pointer-events-none absolute bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] right-4 z-40">
-            <div class="pointer-events-auto">{actionRail()}</div>
+      <div class="relative flex h-full w-full items-center justify-center md:h-[90vh] md:max-h-[800px] md:w-auto md:items-end md:gap-5">
+        <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
+          <VideoPlayer
+            videoUrl={props.item.playbackUrl}
+            posterUrl={props.meta?.posterUrl}
+            isPlaying={playing()}
+            isMuted={props.context?.muted() ?? muted()}
+            priorityLoad={props.context?.active() ?? true}
+            onTogglePlay={() => {
+              const wasPlaying = playing();
+              props.context?.markUserInteracted();
+              setStarted(true);
+              setPaused(wasPlaying);
+            }}
+            onPlayFailed={() => setPaused(true)}
+          />
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-0 top-0 z-30 h-24 bg-gradient-to-b from-background/50 to-transparent md:hidden"
+          />
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
+          />
+          <MediaMore
+            isMuted={props.context?.muted() ?? muted()}
+            belowHeader={props.moreBelowHeader ?? false}
+            actions={moreActions()}
+            onToggleMute={() => {
+              props.context?.markUserInteracted();
+              const next = !(props.context?.muted() ?? muted());
+              setMuted(next);
+              props.context?.reportMuteToggle(next);
+            }}
+          />
+          {/* Post info bottom-left: clears 64px footer nav on mobile, bottom-4 inside 9:16 card on desktop */}
+          <div class="pointer-events-none absolute bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] left-0 right-0 z-40 py-6 pl-6 pr-20 md:bottom-4 md:left-6 md:right-20 md:p-0">
+            {infoOverlay()}
           </div>
+          {/* Mobile: action rail at bottom-right clearing the 64px footer nav */}
+          <Show when={!desktop()}>
+            <div class="pointer-events-none absolute bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] right-4 z-40">
+              <div class="pointer-events-auto">{actionRail()}</div>
+            </div>
+          </Show>
+        </div>
+        {/* Desktop: action column aligned with the bottom-right of the centered 9:16 card (Paper 8YQ-0) */}
+        <Show when={desktop()}>
+          <div class="flex shrink-0 pb-4">{actionRail()}</div>
         </Show>
       </div>
-      {/* Desktop: action column beside the centered 9:16 card (Paper 8YQ-0) */}
-      <Show when={desktop()}>
-        <div class="flex shrink-0">{actionRail()}</div>
-      </Show>
     </article>
   );
 }
@@ -323,11 +326,7 @@ export function MediaFeed(props: {
       <h1 class="sr-only">For You</h1>
       <Show
         when={loaded() || error()}
-        fallback={
-          <div class="grid h-full place-items-center">
-            <Spinner label="Loading videos" />
-          </div>
-        }
+        fallback={<VerticalFeedSkeleton />}
       >
         <Show
           when={!error()}

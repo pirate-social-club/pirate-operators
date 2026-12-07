@@ -28,7 +28,7 @@ export function communityChrome(
     };
   }
   const path =
-    view === "home" || view === "publish"
+    view === "home" || view === "community" || view === "publish"
       ? `/c/${communityId || "current"}`
       : view === "song"
         ? "/posts/current"

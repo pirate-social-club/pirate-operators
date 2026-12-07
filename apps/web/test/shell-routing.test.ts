@@ -13,6 +13,7 @@ test("native fragment views preserve song permalinks and refuse unknown destinat
   for (const hash of ["", "#/"]) assert.equal(appView(hash), "home");
   assert.equal(appView("#song-0x123"), "song");
   for (const view of [
+    "community",
     "songs",
     "notifications",
     "account",

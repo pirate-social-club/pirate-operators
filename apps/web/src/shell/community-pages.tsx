@@ -14,6 +14,7 @@ import {
   buttonVariants,
 } from "../design-system.ts";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
+import { shareCommunityLink } from "./reference/community-more-menu.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
 import { YourSongsPage } from "./reference/your-songs-page.tsx";
@@ -195,9 +196,16 @@ export function CommunityPages(props: CommunityPagesProps) {
           <LazyTelegramGuestTrialRoute />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={props.view === "home" || props.view === "publish"}>
+      <Show
+        when={
+          props.view === "home" ||
+          props.view === "community" ||
+          props.view === "publish"
+        }
+      >
         <CommunityPageShell
           community={community()}
+          onBack={props.view === "community" ? goBack : undefined}
           feed={() =>
             props.feed
               ? { kind: "ready", posts: posts() }
@@ -316,11 +324,24 @@ export function CommunityPages(props: CommunityPagesProps) {
       <Show when={props.view === "song"}>
         <SongDetailScreen
           communityName={props.name}
+          communityHref="/#/community"
           post={cardPost()}
           language={post()?.manifest.language}
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
           activities={cardPost() ? detailActivities(cardPost()!.id) : []}
+          onShare={
+            cardPost()
+              ? () => {
+                  const song = cardPost()!;
+                  const url = new URL(
+                    `/#song-${song.id}`,
+                    location.origin,
+                  ).href;
+                  void shareCommunityLink(url, song.mediaTitle ?? song.title);
+                }
+              : undefined
+          }
           menuActions={
             cardPost()
               ? [
@@ -338,7 +359,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               : undefined
           }
           onBack={goBack}
-          onOpenCommunity={() => props.onNavigate("/#/")}
+          onOpenCommunity={() => props.onNavigate("/#/community")}
           onRetry={props.onRefresh}
           extraContent={
             <Show when={cardPost() && props.session && props.rewards && props.offers}>

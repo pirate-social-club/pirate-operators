@@ -1,6 +1,11 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { MediaFeed } from "./MediaFeed.tsx";
-import { mediaClient } from "./client.ts";
+import {
+  MediaFeed,
+  type MediaFeedActivityAction,
+  type MediaFeedCardMeta,
+} from "./MediaFeed.tsx";
+import { mediaClient, type MediaFeedItem } from "./client.ts";
+import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import {
   fetchCommunitySongIdentity,
   resolveDanceHomeSongPostId,
@@ -21,6 +26,9 @@ export function DanceHomeRoute(props: {
   csrf: () => string;
   onOpenSong: (href: string) => void;
   onBrowseSongs: () => void;
+  activitiesForPost?: (
+    postId: string,
+  ) => readonly MediaFeedActivityAction[];
   moreBelowHeader?: boolean;
   refreshKey?: number;
   transport?: typeof fetch;
@@ -125,11 +133,35 @@ export function DanceHomeRoute(props: {
     props.onBrowseSongs();
   };
 
+  const metaForItem = (item: MediaFeedItem): MediaFeedCardMeta => {
+    const state = identityState();
+    const activeIdentity =
+      props.communityId && state.communityId === props.communityId
+        ? state.value
+        : null;
+    const postId = resolveDanceHomeSongPostId(
+      item.songKey,
+      props.posts,
+      activeIdentity,
+    );
+    const shareHref = postId
+      ? new URL(`/#song-${postId}`, location.origin).href
+      : location.href;
+    const activities = postId ? props.activitiesForPost?.(postId) : undefined;
+    return {
+      onShareClick: () => {
+        void shareCommunityLink(shareHref, item.title);
+      },
+      ...(activities?.length ? { activities } : {}),
+    };
+  };
+
   return (
     <MediaFeed
       client={client()}
       onSong={handleSong}
       onBrowseSongs={handleBrowseSongs}
+      metaForItem={metaForItem}
       moreBelowHeader={props.moreBelowHeader ?? false}
       refreshKey={props.refreshKey}
     />

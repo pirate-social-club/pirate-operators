@@ -18,6 +18,7 @@ import {
   IconHeart,
   IconButton,
   IconMicrophoneStage,
+  IconShareNetwork,
   IconVideoCamera,
   Input,
   MobilePageHeader,
@@ -113,6 +114,7 @@ export interface SongDetailScreenProps {
   readonly voteCount?: number;
   readonly commentCount?: number;
   readonly giftCount?: number;
+  readonly onShare?: () => void;
   readonly earnActivities?: readonly SongEarnActivity[];
   readonly comments?: readonly PostComment[];
   readonly commentComposer?: PostCommentComposer;
@@ -267,7 +269,7 @@ function CommentComposerBar(props: {
 export function SongDetailScreen(props: SongDetailScreenProps) {
   const [earnOpen, setEarnOpen] = createSignal(false);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
-  const communityHref = () => props.communityHref ?? "/#/";
+  const communityHref = () => props.communityHref ?? "/#/community";
   const state = () =>
     props.loading
       ? "loading"
@@ -281,7 +283,8 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
     props.likeCount !== undefined ||
     props.voteCount !== undefined ||
     props.commentCount !== undefined ||
-    props.giftCount !== undefined;
+    props.giftCount !== undefined ||
+    Boolean(props.onShare);
   const hasFooterBar = () => Boolean(props.commentComposer);
   const hasDivider = () =>
     Boolean(props.comments?.length || props.commentComposer);
@@ -577,6 +580,21 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                               {props.giftCount}
                             </span>
                           </button>
+                        </Show>
+                        <Show when={props.onShare}>
+                          {(onShare) => (
+                            <button
+                              type="button"
+                              aria-label="Share song"
+                              class="flex h-11 shrink-0 cursor-pointer items-center gap-2 rounded-full border border-border-soft bg-background px-4 text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                              onClick={() => onShare()()}
+                            >
+                              <IconShareNetwork class="size-[22px] shrink-0" />
+                              <span class="text-base leading-6 font-medium">
+                                Share
+                              </span>
+                            </button>
+                          )}
                         </Show>
                       </div>
                     </Show>

@@ -274,18 +274,23 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
   });
 
   try {
-    // Cold load: Home feed must render BEFORE /api/capabilities resolves!
+    // Cold load: Home paints vertical-feed skeleton (no song-list flash) while /api/capabilities is pending.
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
-    await expect(
-      page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
-    ).toBeVisible();
-    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(0);
 
     // No redundant /api/feed call and no anonymous /api/profile/owner 401
     expect(srv.requests.filter((p) => p === "/api/feed")).toHaveLength(0);
     expect(srv.requests.filter((p) => p === "/api/profile/owner")).toHaveLength(
       0,
     );
+
+    // Release capabilities (publicVideo absent) -> song-only Home feed renders cleanly
+    releaseCaps();
+    await expect(
+      page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
 
     // No root Back arrow on single-community Home; For You tab active in footer; About tab shown
     await expect(
@@ -299,9 +304,6 @@ test("390px first-listen journey: decoupled boot, single player across Home -> D
     await expect(
       page.getByRole("button", { name: "About", exact: true }),
     ).toBeVisible();
-
-    // Release capabilities now
-    releaseCaps();
 
     // Play the song on Home
     await page
@@ -456,7 +458,7 @@ test("delayed signed-in boot never spins Post; capabilities outage keeps public 
 
   try {
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
-    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
 
     // While /api/capabilities is still pending, Post must NOT spin with "Opening…"
     await expect(page.getByText("Opening…", { exact: true })).toHaveCount(0);
@@ -464,6 +466,7 @@ test("delayed signed-in boot never spins Post; capabilities outage keeps public 
 
     // Once /api/capabilities resolves, Post appears enabled and ready (not spinning)
     releaseCaps();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
     const postButton = page.locator("[data-community-post-slot]");
     await expect(postButton).toBeVisible();
     await expect(postButton).toBeEnabled();
@@ -1403,13 +1406,13 @@ for (const viewport of [
         page.getByRole("button", { name: "Try again", exact: true }),
       ).toHaveCount(1);
 
-      // 2. Pending retry: clicking Try again clears the error card into a clean
-      // loading state while the retry request is held in flight.
+      // 2. Pending retry: clicking Try again clears the error card into the
+      // vertical-feed skeleton while the retry request is held in flight.
       await page
         .getByRole("button", { name: "Try again", exact: true })
         .click();
       await retrySeen;
-      await expect(page.getByText("Loading community posts…")).toBeVisible({
+      await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible({
         timeout: 5000,
       });
       await expect(

@@ -381,7 +381,7 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       ).toBeVisible();
       await expect(page.getByText("Unknown author")).toHaveCount(0);
 
-      // Wallet tab reaches the honest disabled/access state on a rewards-off host.
+      // Wallet tab reaches the designed Wallet anatomy in rewards-off state (unknown balance/rewards, gated actions).
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
       await expect(chips).toHaveCount(3);
       await footer.getByRole("button", { name: "Wallet", exact: true }).click();
@@ -389,10 +389,15 @@ test.describe("Dance Home preview cold-start song resolution", () => {
         .poll(() => page.evaluate(() => location.pathname))
         .toBe("/wallet");
       await expect(
-        page.getByRole("heading", {
-          name: "Wallet is not enabled on this community",
-        }),
+        page.locator('[data-wallet-portfolio-state="rewards-off"]'),
       ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Wallet", level: 1 }),
+      ).toBeVisible();
+      await expect(
+        page.locator('[data-wallet-balance="unknown"]'),
+      ).toHaveText("—");
+      await expect(page.getByRole("button", { name: "Claim" })).toBeDisabled();
     } finally {
       await server.close();
     }
@@ -483,21 +488,21 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       await expect(page.locator("[data-community-post]")).toHaveCount(1);
       await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
 
-      // 2. Capabilities stalled indefinitely -> bounded fallback renders usable song list, zero clips.
+      // 2. Capabilities held at 3.5s -> stays on vertical-feed skeleton with zero song-list interstitial, then renders clips cleanly.
       await page.unroute("**/api/capabilities");
       await page.route("**/api/capabilities", async (route) => {
         await stalledGate.promise;
         await route.continue();
       });
       await page.reload({ waitUntil: "domcontentloaded" });
-      await expect(
-        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
-      ).toBeVisible({ timeout: 5000 });
-      await expect(page.locator("[data-community-post]")).toHaveCount(1);
+      await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
+      await page.waitForTimeout(2500);
+      await expect(page.locator("[data-community-post]")).toHaveCount(0);
       await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
-      await expect(
-        page.getByRole("button", { name: "Play Harbor Signal", exact: true }),
-      ).toBeVisible();
+      stalledGate.resolve();
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(3, {
+        timeout: 5000,
+      });
     } finally {
       stalledGate.resolve();
       await server.close();
@@ -608,7 +613,7 @@ test.describe("Dance Home preview cold-start song resolution", () => {
     }
   });
 
-  test("delayed positive publicVideo:true at 3.5s transitions an untouched Home to the vertical feed", async ({
+  test("delayed positive publicVideo:true at 3.5s keeps Paper vertical-feed skeleton with zero song-list interstitial, then transitions to vertical feed", async ({
     page,
   }) => {
     const server = await startDanceHomeServer({});
@@ -619,13 +624,13 @@ test.describe("Dance Home preview cold-start song resolution", () => {
         await route.continue();
       });
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
-      // Past the 2s stall threshold, song-only fallback becomes usable while visitor does not interact.
-      await expect(
-        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
-      ).toBeVisible({ timeout: 5000 });
-      await page.waitForTimeout(1300);
+      await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
+      await page.waitForTimeout(3500);
+      await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
+      await expect(page.locator("[data-community-post]")).toHaveCount(0);
+      await expect(page.locator("main")).not.toContainText("Your songs");
 
-      // Delayed positive confirmation at ~3.5s reaches the vertical video feed on untouched Home.
+      // Delayed positive confirmation at ~3.5s transitions directly to the vertical video feed.
       capsGate.resolve();
       await expect(page.locator("[data-media-song-link]")).toHaveCount(3, {
         timeout: 5000,
@@ -636,7 +641,7 @@ test.describe("Dance Home preview cold-start song resolution", () => {
     }
   });
 
-  test("active playback on stalled fallback Home is preserved on late publicVideo:true, while explicit Your Songs -> For You re-entry opens video feed", async ({
+  test("navigating to Your Songs during delayed capabilities keeps Your Songs usable, and returning to For You opens confirmed video feed", async ({
     page,
   }) => {
     const server = await startDanceHomeServer({});
@@ -647,31 +652,9 @@ test.describe("Dance Home preview cold-start song resolution", () => {
         await route.continue();
       });
       await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
-      const playButton = page.getByRole("button", {
-        name: "Play Harbor Signal",
-        exact: true,
-      });
-      await expect(playButton).toBeVisible({ timeout: 5000 });
-      await playButton.click();
-      await expect
-        .poll(() =>
-          page
-            .locator("[data-song-player] audio")
-            .evaluate((audio: HTMLAudioElement) => !audio.paused),
-        )
-        .toBe(true);
+      await expect(page.locator("[data-home-feed-skeleton]")).toBeVisible();
 
-      // Late positive publicVideo:true must NOT yank away active playback on fallback Home.
-      capsGate.resolve();
-      await page.waitForTimeout(600);
-      await expect(page.locator("[data-media-song-link]")).toHaveCount(0);
-      expect(
-        await page
-          .locator("[data-song-player] audio")
-          .evaluate((audio: HTMLAudioElement) => !audio.paused),
-      ).toBe(true);
-
-      // Explicit re-entry (Your Songs -> For You) honors validated publicVideo:true and opens 3 Dance clips.
+      // Visitor can switch to Your Songs anytime via the footer nav while capabilities are still pending.
       const footer = page.getByRole("navigation", {
         name: "Primary navigation",
         exact: true,
@@ -680,6 +663,16 @@ test.describe("Dance Home preview cold-start song resolution", () => {
       await expect
         .poll(() => page.evaluate(() => location.hash))
         .toBe("#/songs");
+      await expect(
+        page.getByRole("heading", { name: "Your songs", exact: true }),
+      ).toBeVisible();
+
+      // Positive capabilities arrive while on Your Songs -> visitor stays on Your Songs undisturbed.
+      capsGate.resolve();
+      await page.waitForTimeout(400);
+      expect(await page.evaluate(() => location.hash)).toBe("#/songs");
+
+      // Returning to For You opens the confirmed 3 video clips.
       await footer.getByRole("button", { name: "For You", exact: true }).click();
       await expect
         .poll(() => page.evaluate(() => location.hash))

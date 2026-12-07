@@ -243,6 +243,7 @@ export const AnonymousSongOnlyLongTitle: Story = {
     commentCount: undefined,
     giftCount: undefined,
     earnActivities: undefined,
+    onShare: fn(),
     comments: undefined,
     commentComposer: undefined,
     activities: undefined,

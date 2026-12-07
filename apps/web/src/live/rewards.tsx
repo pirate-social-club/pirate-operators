@@ -3,6 +3,7 @@ import { createMemo, Show } from "solid-js";
 import { ErrorState, Type } from "../design-system.ts";
 import { dollars } from "./reward-wallet.ts";
 import { WalletHub } from "../wallet/established/wallet-hub.tsx";
+import { WalletPortfolioShell } from "../wallet/wallet-portfolio-shell.tsx";
 import { WalletReceiveSheet } from "../wallet/established/wallet-receive-sheet.tsx";
 import { WalletWinnings } from "../wallet/established/wallet-winnings.tsx";
 import {
@@ -72,11 +73,6 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
   return (
     <main data-learner-wallet>
       <Show when={!wallet.view()}>
-        <Type as="h1" variant="h1">
-          {location.pathname === "/verify/very"
-            ? "Claim your winnings"
-            : "Wallet"}
-        </Type>
         <Show
           when={
             wallet.busy() ||
@@ -84,36 +80,60 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             wallet.notice().startsWith("Account changed.")
           }
           fallback={
-            <ErrorState
-              title="Wallet unavailable"
-              description="Your wallets could not be loaded."
-              tone={wallet.authorityLost() ? "blocked" : "retryable"}
-              error
-              primaryAction={wallet.authorityLost()
-                ? {
-                    label: "Sign in again",
-                    href: "/wallet",
-                  }
-                : {
-                    label: "Try again",
-                    onClick: () => void wallet.run(wallet.refresh),
-                  }}
-            />
+            <div class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-6 md:px-0 md:pt-8">
+              <Type as="h1" variant="h2">
+                {location.pathname === "/verify/very"
+                  ? "Claim your winnings"
+                  : "Wallet"}
+              </Type>
+              <ErrorState
+                title="Wallet unavailable"
+                description="Your wallets could not be loaded."
+                tone={wallet.authorityLost() ? "blocked" : "retryable"}
+                error
+                primaryAction={
+                  wallet.authorityLost()
+                    ? {
+                        label: "Sign in again",
+                        href: "/wallet",
+                      }
+                    : {
+                        label: "Try again",
+                        onClick: () => void wallet.run(wallet.refresh),
+                      }
+                }
+              />
+            </div>
           }
         >
-          <Type role="status">Loading wallets…</Type>
+          <WalletPortfolioShell
+            state="loading"
+            title={
+              location.pathname === "/verify/very"
+                ? "Claim your winnings"
+                : "Wallet"
+            }
+          />
         </Show>
       </Show>
       <Show when={presentation()}>
         {(current) => (
-          <>
+          <div class="px-5 py-6 md:px-0 md:pt-8">
             <WalletHub
               variant="pilot"
               walletLabel={current().wallet.displayName}
               walletAddress={current().wallet.address}
               assetsUnavailable={wallet.busy()}
               totalBalanceUsd={current().balance}
-              rewardsSummary={current().rewards}
+              rewardsSummary={
+                current().summary.claimable === "0"
+                  ? {
+                      ...current().rewards,
+                      actionDisabled: true,
+                      onAction: () => {},
+                    }
+                  : current().rewards
+              }
               showChangeWalletAction={false}
               walletActionsPending={wallet.busy()}
               onRefresh={() => void wallet.run(wallet.refresh)}
@@ -137,25 +157,43 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                 ) : null
               }
             />
-            <WalletWinnings
-              data={claimData}
-              chainId={6343}
-              currentCredits={wallet.credits()}
-              drawings={wallet.view()?.drawings}
-              disabled={
-                wallet.busy() || !!wallet.intent() || !!wallet.promptCreditId()
-              }
-              resumeCreditId={
-                !wallet.intent() &&
-                !wallet.promptCreditId() &&
-                location.pathname === "/wallet"
-                  ? (wallet.creditFromUrl() ?? undefined)
-                  : undefined
-              }
-              onResumeConsumed={wallet.consumeResume}
-              navigate={verifyFromReturn}
-            />
-          </>
+            <section
+              aria-label="Activity"
+              class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-3 border-t border-border-soft pt-4"
+            >
+              <Type as="h2" variant="h3">
+                Activity
+              </Type>
+              <Show
+                when={
+                  wallet.credits().length > 0 ||
+                  (wallet.view()?.drawings?.length ?? 0) > 0
+                }
+                fallback={<Type variant="caption">No activity yet.</Type>}
+              >
+                <WalletWinnings
+                  data={claimData}
+                  chainId={6343}
+                  currentCredits={wallet.credits()}
+                  drawings={wallet.view()?.drawings}
+                  disabled={
+                    wallet.busy() ||
+                    !!wallet.intent() ||
+                    !!wallet.promptCreditId()
+                  }
+                  resumeCreditId={
+                    !wallet.intent() &&
+                    !wallet.promptCreditId() &&
+                    location.pathname === "/wallet"
+                      ? (wallet.creditFromUrl() ?? undefined)
+                      : undefined
+                  }
+                  onResumeConsumed={wallet.consumeResume}
+                  navigate={verifyFromReturn}
+                />
+              </Show>
+            </section>
+          </div>
         )}
       </Show>
       <Show

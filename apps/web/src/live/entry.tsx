@@ -14,8 +14,11 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { Button, ErrorState, Spinner, toast } from "../design-system.ts";
+import { Button, ErrorState, toast } from "../design-system.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import { VerticalFeedSkeleton } from "../media/vertical-feed-skeleton.tsx";
+import type { MediaFeedActivityAction } from "../media/MediaFeed.tsx";
+import { WalletPortfolioShell } from "../wallet/wallet-portfolio-shell.tsx";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
@@ -82,15 +85,62 @@ const LazyDanceHomeRoute = lazy(
   { export: "DanceHomeRoute" },
 );
 
+const MOSS_HANDSHAKE_TIMEOUT_MS = 12_000;
+let mossInitPromise: Promise<
+  (typeof import("@megaeth-labs/wallet-sdk"))["mega"]
+> | null = null;
+
+function mossFrames(): HTMLIFrameElement[] {
+  if (typeof document === "undefined") return [];
+  return Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe")).filter(
+    (frame) =>
+      frame.style.zIndex === "2147483647" ||
+      frame.src.includes("account.megaeth.com") ||
+      frame.src.includes("account-sandbox.megaeth.com"),
+  );
+}
+
+function ensureMossFrameInteractive() {
+  for (const frame of mossFrames()) {
+    frame.setAttribute("data-kb-top-layer", "");
+    frame.removeAttribute("inert");
+    frame.removeAttribute("aria-hidden");
+    frame.style.pointerEvents = "auto";
+  }
+}
+
+function hideMossFrame() {
+  for (const frame of mossFrames()) {
+    frame.style.display = "none";
+  }
+}
+
 async function moss() {
-  const { mega } = await import("@megaeth-labs/wallet-sdk");
-  await mega.initialise({
-    network: "testnet",
-    logging: "error",
-    debug: false,
-    handshakeTimeoutMs: 45000,
-  });
+  if (!mossInitPromise) {
+    mossInitPromise = (async () => {
+      const { mega } = await import("@megaeth-labs/wallet-sdk");
+      await mega.initialise({
+        network: "testnet",
+        logging: "error",
+        debug: false,
+        handshakeTimeoutMs: MOSS_HANDSHAKE_TIMEOUT_MS,
+      });
+      ensureMossFrameInteractive();
+      return mega;
+    })().catch((err) => {
+      mossInitPromise = null;
+      throw err;
+    });
+  }
+  const mega = await mossInitPromise;
+  ensureMossFrameInteractive();
   return mega;
+}
+
+function preloadMoss() {
+  void moss().catch(() => {
+    // Preload failure is surfaced cleanly when the user selects Continue.
+  });
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
@@ -126,8 +176,6 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
-    [capabilitiesStalled, setCapabilitiesStalled] = createSignal(false),
-    [homeFallbackEngaged, setHomeFallbackEngaged] = createSignal(false),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -181,6 +229,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const cancel = cancelSignInWait;
     cancelSignInWait = null;
     cancel?.();
+    hideMossFrame();
     setSignInSheet(null);
     setSignInError(null);
     if (settling()) {
@@ -597,7 +646,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }
     history.pushState(null, "", next);
     lastLocation = location.href;
-    void run(signIn);
+    openSignIn();
   }
   function navigateInApp(href: string) {
     const target = fragmentNavigationHref(href, new URL(location.href));
@@ -706,15 +755,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       )
     );
   }
-  const CAPABILITIES_STALL_MS = 2000;
-  let capabilitiesStallTimer: ReturnType<typeof setTimeout> | undefined;
-  function clearCapabilitiesStallTimer() {
-    if (capabilitiesStallTimer !== undefined) {
-      clearTimeout(capabilitiesStallTimer);
-      capabilitiesStallTimer = undefined;
-    }
-  }
-  onCleanup(clearCapabilitiesStallTimer);
+  const CAPABILITIES_TIMEOUT_MS = 12_000;
   function clearScopedState(options: {
     clearPublic: boolean;
     clearCapabilities: boolean;
@@ -730,11 +771,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     setRewardOffers(null);
     setHistoryGeneration((value) => value + 1);
     if (options.clearCapabilities) {
-      clearCapabilitiesStallTimer();
       setCapabilities(null);
       setCapabilitiesReady(false);
-      setCapabilitiesStalled(false);
-      setHomeFallbackEngaged(false);
     }
     if (options.clearPublic) {
       committedGen = 0;
@@ -751,10 +789,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     currentPosts: CommunityFeed | null = feed(),
   ) {
     if (gen !== bootGeneration || committedGen !== gen) return;
-    clearCapabilitiesStallTimer();
     setCapabilities(caps);
     setCapabilitiesReady(true);
-    setCapabilitiesStalled(false);
     if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
     membership.sync();
     if (!walletPage && currentPosts && sessionReady() && opening()) {
@@ -771,7 +807,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const request = ++capabilitiesRead;
     let resolved: CommunityCapabilities | null = null;
     try {
-      const caps = await get<CommunityCapabilities>("/api/capabilities");
+      const caps = await get<CommunityCapabilities>("/api/capabilities", {
+        timeoutMs: CAPABILITIES_TIMEOUT_MS,
+      });
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
         caps &&
@@ -789,10 +827,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     if (committedGen === gen) {
       commitCapabilities(gen, resolved);
     } else if (error()) {
-      clearCapabilitiesStallTimer();
       setCapabilities(null);
       setCapabilitiesReady(true);
-      setCapabilitiesStalled(false);
       offersRequest++;
       setRewardOffers(null);
       setOpening(false);
@@ -896,14 +932,6 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
     const gen = ++bootGeneration;
     stagedCapabilities = { gen, caps: null, ready: false };
-    clearCapabilitiesStallTimer();
-    setCapabilitiesStalled(false);
-    setHomeFallbackEngaged(false);
-    capabilitiesStallTimer = setTimeout(() => {
-      if (gen === bootGeneration && !capabilitiesReady()) {
-        setCapabilitiesStalled(true);
-      }
-    }, CAPABILITIES_STALL_MS);
     setBootPending(true);
     setPublicRefreshing(true);
     setError(false);
@@ -961,6 +989,58 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       setBusy(false);
     }
   }
+  class SignInProviderCancelled extends Error {
+    constructor() {
+      super("Sign-in window cancelled.");
+      this.name = "SignInProviderCancelled";
+    }
+  }
+  function classifySignInError(failure: unknown): {
+    readonly kind: "cancelled" | "blocked" | "failed";
+    readonly message: string;
+  } {
+    if (
+      failure instanceof SignInCancelledByUser ||
+      failure instanceof SignInProviderCancelled
+    ) {
+      return { kind: "cancelled", message: "" };
+    }
+    const name = failure instanceof Error ? failure.name : "";
+    const message = failure instanceof Error ? failure.message : String(failure ?? "");
+    if (
+      name === "AbortError" ||
+      name === "NotAllowedError" ||
+      /\bcancel(?:led|ed)?\b|\babort(?:ed)?\b|\bdismiss(?:ed)?\b|closed by user/i.test(
+        message,
+      )
+    ) {
+      return { kind: "cancelled", message: "" };
+    }
+    if (
+      name === "MegaInitError" ||
+      /popup|pop-up|blocked|did not respond|failed to establish a connection|window\.open/i.test(
+        message,
+      )
+    ) {
+      return {
+        kind: "blocked",
+        message:
+          "The sign-in window was blocked or couldn’t open. Allow pop-ups for this site, then select Continue to try again.",
+      };
+    }
+    return { kind: "failed", message: "Couldn’t sign in. Try again." };
+  }
+  function openSignIn() {
+    if (signInSheet() === "working" || signInSheet() === "waiting") return;
+    if (!boot() || capabilities()?.signIn !== true) {
+      setSignInError(null);
+      setSignInSheet("unavailable");
+      return;
+    }
+    setSignInError(null);
+    setSignInSheet("choose");
+    preloadMoss();
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
@@ -968,6 +1048,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     if (attempt !== signInAttempt) throw new SignInCancelledByUser();
     setSignInSheet("waiting");
     const account = await awaitWhileSignInActive(attempt, mega.connect());
+    if ((account as { status?: string } | null)?.status === "cancelled") {
+      throw new SignInProviderCancelled();
+    }
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
@@ -983,6 +1066,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       attempt,
       mega.signMessage(challenge.message),
     );
+    if (signed.status === "cancelled") {
+      throw new SignInProviderCancelled();
+    }
     if (signed.status !== "success" || !signed.signature)
       throw new Error("Couldn’t sign in. Try again.");
     if (attempt !== signInAttempt) throw new SignInCancelledByUser();
@@ -1019,7 +1105,14 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     } catch (failure) {
       if (failure instanceof SignInCancelledByUser || attempt !== signInAttempt)
         return;
-      setSignInError("Couldn’t sign in. Try again.");
+      hideMossFrame();
+      const classified = classifySignInError(failure);
+      if (classified.kind === "cancelled") {
+        setSignInError(null);
+        setSignInSheet("choose");
+        return;
+      }
+      setSignInError(classified.message);
       setSignInSheet("failed");
     } finally {
       if (attempt === signInAttempt) {
@@ -1225,7 +1318,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
         actionDisabled: busy() || settling(),
         onAction:
-          capabilities()?.signIn === true ? () => void run(signIn) : undefined,
+          capabilities()?.signIn === true ? () => openSignIn() : undefined,
       };
     }
     if (
@@ -1280,7 +1373,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           actionDisabled: busy() || settling(),
           onAction:
             capabilities()?.signIn === true
-              ? () => void run(signIn)
+              ? () => openSignIn()
               : undefined,
         };
       }
@@ -1505,9 +1598,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
   onCleanup(() => { joinIntent++; membership.dispose(); });
 
   const profileSignIn = async () => {
-    await run(signIn);
-    if (!session()) throw new Error("Sign in was not completed.");
-    await profileIntegration.controller()?.load();
+    openSignIn();
   };
   const profileLogout = async () => {
     const current = session();
@@ -1584,12 +1675,6 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     }
     return undefined;
   };
-  createEffect(
-    () => view(),
-    (next) => {
-      if (next !== "home") setHomeFallbackEngaged(false);
-    },
-  );
   const homeIdentityFailed = () => error() && !boot();
   const showVerticalHome = () =>
     !walletPage &&
@@ -1600,8 +1685,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       (!capabilitiesReady() || capabilities()?.publicVideo === true)) ||
       (view() === "home" &&
         capabilitiesReady() &&
-        capabilities()?.publicVideo === true &&
-        !homeFallbackEngaged()));
+        capabilities()?.publicVideo === true));
   const homeRoutePending = () =>
     !walletPage &&
     !practiceOpen() &&
@@ -1609,22 +1693,43 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     !showVerticalHome() &&
     ((view() === "dance-home" && !boot() && bootPending()) ||
       (view() === "home" &&
-        ((!boot() && bootPending() && !capabilitiesReady()) ||
-          (Boolean(boot()) && !capabilitiesReady() && !capabilitiesStalled()))));
-  const markHomeFallbackEngaged = (target?: EventTarget | null) => {
-    if (
-      view() === "home" &&
-      capabilitiesStalled() &&
-      !capabilitiesReady() &&
-      (!target ||
-        (target instanceof Element &&
-          Boolean(target.closest("button, a, audio, [data-song-player]"))))
-    ) {
-      setHomeFallbackEngaged(true);
+        ((!boot() && bootPending()) ||
+          (Boolean(boot()) && !capabilitiesReady()))));
+  const walletPending = () =>
+    !boot() || !sessionReady() || !capabilitiesReady() || settling();
+  const walletEnabled = () => capabilities()?.rewards === true;
+  const feedActivitiesForPost = (
+    postId: string,
+  ): readonly MediaFeedActivityAction[] => {
+    const list: MediaFeedActivityAction[] = [];
+    if (boot() && capabilities()?.study === true) {
+      list.push({
+        id: "study",
+        label: "Study",
+        onClick: () => navigateLearning(`/?study=${postId}`),
+      });
     }
+    if (
+      boot() &&
+      capabilities() !== null &&
+      capabilities()?.membership !== false
+    ) {
+      list.push({
+        id: "karaoke",
+        label: "Karaoke",
+        onClick: () => navigateLearning(`/?sing=${postId}`),
+      });
+    }
+    const dance = danceNavigation();
+    if (dance) {
+      list.push({
+        id: "dance",
+        label: "Dance",
+        onClick: () => dance.open(dance.postHref(postId)),
+      });
+    }
+    return list;
   };
-  const walletEnabled = () =>
-    !capabilitiesReady() || capabilities()?.rewards === true;
   return (
     <CommunityAppShell
       name={name()}
@@ -1633,8 +1738,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={view()}
       immersiveFeed={
-        showVerticalHome() &&
-        (!capabilitiesReady() || capabilities()?.publicVideo === true)
+        (showVerticalHome() &&
+          (!capabilitiesReady() || capabilities()?.publicVideo === true)) ||
+        homeRoutePending()
       }
       walletPage={walletPage}
       rewards={Boolean(boot() && capabilities()?.rewards === true)}
@@ -1646,8 +1752,8 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && canOpenComposer()}
-      onHomeSelect={() => setHomeFallbackEngaged(false)}
-      onSignIn={() => void run(signIn)}
+      onPrepareSignIn={preloadMoss}
+      onSignIn={openSignIn}
     >
       <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
         <DeferredFeatureBoundary
@@ -1686,7 +1792,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage && walletEnabled() && session() && !settling()}>
+      <Show
+        when={
+          walletPage &&
+          !walletPending() &&
+          walletEnabled() &&
+          session() &&
+          !settling()
+        }
+      >
         <DeferredFeatureBoundary
           feature={
             location.pathname === "/operator/rewards"
@@ -1695,9 +1809,20 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           }
           asMain
           loadingFallback={
-            <main class="live-main">
-              <p role="status">Loading wallet…</p>
-            </main>
+            location.pathname === "/operator/rewards" ? (
+              <main class="live-main">
+                <p role="status">Loading reward controls…</p>
+              </main>
+            ) : (
+              <WalletPortfolioShell
+                state="loading"
+                title={
+                  location.pathname === "/verify/very"
+                    ? "Claim your winnings"
+                    : "Wallet"
+                }
+              />
+            )
           }
           exitLabel={
             location.pathname === "/operator/rewards"
@@ -1725,47 +1850,45 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           </Show>
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage && !walletEnabled()}>
-        <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
-          <ErrorState
-            centered
-            headingLevel="h1"
-            tone="blocked"
-            title="Wallet is not enabled on this community"
-            description="Rewards and claims are turned off on this host right now."
-            primaryAction={{
-              label: "Go home",
-              href: "/#/",
-            }}
-          />
-        </main>
+      <Show when={walletPage && walletPending()}>
+        <WalletPortfolioShell
+          state="loading"
+          title={
+            location.pathname === "/verify/very"
+              ? "Claim your winnings"
+              : "Wallet"
+          }
+        />
       </Show>
-      <Show when={walletPage && walletEnabled() && (!session() || settling())}>
-        <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
-          <ErrorState
-            centered
-            headingLevel="h1"
-            tone="blocked"
-            title="Sign in to view your wallet"
-            description={
-              status() ||
-              "Sign in with your account to view balances, credits, and reward claims."
-            }
-            primaryAction={
-              boot() && capabilities()?.signIn === true
-                ? {
-                    label: "Sign in",
-                    onClick: () => void run(signIn),
-                    disabled: busy() || settling(),
-                  }
-                : undefined
-            }
-            secondaryAction={{
-              label: "Go home",
-              href: "/#/",
-            }}
-          />
-        </main>
+      <Show when={walletPage && !walletPending() && !walletEnabled()}>
+        <WalletPortfolioShell
+          state="rewards-off"
+          rewardsEnabled={false}
+          title={
+            location.pathname === "/verify/very"
+              ? "Claim your winnings"
+              : "Wallet"
+          }
+        />
+      </Show>
+      <Show
+        when={
+          walletPage && !walletPending() && walletEnabled() && !session()
+        }
+      >
+        <WalletPortfolioShell
+          state="signed-out"
+          rewardsEnabled
+          title={
+            location.pathname === "/verify/very"
+              ? "Claim your winnings"
+              : "Wallet"
+          }
+          canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+          signInBusy={busy() || settling()}
+          notice={status() || undefined}
+          onSignIn={openSignIn}
+        />
       </Show>
       <Show when={dancing().kind !== "none"}>
         <DeferredFeatureBoundary
@@ -1789,7 +1912,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
             }
             onOpenQueue={() => openDance({ kind: "queue" })}
             onBack={closeDance}
-            onSignIn={() => void run(signIn)}
+            onSignIn={openSignIn}
             onReview={(review) =>
               openDance({ kind: "review", reviewId: review.reviewId })
             }
@@ -1841,7 +1964,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               else savedKaraokeHistory.clear();
             }}
             onExit={closeStudy}
-            onConnect={() => void run(signIn)}
+            onConnect={openSignIn}
             onLessonOpened={(lessonId) => {
               const current = studying();
               if (!current) return;
@@ -1947,26 +2070,16 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               <Show
                 when={!homeRoutePending()}
                 fallback={
-                  <main class="flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-background px-6 text-center">
-                    <Spinner label="Loading…" />
-                    <a
-                      href="/#/songs"
-                      class="text-sm font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      Your songs
-                    </a>
+                  <main
+                    class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+                    aria-label="Videos for you"
+                  >
+                    <h1 class="sr-only">For You</h1>
+                    <VerticalFeedSkeleton />
                   </main>
                 }
               >
-                <div
-                  class="contents"
-                  ref={(el: HTMLDivElement) => {
-                    const onPlay = () => markHomeFallbackEngaged();
-                    el.addEventListener("play", onPlay, true);
-                    onCleanup(() => el.removeEventListener("play", onPlay, true));
-                  }}
-                  onClick={(event) => markHomeFallbackEngaged(event.target)}
-                >
+                <div class="contents">
         <MountedCommunityProfiles
           integration={profileIntegration}
           view={view()}
@@ -2043,7 +2156,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
               onBack={backToCommunity}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
-              onSignIn={() => void run(signIn)}
+              onSignIn={openSignIn}
               onSignOut={() =>
                 void run(async () => {
                   const current = session();
@@ -2189,6 +2302,15 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
           >
             <DeferredFeatureBoundary
               feature="For You feed"
+              loadingFallback={
+                <main
+                  class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+                  aria-label="Videos for you"
+                >
+                  <h1 class="sr-only">For You</h1>
+                  <VerticalFeedSkeleton />
+                </main>
+              }
               exitLabel="Your songs"
               onExit={() => navigateInApp("/#/songs")}
             >
@@ -2199,6 +2321,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
                 csrf={() => session()?.csrf ?? ""}
                 onOpenSong={(href) => navigateInApp(href)}
                 onBrowseSongs={() => navigateInApp("/#/songs")}
+                activitiesForPost={feedActivitiesForPost}
                 refreshKey={videoFeedVersion()}
                 moreBelowHeader={
                   !session() &&

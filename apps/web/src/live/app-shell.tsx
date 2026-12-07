@@ -48,6 +48,7 @@ export function CommunityAppShell(props: {
   accountSeed?: string;
   communities?: readonly NavigationCommunity[];
   onHomeSelect?: () => void;
+  onPrepareSignIn?: () => void;
   onSignIn: () => void;
   composing?: boolean;
   children: JSX.Element;
@@ -119,7 +120,7 @@ export function CommunityAppShell(props: {
             {
               communityId: props.communityId || "current",
               displayName: props.name,
-              href: "/#/",
+              href: "/#/community",
             },
           ]
         : [];
@@ -161,18 +162,22 @@ export function CommunityAppShell(props: {
       onNavigateCommunity={go}
       communityState={{ kind: "hidden" }}
       communities={knownCommunities()}
-      currentPath={props.view === "song" ? "/#/" : undefined}
+      currentPath={props.view === "community" ? "/#/community" : undefined}
       navigationScope={{
         kind: "community",
         community: {
           communityId: props.communityId,
           displayName: props.name,
-          href: "/#/",
+          href: "/#/community",
         },
       }}
       signInAction={
         !props.signedIn && props.ready && props.canSignIn
-          ? { onClick: props.onSignIn, prepare: () => {}, preload: () => {} }
+          ? {
+              onClick: props.onSignIn,
+              prepare: () => props.onPrepareSignIn?.(),
+              preload: () => props.onPrepareSignIn?.(),
+            }
           : undefined
       }
       accountControl={
@@ -265,10 +270,10 @@ export function CommunityAppShell(props: {
                   community: {
                     communityId: props.communityId,
                     displayName: props.name,
-                    href: "/#/",
+                    href: "/#/community",
                   },
                 }}
-                currentPath={props.view === "home" ? "/#/" : undefined}
+                currentPath={props.view === "community" ? "/#/community" : undefined}
                 onNavigate={go}
                 onRetry={() => {}}
               />

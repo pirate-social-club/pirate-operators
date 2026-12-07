@@ -51,6 +51,7 @@ export function SignInSheet(props: SignInSheetProps) {
   return (
     <Modal
       open={props.open}
+      modal={props.state !== "waiting"}
       forceMobile={props.forceMobile}
       onOpenChange={handleOpenChange}
     >
@@ -124,6 +125,31 @@ export function SignInSheet(props: SignInSheetProps) {
               >
                 Continue
               </Button>
+              <Type
+                as="p"
+                variant="caption"
+                class="text-center text-xs text-muted-foreground"
+              >
+                By continuing, you agree to the{" "}
+                <a
+                  class="underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href="/terms"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Terms
+                </a>{" "}
+                and{" "}
+                <a
+                  class="underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  href="/privacy"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Privacy Policy
+                </a>
+                .
+              </Type>
               <Show when={props.state === "failed"}>
                 <Type
                   as="p"

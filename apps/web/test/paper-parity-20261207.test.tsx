@@ -332,6 +332,32 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     expect(host.textContent).not.toContain("Telegram");
     expect(host.textContent).not.toContain("Recordings");
   });
+
+  test("omits Terms and Privacy from Profile surface while retaining them in Settings", async () => {
+    const host = mount(() => {
+      const integration = makeProfileIntegration();
+      return (
+        <CommunityAccountSettings
+          profile
+          integration={integration}
+          navigate={() => {}}
+          signIn={async () => {}}
+          logout={async () => {}}
+          canSignIn
+          canSignOut={false}
+          walletAvailable={false}
+        />
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Profile");
+    });
+
+    expect(host.querySelector('nav[aria-label="Community documents"]')).toBeNull();
+    expect(host.textContent).not.toContain("Terms");
+    expect(host.textContent).not.toContain("Privacy");
+  });
 });
 
 describe("Paper parity 2026-12-07: Shared status glyphs (ECM-0)", () => {

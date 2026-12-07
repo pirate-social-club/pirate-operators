@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { Show } from "solid-js";
-import { ErrorState } from "../design-system.ts";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import { WalletPortfolioShell } from "../wallet/wallet-portfolio-shell.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
   createCommunityShellStoryClient,
@@ -31,34 +31,17 @@ function ShellRouteFixture(props: CommunityShellStoryState) {
               </main>
             }
           >
-            <main class="mx-auto flex min-h-[70vh] w-full max-w-[640px] flex-col items-center justify-center px-5 py-12">
-              <Show
-                when={client.snapshot().rewards}
-                fallback={
-                  <ErrorState
-                    centered
-                    headingLevel="h1"
-                    tone="blocked"
-                    title="Wallet is not enabled on this community"
-                    description="Rewards and claims are turned off on this host right now."
-                    primaryAction={{ label: "Go home", href: "/#/" }}
-                  />
-                }
-              >
-                <ErrorState
-                  centered
-                  headingLevel="h1"
-                  tone="blocked"
-                  title="Sign in to view your wallet"
-                  description="Sign in with your account to view balances, credits, and reward claims."
-                  primaryAction={{
-                    label: "Sign in",
-                    onClick: () => void client.signIn(),
-                  }}
-                  secondaryAction={{ label: "Go home", href: "/#/" }}
-                />
-              </Show>
-            </main>
+            <Show
+              when={client.snapshot().rewards}
+              fallback={<WalletPortfolioShell state="rewards-off" />}
+            >
+              <WalletPortfolioShell
+                state="signed-out"
+                rewardsEnabled
+                canSignIn={client.snapshot().canSignIn}
+                onSignIn={() => void client.signIn()}
+              />
+            </Show>
           </Show>
         }
       >
