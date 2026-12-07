@@ -2589,6 +2589,19 @@ test(
     assert.equal(consentRefusal.status, 409);
 
     // 9. Complete a Study spoken answer on the published song.
+    // Sync the operator DO's deterministic clock to current wall time so
+    // verifyStudyAuthorization's strict 5s skew check never flakes on slow runners.
+    const operatorWorkerForClock = await rt.mf.getWorker("operator");
+    const advanceOperatorClock = async (nextSec: number) => {
+      clockSec = nextSec;
+      await operatorWorkerForClock.fetch("http://operator.local/__clock", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ now: nextSec }),
+      });
+    };
+    const syncOperatorClock = () =>
+      advanceOperatorClock(Math.max(clockSec, Math.floor(Date.now() / 1000)));
     const studyHeaders = {
       origin: ORIGIN,
       cookie: learner.cookie,
@@ -2607,6 +2620,7 @@ test(
     assert.equal(studySongRes.status, 200, await studySongRes.clone().text());
     const studySong = (await studySongRes.json()) as { song: unknown };
 
+    await syncOperatorClock();
     const startLessonRes = await rt.call("/api/study/lessons", {
       method: "POST",
       headers: { ...studyHeaders, "content-type": "application/json" },
@@ -2623,6 +2637,7 @@ test(
     const startedLesson = (await startLessonRes.json()) as StudyLesson;
     const studyLessonId = startedLesson.lessonId;
 
+    await syncOperatorClock();
     const openAttemptRes = await rt.call(
       `/api/study/lessons/${studyLessonId}/attempts`,
       {
@@ -2642,6 +2657,7 @@ test(
     };
     const fakeStudyAudio = new Uint8Array(40_000);
     fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
+    await syncOperatorClock();
     const studySubmitRes = await rt.call(
       `/api/study/lessons/${studyLessonId}/attempts/${openedStudyAttempt.attempt.attemptId}/audio`,
       {
@@ -2665,6 +2681,7 @@ test(
 
     // 10. Complete a Karaoke take with fake microphone PCM audio frames over the
     //     real operator WebSocket (no consent prompts, no per-line purchases).
+    await syncOperatorClock();
     const ticketRes = await rt.call("/api/karaoke/tickets", {
       method: "POST",
       headers: { ...studyHeaders, "content-type": "application/json" },
@@ -2707,15 +2724,6 @@ test(
       );
       await new Promise((r) => setTimeout(r, 2));
     }
-    const operatorWorkerForClock = await rt.mf.getWorker("operator");
-    const advanceOperatorClock = async (nextSec: number) => {
-      clockSec = nextSec;
-      await operatorWorkerForClock.fetch("http://operator.local/__clock", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ now: nextSec }),
-      });
-    };
     await advanceOperatorClock(
       attemptStart.body.startedAt + Math.ceil(lastLineEndMs / 1000),
     );
