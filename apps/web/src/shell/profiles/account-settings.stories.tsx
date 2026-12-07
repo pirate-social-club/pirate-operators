@@ -2,8 +2,8 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
 
-// The real CommunityAccountSettings over the same scripted ProfileClient as
-// the Profile stories.
+// Reused from origin/main (`f4605c0`): real CommunityAccountSettings over the
+// same scripted ProfileClient as the Profile stories.
 const meta = {
   title: "Shell/Screens/Account settings",
   tags: ["screen"],

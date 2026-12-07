@@ -1,6 +1,7 @@
-import { fragmentNavigationHref } from "./routing.ts";
-import { For, Show } from "solid-js";
+import { danceRoute, fragmentNavigationHref } from "./routing.ts";
+import { For, lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import {
@@ -8,33 +9,50 @@ import {
   Button,
   Card,
   CardContent,
-  IconArrowLeft,
   IconButton,
-  MobilePageHeader,
   Type,
   buttonVariants,
 } from "../design-system.ts";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
-import { CommunityPostCard } from "./reference/community-post-card.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
 import { YourSongsPage } from "./reference/your-songs-page.tsx";
+import { SongPlaybackProvider } from "./player/playback-context.tsx";
+import {
+  SongDetailScreen,
+  type SongDetailActivity,
+} from "./song-detail-screen.tsx";
+import { NotificationsPage } from "./notifications-page.tsx";
+import {
+  IconPerson,
+  handleInitial,
+  safeAccountHandle,
+} from "./reference/profile-avatar.tsx";
 import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
-import { TelegramGuestTrialRoute } from "../telegram/guest-trial-route.tsx";
+
+const LazyTelegramGuestTrialRoute = lazy(
+  () => import("../telegram/guest-trial-route.tsx"),
+  { export: "TelegramGuestTrialRoute" },
+);
 
 export interface CommunityPagesProps {
   view: AppView;
   hash: string;
   name: string;
+  description?: string;
   communityId: string;
   feed: CommunityFeed | null;
   session: CommunitySessionView | null;
+  accountHandle?: string | null;
+  accountAvatarSrc?: string | null;
   settling: boolean;
   busy: boolean;
   error: boolean;
+  feedErrorMessage?: string | null;
   study: boolean;
+  karaoke?: boolean;
   publisher: boolean;
   canSignIn: boolean;
   rewards: boolean;
@@ -44,6 +62,7 @@ export interface CommunityPagesProps {
   composer?: () => JSX.Element;
   pendingSongs?: () => JSX.Element;
   pendingSongCount?: number;
+  onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
   onRefresh: () => void;
@@ -71,6 +90,7 @@ export function CommunityPages(props: CommunityPagesProps) {
   const community = () => ({
     id: props.communityId,
     name: props.name,
+    description: props.description?.trim() || undefined,
     posts: posts(),
   });
   const post = () =>
@@ -115,12 +135,65 @@ export function CommunityPages(props: CommunityPagesProps) {
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
           study: props.study,
+          karaoke: props.karaoke !== false,
+          danceHref: props.integrations?.danceNavigation?.postHref,
         })
       : null;
+  const navigateFromSongs = (href: string) => {
+    if (
+      props.integrations?.danceNavigation &&
+      danceRoute(new URL(href, location.href)).kind === "dance"
+    ) {
+      props.integrations.danceNavigation.open(href);
+      return;
+    }
+    props.onLearningLink(href);
+  };
+  const goBack = () => (props.onBack ? props.onBack() : back());
+  const detailActivities = (songId: string): SongDetailActivity[] => [
+    ...(props.study
+      ? [
+          {
+            id: "study",
+            label: "Study",
+            href: `/?study=${songId}`,
+            onClick: props.onLearningLink,
+          },
+        ]
+      : []),
+    ...(props.karaoke !== false
+      ? [
+          {
+            id: "karaoke",
+            label: "Karaoke",
+            href: `/?sing=${songId}`,
+            onClick: props.onLearningLink,
+          },
+        ]
+      : []),
+    ...(props.integrations?.danceNavigation
+      ? [
+          {
+            id: "dance",
+            label: "Dance",
+            href: props.integrations.danceNavigation.postHref(songId),
+            onClick: props.integrations.danceNavigation.open,
+          },
+        ]
+      : []),
+  ];
   return (
-    <>
+    <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
       <Show when={props.view === "telegram"}>
-        <TelegramGuestTrialRoute />
+        <DeferredFeatureBoundary
+          feature="Telegram preview"
+          asMain
+          loadingLabel="Loading preview…"
+          exitLabel="Back to community"
+          onExit={() => props.onNavigate("/#/")}
+        >
+          <LazyTelegramGuestTrialRoute />
+        </DeferredFeatureBoundary>
       </Show>
       <Show when={props.view === "home" || props.view === "publish"}>
         <CommunityPageShell
@@ -130,8 +203,8 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? { kind: "ready", posts: posts() }
               : { kind: props.error ? "error" : "loading" }
           }
+          feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
-          onBack={back}
           onCreatePost={
             canPost() && (!membership() || membership()!.joined)
               ? () => props.onNavigate("/#/publish") : undefined
@@ -146,36 +219,55 @@ export function CommunityPages(props: CommunityPagesProps) {
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
-            <div class="hidden items-center gap-2 md:flex">
-              <Show
-                when={props.session}
-                fallback={
-                  <Show when={props.canSignIn}>
-                    <Button
-                      class="md:hidden"
-                      size="sm"
-                      variant="ghost"
-                      onClick={props.onSignIn}
-                    >
-                      Sign in
-                    </Button>
-                  </Show>
-                }
-              >
+            <Show
+              when={props.session}
+              fallback={
+                <Show when={props.canSignIn}>
+                  <Button
+                    class="h-10 rounded-full bg-background/75 px-4 text-sm font-semibold text-foreground backdrop-blur-sm hover:bg-background/90 md:hidden"
+                    size="sm"
+                    variant="ghost"
+                    onClick={props.onSignIn}
+                  >
+                    Sign in
+                  </Button>
+                </Show>
+              }
+            >
+              <div class="hidden items-center gap-2 md:flex">
                 <IconButton
                   aria-label="Open profile"
                   class="size-10 rounded-full bg-background/75 p-0 text-foreground backdrop-blur-sm"
                   onClick={() => props.onNavigate("/#/account")}
                   variant="ghost"
                 >
-                  <Avatar
-                    fallback="Profile"
-                    fallbackSeed={props.session?.mossAddress}
-                    size="sm"
-                  />
+                  <Show
+                    when={
+                      props.accountAvatarSrc ||
+                      handleInitial(props.accountHandle)
+                    }
+                    fallback={
+                      <Avatar
+                        fallback="Profile"
+                        fallbackIcon={
+                          <IconPerson class="size-5 text-secondary-foreground" />
+                        }
+                        size="sm"
+                      />
+                    }
+                  >
+                    <Avatar
+                      fallback={
+                        safeAccountHandle(props.accountHandle) ?? "Profile"
+                      }
+                      fallbackSeed={handleInitial(props.accountHandle)}
+                      src={props.accountAvatarSrc ?? undefined}
+                      size="sm"
+                    />
+                  </Show>
                 </IconButton>
-              </Show>
-            </div>
+              </div>
+            </Show>
           }
           composer={
             props.view === "publish" && props.session
@@ -200,7 +292,7 @@ export function CommunityPages(props: CommunityPagesProps) {
             <YourSongsPage
               songs={[]}
               state={props.error ? "unavailable" : "loading"}
-              navigate={props.onLearningLink}
+              navigate={navigateFromSongs}
               onRetry={props.onRefresh}
             />
           }
@@ -211,191 +303,83 @@ export function CommunityPages(props: CommunityPagesProps) {
               state={props.session ? collection().state : "signed-out"}
               trending={collection().remaining}
               trendingState="ready"
-              navigate={props.onLearningLink}
+              navigate={navigateFromSongs}
               onSignIn={props.onSignIn}
               onRetry={props.onRefresh}
             />
           )}
         </Show>
       </Show>
+      <Show when={props.view === "notifications"}>
+        <NotificationsPage />
+      </Show>
       <Show when={props.view === "song"}>
-        {/* Authored public-post route frame and song activity row from c7cb8783
-          public-post-route-view.tsx. The media/card is the same component as feed. */}
-        <main
-          class="mx-auto w-full min-w-0 max-w-[704px] px-5 pt-[calc(env(safe-area-inset-top)+4.5rem)] pb-12 md:px-8 md:pb-12 md:pt-6"
-          data-public-post-state={post() ? "content" : "unavailable"}
-        >
-          <MobilePageHeader
-            class="md:hidden"
-            density="compact"
-            onBackClick={back}
-            onTitleClick={() => props.onNavigate("/#/")}
-            title={props.name}
-            titleActionAriaLabel={`Open ${props.name}`}
-            titleAvatarFallback={props.name}
-          />
-          <div
-            class="hidden h-14 items-center gap-2 md:flex"
-            data-post-page-header
-          >
-            <IconButton
-              aria-label="Back"
-              class="size-10"
-              onClick={back}
-              variant="ghost"
-            >
-              <IconArrowLeft class="size-5" />
-            </IconButton>
-            <a
-              class="flex min-w-0 items-center gap-2 rounded-full hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              href="/#/"
-            >
-              <Avatar
-                class="text-[10px] leading-3"
-                fallback={props.name}
-                size="xs"
-              />
-              <span class="truncate text-base font-semibold leading-6 text-foreground">
-                {props.name}
-              </span>
-            </a>
-          </div>
-          <Show
-            when={cardPost()}
-            fallback={
-              <>
-                <Type as="h1" variant="h2">
-                  Post unavailable
-                </Type>
-                <a class={buttonVariants({ variant: "secondary" })} href="/#/">
-                  Go home
-                </a>
-              </>
-            }
-          >
-            {(song) => (
-              <article class="min-w-0" lang={post()?.manifest.language}>
-                <div class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5 border-b border-border-soft pb-5">
-                  <h1 class="sr-only">{song().title}</h1>
-                  <CommunityPostCard
-                    flush
-                    post={song()}
-                    menuActions={[
-                      {
-                        label: "Publication receipt",
-                        run: () => {
-                          window.open(
-                            `/api/public/posts/${song().id}/proof`,
-                            "_blank",
-                            "noopener,noreferrer",
-                          );
-                        },
-                      },
-                    ]}
-                  />
-                  <nav
-                    aria-label="Song activities"
-                    class="grid grid-cols-2 gap-3"
-                  >
-                    <Show when={props.study}>
-                      <a
-                        class={buttonVariants({
-                          variant: "secondary",
-                          class: "min-w-0 justify-center",
-                        })}
-                        href={`/?study=${song().id}`}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          props.onLearningLink(event.currentTarget.href);
-                        }}
-                      >
-                        Study
-                      </a>
-                    </Show>
-                    <a
-                      class={buttonVariants({
-                        variant: "secondary",
-                        class: "min-w-0 justify-center",
-                      })}
-                      href={`/?sing=${song().id}`}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        props.onLearningLink(event.currentTarget.href);
-                      }}
-                    >
-                      Karaoke
-                    </a>
-                    <Show when={props.integrations?.danceNavigation}>
-                      {(dance) => (
-                        <a
-                          class={buttonVariants({ variant: "secondary", class: "min-w-0 justify-center" })}
-                          href={dance().postHref(song().id)}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            dance().open(event.currentTarget.href);
-                          }}
-                        >
-                          Dance
-                        </a>
-                      )}
-                    </Show>
-                  </nav>
-                  {/* The reference activity row follows the card/available
-                    activity slots. Published lyrics are supplemental API data,
-                    kept below those actions rather than delaying them. */}
-                  <Show when={post()?.lyricsText}>
-                    {(lyrics) => (
-                      <Type
-                        as="p"
-                        variant="body"
-                        class="whitespace-pre-wrap break-words"
-                      >
-                        {lyrics()}
-                      </Type>
-                    )}
-                  </Show>
-                  <Show when={props.session && props.rewards && props.offers}>
-                    <For
-                      each={props.offers?.offers.filter(
-                        (offer) => offer.postId === song().id,
-                      )}
-                    >
-                      {(offer) => (
-                        <details>
-                          <summary>
-                            Lottery reward · {offer.ticketCount}{" "}
-                            {offer.ticketCount === 1 ? "ticket" : "tickets"}
-                          </summary>
-                          <p>
-                            Practice rewards have no cash value in this pilot.
-                            Complete Study with at least 70% correct on the
-                            first try, or Karaoke with a score of at least 70%
-                            and at least 90% of lines measured. One entry per
-                            account.
-                          </p>
-                          <p>
-                            Complete and publish your result between{" "}
-                            {new Date(offer.opensAt).toLocaleString()} and{" "}
-                            {new Date(offer.cutoffAt).toLocaleString()}.
-                            Winnings are shared equally among qualifying
-                            accounts. There may be no prize. Any remainder stays
-                            with the operator.
-                          </p>
-                          <p>
-                            Winning shares appear in your wallet. Scan your palm
-                            to claim; payments are approved daily. Unclaimed
-                            shares stay available. If nobody qualifies, winnings
-                            stay with the operator.
-                          </p>
-                        </details>
-                      )}
-                    </For>
-                  </Show>
-                </div>
-              </article>
-            )}
-          </Show>
-        </main>
+        <SongDetailScreen
+          communityName={props.name}
+          post={cardPost()}
+          language={post()?.manifest.language}
+          loading={!props.feed && !props.error}
+          error={!props.feed && props.error}
+          activities={cardPost() ? detailActivities(cardPost()!.id) : []}
+          menuActions={
+            cardPost()
+              ? [
+                  {
+                    label: "Publication receipt",
+                    run: () => {
+                      window.open(
+                        `/api/public/posts/${cardPost()!.id}/proof`,
+                        "_blank",
+                        "noopener,noreferrer",
+                      );
+                    },
+                  },
+                ]
+              : undefined
+          }
+          onBack={goBack}
+          onOpenCommunity={() => props.onNavigate("/#/")}
+          onRetry={props.onRefresh}
+          extraContent={
+            <Show when={cardPost() && props.session && props.rewards && props.offers}>
+              <For
+                each={props.offers?.offers.filter(
+                  (offer) => offer.postId === cardPost()!.id,
+                )}
+              >
+                {(offer) => (
+                  <details>
+                    <summary>
+                      Lottery reward · {offer.ticketCount}{" "}
+                      {offer.ticketCount === 1 ? "ticket" : "tickets"}
+                    </summary>
+                    <p>
+                      Practice rewards have no cash value in this pilot.
+                      Complete Study with at least 70% correct on the
+                      first try, or Karaoke with a score of at least 70%
+                      and at least 90% of lines measured. One entry per
+                      account.
+                    </p>
+                    <p>
+                      Complete and publish your result between{" "}
+                      {new Date(offer.opensAt).toLocaleString()} and{" "}
+                      {new Date(offer.cutoffAt).toLocaleString()}.
+                      Winnings are shared equally among qualifying
+                      accounts. There may be no prize. Any remainder stays
+                      with the operator.
+                    </p>
+                    <p>
+                      Winning shares appear in your wallet. Scan your palm
+                      to claim; payments are approved daily. Unclaimed
+                      shares stay available. If nobody qualifies, winnings
+                      stay with the operator.
+                    </p>
+                  </details>
+                )}
+              </For>
+            </Show>
+          }
+        />
       </Show>
       <Show when={props.view === "account"}>
         <Show
@@ -455,7 +439,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           </a>
         </main>
       </Show>
-    </>
+    </SongPlaybackProvider>
   );
 }
 
@@ -478,20 +462,17 @@ function AccountSettings(props: CommunityPagesProps & { profile?: boolean }) {
             when={props.session}
             fallback={
               <>
-                <Type>Sign in to manage your profiles.</Type>
+                <Type>Sign in to manage your profile.</Type>
                 <Show when={props.canSignIn}>
                   <Button class="self-start" onClick={props.onSignIn}>
-                    Sign in with MOSS
+                    Sign in
                   </Button>
                 </Show>
               </>
             }
           >
-            {(account) => (
+            {(_account) => (
               <>
-                <Type as="p" variant="caption" class="break-all">
-                  {account().mossAddress}
-                </Type>
                 <div class="flex flex-wrap gap-2">
                   <Show when={props.rewards}>
                     <Button

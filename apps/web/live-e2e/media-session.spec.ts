@@ -144,6 +144,8 @@ for (const width of [1440, 390])
             supportedLanguages: ["en"],
             mirrors: [],
           });
+        if (path === "/api/public/community")
+          return json({ communityId, name: "Media session fixture" });
         if (path === "/api/capabilities")
           return json({
             schema: "pirate.community-capabilities/1",

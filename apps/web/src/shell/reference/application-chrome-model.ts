@@ -1,11 +1,12 @@
 // Exact pure route policy from src/features/shell/application-chrome-model.ts @ c7cb87835a1858a1955c820b03d566365e6d42db; local type-only import substituted.
-type ShellNavItem = "home" | "songs" | "wallet" | "profile";
+type ShellNavItem = "home" | "songs" | "wallet" | "notifications" | "profile";
 
 export type ApplicationChromeMode = "bare" | "immersive" | "standard";
 export type ApplicationChromeRoute =
   | "home"
   | "songs"
   | "wallet"
+  | "notifications"
   | "profile"
   | "settings"
   | "your-communities"
@@ -234,10 +235,10 @@ export function resolveApplicationChrome(
       mode: "standard",
     };
   }
-  if (activity) {
+  if (first === "notifications" || activity) {
     return {
-      activeItemId: "none",
-      mobileActiveItem: "none",
+      activeItemId: "notifications",
+      mobileActiveItem: "notifications",
       mobileTitle: "Notifications",
       mode: "standard",
     };

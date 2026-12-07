@@ -71,7 +71,7 @@ export function CommunityAccountSettings(
               <>
                 <Type>
                   {props.integration.state().view.kind === "anonymous"
-                    ? "Sign in to manage your profiles."
+                    ? "Sign in to manage your profile."
                     : props.integration.state().view.kind === "unavailable"
                       ? "Your account could not be checked."
                       : "Checking your account…"}

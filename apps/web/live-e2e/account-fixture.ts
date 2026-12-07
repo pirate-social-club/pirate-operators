@@ -129,7 +129,10 @@ export async function serveAccounts(page: Page) {
         mirrors: [],
       });
     if (path === "/api/public/community")
-      return json({ name: "Study account fixture" });
+      return json({
+        communityId: song.communityId,
+        name: "Study account fixture",
+      });
     if (path === "/api/capabilities")
       return json({
         schema: "pirate.community-capabilities/1",
@@ -490,10 +493,17 @@ export async function exitStudy(page: Page) {
 }
 export async function openSettings(page: Page) {
   await expect(studyOverlay(page)).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "Profile", exact: true })
-    .first()
-    .click();
+  const desktopProfile = page
+    .getByRole("navigation", { name: "Main navigation", exact: true })
+    .getByRole("link", { name: "Profile", exact: true });
+  if (await desktopProfile.isVisible()) {
+    await desktopProfile.click();
+  } else {
+    await page
+      .getByRole("button", { name: "Profile", exact: true })
+      .first()
+      .click();
+  }
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
@@ -516,10 +526,12 @@ export async function home(page: Page) {
   const sidebar = page.getByRole("complementary").filter({
     has: page.getByRole("navigation", { name: "Main navigation", exact: true }),
   });
-  await expect(sidebar.getByRole("button", { name: /^Go home to .+$/ })).toBeVisible();
   const name = await sidebar.getAttribute("aria-label");
   if (!name?.trim()) throw new Error("Expected a named community sidebar");
-  await sidebar.getByRole("button", { name: `Go home to ${name}`, exact: true }).click();
+  await expect(
+    sidebar.getByRole("link", { name, exact: true }),
+  ).toBeVisible();
+  await sidebar.getByRole("link", { name: "For You", exact: true }).click();
   // The 2026-11-21 owner ruling removed the site footer's document links;
   // the community page shell is the proof of being back at the app.
   await expect(page.locator("[data-community-page]")).toBeVisible();

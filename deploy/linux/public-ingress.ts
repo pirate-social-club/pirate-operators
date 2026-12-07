@@ -202,7 +202,12 @@ ${p.tls.kind === "local-fixture-ca" ? "  tls internal\n" : ""}  @private path /_
   handle @private {
     respond 404
   }
+  @compressible {
+    not path /api/public/posts/*/audio
+    not header Range *
+  }
   handle {
+    encode @compressible zstd gzip
     reverse_proxy ${q(p.upstream)} {
       header_up Host ${q(new URL(p.origin).host)}
       header_up -Forwarded
@@ -798,7 +803,21 @@ export async function inspectCommunityIngress(
     );
     if (attemptObservation) {
       req.once("socket", (socket) => {
-        socket.once("secureConnect", () => { attemptObservation.tlsEstablished = true; });
+        const tlsSocket = socket as typeof socket & {
+          encrypted?: boolean;
+          authorized?: boolean;
+        };
+        if (tlsSocket.encrypted && tlsSocket.authorized && !socket.connecting) {
+          attemptObservation.tlsEstablished = true;
+          return;
+        }
+        const onSecureConnect = () => {
+          attemptObservation.tlsEstablished = true;
+        };
+        socket.once("secureConnect", onSecureConnect);
+        req.once("close", () => {
+          socket.removeListener("secureConnect", onSecureConnect);
+        });
       });
     }
     req.once("error", reject);

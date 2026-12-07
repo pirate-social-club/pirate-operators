@@ -3,8 +3,8 @@
 /** @jsxImportSource @solidjs/web */
 import { For, Show, createUniqueId } from "solid-js";
 import {
-  Avatar,
   Button,
+  CommunityAvatar,
   IconButton,
   IconPlus,
   Type,
@@ -20,6 +20,7 @@ import {
 export interface CommunityNavigationProps {
   readonly state: CommunityNavigationState;
   readonly scope?: ApplicationNavigationScope;
+  readonly communities?: readonly NavigationCommunity[];
   readonly currentPath?: string;
   readonly onNavigate: (href: string) => void;
   readonly onRetry: () => void;
@@ -33,11 +34,10 @@ function CommunityLink(props: {
   const content = () => (
     <>
       <span aria-hidden="true">
-        <Avatar
-          fallback={props.community.displayName}
-          fallbackSeed={props.community.displayName}
+        <CommunityAvatar
+          communityId={props.community.communityId}
+          displayName={props.community.displayName}
           size="xs"
-          class="text-[10px]"
         />
       </span>
       <Type as="span" class="min-w-0 flex-1 truncate">
@@ -196,7 +196,7 @@ function PlatformCommunityNavigation(props: CommunityNavigationProps) {
   );
 }
 
-/** Community apps never render cross-community discovery or creation. */
+/** Community apps list only communities already known to this host (no cross-community discovery). */
 export function CommunityNavigation(props: CommunityNavigationProps) {
   const id = createUniqueId();
   return (
@@ -208,33 +208,67 @@ export function CommunityNavigation(props: CommunityNavigationProps) {
         </Show>
       }
     >
-      {(scope) => (
-        <Show when={scope().moderationHref}>
-          {(href) => (
-            <section aria-labelledby={`${id}-moderator`}>
-              <Type
-                as="h2"
-                id={`${id}-moderator`}
-                variant="overline"
-                class="px-3 pb-2 text-xs tracking-wide text-sidebar-foreground"
-              >
-                Moderator
-              </Type>
-              <ul>
-                <CommunityLink
-                  community={{
-                    ...scope().community,
-                    displayName: "Moderation",
-                    href: href(),
-                  }}
-                  currentPath={props.currentPath}
-                  onNavigate={props.onNavigate}
-                />
-              </ul>
-            </section>
-          )}
-        </Show>
-      )}
+      {(scope) => {
+        const knownCommunities = () => {
+          if (props.communities?.length) return props.communities;
+          const current = scope().community;
+          return current.displayName.trim() ? [current] : [];
+        };
+        return (
+          <div class="flex flex-col gap-6">
+            <Show when={knownCommunities().length > 0}>
+              <section aria-labelledby={`${id}-communities`}>
+                <div class="flex min-h-11 items-center justify-between gap-1 ps-3">
+                  <Type
+                    as="h2"
+                    id={`${id}-communities`}
+                    variant="overline"
+                    class="text-xs font-medium tracking-[0.025em] uppercase text-sidebar-foreground"
+                  >
+                    Communities
+                  </Type>
+                </div>
+                <ul class="flex flex-col gap-1">
+                  <For each={knownCommunities()}>
+                    {(community) => (
+                      <CommunityLink
+                        community={community}
+                        currentPath={props.currentPath}
+                        onNavigate={props.onNavigate}
+                      />
+                    )}
+                  </For>
+                </ul>
+              </section>
+            </Show>
+            <Show when={scope().moderationHref}>
+              {(href) => (
+                <section aria-labelledby={`${id}-moderator`}>
+                  <Type
+                    as="h2"
+                    id={`${id}-moderator`}
+                    variant="overline"
+                    class="px-3 pb-2 text-xs tracking-wide text-sidebar-foreground"
+                  >
+                    Moderator
+                  </Type>
+                  <ul>
+                    <CommunityLink
+                      community={{
+                        ...scope().community,
+                        displayName: "Moderation",
+                        href: href(),
+                      }}
+                      currentPath={props.currentPath}
+                      onNavigate={props.onNavigate}
+                    />
+                  </ul>
+                </section>
+              )}
+            </Show>
+          </div>
+        );
+      }}
     </Show>
   );
 }

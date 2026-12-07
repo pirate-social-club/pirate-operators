@@ -26,7 +26,7 @@ interface OffPorts {
   status(message: string): void;
 }
 export async function turnOffPublicResults(ports: OffPorts): Promise<string> {
-  ports.status("Confirm turning public results off in MOSS.");
+  ports.status("Confirm turning public results off.");
   const request = await ports.request();
   if (
     request.primaryType !== "Revocation" ||
@@ -53,7 +53,7 @@ interface OnPorts {
 }
 export async function turnOnPublicResults(ports: OnPorts): Promise<string> {
   await ports.enable();
-  ports.status("Sign in with MOSS to turn public results on.");
+  ports.status("Sign in to turn public results on.");
   await ports.signIn();
   return "Public results are on. Choose a song to study or sing.";
 }

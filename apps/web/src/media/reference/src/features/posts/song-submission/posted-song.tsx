@@ -143,14 +143,16 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     detail: string,
     tone: "status" | "alert",
   ) => (
-    <div class="flex flex-col items-center gap-3 text-center" role={tone}>
+    <div class="flex flex-col items-center gap-4 text-center" role={tone}>
       {icon}
-      <Type as="h3" variant="h3">
-        {heading}
-      </Type>
-      <Type class="text-muted-foreground" variant="caption">
-        {detail}
-      </Type>
+      <div class="flex flex-col items-center gap-1">
+        <Type as="h3" variant="h3">
+          {heading}
+        </Type>
+        <Type class="text-muted-foreground" variant="body">
+          {detail}
+        </Type>
+      </div>
     </div>
   );
 
@@ -173,7 +175,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       <Switch>
         <Match when={view().status === "published"}>
           {state(
-            <IconCheckCircle aria-hidden="true" class="size-10 text-success" />,
+            <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
             "Published",
             title(),
             "status",
@@ -183,7 +185,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           {state(
             <IconWarningCircle
               aria-hidden="true"
-              class="size-10 text-destructive-text"
+              class="size-14 text-destructive-text"
             />,
             "Couldn't process this song",
             "Nothing was published.",
@@ -194,7 +196,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           {state(
             <IconClock
               aria-hidden="true"
-              class="size-10 text-muted-foreground"
+              class="size-14 text-muted-foreground"
             />,
             "Waiting for review",
             reviewDetail(),
@@ -209,19 +211,21 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         >
           <div
             aria-busy="false"
-            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
             role="status"
           >
             <IconClock
               aria-hidden="true"
-              class="size-10 text-muted-foreground"
+              class="size-14 text-muted-foreground"
             />
-            <Type as="h3" variant="h3">
-              Waiting for confirmation
-            </Type>
-            <Type class="text-muted-foreground" variant="caption">
-              {reconcilingDetail()}
-            </Type>
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Waiting for confirmation
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                {reconcilingDetail()}
+              </Type>
+            </div>
             <Show when={props.resumeError}>
               {(message) => (
                 <div role="alert" class="mt-1">
@@ -234,31 +238,35 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         <Match when={view().status === "reconciling"}>
           <div
             aria-busy="true"
-            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
             role="status"
           >
-            <Spinner class="size-10 text-primary" decorative size="lg" />
-            <Type as="h3" variant="h3">
-              Confirming publication
-            </Type>
-            <Type class="text-muted-foreground" variant="caption">
-              Checking the community feed. You can leave this page.
-            </Type>
+            <Spinner class="size-14 text-primary" decorative size="lg" />
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Confirming publication
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                Checking the community feed. You can leave this page.
+              </Type>
+            </div>
           </div>
         </Match>
         <Match when={true}>
           <div
             aria-busy="true"
-            class="flex max-w-sm flex-col items-center gap-3 px-4 text-center"
+            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
             role="status"
           >
-            <Spinner class="size-10 text-primary" decorative size="lg" />
-            <Type as="h3" variant="h3">
-              Processing your song
-            </Type>
-            <Type class="text-muted-foreground" variant="caption">
-              You can leave this page.
-            </Type>
+            <Spinner class="size-14 text-primary" decorative size="lg" />
+            <div class="flex flex-col items-center gap-1">
+              <Type as="h3" variant="h3">
+                Processing your song
+              </Type>
+              <Type class="text-muted-foreground" variant="body">
+                You can leave this page.
+              </Type>
+            </div>
             <Show when={props.item.slow}>
               <Type class="text-muted-foreground" variant="caption">
                 Checking on this song is taking longer than usual. Still trying.

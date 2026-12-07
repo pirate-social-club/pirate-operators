@@ -7,11 +7,11 @@ export function StreakCount(props: {
 }) {
   return (
     <span
-      class={`inline-flex w-14 shrink-0 items-center justify-end gap-1 font-bold tabular-nums text-warning ${props.class ?? ""}`}
+      class={`inline-flex w-[72px] shrink-0 items-center justify-end gap-1 text-2xl leading-7 font-bold tabular-nums text-warning ${props.class ?? ""}`}
       aria-label={`${props.count} day streak`}
     >
       <span>{props.count}</span>
-      <IconFire filled class="size-5 shrink-0" />
+      <IconFire filled class="size-7 shrink-0" />
     </span>
   );
 }

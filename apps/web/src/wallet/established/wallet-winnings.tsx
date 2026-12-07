@@ -121,7 +121,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       <div
         role="group"
         aria-label="Pool winnings"
-        class="flex flex-col gap-3 border-t border-border-soft pt-3"
+        class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-3 border-t border-border-soft pt-3"
       >
         <Show when={failed()}>
           <Type role="alert">Your winnings could not be loaded.</Type>

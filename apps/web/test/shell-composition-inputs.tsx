@@ -16,9 +16,15 @@ import type { AppView } from "../src/shell/routing.ts";
 
 export const shellCompositionCases = [
   "community-empty",
+  "community-loading",
+  "community-initial-error",
+  "community-error",
   "community-song",
+  "community-long-title",
   "community-publisher",
   "song-detail",
+  "song-detail-web2-long-title",
+  "song-detail-unavailable",
   "library-unknown-history",
   "library-streaks",
   "profile-missing-data",
@@ -56,6 +62,30 @@ const feed: CommunityFeed = {
   })),
 };
 
+const longTitleFeed: CommunityFeed = {
+  schema: "pirate.community-feed/1",
+  communityId: "offline-fixture",
+  posts: [
+    {
+      manifest: {
+        schema: "pirate.community-post/4",
+        postId: "long-song-1",
+        authorId: "published-fixture-author-id",
+        title:
+          "Down Home Blues - 1921 Black Swan Complete Acoustic Cover Recording",
+        language: "en",
+        rating: "general",
+        declarationSource: "operator_declared",
+        automatedContent: "deferred",
+      },
+      audioUrl: "/fixture-audio/long-song-1.wav",
+      postUrl: "/#song-long-song-1",
+      transactionHash: "offline-fixture-receipt",
+      lyricsText:
+        "[Verse]\nWoke up this morning with the harbor bells ringing\nCarried the tune all the way down the pier.",
+    },
+  ],
+};
 /** Pass a controllable loader to exercise abort/retry/stale-page assertions.
  * Omitting it supplies an explicitly offline empty page, never product data.
  */
@@ -70,13 +100,22 @@ export function ShellCompositionPreview(props: {
     props.onAction?.(name);
   };
   const view = (): AppView => {
-    if (props.scenario === "song-detail") return "song";
+    if (props.scenario.startsWith("song-detail")) return "song";
     if (props.scenario.startsWith("profile-")) return "account";
     if (props.scenario.startsWith("library-")) return "songs";
     return props.scenario === "settings" ? "settings" : "home";
   };
   const session = () =>
-    props.scenario === "community-empty" || props.scenario === "community-song"
+    [
+      "community-empty",
+      "community-loading",
+      "community-initial-error",
+      "community-error",
+      "community-song",
+      "community-long-title",
+      "song-detail-web2-long-title",
+      "song-detail-unavailable",
+    ].includes(props.scenario)
       ? null
       : account;
   const projection = createMemo<ShellIntegrations>(() => ({
@@ -109,47 +148,90 @@ export function ShellCompositionPreview(props: {
         }
       : {}),
   }));
-  const currentFeed = () =>
-    props.scenario === "community-empty" ? { ...feed, posts: [] } : feed;
+  const currentFeed = (): CommunityFeed | null => {
+    if (
+      props.scenario === "community-loading" ||
+      props.scenario === "community-initial-error" ||
+      props.scenario === "community-error"
+    )
+      return null;
+    if (props.scenario === "community-empty") return { ...feed, posts: [] };
+    if (
+      props.scenario === "community-long-title" ||
+      props.scenario === "song-detail-web2-long-title"
+    )
+      return longTitleFeed;
+    return feed;
+  };
+  const communityName = () =>
+    props.scenario === "community-loading" ||
+    props.scenario === "community-initial-error"
+      ? ""
+      : "Fixture Community";
+  const songOnlyWeb2 = () =>
+    props.scenario === "community-long-title" ||
+    props.scenario === "song-detail-web2-long-title";
+  const detailHash = () =>
+    props.scenario === "song-detail-web2-long-title"
+      ? "#song-long-song-1"
+      : props.scenario === "song-detail-unavailable"
+        ? "#song-missing-id"
+        : "#song-a";
   const context = () => ({
     version: 1 as const,
     communityId: feed.communityId,
     session: session(),
-    songs: currentFeed().posts,
+    songs: currentFeed()?.posts ?? [],
   });
   return (
     <div data-shell-preview={props.scenario} data-last-action={action()}>
       <CommunityAppShell
-        name="Fixture Community"
+        name={communityName()}
         communityId={feed.communityId}
         view={view()}
         walletPage={false}
         rewards={false}
         practiceOpen={false}
         signedIn={session() !== null}
-        ready
+        ready={props.scenario !== "community-loading"}
         busy={false}
         canSignIn
-        accountSeed={session()?.mossAddress}
+        accountHandle={session() ? "Fixture member" : undefined}
         onSignIn={() => record("sign-in")}
       >
         <CommunityPages
           view={view()}
-          hash={view() === "song" ? "#song-a" : `#/${view()}`}
-          name="Fixture Community"
+          hash={view() === "song" ? detailHash() : `#/${view()}`}
+          name={communityName()}
+          description={
+            props.scenario === "community-loading" ||
+            props.scenario === "community-initial-error"
+              ? undefined
+              : "Songs released by this community."
+          }
           communityId={feed.communityId}
           feed={currentFeed()}
           session={session()}
           settling={false}
           busy={false}
-          error={false}
-          study
+          error={
+            props.scenario === "community-error" ||
+            props.scenario === "community-initial-error"
+          }
+          feedErrorMessage={
+            props.scenario === "community-initial-error"
+              ? "The community is temporarily unavailable. Please try again."
+              : null
+          }
+          study={!songOnlyWeb2()}
+          karaoke={!songOnlyWeb2()}
           publisher={props.scenario === "community-publisher"}
           canSignIn
           rewards={false}
           offers={null}
           integrations={projection()}
           context={context}
+          onBack={() => record("back")}
           onNavigate={(href) => record(href)}
           onLearningLink={(href) => record(href)}
           onSignIn={() => record("sign-in")}

@@ -16,10 +16,17 @@ import {
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
 import type { PostsProfile } from "../packages/community/post-chain.ts";
+import {
+  isRegistrationAnchorFallbackAllowed,
+  postsIndexProfile,
+} from "./community-registration-block.ts";
 
 export interface PublicReadPorts {
   client: PublicClient;
   profile: PostsProfile;
+  /** Authenticated block where this community registered revision 1. Only
+   * queried when chain_scan_state has no persisted cursor yet. */
+  registrationBlock?: () => Promise<bigint | undefined>;
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
@@ -36,10 +43,33 @@ export async function publicSongs(
       ? await ports.configurationHistory()
       : [config]),
   ];
+  let indexProfile = ports.profile;
+  if (ports.registrationBlock) {
+    // Matches packages/community/post-index.ts scanKey ([6343, profile.address]);
+    // post-index.ts is kept untouched to preserve managed Worker bundle pins.
+    const existingCursor = await db
+      .prepare(
+        "SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?",
+      )
+      .bind(6343, ports.profile.address)
+      .first<{ next_block: string }>();
+    if (!existingCursor) {
+      let anchor: bigint | undefined;
+      try {
+        anchor = await ports.registrationBlock();
+      } catch (error) {
+        // Protocol, integrity, and unclassified errors fail closed; only
+        // positively identified availability or scan-budget failures fall back
+        // to scanning from the unclamped Posts deployment block.
+        if (!isRegistrationAnchorFallbackAllowed(error)) throw error;
+      }
+      indexProfile = postsIndexProfile(ports.profile, anchor);
+    }
+  }
   const scan = await syncPublicPosts(
     db,
     ports.client,
-    ports.profile,
+    indexProfile,
     history,
     config,
     ports.transport,
