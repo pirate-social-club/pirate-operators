@@ -66,6 +66,13 @@ import {
   validateWeb2TelegramPolicy,
   type Web2TelegramPolicySelection,
 } from "./web2-telegram-release.ts";
+import {
+  applyWeb2LiveToGraph,
+  assertNoDirectLiveGraphBindings,
+  validateWeb2LivePolicy,
+  WEB2_LIVE_REQUIRED_MIGRATIONS,
+  type Web2LivePolicySelection,
+} from "./web2-live-release.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
 import {
   web2ApplicationReleaseBody,
@@ -99,6 +106,8 @@ export interface Web2RuntimeBindingPolicy {
   privatePractice?: Web2PrivatePracticePolicySelection;
   /** Optional opt-in signup-free Telegram runtime policy. */
   telegram?: Web2TelegramPolicySelection;
+  /** Optional opt-in Live broadcast and Swarm storage runtime policy. */
+  live?: Web2LivePolicySelection;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -269,6 +278,18 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
+  assertNoDirectLiveGraphBindings(policy.graph);
+  if (policy.live) {
+    validateWeb2LivePolicy(policy.live);
+    if (policy.live.enabled) {
+      for (const migration of WEB2_LIVE_REQUIRED_MIGRATIONS) {
+        assert(
+          Object.hasOwn(bootstrap.files, `sql/${migration}`),
+          `web2_live_migration_missing:${migration}`,
+        );
+      }
+    }
+  }
   if (policy.privatePractice) {
     assert(
       policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
@@ -419,6 +440,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     }
     if (policy.telegram) {
       finalGraph = applyWeb2TelegramToGraph(finalGraph, policy.telegram).graph;
+    }
+    if (policy.live) {
+      finalGraph = applyWeb2LiveToGraph(finalGraph, policy.live).graph;
     }
     return finalGraph;
   }

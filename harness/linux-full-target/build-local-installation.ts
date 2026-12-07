@@ -21,6 +21,7 @@ export interface CandidateBuildOptions {
  profile?:"web2-first-song/1";
  privatePractice?:Web2PrivatePracticeActivityFlags;
  telegram?:boolean;
+ live?:boolean;
  sourceRoot:string;head:string;tree:string;outputDirectory:string;installationId:string;operationId:string;
  hostPidNamespace:string;backend:string;assets:string;wizardDist:string;
  workerd:string;workerdSha256:string;schema:string;schemaSha256:string;
@@ -248,7 +249,11 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await writeFile(join(o.outputDirectory,"build-inputs.json"),inventoryBytes,{flag:"wx",mode:0o600});
   await lease.record("inputs-pinned",{inventorySha256,inventoryPath:join(o.outputDirectory,"build-inputs.json")});
   await lease.assertHeld();abort.signal.throwIfAborted();
-  const built=await buildCompleteLinuxArtifacts({...(o.profile?{profile:o.profile}:{}),...(o.privatePractice?{privatePractice:o.privatePractice}:{}),...(o.telegram?{telegram:true}:{}),sourceRoot:root,assetDirectory:inside(root,assets),output:join(o.outputDirectory,"release"),rawOutputDirectory:compilerRaw,lease,
+  if(o.live){
+   assert(o.profile==="web2-first-song/1","web2_live_requires_web2_profile");
+   assert(migrations.liveSwarm===true,"web2_live_migrations_required");
+  }
+  const built=await buildCompleteLinuxArtifacts({...(o.profile?{profile:o.profile}:{}),...(o.privatePractice?{privatePractice:o.privatePractice}:{}),...(o.telegram?{telegram:true}:{}),...(o.live?{live:true}:{}),sourceRoot:root,assetDirectory:inside(root,assets),output:join(o.outputDirectory,"release"),rawOutputDirectory:compilerRaw,lease,
    migrations,node:node.source,nodeSha256:node.sha256,esbuildCLI:esbuildCLI.source,esbuildCLISha256:esbuildCLI.sha256,
    esbuildNative:esbuildNative.source,esbuildNativeSha256:esbuildNative.sha256,signal:abort.signal,environment:env,
    backendModules:selectedBackend,toolchainModules:selectedToolchain.map(row=>({...row,executable:row.output.endsWith("/bin/esbuild")})),wizardFiles,
@@ -273,7 +278,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
 if(process.argv[1] && await realpath(process.argv[1])===fileURLToPath(import.meta.url)){
  const names=["source-root","head","tree","output-directory","installation-id","operation-id","host-pid-namespace",
   "backend","assets","wizard-dist","workerd","workerd-sha256","schema","schema-sha256","migrations-file","actors-file","seconds","profile","private-practice-activities"];
- const options:Record<string,{type:"string"|"boolean"}>={...Object.fromEntries(names.map(name=>[name,{type:"string" as const}])),telegram:{type:"boolean" as const}};
+ const options:Record<string,{type:"string"|"boolean"}>={...Object.fromEntries(names.map(name=>[name,{type:"string" as const}])),telegram:{type:"boolean" as const},live:{type:"boolean" as const}};
  const {values}=parseArgs({options,strict:true,allowPositionals:false});
  const get=(name:string)=>{const value=values[name];assert(typeof value==="string" && value.length,"required_build_argument: --"+name);return value;};
  try{const profile=values.profile;
@@ -287,7 +292,8 @@ if(process.argv[1] && await realpath(process.argv[1])===fileURLToPath(import.met
    privatePractice={study:parts.includes("study"),karaoke:parts.includes("karaoke"),dance:parts.includes("dance")};
   }
   const telegram=values.telegram===true;
-  const result=await buildLocalInstallationCandidate({...(profile?{profile}:{}),...(privatePractice?{privatePractice}:{}),...(telegram?{telegram:true}:{}),sourceRoot:get("source-root"),head:get("head"),tree:get("tree"),outputDirectory:get("output-directory"),
+  const live=values.live===true;
+  const result=await buildLocalInstallationCandidate({...(profile?{profile}:{}),...(privatePractice?{privatePractice}:{}),...(telegram?{telegram:true}:{}),...(live?{live:true}:{}),sourceRoot:get("source-root"),head:get("head"),tree:get("tree"),outputDirectory:get("output-directory"),
   installationId:get("installation-id"),operationId:get("operation-id"),hostPidNamespace:get("host-pid-namespace"),backend:get("backend"),assets:get("assets"),
   wizardDist:get("wizard-dist"),workerd:get("workerd"),workerdSha256:get("workerd-sha256"),schema:get("schema"),schemaSha256:get("schema-sha256"),
   migrationsFile:get("migrations-file"),actorsFile:get("actors-file"),seconds:Number(get("seconds"))});

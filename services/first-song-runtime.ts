@@ -50,6 +50,7 @@ export interface FirstSongRuntimeEnv {
   LIVE_SWARM_GATEWAY_URL?: string;
   LIVE_SWARM_POSTAGE_BATCH_ID?: string;
   LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+  LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
   /** Trusted service binding; the configured managed origin remains the request scope. */
   MANAGED_RELEASE_SERVICE?: Fetcher;
   COMMUNITY_PIN_SERVICE?: Fetcher;

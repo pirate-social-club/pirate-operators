@@ -238,10 +238,22 @@ function parseFeedPrivateKey(value: string): PrivateKey | null {
     return null;
   }
 }
+export function isValidLiveFeedPrivateKey(value: string): boolean {
+  return parseFeedPrivateKey(value) !== null;
+}
+function defaultAllowLoopbackHttp(env: LiveConfigEnvironment) {
+  const nativeOriginal = (env as { NATIVE_APPLICATION_ORIGINAL_JSON?: unknown })
+    .NATIVE_APPLICATION_ORIGINAL_JSON;
+  return !(typeof nativeOriginal === "string" && nativeOriginal.length > 0);
+}
 export function inspectLiveConfiguration(
   env: LiveConfigEnvironment,
-  options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+  options?: { allowLoopbackHttp?: boolean },
 ): LiveConfigurationState {
+  const resolvedOptions = {
+    allowLoopbackHttp:
+      options?.allowLoopbackHttp ?? defaultAllowLoopbackHttp(env),
+  };
   const hostWallet = env.LIVE_HOST_WALLET?.trim() ?? "";
   const nodeUrl = env.LIVE_SWARM_NODE_URL?.trim() ?? "";
   const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
@@ -255,9 +267,9 @@ export function inspectLiveConfiguration(
   if (!hostWallet) missing.push("LIVE_HOST_WALLET");
   else if (!/^0x[0-9a-fA-F]{40}$/.test(hostWallet) || /^0x0{40}$/.test(hostWallet)) invalid.push("LIVE_HOST_WALLET");
   if (!nodeUrl) missing.push("LIVE_SWARM_NODE_URL");
-  else if (!validLiveEndpointUrl(nodeUrl, options)) invalid.push("LIVE_SWARM_NODE_URL");
+  else if (!validLiveEndpointUrl(nodeUrl, resolvedOptions)) invalid.push("LIVE_SWARM_NODE_URL");
   if (!gatewayUrl) missing.push("LIVE_SWARM_GATEWAY_URL");
-  else if (!validLiveEndpointUrl(gatewayUrl, options)) invalid.push("LIVE_SWARM_GATEWAY_URL");
+  else if (!validLiveEndpointUrl(gatewayUrl, resolvedOptions)) invalid.push("LIVE_SWARM_GATEWAY_URL");
   if (!postageBatchId) missing.push("LIVE_SWARM_POSTAGE_BATCH_ID");
   else if (!isNonZeroHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
   if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
@@ -302,7 +314,7 @@ export function reportIncompleteLiveConfiguration(
 }
 export function swarmConfiguration(
   env: LiveConfigEnvironment,
-  options: { allowLoopbackHttp?: boolean } = { allowLoopbackHttp: true },
+  options?: { allowLoopbackHttp?: boolean },
 ): SwarmLiveConfig | null {
   const state = inspectLiveConfiguration(env, options);
   if (state.status === "off") return null;
@@ -313,7 +325,16 @@ export function swarmConfiguration(
   return state.swarm;
 }
 
-export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, config: SwarmLiveConfig, options?: { recoverOnStart?: boolean; releaseRecoveredLease?: boolean }): LiveMediaTransport {
+export function createSwarmLiveTransport(
+  db: D1Database,
+  bucket: R2Bucket,
+  config: SwarmLiveConfig,
+  options?: {
+    recoverOnStart?: boolean;
+    releaseRecoveredLease?: boolean;
+    waitUntil?: (promise: Promise<unknown>) => void;
+  },
+): LiveMediaTransport {
   const parsedKey = parseFeedPrivateKey(config.feedPrivateKey);
   if (!parsedKey) throw new Error("invalid_swarm_feed_key");
   const key: PrivateKey = parsedKey;
@@ -554,7 +575,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
             const finished = await finishEvent(broadcast, runtime, current.sequence, {
               status: "confirmed", reference: playlistReference, feedIndex: indexHex, payloadSha256: payloadHash,
             });
-            if (finished) queueAdmissionRecovery(broadcast, runtime);
+            if (finished) {
+              if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
+              else queueAdmissionRecovery(broadcast, runtime);
+            }
             return;
           }
           if (existing === "conflict") throw new Error("swarm_feed_payload_conflict");
@@ -572,7 +596,10 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
         const finished = await finishEvent(broadcast, runtime, current.sequence, {
           status: "confirmed", reference: playlistReference ?? uploadReference, feedIndex: indexHex, payloadSha256: payloadHash,
         });
-        if (finished) queueAdmissionRecovery(broadcast, runtime);
+        if (finished) {
+          if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
+          else queueAdmissionRecovery(broadcast, runtime);
+        }
         return;
       } catch (error) {
         const message = errorMessage(error);
@@ -653,7 +680,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     runtime.pumping = true;
     let acquired = false;
     try {
-      queueAdmissionRecovery(broadcast, runtime);
+      if (!options?.waitUntil) queueAdmissionRecovery(broadcast, runtime);
       for (let leaseAttempt = 0; leaseAttempt < 8 && !closed; leaseAttempt++) {
         if (await acquireLease(broadcast, runtime)) { acquired = true; break; }
         await sleep(Math.min(1_000, 100 * (leaseAttempt + 1)));
@@ -691,6 +718,7 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
           await Promise.race(waiting);
           continue;
         }
+        if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
         return;
       }
     } finally {
@@ -749,7 +777,9 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
     if (!runtime.pumping) {
       const running = pump(broadcast, runtime, throughSequence);
       runtime.pumpPromise = running;
-      void running.catch(() => undefined);
+      const settled = running.catch(() => undefined);
+      if (options?.waitUntil) options.waitUntil(settled);
+      else void settled;
     } else {
       runtime.rewakeAfterPump = true;
     }
@@ -1153,6 +1183,8 @@ export function createSwarmLiveTransport(db: D1Database, bucket: R2Bucket, confi
 type SwarmEnvironment = LiveConfigEnvironment & {
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** Worker ExecutionContext.waitUntil hook for request-scoped background Swarm publication. */
+  LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
 };
 const transports = new WeakMap<D1Database, { key: string; transport: LiveMediaTransport }>();
 /** Select the configured Swarm transport once per service isolate. Missing
@@ -1160,6 +1192,12 @@ const transports = new WeakMap<D1Database, { key: string; transport: LiveMediaTr
 export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
   const config = swarmConfiguration(env);
   if (!config) return null;
+  if (env.LIVE_WAIT_UNTIL) {
+    return createSwarmLiveTransport(env.DB, env.MEDIA, config, {
+      recoverOnStart: false,
+      waitUntil: env.LIVE_WAIT_UNTIL,
+    });
+  }
   const key = JSON.stringify(config);
   const existing = transports.get(env.DB);
   if (existing?.key === key) return existing.transport;

@@ -29,6 +29,7 @@ interface LiveEnv extends LiveConfigEnvironment {
    * sign-up wallet, set by the operator at deployment. Unset disables Live. */
   LIVE_HOST_WALLET?: string;
   LIVE_SWARM_RECEIPT_DEBUG?: string;
+  LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
 }
 interface LiveAuthorityRuntime {
   readonly config: CommunityConfig;

@@ -32,6 +32,7 @@ import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
+import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
   authenticateWeb2InstallEnrollment,
@@ -277,6 +278,7 @@ export async function runWeb2Native(configPath: string) {
   for (const root of Object.values(graph.stateRoots))
     await privateDirectory(root);
   await verifyWeb2TelegramSecretCustody(graph);
+  await verifyWeb2LiveSecretCustody(graph);
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");

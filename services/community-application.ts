@@ -124,7 +124,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
-import { createSwarmLiveTransport, swarmConfiguration } from "./community-live-swarm.ts";
+import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -696,7 +696,18 @@ function dependencies(
     },
   };
 }
-function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> & { LIVE_SWARM_GATEWAY_URL?: string }) {
+function headers(
+  env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
+    Pick<
+      CommunityEnv,
+      | "LIVE_HOST_WALLET"
+      | "LIVE_SWARM_NODE_URL"
+      | "LIVE_SWARM_GATEWAY_URL"
+      | "LIVE_SWARM_POSTAGE_BATCH_ID"
+      | "LIVE_SWARM_FEED_PRIVATE_KEY"
+      | "NATIVE_APPLICATION_ORIGINAL_JSON"
+    >,
+) {
   // The learner's Karaoke socket connects to the operator's origin.
   let operatorSocket = "";
   try {
@@ -710,8 +721,9 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> & { LIVE_SWARM
   }
   let liveGateway = "";
   try {
-    if (env.LIVE_SWARM_GATEWAY_URL) {
-      const origin = new URL(env.LIVE_SWARM_GATEWAY_URL);
+    const liveConfig = inspectLiveConfiguration(env);
+    if (liveConfig.status === "configured") {
+      const origin = new URL(liveConfig.swarm.gatewayUrl);
       if (origin.protocol === "https:" || origin.protocol === "http:") {
         liveGateway = ` ${origin.origin}`;
       }
