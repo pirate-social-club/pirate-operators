@@ -23,6 +23,17 @@ export type Web2TelegramPolicySelection =
   | {
       schema: "pirate.web2-telegram-policy/1";
       enabled: true;
+      mode: "wizard-managed";
+      stateRoot: string;
+      speech?: Web2TelegramSpeechPolicy;
+      apiOrigin?: string;
+      selectedPostFile?: string;
+      referenceAudioFile?: string;
+    }
+  | {
+      schema: "pirate.web2-telegram-policy/1";
+      enabled: true;
+      mode?: "static";
       stateRoot: string;
       botId: string;
       generation: number;
@@ -46,11 +57,23 @@ const SECRET_LITERAL_FIELDS = new Set([
 const ENABLED_POLICY_KEYS = new Set([
   "schema",
   "enabled",
+  "mode",
   "stateRoot",
   "botId",
   "generation",
   "botTokenFile",
   "webhookSecretFile",
+  "speech",
+  "apiOrigin",
+  "selectedPostFile",
+  "referenceAudioFile",
+]);
+
+const WIZARD_MANAGED_POLICY_KEYS = new Set([
+  "schema",
+  "enabled",
+  "mode",
+  "stateRoot",
   "speech",
   "apiOrigin",
   "selectedPostFile",
@@ -143,29 +166,41 @@ export function validateWeb2TelegramPolicy(
     assertClosedKeys(raw, DISABLED_POLICY_KEYS);
     return;
   }
-  assertClosedKeys(raw, ENABLED_POLICY_KEYS);
+  const wizardManaged = selection.mode === "wizard-managed";
+  assert(
+    selection.mode === undefined ||
+      selection.mode === "static" ||
+      selection.mode === "wizard-managed",
+    "web2_telegram_policy_invalid",
+  );
+  assertClosedKeys(
+    raw,
+    wizardManaged ? WIZARD_MANAGED_POLICY_KEYS : ENABLED_POLICY_KEYS,
+  );
   assertPrivatePath(selection.stateRoot, "web2_telegram_state_root_invalid");
-  try {
-    telegramId(selection.botId);
-  } catch {
-    throw new Error("web2_telegram_bot_id_invalid");
+  if (!wizardManaged) {
+    try {
+      telegramId(selection.botId);
+    } catch {
+      throw new Error("web2_telegram_bot_id_invalid");
+    }
+    assert(
+      Number.isSafeInteger(selection.generation) && selection.generation > 0,
+      "web2_telegram_generation_invalid",
+    );
+    assertPrivatePath(
+      selection.botTokenFile,
+      "web2_telegram_bot_token_file_invalid",
+    );
+    assertPrivatePath(
+      selection.webhookSecretFile,
+      "web2_telegram_webhook_secret_file_invalid",
+    );
+    assert(
+      selection.botTokenFile !== selection.webhookSecretFile,
+      "web2_telegram_secret_files_must_be_distinct",
+    );
   }
-  assert(
-    Number.isSafeInteger(selection.generation) && selection.generation > 0,
-    "web2_telegram_generation_invalid",
-  );
-  assertPrivatePath(
-    selection.botTokenFile,
-    "web2_telegram_bot_token_file_invalid",
-  );
-  assertPrivatePath(
-    selection.webhookSecretFile,
-    "web2_telegram_webhook_secret_file_invalid",
-  );
-  assert(
-    selection.botTokenFile !== selection.webhookSecretFile,
-    "web2_telegram_secret_files_must_be_distinct",
-  );
   if (selection.apiOrigin !== undefined) {
     assertHttpsOrigin(selection.apiOrigin, "web2_telegram_api_origin_invalid");
   }
@@ -196,11 +231,13 @@ export function validateWeb2TelegramPolicy(
         speechRaw.apiKeyFile,
         "web2_telegram_speech_api_key_file_invalid",
       );
-      assert(
-        speechRaw.apiKeyFile !== selection.botTokenFile &&
-          speechRaw.apiKeyFile !== selection.webhookSecretFile,
-        "web2_telegram_secret_files_must_be_distinct",
-      );
+      if (!wizardManaged) {
+        assert(
+          speechRaw.apiKeyFile !== selection.botTokenFile &&
+            speechRaw.apiKeyFile !== selection.webhookSecretFile,
+          "web2_telegram_secret_files_must_be_distinct",
+        );
+      }
       if (speechRaw.endpoint !== undefined) {
         assertHttpsEndpoint(
           speechRaw.endpoint,
@@ -245,11 +282,14 @@ export function applyWeb2TelegramToGraph(
     return { graph, telegramEnabled: false, communitySpeech: false };
   }
 
+  const wizardManaged = selection.mode === "wizard-managed";
   const effectiveApiOrigin = selection.apiOrigin ?? "https://api.telegram.org";
-  assert(
-    graph.allowedOrigins.includes(effectiveApiOrigin),
-    "web2_telegram_api_origin_not_allowed",
-  );
+  if (!wizardManaged) {
+    assert(
+      graph.allowedOrigins.includes(effectiveApiOrigin),
+      "web2_telegram_api_origin_not_allowed",
+    );
+  }
   assert(
     !Object.values(graph.stateRoots).includes(selection.stateRoot),
     "web2_telegram_state_root_collision",
@@ -288,8 +328,12 @@ export function applyWeb2TelegramToGraph(
   graph.requiredRoles = [...new Set([...graph.requiredRoles, "telegram"])];
   graph.applicationBindings = [
     ...graph.applicationBindings,
-    { name: "TELEGRAM_BOT_ID", text: selection.botId },
-    { name: "TELEGRAM_BOT_GENERATION", text: String(selection.generation) },
+    ...(wizardManaged
+      ? [{ name: "TELEGRAM_WIZARD_MANAGED", text: "1" }]
+      : [
+          { name: "TELEGRAM_BOT_ID", text: selection.botId },
+          { name: "TELEGRAM_BOT_GENERATION", text: String(selection.generation) },
+        ]),
     ...(selection.apiOrigin
       ? [{ name: "TELEGRAM_API_ORIGIN", text: selection.apiOrigin }]
       : []),
@@ -310,8 +354,12 @@ export function applyWeb2TelegramToGraph(
   ];
   graph.secretBindings = [
     ...graph.secretBindings,
-    { name: "TELEGRAM_BOT_TOKEN", path: selection.botTokenFile },
-    { name: "TELEGRAM_WEBHOOK_SECRET", path: selection.webhookSecretFile },
+    ...(wizardManaged
+      ? []
+      : [
+          { name: "TELEGRAM_BOT_TOKEN", path: selection.botTokenFile },
+          { name: "TELEGRAM_WEBHOOK_SECRET", path: selection.webhookSecretFile },
+        ]),
     ...(speech.mode === "direct-endpoint"
       ? [{ name: "ALIGNMENT_ELEVENLABS_API_KEY", path: speech.apiKeyFile }]
       : []),
@@ -322,6 +370,14 @@ export function applyWeb2TelegramToGraph(
     telegramEnabled: true,
     communitySpeech: speech.mode === "community-speech-service",
   };
+}
+
+export function web2TelegramIsWizardManaged(
+  graph: Pick<NativeGraph, "applicationBindings">,
+): boolean {
+  return graph.applicationBindings.some(
+    (entry) => entry.name === "TELEGRAM_WIZARD_MANAGED" && entry.text === "1",
+  );
 }
 
 export function web2TelegramUsesSpeechService(
@@ -357,56 +413,64 @@ export async function verifyWeb2TelegramSecretCustody(
   const telegramRoot = graph.stateRoots.telegram;
   if (typeof telegramRoot !== "string" || telegramRoot.length === 0) return;
 
-  const botId = graph.applicationBindings.find(
-    (entry) => entry.name === "TELEGRAM_BOT_ID",
-  )?.text;
-  const rawGeneration = graph.applicationBindings.find(
-    (entry) => entry.name === "TELEGRAM_BOT_GENERATION",
-  )?.text;
-  assert(typeof botId === "string", "web2_telegram_bot_id_missing");
-  try {
-    telegramId(botId);
-  } catch {
-    throw new Error("web2_telegram_bot_id_invalid");
-  }
-  const generation = Number(rawGeneration);
-  assert(
-    typeof rawGeneration === "string" &&
-      String(generation) === rawGeneration &&
-      Number.isSafeInteger(generation) &&
-      generation > 0,
-    "web2_telegram_generation_invalid",
-  );
-
+  const wizardManaged = web2TelegramIsWizardManaged(graph);
   const botTokenBinding = graph.secretBindings.find(
     (entry) => entry.name === "TELEGRAM_BOT_TOKEN",
   );
   const webhookSecretBinding = graph.secretBindings.find(
     (entry) => entry.name === "TELEGRAM_WEBHOOK_SECRET",
   );
-  assert(botTokenBinding, "web2_telegram_bot_token_binding_missing");
-  assert(webhookSecretBinding, "web2_telegram_webhook_secret_binding_missing");
-  assert(
-    botTokenBinding.path !== webhookSecretBinding.path,
-    "web2_telegram_secret_files_must_be_distinct",
-  );
+  if (wizardManaged) {
+    assert(
+      !botTokenBinding && !webhookSecretBinding,
+      "web2_telegram_wizard_managed_static_secret_refused",
+    );
+  } else {
+    const botId = graph.applicationBindings.find(
+      (entry) => entry.name === "TELEGRAM_BOT_ID",
+    )?.text;
+    const rawGeneration = graph.applicationBindings.find(
+      (entry) => entry.name === "TELEGRAM_BOT_GENERATION",
+    )?.text;
+    assert(typeof botId === "string", "web2_telegram_bot_id_missing");
+    try {
+      telegramId(botId);
+    } catch {
+      throw new Error("web2_telegram_bot_id_invalid");
+    }
+    const generation = Number(rawGeneration);
+    assert(
+      typeof rawGeneration === "string" &&
+        String(generation) === rawGeneration &&
+        Number.isSafeInteger(generation) &&
+        generation > 0,
+      "web2_telegram_generation_invalid",
+    );
 
-  const botToken = await readPrivateSecretText(botTokenBinding.path, 4096);
-  assert(
-    botToken.startsWith(`${botId}:`) &&
-      botToken.length >= botId.length + 22 &&
-      !/\s/.test(botToken),
-    "web2_telegram_bot_token_invalid",
-  );
+    assert(botTokenBinding, "web2_telegram_bot_token_binding_missing");
+    assert(webhookSecretBinding, "web2_telegram_webhook_secret_binding_missing");
+    assert(
+      botTokenBinding.path !== webhookSecretBinding.path,
+      "web2_telegram_secret_files_must_be_distinct",
+    );
 
-  const webhookSecret = await readPrivateSecretText(
-    webhookSecretBinding.path,
-    4096,
-  );
-  assert(
-    /^[A-Za-z0-9_-]{32,256}$/.test(webhookSecret),
-    "web2_telegram_webhook_secret_invalid",
-  );
+    const botToken = await readPrivateSecretText(botTokenBinding.path, 4096);
+    assert(
+      botToken.startsWith(`${botId}:`) &&
+        botToken.length >= botId.length + 22 &&
+        !/\s/.test(botToken),
+      "web2_telegram_bot_token_invalid",
+    );
+
+    const webhookSecret = await readPrivateSecretText(
+      webhookSecretBinding.path,
+      4096,
+    );
+    assert(
+      /^[A-Za-z0-9_-]{32,256}$/.test(webhookSecret),
+      "web2_telegram_webhook_secret_invalid",
+    );
+  }
 
   const directSpeechBinding = graph.secretBindings.find(
     (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
@@ -418,11 +482,13 @@ export async function verifyWeb2TelegramSecretCustody(
       ),
       "elevenlabs_key_must_stay_in_host_speech_vault",
     );
-    assert(
-      directSpeechBinding.path !== botTokenBinding.path &&
-        directSpeechBinding.path !== webhookSecretBinding.path,
-      "web2_telegram_secret_files_must_be_distinct",
-    );
+    if (botTokenBinding && webhookSecretBinding) {
+      assert(
+        directSpeechBinding.path !== botTokenBinding.path &&
+          directSpeechBinding.path !== webhookSecretBinding.path,
+        "web2_telegram_secret_files_must_be_distinct",
+      );
+    }
     const speechKey = await readPrivateSecretText(
       directSpeechBinding.path,
       4096,

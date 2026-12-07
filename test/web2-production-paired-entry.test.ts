@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { Resolver } from "node:dns/promises";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -14,6 +14,17 @@ import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequ
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
+import { openInstalledCommunitySpeech } from "../deploy/linux/community-speech-bootstrap.ts";
+import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
+import { fetchCommunitySpeechSocket } from "../deploy/linux/community-speech-socket.ts";
+import { fetchCommunityTelegramSocket } from "../deploy/linux/community-telegram-socket.ts";
+import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
+import {
+  applyWeb2TelegramToGraph,
+  verifyWeb2TelegramSecretCustody,
+  web2TelegramIsWizardManaged,
+  web2TelegramUsesSpeechService,
+} from "../deploy/linux/web2-telegram-release.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
@@ -841,4 +852,595 @@ test("production paired wizard drives consumed registration through managed atta
     installedProfiles: { matching: true, mismatchRefused: true, updatedAfterRestart: true, oldHashRefused: true },
   }, null, 2) + "\n", { mode: 0o600 });
   t.diagnostic(report);
+});
+
+test("production bootstrap requires cfg.speech and wires installed Wizard Telegram connect, delivery, replace, restart, and disconnect", async (t) => {
+  const previous = process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+  process.env.CLOUDFLARE_CF_FETCH_ENABLED = "false";
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLOUDFLARE_CF_FETCH_ENABLED;
+    else process.env.CLOUDFLARE_CF_FETCH_ENABLED = previous;
+  });
+  const evidence = await mkdtemp(join(tmpdir(), "paired-telegram-"));
+  const services = await managedServicesFixture({ evidenceDirectory: evidence, deferredOriginal: true });
+  let wizard: Awaited<ReturnType<typeof hostedWizardFixture>> | undefined;
+  let hostSpeech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
+  let hostTelegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
+  let worker: Miniflare | undefined;
+  t.after(async () => {
+    try { await worker?.dispose(); } catch {}
+    try { await hostTelegram?.close(); } catch {}
+    try { await hostSpeech?.close(); } catch {}
+    try { await wizard?.close(); } finally { await services.close(); }
+  });
+
+  const bindingDirectory = join(evidence, "binding"), signingDirectory = join(evidence, "signing"),
+    nativeRuntimeDirectory = join(evidence, "native-runtime"),
+    telegramStateRoot = join(evidence, "telegram-do"),
+    readbackKeyFile = join(evidence, "readback.key");
+  await mkdir(bindingDirectory, { mode: 0o700 });
+  await mkdir(signingDirectory, { mode: 0o700 });
+  await mkdir(nativeRuntimeDirectory, { mode: 0o700 });
+  await mkdir(telegramStateRoot, { mode: 0o700 });
+  await writeFile(readbackKeyFile, randomBytes(32).toString("hex") + "\n", { mode: 0o600 });
+  const installPlanFile = join(bindingDirectory, "web2-original.json");
+  const activationFile = join(bindingDirectory, "web2-publishing-activation.json");
+  const installed = await services.linuxInputs({ directory: signingDirectory, installPlanFile });
+  const policy = parsePolicyDocument(installed.record.body.publisherPolicy);
+  const hostname = "wizard-telegram.example", origin = "https://" + hostname, ipv4 = "203.0.113.10";
+  const socket = createSocket("udp4");
+  const resolver = new Resolver({ timeout: 1000, tries: 1 });
+  const txtName = "_pirate-challenge." + hostname;
+  let txtValue = "unrelated TXT";
+  socket.on("message", (wire, peer) => {
+    const { id, questions: query } = decode(wire);
+    const q = query?.[0];
+    const answers: Answer[] = [];
+    if (q) {
+      if (q.type === "TXT" && q.name.toLowerCase() === txtName)
+        answers.push({ type: "TXT", name: q.name, class: "IN", ttl: 60, data: txtValue });
+      if (q.type === "A" && q.name.toLowerCase() === hostname)
+        answers.push({ type: "A", name: q.name, class: "IN", ttl: 60, data: ipv4 });
+    }
+    socket.send(encode({ type: "response", id, flags: AUTHORITATIVE_ANSWER, questions: query, answers }), peer.port, peer.address);
+  });
+  socket.bind(0, "127.0.0.1");
+  await once(socket, "listening");
+  resolver.setServers(["127.0.0.1:" + socket.address().port]);
+  t.after(() => new Promise<void>((resolve) => socket.close(() => resolve())));
+
+  const token = "filebase-token-" + randomBytes(8).toString("hex");
+  const pinned = new Map<string, Uint8Array>();
+  const pinTransport = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (request.headers.get("authorization") !== "Bearer " + token) return new Response("refused", { status: 401 });
+      if (url.pathname === "/api/v0/pin/ls")
+        return Response.json({ Keys: Object.fromEntries([...pinned.keys()].map((cid) => [cid, { Type: "recursive" }])) });
+      if (url.pathname === "/api/v0/add") {
+        const form = await request.formData();
+        const file = form.get("file");
+        assert(file instanceof File);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const expected = await preparePin(bytes, "application/json");
+        const cid = expected.uri.slice(7);
+        pinned.set(cid, bytes);
+        services.chain.contents.set(cid, bytes);
+        return Response.json({ Hash: cid });
+      }
+    }
+    if (publicGateways.some((gateway) => url.origin === gateway) && request.method === "GET") {
+      const cid = url.pathname.split("/").pop() ?? "";
+      const bytes = pinned.get(cid) ?? services.chain.contents.get(cid);
+      if (bytes) return new Response(new Uint8Array(bytes), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const bot1Token = "9121969577:ProdBootstrapBotOne_0123456789abcdef";
+  const bot2Token = "9221969588:ProdBootstrapBotTwo_0123456789abcdef";
+  const bots = new Map<string, { id: string; username: string }>([
+    [bot1Token, { id: "9121969577", username: "harborlightsbot" }],
+    [bot2Token, { id: "9221969588", username: "harbornightsbot" }],
+  ]);
+  const telegramCalls: Array<{
+    method: string;
+    botId: string;
+    token: string;
+    body: Record<string, unknown>;
+  }> = [];
+  const telegramWebhooks = new Map<string, { url: string; secretToken: string }>();
+  const telegramTransport: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(url.pathname);
+    if (!match) return new Response("not found", { status: 404 });
+    const [, suppliedToken, method] = match;
+    const bodyText =
+      typeof init?.body === "string"
+        ? init.body
+        : init?.body instanceof Uint8Array
+          ? new TextDecoder().decode(init.body)
+          : "";
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+    const bot = bots.get(suppliedToken!);
+    const botId = suppliedToken!.split(":")[0] ?? "";
+    telegramCalls.push({ method: method!, botId, token: suppliedToken!, body });
+    if (!bot) return Response.json({ ok: false, error_code: 401 }, { status: 401 });
+    if (method === "getMe") {
+      return Response.json({ ok: true, result: { id: Number(bot.id), is_bot: true, username: bot.username } });
+    }
+    if (method === "setWebhook") {
+      telegramWebhooks.set(bot.id, {
+        url: String(body.url ?? ""),
+        secretToken: String(body.secret_token ?? ""),
+      });
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "deleteWebhook") {
+      telegramWebhooks.delete(bot.id);
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "sendMessage") {
+      return Response.json({
+        ok: true,
+        result: { message_id: telegramCalls.length, chat: { id: body.chat_id }, text: body.text ?? "" },
+      });
+    }
+    return Response.json({ ok: true, result: true });
+  };
+
+  const durableScope = canonicalDigest({ fixture: "production Wizard Telegram", installationId: installed.installationId }),
+    hostFingerprint = "fixture-installation",
+    artifactDigest = hashText("disposable bootstrap artifact reference");
+  const sourceDigest = hashText(await readFile("deploy/linux/web2-production-bootstrap.ts", "utf8"));
+  const target: InstalledTarget = {
+    installationId: installed.installationId, daemonId: "fixture", docker: "/fixture/docker",
+    dockerSha256: "1".repeat(64), socket: "/fixture/docker.sock", dockerConfig: join(evidence, "docker"),
+    stateRoot: evidence, maintenanceDirectory: join(evidence, "maintenance"), resourceDirectory: join(evidence, "resources"),
+    outputDirectory: join(evidence, "output"), cwd: evidence, environment: {},
+    containers: [], hostWriters: [], allowedReadOnlyRoots: [], allowedWritableRoots: [],
+  };
+  const ingress = publicIngressFrom({
+    schema: "pirate.linux-public-ingress/1", origin, upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example", upstreamCaFile: join(evidence, "ca.pem"), upstreamCaSha256: "2".repeat(64),
+    executable: "/fixture/caddy", executableSha256: "3".repeat(64), configurationFile: join(evidence, "Caddyfile"),
+    dataDirectory: join(evidence, "ingress"), httpPort: 80, httpsPort: 443,
+    tls: { kind: "local-fixture-ca" },
+  });
+  const targetDigest = web2TargetDigest(target, ingress, nativeRuntimeDirectory);
+
+  // 1. Verify wizard-managed Telegram policy wiring into NativeGraph & capnp config
+  //    contains zero static Telegram secret bindings while enabling both
+  //    COMMUNITY_TELEGRAM_SERVICE and COMMUNITY_SPEECH_SERVICE.
+  const baseGraph: NativeGraph = {
+    installationId: installed.installationId,
+    durableScope,
+    releaseRoot: "/opt/pirate/release",
+    schemaPath: "/opt/pirate/release/workerd.capnp",
+    stateRoots: {
+      database: join(evidence, "db"),
+      objects: join(evidence, "obj"),
+      jobs: join(evidence, "jobs"),
+      scheduler: join(evidence, "sched"),
+      readiness: join(evidence, "ready"),
+    },
+    socket: join(evidence, "workerd.sock"),
+    applicationBindings: [],
+    actors: [],
+    requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
+    queueConfiguration: { scope: durableScope },
+    maintenanceConfiguration: { scope: durableScope },
+    directoryRuntimeBinding: JSON.stringify({ origin }),
+    allowedOrigins: [origin],
+    secretBindings: [],
+    listenAddress: "127.0.0.1:8788",
+    tls: { keyFile: "/etc/pirate/tls.key", certificateFile: "/etc/pirate/tls.crt" },
+    migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+    probePlanFile: "/opt/pirate/release/probe-plan.json",
+    readbackKeyFile,
+  };
+  const applied = applyWeb2TelegramToGraph(baseGraph, {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+  });
+  assert.equal(applied.telegramEnabled, true);
+  assert.equal(applied.communitySpeech, true);
+  assert.equal(web2TelegramIsWizardManaged(applied.graph), true);
+  assert.equal(web2TelegramUsesSpeechService(applied.graph), true);
+  assert.equal(applied.graph.secretBindings.length, 0);
+  await verifyWeb2TelegramSecretCustody(applied.graph);
+  const capnp = renderFullNativeConfig(applied.graph, "serve", "1".repeat(64), undefined, applied.graph.socket, true, true, true);
+  assert(capnp.includes('name="COMMUNITY_TELEGRAM_SERVICE",service="community-telegram"'));
+  assert(capnp.includes('name="COMMUNITY_SPEECH_SERVICE",service="community-speech"'));
+  assert(capnp.includes('name="TELEGRAM_SIGNUP_FREE"'));
+  assert(capnp.includes('name="TELEGRAM_WIZARD_MANAGED",text="1"'));
+
+  const authority = {
+    client: services.chain.client, send: pinTransport, now: () => BigInt(Math.floor(Date.now() / 1000)),
+    deployment: policyDocument(policy).deployment, registrar: policy.registrar,
+    registrarRevision: BigInt(policy.registrarRevision), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
+  };
+  let configPath: string | undefined;
+  let wizardDir: string | undefined;
+  let factory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
+  wizard = await hostedWizardFixture({
+    scriptedInstallation: true,
+    productionEntry: {
+      hostInstallationId: installed.installationId, chain: services.chain, policy, notice: "explicit local fixture notice",
+      async retainInstallPlan(draft, scripted) {
+        const plan: Web2InstallPlan = {
+          schema: "pirate.linux-web2-install-plan/1", planId: scripted.planId,
+          installationId: installed.installationId, generation: 1, durableScope, draft,
+          releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest,
+          targetDigest, hostFingerprint, enrollment: await authenticateWeb2InstallEnrollment(authority, draft),
+          registrationAuthority: {
+            registrar: authority.registrar, registrarRevision: String(authority.registrarRevision),
+            maxSafeBlockAgeSeconds: String(authority.maxSafeBlockAgeSeconds),
+          },
+        };
+        await writeFile(installPlanFile, canonical(installed.provisionSigner(plan)), { flag: "wx", mode: 0o600 });
+        await writeFile(activationFile, "", { flag: "wx", mode: 0o600 });
+        return {
+          ...scripted, planDigest: canonicalDigest(plan),
+          binding: {
+            generation: plan.generation, planId: plan.planId, durableScope, targetDigest, hostFingerprint,
+            releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest,
+          },
+        };
+      },
+      async open({ directory, deployment, configuration, notice, transport }) {
+        wizardDir = directory;
+        if (!configPath) {
+          const controlDirectory = join(directory, "control");
+          await mkdir(controlDirectory, { mode: 0o700 });
+          const baseConfig = {
+            schema: "pirate.production-web2-bootstrap/1" as const,
+            installationId: installed.installationId,
+            controlDirectory,
+            trust: installed.trust,
+            bootstrap: installed.provisionSigner({
+              schema: "pirate.linux-web2-bootstrap-release/1", artifactDigest, sourceDigest,
+            }),
+            bindingPolicy: installed.provisionSigner({
+              schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
+              bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
+              graph: { installationId: installed.installationId, durableScope, readbackKeyFile },
+              origin, target, ingress, nativeRuntimeDirectory, hostFingerprint,
+              telegram: {
+                schema: "pirate.web2-telegram-policy/1",
+                enabled: true,
+                mode: "wizard-managed",
+                stateRoot: telegramStateRoot,
+              },
+              publisherCustody: { keyReference: services.registration.custody.keyReference,
+                generation: services.registration.custody.generation, publisher: services.registration.custody.publisher },
+              currentAdmissionFile: join(bindingDirectory, "admission.json"), bindingDirectory,
+            }),
+            keyAuthenticationFile: installed.keyAuthenticationFile,
+            keyAgent: { socket: installed.keyAgentSocket, web2SigningDirectory: signingDirectory },
+            managedInputsFile: installed.installedInputsFile, managedInputsTrust: installed.trust,
+            rpcTransportUrl: deployment.rpcUrl, signingOrigin: "https://signing.example", wizardDirectory: directory,
+            media: { keyRef: "community-media", keyGeneration: 1 },
+            dns: { serverIpv4: ipv4 },
+            canonicalIngress: { port: 443, caFile: join(directory, "unused-ca.pem") },
+            wizard: { policy: installed.record.body.publisherPolicy, notice, configuration, deployment },
+          };
+          // 2. Omitting cfg.speech must fail closed unconditionally.
+          const missingSpeechPath = join(directory, "backend-no-speech.json");
+          await writeFile(missingSpeechPath, canonical(baseConfig), { mode: 0o600, flag: "wx" });
+          await assert.rejects(
+            createProductionWeb2BootstrapInputs(missingSpeechPath),
+            /production_web2_configuration_keys_changed/,
+          );
+
+          configPath = join(directory, "backend.json");
+          await writeFile(
+            configPath,
+            canonical({ ...baseConfig, speech: { keyRef: "community-speech", keyGeneration: 1 } }),
+            { mode: 0o600, flag: "wx" },
+          );
+        }
+        factory = await createProductionWeb2BootstrapInputs(configPath, {
+          hostedTransport: transport,
+          managedTransport: installed.transport,
+          dnsResolver: resolver,
+          pinTransport,
+          contentTransport: pinTransport,
+          speechTransport: async (request: Request) =>
+            request.headers.get("xi-api-key") === "sk_fixture_prod_speech"
+              ? Response.json({ subscription: { tier: "starter" } })
+              : new Response("refused", { status: 401 }),
+          telegramTransport,
+        });
+        assert(factory.communitySpeech, "production bootstrap must supply communitySpeech unconditionally");
+        assert(factory.communityTelegram, "production bootstrap must supply communityTelegram");
+        return factory;
+      },
+    },
+  });
+  const f = wizard;
+  assert(factory && wizardDir);
+
+  // 3. Drive disposable community through DNS, storage, required speech, install,
+  //    registration, and publishing attach to live using the normal production constructor.
+  let view = await f.send("dns-select", { name: f.communityName, hostname });
+  txtValue = view.dns?.challenge?.value ?? "";
+  assert.equal((await f.send("dns-check", {})).dns?.control, "verified");
+  await f.send("storage-save", { requestId: randomBytes(16).toString("hex"), token, baseGeneration: null });
+  const blockedPrepare = await f.post("prepare", f.prepareInput);
+  assert.equal(blockedPrepare.status, 409);
+  assert.equal(blockedPrepare.body.code, "web2_speech_credential_required");
+  await f.send("speech-save", {
+    requestId: randomBytes(16).toString("hex"),
+    apiKey: "sk_fixture_prod_speech",
+    baseGeneration: null,
+  });
+  view = await f.prepare();
+  view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+  await f.install();
+  await f.mine();
+  view = await f.send("reconcile", {});
+  const regOp = view.enrollment?.operations.find((op) => op.kind === "registration" && op.state === "consumed");
+  assert(regOp?.transactionHash);
+  const tx = await services.chain.client.getTransaction({ hash: regOp.transactionHash as Hex });
+  assert(tx.type === "eip1559" && tx.to !== null && tx.blockHash !== null);
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: tx.chainId, nonce: tx.nonce, gas: tx.gas,
+    maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
+    to: tx.to, value: tx.value, data: tx.input, accessList: tx.accessList,
+  }, { r: tx.r, s: tx.s, v: tx.v });
+  const wizardOriginal = await readPrivateJSON<Journal>(f.journal);
+  assert(view.enrollment && wizardOriginal.plan && wizardOriginal.installDraft);
+  const { configuration, deployment } = wizardOriginal.installDraft;
+  const derived = structuredClone(services.registration);
+  Object.assign(derived.scope, {
+    enrollmentId: view.enrollment.enrollmentId,
+    installationId: configuration.installationId,
+    deploymentDigest: hashJson(deployment),
+    communityId: configuration.communityId,
+    origin: configuration.app.origin,
+    controller: configuration.controller,
+    publisher: configuration.publisher,
+    postsContract: configuration.postsContract,
+    policy: configuration.policies.admission,
+  });
+  Object.assign(derived.grant, {
+    communityId: configuration.communityId,
+    communityOrigin: configuration.app.origin,
+    policy: configuration.policies.admission,
+    destination: { chainId: configuration.chainId, postsContract: configuration.postsContract, publisher: configuration.publisher },
+  });
+  derived.grant.sha256 = ownerGrantDigest(derived.grant);
+  derived.deployment = deployment;
+  derived.configurationSha256 = hashJson(configuration);
+  derived.registrationOriginal = { plan: wizardOriginal.plan, rawTransaction: raw, transactionHash: regOp.transactionHash as Hex };
+  const derivedSigned = installed.provisionSigner(derived);
+  await services.admitDerivedRegistration(derivedSigned);
+  const derivedInputs = await provisionWeb2ManagedServiceInputs({
+    body: {
+      schema: "pirate.linux-web2-managed-service-inputs/1",
+      installationId: installed.installationId,
+      serviceTrust: installed.trust,
+      registration: derivedSigned,
+      publisherPolicy: installed.record.body.publisherPolicy,
+      managedProfileHash: hashText("managed fixture profile"),
+      managedProfileGeneration: 1,
+    },
+    trust: installed.trust,
+    signing: installed.key,
+    keyReference: "host-issuer",
+    generation: 1,
+  });
+  await writeFile(installed.installedInputsFile, canonical(derivedInputs), { mode: 0o600 });
+  view = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+  view = await f.send("publishing-authorize", {
+    signature: await f.sign(view.publishing!.typedData),
+    requestDigest: view.publishing!.requestDigest,
+    reviewed: true,
+  });
+  view = await f.send("publishing-attach", {});
+  assert.equal(view.publishing?.live, true);
+  assert.equal(view.telegram?.state, "disconnected");
+
+  // 4. Open real host Unix-domain speech & Telegram proxies against the same
+  //    Wizard state directory and boot the real linux-community Worker +
+  //    TelegramSignupFreeState DO wired to COMMUNITY_TELEGRAM_SERVICE.
+  const plan = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile);
+  const finalPlan = verifyRecord(plan, installed.trust);
+  const nativeOriginal = canonical({
+    schema: "pirate.web2-native-application-original/1", trust: installed.trust,
+    durableScope: finalPlan.durableScope, record: plan,
+    release: installed.provisionSigner({
+      schema: "pirate.complete-linux-web2-release/1",
+      artifactDigest: finalPlan.releaseArtifactDigest, sourceDigest: finalPlan.releaseSourceDigest,
+      graph: { installationId: finalPlan.installationId, durableScope: finalPlan.durableScope,
+        directoryRuntimeBinding: JSON.stringify(finalPlan.draft.deployment) },
+    }),
+  });
+  const app = await build({ entryPoints: ["services/linux-community.ts"], bundle: true, write: false,
+    format: "esm", platform: "browser", external: ["node:*"], logLevel: "silent" });
+  const startHostAndWorker = async (initialize = false) => {
+    await worker?.dispose();
+    await hostTelegram?.close();
+    await hostSpeech?.close();
+    hostSpeech = await openInstalledCommunitySpeech(wizardDir!, factory!.binding, factory!.communitySpeech!);
+    hostTelegram = await openInstalledCommunityTelegram(wizardDir!, factory!.binding, factory!.communityTelegram!);
+    const telegramSocketPath = hostTelegram.socketPath;
+    const speechSocketPath = hostSpeech.socketPath;
+    worker = new Miniflare({
+      name: "linux-telegram-wizard-managed",
+      modules: true,
+      script: app.outputFiles[0]!.text,
+      compatibilityDate: "2026-08-06",
+      compatibilityFlags: ["nodejs_compat"],
+      d1Databases: { DB: "paired-telegram-db" },
+      d1Persist: join(evidence, "tg-app-d1"),
+      r2Buckets: ["MEDIA"],
+      durableObjects: {
+        TELEGRAM_SIGNUP_FREE: { className: "TelegramSignupFreeState", useSQLite: true },
+      },
+      durableObjectsPersist: join(evidence, "tg-app-do"),
+      bindings: {
+        NATIVE_APPLICATION_ORIGINAL_JSON: nativeOriginal,
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+        WEB2_PUBLISHING_ACTIVATION_JSON: await readFile(activationFile, "utf8"),
+        RECOGNITION_PROFILE_JSON: JSON.stringify(configuration.policies.recognition),
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + Buffer.from(services.publisherKey).toString("hex"),
+        TELEGRAM_WIZARD_MANAGED: "1",
+      },
+      serviceBindings: {
+        COMMUNITY_PIN_SERVICE: async () => new MiniflareResponse(null, { status: 503 }),
+        MANAGED_RELEASE_SERVICE: async (request: MiniflareRequest) =>
+          services.health(Object.fromEntries(request.headers)),
+        COMMUNITY_SPEECH_SERVICE: async (request: MiniflareRequest) => {
+          const res = await fetchCommunitySpeechSocket(
+            speechSocketPath,
+            new Request(request.url, {
+              method: request.method,
+              headers: Object.fromEntries(request.headers),
+              body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+            }),
+          );
+          return new MiniflareResponse(await res.arrayBuffer(), {
+            status: res.status,
+            headers: Object.fromEntries(res.headers),
+          });
+        },
+        COMMUNITY_TELEGRAM_SERVICE: async (request: MiniflareRequest) => {
+          const res = await fetchCommunityTelegramSocket(
+            telegramSocketPath,
+            new Request(request.url, {
+              method: request.method,
+              headers: Object.fromEntries(request.headers),
+              body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+            }),
+          );
+          return new MiniflareResponse(await res.arrayBuffer(), {
+            status: res.status,
+            headers: Object.fromEntries(res.headers),
+          });
+        },
+      },
+      outboundService: async (request: MiniflareRequest) => {
+        const url = new URL(request.url);
+        assert([new URL(deployment.rpcUrl).origin, ...deployment.ipfsGateways.map(gateway => new URL(gateway).origin)].includes(url.origin));
+        const result = await fetch(request.url, { method: request.method, headers: Object.fromEntries(request.headers),
+          body: request.method === "POST" ? await request.arrayBuffer() : undefined });
+        return new MiniflareResponse(await result.arrayBuffer(), { status: result.status, headers: Object.fromEntries(result.headers) });
+      },
+    });
+    if (initialize) {
+      const db = await worker.getD1Database("DB");
+      await db.batch([
+        db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT NOT NULL, original_json TEXT NOT NULL)"),
+        db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
+      ]);
+      const migrationFiles = (await readdir("apps/community-wizard/infra/migrations"))
+        .filter((name) => name.endsWith(".sql"))
+        .sort();
+      for (const name of migrationFiles) {
+        const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
+        await db.exec(migration.replace(/--[^\n]*/g, "").replace(/\r?\n/g, " "));
+      }
+      await initializeWeb2NativeOriginal(db, nativeOriginal);
+    }
+  };
+  await startHostAndWorker(true);
+
+  const deliverStartUpdate = async (updateId: number, secretToken: string) =>
+    worker!.dispatchFetch(origin + "/api/telegram/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": secretToken,
+      },
+      body: JSON.stringify({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 70001, type: "private" },
+          from: { id: 70001, is_bot: false, first_name: "Guest" },
+          text: "/start",
+        },
+      }),
+    });
+  const waitForBotReply = async (botId: string, expectedToken: string, method: "sendMessage" | "editMessageText", minCount: number) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const sent = telegramCalls.filter((c) => c.method === method && c.botId === botId);
+      if (sent.length >= minCount) {
+        assert.equal(sent[sent.length - 1]!.token, expectedToken);
+        return sent[sent.length - 1]!;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(
+      `timed out waiting for ${method} for bot ${botId}; calls=${JSON.stringify(telegramCalls.map((c) => ({ method: c.method, botId: c.botId })))}`,
+    );
+  };
+
+  // Before connecting: webhook delivery fails closed with 404.
+  const preConnect = await deliverStartUpdate(1, "any-secret-token");
+  assert.equal(preConnect.status, 404, await preConnect.clone().text());
+
+  // Connect Bot 1 through the production Wizard -> @harborlightsbot -> simulated delivery works.
+  const conn1 = await f.send("telegram-connect", {
+    botToken: bot1Token,
+    requestId: "a".repeat(32),
+    baseGeneration: 0,
+  });
+  assert.equal(conn1.telegram?.state, "connected");
+  assert.equal(conn1.telegram?.username, "@harborlightsbot");
+  assert.equal(conn1.telegram?.generation, 1);
+  const hook1 = telegramWebhooks.get("9121969577");
+  assert(hook1 && hook1.url === origin + "/api/telegram/webhook" && hook1.secretToken.length >= 32);
+  assert.equal((await lstat(join(wizardDir, "telegram-bot/bot-token.secret"))).mode & 0o777, 0o600);
+  // Wrong secret rejected with 401; active Bot 1 secret delivers and replies with Bot 1 token.
+  assert.equal((await deliverStartUpdate(2, "wrong-secret-token")).status, 401);
+  assert.equal((await deliverStartUpdate(3, hook1.secretToken)).status, 200);
+  await waitForBotReply("9121969577", bot1Token, "sendMessage", 1);
+
+  // Replace Bot 1 with Bot 2 through the production Wizard -> old secret immediately rejected,
+  // Bot 1 webhook deleted, Bot 2 secret delivers and replies with Bot 2 token (no Worker restart).
+  const conn2 = await f.send("telegram-connect", {
+    botToken: bot2Token,
+    requestId: "b".repeat(32),
+    baseGeneration: 1,
+  });
+  assert.equal(conn2.telegram?.state, "connected");
+  assert.equal(conn2.telegram?.username, "@harbornightsbot");
+  assert.equal(conn2.telegram?.generation, 2);
+  assert.equal(telegramWebhooks.has("9121969577"), false);
+  const hook2 = telegramWebhooks.get("9221969588");
+  assert(hook2 && hook2.secretToken !== hook1.secretToken);
+  assert.equal((await deliverStartUpdate(4, hook1.secretToken)).status, 401);
+  assert.equal((await deliverStartUpdate(5, hook2.secretToken)).status, 200);
+  await waitForBotReply("9221969588", bot2Token, "sendMessage", 1);
+
+  // Restart production bootstrap, host sockets, and Worker -> Bot 2 survives restart and still delivers.
+  await f.restart();
+  await startHostAndWorker(false);
+  const restartedView = await f.state();
+  assert.equal(restartedView.telegram?.state, "connected");
+  assert.equal(restartedView.telegram?.username, "@harbornightsbot");
+  assert.equal(restartedView.telegram?.generation, 2);
+  assert.equal((await deliverStartUpdate(6, hook2.secretToken)).status, 200);
+  // Persistent DO storage refreshes the existing pinned picker via editMessageText after restart.
+  await waitForBotReply("9221969588", bot2Token, "editMessageText", 1);
+
+  // Disconnect Bot 2 -> webhook deleted, secrets removed, delivery immediately rejected (404),
+  // and stays disconnected across restart.
+  const disc = await f.send("telegram-disconnect", { baseGeneration: 2 });
+  assert.equal(disc.telegram?.state, "disconnected");
+  assert.equal(telegramWebhooks.has("9221969588"), false);
+  await assert.rejects(lstat(join(wizardDir, "telegram-bot/bot-token.secret")), /ENOENT/);
+  assert.equal((await deliverStartUpdate(7, hook2.secretToken)).status, 404);
+
+  await f.restart();
+  await startHostAndWorker(false);
+  assert.equal((await f.state()).telegram?.state, "disconnected");
+  assert.equal((await deliverStartUpdate(8, hook2.secretToken)).status, 404);
 });

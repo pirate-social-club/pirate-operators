@@ -25,6 +25,7 @@ import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs 
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
+import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
@@ -51,7 +52,7 @@ interface Configuration {
   signingOrigin: string;
   wizardDirectory: string;
   media: { keyRef: string; keyGeneration: number };
-  speech?: { keyRef: string; keyGeneration: number };
+  speech: { keyRef: string; keyGeneration: number };
   dns: { serverIpv4: string };
   canonicalIngress: { port: number; caFile: string };
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & { policy: unknown };
@@ -65,6 +66,7 @@ export interface Web2ProductionProofSeam {
   contentTransport?: IpfsTransport;
   pinTransport?: IpfsTransport;
   speechTransport?: SpeechProbeTransport;
+  telegramTransport?: typeof fetch;
   dnsResolver?: DnsResolver;
 }
 
@@ -107,9 +109,20 @@ export async function createProductionWeb2BootstrapInputs(
   const cfg = await readPrivateJSON<Configuration>(configurationFile, 16 * 1024 ** 2);
   const allowedKeys = ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
-    "media", "dns", "canonicalIngress", "wizard", ...(Object.hasOwn(cfg, "speech") ? ["speech"] : [])];
+    "media", "speech", "dns", "canonicalIngress", "wizard"];
   exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
+  assert(
+    cfg.speech &&
+      typeof cfg.speech === "object" &&
+      !Array.isArray(cfg.speech) &&
+      typeof cfg.speech.keyRef === "string" &&
+      cfg.speech.keyRef.length > 0 &&
+      Number.isSafeInteger(cfg.speech.keyGeneration) &&
+      cfg.speech.keyGeneration > 0,
+    "production_web2_speech_configuration_required",
+  );
+  exactKeys(cfg.speech as unknown as Record<string, unknown>, ["keyRef", "keyGeneration"]);
   // Signed inventory keys are public filenames. Keep screening their values
   // and the rest of the configuration for embedded private signing material.
   const screenedConfiguration = JSON.stringify(cfg, function (this: unknown, key, value: unknown) {
@@ -460,16 +473,18 @@ export async function createProductionWeb2BootstrapInputs(
           });
         },
         publisherKey: { reference: custodyBinding.keyReference, generation: custodyBinding.generation } },
-      ...(cfg.speech
-        ? {
-            communitySpeech: {
-              channel,
-              keyRef: cfg.speech.keyRef,
-              keyGeneration: cfg.speech.keyGeneration,
-              ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
-            },
-          }
-        : {}),
+      communitySpeech: {
+        channel,
+        keyRef: cfg.speech.keyRef,
+        keyGeneration: cfg.speech.keyGeneration,
+        ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
+      },
+      communityTelegram: {
+        ...(bindingPolicy.telegram?.enabled && bindingPolicy.telegram.apiOrigin
+          ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+          : {}),
+        ...(proofSeam.telegramTransport ? { transport: proofSeam.telegramTransport } : {}),
+      },
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -488,19 +503,26 @@ export async function createProductionWeb2BootstrapInputs(
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
         const speechCredential =
           input.speechCredential ??
-          (cfg.speech
-            ? await openCommunitySpeechVault({
-                stateRoot: input.directory,
-                lease,
-                channel,
-                keyRef: cfg.speech.keyRef,
-                keyGeneration: cfg.speech.keyGeneration,
-                installationId: cfg.installationId,
-                ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
-              })
-            : undefined);
+          await openCommunitySpeechVault({
+            stateRoot: input.directory,
+            lease,
+            channel,
+            keyRef: cfg.speech.keyRef,
+            keyGeneration: cfg.speech.keyGeneration,
+            installationId: cfg.installationId,
+            ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
+          });
+        const telegram =
+          input.telegram ??
+          await openCommunityTelegramSetup({
+            stateRoot: input.directory,
+            ...(bindingPolicy.telegram?.enabled && bindingPolicy.telegram.apiOrigin
+              ? { apiOrigin: bindingPolicy.telegram.apiOrigin }
+              : {}),
+            ...(proofSeam.telegramTransport ? { transport: proofSeam.telegramTransport } : {}),
+          });
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, ...(speechCredential ? { speechCredential } : {}), dns, hostInstallationId: cfg.installationId,
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {

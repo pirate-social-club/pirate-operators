@@ -8,3 +8,9 @@ export const communityPinSocket = (readbackKeyFile: string) =>
  * without exposing the encrypted vault's plaintext API key into Worker env. */
 export const communitySpeechSocket = (readbackKeyFile: string) =>
   join(dirname(readbackKeyFile), "community-speech.sock");
+
+/** Private host socket mediating Wizard-managed Telegram webhook verification
+ * and Bot API calls from the Worker without exposing bot tokens or webhook
+ * secrets into Worker env or signed graphs. */
+export const communityTelegramSocket = (readbackKeyFile: string) =>
+  join(dirname(readbackKeyFile), "community-telegram.sock");

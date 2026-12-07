@@ -50,8 +50,10 @@ import {
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
+import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
+import type { Web2TelegramSetup } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
@@ -64,6 +66,7 @@ export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
+  communityTelegram?: CommunityPackageTelegram;
   /** Release only the foreground control lock after its listeners have stopped.
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
@@ -73,6 +76,7 @@ export interface Web2BootstrapInputs {
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
+    telegram?: Web2TelegramSetup;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -304,6 +308,7 @@ export async function launchWeb2LocalInstallation(
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
+  let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
   try {
     if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
     if (inputs.communitySpeech) {
@@ -311,6 +316,13 @@ export async function launchWeb2LocalInstallation(
         runtime.wizardDirectory,
         inputs.binding,
         inputs.communitySpeech,
+      );
+    }
+    if (inputs.communityTelegram) {
+      telegram = await openInstalledCommunityTelegram(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communityTelegram,
       );
     }
     const paired = await startPairedOperator({
@@ -330,6 +342,7 @@ export async function launchWeb2LocalInstallation(
           authorization,
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech ? {speechCredential:speech.vault} : {}),
+          ...(telegram ? {telegram:telegram.setup} : {}),
         }),
     });
     const pairingCode = secret.toString("base64url");
@@ -347,12 +360,14 @@ export async function launchWeb2LocalInstallation(
       origin: paired.origin + "/?setup=linux-web2",
       pairingCode,
       ...(speech ? { speechCredential: speech.vault } : {}),
+      ...(telegram ? { telegramSetup: telegram.setup } : {}),
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
           // Stop explicit service ingress first; closing only setup never does so.
           await installation.shutdownService();
           await closeSetup();
+          await telegram?.close();
           await speech?.close();
           await storage?.close();
           await inputs.closeControl();
@@ -366,6 +381,7 @@ export async function launchWeb2LocalInstallation(
     const cleanup = async () => {
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
+      await telegram?.close();
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();
