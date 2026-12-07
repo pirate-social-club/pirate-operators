@@ -17,6 +17,8 @@ function SongPost(props: {
   post: CommunityPost;
   titleHref?: string;
   nativeNavigation?: boolean;
+  detail?: boolean;
+  crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
 }) {
@@ -27,6 +29,7 @@ function SongPost(props: {
       artist={props.post.mediaArtist}
       titleHref={props.titleHref}
       nativeNavigation={props.nativeNavigation}
+      detail={props.detail}
     >
       <SongPlayer
         compact
@@ -49,6 +52,7 @@ export function CommunityPostCard(props: {
   menuActions?: readonly ContentAction[];
   flush?: boolean;
   detail?: boolean;
+  crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
 }) {
@@ -200,6 +204,8 @@ export function CommunityPostCard(props: {
             post={props.post}
             titleHref={props.titleHref}
             nativeNavigation={props.nativeNavigation}
+            detail={props.detail}
+            crossOrigin={props.crossOrigin}
             isolatePlayback={props.isolatePlayback}
             crossOrigin={props.crossOrigin}
           />

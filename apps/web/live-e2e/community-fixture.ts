@@ -192,7 +192,7 @@ export async function serveCommunity(
             mirrors: [],
           });
     if (path === "/api/public/community")
-      return json({ name: "Browser Fixture Community" });
+      return json({ communityId, name: "Browser Fixture Community" });
     if (path === "/api/capabilities")
       return json({
         schema: "pirate.community-capabilities/1",

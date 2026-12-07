@@ -14,6 +14,6 @@ export default defineConfig({
     target: "es2022",
     assetsDir: "app/assets",
     manifest: true,
-    modulePreload: false,
+    modulePreload: { polyfill: false },
   },
 });

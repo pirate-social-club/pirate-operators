@@ -1,9 +1,8 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
 
-// The real CommunityProfilePage over a scripted ProfileClient: the fixture
-// replaces only the profile service, the boundary the route's integration
-// reads through. Shared with the owner UI browser fixture.
+// Reused from origin/main (`f4605c0`): real CommunityProfilePage over a
+// scripted ProfileClient boundary.
 const meta = {
   title: "Shell/Screens/Profile",
   tags: ["screen"],
@@ -27,7 +26,9 @@ export const Populated: Story = {};
 export const NoNameYet: Story = { args: { scenario: "empty" } };
 export const Loading: Story = { args: { scenario: "loading" } };
 export const SignedOut: Story = { args: { scenario: "signed-out" } };
-export const ProfileUnavailableOnce: Story = { args: { scenario: "read-error" } };
+export const ProfileUnavailableOnce: Story = {
+  args: { scenario: "read-error" },
+};
 export const ActivityUnavailableOnce: Story = {
   args: { scenario: "activity-error" },
 };

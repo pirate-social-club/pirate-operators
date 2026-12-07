@@ -42,10 +42,17 @@ export function PostComposerStepFooter(props: {
   steps: ComposerSteps;
   runtime?: SongFlowRuntime;
   release: CommunityReleaseUI;
+  uploading?: boolean;
+  onPreparingChange?: (preparing: boolean) => void;
 }) {
   const controller = props.controller;
   const placement = () => props.placement ?? "fixed";
-  const [preparing, setPreparing] = createSignal(false);
+  const [localPreparing, setLocalPreparing] = createSignal(false);
+  const preparing = () => props.uploading === true || localPreparing();
+  const setPreparing = (next: boolean) => {
+    setLocalPreparing(next);
+    props.onPreparingChange?.(next);
+  };
   let advancing = false;
   let live = true;
   onCleanup(() => {
@@ -129,29 +136,48 @@ export function PostComposerStepFooter(props: {
     if (live) props.steps.set(target);
   };
 
+  const uploadingView = () =>
+    preparing() || props.runtime?.uploading === true;
+
   const forward = () => (
     <Show
-      when={props.steps.isLast()}
+      when={!uploadingView()}
       fallback={
-        <Button
-          class={controller.isMobile() ? "w-full" : undefined}
-          data-composer-forward
-          disabled={!canAdvance()}
-          loading={preparing()}
-          onClick={() => void goNext()}
-          size="lg"
-        >
-          {controller.copy.actions.continue}
-        </Button>
+        <Show when={props.runtime?.onStopUpload}>
+          <Button
+            class={controller.isMobile() ? "h-12 w-full" : undefined}
+            onClick={() => props.runtime?.onStopUpload?.()}
+            size="lg"
+            variant="outline"
+          >
+            Stop
+          </Button>
+        </Show>
       }
     >
-      <PublishButton
-        class={controller.isMobile() ? "h-12 w-full" : undefined}
-        controller={controller}
-        label={controller.submit.label}
-        onClick={controller.submit.onSubmit}
-        size="lg"
-      />
+      <Show
+        when={props.steps.isLast()}
+        fallback={
+          <Button
+            class={controller.isMobile() ? "w-full" : undefined}
+            data-composer-forward
+            disabled={!canAdvance()}
+            loading={preparing()}
+            onClick={() => void goNext()}
+            size="lg"
+          >
+            {controller.copy.actions.continue}
+          </Button>
+        }
+      >
+        <PublishButton
+          class={controller.isMobile() ? "h-12 w-full" : undefined}
+          controller={controller}
+          label={controller.submit.label}
+          onClick={controller.submit.onSubmit}
+          size="lg"
+        />
+      </Show>
     </Show>
   );
 
@@ -159,7 +185,11 @@ export function PostComposerStepFooter(props: {
   // Earlier steps have no such button, so an audio upload that fails on
   // Continue would otherwise leave the author on the release step with no explanation.
   const stepError = (className?: string) => (
-    <Show when={!props.steps.isLast() && controller.submit.error}>
+    <Show
+      when={
+        !uploadingView() && !props.steps.isLast() && controller.submit.error
+      }
+    >
       {(message) => (
         <div aria-live="polite" class={className} role="alert">
           <FormNote tone="warning">{message()}</FormNote>
@@ -198,7 +228,7 @@ export function PostComposerStepFooter(props: {
     const mobile = controller.isMobile();
     const wayOut = () => (
       <Show
-        when={!props.steps.isFirst() && !locked()}
+        when={!uploadingView() && !props.steps.isFirst() && !locked()}
         fallback={
           <IconButton
             aria-label="Close composer"
@@ -229,11 +259,13 @@ export function PostComposerStepFooter(props: {
       >
         {wayOut()}
         <Type
-          as="h2"
+          as="h1"
           class={mobile ? "text-center" : undefined}
           variant={mobile ? "h3" : "h2"}
         >
-          {controller.copy.steps[props.steps.current()]}
+          {uploadingView()
+            ? controller.copy.steps.song
+            : controller.copy.steps[props.steps.current()]}
         </Type>
       </header>
     );

@@ -7,7 +7,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 
 import {
-  Button,
   CardContent,
   IconButton,
   IconMusicNote,
@@ -117,10 +116,10 @@ export function SongStep(props: {
       ...state,
       primaryAudioUpload: null,
       primaryAudioLabel: undefined,
+      coverUpload: null,
+      coverLabel: undefined,
+      coverSource: undefined,
     }));
-    // Removing the audio returns to the text composer, matching the entry
-    // that selected it: with no song attached there is nothing to review.
-    controller.tabs.onTabChange("text");
   };
 
   return (
@@ -196,60 +195,45 @@ export function SongStep(props: {
         </Show>
       </section>
 
-      <section aria-labelledby="song-stems-label" class="space-y-2">
-        <FieldLabel
-          htmlFor="song-stem-instrumental"
-          label="Instrumental and vocals"
-          required
+      <section class="grid grid-cols-2 gap-3">
+        <StemSlot
+          file={song().instrumentalAudioUpload ?? null}
+          id="song-stem-instrumental"
+          label="Instrumental"
+          attached={props.runtime?.stems?.instrumental === true}
+          locked={
+            props.runtime?.locked === true ||
+            props.runtime?.stems?.instrumental === true ||
+            props.runtime?.pendingStems?.instrumental === true
+          }
+          onChange={(file) =>
+            controller.song.update((current) => ({
+              ...current,
+              instrumentalAudioUpload: file,
+              instrumentalAudioLabel: file?.name,
+            }))
+          }
+          onReject={setFileError}
         />
-        <Type
-          as="p"
-          id="song-stems-label"
-          variant="caption"
-          class="-mt-1 text-muted-foreground"
-        >
-          Both are required to publish this song.
-        </Type>
-        <div class="divide-y divide-border-soft overflow-hidden rounded-[var(--radius-lg)] border border-border-soft">
-          <StemRow
-            file={song().instrumentalAudioUpload ?? null}
-            id="song-stem-instrumental"
-            label="Instrumental"
-            attached={props.runtime?.stems?.instrumental === true}
-            locked={
-              props.runtime?.locked === true ||
-              props.runtime?.stems?.instrumental === true ||
-              props.runtime?.pendingStems?.instrumental === true
-            }
-            onChange={(file) =>
-              controller.song.update((current) => ({
-                ...current,
-                instrumentalAudioUpload: file,
-                instrumentalAudioLabel: file?.name,
-              }))
-            }
-            onReject={setFileError}
-          />
-          <StemRow
-            file={song().vocalAudioUpload ?? null}
-            id="song-stem-vocals"
-            label="Vocals"
-            attached={props.runtime?.stems?.vocals === true}
-            locked={
-              props.runtime?.locked === true ||
-              props.runtime?.stems?.vocals === true ||
-              props.runtime?.pendingStems?.vocals === true
-            }
-            onChange={(file) =>
-              controller.song.update((current) => ({
-                ...current,
-                vocalAudioUpload: file,
-                vocalAudioLabel: file?.name,
-              }))
-            }
-            onReject={setFileError}
-          />
-        </div>
+        <StemSlot
+          file={song().vocalAudioUpload ?? null}
+          id="song-stem-vocals"
+          label="Vocals"
+          attached={props.runtime?.stems?.vocals === true}
+          locked={
+            props.runtime?.locked === true ||
+            props.runtime?.stems?.vocals === true ||
+            props.runtime?.pendingStems?.vocals === true
+          }
+          onChange={(file) =>
+            controller.song.update((current) => ({
+              ...current,
+              vocalAudioUpload: file,
+              vocalAudioLabel: file?.name,
+            }))
+          }
+          onReject={setFileError}
+        />
       </section>
 
       <section>
@@ -301,7 +285,7 @@ export function SongStep(props: {
 }
 
 /** Keep an uncertain stem's original file until its attachment is reconciled. */
-function StemRow(props: {
+function StemSlot(props: {
   file: File | null;
   id: string;
   label: string;
@@ -322,53 +306,49 @@ function StemRow(props: {
     props.onChange(file);
   };
   return (
-    <div class="grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-3 py-2">
-      <div class="min-w-0">
-        <Type as="p" variant="body-strong">
-          {props.label}
-        </Type>
-        <Show when={props.file}>
-          {(file) => (
-            <Type
-              as="p"
-              class="truncate text-muted-foreground"
-              variant="caption"
-            >
-              {file().name}
-            </Type>
-          )}
-        </Show>
-        <Show when={props.attached}>
-          <Type as="p" class="text-muted-foreground" variant="caption">
-            Attached
-          </Type>
-        </Show>
-      </div>
+    <div class="flex min-w-0 flex-col">
+      <FieldLabel htmlFor={props.id} label={props.label} required />
       <Show
         when={props.file || props.attached}
         fallback={
-          <Button
-            aria-label={`Add ${props.label.toLowerCase()}`}
+          <button
+            aria-label={`Add audio for ${props.label.toLowerCase()}`}
+            class="flex h-14 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-input bg-background px-3 text-base text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             disabled={props.locked}
-            leadingIcon={<IconPlus class="size-4" />}
             onClick={() => input?.click()}
-            size="sm"
-            variant="ghost"
+            type="button"
           >
-            Add
-          </Button>
+            <IconPlus class="size-4 shrink-0" />
+            <span class="truncate">Add audio</span>
+          </button>
         }
       >
-        <IconButton
-          aria-label={`Remove ${props.label.toLowerCase()}`}
-          disabled={props.locked}
-          onClick={() => {
-            if (!props.locked) props.onChange(null);
-          }}
-          variant="ghost"
-        >
-          <IconX class="size-5" />
-        </IconButton>
+        <div class="flex h-14 items-center gap-2 rounded-[var(--radius-lg)] border border-border-soft bg-background px-3">
+          <div class="min-w-0 flex-1">
+            <Show when={props.file}>
+              {(file) => (
+                <Type as="p" class="truncate" variant="caption">
+                  {file().name}
+                </Type>
+              )}
+            </Show>
+            <Show when={!props.file && props.attached}>
+              <Type as="p" class="truncate text-muted-foreground" variant="caption">
+                Attached
+              </Type>
+            </Show>
+          </div>
+          <IconButton
+            aria-label={`Remove ${props.label.toLowerCase()}`}
+            disabled={props.locked}
+            onClick={() => {
+              if (!props.locked) props.onChange(null);
+            }}
+            variant="ghost"
+          >
+            <IconX class="size-4" />
+          </IconButton>
+        </div>
       </Show>
       <input
         accept=".mp3,audio/mpeg"

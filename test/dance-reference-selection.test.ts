@@ -73,11 +73,16 @@ import {
 } from "../services/community-private-dance.ts";
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { preparePrivateDanceState } from "../services/dance-private-practice-state.ts";
+import { DancePrivateRequestSession } from "../services/dance-private-session.ts";
 import { createCommunityMediaReferenceAccess } from "../services/dance-protected-host.ts";
-import { projectReadyMediaRoutineSelection } from "../services/dance-reference-selection.ts";
+import {
+  projectPublishedSongDanceSelection,
+  projectReadyMediaRoutineSelection,
+} from "../services/dance-reference-selection.ts";
 import {
   createDancePublishedSongFactsByPostId,
   createDancePublishedSongProjection,
+  probeDanceSongAudio,
 } from "../services/dance-song-projection.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
@@ -1018,7 +1023,99 @@ test(
     );
     assert.equal(unseededCatalogue.status, 409);
 
-    // Prepare private-v2 Dance state -> capabilities.dance advertises pirate.dance-capability/2.
+    // 1b. Verify selectPublishedSong enforces session and actor fences
+    //     atomically on every D1 batch (context, probe/song-key, and selection):
+    //     - authority already invalid before preparePrivateDanceState creates 0 rows
+    //     - authority lost mid-flight before probe/mapping & selection creates 0 probe/key/selection rows
+    //     - authority lost before selection commit creates 0 selection rows
+    const countDanceRows = async (table: string) =>
+      Number(
+        (await runtime.db
+          .prepare(`SELECT count(*) AS n FROM ${table}`)
+          .first<{ n: number }>())?.n ?? 0,
+      );
+    const ctrl1 = await signIn(controller);
+    const ctrlReq1 = new Request(`${origin}/api/dance/songs/${allowedSong.post.postId}`, {
+      method: "POST",
+      headers: { origin, ...ctrl1.headers },
+    });
+    const ctrlSess1 = await DancePrivateRequestSession.open(ctrlReq1, runtime.db, {
+      communityId: config.communityId,
+      origin,
+    });
+    // Revoke session BEFORE any Dance write runs.
+    await runtime.db
+      .prepare("DELETE FROM community_sessions WHERE account_id=?")
+      .bind(ctrl1.accountId)
+      .run();
+    await assert.rejects(() =>
+      activeDance!.privateV2!.selectPublishedSong(
+        ctrlSess1.actor,
+        allowedSong.post.postId,
+        {
+          startSample: 0,
+          durationSamples: 6 * 48_000,
+          sessionFences: ctrlSess1.fences,
+        },
+      ),
+    );
+    assert.equal(await countDanceRows("dance_host_context"), 0);
+    assert.equal(await countDanceRows("dance_host_audio_probes"), 0);
+    assert.equal(await countDanceRows("dance_host_song_keys"), 0);
+    assert.equal(await countDanceRows("dance_host_selections"), 0);
+
+    // Authority lost mid-flight (after preparePrivateDanceState, inside probe
+    // before probe/song-key and selection batches): must create 0 probe/key/selection rows.
+    const ctrl2 = await signIn(controller);
+    const ctrlReq2 = new Request(`${origin}/api/dance/songs/${allowedSong.post.postId}`, {
+      method: "POST",
+      headers: { origin, ...ctrl2.headers },
+    });
+    const ctrlSess2 = await DancePrivateRequestSession.open(ctrlReq2, runtime.db, {
+      communityId: config.communityId,
+      origin,
+    });
+    await assert.rejects(() =>
+      activeDance!.privateV2!.selectPublishedSong(
+        ctrlSess2.actor,
+        allowedSong.post.postId,
+        {
+          startSample: 0,
+          durationSamples: 6 * 48_000,
+          sessionFences: ctrlSess2.fences,
+          probe: async (bytes) => {
+            await runtime.db
+              .prepare("DELETE FROM community_sessions WHERE account_id=?")
+              .bind(ctrl2.accountId)
+              .run();
+            return probeDanceSongAudio(bytes);
+          },
+        },
+      ),
+    );
+    assert.equal(await countDanceRows("dance_host_context"), 1);
+    assert.equal(await countDanceRows("dance_host_audio_probes"), 0);
+    assert.equal(await countDanceRows("dance_host_song_keys"), 0);
+    assert.equal(await countDanceRows("dance_host_selections"), 0);
+
+    // Authority lost before final selection commit (using revoked session fence
+    // directly on projectPublishedSongDanceSelection): creates 0 selection rows.
+    await assert.rejects(() =>
+      projectPublishedSongDanceSelection({
+        db: runtime.db,
+        config,
+        reads: publicReads,
+        currentConfiguration: async () => config,
+        postId: allowedSong.post.postId,
+        startSample: 0,
+        durationSamples: 6 * 48_000,
+        extraFences: ctrlSess2.fences,
+      }),
+    );
+    assert.equal(await countDanceRows("dance_host_selections"), 0);
+
+    // Prepare private-v2 Dance state -> idempotent over existing matching row (revision 1),
+    // and capabilities.dance advertises pirate.dance-capability/2.
     const prepared = await preparePrivateDanceState({
       db: runtime.db,
       config,

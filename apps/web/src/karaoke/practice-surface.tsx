@@ -338,8 +338,8 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                   }
                 >
                   <div class="flex flex-col items-center gap-3 text-center" role="status">
-                    <Type as="h2" variant="h3">{status().title}</Type>
                     <Spinner class="size-5" decorative />
+                    <Type as="h2" variant="h3">{status().title}</Type>
                   </div>
                 </Show>
               </div>

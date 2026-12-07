@@ -38,6 +38,9 @@ export async function preparePrivateDanceState(input: {
   config: CommunityConfig;
   policy: DancePrivatePolicyV2;
   policyHash: string;
+  /** Additional atomic D1 fences (e.g., authenticated session and actor binding
+   * fences) checked inside the accepting transaction before any row is created. */
+  extraFences?: readonly DanceFence[];
   /** Throw on lost/changed Root-selected profile or fresh configuration. This
    * check supplies no public grant, account, song or provider permission. */
   current(): void | Promise<void>;
@@ -45,7 +48,17 @@ export async function preparePrivateDanceState(input: {
   const db = input.db,
     config = structuredClone(input.config),
     policy = structuredClone(input.policy),
+    extraFences = structuredClone(input.extraFences ?? []),
     current = input.current;
+  for (const fence of extraFences) {
+    insist(
+      typeof fence?.sql === "string" &&
+        fence.sql.trim().length > 0 &&
+        Array.isArray(fence.values),
+      "dance_private_fence_invalid",
+      503,
+    );
+  }
   const communityId = bytes32(config.communityId),
     revision = integer(
       config.configurationRevision,
@@ -174,6 +187,7 @@ export async function preparePrivateDanceState(input: {
           sql: "NOT EXISTS(SELECT 1 FROM dance_host_context WHERE community_id=?) OR EXISTS(SELECT 1 FROM dance_host_context WHERE community_id=? AND body_json=?)",
           values: [communityId, communityId, policyJson],
         },
+    ...extraFences,
   ];
   const insert = db
     .prepare(

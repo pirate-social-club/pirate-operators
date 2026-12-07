@@ -13,9 +13,11 @@
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/sheet/";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/toast/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/forms/input/";
 @source "./entry.tsx";
+@source "./sign-in-sheet.tsx";
 @source "./karaoke.tsx";
 @source "./study.tsx";
 @source "./rewards.tsx";

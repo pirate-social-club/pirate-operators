@@ -496,3 +496,51 @@ test("registered ingress distinguishes healthy public_index_catching_up from fai
     await f.close();
   }
 });
+
+test("waitForCommunityIngress reuses keep-alive TLS sockets without leaking secureConnect listeners", { timeout: 20000 }, async () => {
+  const f = await ingressFixture();
+  const communityId = "0x" + "66".repeat(32);
+  const current = async () => { await f.lease.assertHeld(); };
+  const warnings: Error[] = [];
+  const onWarning = (warning: Error) => {
+    if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+  };
+  process.on("warning", onWarning);
+  try {
+    let calls = 0;
+    f.setApplicationHandler((_req, res) => {
+      calls++;
+      res.setHeader("connection", "keep-alive");
+      res.setHeader("content-type", "application/json");
+      if (calls <= 15) {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "public_index_catching_up" }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ communityId }));
+    });
+    let obs: CommunityIngressWaitObservation | undefined;
+    await waitForCommunityIngress(f.ingress, communityId, current, undefined, {
+      observe: (o) => { obs = o; },
+      waitBudget: {
+        startupWaitMs: 10_000,
+        catchUpWaitMs: 15_000,
+        probeTimeoutMs: 2_000,
+        catchUpProbeTimeoutMs: 2_000,
+      },
+    });
+    assert(obs);
+    assert.equal(obs.outcome, "ready");
+    assert.equal(obs.retryable.publicIndexCatchingUp, 15);
+    assert.equal(obs.last?.tlsEstablished, true);
+    assert.equal(
+      warnings.length,
+      0,
+      `expected zero MaxListenersExceededWarning events across 15 keep-alive retries, got: ${warnings.map((w) => w.message).join("; ")}`,
+    );
+  } finally {
+    process.off("warning", onWarning);
+    await f.close();
+  }
+});

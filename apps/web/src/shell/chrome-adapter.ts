@@ -32,6 +32,8 @@ export function communityChrome(
             ? "/settings"
             : view === "songs"
               ? "/songs"
-              : "/unavailable";
+              : view === "notifications"
+                ? "/notifications"
+                : "/unavailable";
   return resolveApplicationChrome(path);
 }

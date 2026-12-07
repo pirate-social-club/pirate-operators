@@ -1,9 +1,9 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
 
-// The real CommunityAppShell and CommunityPages with an offline feed and
-// session: the fixture supplies the route's inputs, never product data.
-// Shared with the coordinator's shell composition harness.
+// Reuses the origin/main Community/Screens/Home feed story structure and
+// extends it with loading, error, and long-title first-listen states over the
+// real CommunityAppShell and CommunityPages components.
 const meta = {
   title: "Community/Screens/Home feed",
   tags: ["screen"],
@@ -24,6 +24,14 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const WithSongs: Story = {};
+export const LongTitle: Story = { args: { scenario: "community-long-title" } };
+export const Loading: Story = { args: { scenario: "community-loading" } };
+export const InitialLoadUnavailable: Story = {
+  args: { scenario: "community-initial-error" },
+};
+export const FeedUnavailable: Story = {
+  args: { scenario: "community-error" },
+};
 export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },

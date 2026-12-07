@@ -153,6 +153,9 @@ export function livePrivateStudyV5(
         canonical(state.privateV5.publication) ===
           canonical({ kind: "private" }) &&
         state.privateV5.profileHash === digest(profile) &&
+        (!state.privateV5.learner ||
+          state.privateV5.learner.toLowerCase() ===
+            request.session.actor.wallet.toLowerCase()) &&
         state.telegram === undefined,
       "study_private_v5_entry_changed",
       409,
@@ -338,6 +341,7 @@ export function livePrivateStudyV5(
             version: 5,
             publication: { kind: "private" },
             profileHash: digest(profile) as Hex,
+            learner: request.session.actor.wallet.toLowerCase() as Address,
             source: lyrics,
           },
         });

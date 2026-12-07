@@ -72,7 +72,8 @@ async function startSongStatusFixture(state: {
         chainId: 6343,
       });
     }
-    if (p === "/api/public/community") return json(res, 200, { name: "Harbor Lights" });
+    if (p === "/api/public/community")
+      return json(res, 200, { communityId: COMMUNITY_ID, name: "Harbor Lights" });
     if (p === "/api/session") {
       return json(res, 200, {
         authenticated: true,

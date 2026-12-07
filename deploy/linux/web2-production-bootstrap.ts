@@ -25,6 +25,8 @@ import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-c
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
+import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
+import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
@@ -49,6 +51,7 @@ interface Configuration {
   signingOrigin: string;
   wizardDirectory: string;
   media: { keyRef: string; keyGeneration: number };
+  speech?: { keyRef: string; keyGeneration: number };
   dns: { serverIpv4: string };
   canonicalIngress: { port: number; caFile: string };
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & { policy: unknown };
@@ -61,6 +64,7 @@ export interface Web2ProductionProofSeam {
   hostedTransport?: typeof fetch;
   contentTransport?: IpfsTransport;
   pinTransport?: IpfsTransport;
+  speechTransport?: SpeechProbeTransport;
   dnsResolver?: DnsResolver;
 }
 
@@ -101,9 +105,10 @@ export async function createProductionWeb2BootstrapInputs(
   proofSeam: Web2ProductionProofSeam = {},
 ): Promise<Web2BootstrapInputs> {
   const cfg = await readPrivateJSON<Configuration>(configurationFile, 16 * 1024 ** 2);
-  exactKeys(cfg as unknown as Record<string, unknown>, ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
+  const allowedKeys = ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
-    "media", "dns", "canonicalIngress", "wizard"]);
+    "media", "dns", "canonicalIngress", "wizard", ...(Object.hasOwn(cfg, "speech") ? ["speech"] : [])];
+  exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
   // Signed inventory keys are public filenames. Keep screening their values
   // and the rest of the configuration for embedded private signing material.
@@ -472,6 +477,16 @@ export async function createProductionWeb2BootstrapInputs(
           });
         },
         publisherKey: { reference: custodyBinding.keyReference, generation: custodyBinding.generation } },
+      ...(cfg.speech
+        ? {
+            communitySpeech: {
+              channel,
+              keyRef: cfg.speech.keyRef,
+              keyGeneration: cfg.speech.keyGeneration,
+              ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
+            },
+          }
+        : {}),
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -488,8 +503,21 @@ export async function createProductionWeb2BootstrapInputs(
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,
           keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration, installationId: cfg.installationId,
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
+        const speechCredential =
+          input.speechCredential ??
+          (cfg.speech
+            ? await openCommunitySpeechVault({
+                stateRoot: input.directory,
+                lease,
+                channel,
+                keyRef: cfg.speech.keyRef,
+                keyGeneration: cfg.speech.keyGeneration,
+                installationId: cfg.installationId,
+                ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
+              })
+            : undefined);
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, dns, hostInstallationId: cfg.installationId,
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, ...(speechCredential ? { speechCredential } : {}), dns, hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {

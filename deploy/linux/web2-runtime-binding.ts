@@ -57,6 +57,13 @@ import {
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
 import type { NativeGraph } from "./full-native-config.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+  web2PrivatePracticeActorModules,
+  web2PrivatePracticeRevisionBinding,
+  type Web2PrivatePracticePolicySelection,
+} from "./web2-private-practice-release.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
 import {
   web2ApplicationReleaseBody,
@@ -86,6 +93,8 @@ export interface Web2RuntimeBindingPolicy {
   /** Host-selected, issuer-signed predecessor policy retained during retirement. */
   retiredBindingPolicyFile?: string;
   retiredBindingPolicyDigest?: string;
+  /** Optional opt-in private Study, Karaoke, and Dance activity graph policy. */
+  privatePractice?: Web2PrivatePracticePolicySelection;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -201,8 +210,17 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     trust: input.trust,
     policy: input.policy,
   });
-  const chain = ownWeb2ChainAuthority(input.chain),
-    policy = verifyRecord(captured.policy, captured.trust);
+  const policy = verifyRecord(captured.policy, captured.trust);
+  const chain = ownWeb2ChainAuthority({
+    ...input.chain,
+    ...(policy.privatePractice
+      ? {
+          privatePracticeRevision: web2PrivatePracticeRevisionBinding(
+            policy.privatePractice,
+          ),
+        }
+      : {}),
+  });
   const bootstrap = await verifyWeb2BootstrapRelease(
     captured.bootstrap,
     captured.trust,
@@ -245,6 +263,22 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   );
   assert(!policy.graph.secretBindings.some(x=>ownerBindingNames.includes(x.name)) &&
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
+  if (policy.privatePractice) {
+    assert(
+      policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
+      "web2_private_practice_policy_invalid",
+    );
+    for (const mod of web2PrivatePracticeActorModules({
+      study: Boolean(policy.privatePractice.learning?.study),
+      karaoke: Boolean(policy.privatePractice.learning?.karaoke),
+      dance: Boolean(policy.privatePractice.dance),
+    })) {
+      assert(
+        Object.hasOwn(bootstrap.files, mod.output),
+        `web2_private_practice_module_missing:${mod.output}`,
+      );
+    }
+  }
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
@@ -348,7 +382,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         scope.controller === c.controller && scope.publisher === c.publisher && scope.postsContract === c.postsContract &&
         scope.deploymentDigest === hashJson(draft.deployment),"web2_publishing_attachment_scope_changed");
     }
-    return {
+    const baseGraph: NativeGraph = {
       ...structuredClone(policy.graph),
       directoryRuntimeBinding: JSON.stringify(draft.deployment),
       applicationBindings: [
@@ -368,6 +402,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         ] : []),
       ],
     };
+    if (!policy.privatePractice) return baseGraph;
+    const produced = buildWeb2PrivatePracticeFromPolicy(
+      draft.deployment,
+      baseGraph.durableScope,
+      policy.privatePractice,
+    );
+    return applyWeb2PrivatePracticeToGraph(baseGraph, produced).graph;
   }
   function admissionFor(
     draft: LinuxWeb2Draft,

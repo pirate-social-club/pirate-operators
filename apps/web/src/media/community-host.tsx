@@ -5,7 +5,7 @@ import {
 } from "./community-post-composer.tsx";
 import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
 import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
-import { Button, FormNote } from "../design-system.ts";
+import { Button, ErrorState } from "../design-system.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
   CATALOG_RELEASE_POLICY,
@@ -25,6 +25,15 @@ import type { VideoComposerPorts } from "./video-flow.ts";
 import type { MediaDanceIntent } from "../../../../packages/community-media/contracts.ts";
 export type { CommunityHostContext } from "./community-contracts.ts";
 
+export interface ComposerUnavailableState {
+  readonly tone: "blocked" | "retryable";
+  readonly title: string;
+  readonly description: string;
+  readonly actionLabel?: string;
+  readonly onAction?: () => void;
+  readonly actionDisabled?: boolean;
+}
+
 interface ViewProps {
   open: boolean;
   /** Disposable or capability-gated ordinary video mount. */
@@ -37,12 +46,8 @@ interface ViewProps {
   onMediaPosted?: () => void;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
-  /** Route-level bootstrap failure when the community host has not loaded yet. */
-  unavailable?: () => {
-    message: string;
-    onRetry: () => void;
-    retrying: boolean;
-  } | null;
+  /** Route-level bootstrap or profile failure when the community host is unavailable. */
+  unavailable?: () => ComposerUnavailableState | null;
 }
 export type CommunityComposerHostProps = ViewProps &
   (
@@ -75,28 +80,42 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
               <Show
                 when={props.unavailable?.()}
                 fallback={
-                  <div class="px-5 py-8" role="alert">
-                    <FormNote tone="warning">{scope.status()}</FormNote>
+                  <div class="mx-auto max-w-xl px-5 py-8">
+                    <ErrorState
+                      error
+                      headingLevel="h1"
+                      tone="blocked"
+                      title="Can’t open composer"
+                      description={scope.status() ?? undefined}
+                    />
                   </div>
                 }
               >
                 {(failure) => (
-                  <div class="flex flex-col items-start gap-4 px-5 py-8" role="alert">
-                    <FormNote tone="warning">{failure().message}</FormNote>
-                    <Button
-                      variant="outline"
-                      disabled={failure().retrying}
-                      onClick={failure().onRetry}
-                    >
-                      Try again
-                    </Button>
+                  <div class="mx-auto max-w-xl px-5 py-8">
+                    <ErrorState
+                      error
+                      headingLevel="h1"
+                      tone={failure().tone}
+                      title={failure().title}
+                      description={failure().description}
+                      primaryAction={
+                        failure().actionLabel && failure().onAction
+                          ? {
+                              label: failure().actionLabel!,
+                              onClick: failure().onAction,
+                              disabled: failure().actionDisabled,
+                            }
+                          : undefined
+                      }
+                    />
                   </div>
                 )}
               </Show>
             }
           >
             <div class="px-5 py-8" role="status">
-              <FormNote>{scope.status()}</FormNote>
+              <p class="text-sm text-muted-foreground">{scope.status()}</p>
             </div>
           </Show>
         }
@@ -105,8 +124,14 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
           <Show
             when={!runtime.fault()}
             fallback={
-              <div class="px-5 py-8" role="alert">
-                <FormNote tone="warning">{runtime.fault()}</FormNote>
+              <div class="mx-auto max-w-xl px-5 py-8">
+                <ErrorState
+                  error
+                  headingLevel="h1"
+                  tone="blocked"
+                  title="Can’t continue this release"
+                  description={runtime.fault()!}
+                />
               </div>
             }
           >
@@ -177,6 +202,15 @@ function CommunityHostView(
     get locked() {
       return r.busy() || !!r.record()?.jobId;
     },
+    get uploading() {
+      return r.uploading();
+    },
+    get uploadProgress() {
+      return r.uploadProgress();
+    },
+    onStopUpload: () => {
+      r.stopUpload();
+    },
     get audioPrepared() {
       return !!r.record()?.master;
     },
@@ -245,15 +279,6 @@ function CommunityHostView(
         error: r.error(),
       };
     },
-    mediaStatus: () => (
-      <Show when={r.busy()}>
-        <div class="flex justify-end px-4 pt-3 md:px-8">
-          <Button variant="outline" onClick={r.stopUpload}>
-            Stop upload
-          </Button>
-        </div>
-      </Show>
-    ),
   };
   const port: SongComposerPort = {
     owner: r.observer,
