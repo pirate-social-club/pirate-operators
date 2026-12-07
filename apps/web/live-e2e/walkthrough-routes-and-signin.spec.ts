@@ -569,13 +569,31 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
         await expect(dialog).toHaveCount(0);
       }
 
-      // Song-only host (no study/karaoke activities): Your Songs card opens the #song-... post permalink directly.
+      // Song-only host (no study/karaoke activities): Your Songs card STILL opens the responsive Song sheet (phone) / dialog (desktop)
+      // with known song details, click-to-load playback, and "Open song post" preserving the direct #song-... permalink.
       server.state.study = false;
       server.state.membership = false;
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await page.getByRole("button", { name: /Harbor Signal - Acoustic Cover/i }).click();
-      await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#song-${POST_ID}`);
+      for (const vp of [
+        { width: 390, height: 844 },
+        { width: 1280, height: 900 },
+      ]) {
+        await page.setViewportSize(vp);
+        await page.goto(`${server.origin}/#/songs`, { waitUntil: "domcontentloaded" });
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.getByRole("button", { name: /Harbor Signal - Acoustic Cover/i }).click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        await expect(dialog).toContainText("Harbor Signal - Acoustic Cover");
+        await expect(dialog).toContainText("Harbor Collective");
+        await expect(dialog.getByRole("button", { name: "Study" })).toHaveCount(0);
+        await expect(dialog.getByRole("button", { name: "Karaoke" })).toHaveCount(0);
+        await expect(dialog).not.toContainText("Song streak");
+        await expect(dialog.getByRole("button", { name: /Play/i })).toBeVisible();
+        await dialog.getByRole("button", { name: /Play/i }).click();
+        await expect(dialog.locator("[data-song-time]")).toBeVisible({ timeout: 5000 });
+        await dialog.getByRole("button", { name: "Open song post", exact: true }).click();
+        await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#song-${POST_ID}`);
+      }
     } finally {
       await server.close();
     }
@@ -707,11 +725,179 @@ test.describe("4178 owner walkthrough route & sign-in corrections", () => {
       await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
 
       // Real pointer click inside the visible provider iframe must NOT be blocked by Kobalte modal inert/pointer-events.
-      const providerFrame = page.frameLocator('iframe[src*="account.megaeth.com"]');
+      const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
       await providerFrame.getByRole("button", { name: "Approve passkey" }).click();
 
       await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible({ timeout: 8000 });
       expect(server.state.verifiedIds).toEqual(["challenge-1"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("MOSS iframe handling stays bound to the exact SDK-owned provider frame and leaves unrelated high-z-index or substring-matching frames untouched across Continue and Cancel", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const server = await startWalkthroughServer({
+      publicVideo: true,
+      signIn: true,
+    });
+    const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+    const interactiveIframeHtml = `<!doctype html>
+      <body style="margin:0;display:grid;place-items:center;height:100vh;background:#111;color:#fff;gap:12px;">
+        <button id="cancel-btn" type="button" style="padding:12px 20px;">Cancel passkey</button>
+        <button id="approve-btn" type="button" style="padding:12px 20px;">Approve passkey</button>
+        <script type="module">
+          import { WindowMessenger, connect } from "/penpal.mjs";
+          let pendingResolve = null;
+          let hostRemote = null;
+          document.getElementById("cancel-btn").addEventListener("click", async () => {
+            if (pendingResolve) {
+              const res = pendingResolve;
+              pendingResolve = null;
+              await hostRemote?.hide?.();
+              res({ status: "cancelled" });
+            }
+          });
+          document.getElementById("approve-btn").addEventListener("click", async () => {
+            if (pendingResolve) {
+              const res = pendingResolve;
+              pendingResolve = null;
+              await hostRemote?.hide?.();
+              res({ status: "connected", address: ${JSON.stringify(WALLET_ADDRESS)}, network: "testnet" });
+            }
+          });
+          const messenger = new WindowMessenger({ remoteWindow: window.parent, allowedOrigins: ["*"] });
+          const conn = connect({
+            messenger,
+            methods: {
+              status: async () => ({ status: "disconnected" }),
+              connect: async () => {
+                await hostRemote?.show?.();
+                return new Promise((resolve) => { pendingResolve = resolve; });
+              },
+              signMessage: async () => ({ status: "success", signature: "0x" + "aa".repeat(65) }),
+            },
+          });
+          hostRemote = await conn.promise;
+          await hostRemote.ready();
+        </script>
+      </body>`;
+
+    await page.route("https://account.megaeth.com/**", async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === "/penpal.mjs") {
+        return route.fulfill({
+          contentType: "application/javascript",
+          body: penpalSrc,
+        });
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: interactiveIframeHtml,
+      });
+    });
+    await page.route("https://spoof.example/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><p>Unrelated spoof frame</p>",
+      }),
+    );
+
+    try {
+      await page.goto(`${server.origin}/#/`, { waitUntil: "domcontentloaded" });
+      await expect(page.locator("[data-media-song-link]")).toHaveCount(3);
+
+      // Inject 3 unrelated iframes into document.body:
+      // 1) High z-index decorative frame with explicit inert + aria-hidden
+      // 2) Substring-spoofed URL containing "account.megaeth.com" in query string
+      // 3) Normal visible focusable unrelated iframe
+      await page.evaluate(() => {
+        const highZ = document.createElement("iframe");
+        highZ.id = "unrelated-high-z";
+        highZ.src = "about:blank";
+        highZ.style.cssText = "position:fixed;top:4px;right:4px;width:40px;height:40px;z-index:2147483647;display:block;";
+        highZ.setAttribute("aria-hidden", "true");
+        highZ.setAttribute("inert", "");
+        document.body.appendChild(highZ);
+
+        const spoof = document.createElement("iframe");
+        spoof.id = "unrelated-spoof";
+        spoof.src = "https://spoof.example/?next=https://account.megaeth.com/&network=testnet";
+        spoof.style.cssText = "position:fixed;top:4px;right:52px;width:40px;height:40px;display:block;";
+        spoof.setAttribute("allow", "publickey-credentials-get *");
+        spoof.setAttribute("aria-hidden", "true");
+        spoof.setAttribute("inert", "");
+        document.body.appendChild(spoof);
+
+        const normal = document.createElement("iframe");
+        normal.id = "unrelated-normal";
+        normal.srcdoc = '<!doctype html><button id="inner-btn">Unrelated</button>';
+        normal.style.cssText = "position:fixed;top:4px;right:100px;width:60px;height:40px;display:block;";
+        document.body.appendChild(normal);
+      });
+
+      const snapshotUnrelated = () =>
+        page.evaluate(() =>
+          ["unrelated-high-z", "unrelated-spoof", "unrelated-normal"].map((id) => {
+            const el = document.getElementById(id) as HTMLIFrameElement;
+            return {
+              id,
+              display: el.style.display,
+              topLayer: el.hasAttribute("data-kb-top-layer"),
+              ariaHidden: el.getAttribute("aria-hidden"),
+              inert: el.hasAttribute("inert"),
+              pointerEvents: el.style.pointerEvents,
+            };
+          }),
+        );
+
+      const before = await snapshotUnrelated();
+
+      // Open Sign in -> Continue -> Cancel inside provider iframe -> Escape closes sheet.
+      await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+
+      // During waiting, unrelated frames must NEVER get data-kb-top-layer or pointer-events: auto.
+      const duringWaiting = await snapshotUnrelated();
+      for (const frame of duringWaiting) {
+        expect(frame.topLayer).toBe(false);
+        expect(frame.pointerEvents).toBe("");
+        expect(frame.display).toBe("block");
+      }
+
+      const providerFrame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
+      await providerFrame.getByRole("button", { name: "Cancel passkey" }).click();
+      await expect(page.locator('[data-sign-in-state="choose"]')).toBeVisible();
+
+      // Also test Escape / cancel while waiting (exercises hideMossFrame()).
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+      // After Cancel/Close, ALL 3 unrelated frames must have their exact original visibility and a11y attributes intact.
+      const afterCancel = await snapshotUnrelated();
+      expect(afterCancel).toEqual(before);
+
+      // Unrelated normal iframe remains focusable after Cancel.
+      const normalFocused = await page.evaluate(() => {
+        const el = document.getElementById("unrelated-normal") as HTMLIFrameElement;
+        const btn = el.contentDocument?.getElementById("inner-btn") as HTMLButtonElement | null;
+        btn?.focus();
+        return document.activeElement === el && el.contentDocument?.activeElement === btn;
+      });
+      expect(normalFocused).toBe(true);
+
+      // Retry Continue -> Approve still succeeds cleanly.
+      await page.locator("aside").getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await providerFrame.getByRole("button", { name: "Approve passkey" }).click();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, { timeout: 8000 });
+      await expect(page.locator('[data-shell-auth="authenticated"]')).toBeVisible({ timeout: 8000 });
+      await expect.poll(snapshotUnrelated).toEqual(before);
     } finally {
       await server.close();
     }

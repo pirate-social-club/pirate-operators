@@ -130,6 +130,7 @@ export function createPostProjector(): (
 export function songLibrary(input: {
   feed: CommunityFeed;
   communityId: string;
+  communityName?: string;
   account?: string;
   progress?: ShellIntegrations["songProgress"];
   currentUrl: URL;
@@ -157,10 +158,13 @@ export function songLibrary(input: {
     ) &&
     input.feed.posts.every((song) => rows.has(song.manifest.postId));
   const karaokeEnabled = input.karaoke !== false;
+  const communityName = input.communityName?.trim() || undefined;
   const songs: LibrarySong[] = input.feed.posts.map((song) => ({
     id: song.manifest.postId,
     title: song.manifest.title,
+    community: communityName,
     artwork: safeSongArtworkUrl(song.manifest.postId, song.artworkUrl),
+    readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     songPath: `/#song-${song.manifest.postId}`,
     studyPath: input.study
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href

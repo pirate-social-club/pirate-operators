@@ -132,6 +132,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       ? songLibrary({
           feed: props.feed,
           communityId: props.communityId,
+          communityName: props.name,
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),

@@ -5,6 +5,7 @@ const leaderboardLibraryHref = (href: string) => href;
 // The live entry owns document.title; no new head-manager dependency.
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { StreakCount } from "./streak-count.tsx";
+import { SongPlayer, type SongPlayerProps } from "./song-player.tsx";
 import {
   Button,
   Card,
@@ -43,6 +44,8 @@ export interface LibrarySong {
   /** Community handle/domain shown under the title (e.g. `tide.pirate`). */
   community?: string;
   artwork?: string;
+  /** Click-to-load playback reader for song-only sheets where no practice activities are offered. */
+  readPlayback?: SongPlayerProps["readAccess"];
   songPath?: string;
   studyPath?: string;
   karaokePath?: string;
@@ -242,15 +245,6 @@ export function YourSongsPage(props: YourSongsPageProps) {
   });
 
   const handleSelectSong = (song: LibrarySong, trigger: HTMLButtonElement) => {
-    const activities = songActivities(song);
-    const hasSheetContent =
-      activities.length > 0 ||
-      (song.currentStreak ?? 0) > 0 ||
-      Boolean(song.leaderboardPath);
-    if (!hasSheetContent && song.songPath) {
-      props.navigate(song.songPath);
-      return;
-    }
     returnFocus = trigger;
     setSelectedId(song.id);
   };
@@ -565,7 +559,56 @@ export function YourSongsPage(props: YourSongsPageProps) {
                       </Show>
                     </div>
                   </Show>
-                  <Show when={activities().length > 0}>
+                  <Show
+                    when={activities().length > 0}
+                    fallback={
+                      <Show
+                        when={Boolean(song().readPlayback || song().songPath)}
+                      >
+                        <div class="flex flex-col gap-3 pt-4">
+                          <Show when={song().readPlayback}>
+                            {(readPlayback) => (
+                              <SongPlayer
+                                compact
+                                variant="tile"
+                                headingLevel="span"
+                                postId={song().id}
+                                title={song().title}
+                                artist={song().artist}
+                                artworkSrc={song().artwork}
+                                cacheAccess={false}
+                                readAccess={readPlayback()}
+                              />
+                            )}
+                          </Show>
+                          <Show when={song().songPath}>
+                            {(href) => (
+                              <button
+                                type="button"
+                                class="flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-3"
+                                onClick={() => {
+                                  setSelectedId(undefined);
+                                  props.navigate(href());
+                                }}
+                              >
+                                <span class="grid size-12 shrink-0 place-items-center rounded-lg bg-card text-foreground">
+                                  <IconMusicNote class="size-6" />
+                                </span>
+                                <span class="flex min-w-0 flex-1 flex-col">
+                                  <span class="text-base leading-6 font-medium text-foreground">
+                                    Open song post
+                                  </span>
+                                </span>
+                                <span class="flex h-12 w-5 shrink-0 items-center justify-center text-muted-foreground sm:w-6">
+                                  <IconCaretRight class="size-5" />
+                                </span>
+                              </button>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
+                    }
+                  >
                     <div class="flex flex-col gap-1 pt-3">
                       <For each={activities()}>
                         {(activity) => (

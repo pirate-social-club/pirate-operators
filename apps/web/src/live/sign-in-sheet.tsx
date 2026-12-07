@@ -51,7 +51,6 @@ export function SignInSheet(props: SignInSheetProps) {
   return (
     <Modal
       open={props.open}
-      modal={props.state !== "waiting"}
       forceMobile={props.forceMobile}
       onOpenChange={handleOpenChange}
     >

@@ -86,32 +86,102 @@ const LazyDanceHomeRoute = lazy(
 );
 
 const MOSS_HANDSHAKE_TIMEOUT_MS = 12_000;
+const MOSS_PROVIDER_ORIGIN = "https://account.megaeth.com";
 let mossInitPromise: Promise<
   (typeof import("@megaeth-labs/wallet-sdk"))["mega"]
 > | null = null;
+let mossProviderFrame: HTMLIFrameElement | null = null;
+let mossFrameStyleObserver: MutationObserver | null = null;
+let suppressLateSignInShow = false;
 
-function mossFrames(): HTMLIFrameElement[] {
-  if (typeof document === "undefined") return [];
-  return Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe")).filter(
-    (frame) =>
-      frame.style.zIndex === "2147483647" ||
-      frame.src.includes("account.megaeth.com") ||
-      frame.src.includes("account-sandbox.megaeth.com"),
-  );
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "localhost";
 }
 
-function ensureMossFrameInteractive() {
-  for (const frame of mossFrames()) {
-    frame.setAttribute("data-kb-top-layer", "");
-    frame.removeAttribute("inert");
-    frame.removeAttribute("aria-hidden");
-    frame.style.pointerEvents = "auto";
+function expectedMossOrigin(): string | null {
+  try {
+    const parsed = new URL(MOSS_PROVIDER_ORIGIN);
+    if (parsed.origin === "https://account.megaeth.com") {
+      return parsed.origin;
+    }
+    // Narrowly scoped loopback fixture support: only accept an http loopback
+    // provider origin when the host document itself runs on loopback.
+    if (
+      typeof location !== "undefined" &&
+      isLoopbackHost(location.hostname) &&
+      parsed.protocol === "http:" &&
+      isLoopbackHost(parsed.hostname)
+    ) {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
-function hideMossFrame() {
-  for (const frame of mossFrames()) {
-    frame.style.display = "none";
+function isOwnedMossProviderFrame(frame: HTMLIFrameElement): boolean {
+  if (typeof document === "undefined") return false;
+  const expected = expectedMossOrigin();
+  if (!expected || !frame.isConnected || frame.parentElement !== document.body) {
+    return false;
+  }
+  try {
+    const url = new URL(frame.src);
+    return (
+      url.origin === expected &&
+      url.searchParams.get("network") === "testnet" &&
+      (frame.getAttribute("allow") ?? "").includes("publickey-credentials-get")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ownedMossFrame(): HTMLIFrameElement | null {
+  if (!mossProviderFrame) return null;
+  if (!isOwnedMossProviderFrame(mossProviderFrame)) {
+    mossProviderFrame = null;
+    return null;
+  }
+  return mossProviderFrame;
+}
+
+function ensureMossFrameInteractive() {
+  suppressLateSignInShow = false;
+  const frame = ownedMossFrame();
+  if (!frame) return;
+  frame.setAttribute("data-kb-top-layer", "");
+  frame.removeAttribute("inert");
+  frame.removeAttribute("aria-hidden");
+  frame.style.pointerEvents = "auto";
+}
+
+function hideMossFrame(suppressLateShow = false) {
+  if (suppressLateShow) suppressLateSignInShow = true;
+  const frame = ownedMossFrame();
+  if (!frame) return;
+  frame.style.display = "none";
+}
+
+function attachMossProviderFrame(frame: HTMLIFrameElement) {
+  mossFrameStyleObserver?.disconnect();
+  mossFrameStyleObserver = null;
+  mossProviderFrame = frame;
+  if (typeof MutationObserver !== "undefined") {
+    mossFrameStyleObserver = new MutationObserver(() => {
+      if (
+        suppressLateSignInShow &&
+        mossProviderFrame === frame &&
+        frame.style.display !== "none"
+      ) {
+        frame.style.display = "none";
+      }
+    });
+    mossFrameStyleObserver.observe(frame, {
+      attributes: true,
+      attributeFilter: ["style"],
+    });
   }
 }
 
@@ -119,16 +189,68 @@ async function moss() {
   if (!mossInitPromise) {
     mossInitPromise = (async () => {
       const { mega } = await import("@megaeth-labs/wallet-sdk");
-      await mega.initialise({
-        network: "testnet",
-        logging: "error",
-        debug: false,
-        handshakeTimeoutMs: MOSS_HANDSHAKE_TIMEOUT_MS,
-      });
-      ensureMossFrameInteractive();
+      const existingFrames =
+        typeof document !== "undefined" && document.body
+          ? new Set(
+              Array.from(document.body.children).filter(
+                (el): el is HTMLIFrameElement => el instanceof HTMLIFrameElement,
+              ),
+            )
+          : new Set<HTMLIFrameElement>();
+      let capturedFrame: HTMLIFrameElement | null = null;
+      const observer =
+        typeof MutationObserver !== "undefined" &&
+        typeof document !== "undefined" &&
+        document.body
+          ? new MutationObserver((records) => {
+              for (const record of records) {
+                for (const node of record.addedNodes) {
+                  if (
+                    node instanceof HTMLIFrameElement &&
+                    !existingFrames.has(node) &&
+                    isOwnedMossProviderFrame(node)
+                  ) {
+                    capturedFrame = node;
+                  }
+                }
+              }
+            })
+          : null;
+      if (observer && document.body) {
+        observer.observe(document.body, { childList: true });
+      }
+      try {
+        await mega.initialise({
+          network: "testnet",
+          logging: "error",
+          debug: false,
+          handshakeTimeoutMs: MOSS_HANDSHAKE_TIMEOUT_MS,
+        });
+      } finally {
+        observer?.disconnect();
+      }
+      if (!capturedFrame && typeof document !== "undefined" && document.body) {
+        for (const el of Array.from(document.body.children)) {
+          if (
+            el instanceof HTMLIFrameElement &&
+            !existingFrames.has(el) &&
+            isOwnedMossProviderFrame(el)
+          ) {
+            capturedFrame = el;
+            break;
+          }
+        }
+      }
+      if (capturedFrame) {
+        attachMossProviderFrame(capturedFrame);
+        ensureMossFrameInteractive();
+      }
       return mega;
     })().catch((err) => {
       mossInitPromise = null;
+      mossFrameStyleObserver?.disconnect();
+      mossFrameStyleObserver = null;
+      mossProviderFrame = null;
       throw err;
     });
   }
@@ -229,7 +351,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
     const cancel = cancelSignInWait;
     cancelSignInWait = null;
     cancel?.();
-    hideMossFrame();
+    hideMossFrame(true);
     setSignInSheet(null);
     setSignInError(null);
     if (settling()) {

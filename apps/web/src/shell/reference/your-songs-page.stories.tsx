@@ -1,11 +1,20 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { CommunityAppShell } from "../../live/app-shell.tsx";
+import { SongPlaybackProvider } from "../player/playback-context.tsx";
 import {
   type LibrarySong,
   type SongActivityReward,
   YourSongsPage,
 } from "./your-songs-page.tsx";
+
+const STORY_SILENT_WAV_URL =
+  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=";
+const readStoryPlayback = async () => ({
+  playback_url: STORY_SILENT_WAV_URL,
+  expires_at: Date.now() + 60_000,
+  renew_after: Date.now() + 30_000,
+});
 
 const WEEK_FIVE_DAYS = [true, true, true, true, true, false, false] as const;
 
@@ -127,6 +136,7 @@ const songOnlyTrending: readonly LibrarySong[] = [
     title: "Down Home Blues - 1921 Black Swan (Cover)",
     community: "harbor.pirate",
     songPath: "/#song-down-home-blues",
+    readPlayback: readStoryPlayback,
     activities: [],
   },
 ];
@@ -137,24 +147,26 @@ const meta = {
   component: YourSongsPage,
   decorators: [
     (Story, context) => (
-      <CommunityAppShell
-        name="Harbor Collective"
-        communityId="story-community"
-        view="songs"
-        walletPage={false}
-        rewards
-        practiceOpen={false}
-        signedIn={context.args.state !== "signed-out"}
-        ready
-        busy={false}
-        canSignIn
-        accountHandle={
-          context.args.state !== "signed-out" ? "harbor.8s28" : undefined
-        }
-        onSignIn={fn()}
-      >
-        <Story />
-      </CommunityAppShell>
+      <SongPlaybackProvider scopeKey="story:your-songs">
+        <CommunityAppShell
+          name="Harbor Collective"
+          communityId="story-community"
+          view="songs"
+          walletPage={false}
+          rewards
+          practiceOpen={false}
+          signedIn={context.args.state !== "signed-out"}
+          ready
+          busy={false}
+          canSignIn
+          accountHandle={
+            context.args.state !== "signed-out" ? "harbor.8s28" : undefined
+          }
+          onSignIn={fn()}
+        >
+          <Story />
+        </CommunityAppShell>
+      </SongPlaybackProvider>
     ),
   ],
   args: {
@@ -225,6 +237,15 @@ export const SongsToLearn: Story = {
 
 export const SongOnlySignedOut: Story = {
   args: { songs: [], state: "signed-out", trending: songOnlyTrending },
+};
+
+export const SongOnlySheet: Story = {
+  args: {
+    songs: [],
+    state: "signed-out",
+    trending: songOnlyTrending,
+    initialSelectedId: "down-home-blues",
+  },
 };
 
 export const NoSongsYet: Story = { args: { songs: [] } };
