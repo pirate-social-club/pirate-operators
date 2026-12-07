@@ -86,17 +86,8 @@ function ownedLog(a: DanceLog, b: DanceLog) {
   );
 }
 
-/** Additive V2 categorical adapter. No source selection, scored fallback,
- * current-grant check, ticket operation, claim, nonce, signing or payment call.
- * The generic RPC helper is used only for blocks/receipts: all source state,
- * registrations and events below use the actual V2 ABI and V2 wire hashes. */
-export function rewardDanceV2Reader(input: {
-  source: DancePublicationSourceV2;
-  client: PublicClient;
-  proofs: RewardDanceV2Proofs;
-}): CategoricalRewardReader {
-  const source = structuredClone(input.source),
-    { domain, pin } = source;
+function validateV2Source(source: DancePublicationSourceV2) {
+  const { domain, pin } = source;
   insist(
     source.version === 2 &&
       domain.chainId === 6343n &&
@@ -109,64 +100,17 @@ export function rewardDanceV2Reader(input: {
     "dance_v2_source_pin_changed",
     503,
   );
-  insist(
-    typeof input.proofs?.retainedCapture === "function" &&
-      typeof input.proofs?.authenticateSong === "function",
-    "dance_v2_proofs_unavailable",
-    503,
-  );
-  const retainedCapture = input.proofs.retainedCapture.bind(input.proofs);
-  const authenticateSong = input.proofs.authenticateSong.bind(input.proofs);
-  const client = input.client,
-    rpc = danceReadPort(client);
+}
 
-  async function anchor(cutoff: Cutoff) {
-    insist(
-      BigInt(await rpc.chainId()) === domain.chainId,
-      "dance_wrong_chain",
-      503,
-    );
-    const safe = await rpc.safe();
-    insist(
-      typeof cutoff.number === "bigint" &&
-        cutoff.number >= pin.deploymentBlock &&
-        cutoff.number <= maxUint64 &&
-        cutoff.number <= safe.number &&
-        digest(cutoff.hash) &&
-        typeof cutoff.timestamp === "bigint" &&
-        cutoff.timestamp > 0n &&
-        cutoff.timestamp <= maxSeconds &&
-        safe.timestamp >= cutoff.timestamp &&
-        digest(safe.hash),
-      "dance_verdict_not_confirmed",
-      409,
-    );
-    const block = await rpc.block(cutoff.number);
-    insist(
-      block.number === cutoff.number &&
-        same(block.hash, cutoff.hash) &&
-        block.timestamp === cutoff.timestamp,
-      "reward_results_head_changed",
-      503,
-    );
-    return { block, safe };
-  }
-  async function unchanged(block: DanceBlock, safe: DanceBlock) {
-    const [current, confirmed] = await Promise.all([
-      rpc.block(block.number),
-      rpc.block(safe.number),
-    ]);
-    insist(
-      current.number === block.number &&
-        same(current.hash, block.hash) &&
-        current.timestamp === block.timestamp &&
-        confirmed.number === safe.number &&
-        same(confirmed.hash, safe.hash) &&
-        confirmed.timestamp === safe.timestamp,
-      "reward_results_head_changed",
-      503,
-    );
-  }
+function createV2CanonicalVerifier(
+  inputSource: DancePublicationSourceV2,
+  client: PublicClient,
+) {
+  const source = structuredClone(inputSource),
+    { domain, pin } = source;
+  validateV2Source(source);
+  const rpc = danceReadPort(client);
+
   async function sourceAt(block: DanceBlock) {
     const at = { blockHash: block.hash, requireCanonical: true as const };
     const read = {
@@ -209,6 +153,24 @@ export function rewardDanceV2Reader(input: {
       503,
     );
   }
+
+  async function unchanged(block: DanceBlock, safe: DanceBlock) {
+    const [current, confirmed] = await Promise.all([
+      rpc.block(block.number),
+      rpc.block(safe.number),
+    ]);
+    insist(
+      current.number === block.number &&
+        same(current.hash, block.hash) &&
+        current.timestamp === block.timestamp &&
+        confirmed.number === safe.number &&
+        same(confirmed.hash, safe.hash) &&
+        confirmed.timestamp === safe.timestamp,
+      "reward_results_head_changed",
+      503,
+    );
+  }
+
   async function verdict(log: DanceLog, cutoff: DanceBlock) {
     const {
       blockNumber,
@@ -390,6 +352,7 @@ export function rewardDanceV2Reader(input: {
       409,
     );
     return {
+      args,
       capture,
       submission,
       block,
@@ -397,6 +360,91 @@ export function rewardDanceV2Reader(input: {
       completedAt: Number(completedMs),
       evidenceHash,
     };
+  }
+
+  return { source, domain, pin, rpc, sourceAt, unchanged, verdict };
+}
+
+/** Verifies a single VerdictCommittedV2 log against a canonical block at or
+ * below the chain's safe head, reusing the exact V2 canonical verification
+ * rules (chainId, safe finality, receipt ownership, strict event round-trip,
+ * historical runtime code pins, registrationOf binding, and reorg re-check). */
+export async function verifyCanonicalDanceVerdictV2Log(input: {
+  source: DancePublicationSourceV2;
+  client: PublicClient;
+  log: DanceLog;
+}) {
+  const { domain, rpc, unchanged, verdict } = createV2CanonicalVerifier(
+    input.source,
+    input.client,
+  );
+  insist(
+    BigInt(await rpc.chainId()) === domain.chainId,
+    "dance_wrong_chain",
+    503,
+  );
+  const safe = await rpc.safe();
+  insist(
+    input.log.blockNumber !== null && input.log.blockNumber <= safe.number,
+    "dance_verdict_finality_pending",
+    503,
+  );
+  const verified = await verdict(input.log, safe);
+  await unchanged(verified.block, safe);
+  return { ...verified, safe };
+}
+
+/** Additive V2 categorical adapter. No source selection, scored fallback,
+ * current-grant check, ticket operation, claim, nonce, signing or payment call.
+ * The generic RPC helper is used only for blocks/receipts: all source state,
+ * registrations and events below use the actual V2 ABI and V2 wire hashes. */
+export function rewardDanceV2Reader(input: {
+  source: DancePublicationSourceV2;
+  client: PublicClient;
+  proofs: RewardDanceV2Proofs;
+}): CategoricalRewardReader {
+  const { source, domain, pin, rpc, sourceAt, unchanged, verdict } =
+    createV2CanonicalVerifier(input.source, input.client);
+  insist(
+    typeof input.proofs?.retainedCapture === "function" &&
+      typeof input.proofs?.authenticateSong === "function",
+    "dance_v2_proofs_unavailable",
+    503,
+  );
+  const retainedCapture = input.proofs.retainedCapture.bind(input.proofs);
+  const authenticateSong = input.proofs.authenticateSong.bind(input.proofs);
+  const client = input.client;
+
+  async function anchor(cutoff: Cutoff) {
+    insist(
+      BigInt(await rpc.chainId()) === domain.chainId,
+      "dance_wrong_chain",
+      503,
+    );
+    const safe = await rpc.safe();
+    insist(
+      typeof cutoff.number === "bigint" &&
+        cutoff.number >= pin.deploymentBlock &&
+        cutoff.number <= maxUint64 &&
+        cutoff.number <= safe.number &&
+        digest(cutoff.hash) &&
+        typeof cutoff.timestamp === "bigint" &&
+        cutoff.timestamp > 0n &&
+        cutoff.timestamp <= maxSeconds &&
+        safe.timestamp >= cutoff.timestamp &&
+        digest(safe.hash),
+      "dance_verdict_not_confirmed",
+      409,
+    );
+    const block = await rpc.block(cutoff.number);
+    insist(
+      block.number === cutoff.number &&
+        same(block.hash, cutoff.hash) &&
+        block.timestamp === cutoff.timestamp,
+      "reward_results_head_changed",
+      503,
+    );
+    return { block, safe };
   }
 
   return {

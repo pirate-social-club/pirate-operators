@@ -52,7 +52,7 @@ export async function recoveryScope(
     paymentChainId: Number(env.PAYMENT_CHAIN_ID),
     signatureChainId: signatureChainId(env),
     payments: env.PAYMENTS_CONTRACT!,
-    token: env.PAYMENT_TOKEN!,
+    token: (env.PAYMENT_TOKEN ?? env.PAYMENT_ASSET)!,
     quoteHash: digest(quote) as Hex,
     authorizationId,
     preparation: {

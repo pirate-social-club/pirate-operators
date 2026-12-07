@@ -64,6 +64,8 @@ export interface Env {
   RPC_URL?: string;
   PAYMENT_CHAIN_ID?: string;
   PAYMENT_TOKEN?: string;
+  /** Non-secret Linux native-config alias for PAYMENT_TOKEN. */
+  PAYMENT_ASSET?: string;
   PAYMENTS_CONTRACT?: string;
   /** The community's address in OperatorPayments. */
   COMMUNITY_ADDRESS?: string;
@@ -92,7 +94,8 @@ export class ServiceState extends DurableObject<Env> {
     this.store = new Store(
       ctx.storage,
       Number(env.INITIAL_NOW ?? 1800000000),
-      isLearningProfile(env),
+      isLearningProfile(env) ||
+        (env.SERVICE_MODE === "internal" && env.INITIAL_NOW === undefined),
       parseWithdrawalSources(env.STUDY_WITHDRAWAL_SOURCES_JSON),
     );
     ctx.blockConcurrencyWhile(async () => {

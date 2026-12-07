@@ -50,7 +50,7 @@ export const NotScorable: Story = {
   play: async ({ canvasElement }) => {
     const exit = canvasElement.querySelector<HTMLElement>("[data-exit-icon]");
     if (exit === null) throw new Error("Expected the activity header");
-    await expect(exit).toHaveAttribute("data-exit-icon", "back");
+    await expect(exit).toHaveAttribute("data-exit-icon", "close");
     await expectLearningActivityFrameGeometry(canvasElement, { footer: false });
   },
 };
@@ -67,7 +67,7 @@ export const PausedPrimed: Story = {
     docs: {
       description: {
         story:
-          "Signed-in, paused before the first line: the cue line is primed and the Start karaoke action is available.",
+          "Signed-in, paused before the first line: the first two lines preview and the Start action is available.",
       },
     },
   },
@@ -81,7 +81,7 @@ export const PausedPrimedGeometry: Story = {
     const lyric = canvasElement.querySelector(".karaoke-line");
     if (!lyric) throw new Error("Expected a lyric line");
     await expectInsideLearningActivityColumn(lyric, column);
-    const action = within(canvasElement).getByRole("button", { name: "Start karaoke" });
+    const action = within(canvasElement).getByRole("button", { name: /^Start$/ });
     await expectInsideLearningActivityColumn(action, column);
   },
 };
@@ -122,7 +122,7 @@ export const LongLyricGeometry: Story = {
     const lyric = canvasElement.querySelector(".karaoke-line");
     if (!lyric) throw new Error("Expected the long lyric line");
     await expectInsideLearningActivityColumn(lyric, column);
-    const action = within(canvasElement).getByRole("button", { name: "Start karaoke" });
+    const action = within(canvasElement).getByRole("button", { name: /^Start$/ });
     await expectInsideLearningActivityColumn(action, column);
   },
 };
@@ -300,7 +300,7 @@ export const PlaybackRefused: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Start karaoke" }),
+      canvas.getByRole("button", { name: /^Start$/ }),
     );
     await expect(
       await canvas.findByRole("button", { name: "Try again" }),
@@ -331,7 +331,7 @@ export const PlaybackInterrupted: Story = {
       canvas.getByText("Audio paused"),
     ).toBeVisible();
     await expect(
-      canvas.queryByRole("button", { name: "Start karaoke" }),
+      canvas.queryByRole("button", { name: /^Start$/ }),
     ).not.toBeInTheDocument();
     await userEvent.click(
       canvas.getByRole("button", { name: "Resume" }),

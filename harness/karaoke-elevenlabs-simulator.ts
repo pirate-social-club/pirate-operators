@@ -254,6 +254,7 @@ interface SimulatorEnv {
   SIM_API_KEY: string;
   SIM_STREAMS: string;
   SIM_ALIGNMENT?: string;
+  SIM_STUDY_TRANSCRIPTS?: string;
   RPC_ORIGIN?: string;
 }
 const tokens = new Set<string>();
@@ -264,6 +265,7 @@ const alignment: SimulatedAlignmentLog = {
   fileBytes: [],
 };
 let minted = 0;
+let studyRequests = 0;
 const hex = (bytes: ArrayBuffer) =>
   [...new Uint8Array(bytes)]
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -275,6 +277,7 @@ export default {
     if (url.pathname === "/__simulator/log")
       return Response.json({
         minted,
+        studyRequests,
         streams: streams.map((s) => s.log),
         alignment,
       });
@@ -300,6 +303,25 @@ export default {
       return new Response(await response.text(), {
         status: response.status,
         headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.pathname === "/v1/user" && request.method === "GET") {
+      if (request.headers.get("xi-api-key") !== env.SIM_API_KEY)
+        return Response.json({ detail: "invalid_api_key" }, { status: 401 });
+      return Response.json({ subscription: { tier: "simulated" } });
+    }
+    if (url.pathname === "/v1/speech-to-text" && request.method === "POST") {
+      if (request.headers.get("xi-api-key") !== env.SIM_API_KEY)
+        return Response.json({ detail: "invalid_api_key" }, { status: 401 });
+      const list = env.SIM_STUDY_TRANSCRIPTS
+        ? (JSON.parse(env.SIM_STUDY_TRANSCRIPTS) as string[])
+        : [""];
+      const text = list[Math.min(studyRequests, list.length - 1)] ?? "";
+      studyRequests++;
+      return Response.json({
+        text,
+        language_code: "en",
+        language_probability: 0.99,
       });
     }
     if (

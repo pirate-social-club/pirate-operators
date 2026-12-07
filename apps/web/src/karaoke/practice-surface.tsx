@@ -4,7 +4,6 @@ import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from
 import {
   IconArrowCounterClockwise,
   IconMicrophoneStage,
-  IconPause,
   Spinner,
   Type,
 } from "./ui.ts";
@@ -187,7 +186,6 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         title: "Audio paused",
         tone: "resumable",
         error: false,
-        icon: <IconPause aria-hidden="true" class="size-6 text-muted-foreground" />,
       };
     if (playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active")
       return { title: "Couldn't play audio", tone: "retryable", error: true };
@@ -215,7 +213,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     setCurrentTimeMs(0);
     props.onStartSinging?.(0);
   };
-  const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : "Start karaoke";
+  const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : "Start";
   const resultsFooter = () => Boolean(ended() && props.onExit);
   const showHeader = createMemo(() => !ended());
   const primaryFooterAction = () => {
@@ -277,6 +275,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       ) : undefined}
       header={showHeader() ? (
         <ActivityProgressHeader
+          exitIcon="close"
           exitLabel="Exit karaoke"
           onExit={props.onExit}
           progressMax={durationMs()}
@@ -338,8 +337,8 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                   }
                 >
                   <div class="flex flex-col items-center gap-3 text-center" role="status">
-                    <Type as="h2" variant="h3">{status().title}</Type>
                     <Spinner class="size-5" decorative />
+                    <Type as="h2" variant="h3">{status().title}</Type>
                   </div>
                 </Show>
               </div>

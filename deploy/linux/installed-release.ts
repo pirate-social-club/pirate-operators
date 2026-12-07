@@ -129,7 +129,9 @@ export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,tr
   const release=verifyRecord(record,trust);
   assert(release.schema==="pirate.complete-linux-release/1" || release.schema==="pirate.complete-linux-web2-release/1");
   await verifyInstalledArtifacts(release);
-  assert.deepEqual(release.graph.requiredRoles,release.requiredRoles);renderFullNativeConfig(release.graph,"serve","1".repeat(64)); // structure only; launcher supplies fresh actual boot ID
+  assert.deepEqual(release.graph.requiredRoles,release.requiredRoles);
+  const hasCommunitySpeech=release.graph.applicationBindings.some(b=>b.name==="COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON");
+  renderFullNativeConfig(release.graph,"serve","1".repeat(64),undefined,release.graph.socket,release.schema==="pirate.complete-linux-web2-release/1",hasCommunitySpeech); // structure only; launcher supplies fresh actual boot ID
   assert.equal(release.graph.releaseRoot,release.root);
   assert.equal(release.graph.migrationPlanFile,join(release.root,"migration-plan.json"),"exact_installed_migration_plan_required");
   return release;

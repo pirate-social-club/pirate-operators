@@ -75,6 +75,7 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
+import type { CommunitySpeechCredential } from "../../deploy/linux/community-speech-credential.ts";
 import {
   startManagedKeyAgent,
   createManagedKeyClient,
@@ -88,6 +89,39 @@ import {
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
+
+/** Speech vault double with the calls the Wizard makes; no key is kept. */
+function fixtureSpeechCredential(): CommunitySpeechCredential {
+  const saved = new Map<string, number>();
+  let active: { generation: number; savedAt: number } | null = null;
+  const vault = {
+    async checkAndSave(input: { requestId: string; apiKey: string; baseGeneration: number | null }) {
+      if (input.apiKey.startsWith("declined")) return { state: "declined" as const };
+      const generation = (active?.generation ?? 0) + 1;
+      active = { generation, savedAt: Date.now() };
+      saved.set(input.requestId, generation);
+      return { state: "saved" as const, generation, recovered: false };
+    },
+    async reconcile({ requestId }: { requestId: string }) {
+      const generation = saved.get(requestId);
+      return generation ? { state: "saved" as const, generation } : { state: "not-saved" as const };
+    },
+    async status() {
+      if (!active) return null;
+      const checkedAt = active.savedAt;
+      return {
+        ...active,
+        check: { responseSha256: "0".repeat(64), checkedAt },
+        observation: { outcome: "ok" as const, checkedAt },
+      };
+    },
+    async recheckActive() {
+      return active ? { state: "ok" as const } : { state: "missing" as const };
+    },
+    dispose() {},
+  };
+  return vault as unknown as CommunitySpeechCredential;
+}
 
 export async function hostedWizardFixture(
   options: {
@@ -104,6 +138,10 @@ export async function hostedWizardFixture(
     scriptedInstallation?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
+    /** An in-memory community speech key vault (PR #136's Wizard step). A key
+     * starting with "declined" is refused; any other key saves the next
+     * generation. */
+    speech?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -611,6 +649,7 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
+      speechCredential: options.speech ? fixtureSpeechCredential() : undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);

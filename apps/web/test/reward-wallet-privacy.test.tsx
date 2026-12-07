@@ -253,7 +253,7 @@ for (const status of [401, 403]) {
     );
     expect(
       [...x.host.querySelectorAll("button")].some((button) =>
-        /Send|Receive|Verify to claim|Try again/.test(button.textContent ?? ""),
+        /Send|Receive|Claim|Verify to claim|Try again/.test(button.textContent ?? ""),
       ),
     ).toBe(false);
     f.releaseErrorBody();
@@ -464,7 +464,7 @@ for (const intermediate of ["session-b", null] as const) {
     );
     expect(
       [...x.host.querySelectorAll("button")].some((button) =>
-        /Send|Receive|Verify to claim|Try again/.test(button.textContent ?? ""),
+        /Send|Receive|Claim|Verify to claim|Try again/.test(button.textContent ?? ""),
       ),
     ).toBe(false);
     expect(f.requests).toEqual(requests);

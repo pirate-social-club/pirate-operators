@@ -2,6 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { Button } from "@/components/actions/button/button";
 import { IconCheckCircle, IconGlobe } from "@/components/media/icons";
 import { cn } from "@/lib/cn";
@@ -220,6 +221,8 @@ export function StoragePage(
     error?: keyof typeof STORAGE_ERRORS;
     filebaseUrl?: string;
     onBack?: () => void;
+    /** Further keys collected on this step, such as the community speech key. */
+    children?: JSX.Element;
   },
 ) {
   return (
@@ -250,6 +253,7 @@ export function StoragePage(
         loading={props.busy}
         onClick={props.onContinue}
       />
+      {props.children}
     </SetupShell>
   );
 }

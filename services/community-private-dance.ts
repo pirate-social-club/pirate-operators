@@ -46,7 +46,7 @@ export type PrivateMediaJob = {
   mediaId: string;
 };
 export type CommunityQueueJob =
-  | { kind?: "publication"; jobId: string }
+  | { kind?: "publication"; jobId: string; revision?: number }
   | PrivateMediaJob;
 
 export class CommunityPrivateDance {
@@ -347,7 +347,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   allowLocalSimulatedVerdictPublisher?:boolean;
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
-  const catalogue=createDancePrivateCatalogue(input);
+  const catalogue=createDancePrivateCatalogue({...input,config:capturedConfig});
   const source3=new Source3({db:input.db,communityId:capturedConfig.communityId,privateV2:{current:(actor,capture)=>catalogue.mediaAccess(actor,capture)}});
   return new CommunityPrivateDance({db:input.db,bucket:input.bucket,communityId:capturedConfig.communityId,renderer:input.renderer,
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),

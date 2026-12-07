@@ -188,7 +188,7 @@ test("real MOSS port delegates pointer and keyboard custody to its external wall
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
   await dialog.getByRole("button", { name: "Continue", exact: true }).click();
   await dialog
-    .getByRole("button", { name: "Continue in MOSS", exact: true })
+    .getByRole("button", { name: "Continue in wallet", exact: true })
     .click();
   const native = page.getByRole("button", {
     name: "Simulated MOSS control",

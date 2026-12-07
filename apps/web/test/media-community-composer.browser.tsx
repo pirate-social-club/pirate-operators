@@ -90,8 +90,12 @@ async function composerCase(root: HTMLElement, policy: string) {
       'input[type="checkbox"]',
     );
     check(!checkbox, "unexpected release acknowledgement checkbox");
+    check(
+      !root.textContent?.includes(policy),
+      "raw policy identifier leaked on Release policy step",
+    );
     for (const path of ["/terms", "/privacy"])
-      check(root.querySelector(`a[href="${path}"]`), `missing ${path} link`);
+      check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
     check(!root.querySelector('[aria-label="Declared release rating"]'), "unexpected age selector");
     check(
       !root.textContent?.includes("Collaborator credits and royalty splits are unavailable"),

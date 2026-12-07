@@ -100,11 +100,11 @@ async function openPublishedKaraoke(page: Page) {
       // button, while desktop renders the sidebar link.
       if ((page.viewportSize()?.width ?? 1280) < 768)
         await page
-          .getByRole("button", { name: "Home", exact: true })
+          .getByRole("button", { name: "For You", exact: true })
           .first()
           .click();
       else
-        await page.getByRole("link", { name: "Home", exact: true }).click();
+        await page.getByRole("link", { name: "For You", exact: true }).click();
     }
     expect(new URL(page.url()).search).toBe(rawSearch);
     expect(await documentOwner(page)).toBe(document);
@@ -173,12 +173,12 @@ async function signIn(page: Page, learner: number) {
 }
 async function openSong(page: Page) {
   await openPublishedKaraoke(page);
-  await expect(page.getByRole("button", { name: "Start karaoke" })).toBeVisible(
+  await expect(page.getByRole("button", { name: "Start", exact: true })).toBeVisible(
     { timeout: 30000 },
   );
 }
 async function startEnrolledTake(page: Page) {
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 }
 async function published(page: Page, learner: number) {
@@ -242,7 +242,7 @@ test("leaving while the wallet signs never submits enrollment or starts Karaoke"
     await page.screenshot({
       path: test.info().outputPath("direct-enrollment-mobile.png"),
     });
-    await page.getByRole("button", { name: "Start karaoke" }).click();
+    await page.getByRole("button", { name: "Start", exact: true }).click();
     await expect.poll(() => signing).toBe(true);
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(surface.getByRole("link")).toHaveCount(0);
@@ -314,7 +314,7 @@ test("a reload resumes the open take where the song is and still scores it", asy
   await expect(
     page
       .locator(".live-karaoke-overlay")
-      .getByRole("button", { name: "Start karaoke" }),
+      .getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible({ timeout: 30000 });
   // The old page is gone and no new capture has started. Retained grades alone
   // cannot prove that this fresh page's audio is accepted by the same take.
@@ -328,7 +328,7 @@ test("a reload resumes the open take where the song is and still scores it", asy
     (row) => row.ticketId === active[0].ticketId,
   )!;
   expect(cursor).toBeTruthy();
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect
     .poll(
       async () => {

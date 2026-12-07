@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import {mkdir,writeFile,readFile,realpath,chmod,lstat} from "node:fs/promises";
-import {join,dirname,extname} from "node:path";
+import {join,dirname,extname,resolve} from "node:path";
 import {createHash,X509Certificate} from "node:crypto";
 import {buildCommunityArtifacts} from "../community-artifacts.ts";
 import {runOwnedCommand} from "../../deploy/linux/backend-command.ts";
 import type {OperationLease} from "../../deploy/linux/backend-state.ts";
 import type {Web2SchemaPlan} from "../../deploy/linux/web2-initialization.ts";
+import {web2PrivatePracticeActorModules,type Web2PrivatePracticeActivityFlags} from "../../deploy/linux/web2-private-practice-release.ts";
 import {sealReleaseTree} from "./release-tree-modes.ts";
 /** Build real owning bytes; no Docker/provider execution or simulated consumer.
  * Root materializes the exact accepted source/prerequisites before this gate. */
 export async function buildCompleteLinuxArtifacts(input:{
  profile?:"web2-first-song/1";
+ privatePractice?:Web2PrivatePracticeActivityFlags;
  sourceRoot:string;assetDirectory:string;output:string;rawOutputDirectory:string;lease:OperationLease;
  migrations:Parameters<typeof buildCommunityArtifacts>[0]["migrations"];
  node:string;nodeSha256:string;esbuildCLI:string;esbuildCLISha256:string;esbuildNative:string;esbuildNativeSha256:string;
@@ -29,6 +31,17 @@ export async function buildCompleteLinuxArtifacts(input:{
  assert(input.profile===undefined || input.profile==="web2-first-song/1","explicit_linux_build_profile_required");
  const web2=input.profile==="web2-first-song/1";
  assert(web2===Boolean(input.web2Schema),"explicit_web2_schema_selection_required");
+ if(input.privatePractice){
+  assert(web2,"web2_private_practice_requires_web2_profile");
+  assert(!input.privatePractice.dance || input.migrations.privateDance===true,"web2_private_dance_migrations_required");
+ }
+ const mergedActors=[...input.actorModules];
+ if(input.privatePractice){
+  const seen=new Set(mergedActors.map(x=>x.output));
+  for(const mod of web2PrivatePracticeActorModules(input.privatePractice)){
+   if(!seen.has(mod.output)){mergedActors.push(mod);seen.add(mod.output);}
+  }
+ }
  assert(await realpath(input.sourceRoot)===input.sourceRoot && !input.output.startsWith(input.sourceRoot+"/"));
  const sha=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex");
  assert(sha(await readFile(input.esbuildCLI))===input.esbuildCLISha256 && sha(await readFile(input.esbuildNative))===input.esbuildNativeSha256);
@@ -52,7 +65,7 @@ export async function buildCompleteLinuxArtifacts(input:{
   ["maintenance.bootstrap.mjs","deploy/linux/maintenance.bootstrap.mjs"],
   ["full-launch.mjs",web2?"deploy/linux/web2-launch.ts":"deploy/linux/full-launch.ts"],
   ...(web2?[["web2-fixture-egress.worker.mjs","deploy/linux/web2-fixture-egress.worker.ts"]]:[]),
-  ...input.actorModules.map(x=>[x.output,x.source])
+  ...mergedActors.map(x=>[x.output,x.source])
  ];
  for(const [output,source] of modules){
   assert(source && output);sourceHashes[source]=sha(await readFile(join(input.sourceRoot,source)));
@@ -102,7 +115,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  const assets:Record<string,unknown>={},mime:Record<string,string>={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".json":"application/json",".svg":"image/svg+xml",".mp3":"audio/mpeg",".png":"image/png",".webp":"image/webp",".woff2":"font/woff2"};
  for(const [name,expected] of Object.entries(owning.assets)){
-  const body=await readFile(join(input.sourceRoot,input.assetDirectory,name));assert.equal("0x"+sha(body),expected);
+  const body=await readFile(join(resolve(input.sourceRoot,input.assetDirectory),name));assert.equal("0x"+sha(body),expected);
   await write("assets/"+name,body);assets[name]={sha256:sha(body),contentType:mime[extname(name)]??"application/octet-stream"};
  }
  await write("asset-index.json",Buffer.from(JSON.stringify(assets)));

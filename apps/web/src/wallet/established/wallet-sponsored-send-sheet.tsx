@@ -716,7 +716,7 @@ function SponsoredSendSheet(
                   disabled={busy()}
                   onClick={() => void run(() => dependencies.hosted!.history())}
                 >
-                  Open MOSS history
+                  Open wallet history
                 </Button>
               </Show>
             </div>
@@ -736,7 +736,7 @@ function SponsoredSendSheet(
                 <dt>Amount</dt>
                 <dd>
                   {dependencies.hosted
-                    ? "Choose in MOSS"
+                    ? "Choose in wallet"
                     : (() => {
                         const check = amountCheck();
                         return check.ok ? format(check.atomic) : "Invalid";
@@ -744,7 +744,7 @@ function SponsoredSendSheet(
                 </dd>
                 <dt>To</dt>
                 <dd class="break-all">
-                  {dependencies.hosted ? "Choose in MOSS" : recipient()}
+                  {dependencies.hosted ? "Choose in wallet" : recipient()}
                 </dd>
                 <dt>From</dt>
                 <dd class="break-all">{sender()?.address}</dd>
@@ -754,7 +754,7 @@ function SponsoredSendSheet(
                 <dd>
                   {quote()
                     ? `${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol} reserved`
-                    : "Review in MOSS"}
+                    : "Review in wallet"}
                 </dd>
                 <dt>Token</dt>
                 <dd class="break-all">{network.token}</dd>
@@ -770,7 +770,7 @@ function SponsoredSendSheet(
                 </Show>
               </dl>
               <Button disabled={busy()} onClick={() => void confirm()}>
-                {dependencies.hosted ? "Continue in MOSS" : "Authorize send"}
+                {dependencies.hosted ? "Continue in wallet" : "Authorize send"}
               </Button>
               <Button
                 variant="ghost"
@@ -933,8 +933,8 @@ function SponsoredSendSheet(
               </Show>
               <Show when={dependencies.hosted}>
                 <Type role="status">
-                  Check MOSS history for any Send you approved. This page does
-                  not confirm a transfer or retry it.
+                  Check your wallet history for any Send you approved. This page
+                  does not confirm a transfer or retry it.
                 </Type>
                 <Show when={hostedOutcome()?.hash}>
                   <Type class="break-all text-sm">
@@ -946,7 +946,7 @@ function SponsoredSendSheet(
                   disabled={busy()}
                   onClick={() => void run(() => dependencies.hosted!.history())}
                 >
-                  Open MOSS history
+                  Open wallet history
                 </Button>
               </Show>
               <Show when={!dependencies.hosted}>

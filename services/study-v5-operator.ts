@@ -19,6 +19,7 @@ import {
 } from "../packages/study/lesson.ts";
 import { STUDY_SOURCE_MAX_BYTES } from "../packages/study/public-source.ts";
 import {
+  makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
   StudySpeechError,
   type StudyTranscriber,
@@ -204,7 +205,10 @@ export async function studyPrivateV5OperatorRoute(
     });
     if (!inserted) return reply(store.get<StudySpeechJob>(key)!.receipt);
     const provider =
-      transcriber ?? makeStudyTranscriber(env.ELEVENLABS_API_KEY ?? "");
+      transcriber ??
+      (env.COMMUNITY_SPEECH_SERVICE
+        ? makeStudySpeechServiceTranscriber(env.COMMUNITY_SPEECH_SERVICE)
+        : makeStudyTranscriber(env.ELEVENLABS_API_KEY ?? ""));
     // Admission awaits before provider dispatch. Recheck issuer lifetime,
     // reviewed policy and the exact original binding after that await too.
     const guarded: StudyTranscriber = {

@@ -26,7 +26,7 @@ test("words light up in order on the backing track's clock, then results show", 
 }) => {
   await page.goto("/");
   await expect(
-    page.getByRole("button", { name: "Start karaoke" }),
+    page.getByRole("button", { name: "Start", exact: true }),
   ).toBeVisible();
   await expect(activeLine(page).locator(".sr-only")).toHaveText("Hello, world!");
   // Provider words carry no punctuation; the canonical line text restores it.
@@ -34,7 +34,7 @@ test("words light up in order on the backing track's clock, then results show", 
     "Hello, ",
   );
 
-  await page.getByRole("button", { name: "Start karaoke" }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).paused).toBe(false);
 
   const seen = new Set<string>();

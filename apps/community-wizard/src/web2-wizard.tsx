@@ -4,6 +4,8 @@ import { hashJson } from "../../../packages/community/common.ts";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
+import { Web2SpeechSection } from "./web2-speech.tsx";
+import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import {
   AddDomainPage,
   AddressesPage,
@@ -80,6 +82,11 @@ export function Web2Wizard() {
   const communityName = () => nameDraft().trim() || dns()?.selection?.name || view()?.selection?.name || "";
   const dnsVerified = () => dns()?.control === "verified";
   const media = () => view()?.mediaStorage;
+  /** The last reply's outcome when it came from a storage action. */
+  const storageOutcome = () => {
+    const outcome = view()?.outcome;
+    return outcome?.action.startsWith("storage-") ? outcome : undefined;
+  };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const continuation = () => Boolean(view()?.selection);
   const installRunning = () => view()?.observation?.state === "running";
@@ -265,7 +272,7 @@ export function Web2Wizard() {
       if (storageReady() && media()?.observation?.outcome !== "unavailable") return storageDone();
       if (media()?.state === "saved" && media()?.observation?.outcome === "unavailable") {
         if (await perform(() => send("storage-check"))) {
-          const outcome = view()?.outcome;
+          const outcome = storageOutcome();
           if (outcome?.state === "ok") storageDone();
           else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
         }
@@ -286,7 +293,7 @@ export function Web2Wizard() {
       }
       return;
     }
-    const outcome = view()?.outcome;
+    const outcome = storageOutcome();
     clearPendingRequest();
     setPending(null);
     if (outcome?.state === "saved") storageDone();
@@ -299,10 +306,26 @@ export function Web2Wizard() {
       clearPendingRequest();
       setPending(null);
     }
-    if (view()?.outcome?.state === "saved") storageDone();
+    if (storageOutcome()?.state === "saved") storageDone();
     else setStorageError("unreachable");
   }
   // A save lost before this page loaded is reconciled once, on arrival.
+  // Community speech key (PR #136). The section keeps its own save, check
+  // and interrupted-save recovery; it shares the storage step and does not
+  // gate setup.
+  async function speechAct(
+    action: "speech-save" | "speech-check" | "speech-reconcile",
+    input: Record<string, unknown>,
+  ): Promise<Web2SpeechOutcome | null> {
+    let outcome: Web2SpeechOutcome | undefined;
+    await perform(async () => {
+      const snap = await send(action, input);
+      const reply = snap.view.outcome;
+      if (reply?.action.startsWith("speech-")) outcome = reply as Web2SpeechOutcome;
+      return snap;
+    });
+    return outcome ?? null;
+  }
   // Saves made on this page settle in saveStorage instead.
   const lostSave = pendingRequest();
   let lostSaveChecked = false;
@@ -616,7 +639,13 @@ export function Web2Wizard() {
                     setStorageError(undefined);
                   }}
                   value={token()}
-                />
+                >
+                  <Web2SpeechSection
+                    view={() => view()}
+                    locked={() => busy() || Boolean(view()?.busy)}
+                    act={(action, input) => speechAct(action, input)}
+                  />
+                </StoragePage>
               </Match>
               <Match when={activeScreen() === "name"}>
                 <NamePage

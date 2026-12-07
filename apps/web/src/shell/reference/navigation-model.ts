@@ -63,6 +63,11 @@ export const primaryNavigation = [
   { id: "home", label: "For You", href: navigationPaths.home },
   { id: "songs", label: "Your Songs", href: navigationPaths.songs },
   { id: "wallet", label: "Wallet", href: navigationPaths.wallet },
+  {
+    id: "notifications",
+    label: "Notifications",
+    href: navigationPaths.notifications,
+  },
   { id: "profile", label: "Profile", href: navigationPaths.profile },
 ] as const;
 
@@ -157,8 +162,6 @@ export function scopedPrimaryNavigation(scope: ApplicationNavigationScope) {
     .filter(() => true)
     .map((item) => ({
       ...item,
-      label:
-        item.id === "home" && scope.kind === "community" ? "Home" : item.label,
       href: item.id === "home" ? navigationHomePath(scope) : item.href,
     }));
 }

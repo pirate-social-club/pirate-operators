@@ -15,6 +15,10 @@ import {
 } from "./private-reward-scope.ts";
 import { rewardSummary } from "./reward-status.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
+import {
+  isNativeVerifierScheme,
+  safeVerifierLaunchUrl,
+} from "./established/very-claim-presentation.tsx";
 import type {
   RewardCredit,
   RewardWalletView,
@@ -30,6 +34,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [busy, setBusy] = createSignal(false),
     [notice, setNotice] = createSignal("Loading wallet…"),
     [intent, setIntent] = createSignal<VerificationIntent | null>(null),
+    [promptCreditId, setPromptCreditId] = createSignal<string | null>(null),
+    [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
+    [verifierOpened, setVerifierOpened] = createSignal(false),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
     [authorityLost, setAuthorityLost] = createSignal(false);
@@ -39,7 +46,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     reloadingAccount = false,
     stopped = false,
     readRequest: AbortController | undefined,
+    pendingPopup: Window | null = null,
     timer: ReturnType<typeof setTimeout> | undefined;
+  function closePopup(target?: Window | null) {
+    if (!target) return;
+    try {
+      if (!target.closed) target.close();
+    } catch {
+      // Ignore cross-origin or synthetic window close restrictions.
+    }
+    if (pendingPopup === target) pendingPopup = null;
+  }
   const summary = createMemo(() =>
     active() && view() ? rewardSummary(view()!, credits()) : null,
   );
@@ -65,14 +82,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     invalidateVerification();
     ++busySerial;
     setBusy(false);
+    // Keep original server intents/receipts; remove automatic URL resume on reauthentication.
+    history.replaceState(null, "", "/wallet");
     setIntent(null);
+    setPromptCreditId(null);
+    setVerifyingCreditId(null);
+    setVerifierOpened(false);
     setQr("");
     setFailedPolls(0);
     setView(null);
     setCredits([]);
     setNotice("Sign in again to view your wallet.");
-    // Keep original server intents/receipts; remove automatic URL resume on reauthentication.
-    history.replaceState(null, "", "/wallet");
   }
   async function privateRequest<T>(
     action: () => Promise<T>,
@@ -90,6 +110,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   function invalidateVerification() {
     ++verificationSerial;
     readRequest?.abort();
+    closePopup(pendingPopup);
     clearTimeout(timer);
     timer = undefined;
     return verificationSerial;
@@ -127,12 +148,14 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       invalidateVerification();
       ++busySerial;
       setBusy(false);
+      history.replaceState(null, "", "/wallet");
       setIntent(null);
+      setPromptCreditId(null);
+      setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
       setView(null);
       setCredits([]);
-      history.replaceState(null, "", "/wallet");
       setNotice("Account changed. Reloading your wallet…");
       if (props.onAccountChanged) props.onAccountChanged();
       else location.replace("/wallet");
@@ -198,6 +221,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           `/wallet?claim=${encodeURIComponent(creditId)}`,
         );
         setIntent(null);
+        setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
         // The copied WalletWinnings resume machine consumes this URL and claims once.
         // Keep the verified server intent; do not start a competing page-level claim.
@@ -205,9 +230,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         return;
       }
       if (next.state === "subject_conflict") {
-        setIntent(null);
-        setQr("");
         history.replaceState(null, "", "/wallet");
+        setIntent(null);
+        setVerifyingCreditId(null);
+        setVerifierOpened(false);
+        setQr("");
         await refreshWallet(() => currentVerification(serial));
         if (!currentVerification(serial)) return;
         setNotice(
@@ -216,12 +243,14 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         return;
       }
       if (next.state === "expired") {
+        history.replaceState(null, "", "/wallet");
         setNotice(
-          "Verification expired. Your winnings stay held. Press Verify to claim again.",
+          "Verification expired. Your winnings stay held. Press Claim again.",
         );
         setIntent(null);
+        setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
-        history.replaceState(null, "", "/wallet");
         return;
       }
     } catch (error) {
@@ -244,53 +273,114 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
-  async function verify(creditId: string) {
-    if (!active()) return;
+  function launchNativeVerifierUri(uri: string) {
+    if (typeof document === "undefined" || !document.body) return;
+    const link = document.createElement("a");
+    link.href = uri;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+    }
+  }
+  async function verify(
+    creditId: string,
+    options?: { handoffWindow?: Window | null; userInitiated?: boolean },
+  ) {
+    const handoffWindow = options?.handoffWindow ?? null;
+    const userInitiated = options?.userInitiated === true;
+    let handedOff = false;
+    if (!active()) {
+      closePopup(handoffWindow);
+      return;
+    }
     const serial = invalidateVerification();
+    pendingPopup = handoffWindow;
     setFailedPolls(0);
     setIntent(null);
+    setVerifyingCreditId(creditId);
+    setVerifierOpened(false);
     setQr("");
     setNotice("");
     // Verification owns a fresh busy ticket, including when started inside run().
     // An older wrapper's catch/finally must not clear this request's busy state.
-    await perform(
-      async () => {
-        const url = new URL(location.href),
-          candidate =
-            url.pathname === "/verify/very"
-              ? url.searchParams.get("intent")
-              : null,
-          existing =
-            candidate && /^[a-zA-Z0-9_-]{8,128}$/.test(candidate)
-              ? candidate
-              : null;
-        if (url.pathname === "/verify/very" && !existing) {
-          history.replaceState(null, "", "/wallet");
-          throw Error(
-            "This palm verification link is incomplete. Press Verify to claim to start again.",
-          );
-        }
-        const next = existing ? await data.poll(existing) : await data.intent();
-        if (!currentVerification(serial)) return;
-        setIntent(next);
-        const returnTo = `/wallet?claim=${encodeURIComponent(creditId)}`;
-        history.replaceState(
-          null,
-          "",
-          `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
-        );
-        if (next.launch_url) {
-          const image = await QRCode.toDataURL(next.launch_url, {
-            width: 256,
-            margin: 2,
-          });
+    try {
+      await perform(
+        async () => {
+          const url = new URL(location.href),
+            candidate =
+              url.pathname === "/verify/very"
+                ? url.searchParams.get("intent")
+                : null,
+            existing =
+              candidate && /^[a-zA-Z0-9_-]{8,128}$/.test(candidate)
+                ? candidate
+                : null;
+          if (url.pathname === "/verify/very" && !existing) {
+            history.replaceState(null, "", "/wallet");
+            setVerifyingCreditId(null);
+            throw Error(
+              "This palm verification link is incomplete. Press Claim to start again.",
+            );
+          }
+          const next = existing ? await data.poll(existing) : await data.intent();
           if (!currentVerification(serial)) return;
-          setQr(image);
-        }
-        await poll(next.intent_id, creditId, serial);
-      },
-      () => currentVerification(serial),
-    );
+          const safeUrl = safeVerifierLaunchUrl(next.launch_url);
+          if (next.state === "pending" && safeUrl) {
+            if (isNativeVerifierScheme(safeUrl)) {
+              // Never leave an empty about:blank tab open for custom URI schemes
+              // when an ordinary browser has no registered native handler.
+              closePopup(handoffWindow);
+              if (userInitiated) launchNativeVerifierUri(safeUrl);
+              setVerifierOpened(false);
+            } else if (handoffWindow && !handoffWindow.closed) {
+              try {
+                handoffWindow.opener = null;
+              } catch {
+                // Ignore read-only opener restrictions.
+              }
+              try {
+                handoffWindow.location.replace(safeUrl);
+                handedOff = true;
+                if (pendingPopup === handoffWindow) pendingPopup = null;
+                setVerifierOpened(true);
+              } catch {
+                closePopup(handoffWindow);
+                setVerifierOpened(false);
+              }
+            } else {
+              closePopup(handoffWindow);
+              setVerifierOpened(false);
+            }
+          } else {
+            closePopup(handoffWindow);
+            setVerifierOpened(false);
+          }
+          setPromptCreditId(null);
+          setIntent(next);
+          const returnTo = `/wallet?claim=${encodeURIComponent(creditId)}`;
+          history.replaceState(
+            null,
+            "",
+            `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
+          );
+          if (safeUrl) {
+            const image = await QRCode.toDataURL(safeUrl, {
+              width: 256,
+              margin: 2,
+            });
+            if (!currentVerification(serial)) return;
+            setQr(image);
+          }
+          await poll(next.intent_id, creditId, serial);
+        },
+        () => currentVerification(serial),
+      );
+    } finally {
+      if (!handedOff) closePopup(handoffWindow);
+    }
   }
   async function claim(id: string, resumed = false) {
     if (!active()) return;
@@ -358,6 +448,44 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       authorityLost() || props.csrf !== capturedSession || !capturedSession,
     notice,
     intent: () => (active() ? intent() : null),
+    promptCreditId: () => (active() ? promptCreditId() : null),
+    verifyingCreditId: () => (active() ? verifyingCreditId() : null),
+    verifierOpened: () => active() && verifierOpened(),
+    markVerifierOpened() {
+      if (active() && intent()) setVerifierOpened(true);
+    },
+    startScanPalm(creditId: string) {
+      if (busy() || !active()) return;
+      let popup: Window | null = null;
+      try {
+        popup =
+          typeof window.open === "function" ? window.open("", "_blank") : null;
+      } catch {
+        popup = null;
+      }
+      void run(() =>
+        verify(creditId, { handoffWindow: popup, userInitiated: true }),
+      );
+    },
+    openClaimPrompt(creditId: string) {
+      if (!active()) return;
+      setNotice("");
+      setPromptCreditId(creditId);
+    },
+    dismissClaimPrompt() {
+      if (!active()) return;
+      if (verifyingCreditId()) {
+        invalidateVerification();
+        ++busySerial;
+        setBusy(false);
+        setVerifyingCreditId(null);
+        setVerifierOpened(false);
+        setQr("");
+        setFailedPolls(0);
+      }
+      setPromptCreditId(null);
+      setNotice("");
+    },
     qr: () => (active() ? qr() : ""),
     failedPolls,
     summary: () => (active() ? summary() : null),
@@ -414,11 +542,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       invalidateVerification();
       ++busySerial;
       setBusy(false);
+      history.replaceState(null, "", "/wallet");
       setIntent(null);
+      setPromptCreditId(null);
+      setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
       setNotice("");
-      history.replaceState(null, "", "/wallet");
     },
   };
 }

@@ -215,7 +215,7 @@ for (const viewport of [
       await expect(lyric).toBeVisible();
       await expectLearningActivityFrame(practice);
       await expectInsideLearningActivityColumn(practice, lyric);
-      const startAction = practice.getByRole("button", { name: "Start karaoke", exact: true });
+      const startAction = practice.getByRole("button", { name: "Start", exact: true });
       await expectInsideLearningActivityColumn(practice, startAction);
       await expect(lyric).toMatchAriaSnapshot("- paragraph: Fixture timing");
       await expect(startAction).toBeEnabled();
@@ -224,13 +224,12 @@ for (const viewport of [
       await expectAccount(page, accounts.first, state.privateIds.first);
 
       const exit = practice.getByRole("button", { name: "Exit karaoke", exact: true });
+      await expect(exit).toHaveAttribute("data-exit-icon", "close");
+      const ltrExitBox = (await exit.boundingBox())!;
       await page.evaluate(() => { document.documentElement.dir = "rtl"; });
       await expectLearningActivityFrame(practice);
-      const mirrored = await exit.locator("svg").first().evaluate((element) => {
-        const style = getComputedStyle(element);
-        return style.transform.includes("matrix(-1") || style.scale.trim().startsWith("-1");
-      });
-      expect(mirrored).toBe(true);
+      const rtlExitBox = (await exit.boundingBox())!;
+      expect(rtlExitBox.x).toBeGreaterThan(ltrExitBox.x);
       await page.evaluate(() => { document.documentElement.dir = "ltr"; });
 
       await page.setViewportSize({ width: viewport.width, height: 420 });

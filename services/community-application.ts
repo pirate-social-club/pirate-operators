@@ -17,7 +17,12 @@ import {
   type AuthorityRecoveryPorts,
 } from "../packages/community-setup/authority-recovery.ts";
 import { privateKeyToAccount } from "viem/accounts";
-import { BaseError, ContractFunctionRevertedError, keccak256, type Hex } from "viem";
+import { BaseError, ContractFunctionRevertedError, keccak256, type Address, type Hex } from "viem";
+import {
+  readPublicKaraokeResults,
+  readPublicStudyResults,
+} from "./learning-public-readback.ts";
+import { createCanonicalChainVerdictPublisherFromEnv } from "./dance-canonical-verdict-publisher.ts";
 import {
   installationReadbackMessage,
   installationReadbackTypedData,
@@ -45,7 +50,10 @@ import {
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
-import { communityPrivatePractice, requirePrivateStudy } from "./community-private-practice.ts";
+import { communityPrivatePractice, requirePrivateKaraoke, requirePrivateStudy } from "./community-private-practice.ts";
+import { privateStudyV5Profile } from "./study-v5-profile.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
 import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -98,6 +106,7 @@ import {
   publicSongResource,
   type PublicReadPorts,
 } from "./community-public.ts";
+import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -171,6 +180,7 @@ export interface DancePrivatePracticeRuntimeInputs {
   policy: DancePrivatePolicyV2;
   renderer: Pick<Fetcher, "fetch">;
   publicVideoPosting?: unknown;
+  verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
@@ -185,6 +195,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_PUBLISHER_PRIVATE_KEY: string;
   /** Pirate's provider key for the one forced alignment per lyric revision. */
   ALIGNMENT_ELEVENLABS_API_KEY?: string;
+  /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
+  COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
@@ -198,6 +210,11 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** In-process Root composition for Web2 private-v2 Dance; requires matching
    * COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON activities.dance.policyHash. */
   DANCE_PRIVATE_V2_INPUTS?: DancePrivatePracticeRuntimeInputs;
+  /** Serializable Worker bindings for installed Linux/Worker Web2 private-v2 Dance. */
+  DANCE_PRIVATE_V2_POLICY_JSON?: string;
+  DANCE_PRIVATE_V2_SOURCE_JSON?: string;
+  DANCE_PRIVATE_V2_RENDERER?: Pick<Fetcher, "fetch">;
+  DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
@@ -327,6 +344,151 @@ function deploymentProfile(env:CommunityEnv) {
 /** Verified public configuration documents for this warm isolate only; chain
  * reads and stored-row checks stay per request. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
+  return Boolean(
+    env.DANCE_PRIVATE_V2_INPUTS ||
+      (env.DANCE_PRIVATE_V2_POLICY_JSON &&
+        env.DANCE_PRIVATE_V2_SOURCE_JSON &&
+        env.DANCE_PRIVATE_V2_RENDERER),
+  );
+}
+function resolveWeb2PrivateDanceV2Inputs(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  publicReads: PublicReadPorts,
+  communityId: string,
+): DancePrivatePracticeRuntimeInputs | null {
+  if (env.DANCE_PRIVATE_V2_INPUTS) return env.DANCE_PRIVATE_V2_INPUTS;
+  if (
+    !env.DANCE_PRIVATE_V2_POLICY_JSON ||
+    !env.DANCE_PRIVATE_V2_SOURCE_JSON ||
+    !env.DANCE_PRIVATE_V2_RENDERER
+  )
+    return null;
+  let policy: DancePrivatePolicyV2;
+  try {
+    policy = JSON.parse(env.DANCE_PRIVATE_V2_POLICY_JSON) as DancePrivatePolicyV2;
+  } catch {
+    insist(false, "dance_private_v2_runtime_required", 503);
+  }
+  const publisherKey = (env.DANCE_PUBLISHER_PRIVATE_KEY ??
+    env.COMMUNITY_PUBLISHER_PRIVATE_KEY) as string;
+  insist(
+    /^0x[0-9a-fA-F]{64}$/.test(publisherKey),
+    "dance_private_v2_runtime_required",
+    503,
+  );
+  const verdictPublisher = createCanonicalChainVerdictPublisherFromEnv({
+    sourceJson: env.DANCE_PRIVATE_V2_SOURCE_JSON,
+    publisherPrivateKey: publisherKey as Hex,
+    rpcUrl: deployment.rpcUrl,
+    client: publicReads.client,
+    db: env.DB,
+    communityId,
+  });
+  return {
+    policy,
+    renderer: env.DANCE_PRIVATE_V2_RENDERER,
+    verdictPublisher,
+  };
+}
+function web2PrivateDanceV2Factory(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  privatePractice: ReturnType<typeof communityPrivatePractice>,
+  publicReads: PublicReadPorts,
+  freshConfig: () => Promise<CommunityConfig>,
+) {
+  return async (config: CommunityConfig) => {
+    const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
+      env,
+      deployment,
+      publicReads,
+      config.communityId,
+    );
+    const currentProfile = communityPrivatePractice(env, deployment);
+    insist(
+      selectedInputs &&
+        currentProfile?.activities.dance?.kind === "private-v2" &&
+        canonical(currentProfile) === canonical(privatePractice) &&
+        hashJson(selectedInputs.policy) ===
+          currentProfile.activities.dance.policyHash,
+      "dance_private_v2_runtime_required",
+      503,
+    );
+    const originalConfig = canonical(config);
+    const captured = structuredClone(config);
+    const current = async () => {
+      const liveProfile = communityPrivatePractice(env, deployment);
+      insist(
+        liveProfile?.activities.dance?.kind === "private-v2" &&
+          canonical(liveProfile) === canonical(privatePractice),
+        "dance_private_v2_runtime_changed",
+        409,
+      );
+      insist(
+        canonical(await freshConfig()) === originalConfig &&
+          canonical(config) === originalConfig,
+        "dance_private_configuration_changed",
+        409,
+      );
+    };
+    const song = createDancePublishedSongProjection({
+      db: env.DB,
+      config: captured,
+      reads: publicReads,
+      currentConfiguration: freshConfig,
+    });
+    const songByPostId = createDancePublishedSongFactsByPostId({
+      db: env.DB,
+      config: captured,
+      reads: publicReads,
+      currentConfiguration: freshConfig,
+    });
+    return createPrivatePracticeDance({
+      db: env.DB,
+      bucket: env.MEDIA,
+      config: captured,
+      reads: publicReads,
+      policy: selectedInputs.policy,
+      referenceAccess: createCommunityMediaReferenceAccess({
+        db: env.DB,
+        origin: captured.app.origin,
+        song,
+      }),
+      renderer: selectedInputs.renderer,
+      song,
+      songByPostId,
+      publicPosting:
+        selectedInputs.publicVideoPosting === undefined
+          ? undefined
+          : selectedCommunityMediaPosting({
+              db: env.DB,
+              config: captured,
+              decision: selectedInputs.publicVideoPosting,
+              verification: {
+                client: publicReads.client,
+                currentConfiguration: async () => {
+                  await current();
+                  return structuredClone(captured);
+                },
+                now: () => Math.floor(Date.now() / 1000),
+                maxSafeBlockAgeSeconds: BigInt(
+                  isWeb2Deployment(deployment)
+                    ? deployment.freshness.maxSafeBlockAgeSeconds
+                    : 3600,
+                ),
+              },
+            }),
+      currentConfiguration: freshConfig,
+      current,
+      verdictPublisher: selectedInputs.verdictPublisher,
+      enqueue: async (job) => {
+        await env.JOBS.send(job);
+      },
+    });
+  };
+}
 function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
@@ -340,27 +502,94 @@ function dependencies(
   const transport = (request: Request) =>
     timing.measure("ipfs", () => content(request));
   // Each deployment version selects its own closed authenticated reader.
-  const readHistory=async():Promise<CommunityConfig[]>=>{
+  interface HistoryRead {
+    history: CommunityConfig[];
+    web2Registration?: {
+      profile: ReturnType<typeof parseWeb2ProfileDocument>;
+      through: bigint;
+      evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
+    };
+  }
+  const readHistorySnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
-      const profile=parseWeb2ProfileDocument(deployment.directoryProfile),
-        policy={now: () => BigInt(Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds)};
-      const read = privatePractice ? await readAndCacheWeb2Configuration({db:env.DB,client,profile,policy,transport,cache:configurationBytes,origin:deployment.origin})
-        : await readWeb2Community(client,profile,policy,transport,configurationBytes);
+      const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
+        policy = {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+        };
+      const read = privatePractice
+        ? await readAndCacheWeb2Configuration({
+            db: env.DB,
+            client,
+            profile,
+            policy,
+            transport,
+            cache: configurationBytes,
+            origin: deployment.origin,
+          })
+        : await readWeb2Community(client, profile, policy, transport, configurationBytes);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
-      return [...read.history];
+      return {
+        history: [...read.history],
+        web2Registration: {
+          profile,
+          through: read.blockNumber,
+          evidence: read.configurationEvidence,
+        },
+      };
     }
-    const directory = {...deployment.directoryProfile, deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock)};
-    return readConfigurationHistory(client,directory,transport,directoryHistoryCache(env.DB,client,directory));
+    const directory = {
+      ...deployment.directoryProfile,
+      deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+    };
+    return {
+      history: await readConfigurationHistory(
+        client,
+        directory,
+        transport,
+        directoryHistoryCache(env.DB, client, directory),
+      ),
+    };
   };
-  let history:Promise<CommunityConfig[]>|undefined;
-  const configurationHistory=()=>history??=timing.measure("configuration",readHistory),
-    ordinaryPublicReads={
+  const readHistory = async (): Promise<CommunityConfig[]> =>
+    (await readHistorySnapshot()).history;
+  let historySnapshot: Promise<HistoryRead> | undefined;
+  const loadHistorySnapshot = () =>
+    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+  const configurationHistory = async (): Promise<CommunityConfig[]> =>
+    (await loadHistorySnapshot()).history;
+  let registrationBlockPromise: Promise<bigint | undefined> | undefined;
+  const registrationBlock = () =>
+    (registrationBlockPromise ??= timing.measure("registration_block", async () => {
+      const snapshot = await loadHistorySnapshot();
+      if (isWeb2Deployment(deployment)) {
+        insist(snapshot.web2Registration, "community_authority_unavailable", 503);
+        return authenticatedRegistrationBlock({
+          client,
+          profile: snapshot.web2Registration.profile,
+          through: snapshot.web2Registration.through,
+          currentEvidence: snapshot.web2Registration.evidence,
+        });
+      }
+      const directory = {
+        ...deployment.directoryProfile,
+        deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+      };
+      return authenticatedRegistrationBlock({ client, profile: directory });
+    }));
+  const ordinaryPublicReads = {
       client,
       transport,
       profile: publicPostsProfile(deployment),
+      registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
-      manifestAvailable: async (hash: import("viem").Hex) => !!(await publicResultManifest(hash)),
+      ...(!isWeb2Deployment(deployment)
+        ? {
+            manifestAvailable: async (hash: import("viem").Hex) =>
+              !!(await publicResultManifest(hash, transport)),
+          }
+        : {}),
     };
   return {
     deployment,
@@ -372,89 +601,14 @@ function dependencies(
             currentConfiguration: async () => (await readHistory()).at(-1)!,
             publicReads: ordinaryPublicReads,
           })
-        : privatePractice?.activities.dance && env.DANCE_PRIVATE_V2_INPUTS
-          ? async (config: CommunityConfig) => {
-              const selectedInputs = env.DANCE_PRIVATE_V2_INPUTS;
-              const currentProfile = communityPrivatePractice(env, deployment);
-              insist(
-                selectedInputs &&
-                  currentProfile?.activities.dance?.kind === "private-v2" &&
-                  canonical(currentProfile) === canonical(privatePractice) &&
-                  hashJson(selectedInputs.policy) ===
-                    currentProfile.activities.dance.policyHash,
-                "dance_private_v2_runtime_required",
-                503,
-              );
-              const originalConfig = canonical(config);
-              const captured = structuredClone(config);
-              const freshConfig = async () => (await readHistory()).at(-1)!;
-              const current = async () => {
-                const liveProfile = communityPrivatePractice(env, deployment);
-                insist(
-                  liveProfile?.activities.dance?.kind === "private-v2" &&
-                    canonical(liveProfile) === canonical(privatePractice),
-                  "dance_private_v2_runtime_changed",
-                  409,
-                );
-                insist(
-                  canonical(await freshConfig()) === originalConfig &&
-                    canonical(config) === originalConfig,
-                  "dance_private_configuration_changed",
-                  409,
-                );
-              };
-              const song = createDancePublishedSongProjection({
-                db: env.DB,
-                config: captured,
-                reads: ordinaryPublicReads,
-                currentConfiguration: freshConfig,
-              });
-              const songByPostId = createDancePublishedSongFactsByPostId({
-                db: env.DB,
-                config: captured,
-                reads: ordinaryPublicReads,
-                currentConfiguration: freshConfig,
-              });
-              return createPrivatePracticeDance({
-                db: env.DB,
-                bucket: env.MEDIA,
-                config: captured,
-                reads: ordinaryPublicReads,
-                policy: selectedInputs.policy,
-                referenceAccess: createCommunityMediaReferenceAccess({
-                  db: env.DB,
-                  origin: captured.app.origin,
-                  song,
-                }),
-                renderer: selectedInputs.renderer,
-                song,
-                songByPostId,
-                publicPosting:
-                  selectedInputs.publicVideoPosting === undefined
-                    ? undefined
-                    : selectedCommunityMediaPosting({
-                        db: env.DB,
-                        config: captured,
-                        decision: selectedInputs.publicVideoPosting,
-                        verification: {
-                          client,
-                          currentConfiguration: async () => {
-                            await current();
-                            return structuredClone(captured);
-                          },
-                          now: () => Math.floor(Date.now() / 1000),
-                          maxSafeBlockAgeSeconds: BigInt(
-                            deployment.freshness.maxSafeBlockAgeSeconds,
-                          ),
-                        },
-                      }),
-                currentConfiguration: freshConfig,
-                current,
-                enqueue: async (job) => {
-                  await env.JOBS.send(job);
-                },
-              });
-            }
+        : privatePractice?.activities.dance && hasWeb2PrivateDanceV2Bindings(env)
+          ? web2PrivateDanceV2Factory(
+              env,
+              deployment,
+              privatePractice,
+              ordinaryPublicReads,
+              async () => (await readHistory()).at(-1)!,
+            )
           : undefined
       : communityPrivateDanceDefaults(env, {
         client,
@@ -515,6 +669,44 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
+const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";
+const HASHED_STATIC_ASSET_PATH =
+  /^\/app\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+
+/**
+ * Apply application security headers to static asset responses while limiting
+ * immutable caching strictly to successful, non-HTML, inventoried content-hashed
+ * assets explicitly marked immutable by the asset store.
+ */
+export function applyStaticAssetHeaders(
+  asset: Response,
+  pathname: string,
+  security: Headers | HeadersInit,
+): Response {
+  const assetHeaders = new Headers(asset.headers);
+  const securityHeaders = new Headers(security);
+  const upstreamCacheControl = asset.headers.get("cache-control");
+  const contentType = (asset.headers.get("content-type") ?? "").toLowerCase();
+  for (const [name, value] of securityHeaders) {
+    if (name.toLowerCase() === "cache-control") continue;
+    assetHeaders.set(name, value);
+  }
+  const allowImmutable =
+    asset.status === 200 &&
+    upstreamCacheControl === IMMUTABLE_STATIC_CACHE &&
+    HASHED_STATIC_ASSET_PATH.test(pathname) &&
+    !contentType.includes("text/html");
+  assetHeaders.set(
+    "cache-control",
+    allowImmutable ? IMMUTABLE_STATIC_CACHE : "no-store",
+  );
+  return new Response(asset.body, {
+    status: asset.status,
+    statusText: asset.statusText,
+    headers: assetHeaders,
+  });
+}
+
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 export async function web2PublishingActivationEnvironment(
   env: CommunityEnv,
@@ -571,11 +763,18 @@ function web2ExcludedPath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
     ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
     "/api/rewards", "/api/operator/rewards", "/api/operator/song-alignment", "/api/community/join",
-    "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+    "/api/public/study/results", "/api/public/karaoke/results", "/api/public/dance/verdicts",
+    "/attempt", "/learning", "/study", "/karaoke"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
 }
 function danceProductionAllows(env: CommunityEnv, path: string) {
   return !!env.DANCE_PRODUCTION_INPUTS &&
-    ["/api/dance", "/api/media"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+    ["/api/dance", "/api/media", "/api/public/dance/verdicts"].some(prefix => path === prefix || path.startsWith(prefix+"/"));
+}
+function privateKaraokePath(path: string) {
+  return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
+    ["/api/karaoke", "/karaoke", "/attempt", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
+      (prefix) => path === prefix || path.startsWith(prefix + "/"),
+    );
 }
 async function communityFetchBusiness(
   request: Request,
@@ -588,6 +787,28 @@ async function communityFetchBusiness(
   const timing = new RequestTiming();
   const hasProvidedDance = !!ports?.privateDance;
   ports ??= dependencies(env, timing);
+  if (
+    !ports.privateDance &&
+    web2 &&
+    !env.DANCE_PRODUCTION_INPUTS &&
+    privatePractice?.activities.dance &&
+    hasWeb2PrivateDanceV2Bindings(env)
+  ) {
+    const resolvedReads = ports.publicReads ?? {
+      client: megaethReadClient(undefined, deployment.rpcUrl),
+      profile: publicPostsProfile(deployment),
+    };
+    ports = {
+      ...ports,
+      privateDance: web2PrivateDanceV2Factory(
+        env,
+        deployment,
+        privatePractice,
+        resolvedReads,
+        freshAuthority(ports, deployment),
+      ),
+    };
+  }
   const url = new URL(request.url),
     security = headers(env),
     reply = (value: unknown, status = 200) => {
@@ -601,18 +822,30 @@ async function communityFetchBusiness(
       web2 &&
       !danceProduction &&
       !!privatePractice?.activities.dance &&
-      (hasProvidedDance || !!env.DANCE_PRIVATE_V2_INPUTS) &&
+      (hasProvidedDance || hasWeb2PrivateDanceV2Bindings(env)) &&
       (url.pathname === "/api/public/dance/verdicts" ||
         ["/api/dance", "/api/media"].some(
           (prefix) =>
             url.pathname === prefix || url.pathname.startsWith(prefix + "/"),
         ));
+    const privateKaraokeRoute =
+      web2 &&
+      !!privatePractice?.activities.karaoke &&
+      env.KARAOKE_SERVICE_MODE === "internal" &&
+      !!env.KARAOKE_OPERATOR &&
+      !!env.KARAOKE_OPERATOR_ADDRESS &&
+      !!env.KARAOKE_OPERATOR_ORIGIN &&
+      !!env.KARAOKE_SIGNER_PRIVATE_KEY &&
+      !!env.STUDY_PRIVATE_V5_PROFILE &&
+      !!env.SPEECH_ADMISSION_CONFIG &&
+      !!env.SPEECH_BUDGET &&
+      privateKaraokePath(url.pathname);
     insist(!web2 || !web2ExcludedPath(url.pathname) || privatePracticeAllows(privatePractice,url.pathname) ||
       danceProduction, "feature_unavailable", 404);
     // Explicit selection cannot route unfinished private Karaoke/Dance into
     // their historical public handlers when no private runtime is installed.
-    if(web2 && !danceProduction && !privateDanceV2Route && privatePracticeAllows(privatePractice,url.pathname) &&
-      !["/api/study","/study"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
+    if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && privatePracticeAllows(privatePractice,url.pathname) &&
+      !["/api/study","/study","/api/public/study/results"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
     const policy = !web2 && learningPolicyPage(
       url.pathname,
@@ -881,21 +1114,16 @@ async function communityFetchBusiness(
     }
     if (
       !url.pathname.startsWith("/api/") &&
-      !url.pathname.startsWith("/.well-known/")
+      !url.pathname.startsWith("/.well-known/") &&
+      url.pathname !== "/attempt"
     ) {
       insist(
         request.method === "GET" || request.method === "HEAD",
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request),
-        assetHeaders = new Headers(asset.headers);
-      for (const [name, value] of security) assetHeaders.set(name, value);
-      return new Response(asset.body, {
-        status: asset.status,
-        statusText: asset.statusText,
-        headers: assetHeaders,
-      });
+      const asset = await env.ASSETS.fetch(request);
+      return applyStaticAssetHeaders(asset, url.pathname, security);
     }
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
@@ -1000,20 +1228,36 @@ async function communityFetchBusiness(
       // Only the community controller's short-lived signed request buys the
       // one forced alignment of a published lyric revision.
       const signed = await jsonBody(request, 16 * 1024);
-      return reply(
-        await runSongAlignment(
+      const alignmentConfig = await configuration();
+      if (web2) requirePrivateKaraoke(env, alignmentConfig, privatePractice);
+      let alignmentReservation:
+        | Awaited<ReturnType<typeof reserveCommunitySpeech>>
+        | undefined;
+      try {
+        const aligned = await runSongAlignment(
           env.DB,
           env.MEDIA,
-          await configuration(),
+          alignmentConfig,
           publicReads,
           signed,
           {
-            apiKey: env.ALIGNMENT_ELEVENLABS_API_KEY,
+            apiKey: env.ALIGNMENT_ELEVENLABS_API_KEY ?? env.ELEVENLABS_API_KEY,
+            speechService: env.COMMUNITY_SPEECH_SERVICE,
             transport: ports.alignmentTransport,
             now: ports.now,
             beforeSend:
               env.KARAOKE_SERVICE_MODE === "internal"
                 ? async () => {
+                    if (env.SPEECH_ADMISSION_CONFIG && env.SPEECH_BUDGET) {
+                      const reqDigest = hashJson(signed);
+                      alignmentReservation = await reserveCommunitySpeech(
+                        env,
+                        "website-karaoke",
+                        `alignment:${reqDigest}`,
+                        reqDigest,
+                      );
+                      return;
+                    }
                     insist(
                       env.KARAOKE_SPEECH_BUDGET,
                       "speech_budget_unconfigured",
@@ -1025,8 +1269,25 @@ async function communityFetchBusiness(
                   }
                 : undefined,
           },
-        ),
-      );
+        );
+        if (alignmentReservation) {
+          await alignmentReservation.resolve("succeeded", {
+            schema: "pirate.song-alignment/1",
+            state: aligned.state,
+          });
+        }
+        return reply(aligned);
+      } catch (error) {
+        if (alignmentReservation) {
+          await alignmentReservation
+            .resolve("unknown", {
+              schema: "pirate.song-alignment/1",
+              outcome: "failed",
+            })
+            .catch(() => undefined);
+        }
+        throw error;
+      }
     }
     const release = await communityReleaseApi(
       request,
@@ -1211,6 +1472,11 @@ async function communityFetchBusiness(
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
         catch { /* A selected but unavailable runtime never falls back to V4. */ }
       }
+      let privateKaraoke=false;
+      if(web2 && privatePractice?.activities.karaoke) {
+        try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
+        catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
+      }
       let publicVideo = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
       if (
@@ -1218,7 +1484,7 @@ async function communityFetchBusiness(
         (!web2 ||
           hasProvidedDance ||
           env.DANCE_PRODUCTION_INPUTS !== undefined ||
-          (!!privatePractice?.activities.dance && !!env.DANCE_PRIVATE_V2_INPUTS))
+          (!!privatePractice?.activities.dance && hasWeb2PrivateDanceV2Bindings(env)))
       ) {
         try {
           const runtime = await ports.privateDance(config);
@@ -1257,7 +1523,7 @@ async function communityFetchBusiness(
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
         signIn: true,
-        ...(!web2 && env.KARAOKE_SERVICE_MODE === "internal"
+        ...((!web2 && env.KARAOKE_SERVICE_MODE === "internal") || privateKaraoke
           ? { learningServiceMode: "internal" as const }
           : {}),
         // The learning documents of the community's actual version, for the
@@ -1287,6 +1553,65 @@ async function communityFetchBusiness(
         policyVersion: config.policies.admission.version,
       };
       return reply(capabilities);
+    }
+    if (url.pathname === "/attempt") {
+      insist(
+        web2 && privatePractice?.activities.karaoke,
+        "feature_unavailable",
+        404,
+      );
+      requirePrivateKaraoke(env, config, privatePractice);
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(
+        request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+          Boolean(url.searchParams.get("ticketId")) &&
+          Boolean(url.searchParams.get("proof")),
+        "invalid_karaoke_socket_request",
+        400,
+      );
+      insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      return env.KARAOKE_OPERATOR.fetch(
+        new Request(`http://operator/attempt${url.search}`, request),
+      );
+    }
+    if (url.pathname === "/api/public/study/results") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(web2, "feature_unavailable", 404);
+      requirePrivateStudy(env, config, privatePractice);
+      const studyProfile = privateStudyV5Profile(env, config.communityId);
+      return reply(
+        await readPublicStudyResults({
+          db: env.DB,
+          communityId: config.communityId,
+          profileHash: digest(studyProfile) as Hex,
+          wallet: url.searchParams.get("wallet"),
+          postId: url.searchParams.get("postId"),
+        }),
+      );
+    }
+    if (url.pathname === "/api/public/karaoke/results") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(web2, "feature_unavailable", 404);
+      requirePrivateKaraoke(env, config, privatePractice);
+      insist(
+        env.KARAOKE_OPERATOR_ADDRESS &&
+          /^0x[0-9a-fA-F]{40}$/.test(env.KARAOKE_OPERATOR_ADDRESS),
+        "karaoke_unavailable",
+        503,
+      );
+      const sigChainId = Number(
+        env.KARAOKE_SIGNATURE_CHAIN_ID ?? env.KARAOKE_PAYMENT_CHAIN_ID ?? config.chainId,
+      );
+      return reply(
+        await readPublicKaraokeResults({
+          db: env.DB,
+          communityId: config.communityId,
+          operatorAddress: env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address,
+          signatureChainId: sigChainId,
+          wallet: url.searchParams.get("wallet"),
+          postId: url.searchParams.get("postId"),
+        }),
+      );
     }
     if (request.method === "GET" && url.pathname === "/api/public/community")
       return reply({
@@ -1332,6 +1657,7 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
+      if (web2) requirePrivateKaraoke(env, config, privatePractice);
       return reply(
         await publishedKaraoke(env.DB, config, publicReads, timed[1] as Hex),
       );
@@ -1346,6 +1672,7 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
+      if (web2) requirePrivateKaraoke(env, config, privatePractice);
       await accountSession(request, env.DB, context);
       const stem = await instrumentalResponse(
           env.DB,
@@ -1365,6 +1692,7 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/karaoke/attempt") {
       insist(request.method === "GET", "method_not_allowed", 405);
+      if (web2) requirePrivateKaraoke(env, config, privatePractice);
       const session = await accountSession(request, env.DB, context);
       insist(
         request.headers.get("x-study-account")?.toLowerCase() ===
@@ -1454,26 +1782,32 @@ async function communityFetchBusiness(
         return reply({ authenticated: true, csrf: verified.csrf });
       }
       const session = await authenticatedWrite(request, env.DB, context);
-      if (url.pathname.startsWith("/api/karaoke/"))
+      if (url.pathname.startsWith("/api/karaoke/")) {
+        if (web2) requirePrivateKaraoke(env, config, privatePractice);
         insist(
           request.headers.get("x-study-account")?.toLowerCase() ===
             session.wallet.toLowerCase(),
           "study_account_changed",
           409,
         );
+      }
       if (url.pathname === "/api/karaoke/history")
         return reply(await karaokeHistory(karaokePorts, session, body));
-      if (url.pathname === "/api/karaoke/enrollments")
+      if (url.pathname === "/api/karaoke/enrollments") {
+        insist(!web2, "enrollment_unavailable", 409);
         return reply(await karaokeEnrollments(karaokePorts, session));
-      if (url.pathname === "/api/karaoke/enrollment/revoke")
+      }
+      if (url.pathname === "/api/karaoke/enrollment/revoke") {
+        insist(!web2, "enrollment_unavailable", 409);
         return reply(
           await karaokeRevokeEnrollment(karaokePorts, session, body),
         );
+      }
       if (url.pathname === "/api/karaoke/enrollment") {
         // V4 learning records: the sign-in is the permission, so the V3
         // enrollment request and signature are refused. Listing and stopping
         // an earlier V3 enrollment stay available.
-        insist(!v4LearningRecords(env, config), "enrollment_unavailable", 409);
+        insist(!web2 && !v4LearningRecords(env, config), "enrollment_unavailable", 409);
         return reply(await karaokeEnrollment(karaokePorts, session, body));
       }
       // A withdrawal, in settings or found on chain, closes the account's
@@ -1557,8 +1891,10 @@ async function communityFetchBusiness(
       }
       if (url.pathname === "/api/karaoke/purchases")
         return reply(await karaokePurchase(karaokePorts, session, body));
-      if (url.pathname === "/api/karaoke/consent")
+      if (url.pathname === "/api/karaoke/consent") {
+        insist(!web2, "consent_unavailable", 409);
         return reply(await karaokeConsent(karaokePorts, session, body));
+      }
       if (
         url.pathname === "/api/creator/connect" ||
         url.pathname === "/api/creator/complete"
@@ -1598,14 +1934,8 @@ async function communityFetchBusiness(
       "method_not_allowed",
       405,
     );
-    const asset = await env.ASSETS.fetch(request),
-      assetHeaders = new Headers(asset.headers);
-    for (const [name, value] of security) assetHeaders.set(name, value);
-    return new Response(asset.body, {
-      status: asset.status,
-      statusText: asset.statusText,
-      headers: assetHeaders,
-    });
+    const asset = await env.ASSETS.fetch(request);
+    return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
     return reply(
       {
@@ -1629,7 +1959,7 @@ export async function communityScheduled(
     const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -1638,7 +1968,7 @@ export async function communityScheduled(
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
     }
-    if(privatePractice?.activities.dance && (provided?.privateDance || env.DANCE_PRIVATE_V2_INPUTS)) {
+    if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
       insist(ports.privateDance,"dance_private_v2_runtime_required",503);
       const runtime = await ports.privateDance(config);
       insist(
@@ -1670,7 +2000,7 @@ export async function communityScheduled(
     failures.push(error);
   }
   try {
-    await recoverCommunityJobs(env.DB, env.JOBS);
+    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
   } catch (error) {
     failures.push(error);
   }
@@ -1774,39 +2104,67 @@ export async function communityQueue(
   provided?: CommunityDependencies,
 ) {
   const deployment=provided?.deployment??deploymentProfile(env);
-  const ports = provided ?? dependencies(env);
-  let config = await (isWeb2Deployment(deployment) ? freshAuthority(ports,deployment)() : ports.configuration());
-  insist(
-    config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin,
-    "community_configuration_changed",
-    503,
-  );
+  let ports = provided ?? dependencies(env);
+  const web2 = isWeb2Deployment(deployment);
+  const queuePractice = communityPrivatePractice(env, deployment);
+  if (
+    !ports.privateDance &&
+    web2 &&
+    !env.DANCE_PRODUCTION_INPUTS &&
+    queuePractice?.activities.dance &&
+    hasWeb2PrivateDanceV2Bindings(env)
+  ) {
+    const resolvedReads = ports.publicReads ?? {
+      client: megaethReadClient(undefined, deployment.rpcUrl),
+      profile: publicPostsProfile(deployment),
+    };
+    ports = {
+      ...ports,
+      privateDance: web2PrivateDanceV2Factory(
+        env,
+        deployment,
+        queuePractice,
+        resolvedReads,
+        freshAuthority(ports, deployment),
+      ),
+    };
+  }
+  let config: CommunityConfig | undefined;
+  if (!web2) {
+    config = await ports.configuration();
+    insist(
+      config.communityId === deployment.directoryProfile.communityId &&
+        config.app.origin === deployment.origin,
+      "community_configuration_changed",
+      503,
+    );
+  }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
   for (const message of batch.messages) {
     try {
       const job = message.body;
-      if (isWeb2Deployment(deployment)) {
+      if (web2) {
         config = await freshAuthority(ports,deployment)();
         insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
           config.app.origin === deployment.origin, "community_configuration_changed", 503);
         publication = undefined;
       }
+      const activeConfig = config!;
       if (job.kind === "community-media/1") {
         const web2PrivateDance =
-          isWeb2Deployment(deployment) &&
+          web2 &&
           !!communityPrivatePractice(env, deployment)?.activities.dance &&
-          (!!provided?.privateDance || !!env.DANCE_PRIVATE_V2_INPUTS);
+          (!!provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env));
         insist(
-          !isWeb2Deployment(deployment) ||
+          !web2 ||
             !!env.DANCE_PRODUCTION_INPUTS ||
             !!provided?.privateDance ||
             web2PrivateDance,
           "feature_unavailable",
           503,
         );
-        privateDance ??= await ports.privateDance?.(config);
+        privateDance ??= await ports.privateDance?.(activeConfig);
         if (web2PrivateDance && !env.DANCE_PRODUCTION_INPUTS) {
           const activePractice = communityPrivatePractice(env, deployment);
           insist(
@@ -1819,16 +2177,16 @@ export async function communityQueue(
           );
         }
         insist(
-          privateDance && privateDance.communityId === config.communityId,
+          privateDance && privateDance.communityId === activeConfig.communityId,
           "media_processor_unavailable",
           503,
         );
         await privateDance.process(job);
       } else {
         publication ??=
-          ports.releaseRuntime?.(config) ??
-          firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
-        await runCommunityJob(publication, env.JOBS, job.jobId);
+          ports.releaseRuntime?.(activeConfig) ??
+          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
+        await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
     } catch {

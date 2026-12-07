@@ -2,6 +2,7 @@
  * Uses a canvas camera and immutable encoded local fixture, never a provider.
  * Production services do not import this module. */
 import { DanceSongPage } from "../src/dance/source/dance-song-page.tsx";
+import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
 import type {
   createDanceRecorder,
   DanceRecorderView,
@@ -27,6 +28,8 @@ export type DanceStoryMode =
   | "camera"
   | "saved"
   | "pending"
+  | "passed_verdict"
+  | "submitted_review"
   | "owner"
   | "permission"
   | "no_camera"
@@ -228,6 +231,46 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       renewAt: Date.now() + 30000,
     }),
   };
+  const baseReview = reviewFixture(f.c);
+  const passedReview = {
+    ...baseReview,
+    state: "passed" as const,
+    decision: {
+      commandId: "story-pass-1",
+      intentId: "story-pass-1",
+      localIntegrityHash: `0x${"ab".repeat(32)}`,
+      preimage: {
+        submissionId: baseReview.reviewId,
+        verdict: "pass" as const,
+        intentAcceptedAtMs: baseReview.receipt.trustedSubmittedAtMs + 1000,
+      },
+    },
+    canonical: {
+      version: "pirate.dance-verdict/1" as const,
+      verification: "coordinator-validated/1" as const,
+      commandId: "story-pass-1",
+      submissionId: baseReview.reviewId,
+      intentIntegrityHash: `0x${"ab".repeat(32)}`,
+      verdict: "pass" as const,
+      canonical: true,
+      removed: false as const,
+      finality: "safe" as const,
+      committedAtSeconds: String(Math.floor(Date.now() / 1000)),
+      source: { ...f.c.source },
+    },
+  };
+  if (props.mode === "submitted_review") {
+    return (
+      <DanceReviewPage
+        source={{ ...f.ports, playback, nowMs: Date.now }}
+        songLabel="Fixture song"
+        reviewId={baseReview.reviewId}
+        onBack={() => {}}
+        onAccessLost={() => {}}
+        onSignIn={() => {}}
+      />
+    );
+  }
   return (
     <DanceSongPage
       browseOnly={props.mode === "desktop"}
@@ -267,7 +310,11 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
           };
         },
         latest: async () =>
-          props.mode === "pending" ? reviewFixture(f.c) : null,
+          props.mode === "pending"
+            ? baseReview
+            : props.mode === "passed_verdict"
+              ? (passedReview as never)
+              : null,
       }}
       source={(selected, terms, current) => ({
         ...f.ports,
