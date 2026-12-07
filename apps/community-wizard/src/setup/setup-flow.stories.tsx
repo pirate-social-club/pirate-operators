@@ -78,6 +78,16 @@ export const PublishApprove: Story = {
   name: "publish-approve",
   render: () => <ApprovalPage kind="publish" rows={publishRows} />,
 };
+export const PublishApproveOwner: Story = {
+  name: "publish-approve-owner",
+  render: () => (
+    <ApprovalPage
+      kind="publish"
+      ownerField={{ value: "0xfa170000000000000000000000000000000014b1" }}
+      rows={publishRows}
+    />
+  ),
+};
 export const Activating: Story = {
   name: "activating",
   render: () => <WaitPage kind="activating" />,
