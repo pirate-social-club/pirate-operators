@@ -1870,23 +1870,52 @@ test(
     const voiceBlobs = new Map<string, Uint8Array<ArrayBuffer>>();
     const hostedUrl = new URL(hosted.proxyUrl);
 
-    const pickFixturePeer = () => {
-      for (const addrs of Object.values(networkInterfaces())) {
-        for (const addr of addrs ?? []) {
-          if (addr.family !== "IPv4" || addr.internal) continue;
-          const octets = addr.address.split(".").map(Number);
-          if (
-            octets[0] === 10 ||
-            (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
-            (octets[0] === 192 && octets[1] === 168)
-          ) {
-            return addr.address;
-          }
-        }
-      }
-      throw new Error("no_rfc1918_interface_for_fixture_transport");
+    const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
+    const ensureRfc1918Peer = async (): Promise<{
+      peer: string;
+      cleanup: () => Promise<void>;
+    }> => {
+      const all = Object.values(networkInterfaces()).flatMap(
+        (list) => list ?? [],
+      );
+      const external = all.find(
+        (entry) =>
+          entry.family === "IPv4" &&
+          !entry.internal &&
+          RFC1918_RE.test(entry.address),
+      );
+      if (external) return { peer: external.address, cleanup: async () => {} };
+      const internal = all.find(
+        (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
+      );
+      if (internal) return { peer: internal.address, cleanup: async () => {} };
+      // Inside CI's isolated `unshare --net` namespace only `lo` exists; attach a
+      // disposable RFC1918 alias on `lo` and remove it on cleanup so workerd's
+      // explicit private fixture peer invariant stays intact.
+      const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
+      await execFileAsync("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
+      return {
+        peer,
+        cleanup: async () => {
+          await execFileAsync("ip", [
+            "addr",
+            "del",
+            `${peer}/32`,
+            "dev",
+            "lo",
+          ]).catch(() => {});
+        },
+      };
     };
-    const fixturePeer = pickFixturePeer();
+    const { peer: fixturePeer, cleanup: cleanupFixturePeer } =
+      await ensureRfc1918Peer();
+    let fixturePeerCleaned = false;
+    const releaseFixturePeer = async () => {
+      if (fixturePeerCleaned) return;
+      fixturePeerCleaned = true;
+      await cleanupFixturePeer();
+    };
+    t.after(releaseFixturePeer);
     const fixturePort = await reservePort(fixturePeer);
     const fixtureServer = createHttpServer(async (req, res) => {
       try {
@@ -2091,6 +2120,7 @@ test(
     t.after(async () => {
       await stopWorkerd();
       await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+      await releaseFixturePeer();
       await hosted.close();
       await rm(root, { recursive: true, force: true });
     });
@@ -2869,10 +2899,10 @@ const config :Workerd.Config=(extensions=[(modules=[
   (name="miniflare:shared",esModule=embed ${q(join(releaseRoot, "shared.worker.js"))}),
   (name="miniflare:zod",esModule=embed ${q(join(releaseRoot, "zod.worker.js"))})
 ])],services=[
-  (name="media-entry",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "object-entry.worker.js"))})],compatibilityDate="2026-11-04",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers"],bindings=[(name="MINIFLARE_NAMESPACE",text=${q("objects-" + durableScope)}),(name="MINIFLARE_OBJECT",durableObjectNamespace=(serviceName="media-backend",className="R2BucketObject"))],globalOutbound="deny")),
-  (name="media-backend",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "bucket.worker.js"))})],compatibilityDate="2026-11-04",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers","experimental"],bindings=[(name="MINIFLARE_BLOBS",service="object-storage")],durableObjectNamespaces=[(className="R2BucketObject",uniqueKey=${q("objects-v1-" + durableScope)},enableSql=true)],durableObjectStorage=(localDisk="object-storage"),globalOutbound="deny")),
+  (name="media-entry",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "object-entry.worker.js"))})],compatibilityDate="2026-08-06",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers"],bindings=[(name="MINIFLARE_NAMESPACE",text=${q("objects-" + durableScope)}),(name="MINIFLARE_OBJECT",durableObjectNamespace=(serviceName="media-backend",className="R2BucketObject"))],globalOutbound="deny")),
+  (name="media-backend",worker=(modules=[(name="entry.mjs",esModule=embed ${q(join(releaseRoot, "bucket.worker.js"))})],compatibilityDate="2026-08-06",compatibilityFlags=["nodejs_compat","service_binding_extra_handlers","experimental"],bindings=[(name="MINIFLARE_BLOBS",service="object-storage")],durableObjectNamespaces=[(className="R2BucketObject",uniqueKey=${q("objects-v1-" + durableScope)},enableSql=true)],durableObjectStorage=(localDisk="object-storage"),globalOutbound="deny")),
   (name="object-storage",disk=(path=${q(dirs.objects)},writable=true,allowDotfiles=true)),
-  (name="seed",worker=(modules=[(name="entry.mjs",esModule=embed ${q(seedWorkerFile)})],compatibilityDate="2026-11-04",bindings=[(name="MEDIA",r2Bucket="media-entry"),(name="SEED_ITEMS_JSON",text=embed ${q(seedDataFile)})],globalOutbound="deny")),
+  (name="seed",worker=(modules=[(name="entry.mjs",esModule=embed ${q(seedWorkerFile)})],compatibilityDate="2026-08-06",bindings=[(name="MEDIA",r2Bucket="media-entry"),(name="SEED_ITEMS_JSON",text=embed ${q(seedDataFile)})],globalOutbound="deny")),
   (name="deny",network=(allow=[]))
 ],sockets=[(name="seed",address=${q("unix:" + seedSock)},http=(),service="seed")]);\n`;
       await writeFile(seedCapnp, seedCapnpText);
