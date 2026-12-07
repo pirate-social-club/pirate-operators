@@ -14,9 +14,15 @@ import {
   type PublicLiveBroadcastView,
 } from "../packages/community/live.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
+import {
+  configuredSwarmLiveTransport,
+  inspectLiveConfiguration,
+  reportIncompleteLiveConfiguration,
+  type LiveConfigEnvironment,
+} from "./community-live-swarm.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
-interface LiveEnv {
+interface LiveEnv extends LiveConfigEnvironment {
   DB: D1Database;
   MEDIA: R2Bucket;
   /** The one wallet allowed to go live in this community: the musician's own
@@ -30,6 +36,9 @@ interface LiveAuthorityRuntime {
     readonly ownerAuthorization?: unknown;
     readonly ownerVerification?: OwnerVerification;
     readonly liveTransport?: LiveMediaTransport;
+    /** Explicit in-process test fixture opt-in for disk-backed Live storage.
+     * Never wired from deployment configuration or environment variables. */
+    readonly allowLocalDiskFixture?: boolean;
   };
 }
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
@@ -248,20 +257,62 @@ function liveSlug(title: string, postId: string) {
 function livePostPath(slug: string) {
   return `/posts/${slug}/`;
 }
-/** The designated host wallet, lowercased, or null when Live is off. */
+/** The designated host wallet, lowercased, or null when unset or invalid. */
 export function liveHostWallet(env: { LIVE_HOST_WALLET?: string }) {
   const value = env.LIVE_HOST_WALLET?.trim().toLowerCase();
   return value && /^0x[0-9a-f]{40}$/.test(value) ? value : null;
 }
-export function isLiveHost(env: { LIVE_HOST_WALLET?: string }, wallet: string | undefined) {
-  const host = liveHostWallet(env);
-  return !!host && !!wallet && wallet.toLowerCase() === host;
+/** True only when all five Live settings are present and valid and wallet is
+ * the designated host. Partial or invalid configuration reports privately and
+ * leaves Go live hidden. */
+export function isLiveHost(env: LiveConfigEnvironment, wallet: string | undefined) {
+  const state = inspectLiveConfiguration(env);
+  if (state.status === "incomplete") {
+    reportIncompleteLiveConfiguration(env, state);
+    return false;
+  }
+  return state.status === "configured" && !!wallet && wallet.toLowerCase() === state.hostWallet;
 }
-/** Only the designated host may start a live. No member, moderator, owner or
- * operator account gets Live from its role. */
-function requireLiveHost(env: LiveEnv, session: AccountSession) {
-  insist(liveHostWallet(env), "live_unavailable", 403);
-  insist(isLiveHost(env, session.wallet), "live_host_only", 403);
+/** Only the designated host may start a live, and packaged installs require
+ * all five Live settings plus a Swarm transport. Disk-backed fixtures opt in
+ * explicitly in process. */
+function requireLiveHost(
+  env: LiveEnv,
+  session: AccountSession,
+  ports: LiveAuthorityRuntime["ports"],
+) {
+  if (ports.allowLocalDiskFixture === true) {
+    const host = liveHostWallet(env);
+    insist(host, "live_unavailable", 403);
+    insist(session.wallet.toLowerCase() === host, "live_host_only", 403);
+    return;
+  }
+  const state = inspectLiveConfiguration(env);
+  if (state.status === "incomplete") {
+    reportIncompleteLiveConfiguration(env, state);
+    insist(false, "live_unavailable", 403);
+  }
+  insist(state.status === "configured", "live_unavailable", 403);
+  insist(session.wallet.toLowerCase() === state.hostWallet, "live_host_only", 403);
+  insist(ports.liveTransport, "live_swarm_transport_unavailable", 503);
+}
+async function resolveLivePorts(
+  env: LiveEnv,
+  authority: LiveAuthority,
+): Promise<LiveAuthorityRuntime["ports"]> {
+  try {
+    return (await authority()).ports;
+  } catch (error) {
+    if (
+      error instanceof CommunityError &&
+      (error.code === "owner_runtime_unconfigured" ||
+        error.code === "release_runtime_unconfigured" ||
+        error.code === "historical_registered_release_profile_required")
+    ) {
+      return { liveTransport: configuredSwarmLiveTransport(env) ?? undefined };
+    }
+    throw error;
+  }
 }
 function contentType(path: string) {
   if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
@@ -360,8 +411,8 @@ export async function communityLiveApi(
     return null;
   insist(!url.search, "invalid_request", 400);
   const nowMs = Date.now();
-  const liveRuntime = await authority();
-  const configuredTransport = liveRuntime.ports.liveTransport;
+  const livePorts = await resolveLivePorts(env, authority);
+  const configuredTransport = livePorts.liveTransport;
 
   if (publicLiveSlug) {
     insist(request.method === "GET", "method_not_allowed", 405);
@@ -406,7 +457,7 @@ export async function communityLiveApi(
   if (url.pathname === "/api/live/setup") {
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
-    requireLiveHost(env, session);
+    requireLiveHost(env, session, livePorts);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -453,7 +504,7 @@ export async function communityLiveApi(
       return reply({ setup: setupView(stored, nowMs) });
     }
     insist(request.method === "POST", "method_not_allowed", 405);
-    requireLiveHost(env, session);
+    requireLiveHost(env, session, livePorts);
     const current = setupView(stored, nowMs);
     const authorityTable = await liveBroadcastTableExists(env.DB);
     if (authorityTable) {
@@ -486,7 +537,9 @@ export async function communityLiveApi(
       startedAtMs: nowMs,
       replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
-      mediaTransport: configuredTransport ? "swarm" : "local-service",
+      mediaTransport: configuredTransport
+        ? "swarm"
+        : (insist(livePorts.allowLocalDiskFixture === true, "live_swarm_transport_unavailable", 503), "local-service"),
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };

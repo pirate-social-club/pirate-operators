@@ -291,6 +291,7 @@ export function firstSongRuntime(
       },
     },
     acrEndpoint: "https://identify-eu-west-1.acrcloud.com/v1/identify",
+    liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {
       const native = await fetch(deployment.creatorOrigin + "/api/health", {
           redirect: "manual",

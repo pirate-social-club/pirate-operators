@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { privateKeyToAccount } from "viem/accounts";
 import { keccak256, type Hex } from "viem";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
-import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
+import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import {
@@ -17,14 +17,16 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
-import { communityScheduled } from "../services/community-application.ts";
-import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import { firstSong } from "../services/first-song-profile.ts";
+import { configuredSwarmLiveTransport, createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
   configuration as baselineConfiguration,
   publisher,
 } from "./fixtures/release-admission.ts";
 import { ownerController } from "./fixtures/owner-song-job.ts";
+import { releasePostsFixture } from "./fixtures/release-posts.ts";
 
 const learner = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
@@ -84,7 +86,7 @@ test("live publication requires the designated host wallet and the post URL read
       learnerHeaders = await signIn(learner);
     const authority = async () => ({
       config: configuration,
-      ports: { ownerAuthorization },
+      ports: { ownerAuthorization, allowLocalDiskFixture: true },
     });
     let hostWallet: string | undefined = publisher.address;
     const call = async (
@@ -351,19 +353,20 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       "x-csrf-token": login.csrf,
       origin: context.origin,
     };
-    const swarm = swarmConfiguration({
+    const swarmEnv = {
       LIVE_SWARM_NODE_URL: `http://127.0.0.1:${(bee.address() as { port: number }).port}`,
       LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
       LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
       LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
-    })!;
+    };
+    const swarm = swarmConfiguration(swarmEnv)!;
     const liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
     const authority = async () => ({ config: configuration, ports: { ownerAuthorization, liveTransport } });
     const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
       try {
         return await communityLiveApi(
           new Request(context.origin + path, { method, headers, body }),
-          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address }, context,
+          { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address, ...swarmEnv }, context,
           (value, status = 200) => Response.json(value, { status }), authority,
         );
       } catch (error) {
@@ -628,19 +631,27 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     "x-csrf-token": login.csrf,
     origin: context.origin,
   };
-  const swarm = swarmConfiguration({
+  const swarmEnv = {
     LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
     LIVE_SWARM_GATEWAY_URL: "https://gateway.fixture",
     LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
     LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
-  })!;
-  let liveTransport = createSwarmLiveTransport(community.db, community.media, swarm), transportEnabled = true;
-  const authority = async () => ({ config: configuration, ports: { ownerAuthorization, liveTransport: transportEnabled ? liveTransport : undefined } });
+  };
+  const swarm = swarmConfiguration(swarmEnv)!;
+  let liveTransport = createSwarmLiveTransport(community.db, community.media, swarm), transportEnabled = true, allowLocalDiskFixture = false;
+  const authority = async () => ({
+    config: configuration,
+    ports: {
+      ownerAuthorization,
+      liveTransport: transportEnabled ? liveTransport : undefined,
+      ...(allowLocalDiskFixture ? { allowLocalDiskFixture: true } : {}),
+    },
+  });
   const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
     try {
       return await communityLiveApi(
         new Request(context.origin + path, { method, headers, body }),
-        { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address }, context,
+        { DB: community.db, MEDIA: community.media, LIVE_HOST_WALLET: publisher.address, ...swarmEnv }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
     } catch (error) {
@@ -684,6 +695,9 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     },
     setTransportEnabled(value: boolean) {
       transportEnabled = value;
+    },
+    setAllowLocalDiskFixture(value: boolean) {
+      allowLocalDiskFixture = value;
     },
   };
 }
@@ -1131,7 +1145,9 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
   const harness = await swarmServiceHarness(fixture);
   try {
     harness.setTransportEnabled(false);
+    harness.setAllowLocalDiskFixture(true);
     const broadcast = await harness.startBroadcast("fixture-live-local-preserved");
+    harness.setAllowLocalDiskFixture(false);
     await harness.upload(broadcast, "init.m4s", "local-init");
     await harness.upload(broadcast, "segment-1.m4s", "local-mode-segment");
     assert.equal((await harness.call(`/api/public/live/${broadcast.postId}`))!.status, 404);
@@ -1605,6 +1621,381 @@ test("a live-only playlist cannot finalize as replay until the closing playlist 
     assert.equal(retryEnd!.status, 200);
   } finally {
     await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("packaged Live requires all five settings, hides Go live and refuses direct requests on partial config, reports privately, and keeps the community up", async () => {
+  const fixture = await startSwarmFixture();
+  const community = await communityRuntime();
+  let envToClose: CommunityEnv | undefined;
+  try {
+  const designatedHost = privateKeyToAccount(`0x${"44".repeat(32)}`);
+  const feedSecret = "99".repeat(32);
+  const configuration = validateConfig({
+    ...baselineConfiguration,
+    controller: ownerController.address.toLowerCase(),
+    publisher: publisher.address.toLowerCase(),
+    policies: {
+      ...baselineConfiguration.policies,
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+    },
+  });
+  const context = {
+    communityId: configuration.communityId,
+    origin: configuration.app.origin,
+  };
+  const completeSettings = {
+    LIVE_HOST_WALLET: designatedHost.address,
+    LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_GATEWAY_URL: `http://127.0.0.1:${fixture.port}`,
+    LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32),
+    LIVE_SWARM_FEED_PRIVATE_KEY: feedSecret,
+  } as const;
+  const makeEnv = (liveSettings: Partial<Record<keyof typeof completeSettings, string>>) =>
+    ({
+      DB: community.db,
+      MEDIA: community.media,
+      JOBS: { send: async () => undefined },
+      ASSETS: {
+        fetch: async () =>
+          new Response("<main>Community</main>", {
+            headers: { "content-type": "text/html" },
+          }),
+      },
+      COMMUNITY_NAME: "Packaged Live Guard Community",
+      PLAN_ID: "plan-live-guard",
+      APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
+      COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+      MANAGED_PROFILE_HASH: "managed-live-guard-fixture",
+      ...liveSettings,
+    }) as unknown as CommunityEnv;
+  const posts = releasePostsFixture(publisher, configuration);
+  const ports: CommunityDependencies = {
+    deployment: {
+      ...firstSong,
+      origin: configuration.app.origin,
+      posts: { ...firstSong.posts, address: configuration.postsContract },
+      directoryProfile: {
+        ...firstSong.directoryProfile,
+        communityId: configuration.communityId,
+        directory: configuration.directory,
+        registry: configuration.registry,
+      },
+    },
+    configuration: async () => configuration,
+    freshConfiguration: async () => configuration,
+    verifyLogin: verifyLoginOffline,
+    creatorHealth: async () => false,
+    publicReads: { client: posts.client, profile: posts.profile },
+  };
+  const signIn = async (account: typeof publisher) => {
+    const challenge = await loginChallenge(community.db, context, account.address);
+    const login = await loginVerify(
+      community.db,
+      context,
+      challenge.id,
+      await account.signMessage({ message: challenge.message }),
+      verifyLoginOffline,
+    );
+    const cookie = login.cookie.split(";")[0]!;
+    const session = await accountSession(
+      new Request(context.origin + "/api/session", { headers: { cookie } }),
+      community.db,
+      context,
+    );
+    return {
+      cookie,
+      "x-csrf-token": login.csrf,
+      origin: context.origin,
+      accountId: session.account_id,
+    };
+  };
+  const ownerAuth = await signIn(publisher);
+  const hostAuth = await signIn(designatedHost);
+  const otherAuth = await signIn(learner);
+  const preExistingSetupId = crypto.randomUUID();
+  await community.media.put(
+    `live/${configuration.communityId}/setup/${preExistingSetupId}.json`,
+    JSON.stringify({
+      schema: "pirate.community-live/1",
+      id: preExistingSetupId,
+      communityId: configuration.communityId,
+      accountId: hostAuth.accountId,
+      title: "Pre-existing setup",
+      replayHours: 72,
+      createdAtMs: Date.now() - 1_000,
+      updatedAtMs: Date.now() - 1_000,
+    }),
+    { httpMetadata: { contentType: "application/json" } },
+  );
+  const callApp = (
+    env: CommunityEnv,
+    path: string,
+    init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+  ) =>
+    communityFetch(
+      new Request(context.origin + path, {
+        method: init.method ?? "GET",
+        headers: init.headers,
+        body: init.body,
+      }),
+      env,
+      ports,
+    );
+  const capturePrivateErrors = async (fn: () => Promise<void>) => {
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((value) => String(value)).join(" "));
+    };
+    try {
+      await fn();
+    } finally {
+      console.error = originalError;
+    }
+    return logged;
+  };
+  const assertCommunityHealthy = async (env: CommunityEnv) => {
+    assert.equal((await callApp(env, "/")).status, 200);
+    assert.equal((await callApp(env, "/health")).status, 200);
+    assert.equal((await callApp(env, "/api/feed")).status, 200);
+    assert.equal((await callApp(env, "/api/public/community")).status, 200);
+    await communityScheduled(env, ports);
+  };
+    // 1. All five settings absent: supported install with Live off and no config error.
+    const allAbsentEnv = makeEnv({});
+    const absentLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(allAbsentEnv);
+      for (const auth of [hostAuth, ownerAuth, otherAuth]) {
+        const session = (await (
+          await callApp(allAbsentEnv, "/api/session", { headers: { cookie: auth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(session.liveHost, false);
+        const setup = await callApp(allAbsentEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: auth.cookie,
+            "x-csrf-token": auth["x-csrf-token"],
+            origin: auth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `absent-${auth.accountId.slice(0, 12)}`, title: "Off" }),
+        });
+        assert.equal(setup.status, 403);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+      }
+      const goLive = await callApp(allAbsentEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(goLive.status, 403);
+      assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+    });
+    assert.equal(absentLogs.length, 0, "all-absent install must not log a configuration error");
+
+    // 2. Wallet-only: must never switch Live on or store media on community disk.
+    const walletOnlyEnv = makeEnv({ LIVE_HOST_WALLET: designatedHost.address });
+    const walletOnlyLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(walletOnlyEnv);
+      const hostSession = (await (
+        await callApp(walletOnlyEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+      ).json()) as { liveHost?: boolean };
+      assert.equal(hostSession.liveHost, false);
+      const setup = await callApp(walletOnlyEnv, "/api/live/setup", {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ requestId: "wallet-only-setup-refused", title: "Wallet only" }),
+      });
+      assert.equal(setup.status, 403);
+      assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+      const goLive = await callApp(walletOnlyEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(goLive.status, 403);
+      assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+    });
+    assert.equal(walletOnlyLogs.length, 1);
+    const walletOnlyEvent = JSON.parse(walletOnlyLogs[0]!) as {
+      event: string;
+      code: string;
+      missing: string[];
+      invalid: string[];
+    };
+    assert.equal(walletOnlyEvent.event, "live_configuration_error");
+    assert.equal(walletOnlyEvent.code, "live_configuration_incomplete");
+    assert.deepEqual(walletOnlyEvent.missing, [
+      "LIVE_SWARM_NODE_URL",
+      "LIVE_SWARM_GATEWAY_URL",
+      "LIVE_SWARM_POSTAGE_BATCH_ID",
+      "LIVE_SWARM_FEED_PRIVATE_KEY",
+    ]);
+    assert.deepEqual(walletOnlyEvent.invalid, []);
+
+    // 3. Each individual missing setting out of the five.
+    for (const omitted of Object.keys(completeSettings) as Array<keyof typeof completeSettings>) {
+      const partial = { ...completeSettings };
+      delete partial[omitted];
+      const partialEnv = makeEnv(partial);
+      const logs = await capturePrivateErrors(async () => {
+        await assertCommunityHealthy(partialEnv);
+        const hostSession = (await (
+          await callApp(partialEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(hostSession.liveHost, false, `missing ${omitted} must hide Go live`);
+        const setup = await callApp(partialEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `missing-${omitted.toLowerCase()}`, title: "Partial" }),
+        });
+        assert.equal(setup.status, 403, `missing ${omitted} must refuse setup`);
+        assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+        const goLive = await callApp(partialEnv, `/api/live/setup/${preExistingSetupId}/go-live`, {
+          method: "POST",
+          headers: {
+            cookie: hostAuth.cookie,
+            "x-csrf-token": hostAuth["x-csrf-token"],
+            origin: hostAuth.origin,
+          },
+        });
+        assert.equal(goLive.status, 403, `missing ${omitted} must refuse go-live`);
+        assert.deepEqual(await goLive.json(), { error: "live_unavailable" });
+      });
+      assert.equal(logs.length, 1, `missing ${omitted} must report one private configuration error`);
+      assert.ok(!logs[0]!.includes(feedSecret), "private diagnostic must never print secret values");
+      const event = JSON.parse(logs[0]!) as { code: string; missing: string[]; invalid: string[] };
+      assert.equal(event.code, "live_configuration_incomplete");
+      assert.deepEqual(event.missing, [omitted]);
+      assert.deepEqual(event.invalid, []);
+    }
+
+    // 4. Invalid setting values keep ordinary community up and report key names only.
+    const invalidEnv = makeEnv({
+      ...completeSettings,
+      LIVE_SWARM_GATEWAY_URL: "not-a-valid-url",
+      LIVE_SWARM_FEED_PRIVATE_KEY: "bad-secret-value-never-printed",
+    });
+    const invalidLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(invalidEnv);
+      const hostSession = (await (
+        await callApp(invalidEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+      ).json()) as { liveHost?: boolean };
+      assert.equal(hostSession.liveHost, false);
+      const setup = await callApp(invalidEnv, "/api/live/setup", {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ requestId: "invalid-live-settings-check", title: "Invalid" }),
+      });
+      assert.equal(setup.status, 403);
+      assert.deepEqual(await setup.json(), { error: "live_unavailable" });
+    });
+    assert.equal(invalidLogs.length, 1);
+    assert.ok(!invalidLogs[0]!.includes("bad-secret-value-never-printed"));
+    const invalidEvent = JSON.parse(invalidLogs[0]!) as {
+      code: string;
+      missing: string[];
+      invalid: string[];
+    };
+    assert.equal(invalidEvent.code, "live_configuration_invalid");
+    assert.deepEqual(invalidEvent.missing, []);
+    assert.deepEqual(invalidEvent.invalid, [
+      "LIVE_SWARM_GATEWAY_URL",
+      "LIVE_SWARM_FEED_PRIVATE_KEY",
+    ]);
+
+    // 5. Complete valid configuration: designated host goes live on Swarm; community owner and other wallets are refused.
+    const completeEnv = makeEnv(completeSettings);
+    envToClose = completeEnv;
+    const completeLogs = await capturePrivateErrors(async () => {
+      await assertCommunityHealthy(completeEnv);
+      const hostSession = (await (
+        await callApp(completeEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
+      ).json()) as { liveHost?: boolean };
+      assert.equal(hostSession.liveHost, true);
+      for (const nonHost of [ownerAuth, otherAuth]) {
+        const nonHostSession = (await (
+          await callApp(completeEnv, "/api/session", { headers: { cookie: nonHost.cookie } })
+        ).json()) as { liveHost?: boolean };
+        assert.equal(nonHostSession.liveHost, false);
+        const denied = await callApp(completeEnv, "/api/live/setup", {
+          method: "POST",
+          headers: {
+            cookie: nonHost.cookie,
+            "x-csrf-token": nonHost["x-csrf-token"],
+            origin: nonHost.origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ requestId: `denied-${nonHost.accountId.slice(0, 12)}`, title: "Denied" }),
+        });
+        assert.equal(denied.status, 403);
+        assert.deepEqual(await denied.json(), { error: "live_host_only" });
+      }
+      const created = await callApp(completeEnv, "/api/live/setup", {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ requestId: "complete-live-config-setup-1", title: "Designated musician live" }),
+      });
+      assert.equal(created.status, 201);
+      const setup = ((await created.json()) as { setup: { id: string } }).setup;
+      const started = await callApp(completeEnv, `/api/live/setup/${setup.id}/go-live`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+        },
+      });
+      assert.equal(started.status, 201);
+      const broadcast = ((await started.json()) as { broadcast: { id: string; mediaTransport?: string } }).broadcast;
+      assert.equal(broadcast.mediaTransport, "swarm");
+      const ended = await callApp(completeEnv, `/api/live/broadcast/${broadcast.id}/end`, {
+        method: "POST",
+        headers: {
+          cookie: hostAuth.cookie,
+          "x-csrf-token": hostAuth["x-csrf-token"],
+          origin: hostAuth.origin,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(ended.status, 200);
+    });
+    assert.equal(completeLogs.length, 0, "complete valid configuration must not log errors");
+  } finally {
+    if (envToClose) configuredSwarmLiveTransport(envToClose)?.close();
+    await community.dispose();
     await fixture.close();
   }
 });

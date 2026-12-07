@@ -182,15 +182,119 @@ export interface SwarmConfigEnvironment {
   LIVE_SWARM_POSTAGE_BATCH_ID?: string;
   LIVE_SWARM_FEED_PRIVATE_KEY?: string;
 }
+export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
+  LIVE_HOST_WALLET?: string;
+}
+export type LiveConfigKey =
+  | "LIVE_HOST_WALLET"
+  | "LIVE_SWARM_NODE_URL"
+  | "LIVE_SWARM_GATEWAY_URL"
+  | "LIVE_SWARM_POSTAGE_BATCH_ID"
+  | "LIVE_SWARM_FEED_PRIVATE_KEY";
+export type LiveConfigurationState =
+  | { readonly status: "off" }
+  | {
+      readonly status: "configured";
+      readonly hostWallet: string;
+      readonly swarm: SwarmLiveConfig;
+    }
+  | {
+      readonly status: "incomplete";
+      readonly code: "live_configuration_incomplete" | "live_configuration_invalid";
+      readonly missing: readonly LiveConfigKey[];
+      readonly invalid: readonly LiveConfigKey[];
+    };
+function validHttpUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+function isValidHex(value: string, length: number) {
+  return new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value);
+}
+export function inspectLiveConfiguration(env: LiveConfigEnvironment): LiveConfigurationState {
+  const hostWallet = env.LIVE_HOST_WALLET?.trim() ?? "";
+  const nodeUrl = env.LIVE_SWARM_NODE_URL?.trim() ?? "";
+  const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
+  const postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID?.trim() ?? "";
+  const feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY?.trim() ?? "";
+  if (!hostWallet && !nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey) {
+    return { status: "off" };
+  }
+  const missing: LiveConfigKey[] = [];
+  const invalid: LiveConfigKey[] = [];
+  if (!hostWallet) missing.push("LIVE_HOST_WALLET");
+  else if (!/^0x[0-9a-fA-F]{40}$/.test(hostWallet)) invalid.push("LIVE_HOST_WALLET");
+  if (!nodeUrl) missing.push("LIVE_SWARM_NODE_URL");
+  else if (!validHttpUrl(nodeUrl)) invalid.push("LIVE_SWARM_NODE_URL");
+  if (!gatewayUrl) missing.push("LIVE_SWARM_GATEWAY_URL");
+  else if (!validHttpUrl(gatewayUrl)) invalid.push("LIVE_SWARM_GATEWAY_URL");
+  if (!postageBatchId) missing.push("LIVE_SWARM_POSTAGE_BATCH_ID");
+  else if (!isValidHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
+  if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  else if (!isValidHex(feedPrivateKey, 64)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  if (missing.length > 0 || invalid.length > 0) {
+    return {
+      status: "incomplete",
+      code: missing.length > 0 ? "live_configuration_incomplete" : "live_configuration_invalid",
+      missing,
+      invalid,
+    };
+  }
+  return {
+    status: "configured",
+    hostWallet: hostWallet.toLowerCase(),
+    swarm: { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey },
+  };
+}
+const reportedLiveConfigErrors = new WeakMap<object, Set<string>>();
+/** Report incomplete or invalid Live settings privately with key names only. */
+export function reportIncompleteLiveConfiguration(
+  env: object,
+  state: Extract<LiveConfigurationState, { status: "incomplete" }>,
+) {
+  const signature = JSON.stringify([state.code, state.missing, state.invalid]);
+  let seen = reportedLiveConfigErrors.get(env);
+  if (!seen) {
+    seen = new Set();
+    reportedLiveConfigErrors.set(env, seen);
+  }
+  if (seen.has(signature)) return;
+  seen.add(signature);
+  console.error(
+    JSON.stringify({
+      level: "error",
+      event: "live_configuration_error",
+      code: state.code,
+      missing: state.missing,
+      invalid: state.invalid,
+    }),
+  );
+}
 export function swarmConfiguration(env: SwarmConfigEnvironment): SwarmLiveConfig | null {
-  const nodeUrl = env.LIVE_SWARM_NODE_URL, gatewayUrl = env.LIVE_SWARM_GATEWAY_URL,
-    postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID, feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY;
+  const nodeUrl = env.LIVE_SWARM_NODE_URL?.trim() ?? "";
+  const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
+  const postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID?.trim() ?? "";
+  const feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY?.trim() ?? "";
   if (!nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey) return null;
-  if (!nodeUrl || !gatewayUrl || !postageBatchId || !feedPrivateKey)
-    throw new Error("live_swarm_configuration_incomplete");
-  new URL(nodeUrl); new URL(gatewayUrl);
-  validHex(postageBatchId, 64, "invalid_swarm_batch");
-  validHex(feedPrivateKey, 64, "invalid_swarm_feed_key");
+  const missing: LiveConfigKey[] = [];
+  const invalid: LiveConfigKey[] = [];
+  if (!nodeUrl) missing.push("LIVE_SWARM_NODE_URL");
+  else if (!validHttpUrl(nodeUrl)) invalid.push("LIVE_SWARM_NODE_URL");
+  if (!gatewayUrl) missing.push("LIVE_SWARM_GATEWAY_URL");
+  else if (!validHttpUrl(gatewayUrl)) invalid.push("LIVE_SWARM_GATEWAY_URL");
+  if (!postageBatchId) missing.push("LIVE_SWARM_POSTAGE_BATCH_ID");
+  else if (!isValidHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
+  if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  else if (!isValidHex(feedPrivateKey, 64)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  if (missing.length > 0 || invalid.length > 0) {
+    const inspected = inspectLiveConfiguration(env as LiveConfigEnvironment);
+    if (inspected.status === "incomplete") reportIncompleteLiveConfiguration(env, inspected);
+    return null;
+  }
   return { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey };
 }
 
