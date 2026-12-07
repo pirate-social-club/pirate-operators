@@ -519,6 +519,11 @@ export interface ProjectPublishedSongDanceSelectionInput {
   postId: string;
   startSample?: number;
   durationSamples?: number;
+  /** Optional open Dance-admitting reward offer bound to this song selection. */
+  offer?: {
+    offerProgramId: string;
+    offer: NonNullable<DanceSelectedSong["offer"]>;
+  };
   /** Atomic session and actor authority fences enforced inside every accepting
    * D1 batch (probe/song-key write and final selection commit). */
   extraFences?: readonly DanceFence[];
@@ -675,6 +680,7 @@ export async function projectPublishedSongDanceSelection(
     postId: post.postId,
   });
 
+  const offerKey = input.offer ? input.offer.offer.offerId : "";
   const selected: DanceSelectedSong = {
     version: "pirate.dance-selected-song/1",
     postId: post.postId,
@@ -686,8 +692,8 @@ export async function projectPublishedSongDanceSelection(
     startSample,
     durationSamples,
     reference: null,
-    offerProgramId: null,
-    offer: null,
+    offerProgramId: input.offer ? input.offer.offerProgramId : null,
+    offer: input.offer ? structuredClone(input.offer.offer) : null,
   };
 
   const resources = createDanceSongResources({ db, config, reads });
@@ -782,9 +788,9 @@ export async function projectPublishedSongDanceSelection(
     db
       .prepare(
         `SELECT revision,body_json FROM dance_host_selections
-        WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=''`,
+        WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=?`,
       )
-      .bind(communityId, songKey)
+      .bind(communityId, songKey, offerKey)
       .first<HostRow>();
 
   const selectionFences: DanceFence[] = [
@@ -815,12 +821,12 @@ export async function projectPublishedSongDanceSelection(
       ...selectionFences,
       compactDanceFence([
         {
-          sql: `EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id='' AND revision=? AND body_json=?)`,
-          values: [communityId, songKey, before.revision, selectionJson],
+          sql: `EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=? AND revision=? AND body_json=?)`,
+          values: [communityId, songKey, offerKey, before.revision, selectionJson],
         },
       ]),
     ]);
-    await resources.selected(songKey, null, null);
+    await resources.selected(songKey, null, offerKey || null);
     return {
       revision: before.revision,
       songKey,
@@ -834,10 +840,18 @@ export async function projectPublishedSongDanceSelection(
       db
         .prepare(
           `INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json)
-          SELECT ?,?,'','',1,?
-          WHERE NOT EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id='')`,
+          SELECT ?,?,'',?,1,?
+          WHERE NOT EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=?)`,
         )
-        .bind(communityId, songKey, selectionJson, communityId, songKey),
+        .bind(
+          communityId,
+          songKey,
+          offerKey,
+          selectionJson,
+          communityId,
+          songKey,
+          offerKey,
+        ),
       store.changed(),
     ]);
   } catch (error) {
@@ -857,13 +871,13 @@ export async function projectPublishedSongDanceSelection(
       ...selectionFences,
       compactDanceFence([
         {
-          sql: `EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id='' AND revision=? AND body_json=?)`,
-          values: [communityId, songKey, saved.revision, selectionJson],
+          sql: `EXISTS(SELECT 1 FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=? AND revision=? AND body_json=?)`,
+          values: [communityId, songKey, offerKey, saved.revision, selectionJson],
         },
       ]),
     ]);
   }
-  await resources.selected(songKey, null, null);
+  await resources.selected(songKey, null, offerKey || null);
 
   return {
     revision: saved.revision,

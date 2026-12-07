@@ -22,6 +22,8 @@ import {
 export interface AcquireWeb2ServiceControlOptions {
   ownerKind?: "web2-upgrade-cli";
   reclaimDeadOwnerKind?: "web2-upgrade-cli";
+  /** Optional directory-sync override for failure-injection testing. */
+  syncDirectory?: (dir: string) => Promise<void>;
 }
 
 /** Serialize dead-CLI control-lock reclamation across competing OS processes
@@ -169,6 +171,7 @@ export async function acquireWeb2ServiceControl(
   /** Publish the complete, fsynced owner record atomically with exclusive-create
    * semantics (`link(2)` fails with `EEXIST` if `path` exists), so process loss
    * never leaves an empty or half-written `active-web2-service.json`. */
+  const syncDir = options?.syncDirectory ?? syncDirectory;
   const publishLockFileAtomically = async (assertMutexHeld: () => void) => {
     assertMutexHeld();
     const tmpPath = join(
@@ -205,7 +208,8 @@ export async function acquireWeb2ServiceControl(
     }
     try {
       await unlink(tmpPath);
-    } catch (unlinkErr) {
+      await syncDir(directory);
+    } catch (postLinkErr) {
       if (linked) {
         const cur = await lstat(path).catch(() => null);
         if (cur && cur.dev === idStat.dev && cur.ino === idStat.ino) {
@@ -213,9 +217,8 @@ export async function acquireWeb2ServiceControl(
         }
         await syncDirectory(directory).catch(() => {});
       }
-      throw unlinkErr;
+      throw postLinkErr;
     }
-    await syncDirectory(directory);
     return idStat;
   };
   /** If a previous publisher was SIGKILLed between `link(tmpPath, path)` and

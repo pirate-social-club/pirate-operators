@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { keccak256, type Hex } from "viem";
-import { exact, object } from "../../packages/community/common.ts";
+import { exact, hashJson, object } from "../../packages/community/common.ts";
+import { readPrivatePracticeProfile } from "../../services/community-private-practice-profile.ts";
+import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import { parseEnrollment, wei } from "../../packages/community/hosted-enrollment.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import { sharedBytes32 } from "../../packages/community/shared-identity.ts";
@@ -178,18 +180,27 @@ export async function verifyWeb2PlanForSigning(
         typeof profileBinding.text === "string",
       "web2_plan_private_practice_profile_required",
     );
-    const profileJson = JSON.parse(profileBinding.text) as {
-      study?: boolean;
-      karaoke?: boolean;
-      dance?: boolean;
-    };
+    let parsedProfile: ReturnType<typeof readPrivatePracticeProfile>;
+    try {
+      parsedProfile = readPrivatePracticeProfile(profileBinding.text, {
+        communityId: draft.deployment.directoryProfile.communityId,
+        installationId: draft.deployment.directoryProfile.installationId,
+        deploymentDigest: hashJson(draft.deployment),
+      });
+    } catch {
+      assert(false, "web2_plan_private_practice_profile_invalid");
+    }
     assert(
-      profileJson.study === true ||
-        profileJson.karaoke === true ||
-        profileJson.dance === true,
+      parsedProfile !== null,
+      "web2_plan_private_practice_profile_invalid",
+    );
+    assert(
+      parsedProfile.activities.study !== null ||
+        parsedProfile.activities.karaoke !== null ||
+        parsedProfile.activities.dance !== null,
       "web2_plan_private_practice_profile_empty",
     );
-    if (profileJson.dance === true) {
+    if (parsedProfile.activities.dance !== null) {
       const dancePolicyBinding = fullRelease.graph.applicationBindings.find(
         (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
       );
@@ -203,22 +214,70 @@ export async function verifyWeb2PlanForSigning(
         configurationRevision?: number;
       };
       assert(
+        hashJson(dancePolicy) === parsedProfile.activities.dance.policyHash,
+        "web2_plan_private_practice_dance_policy_hash_mismatch",
+      );
+      assert(
         dancePolicy.configurationRevision === expectedPrivatePracticeRevision,
         "web2_plan_private_practice_revision_mismatch",
       );
-    }
-    if (profileJson.study === true || profileJson.karaoke === true) {
-      const learningAddrBinding = fullRelease.graph.applicationBindings.find(
-        (entry) => entry.name === "KARAOKE_COMMUNITY_ADDRESS",
+      const danceSourceBinding = fullRelease.graph.applicationBindings.find(
+        (entry) => entry.name === "DANCE_PRIVATE_V2_SOURCE_JSON",
       );
       assert(
-        learningAddrBinding &&
-          "text" in learningAddrBinding &&
-          typeof learningAddrBinding.text === "string" &&
-          /^0x[0-9a-fA-F]{40}$/.test(learningAddrBinding.text) &&
-          learningAddrBinding.text !==
+        danceSourceBinding &&
+          "text" in danceSourceBinding &&
+          typeof danceSourceBinding.text === "string",
+        "web2_plan_private_practice_dance_source_required",
+      );
+      const parsedDanceSource = parseCanonicalDanceSourceV2(
+        danceSourceBinding.text,
+      );
+      assert(
+        parsedDanceSource.source.domain.communityId.toLowerCase() ===
+          draft.deployment.directoryProfile.communityId.toLowerCase(),
+        "web2_plan_private_practice_dance_source_community_mismatch",
+      );
+    }
+    const learningActivity =
+      parsedProfile.activities.study ?? parsedProfile.activities.karaoke;
+    if (learningActivity !== null) {
+      const studyProfileBinding = fullRelease.graph.applicationBindings.find(
+        (entry) => entry.name === "STUDY_PRIVATE_V5_PROFILE",
+      );
+      assert(
+        studyProfileBinding &&
+          "text" in studyProfileBinding &&
+          typeof studyProfileBinding.text === "string",
+        "web2_plan_private_practice_study_profile_mismatch",
+      );
+      const studyProfile = JSON.parse(studyProfileBinding.text) as {
+        contract?: unknown;
+        communityId?: unknown;
+      };
+      assert(
+        hashJson(studyProfile) === learningActivity.profileHash &&
+          typeof studyProfile.communityId === "string" &&
+          studyProfile.communityId.toLowerCase() ===
+            draft.deployment.directoryProfile.communityId.toLowerCase() &&
+          typeof studyProfile.contract === "string" &&
+          /^0x[0-9a-fA-F]{40}$/.test(studyProfile.contract) &&
+          studyProfile.contract !==
             "0x0000000000000000000000000000000000000000",
-        "web2_plan_private_practice_learning_binding_required",
+        "web2_plan_private_practice_study_profile_mismatch",
+      );
+    }
+    if (parsedProfile.activities.rewards !== null) {
+      const rewardsProfileBinding = fullRelease.graph.applicationBindings.find(
+        (entry) => entry.name === "REWARDS_PROFILE_JSON",
+      );
+      assert(
+        rewardsProfileBinding &&
+          "text" in rewardsProfileBinding &&
+          typeof rewardsProfileBinding.text === "string" &&
+          hashJson(JSON.parse(rewardsProfileBinding.text)) ===
+            parsedProfile.activities.rewards.profileHash,
+        "web2_plan_private_practice_rewards_profile_mismatch",
       );
     }
   }

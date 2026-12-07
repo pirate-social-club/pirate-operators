@@ -51,8 +51,12 @@ import {
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
 import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
+import { buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
+import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import type { FullRelease } from "../deploy/linux/installed-release.ts";
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { dancePolicyHash, danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
   nativeCanonical,
@@ -1378,7 +1382,146 @@ test("rev-2 privatePractice plan signing binds exact configuration SHA-256 and r
       },
     };
 
-    // 1. Valid rev-2 Dance+Study release matching exact selected rev2Sha256 passes.
+    // Build real applicationBindings using the ACTUAL buildWeb2PrivatePracticeFromPolicy
+    // release builder (never flat booleans!) so the signer is verified against the
+    // exact descriptor-object schema emitted by the release builder.
+    const pubKeyFile = join(workDir, "dance-pub.key");
+    const opKeyFile = join(workDir, "op.key");
+    const karKeyFile = join(workDir, "kar.key");
+    const opStateDir = join(workDir, "op-state");
+    const danceRendererDir = join(workDir, "dance-renderer");
+    await mkdir(opStateDir, { mode: 0o700 });
+    await mkdir(danceRendererDir, { mode: 0o700 });
+    await writeFile(pubKeyFile, "0x" + "11".repeat(32), { mode: 0o600 });
+    await writeFile(opKeyFile, "0x" + "22".repeat(32), { mode: 0o600 });
+    await writeFile(karKeyFile, "0x" + "33".repeat(32), { mode: 0o600 });
+    const docs = {
+      rulesSha256: hashText("rules-v2") as Hex,
+      termsSha256: hashText("terms-v2") as Hex,
+      rubricSha256: hashText("rubric-v2") as Hex,
+      mediaPolicySha256: hashText(canonical(DANCE_PRIVATE_MEDIA_POLICY)) as Hex,
+      consentDisclosureSha256: hashText("disclosure-v2") as Hex,
+      privacySha256: hashText("privacy-v2") as Hex,
+    };
+    const publicityPolicyHash = dancePolicyHash(docs);
+    const danceDomain = {
+      chainId: 6343n,
+      verifier: ("0x" + "44".repeat(20)) as Address,
+      communityId: draft.enrollment.communityId,
+    };
+    const dancePinStruct = {
+      directory: draft.deployment.directoryProfile.directory,
+      directoryRuntimeHash: draft.deployment.directoryProfile.directoryCodeHash,
+      consentRegistry: rev2Config.learningRecords,
+      consentRegistryRuntimeHash: hashText("lr-code") as Hex,
+      posts: draft.deployment.posts.address,
+      postsRuntimeHash: draft.deployment.posts.runtimeCodeHash,
+      executionRule: hashText("directory-current-publisher/1") as Hex,
+      learnerConsentPolicyHash: hashText("learner-policy") as Hex,
+      reviewerConsentPolicyHash: hashText("reviewer-policy") as Hex,
+      publicityPolicyHash,
+      rulesSha256: docs.rulesSha256,
+      termsSha256: docs.termsSha256,
+      rubricSha256: docs.rubricSha256,
+      mediaPolicySha256: docs.mediaPolicySha256,
+      deploymentBlock: 10n,
+      runtimeCodeHash: hashText("dance-code") as Hex,
+    };
+    const makeRealBindings = (danceRev: number) =>
+      buildWeb2PrivatePracticeFromPolicy(
+        draft.deployment,
+        durableScope,
+        {
+          schema: "pirate.web2-private-practice-policy/1",
+          learning: {
+            study: true,
+            karaoke: true,
+            contract: rev2Config.learningRecords,
+            releaseHash: hashText("pp-sign-release"),
+            speechAdmission: {
+              keyGeneration: "gen-1",
+              dailyUnits: 10,
+              websiteStudyReservedUnits: 5,
+              telegramTrialUnits: 0,
+            },
+            speechBudget: { service: "operator", className: "SpeechBudget" },
+            karaokeOperator: {
+              service: "operator",
+              stateRoot: opStateDir,
+              address: ("0x" + "55".repeat(20)) as Address,
+              issuerAddress: ("0x" + "66".repeat(20)) as Address,
+              origin: draft.deployment.origin,
+              communityAddress: input.config.controller,
+              paymentChainId: 6343,
+              signatureChainId: 6343,
+              paymentToken: ("0x" + "77".repeat(20)) as Address,
+              paymentsContract: ("0x" + "00".repeat(20)) as Address,
+              rpcUrl: "https://rpc.example.test",
+              signerKeyFile: karKeyFile,
+              operatorKeyFile: opKeyFile,
+              quoteValidFrom: 1,
+              quoteValidUntil: 2_000_000_000,
+              cutoff: 2_000_000_000,
+              realtimeSpeechUrl: "wss://speech.example.test/rt",
+            },
+          },
+          dance: {
+            policy: {
+              version: "pirate.dance-private-policy/2",
+              configurationRevision: danceRev,
+              rulesEpoch: 0,
+              mediaEpoch: 0,
+              captureTtlMs: 600_000,
+              consent: {
+                version: "private-review-v2",
+                termsHash: docs.termsSha256,
+                publicityPolicyHash,
+                text: "terms",
+                admission: "admitted",
+              },
+              reviewerConsent: {
+                version: "operator-disclosure-v2",
+                termsHash: docs.consentDisclosureSha256,
+                publicityPolicyHash,
+                text: "disclosure",
+                admission: "admitted",
+              },
+              rulesDocument: "rules-v2",
+              rubricText: "rubric-v2",
+              mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+            },
+            source: {
+              schema: "pirate.dance-canonical-source/2",
+              domain: {
+                chainId: "6343",
+                verifier: danceDomain.verifier,
+                communityId: danceDomain.communityId,
+              },
+              pin: { ...dancePinStruct, deploymentBlock: "10" },
+              sourceHash: danceSourceHash(danceDomain, dancePinStruct),
+              capturePolicy: ("0x" + "88".repeat(20)) as Address,
+              capturePolicyRuntimeHash: hashText("cap-policy-code") as Hex,
+            },
+            rendererService: "dance-renderer",
+            rendererStateRoot: danceRendererDir,
+            rendererUpstreamUrl: "https://renderer.example.test/render",
+            publisherKeyFile: pubKeyFile,
+          },
+        },
+      ).applicationBindings;
+
+    const realRev2Bindings = makeRealBindings(2);
+
+    // 1. Valid real release-builder rev-2 Dance+Study release matching exact selected rev2Sha256 passes,
+    //    even though KARAOKE_COMMUNITY_ADDRESS is the controller wallet (distinct from learningRecords).
+    assert.notEqual(
+      input.config.controller.toLowerCase(),
+      rev2Config.learningRecords.toLowerCase(),
+    );
+    await writeBoundRelease(realRev2Bindings);
+    await verifyWeb2PlanForSigning(planBody, admission, trust, workDir);
+
+    // 1b. Flat boolean profile shape (non-canonical) MUST refuse via readPrivatePracticeProfile!
     await writeBoundRelease([
       {
         name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
@@ -1393,9 +1536,13 @@ test("rev-2 privatePractice plan signing binds exact configuration SHA-256 and r
         text: rev2Config.learningRecords,
       },
     ]);
-    await verifyWeb2PlanForSigning(planBody, admission, trust, workDir);
+    await assert.rejects(
+      () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
+      /web2_plan_private_practice_profile_invalid/,
+    );
 
     // 2. Arbitrary different 64-hex configurationSha256 MUST refuse!
+    await writeBoundRelease(realRev2Bindings);
     await assert.rejects(
       () =>
         verifyWeb2PlanForSigning(
@@ -1413,61 +1560,42 @@ test("rev-2 privatePractice plan signing binds exact configuration SHA-256 and r
       /web2_plan_private_practice_configuration_mismatch/,
     );
 
-    // 3. Missing DANCE_PRIVATE_V2_POLICY_JSON when dance: true MUST refuse!
-    await writeBoundRelease([
-      {
-        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-        text: JSON.stringify({ study: false, karaoke: false, dance: true }),
-      },
-    ]);
+    // 3. Missing DANCE_PRIVATE_V2_POLICY_JSON when dance is selected MUST refuse!
+    await writeBoundRelease(
+      realRev2Bindings.filter((b) => b.name !== "DANCE_PRIVATE_V2_POLICY_JSON"),
+    );
     await assert.rejects(
       () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
       /web2_plan_private_practice_dance_policy_required/,
     );
 
-    // 4. Mismatched DANCE_PRIVATE_V2_POLICY_JSON revision MUST refuse!
-    await writeBoundRelease([
-      {
-        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-        text: JSON.stringify({ study: false, karaoke: false, dance: true }),
-      },
-      {
-        name: "DANCE_PRIVATE_V2_POLICY_JSON",
-        text: JSON.stringify({ configurationRevision: 3 }),
-      },
-    ]);
+    // 4. Mismatched DANCE_PRIVATE_V2_POLICY_JSON revision emitted by real builder MUST refuse!
+    await writeBoundRelease(makeRealBindings(3));
     await assert.rejects(
       () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
       /web2_plan_private_practice_revision_mismatch/,
     );
 
-    // 5. Missing non-zero KARAOKE_COMMUNITY_ADDRESS when study: true MUST refuse!
-    await writeBoundRelease([
-      {
-        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-        text: JSON.stringify({ study: true, karaoke: false, dance: false }),
-      },
-    ]);
+    // 5. Missing STUDY_PRIVATE_V5_PROFILE when study/karaoke selected MUST refuse!
+    await writeBoundRelease(
+      realRev2Bindings.filter((b) => b.name !== "STUDY_PRIVATE_V5_PROFILE"),
+    );
     await assert.rejects(
       () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
-      /web2_plan_private_practice_learning_binding_required/,
+      /web2_plan_private_practice_study_profile_mismatch/,
+    );
+
+    // 5b. Missing DANCE_PRIVATE_V2_SOURCE_JSON when dance selected MUST refuse!
+    await writeBoundRelease(
+      realRev2Bindings.filter((b) => b.name !== "DANCE_PRIVATE_V2_SOURCE_JSON"),
+    );
+    await assert.rejects(
+      () => verifyWeb2PlanForSigning(planBody, admission, trust, workDir),
+      /web2_plan_private_practice_dance_source_required/,
     );
 
     // 6. Pre-registration installation-authorization schema with rev-2 pinned MUST refuse!
-    await writeBoundRelease([
-      {
-        name: "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-        text: JSON.stringify({ study: true, karaoke: false, dance: true }),
-      },
-      {
-        name: "DANCE_PRIVATE_V2_POLICY_JSON",
-        text: JSON.stringify({ configurationRevision: 2 }),
-      },
-      {
-        name: "KARAOKE_COMMUNITY_ADDRESS",
-        text: rev2Config.learningRecords,
-      },
-    ]);
+    await writeBoundRelease(realRev2Bindings);
     await assert.rejects(
       () =>
         verifyWeb2PlanForSigning(
@@ -1495,5 +1623,42 @@ test("rev-2 privatePractice plan signing binds exact configuration SHA-256 and r
   } finally {
     await hosted.close();
     await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("acquireWeb2ServiceControl cleans owned lock inode if post-link syncDirectory fails", async () => {
+  const controlDir = await mkdtemp(join(tmpdir(), "pirate-lease-sync-fail-"));
+  await chmod(controlDir, 0o700);
+  try {
+    await assert.rejects(
+      () =>
+        acquireWeb2ServiceControl(controlDir, "lease-sync-fail-inst", {
+          syncDirectory: async () => {
+            throw new Error("injected_post_link_sync_failure");
+          },
+        }),
+      /injected_post_link_sync_failure/,
+    );
+    // Owned single-link untagged service lock MUST have been unlinked cleanly!
+    await assert.rejects(
+      () => lstat(join(controlDir, "active-web2-service.json")),
+      /ENOENT/,
+    );
+    // Subsequent normal acquisition succeeds cleanly without EEXIST!
+    const ctrl = await acquireWeb2ServiceControl(
+      controlDir,
+      "lease-sync-fail-inst",
+    );
+    try {
+      await ctrl.lease.assertHeld();
+    } finally {
+      await ctrl.closeControl();
+    }
+    await assert.rejects(
+      () => lstat(join(controlDir, "active-web2-service.json")),
+      /ENOENT/,
+    );
+  } finally {
+    await rm(controlDir, { recursive: true, force: true });
   }
 });
