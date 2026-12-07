@@ -15,6 +15,11 @@ import {
   type Web2SpeechCredentialView,
   type Web2SpeechOutcome,
 } from "./web2-speech-setup.ts";
+import type {
+  Web2TelegramBotView,
+  Web2TelegramOutcome,
+  Web2TelegramSetup,
+} from "./web2-telegram-setup.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
@@ -137,15 +142,19 @@ export interface Web2WizardView {
   /** Secret-free community ElevenLabs speech credential state. Null when no
    * speech vault is configured on this host. */
   speechCredential: Web2SpeechCredentialView | null;
+  /** Secret-free community Telegram bot state. Null when no Telegram setup
+   * adapter is configured on this host. */
+  telegram: Web2TelegramBotView | null;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
 }
-/** What an action reply adds to the view: storage actions carry their typed
- * outcome alongside the composed snapshot, so the browser never casts. */
+/** What an action reply adds to the view: storage, speech and Telegram
+ * actions carry their typed outcome alongside the composed snapshot, so the
+ * browser never casts. */
 export type Web2ActionView = Web2WizardView & {
-  outcome?: Web2StorageOutcome | Web2SpeechOutcome;
+  outcome?: Web2StorageOutcome | Web2SpeechOutcome | Web2TelegramOutcome;
 };
 export interface Web2SetupInputs {
   policy: HostedPolicy;
@@ -177,6 +186,8 @@ export interface Web2SetupInputs {
   mediaStorage?: CommunityMediaStorage;
   /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
   speechCredential?: CommunitySpeechCredential;
+  /** Community-owned Telegram bot connection and 0600 secret custody. */
+  telegram?: Web2TelegramSetup;
   dns?: Web2DnsSetup;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
@@ -281,6 +292,9 @@ export async function createWeb2Setup(
   // action, the only paths through which generations change.
   let storageCache = await storage.read();
   let speechCache = await speech.read();
+  let telegramCache: Web2TelegramBotView | null = input.telegram
+    ? await input.telegram.read()
+    : null;
   let busy = false,
     active: Promise<unknown> = Promise.resolve();
   function unsignedCommitment() {
@@ -328,6 +342,7 @@ export async function createWeb2Setup(
       publishing: publishing.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
+      telegram: telegramCache,
       dns: input.dns?.snapshot() ?? null,
       notice,
       policy: {
@@ -956,6 +971,43 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
+  async function runTelegram(action: string, value: unknown) {
+    insist(input.telegram, "web2_telegram_unavailable", 503);
+    const telegram = input.telegram;
+    const body = object(structuredClone(value));
+    delete body.revision;
+    busy = true;
+    let outcome: Web2TelegramOutcome;
+    try {
+      if (action === "telegram-connect" || action === "telegram-check") {
+        const liveOrigin =
+          journal.request?.origin &&
+          journal.observation?.state === "running" &&
+          (!input.publishing || Boolean(publishing.snapshot()?.live))
+            ? journal.request.origin
+            : null;
+        insist(liveOrigin, "web2_telegram_origin_required", 409);
+        insist(input.speechCredential, "speech_credential_unavailable", 503);
+        speechCache = await speech.read();
+        insist(
+          speechCache?.state === "saved" &&
+            speechCache.observation?.outcome !== "declined",
+          "web2_speech_credential_required",
+          409,
+        );
+        outcome = await telegram.act(action, body, { origin: liveOrigin });
+      } else {
+        outcome = await telegram.act(action, body, {
+          origin: journal.request?.origin ?? null,
+        });
+      }
+      telegramCache = await telegram.read();
+    } finally {
+      busy = false;
+    }
+    const view: Web2ActionView = Object.assign(snapshot(), { outcome });
+    return view;
+  }
   // DNS actions never touch the enrollment journal: the DNS module carries
   // its own journaled proof state, and verification must be possible before
   // any wallet connection or enrollment preparation. They share the busy
@@ -986,7 +1038,9 @@ export async function createWeb2Setup(
         ? runStorage(action, value)
         : action.startsWith("speech-")
           ? runSpeech(action, value)
-          : action.startsWith("dns-")
+          : action.startsWith("telegram-")
+            ? runTelegram(action, value)
+            : action.startsWith("dns-")
             ? runDns(action, value)
             : run(action, value);
       active = task.catch(() => {});

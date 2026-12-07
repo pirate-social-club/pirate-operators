@@ -30,11 +30,14 @@ export function TelegramRow(props: TelegramRowProps) {
 }
 
 const TELEGRAM_ERRORS = {
+  empty: "Enter a bot token.",
   rejected: "That token didn’t work. Copy it again.",
+  "not-saved": "Not saved. Enter the token again.",
   unreachable: "Couldn’t reach Telegram. Try again.",
   unconfirmed: "Token saved. Couldn’t finish connecting. Check again.",
 } as const;
 export type TelegramError = keyof typeof TELEGRAM_ERRORS;
+const TELEGRAM_FIELD_ERRORS: TelegramError[] = ["empty", "rejected", "not-saved"];
 
 export interface ConnectTelegramPageProps {
   value: string;
@@ -47,16 +50,17 @@ export interface ConnectTelegramPageProps {
 }
 
 export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
+  const fieldError = () => props.error && TELEGRAM_FIELD_ERRORS.includes(props.error);
   return (
     <SetupShell>
       <SetupKeyForm
         action={props.error === "unconfirmed" ? "Check again" : "Save"}
         busy={props.busy}
-        error={props.error === "rejected" ? TELEGRAM_ERRORS.rejected : undefined}
+        error={fieldError() ? TELEGRAM_ERRORS[props.error!] : undefined}
         label="Bot token"
         line="Create a bot with BotFather, then copy its token."
         link={{ label: "Open BotFather", href: "https://t.me/BotFather" }}
-        note={props.error && props.error !== "rejected" ? TELEGRAM_ERRORS[props.error] : undefined}
+        note={props.error && !fieldError() ? TELEGRAM_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
@@ -71,21 +75,25 @@ export interface TelegramBotPageProps {
   /** The bot's @username. */
   username: string;
   onBack?: () => void;
+  onReplace?: () => void;
   onDisconnect?: () => void;
   disconnecting?: boolean;
 }
 
-/** The connected bot: try it in Telegram, or disconnect it. */
+/** The connected bot: try it in Telegram, replace it, or disconnect it. */
 export function TelegramBotPage(props: TelegramBotPageProps) {
   return (
     <SetupShell>
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
-      <div class="flex justify-end gap-3 pt-2">
-        <Button class="px-7" loading={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
+      <div class="flex flex-wrap justify-end gap-3 pt-2">
+        <Button class="px-6" loading={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
           Disconnect
         </Button>
+        <Button class="px-6" disabled={props.disconnecting} onClick={props.onReplace} size="lg" variant="outline">
+          Replace
+        </Button>
         <a
-          class={cn(buttonVariants({ size: "lg" }), "px-7")}
+          class={cn(buttonVariants({ size: "lg" }), "px-6")}
           href={`https://t.me/${props.username.replace(/^@/, "")}`}
           rel="noreferrer"
           target="_blank"

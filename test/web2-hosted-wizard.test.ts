@@ -737,3 +737,122 @@ test("fresh Web2 setup refuses prepare without a verified active community speec
     await f.close();
   }
 });
+
+test("live paired Wizard connects a Telegram bot, preserves 0600 custody, replaces safely, and disconnects", async () => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  const bot1Token = "9121969577:FixtureWizardBotOne_0123456789abcdef";
+  const bot2Token = "9221969588:FixtureWizardBotTwo_0123456789abcdef";
+  f.telegram.bots.set(bot1Token, { id: "9121969577", username: "harborlightsbot" });
+  f.telegram.bots.set(bot2Token, { id: "9221969588", username: "harbornightsbot" });
+  try {
+    // Before community setup is live, connecting a Telegram bot fails closed.
+    const premature = await f.post("telegram-connect", {
+      botToken: bot1Token,
+      requestId: "1".repeat(32),
+      baseGeneration: 0,
+    });
+    assert.equal(premature.status, 409);
+    assert.equal(premature.body.code, "web2_telegram_origin_required");
+
+    // Drive setup to live.
+    let view = await f.prepare();
+    view = await f.send("authorize", { signature: await f.sign(view.challenge!) });
+    view = await f.install();
+    await f.mine();
+    view = await f.send("reconcile", {});
+    view = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+    view = await f.send("publishing-authorize", {
+      signature: await f.sign(view.publishing!.typedData),
+      requestDigest: view.publishing!.requestDigest,
+      reviewed: true,
+    });
+    view = await f.send("publishing-attach", {});
+    assert.equal(view.publishing?.live, true);
+
+    // Invalid/declined tokens save nothing.
+    const badFormat = await f.send("telegram-connect", {
+      botToken: "not-a-bot-token",
+      requestId: "2".repeat(32),
+      baseGeneration: 0,
+    });
+    assert.deepEqual(badFormat.outcome, { action: "telegram-connect", state: "declined" });
+    assert.equal(badFormat.telegram?.state, "disconnected");
+
+    // Transient setWebhook failure leaves token saved in pending state; telegram-check finishes connecting.
+    f.telegram.setWebhookFailOnce = true;
+    const unconfirmed = await f.send("telegram-connect", {
+      botToken: bot1Token,
+      requestId: "3".repeat(32),
+      baseGeneration: 0,
+    });
+    assert.equal(unconfirmed.outcome?.action, "telegram-connect");
+    assert.equal(unconfirmed.outcome?.state, "unconfirmed");
+    assert.equal(unconfirmed.telegram?.state, "pending");
+    assert.equal(unconfirmed.telegram?.username, "@harborlightsbot");
+
+    await f.restart();
+    const checked = await f.send("telegram-check", { requestId: "3".repeat(32) });
+    assert.equal(checked.outcome?.action, "telegram-check");
+    assert.equal(checked.outcome?.state, "connected");
+    assert.equal(checked.telegram?.state, "connected");
+    assert.equal(checked.telegram?.username, "@harborlightsbot");
+    assert.equal(checked.telegram?.generation, 1);
+
+    // 0600 secret custody and zero secret leakage in state.json, view, and journal.
+    const tokenMode = (await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777;
+    const secretMode = (await lstat(f.telegramDirectory + "/webhook-secret.secret")).mode & 0o777;
+    assert.equal(tokenMode, 0o600);
+    assert.equal(secretMode, 0o600);
+    const stateFile = await readFile(f.telegramDirectory + "/state.json", "utf8");
+    const webhookSecret = (await readFile(f.telegramDirectory + "/webhook-secret.secret", "utf8")).trim();
+    assert(!stateFile.includes(bot1Token));
+    assert(!stateFile.includes(webhookSecret));
+    const viewJson = JSON.stringify(await f.state());
+    assert(!viewJson.includes(bot1Token));
+    assert(!viewJson.includes(webhookSecret));
+    const journalText = await readFile(f.journal, "utf8");
+    assert(!journalText.includes(bot1Token));
+    assert(!journalText.includes(webhookSecret));
+
+    // Declined replacement leaves bot 1 intact.
+    const declinedReplace = await f.send("telegram-connect", {
+      botToken: "9999999999:DeclinedReplacementBotToken_0123456789",
+      requestId: "4".repeat(32),
+      baseGeneration: 1,
+    });
+    assert.deepEqual(declinedReplace.outcome, { action: "telegram-connect", state: "declined" });
+    assert.equal(declinedReplace.telegram?.username, "@harborlightsbot");
+    assert.equal(declinedReplace.telegram?.generation, 1);
+
+    // Valid replacement updates username, rotates webhook secret, and deletes old webhook.
+    const replaced = await f.send("telegram-connect", {
+      botToken: bot2Token,
+      requestId: "5".repeat(32),
+      baseGeneration: 1,
+    });
+    assert.equal(replaced.outcome?.action, "telegram-connect");
+    assert.equal(replaced.outcome?.state, "connected");
+    assert.equal(replaced.telegram?.username, "@harbornightsbot");
+    assert.equal(replaced.telegram?.generation, 2);
+    assert(f.telegram.calls.some((c) => c.method === "deleteWebhook" && c.botId === "9121969577"));
+    const webhookSecret2 = (await readFile(f.telegramDirectory + "/webhook-secret.secret", "utf8")).trim();
+    assert.notEqual(webhookSecret2, webhookSecret);
+
+    // Disconnect deletes webhook, removes 0600 secret files, and survives restart.
+    const disconnected = await f.send("telegram-disconnect", { baseGeneration: 2 });
+    assert.equal(disconnected.outcome?.action, "telegram-disconnect");
+    assert.equal(disconnected.outcome?.state, "disconnected");
+    assert.equal(disconnected.telegram?.state, "disconnected");
+    assert.equal(disconnected.telegram?.username, undefined);
+    assert(f.telegram.calls.some((c) => c.method === "deleteWebhook" && c.botId === "9221969588"));
+    await assert.rejects(lstat(f.telegramDirectory + "/bot-token.secret"), /ENOENT/);
+    await assert.rejects(lstat(f.telegramDirectory + "/webhook-secret.secret"), /ENOENT/);
+
+    await f.restart();
+    const afterRestart = await f.state();
+    assert.equal(afterRestart.telegram?.state, "disconnected");
+    assert.equal(afterRestart.telegram?.generation, 2);
+  } finally {
+    await f.close();
+  }
+});

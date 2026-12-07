@@ -68,6 +68,10 @@ import {
   type Web2WizardView,
 } from "../../apps/community-wizard/server/web2-setup.ts";
 import { createWeb2DnsSetup } from "../../apps/community-wizard/server/web2-dns-setup.ts";
+import {
+  createWeb2TelegramSetup,
+  type Web2TelegramSetup,
+} from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { LinuxInputError } from "../../packages/community-setup/shared-linux-profile.ts";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -113,6 +117,8 @@ export async function hostedWizardFixture(
     /** False where the test drives speech verification itself; defaults to
      * matching preVerifyDns so enrollment tests start from the honest precondition. */
     preVerifySpeech?: boolean;
+    /** False only to test hosts without Telegram setup configured. */
+    telegram?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -530,6 +536,68 @@ export async function hostedWizardFixture(
         headers: { "content-type": "application/json" },
       });
     };
+    const telegram = {
+      bots: new Map<string, { id: string; username: string }>(),
+      getMeUnavailable: false,
+      setWebhookUnavailable: false,
+      setWebhookFailOnce: false,
+      deleteWebhookUnavailable: false,
+      calls: [] as Array<{
+        method: string;
+        botId: string;
+        body: Record<string, unknown>;
+      }>,
+    };
+    const telegramTransport: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(url.pathname);
+      if (!match) return new Response("not found", { status: 404 });
+      const [, tokenValue, method] = match;
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+        : {};
+      const botId = tokenValue!.split(":")[0] ?? "";
+      telegram.calls.push({ method: method!, botId, body });
+      const bot = telegram.bots.get(tokenValue!);
+      if (method === "getMe") {
+        if (telegram.getMeUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { id: Number(bot.id), is_bot: true, username: bot.username },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "setWebhook") {
+        if (telegram.setWebhookFailOnce) {
+          telegram.setWebhookFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.setWebhookUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "deleteWebhook") {
+        if (telegram.deleteWebhookUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("unknown method", { status: 404 });
+    };
     // The community identity the fixture proves through real DNS verification:
     // preparation derives name and origin from that proof, so these exist only
     // for assertions and for the pre-verified selection.
@@ -656,6 +724,7 @@ export async function hostedWizardFixture(
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
       speechCredential: undefined as CommunitySpeechCredential | undefined,
+      telegram: undefined as Web2TelegramSetup | undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
@@ -775,6 +844,13 @@ export async function hostedWizardFixture(
                 keyGeneration: 1,
                 installationId: hostInstallationId,
                 send: elevenlabsTransport,
+              });
+        inputs.telegram =
+          options.telegram === false
+            ? undefined
+            : await createWeb2TelegramSetup({
+                directory: join(directory, "telegram-bot"),
+                transport: telegramTransport,
               });
         inputs.dns = await createWeb2DnsSetup({
           directory: join(directory, "dns-journal"),
@@ -1156,6 +1232,8 @@ export async function hostedWizardFixture(
       },
       filebase,
       elevenlabs,
+      telegram,
+      telegramDirectory: join(directory, "telegram-bot"),
       async close() {
         for (const release of statusReleases) release();
         inputs.mediaStorage?.dispose();

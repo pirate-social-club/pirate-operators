@@ -27,7 +27,9 @@ await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 const index = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
 type Entry = { type: string; id: string; title: string; name: string };
-const stories = (Object.values(index.entries) as Entry[]).filter((e) => e.type === "story" && e.id.startsWith("wizard-setup"));
+const stories = (Object.values(index.entries) as Entry[]).filter(
+  (e) => e.type === "story" && (e.id.startsWith("wizard-setup") || e.id.startsWith("wizard-telegram")),
+);
 const browser = await chromium.launch();
 const failures: string[] = [];
 try {
