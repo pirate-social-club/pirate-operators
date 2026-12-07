@@ -123,6 +123,8 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -214,6 +216,8 @@ export interface DancePrivatePracticeRuntimeInputs {
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** The community's designated live host wallet; unset disables Live. */
+  LIVE_HOST_WALLET?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -692,7 +696,18 @@ function dependencies(
     },
   };
 }
-function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
+function headers(
+  env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
+    Pick<
+      CommunityEnv,
+      | "LIVE_HOST_WALLET"
+      | "LIVE_SWARM_NODE_URL"
+      | "LIVE_SWARM_GATEWAY_URL"
+      | "LIVE_SWARM_POSTAGE_BATCH_ID"
+      | "LIVE_SWARM_FEED_PRIVATE_KEY"
+      | "NATIVE_APPLICATION_ORIGINAL_JSON"
+    >,
+) {
   // The learner's Karaoke socket connects to the operator's origin.
   let operatorSocket = "";
   try {
@@ -704,6 +719,18 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
   } catch {
     /* An invalid origin leaves Karaoke without a socket, never the page. */
   }
+  let liveGateway = "";
+  try {
+    const liveConfig = inspectLiveConfiguration(env);
+    if (liveConfig.status === "configured") {
+      const origin = new URL(liveConfig.swarm.gatewayUrl);
+      if (origin.protocol === "https:" || origin.protocol === "http:") {
+        liveGateway = ` ${origin.origin}`;
+      }
+    }
+  } catch {
+    /* An invalid gateway URL leaves Live media off, never the page. */
+  }
   return new Headers({
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
@@ -711,7 +738,7 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "x-frame-options": "DENY",
     "permissions-policy":
       'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")',
-    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud${liveGateway}; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}${liveGateway}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
 const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";
@@ -1251,8 +1278,18 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request);
-      return applyStaticAssetHeaders(asset, url.pathname, security);
+      let assetRequest = request;
+      let assetPath = url.pathname;
+      const livePage = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(url.pathname);
+      if (livePage) {
+        const broadcast = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, livePage[1]!);
+        if (broadcast) {
+          assetRequest = new Request(url.origin + "/", request);
+          assetPath = "/";
+        }
+      }
+      const asset = await env.ASSETS.fetch(assetRequest);
+      return applyStaticAssetHeaders(asset, assetPath, security);
     }
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
@@ -1307,6 +1344,7 @@ async function communityFetchBusiness(
               () => "pending" as const,
             ),
         publisher: await sessionPublisher(session.account_id, session.wallet),
+        liveHost: isLiveHost(env, session.wallet),
       };
       return reply(view);
     }
@@ -1418,6 +1456,14 @@ async function communityFetchBusiness(
         throw error;
       }
     }
+    const live = await communityLiveApi(request, env, context, reply, async () => {
+      const config = await configuration(true);
+      const runtime =
+        ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+      return { config, ports: runtime };
+    });
+    if (live) return live;
     const release = await communityReleaseApi(
       request,
       env,
@@ -1762,6 +1808,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId),
       };
       return reply(feed);
     }
@@ -2098,6 +2145,16 @@ async function communityFetchBusiness(
     );
   }
 }
+async function recoverLivePublications(env: CommunityEnv) {
+  const config = swarmConfiguration(env);
+  if (!config) return;
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
+  try {
+    await transport.recover();
+  } finally {
+    transport.close();
+  }
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -2108,6 +2165,7 @@ export async function communityScheduled(
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
     await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
+    await recoverLivePublications(env);
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -2149,6 +2207,11 @@ export async function communityScheduled(
   }
   try {
     await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await recoverLivePublications(env);
   } catch (error) {
     failures.push(error);
   }

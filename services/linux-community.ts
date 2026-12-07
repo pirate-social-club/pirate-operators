@@ -37,7 +37,7 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
 
 /** Explicit Linux composition. Missing/invalid server inputs never select First Song. */
 export default {
-  async fetch(request:Request, env:LinuxCommunityEnv) {
+  async fetch(request:Request, env:LinuxCommunityEnv, ctx?: ExecutionContext) {
     let deployment: CommunityDeploymentProfile;
     try {
       deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
@@ -48,7 +48,8 @@ export default {
     }
     try {
       const bound=await installedOriginal(env,deployment);
-      return await communityFetch(request, bound);
+      const requestEnv=ctx?{...bound,LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:bound;
+      return await communityFetch(request, requestEnv);
     } catch(error) {
       if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
       throw error;

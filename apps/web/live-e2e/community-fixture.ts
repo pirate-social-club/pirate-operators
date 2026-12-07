@@ -70,6 +70,69 @@ function wav() {
     );
   return bytes;
 }
+export interface LiveFixtureSetup {
+  id: string;
+  communityId: string;
+  accountId: string;
+  title: string;
+  createdAtMs: number;
+}
+export interface LiveFixtureBroadcast {
+  id: string;
+  setupId: string;
+  postId: string;
+  title: string;
+  state: "live" | "ended";
+  startedAtMs: number;
+  endedAtMs?: number;
+  replayUntilMs: number;
+  files: Map<string, Buffer>;
+}
+export interface LiveFixtureStore {
+  setups: Map<string, LiveFixtureSetup>;
+  broadcasts: Map<string, LiveFixtureBroadcast>;
+  broadcastsByPost: Map<string, string>;
+}
+export function createLiveFixtureStore(): LiveFixtureStore {
+  return {
+    setups: new Map(),
+    broadcasts: new Map(),
+    broadcastsByPost: new Map(),
+  };
+}
+function liveSetupView(setup: LiveFixtureSetup) {
+  return {
+    schema: "pirate.community-live/1",
+    id: setup.id,
+    communityId: setup.communityId,
+    accountId: setup.accountId,
+    title: setup.title,
+    replayHours: 72,
+    createdAtMs: setup.createdAtMs,
+    updatedAtMs: Date.now(),
+  };
+}
+function liveBroadcastView(broadcast: LiveFixtureBroadcast) {
+  return {
+    schema: "pirate.community-live-broadcast/1",
+    id: broadcast.id,
+    setupId: broadcast.setupId,
+    communityId,
+    accountId: "fixture-account",
+    postId: broadcast.postId,
+    slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
+    postPath: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
+    title: broadcast.title,
+    state: broadcast.state,
+    startedAtMs: broadcast.startedAtMs,
+    ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
+    replayUntilMs: broadcast.replayUntilMs,
+    playlistPath: "live.m3u8",
+    createdAtMs: broadcast.startedAtMs,
+    updatedAtMs: broadcast.endedAtMs ?? broadcast.startedAtMs,
+  };
+}
+
 export async function serveCommunity(
   page: Page,
   authenticated = false,
@@ -83,8 +146,12 @@ export async function serveCommunity(
     profile?: "loaded" | "unavailable";
     joined?: boolean;
     membership?: boolean;
+    liveStore?: LiveFixtureStore;
+    /** Designated live host; defaults to the publisher. */
+    liveHost?: boolean;
   } = {},
 ) {
+  const liveStore = options.liveStore ?? createLiveFixtureStore();
   const accountId = randomUUID(),
     releases: Release[] = [],
     byKey = new Map<string, Release>();
@@ -136,9 +203,24 @@ export async function serveCommunity(
     transactionHash: hash("publication:" + release.jobId),
     lyricsText: release.body.lyrics,
   });
+  const liveFeedPosts = () => [...liveStore.broadcasts.values()]
+    .sort((a, b) => b.startedAtMs - a.startedAtMs)
+    .map((broadcast) => ({
+      schema: "pirate.community-live-post/1" as const,
+      postId: broadcast.postId,
+      slug: `fixture-live-${broadcast.postId.slice(2, 10)}`,
+      title: broadcast.title,
+      authorId: ownerAuthorId,
+      state: broadcast.state,
+      postUrl: `/posts/fixture-live-${broadcast.postId.slice(2, 10)}/`,
+      startedAtMs: broadcast.startedAtMs,
+      ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
+      replayUntilMs: broadcast.replayUntilMs,
+    }));
   const feed = (): CommunityFeed => ({
     schema: "pirate.community-feed/1",
     communityId,
+    livePosts: liveFeedPosts(),
     posts: [
       ...(exposePublished
         ? releases
@@ -232,6 +314,7 @@ export async function serveCommunity(
             creator: null,
             pendingConnection: null,
             publisher: releasing,
+            liveHost: options.liveHost ?? releasing,
             publicResults: "unavailable",
           })
         : json({ error: "session_required" }, 401);
@@ -505,6 +588,99 @@ export async function serveCommunity(
         },
       });
     }
+    if (path === "/api/live/setup") {
+      csrf();
+      expect(method).toBe("POST");
+      const body = JSON.parse(request.postData() ?? "{}");
+      const id = randomUUID();
+      const setup: LiveFixtureSetup = {
+        id,
+        communityId,
+        accountId,
+        title: body.title,
+        createdAtMs: Date.now() - 9_000,
+      };
+      liveStore.setups.set(id, setup);
+      return json({ setup: liveSetupView(setup) }, 201);
+    }
+    const liveSetup = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(path);
+    if (liveSetup) {
+      csrf();
+      const setup = liveStore.setups.get(liveSetup[1]!);
+      expect(setup).toBeTruthy();
+      if (!liveSetup[2]) {
+        expect(method).toBe("GET");
+        return json({ setup: liveSetupView(setup!) });
+      }
+      expect(method).toBe("POST");
+      const existing = [...liveStore.broadcasts.values()].find((row) => row.setupId === setup!.id);
+      if (existing) return json({ setup: liveSetupView(setup!), broadcast: liveBroadcastView(existing) });
+      const broadcast: LiveFixtureBroadcast = {
+        id: randomUUID(),
+        setupId: setup!.id,
+        postId: hash(`live-post:${setup!.id}`),
+        title: setup!.title,
+        state: "live",
+        startedAtMs: Date.now(),
+        replayUntilMs: Date.now() + 72 * 60 * 60 * 1000,
+        files: new Map(),
+      };
+      liveStore.broadcasts.set(broadcast.id, broadcast);
+      liveStore.broadcastsByPost.set(broadcast.postId, broadcast.id);
+      return json({ setup: liveSetupView(setup!), broadcast: liveBroadcastView(broadcast) }, 201);
+    }
+    const liveFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(path);
+    if (liveFile) {
+      csrf();
+      expect(method).toBe("PUT");
+      const broadcast = liveStore.broadcasts.get(liveFile[1]!);
+      expect(broadcast).toBeTruthy();
+      expect(broadcast!.state).toBe("live");
+      const body = request.postDataBuffer();
+      if (!body?.byteLength) return json({ error: "live_media_body_missing" }, 400);
+      broadcast!.files.set(decodeURIComponent(liveFile[2]!), Buffer.from(body));
+      return json({ stored: true }, 201);
+    }
+    const liveBroadcast = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(path);
+    if (liveBroadcast) {
+      csrf();
+      const broadcast = liveStore.broadcasts.get(liveBroadcast[1]!);
+      expect(broadcast).toBeTruthy();
+      if (!liveBroadcast[2]) {
+        expect(method).toBe("GET");
+        return json({ broadcast: liveBroadcastView(broadcast!) });
+      }
+      expect(method).toBe("POST");
+      broadcast!.state = "ended";
+      broadcast!.endedAtMs = Date.now();
+      return json({ broadcast: liveBroadcastView(broadcast!) });
+    }
+    const publicLiveSlug = /^\/api\/public\/live-post\/([a-z0-9][a-z0-9-]{1,80})$/.exec(path);
+    if (publicLiveSlug) {
+      expect(method).toBe("GET");
+      const broadcast = [...liveStore.broadcasts.values()].find((row) =>
+        `fixture-live-${row.postId.slice(2, 10)}` === publicLiveSlug[1]
+      );
+      if (!broadcast) return json({ error: "live_broadcast_not_found" }, 404);
+      return json({ broadcast: liveBroadcastView(broadcast) });
+    }
+    const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(path);
+    if (publicLive) {
+      expect(method).toBe("GET");
+      const id = liveStore.broadcastsByPost.get(publicLive[1]!);
+      const broadcast = id ? liveStore.broadcasts.get(id) : undefined;
+      if (!broadcast) return json({ error: "live_broadcast_not_found" }, 404);
+      if (!publicLive[2]) return json({ broadcast: liveBroadcastView(broadcast) });
+      const file = broadcast.files.get(decodeURIComponent(publicLive[2]!));
+      if (!file) return json({ error: "live_media_not_found" }, 404);
+      return route.fulfill({
+        status: 200,
+        contentType: publicLive[2]!.endsWith(".m3u8")
+          ? "application/vnd.apple.mpegurl"
+          : "video/mp4",
+        body: file,
+      });
+    }
     if (path.startsWith("/api/"))
       throw new Error(`Unexpected fixture call: ${method} ${path}`);
     const filename = path.startsWith("/app/assets/")
@@ -553,6 +729,11 @@ export async function serveCommunity(
         audioBytes: master?.byteLength,
         stems: [...stems.values()],
       })),
+    liveStore,
+    liveBroadcasts: () => [...liveStore.broadcasts.values()].map((row) => ({
+      ...row,
+      files: [...row.files.keys()],
+    })),
     audioRequests: () =>
       events.filter(
         (event) =>

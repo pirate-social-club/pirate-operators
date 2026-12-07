@@ -1,0 +1,90 @@
+import type {
+  LiveBroadcastReadResponse,
+  LiveBroadcastView,
+  LiveGoLiveResponse,
+  LiveSetupCreateResponse,
+  LiveSetupReadResponse,
+  PublicLiveBroadcastView,
+  LiveSetupView,
+} from "../../../../packages/community/live.ts";
+
+async function parse<T>(response: Response): Promise<T> {
+  let body: { error?: unknown } | null = null;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error("live_service_unavailable");
+  }
+  if (!response.ok) {
+    throw new Error(typeof body?.error === "string" ? body.error : "live_service_unavailable");
+  }
+  return body as T;
+}
+
+/** Same-origin authenticated live setup and host publication transport. */
+export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
+  const call = async <T>(path: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (init.method && !["GET", "HEAD"].includes(init.method)) headers.set("x-csrf-token", csrf());
+    return parse<T>(await transport(path, { ...init, headers, credentials: "same-origin" }));
+  };
+  return {
+    async createSetup(input: { requestId: string; title: string }): Promise<LiveSetupView> {
+      const reply = await call<LiveSetupCreateResponse>("/api/live/setup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      return reply.setup;
+    },
+    async readSetup(id: string): Promise<LiveSetupView> {
+      const reply = await call<LiveSetupReadResponse>(`/api/live/setup/${id}`);
+      return reply.setup;
+    },
+    async goLive(id: string): Promise<LiveGoLiveResponse> {
+      return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
+    },
+    async readBroadcast(id: string): Promise<LiveBroadcastView> {
+      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
+      return reply.broadcast;
+    },
+    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }): Promise<void> {
+      await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
+        },
+        body,
+      });
+    },
+    async endBroadcast(id: string): Promise<LiveBroadcastView> {
+      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}/end`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      return reply.broadcast;
+    },
+  };
+}
+
+export async function readPublicLiveBroadcast(
+  postId: string,
+  transport: typeof fetch = fetch,
+): Promise<PublicLiveBroadcastView> {
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
+    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store" }),
+  );
+  return reply.broadcast;
+}
+
+export async function readPublicLivePostBySlug(
+  slug: string,
+  transport: typeof fetch = fetch,
+): Promise<PublicLiveBroadcastView> {
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
+    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store" }),
+  );
+  return reply.broadcast;
+}

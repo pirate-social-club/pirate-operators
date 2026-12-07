@@ -14,6 +14,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  profile?:"web2-first-song/1";
  privatePractice?:Web2PrivatePracticeActivityFlags;
  telegram?:boolean;
+ live?:boolean;
  sourceRoot:string;assetDirectory:string;output:string;rawOutputDirectory:string;lease:OperationLease;
  migrations:Parameters<typeof buildCommunityArtifacts>[0]["migrations"];
  node:string;nodeSha256:string;esbuildCLI:string;esbuildCLISha256:string;esbuildNative:string;esbuildNativeSha256:string;
@@ -38,6 +39,10 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  if(input.telegram){
   assert(web2,"web2_telegram_requires_web2_profile");
+ }
+ if(input.live){
+  assert(web2,"web2_live_requires_web2_profile");
+  assert(input.migrations.liveSwarm===true,"web2_live_migrations_required");
  }
  const mergedActors=[...input.actorModules];
  if(input.privatePractice){
@@ -150,6 +155,7 @@ export async function buildCompleteLinuxArtifacts(input:{
     "source/deploy/linux/web2-service.ts",
     "source/deploy/linux/web2-runtime-binding.ts",
     ...(input.telegram?["source/deploy/linux/web2-telegram-release.ts"]:[]),
+    ...(input.live?["source/deploy/linux/web2-live-release.ts"]:[]),
     "source/packages/community/web2-native-business-binding.ts"]:
     ["source/deploy/linux/local-target-services.ts","source/deploy/linux/shared-v2-result-producer.ts"]),
   "toolchain/node_modules/tsx/dist/loader.mjs","toolchain/node_modules/tsx/package.json","wizard/index.html"])

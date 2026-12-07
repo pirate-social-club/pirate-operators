@@ -29,6 +29,7 @@ import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
 import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
+import { validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
@@ -138,6 +139,9 @@ export async function createProductionWeb2BootstrapInputs(
     ) {
       assert(cfg.speech, "web2_telegram_community_speech_required");
     }
+  }
+  if (bindingPolicy.live) {
+    validateWeb2LivePolicy(bindingPolicy.live);
   }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");

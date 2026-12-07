@@ -136,6 +136,38 @@ test("application signs in with real SIWE verification, host cookie and CSRF; pu
     assert.match(String(session.authorId), /^0x[0-9a-f]{64}$/);
     assert.equal(session.mossAddress, signer.address.toLowerCase());
     assert.ok(!("accountId" in session));
+    // Live is off until all five Live settings are present and valid.
+    assert.equal(session.liveHost, false);
+    const liveEnv = f.env as {
+      LIVE_HOST_WALLET?: string;
+      LIVE_SWARM_NODE_URL?: string;
+      LIVE_SWARM_GATEWAY_URL?: string;
+      LIVE_SWARM_POSTAGE_BATCH_ID?: string;
+      LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+    };
+    liveEnv.LIVE_HOST_WALLET = signer.address;
+    const walletOnlySession = (await (
+      await f.call("/api/session", { headers: auth })
+    ).json()) as Record<string, unknown>;
+    assert.equal(walletOnlySession.liveHost, false);
+    liveEnv.LIVE_SWARM_NODE_URL = "https://swarm-node.example";
+    liveEnv.LIVE_SWARM_GATEWAY_URL = "https://swarm-gateway.example";
+    liveEnv.LIVE_SWARM_POSTAGE_BATCH_ID = "22".repeat(32);
+    liveEnv.LIVE_SWARM_FEED_PRIVATE_KEY = "11".repeat(32);
+    const hostSession = (await (
+      await f.call("/api/session", { headers: auth })
+    ).json()) as Record<string, unknown>;
+    assert.equal(hostSession.liveHost, true);
+    liveEnv.LIVE_HOST_WALLET = publisher.address;
+    const otherHostSession = (await (
+      await f.call("/api/session", { headers: auth })
+    ).json()) as Record<string, unknown>;
+    assert.equal(otherHostSession.liveHost, false);
+    delete liveEnv.LIVE_HOST_WALLET;
+    delete liveEnv.LIVE_SWARM_NODE_URL;
+    delete liveEnv.LIVE_SWARM_GATEWAY_URL;
+    delete liveEnv.LIVE_SWARM_POSTAGE_BATCH_ID;
+    delete liveEnv.LIVE_SWARM_FEED_PRIVATE_KEY;
     assert.equal(
       (await f.post("/api/auth/verify", { id: challenge.id, signature }))
         .status,
