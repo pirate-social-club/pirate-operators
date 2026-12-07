@@ -203,6 +203,9 @@ export function Web2Wizard() {
     name: "name",
     addresses: "addresses",
     storage: "storage",
+    // The speech key still sits on the storage page here; record
+    // pirate-web2-wizard-speech-key-required-20261207 gives it its own page.
+    speech: "storage",
   };
   const nav = {
     open: (step: SetupStep) => {

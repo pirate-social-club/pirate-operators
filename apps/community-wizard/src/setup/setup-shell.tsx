@@ -12,16 +12,17 @@ import {
   TextFieldInput,
   TextFieldLabel,
 } from "@/components/forms/text-field/text-field";
-import { IconArrowLeft, IconCheck, IconCopy } from "@/components/media/icons";
+import { IconArrowLeft, IconCheck, IconCheckCircle, IconCopy } from "@/components/media/icons";
 import { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
 import { cn } from "@/lib/cn";
 
-export type SetupStep = "name" | "addresses" | "storage" | "approve";
+export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
 const STEPS: { id: SetupStep; label: string }[] = [
   { id: "name", label: "Name" },
   { id: "addresses", label: "Addresses" },
   { id: "storage", label: "Storage" },
+  { id: "speech", label: "Speech" },
   { id: "approve", label: "Approve" },
 ];
 
@@ -180,6 +181,102 @@ export function SetupAction(props: SetupActionProps) {
       >
         {props.label}
       </Button>
+    </div>
+  );
+}
+
+export interface SetupKeyFormProps {
+  title: string;
+  line: string;
+  /** Where the key is made, such as the provider's key page. */
+  link: { label: string; href: string };
+  label: string;
+  value: string;
+  onInput?: (value: string) => void;
+  onBack?: () => void;
+  /** The key itself is wrong: the input turns red and shows this. */
+  error?: string;
+  /** Something else failed: shown under the input only. */
+  note?: string;
+  /** Save, or Check again once a save may have landed. */
+  action: string;
+  onAction?: () => void;
+  busy?: boolean;
+}
+
+/** One pasted key or token from another service: storage, speech, Telegram. */
+export function SetupKeyForm(props: SetupKeyFormProps) {
+  return (
+    <>
+      <SetupHeading line={props.line} onBack={props.onBack} title={props.title} />
+      <a
+        class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
+        href={props.link.href}
+        rel="noreferrer"
+        target="_blank"
+      >
+        {props.link.label}
+      </a>
+      <SetupField
+        error={props.error}
+        label={props.label}
+        note={props.note}
+        onInput={props.onInput}
+        type="password"
+        value={props.value}
+      />
+      <SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />
+    </>
+  );
+}
+
+export interface SetupRowProps {
+  icon: JSX.Element;
+  /** What the row connects, shown until it is connected. */
+  label: string;
+  /** The connected value, such as a domain or a bot's username. */
+  value?: string;
+  onAdd?: () => void;
+  /** Accessible name of Add, such as "Add domain". */
+  addLabel: string;
+  /** Open the connected value; it becomes a button. */
+  onOpen?: () => void;
+  /** Accessible name of that button. */
+  openLabel?: string;
+}
+
+/** One hub row: Add until connected, then the value with a tick. */
+export function SetupRow(props: SetupRowProps) {
+  return (
+    <div class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4">
+      <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
+        {props.icon}
+      </span>
+      <Show
+        when={props.value && props.onOpen}
+        fallback={
+          <span class="min-w-0 flex-1 truncate text-base font-semibold leading-6">{props.value ?? props.label}</span>
+        }
+      >
+        <button
+          aria-label={props.openLabel}
+          class="min-w-0 flex-1 cursor-pointer truncate text-start text-base font-semibold leading-6 underline-offset-4 hover:underline"
+          onClick={props.onOpen}
+          type="button"
+        >
+          {props.value}
+        </button>
+      </Show>
+      <Show
+        when={props.value}
+        fallback={
+          <Button aria-label={props.addLabel} onClick={props.onAdd} size="sm" variant="outline">
+            Add
+          </Button>
+        }
+      >
+        <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />
+      </Show>
     </div>
   );
 }
