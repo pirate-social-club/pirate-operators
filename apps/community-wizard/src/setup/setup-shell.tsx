@@ -42,7 +42,7 @@ export interface SetupShellProps {
 export function SetupShell(props: ParentProps<SetupShellProps>) {
   return (
     <div class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased">
-      <header class="flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-8">
+      <header class="flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-5 md:px-8">
         <PirateBrandMark class="size-8 rounded-md" />
         <span class="text-[15px] font-medium leading-5 text-muted-foreground">Community setup</span>
       </header>
@@ -55,9 +55,12 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
         }
       >
         {(step) => (
-          <div class="flex flex-1">
+          // Desktop: the step rail beside the page. Narrower than md (phones):
+          // the same steps as a two-column grid above the page, so the page
+          // keeps the full width and finished steps stay reachable.
+          <div class="flex flex-1 flex-col md:flex-row">
             <SetupRail step={step()} />
-            <main class="flex flex-1 px-24 py-[72px]">
+            <main class="flex flex-1 px-5 pb-10 pt-7 md:px-24 md:py-[72px]">
               <div class="flex w-[560px] max-w-full flex-col gap-7">{props.children}</div>
             </main>
           </div>
@@ -72,8 +75,11 @@ function SetupRail(props: { step: SetupStep }) {
   const nav = useContext(SetupNav);
   const current = () => STEPS.findIndex((s) => s.id === props.step);
   return (
-    <nav aria-label="Setup steps" class="w-[280px] shrink-0 border-e border-border-soft px-6 py-12">
-      <ol class="flex flex-col gap-1">
+    <nav
+      aria-label="Setup steps"
+      class="shrink-0 border-b border-border-soft px-3 py-3 md:w-[280px] md:border-b-0 md:border-e md:px-6 md:py-12"
+    >
+      <ol class="grid grid-cols-2 gap-1 md:flex md:flex-col">
         <For each={STEPS}>
           {(step, index) => {
             const state = () =>
@@ -82,7 +88,7 @@ function SetupRail(props: { step: SetupStep }) {
               <li
                 aria-current={state() === "current" ? "step" : undefined}
                 class={cn(
-                  "flex items-center gap-3 rounded-lg px-3 py-2.5 text-[15px] leading-5",
+                  "flex min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-[15px] leading-5 md:gap-3 md:px-3 md:py-2.5",
                   state() === "current" && "bg-card font-semibold",
                   state() === "todo" && "text-muted-foreground",
                 )}

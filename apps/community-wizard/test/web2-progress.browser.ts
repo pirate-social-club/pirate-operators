@@ -96,9 +96,8 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
       });
     const count = (action: string, status?: number, tab?: string) =>
       trace.filter((t) => t.action === action && (status === undefined || t.status === status) && (tab === undefined || t.tab === tab)).length;
-    // Waits are checked at phone width. Pages with the setup steps sidebar
-    // are not laid out for a phone yet (outside C12), so approvals run at
-    // desktop width and one is captured at 390 px as a record of that.
+    // Waits are checked at phone width; approvals run at desktop width here.
+    // Step-page layout at both widths is checked in web2.browser.ts.
     const phone = { width: 390, height: 844 };
     const desktop = { width: 1280, height: 800 };
     watch(page, "A");
@@ -114,8 +113,6 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await page.goto(f.origin + "/?setup=linux-web2");
 
     await expect(heading(page, "Register your community")).toBeVisible();
-    await page.setViewportSize(phone);
-    await shot(page, "register-approve-390-known-layout-gap");
     await page.setViewportSize(desktop);
     await initiateWindow("Approve");
     await expect(heading(page, "Install on this server")).toBeVisible();
