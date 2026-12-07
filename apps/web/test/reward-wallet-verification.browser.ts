@@ -25,10 +25,14 @@ async function setup(page: Page, mounted = false) {
   return errors;
 }
 async function scheduledPoll(page: Page, mounted = false) {
-  if (mounted)
+  if (mounted) {
     await page
       .getByRole("button", { name: "Claim", exact: true })
       .click();
+    await page
+      .getByRole("button", { name: "Scan palm", exact: true })
+      .click();
+  }
   else await page.evaluate(() => window.rewardVerificationFixture.start());
   if (mounted) {
     await expect(

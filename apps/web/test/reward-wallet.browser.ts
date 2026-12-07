@@ -97,6 +97,15 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
     .getByRole("button", { name: "Claim", exact: true })
     .click();
   await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Scan palm", exact: true })
+    .click();
+  await expect(
     page.getByAltText("Scan with Very to verify this claim"),
   ).toBeVisible();
   await page.reload();

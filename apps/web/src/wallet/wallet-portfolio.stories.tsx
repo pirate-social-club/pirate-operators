@@ -139,7 +139,34 @@ export const VerifyToClaim: Story = {
       await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
     ).toBeVisible();
     await expect(
-      body.getByRole("link", { name: "Scan palm" }),
+      body.getByRole("button", { name: "Scan palm" }),
+    ).toBeEnabled();
+    await expect(
+      body.getByRole("button", { name: "Cancel" }),
+    ).toBeEnabled();
+    await expect(body.queryByText(/Waiting for Very/)).toBeNull();
+  },
+};
+
+export const ClaimWaiting: Story = {
+  args: { scenario: "verify-claim" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await userEvent.click(
+      await body.findByRole("button", { name: "Scan palm" }),
+    );
+    await expect(
+      await body.findByText(/Waiting for Very/),
+    ).toBeVisible();
+    await expect(
+      body.getByText("Scan with the Very app"),
+    ).toBeVisible();
+    await expect(
+      body.getByRole("link", { name: "Open Very" }),
     ).toBeVisible();
     await expect(
       body.getByRole("button", { name: "Cancel" }),

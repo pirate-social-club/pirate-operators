@@ -56,7 +56,15 @@ export interface CommunityAccountProps {
   };
   services?: ProfileSettingsServices;
 }
-const publicHref = (id: string) => `/#profile-${id}`;
+const publicHref = (id: string) => `/#profile-${encodeURIComponent(id)}`;
+export function publicProfileShareUrl(
+  authorId: string,
+  servingOrigin?: string,
+): string {
+  const href = publicHref(authorId);
+  if (!servingOrigin || servingOrigin === "null") return href;
+  return new URL(href, servingOrigin).toString();
+}
 export const publicProfileAuthor = (hash: string): string | undefined =>
   /^#profile-(0x[0-9a-f]{64})$/.exec(hash)?.[1];
 
@@ -247,14 +255,11 @@ export function CommunityProfilePage(
       }
     >
       {(value) => {
-        const profileShareUrl = () => {
-          const href = publicHref(value().authorId);
-          if (typeof location === "undefined") return href;
-          return new URL(
-            fragmentNavigationHref(href, new URL(location.href)),
-            location.origin,
-          ).toString();
-        };
+        const profileShareUrl = () =>
+          publicProfileShareUrl(
+            value().authorId,
+            typeof location === "undefined" ? undefined : location.origin,
+          );
         const moreActions = (): ProfileMoreAction[] => [
           {
             id: "share",

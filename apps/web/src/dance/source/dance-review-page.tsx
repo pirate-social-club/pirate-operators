@@ -500,7 +500,7 @@ export function DanceReviewPage(props: {
       <h1 class="sr-only">Your recording</h1>
       <Show when={fullMedia()}>
         <div class="absolute inset-0 bg-[#171B1F]" />
-        <DanceMediaHeader songLabel={provided.songLabel} onBack={provided.onBack} />
+        <DanceMediaHeader songLabel={props.songLabel} onBack={provided.onBack} />
       </Show>
       <div
         class={
@@ -559,21 +559,45 @@ export function DanceReviewPage(props: {
                 <div class="flex flex-col items-center gap-1">
                   <Type as="h2" variant="h3">{view().result.state === "awaiting_review" ? "Submitted" : danceResultPresentation(view().result).title}</Type>
                   <Show
-                    when={
-                      provided.songLabel
-                        ? (() => {
-                            const res = view().result;
-                            return res.kind === "review" ? res.review : null;
-                          })()
-                        : null
-                    }
+                    when={(() => {
+                      const res = view().result;
+                      return res.kind === "review" ? res.review : null;
+                    })()}
                   >
                     {(submittedReview) => (
-                      <p class="text-muted-foreground">
-                        {provided.songLabel} · sent{" "}
-                        {formatSubmittedDay(
-                          submittedReview().receipt.trustedSubmittedAtMs,
-                        )}
+                      <p class="text-muted-foreground" data-dance-submitted-meta>
+                        <Show
+                          when={props.songLabel}
+                          fallback={
+                            <>
+                              Sent{" "}
+                              <time
+                                datetime={new Date(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                ).toISOString()}
+                              >
+                                {formatSubmittedDay(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                )}
+                              </time>
+                            </>
+                          }
+                        >
+                          {(label) => (
+                            <>
+                              {label()} · sent{" "}
+                              <time
+                                datetime={new Date(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                ).toISOString()}
+                              >
+                                {formatSubmittedDay(
+                                  submittedReview().receipt.trustedSubmittedAtMs,
+                                )}
+                              </time>
+                            </>
+                          )}
+                        </Show>
                       </p>
                     )}
                   </Show>

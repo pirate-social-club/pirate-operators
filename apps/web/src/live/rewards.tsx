@@ -5,7 +5,10 @@ import { dollars } from "./reward-wallet.ts";
 import { WalletHub } from "../wallet/established/wallet-hub.tsx";
 import { WalletReceiveSheet } from "../wallet/established/wallet-receive-sheet.tsx";
 import { WalletWinnings } from "../wallet/established/wallet-winnings.tsx";
-import { VeryClaimPresentation } from "../wallet/established/very-claim-presentation.tsx";
+import {
+  VeryClaimPresentation,
+  VeryClaimPrompt,
+} from "../wallet/established/very-claim-presentation.tsx";
 import { WalletSendPanel } from "../wallet/send-panel.tsx";
 import { walletPortfolioView } from "../wallet/wallet-portfolio-view.ts";
 import { useRewardWalletController } from "../wallet/use-reward-wallet.ts";
@@ -44,16 +47,27 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       !/^[a-zA-Z0-9_-]{8,128}$/.test(id)
     )
       throw Error("This link is incomplete. Go back and try again.");
-    await wallet.run(() => wallet.verify(id));
+    wallet.openClaimPrompt(id);
   }
   const verifyingAmountLabel = createMemo(() => {
-    const id = wallet.verifyingCreditId() ?? wallet.creditFromUrl();
+    const id =
+      wallet.verifyingCreditId() ??
+      wallet.promptCreditId() ??
+      wallet.creditFromUrl();
     if (!id) return undefined;
     const credit = wallet.credits().find((item) => item.credit_id === id);
     if (!credit) return undefined;
     const formatted = dollars(credit.amount_atomic, credit.token_decimals);
     const amount = formatted.startsWith("$") ? formatted.slice(1) : formatted;
     return `${amount} test USDm`;
+  });
+  const returnAccountLabel = createMemo(() => {
+    const view = wallet.view();
+    if (!view || !props.identity?.displayName) return undefined;
+    if (props.identity.address.toLowerCase() !== view.address.toLowerCase())
+      return undefined;
+    const label = props.identity.displayName.trim();
+    return label && !/^0x[0-9a-fA-F]{6,}/.test(label) ? label : undefined;
   });
   return (
     <main data-learner-wallet>
@@ -128,9 +142,13 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               chainId={6343}
               currentCredits={wallet.credits()}
               drawings={wallet.view()?.drawings}
-              disabled={wallet.busy() || !!wallet.intent()}
+              disabled={
+                wallet.busy() || !!wallet.intent() || !!wallet.promptCreditId()
+              }
               resumeCreditId={
-                !wallet.intent() && location.pathname === "/wallet"
+                !wallet.intent() &&
+                !wallet.promptCreditId() &&
+                location.pathname === "/wallet"
                   ? (wallet.creditFromUrl() ?? undefined)
                   : undefined
               }
@@ -140,14 +158,33 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           </>
         )}
       </Show>
-      <Show when={wallet.view() && !wallet.intent() && wallet.notice()}>
+      <Show
+        when={
+          wallet.view() &&
+          !wallet.intent() &&
+          !wallet.promptCreditId() &&
+          wallet.notice()
+        }
+      >
         <Type role="status">{wallet.notice()}</Type>
+      </Show>
+      <Show when={!wallet.intent() ? wallet.promptCreditId() : null}>
+        {(creditId) => (
+          <VeryClaimPrompt
+            amountLabel={verifyingAmountLabel()}
+            notice={wallet.notice()}
+            busy={wallet.busy()}
+            onScanPalm={() => void wallet.run(() => wallet.verify(creditId()))}
+            onCancel={wallet.dismissClaimPrompt}
+          />
+        )}
       </Show>
       <Show when={wallet.intent()}>
         {(intent) => (
           <VeryClaimPresentation
             intent={intent()}
             amountLabel={verifyingAmountLabel()}
+            accountLabel={returnAccountLabel()}
             qr={wallet.qr()}
             notice={wallet.notice()}
             busy={wallet.busy()}

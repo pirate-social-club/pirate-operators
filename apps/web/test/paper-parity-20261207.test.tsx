@@ -21,6 +21,8 @@ import { mossSponsoredSendDependencies } from "../src/wallet/moss-sponsored-send
 import { DanceSongPage } from "../src/dance/source/dance-song-page.tsx";
 import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
 import { DanceResultPage } from "../src/dance/source/dance-result-page.tsx";
+import { createProductionDanceProducer } from "../src/dance/production.tsx";
+import { danceCaptureV2Fixture } from "../../../test/fixtures/dance-capture-v2.ts";
 import {
   captureFixture,
   consent,
@@ -64,6 +66,7 @@ beforeEach(() => {
 
 afterEach(() => {
   while (disposers.length) disposers.pop()!();
+  window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
 });
 
@@ -161,77 +164,84 @@ describe("Paper parity 2026-12-07: Karaoke Ready (223-0)", () => {
 
 describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", () => {
   test("removes public catalogue disclaimer, adds cover overflow menu with mobile Share, and keeps backed own-profile actions", async () => {
-    const shareSpy = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(globalThis.navigator, "share", {
-      value: shareSpy,
-      configurable: true,
-    });
-    const logoutSpy = vi.fn().mockResolvedValue(undefined);
-    const navSpy = vi.fn();
-    const host = mount(() => {
-      const integration = makeProfileIntegration();
-      return (
-        <CommunityProfilePage
-          integration={integration}
-          communityId={communityId}
-          authorityKey="scope-test"
-          navigate={navSpy}
-          signIn={async () => {}}
-          logout={logoutSpy}
-          canSignIn
-          canSignOut
-          walletAvailable
-        />
+    const originalHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.history.replaceState(null, "", "/?ref=review-marker#/account");
+    try {
+      const shareSpy = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(globalThis.navigator, "share", {
+        value: shareSpy,
+        configurable: true,
+      });
+      const logoutSpy = vi.fn().mockResolvedValue(undefined);
+      const navSpy = vi.fn();
+      const host = mount(() => {
+        const integration = makeProfileIntegration();
+        return (
+          <CommunityProfilePage
+            integration={integration}
+            communityId={communityId}
+            authorityKey="scope-test"
+            navigate={navSpy}
+            signIn={async () => {}}
+            logout={logoutSpy}
+            canSignIn
+            canSignOut
+            walletAvailable
+          />
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(host.querySelector("[data-profile-layout]")).not.toBeNull();
+      });
+
+      expect(host.textContent).not.toContain(
+        "This feed is limited to the current public catalogue.",
       );
-    });
+      // Zero unbacked Edit button.
+      const editButtons = Array.from(host.querySelectorAll("button, a")).filter(
+        (el) => el.textContent?.trim() === "Edit",
+      );
+      expect(editButtons).toHaveLength(0);
 
-    await vi.waitFor(() => {
-      expect(host.querySelector("[data-profile-layout]")).not.toBeNull();
-    });
+      // Existing backed Settings link preserved on own profile.
+      const settingsLinks = Array.from(host.querySelectorAll("a")).filter(
+        (el) => el.textContent?.trim() === "Settings",
+      );
+      expect(settingsLinks.length).toBeGreaterThanOrEqual(1);
 
-    expect(host.textContent).not.toContain(
-      "This feed is limited to the current public catalogue.",
-    );
-    // Zero unbacked Edit button.
-    const editButtons = Array.from(host.querySelectorAll("button, a")).filter(
-      (el) => el.textContent?.trim() === "Edit",
-    );
-    expect(editButtons).toHaveLength(0);
+      // Cover overflow menu exposes mobile sheet trigger with Share, Settings, Sign out.
+      const sheetTrigger = host.querySelector<HTMLButtonElement>(
+        '[data-profile-more="sheet"]',
+      );
+      expect(sheetTrigger).not.toBeNull();
+      sheetTrigger!.click();
 
-    // Existing backed Settings link preserved on own profile.
-    const settingsLinks = Array.from(host.querySelectorAll("a")).filter(
-      (el) => el.textContent?.trim() === "Settings",
-    );
-    expect(settingsLinks.length).toBeGreaterThanOrEqual(1);
-
-    // Cover overflow menu exposes mobile sheet trigger with Share, Settings, Sign out.
-    const sheetTrigger = host.querySelector<HTMLButtonElement>(
-      '[data-profile-more="sheet"]',
-    );
-    expect(sheetTrigger).not.toBeNull();
-    sheetTrigger!.click();
-
-    await vi.waitFor(() => {
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-profile-more-action="share"]'),
+        ).not.toBeNull();
+      });
       expect(
-        document.body.querySelector('[data-profile-more-action="share"]'),
+        document.body.querySelector('[data-profile-more-action="settings"]'),
       ).not.toBeNull();
-    });
-    expect(
-      document.body.querySelector('[data-profile-more-action="settings"]'),
-    ).not.toBeNull();
-    expect(
-      document.body.querySelector('[data-profile-more-action="sign-out"]'),
-    ).not.toBeNull();
+      expect(
+        document.body.querySelector('[data-profile-more-action="sign-out"]'),
+      ).not.toBeNull();
 
-    document.body
-      .querySelector<HTMLButtonElement>('[data-profile-more-action="share"]')!
-      .click();
-    await vi.waitFor(() => {
-      expect(shareSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(shareSpy.mock.calls[0]![0]).toMatchObject({
-      url: expect.stringContaining(`#profile-${authorId}`),
-    });
+      document.body
+        .querySelector<HTMLButtonElement>('[data-profile-more-action="share"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(shareSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(shareSpy.mock.calls[0]![0]).toEqual({
+        title: "harbor.8s28",
+        url: `${window.location.origin}/#profile-${authorId}`,
+      });
+    } finally {
+      window.history.replaceState(null, "", originalHref || "/");
+    }
   });
 
   test("renders Profile unavailable with ErrorState recoverable glyph and working Try again", async () => {
@@ -377,11 +387,16 @@ describe("Paper parity 2026-12-07: Shared status glyphs (ECM-0)", () => {
   });
 });
 
-describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2WW-0)", () => {
-  test("uses Balance, Claim button, test USDm identity (not USDC), and palm-scan sheet over Wallet", async () => {
+describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2XE-0)", () => {
+  test("distinguishes compact Scan palm prompt (2QA-0) from Waiting + Very verifier panel (2RP-0/2XE-0) over Wallet", async () => {
+    window.history.replaceState(null, "", "/wallet");
     const host = mount(() => (
       <LiveRewardWallet
         csrf="csrf-wallet"
+        identity={{
+          address: `0x${"11".repeat(20)}`,
+          displayName: "harbor.8s28",
+        }}
         onExit={() => {}}
         data={createWalletStoryData("verify-claim")}
       />
@@ -402,28 +417,116 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2WW-0)", () => {
     expect(claimBtn).not.toBeUndefined();
     claimBtn!.click();
 
+    // State 1 (2QA-0 / 2WW-0): compact scan prompt only, no Waiting text or 240px QR yet.
     await vi.waitFor(() => {
       expect(
-        document.body.querySelector('[role="dialog"] [data-route-path="/verify/very"]'),
+        document.body.querySelector('[role="dialog"] [data-claim-sheet-state="prompt"]'),
       ).not.toBeNull();
     });
 
     // Wallet hub stays mounted underneath the claim sheet.
     expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
 
-    const dialog = document.body.querySelector<HTMLElement>(
+    const promptDialog = document.body.querySelector<HTMLElement>(
       '[role="dialog"]',
     )!;
-    expect(dialog.textContent).toContain("Claim 5.00 test USDm");
-    expect(dialog.textContent).not.toContain("USDC");
-    expect(dialog.textContent).toContain(
+    expect(promptDialog.textContent).toContain("Claim 5.00 test USDm");
+    expect(promptDialog.textContent).not.toContain("USDC");
+    expect(promptDialog.textContent).toContain(
       "You need a palm scan before you can claim. It takes about a minute.",
     );
-    const scanLink = dialog.querySelector<HTMLAnchorElement>(
+    expect(promptDialog.textContent).not.toContain("Waiting for Very");
+    expect(
+      promptDialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
+    ).toBeNull();
+
+    const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Scan palm",
+    );
+    expect(scanBtn).not.toBeUndefined();
+    scanBtn!.click();
+
+    // State 2 (2RP-0 + 2XE-0): separate Waiting state with identified Very verifier panel and QR fallback.
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector(
+          '[role="dialog"] [data-route-path="/verify/very"][data-claim-sheet-state="waiting"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    const waitingDialog = document.body.querySelector<HTMLElement>(
+      '[role="dialog"]',
+    )!;
+    expect(waitingDialog.textContent).toContain("Claim 5.00 test USDm");
+    expect(waitingDialog.textContent).toContain(
+      "Waiting for Very. Come back here when you're done.",
+    );
+    expect(waitingDialog.textContent).toContain(
+      "You'll return to harbor.8s28 and this win.",
+    );
+    const panel = waitingDialog.querySelector("[data-very-verifier-panel]");
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent).toContain("Scan with the Very app");
+    expect(
+      panel!.querySelector('img[alt="Scan with Very to verify this claim"]'),
+    ).not.toBeNull();
+    const openLink = panel!.querySelector<HTMLAnchorElement>(
       'a[href^="https://verify.example/palm"]',
     );
-    expect(scanLink?.textContent?.trim()).toBe("Scan palm");
-    expect(dialog.querySelector('img[alt="Scan with Very to verify this claim"]')).not.toBeNull();
+    expect(openLink?.textContent?.trim()).toBe("Open Very");
+  });
+
+  test("cancelling Scan palm prompt after an intent error clears prompt, verifying state, and stale notice", async () => {
+    window.history.replaceState(null, "", "/wallet");
+    const baseData = createWalletStoryData("verify-claim");
+    const host = mount(() => (
+      <LiveRewardWallet
+        csrf="csrf-wallet-err"
+        onExit={() => {}}
+        data={{
+          ...baseData,
+          intent: async () => {
+            throw Error("Verifier unreachable");
+          },
+        }}
+      />
+    ));
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+    });
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    );
+    claimBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[role="dialog"] [data-claim-sheet-state="prompt"]'),
+      ).not.toBeNull();
+    });
+
+    const promptDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const scanBtn = Array.from(promptDialog.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Scan palm",
+    );
+    scanBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(promptDialog.textContent).toContain("Verifier unreachable");
+    });
+
+    const cancelBtn = Array.from(promptDialog.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Cancel",
+    );
+    cancelBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(host.textContent).not.toContain("Verifier unreachable");
   });
 
   test("WalletSponsoredSendSheet uses community-neutral copy while keeping test USDm identity", async () => {
@@ -557,17 +660,17 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
     expect(pill.querySelector(".text-success")).not.toBeNull();
   });
 
-  test("DanceReviewPage Submitted uses primary Done CTA and DanceResultPage renders state-specific glyph", async () => {
+  test("DanceReviewPage displays sent date without songLabel, supports private-v2 default-on toggle, and resolves songLabel from scoped catalogue", async () => {
     const f = simulatedSource();
     Object.assign(f.c, captureFixture(Date.now()));
     f.setStatus(mediaFixture(f.c));
     const pendingReview = reviewFixture(f.c);
     f.setReview(pendingReview);
 
-    const reviewHost = mount(() => (
+    // Direct/reopen without songLabel still renders the known trusted sent date independently.
+    const noLabelHost = mount(() => (
       <DanceReviewPage
         source={f.ports}
-        songLabel="Harbor Lights"
         reviewId={pendingReview.reviewId}
         onBack={() => {}}
         onAccessLost={() => {}}
@@ -575,14 +678,179 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
     ));
 
     await vi.waitFor(() => {
-      expect(reviewHost.querySelector('[data-dance-review="ready"]')).not.toBeNull();
+      expect(noLabelHost.querySelector('[data-dance-review="ready"]')).not.toBeNull();
     });
-    const doneBtn = reviewHost.querySelector<HTMLButtonElement>(
+    const noLabelMeta = noLabelHost.querySelector("[data-dance-submitted-meta]");
+    expect(noLabelMeta?.textContent).toMatch(/^Sent\s+\S+/);
+    expect(noLabelMeta?.querySelector("time[datetime]")).not.toBeNull();
+    expect(noLabelHost.textContent).not.toContain("If your dance passes, you get");
+    const doneBtn = noLabelHost.querySelector<HTMLButtonElement>(
       "[data-dance-submitted-done]",
     );
     expect(doneBtn?.textContent?.trim()).toBe("Done");
 
-    // DanceResultPage with Passed canonical verdict renders done status glyph.
+    // Private-v2 awaiting_review capture with songLabel preserves default-on visibility switch and omits unbacked rewards.
+    const v2 = danceCaptureV2Fixture();
+    const v2Capture = {
+      ...v2.privateCapture,
+      consent: {
+        accepted: true as const,
+        version: "private-fixture/2",
+        termsHash: v2.privateCapture.termsHash,
+        publicityPolicyHash: v2.pin.publicityPolicyHash,
+        receiptId: "cap-cmd-v2",
+        accountId: v2.privateCapture.learner.accountId,
+        captureId: v2.privateCapture.captureId,
+        captureHash: v2.privateCapture.captureHash,
+        acceptedAtMs: v2.privateCapture.reservedAtMs + 1,
+      },
+    };
+    const sealedAtMs = v2Capture.reservedAtMs + 5_000;
+    const v2PendingReview = {
+      version: "pirate.dance/1" as const,
+      reviewId: v2Capture.captureId,
+      revision: 1,
+      capture: v2Capture,
+      media: {
+        communityId: v2Capture.communityId,
+        accountId: v2Capture.learner.accountId,
+        songKey: v2Capture.songKey,
+        songRevision: v2Capture.songRevision,
+        audioSha256: v2Capture.audioSha256,
+        mediaPolicyVersion: v2Capture.mediaPolicyVersion,
+        recordingSha256: `0x${"ab".repeat(32)}`,
+        startSample: v2Capture.startSample,
+        durationSamples: v2Capture.durationSamples,
+      },
+      receipt: {
+        submissionId: v2Capture.captureId,
+        communityId: v2Capture.communityId,
+        accountId: v2Capture.learner.accountId,
+        mediaId: "11111111-1111-4111-8111-111111111111",
+        bindingCommitment: `0x${"ef".repeat(32)}`,
+        sealedAtMs,
+        trustedSubmittedAtMs: sealedAtMs + 10_000,
+        reviewDeadlineMs: sealedAtMs + 604_800_000,
+        mediaRevision: 1,
+        showPubliclyIfPassed: true,
+      },
+      state: "awaiting_review" as const,
+      localDenied: false,
+      decision: null,
+      canonical: null,
+      publicationChoice: {
+        showPubliclyIfPassed: true,
+        revision: 1,
+        closed: false,
+        releaseState: "pending" as const,
+        releasedMediaId: null,
+        reason: null,
+      },
+    };
+    // Scoped producer reviewSource resolves songLabel from /api/dance/catalogue when available,
+    // and mounts DanceReviewPage with private-v2 default-on visibility switch and no unbacked rewards.
+    const producer = createProductionDanceProducer({
+      session: {
+        current: () => ({
+          communityId: v2Capture.communityId,
+          generation: "gen-v2",
+          csrf: "csrf-v2",
+          authorId,
+        }),
+        subscribe: () => () => {},
+      },
+      maximumBytes: 50_000_000,
+      profile: "private-v2",
+      fetcher: (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "https://community.example");
+        if (url.pathname === "/api/profile/owner") {
+          return Response.json({
+            schema: "pirate.community-profile-owner/1",
+            communityId: v2Capture.communityId,
+            accountId: v2Capture.learner.accountId,
+            profile: {
+              schema: "pirate.community-profile/1",
+              communityId: v2Capture.communityId,
+              authorId,
+              revision: 1,
+              displayName: "harbor.8s28",
+              bio: "",
+              avatarRef: null,
+              coverRef: null,
+            },
+            capabilities: { metadata: true, publicMedia: false, handles: false },
+          });
+        }
+        if (url.pathname === `/api/dance/reviews/${encodeURIComponent(v2PendingReview.reviewId)}`) {
+          return Response.json(v2PendingReview);
+        }
+        if (url.pathname === "/api/dance/catalogue") {
+          return Response.json({
+            version: "pirate.dance-catalogue/1",
+            communityId: v2Capture.communityId,
+            accountId: v2Capture.learner.accountId,
+            owner: false,
+            cursor: null,
+            consent: {
+              version: "private-fixture/2",
+              termsHash: v2Capture.termsHash,
+              publicityPolicyHash: v2.pin.publicityPolicyHash,
+              text: "Perform the selected dance.",
+              admission: "admitted",
+            },
+            choices: [
+              {
+                communityId: v2Capture.communityId,
+                songKey: v2Capture.songKey,
+                songRevision: v2Capture.songRevision,
+                audioSha256: v2Capture.audioSha256,
+                reference: v2Capture.reference
+                  ? { id: v2Capture.reference.id, revision: v2Capture.reference.revision }
+                  : null,
+                offerId: v2Capture.offer?.offerId ?? null,
+                title: "Harbor Lights",
+                durationMs: v2Capture.durationSamples / 48,
+                playback: "ready",
+                recordingAllowed: true,
+              },
+            ],
+          });
+        }
+        return Response.json({ error: "unexpected" }, { status: 404 });
+      }) as typeof fetch,
+    });
+    try {
+      const resolved = await producer.reviewSource(
+        v2PendingReview.reviewId,
+        new AbortController().signal,
+      );
+      expect(resolved.songLabel).toBe("Harbor Lights");
+      const v2Host = mount(() => (
+        <DanceReviewPage
+          source={{ ...resolved.source, journal: f.ports.journal }}
+          songLabel={resolved.songLabel}
+          reviewId={v2PendingReview.reviewId}
+          onBack={() => {}}
+          onAccessLost={() => {}}
+        />
+      ));
+      await vi.waitFor(() => {
+        expect(v2Host.querySelector('[data-dance-review="ready"]')).not.toBeNull();
+      });
+      expect(v2Host.querySelector("[data-dance-submitted-meta]")?.textContent).toContain(
+        "Harbor Lights · sent ",
+      );
+      const pendingSwitch = v2Host.querySelector<HTMLButtonElement>(
+        "[data-dance-pending-video-switch]",
+      );
+      expect(pendingSwitch?.getAttribute("aria-checked")).toBe("true");
+      expect(v2Host.textContent).not.toContain("If your dance passes, you get");
+      resolved.source.dispose?.();
+    } finally {
+      producer.dispose();
+    }
+
+    // DanceResultPage with Passed canonical verdict renders done status glyph and songLabel.
     const passedReview = {
       ...pendingReview,
       state: "passed" as const,
@@ -614,6 +882,7 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
     const resultHost = mount(() => (
       <DanceResultPage
         source={f.ports}
+        songLabel="Harbor Lights"
         reviewId={pendingReview.reviewId}
         onBack={() => {}}
         onManage={() => {}}
@@ -627,5 +896,6 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
     });
     expect(resultHost.querySelector('[data-status-glyph="done"]')).not.toBeNull();
     expect(resultHost.textContent).toContain("Passed");
+    expect(resultHost.textContent).toContain("Harbor Lights · Submitted");
   });
 });

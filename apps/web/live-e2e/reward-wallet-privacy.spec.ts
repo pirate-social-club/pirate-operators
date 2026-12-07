@@ -243,6 +243,9 @@ for (const status of [401, 403]) {
     await page
       .getByRole("button", { name: "Claim", exact: true })
       .click();
+    await page
+      .getByRole("button", { name: "Scan palm", exact: true })
+      .click();
     await expect(
       page.getByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();

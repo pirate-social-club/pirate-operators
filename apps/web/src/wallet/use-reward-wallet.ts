@@ -30,6 +30,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [busy, setBusy] = createSignal(false),
     [notice, setNotice] = createSignal("Loading wallet…"),
     [intent, setIntent] = createSignal<VerificationIntent | null>(null),
+    [promptCreditId, setPromptCreditId] = createSignal<string | null>(null),
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
@@ -69,6 +70,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     // Keep original server intents/receipts; remove automatic URL resume on reauthentication.
     history.replaceState(null, "", "/wallet");
     setIntent(null);
+    setPromptCreditId(null);
     setVerifyingCreditId(null);
     setQr("");
     setFailedPolls(0);
@@ -131,6 +133,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setBusy(false);
       history.replaceState(null, "", "/wallet");
       setIntent(null);
+      setPromptCreditId(null);
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
@@ -280,6 +283,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
         const next = existing ? await data.poll(existing) : await data.intent();
         if (!currentVerification(serial)) return;
+        setPromptCreditId(null);
         setIntent(next);
         const returnTo = `/wallet?claim=${encodeURIComponent(creditId)}`;
         history.replaceState(
@@ -366,7 +370,26 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       authorityLost() || props.csrf !== capturedSession || !capturedSession,
     notice,
     intent: () => (active() ? intent() : null),
+    promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
+    openClaimPrompt(creditId: string) {
+      if (!active()) return;
+      setNotice("");
+      setPromptCreditId(creditId);
+    },
+    dismissClaimPrompt() {
+      if (!active()) return;
+      if (verifyingCreditId()) {
+        invalidateVerification();
+        ++busySerial;
+        setBusy(false);
+        setVerifyingCreditId(null);
+        setQr("");
+        setFailedPolls(0);
+      }
+      setPromptCreditId(null);
+      setNotice("");
+    },
     qr: () => (active() ? qr() : ""),
     failedPolls,
     summary: () => (active() ? summary() : null),
@@ -425,6 +448,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setBusy(false);
       history.replaceState(null, "", "/wallet");
       setIntent(null);
+      setPromptCreditId(null);
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);

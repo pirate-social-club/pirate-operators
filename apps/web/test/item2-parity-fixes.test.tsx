@@ -89,7 +89,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(group!.className).toContain("mx-auto");
   });
 
-  test("styles the Scan palm CTA as a primary button link inside the claim sheet", () => {
+  test("styles the Open Very CTA as a primary button link inside the waiting verifier panel", () => {
     mount(() => (
       <VeryClaimPresentation
         intent={{
@@ -109,10 +109,11 @@ describe("Item 2 Paper and copy parity fixes", () => {
     ));
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog!.querySelector('section[data-route-path="/verify/very"]')).not.toBeNull();
+    expect(dialog!.querySelector('section[data-route-path="/verify/very"][data-claim-sheet-state="waiting"]')).not.toBeNull();
+    expect(dialog!.querySelector("[data-very-verifier-panel]")).not.toBeNull();
     const link = dialog!.querySelector('a[href^="https://verify.example"]');
     expect(link).not.toBeNull();
-    expect(link!.textContent).toBe("Scan palm");
+    expect(link!.textContent).toBe("Open Very");
     expect(link!.className).toContain("bg-primary");
     expect(dialog!.querySelector("main")).toBeNull();
   });

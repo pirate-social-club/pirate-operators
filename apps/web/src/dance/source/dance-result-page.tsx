@@ -49,6 +49,7 @@ function danceResultGlyphKind(result: DanceResult): StatusGlyphKind | "clock" {
 
 export function DanceResultPage(props: {
   readonly source: DanceSourcePorts;
+  readonly songLabel?: string;
   readonly reviewId: string;
   readonly onBack: () => void;
   readonly onManage: () => void;
@@ -236,6 +237,9 @@ export function DanceResultPage(props: {
                   {(r) => (
                     <div class="flex flex-col items-center gap-1">
                       <p class="text-sm text-muted-foreground">
+                        <Show when={props.songLabel}>
+                          {(label) => <>{label()} · </>}
+                        </Show>
                         Submitted{" "}
                         <time
                           datetime={new Date(

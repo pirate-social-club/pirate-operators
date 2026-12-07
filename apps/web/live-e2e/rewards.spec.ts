@@ -324,6 +324,15 @@ test("claim survives reload, credits stay separate from balance, and the learner
     .getByRole("button", { name: "Claim", exact: true })
     .click();
   await expect(
+    page.locator('[data-claim-sheet-state="prompt"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Scan palm", exact: true })
+    .click();
+  await expect(
     page.getByAltText("Scan with Very to verify this claim"),
   ).toBeVisible();
   expect(f.intents()).toBe(1);

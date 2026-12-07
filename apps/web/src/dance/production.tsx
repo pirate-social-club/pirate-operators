@@ -125,7 +125,25 @@ export function createProductionDanceProducer(input: {
         publicityPolicyHash: receipt.publicityPolicyHash, text: "", admission: "review_pending" },
         () => owner.account.current() ? { ...scope, ...owner.account.current()! } : null);
       const held = async (): Promise<never> => { throw Error("dance_fresh_capture_requires_catalogue"); };
-      return { review, source: { ...provided, client: { ...provided.client,
+      let songLabel: string | undefined;
+      try {
+        const page = await api.catalogue.options(
+          { communityId: scope.communityId, accountId: scope.accountId, songKey: scope.songKey },
+          signal,
+        );
+        const matched =
+          page.choices.find(
+            (choice) =>
+              choice.songKey === scope.songKey &&
+              choice.songRevision === scope.songRevision &&
+              (choice.reference?.id ?? null) === (scope.reference?.id ?? null),
+          ) ?? page.choices.find((choice) => choice.songKey === scope.songKey);
+        if (matched?.title.trim()) songLabel = matched.title.trim();
+      } catch (error) {
+        if (signal.aborted || privateAccessLost(error)) throw error;
+        // Catalogue metadata is optional for displaying an already-authenticated review.
+      }
+      return { review, songLabel, source: { ...provided, client: { ...provided.client,
         capture: held, prepareCapture: held } } };
     },
     dispose() { if (disposed) return; disposed = true; unsubscribe();
@@ -357,7 +375,7 @@ export function DanceProductionPage(props: {
   onAccessLost(): void;
 }) {
   const route = props.route;
-  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview }>();
+  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview; songLabel?: string }>();
   const [songKey, setSongKey] = createSignal(route.kind === "song" ? route.songKey : "");
   const [status, setStatus] = createSignal(route.kind === "post" ? "Loading dance…" : "Loading your recording…");
   const [denied, setDenied] = createSignal(false);
@@ -459,9 +477,9 @@ export function DanceProductionPage(props: {
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
   }
   return <Show when={loaded()} fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>} keyed>
-    {value => route.kind === "result" ? <DanceResultPage source={value.source} reviewId={route.reviewId}
+    {value => route.kind === "result" ? <DanceResultPage source={value.source} songLabel={value.songLabel} reviewId={route.reviewId}
       onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
-      <DanceReviewPage source={value.source} reviewId={route.reviewId} onBack={props.onBack}
+      <DanceReviewPage source={value.source} songLabel={value.songLabel} reviewId={route.reviewId} onBack={props.onBack}
         onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} />}
   </Show>;
 }
