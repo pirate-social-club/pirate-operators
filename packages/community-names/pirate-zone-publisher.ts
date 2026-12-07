@@ -1,32 +1,34 @@
 // Standalone PowerDNS Authoritative 5.1 signed `.pirate` zone publisher.
-// Projects active V4 claimed names alongside static apex/glue records and
-// separately delegated subzones while preserving DNSSEC keys (never rotating
-// keys underneath a published DS) and preventing registry claims from
-// colliding with or shadowing separate delegations.
+// Projects active V4 claimed names from ONE pinned safe block alongside static
+// apex/glue records and separately delegated subzones, preserves DNSSEC keys
+// (never rotating keys underneath a published DS), enforces ownership- and
+// coverage-aware deletion (preserving unlisted delegations and uncovered labels),
+// and cryptographically verifies served DNSKEY/SOA/payload RRSIGs.
+import type { Hex } from "viem";
 import {
   computeDsFromDnskey,
   formatDsString,
   parseDnskeyString,
   parseDsString,
   sameDs,
+  verifyRrsetRrsig,
   type AuthoritativeZoneHealth,
   type DnskeyRecord,
   type DsRecord,
 } from "./hns-ds-lifecycle.ts";
-import { DNS_TYPE_CODES, queryDnsUdp, type ParsedRrsig } from "./hns-regtest-dns.ts";
-import { resolveSharedNameV4, type V4NamespaceProofPort } from "./v4-claims.ts";
+import { DNS_TYPE_CODES, queryDnsUdp, type ParsedRrsig, type QueryDnsType } from "./hns-regtest-dns.ts";
+import { resolveSharedNamesV4, type V4NamespaceProofPort } from "./v4-claims.ts";
 import { isCanonicalSharedLabel, type DnsType } from "./v4-codec.ts";
-import type { SharedV4SourceOptions } from "./v4-source.ts";
+import type { PinnedBlock, SharedV4SourceOptions } from "./v4-source.ts";
 
 export interface ZoneRrset {
-  name: string; // FQDN with trailing dot
-  type: string; // A, AAAA, TXT, CNAME, NS, DS, TLSA
+  name: string;
+  type: string;
   ttl: number;
-  records: string[]; // PowerDNS record content strings
+  records: string[];
 }
 
 export interface DelegatedSubzoneSpec {
-  /** Subdomain label or FQDN under the managed zone (e.g. "partner" or "partner.pirate."). */
   name: string;
   nameservers: string[];
   glue?: Array<{ name: string; type: "A" | "AAAA"; address: string }>;
@@ -35,11 +37,14 @@ export interface DelegatedSubzoneSpec {
 }
 
 export interface StaticZonePolicy {
-  zone: string; // e.g. "pirate."
+  zone: string;
   nameservers: string[];
   glue: Array<{ name: string; type: "A" | "AAAA"; address: string }>;
   extraStaticRrsets?: ZoneRrset[];
   delegations: DelegatedSubzoneSpec[];
+  /** Delegations explicitly scheduled for retirement; any other existing subzone delegation
+   * found in PowerDNS is preserved untouched rather than silently deleted. */
+  retireDelegations?: string[];
   reservedLabels?: string[];
   nsec3Param?: string;
 }
@@ -52,10 +57,28 @@ export interface RegistryClaimedRecordInput {
   recordVersion?: string;
 }
 
+export interface ZoneProjectionSnapshot {
+  tld: string;
+  coverage: "complete" | "partial";
+  blockNumber: string;
+  blockHash: Hex;
+  blockTimestamp: string;
+  coveredLabels: string[];
+  records: RegistryClaimedRecordInput[];
+}
+
+export interface PublishZoneOptions {
+  /** "managed-only" (default) only deletes stale RRsets for coveredLabels and never deletes
+   * uncovered labels, unrelated static hosts, or unlisted delegations.
+   * "authoritative-full-zone" requires coverage === "complete" and still protects unlisted
+   * subzone delegations unless explicitly named in policy.retireDelegations. */
+  deletionPolicy?: "managed-only" | "authoritative-full-zone";
+}
+
 export interface PowerDnsConfig {
-  apiBaseUrl: string; // e.g. http://127.0.0.1:8081
+  apiBaseUrl: string;
   apiKey: string;
-  serverId?: string; // defaults to "localhost"
+  serverId?: string;
 }
 
 export interface PowerDnsCryptokey {
@@ -82,11 +105,16 @@ export interface ZonePublishReceipt {
   zone: string;
   action: "created" | "patched" | "unchanged";
   serial: number;
+  coverage: "complete" | "partial";
+  projectionBlockNumber?: string;
+  projectionBlockHash?: Hex;
   activeKeyTags: number[];
   dsRecords: DsRecord[];
   dnskeys: DnskeyRecord[];
   publishedClaimedLabels: string[];
   preservedDelegations: string[];
+  preservedUnlistedDelegations: string[];
+  preservedUncoveredOwners: string[];
   collisionRejections: Array<{ label: string; reason: string }>;
   changedRrsetCount: number;
 }
@@ -117,6 +145,7 @@ function isSameOrDescendant(candidateFqdn: string, ancestorFqdn: string): boolea
 export function buildSignedZonePlan(
   policy: StaticZonePolicy,
   claimedRecords: readonly RegistryClaimedRecordInput[],
+  extraProtectedDelegations: readonly string[] = [],
 ): ZonePlanResult {
   const zone = normalizeFqdn(policy.zone);
   const byKey = new Map<string, ZoneRrset>();
@@ -129,7 +158,6 @@ export function buildSignedZonePlan(
     byKey.set(key, { name, type, ttl: rrset.ttl, records: sortedRecords });
   };
 
-  // 1. Static infrastructure glue and extra static records
   const protectedOwners = new Set<string>([zone]);
   for (const ns of policy.nameservers) protectedOwners.add(normalizeFqdn(ns));
   for (const glue of policy.glue) {
@@ -145,7 +173,6 @@ export function buildSignedZonePlan(
     protectedOwners.add(normalizeFqdn(reserved.includes(".") ? reserved : `${reserved}.${zone}`));
   }
 
-  // 2. Separately delegated subzones (strictly preserved; never overwritten by registry claims)
   const delegatedSubzones: string[] = [];
   for (const del of policy.delegations) {
     const subzone = normalizeFqdn(del.name.includes(".") ? del.name : `${del.name}.${zone}`);
@@ -166,8 +193,10 @@ export function buildSignedZonePlan(
       addRrset({ name: subzone, type: "DS", ttl, records: del.ds.map(formatDsString) });
     }
   }
+  const allProtectedSubzones = Array.from(
+    new Set([...delegatedSubzones, ...extraProtectedDelegations.map(normalizeFqdn)]),
+  );
 
-  // 3. Registry-claimed V4 names (fail-closed on collisions and CNAME exclusivity)
   const publishedClaimedLabels: string[] = [];
   const collisionRejections: Array<{ label: string; reason: string }> = [];
   const seenLabels = new Set<string>();
@@ -188,7 +217,7 @@ export function buildSignedZonePlan(
       collisionRejections.push({ label, reason: "collides_with_reserved_or_static_host" });
       continue;
     }
-    if (delegatedSubzones.some((sub) => isSameOrDescendant(owner, sub))) {
+    if (allProtectedSubzones.some((sub) => isSameOrDescendant(owner, sub))) {
       collisionRejections.push({ label, reason: "collides_with_separately_delegated_subzone" });
       continue;
     }
@@ -225,35 +254,41 @@ export function buildSignedZonePlan(
   };
 }
 
-/** Read active claimed V4 names from the chain at one verified safe block. */
+/** Read V4 claims at ONE single canonical safe block (complete on-chain enumeration by default). */
 export async function projectV4ClaimsForZone(options: {
   sourceOptions: SharedV4SourceOptions;
   tld: string;
-  labels: readonly string[];
+  labels?: readonly string[];
+  enumerateFromChain?: boolean;
   proofs: V4NamespaceProofPort;
-}): Promise<RegistryClaimedRecordInput[]> {
-  const results: RegistryClaimedRecordInput[] = [];
-  for (const label of options.labels) {
-    try {
-      const resolved = await resolveSharedNameV4(
-        options.sourceOptions,
-        { name: `${label}.${options.tld}`, dnsTypes: ["A", "AAAA", "TXT", "CNAME"] },
-        options.proofs,
-      );
-      results.push({
-        label,
-        dns: resolved.records.dns,
-        holder: resolved.token.holder,
-        tokenId: resolved.token.tokenId.toString(),
-        recordVersion: resolved.token.recordVersion.toString(),
-      });
-    } catch (error) {
-      // Inactive/expired/unregistered labels are omitted from the published zone.
-      if (error instanceof Error && error.message.startsWith("not_active:")) continue;
-      throw error;
-    }
-  }
-  return results;
+  onAfterOpen?: (block: PinnedBlock) => Promise<void>;
+}): Promise<ZoneProjectionSnapshot> {
+  const resolved = await resolveSharedNamesV4(
+    options.sourceOptions,
+    {
+      tld: options.tld,
+      labels: options.labels,
+      enumerateFromChain: options.enumerateFromChain ?? options.labels === undefined,
+      dnsTypes: ["A", "AAAA", "TXT", "CNAME"],
+      onAfterOpen: options.onAfterOpen,
+    },
+    options.proofs,
+  );
+  return {
+    tld: resolved.tld,
+    coverage: resolved.coverage,
+    blockNumber: resolved.block.number.toString(),
+    blockHash: resolved.block.hash,
+    blockTimestamp: resolved.block.timestamp.toString(),
+    coveredLabels: resolved.coveredLabels,
+    records: resolved.activeEntries.map((entry) => ({
+      label: entry.label,
+      dns: entry.records.dns,
+      holder: entry.token.holder,
+      tokenId: entry.token.tokenId.toString(),
+      recordVersion: entry.token.recordVersion.toString(),
+    })),
+  };
 }
 
 const PDNS_PROTECTED_TYPES = new Set(["SOA", "DNSKEY", "NSEC3PARAM"]);
@@ -360,7 +395,6 @@ function extractVerifiedActiveKeys(zone: string, keys: readonly PowerDnsCryptoke
     const computedSha256 = computeDsFromDnskey(zone, parsedKey, 2);
     const computedSha384 = computeDsFromDnskey(zone, parsedKey, 4);
     activeKeyTags.push(computedSha256.keyTag);
-    // Cross-check PowerDNS reported DS against our independent RFC 4034 computation.
     const pdnsDs = (key.ds ?? []).map(parseDsString);
     if (pdnsDs.length > 0 && !pdnsDs.some((d) => sameDs(d, computedSha256))) {
       throw new Error(`PowerDNS DS mismatch against independently recomputed SHA-256 DS for ${zone}`);
@@ -370,14 +404,59 @@ function extractVerifiedActiveKeys(zone: string, keys: readonly PowerDnsCryptoke
   return { dnskeys, dsRecords, activeKeyTags: activeKeyTags.sort((a, b) => a - b) };
 }
 
-/** Publish or incrementally update a DNSSEC-signed zone without ever rotating keys. */
+function isZoneProjectionSnapshot(input: ZoneProjectionSnapshot | readonly RegistryClaimedRecordInput[]): input is ZoneProjectionSnapshot {
+  return !Array.isArray(input) && typeof input === "object" && input !== null && "coverage" in input && "records" in input;
+}
+
+/** Publish or incrementally update a DNSSEC-signed zone without rotating keys or deleting
+ * unlisted subzone delegations or uncovered owners. */
 export async function publishSignedZone(
   pdns: PowerDnsClient,
   policy: StaticZonePolicy,
-  claimedRecords: readonly RegistryClaimedRecordInput[],
+  input: ZoneProjectionSnapshot | readonly RegistryClaimedRecordInput[],
+  options: PublishZoneOptions = {},
 ): Promise<ZonePublishReceipt> {
-  const plan = buildSignedZonePlan(policy, claimedRecords);
-  const existing = await pdns.getZone(plan.zone);
+  const zone = normalizeFqdn(policy.zone);
+  const deletionPolicy = options.deletionPolicy ?? "managed-only";
+  const snapshot: ZoneProjectionSnapshot = isZoneProjectionSnapshot(input)
+    ? input
+    : {
+        tld: zone.slice(0, -1),
+        coverage: "partial",
+        blockNumber: "0",
+        blockHash: `0x${"0".repeat(64)}`,
+        blockTimestamp: "0",
+        coveredLabels: input.map((r) => r.label.toLowerCase()),
+        records: [...input],
+      };
+
+  if (deletionPolicy === "authoritative-full-zone" && snapshot.coverage !== "complete") {
+    throw new Error("incomplete_projection_refused: authoritative-full-zone requires complete single-block coverage");
+  }
+
+  const existing = await pdns.getZone(zone);
+  const retireDelegations = new Set(
+    (policy.retireDelegations ?? []).map((d) => normalizeFqdn(d.includes(".") ? d : `${d}.${zone}`)),
+  );
+  const listedDelegations = new Set(
+    policy.delegations.map((d) => normalizeFqdn(d.name.includes(".") ? d.name : `${d.name}.${zone}`)),
+  );
+
+  // Discover existing unlisted subzone delegations in PowerDNS so they are NEVER silently deleted or shadowed.
+  const unlistedDelegations = new Set<string>();
+  if (existing.data) {
+    for (const rr of existing.data.rrsets ?? []) {
+      const owner = normalizeFqdn(rr.name);
+      if (rr.type.toUpperCase() === "NS" && owner !== zone && owner.endsWith(`.${zone}`)) {
+        if (!listedDelegations.has(owner) && !retireDelegations.has(owner)) {
+          unlistedDelegations.add(owner);
+        }
+      }
+    }
+  }
+  const preservedUnlistedDelegations = Array.from(unlistedDelegations).sort();
+
+  const plan = buildSignedZonePlan(policy, snapshot.records, preservedUnlistedDelegations);
 
   if (existing.status === 404 || !existing.data) {
     await pdns.createSignedZone(plan, policy.nameservers, policy.nsec3Param ?? "1 0 0 -");
@@ -388,15 +467,18 @@ export async function publishSignedZone(
       zone: plan.zone,
       action: "created",
       serial: created.data.serial,
+      coverage: snapshot.coverage,
+      ...(snapshot.blockNumber !== "0" ? { projectionBlockNumber: snapshot.blockNumber, projectionBlockHash: snapshot.blockHash } : {}),
       ...keys,
       publishedClaimedLabels: plan.publishedClaimedLabels,
       preservedDelegations: plan.preservedDelegations,
+      preservedUnlistedDelegations: [],
+      preservedUncoveredOwners: [],
       collisionRejections: plan.collisionRejections,
       changedRrsetCount: plan.rrsets.length,
     };
   }
 
-  // Invariant 1 (hns-ds-delegation-lifecycle.md): never silently mint keys or rebuild an unsigned/broken zone.
   if (!existing.data.dnssec) {
     throw new Error(`unsigned_existing_zone_refused: existing zone ${plan.zone} does not have DNSSEC enabled`);
   }
@@ -410,10 +492,13 @@ export async function publishSignedZone(
     const name = normalizeFqdn(rr.name);
     const type = rr.type.toUpperCase();
     if (PDNS_PROTECTED_TYPES.has(type)) continue;
-    if (name === plan.zone && type === "NS") continue; // apex NS preserved
+    if (name === plan.zone && type === "NS") continue;
     const records = rr.records.filter((r) => !r.disabled).map((r) => r.content).sort();
     currentByKey.set(`${name}|${type}`, { name, type, ttl: rr.ttl, records });
   }
+
+  const coveredOwners = new Set(snapshot.coveredLabels.map((label) => normalizeFqdn(`${label}.${zone}`)));
+  const preservedUncoveredOwners = new Set<string>();
 
   const patchRrsets: Array<{
     name: string;
@@ -440,14 +525,28 @@ export async function publishSignedZone(
       });
     }
   }
+
   for (const [key, current] of currentByKey) {
-    if (!desiredByKey.has(key)) {
-      patchRrsets.push({
-        name: current.name,
-        type: current.type,
-        changetype: "DELETE",
-        records: [],
-      });
+    if (desiredByKey.has(key)) continue;
+    // Always preserve unlisted delegations (NS, DS, and in-bailiwick glue) unless explicitly retired!
+    if (preservedUnlistedDelegations.some((sub) => isSameOrDescendant(current.name, sub))) {
+      continue;
+    }
+    const explicitlyRetiredDelegation = Array.from(retireDelegations).some((sub) => isSameOrDescendant(current.name, sub));
+    if (explicitlyRetiredDelegation) {
+      patchRrsets.push({ name: current.name, type: current.type, changetype: "DELETE", records: [] });
+      continue;
+    }
+    if (deletionPolicy === "managed-only") {
+      // Only delete stale RRsets for labels explicitly covered by this projection snapshot.
+      if (coveredOwners.has(current.name)) {
+        patchRrsets.push({ name: current.name, type: current.type, changetype: "DELETE", records: [] });
+      } else {
+        preservedUncoveredOwners.add(current.name);
+      }
+    } else {
+      // authoritative-full-zone (already verified coverage === "complete"): delete non-delegation orphans.
+      patchRrsets.push({ name: current.name, type: current.type, changetype: "DELETE", records: [] });
     }
   }
 
@@ -456,7 +555,6 @@ export async function publishSignedZone(
     await pdns.rectifyZone(plan.zone);
   }
 
-  // Verify keys were NOT rotated during update.
   const afterKeys = extractVerifiedActiveKeys(plan.zone, await pdns.getCryptokeys(plan.zone));
   const beforeDs = beforeKeys.dsRecords.map(formatDsString).sort();
   const afterDs = afterKeys.dsRecords.map(formatDsString).sort();
@@ -468,53 +566,141 @@ export async function publishSignedZone(
     zone: plan.zone,
     action: patchRrsets.length > 0 ? "patched" : "unchanged",
     serial: updated.data?.serial ?? existing.data.serial,
+    coverage: snapshot.coverage,
+    ...(snapshot.blockNumber !== "0" ? { projectionBlockNumber: snapshot.blockNumber, projectionBlockHash: snapshot.blockHash } : {}),
     ...afterKeys,
     publishedClaimedLabels: plan.publishedClaimedLabels,
     preservedDelegations: plan.preservedDelegations,
+    preservedUnlistedDelegations,
+    preservedUncoveredOwners: Array.from(preservedUncoveredOwners).sort(),
     collisionRejections: plan.collisionRejections,
     changedRrsetCount: patchRrsets.length,
   };
 }
 
-/** Verify authoritative DNSSEC health directly against a serving nameserver (conditions 2-5). */
+/** Cryptographically verify authoritative DNSSEC health directly against a serving nameserver.
+ * Validates DNSKEY self-signature, SOA signature, and optional required payload RRset signatures
+ * using RFC 4034/4035 canonical wire construction and node:crypto verification (no time-window-only shortcuts). */
 export async function probeAuthoritativeZoneHealth(options: {
   host: string;
   port: number;
   zone: string;
+  requiredPayloads?: Array<{ name: string; type: QueryDnsType }>;
   nowSeconds?: number;
   minRrsigMarginSeconds?: number;
 }): Promise<AuthoritativeZoneHealth> {
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   const margin = options.minRrsigMarginSeconds ?? 3600;
   const zone = normalizeFqdn(options.zone);
+
   const [dnskeyRes, soaRes] = await Promise.all([
     queryDnsUdp({ host: options.host, port: options.port, name: zone, type: "DNSKEY", rd: false, dnssecOk: true }),
     queryDnsUdp({ host: options.host, port: options.port, name: zone, type: "SOA", rd: false, dnssecOk: true }),
   ]);
-  const liveDnskeys = dnskeyRes.answers
-    .filter((r) => r.type === DNS_TYPE_CODES.DNSKEY && r.decoded && typeof r.decoded === "object")
+
+  const dnskeyRrs = dnskeyRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.DNSKEY);
+  const liveDnskeys = dnskeyRrs
+    .filter((r) => r.decoded && typeof r.decoded === "object")
     .map((r) => r.decoded as DnskeyRecord);
   const dnskeySigs = dnskeyRes.answers
-    .filter((r) => r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+    .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
     .map((r) => r.decoded as ParsedRrsig)
     .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.DNSKEY);
+
+  const verifiedDnskeySigningKeyTags: number[] = [];
+  for (const sig of dnskeySigs) {
+    const check = verifyRrsetRrsig({
+      ownerName: zone,
+      rrtype: DNS_TYPE_CODES.DNSKEY,
+      rrsetCanonicalRdatas: dnskeyRrs.map((r) => r.canonicalRdata),
+      rrsig: sig,
+      dnskeys: liveDnskeys,
+      expectedSignerZone: zone,
+      nowSeconds,
+      minMarginSeconds: margin,
+    });
+    if (check.valid && check.verifiedKeyTag !== undefined && !verifiedDnskeySigningKeyTags.includes(check.verifiedKeyTag)) {
+      verifiedDnskeySigningKeyTags.push(check.verifiedKeyTag);
+    }
+  }
+
+  const soaRrs = soaRes.answers.filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.SOA);
   const soaSigs = soaRes.answers
-    .filter((r) => r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+    .filter((r) => r.name === zone && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
     .map((r) => r.decoded as ParsedRrsig)
     .filter((sig) => sig.typeCovered === DNS_TYPE_CODES.SOA);
-  const validWindow = (sig: ParsedRrsig) => sig.inception <= nowSeconds && sig.expiration > nowSeconds + margin;
+
+  const verifiedSoaKeyTags: number[] = [];
+  for (const sig of soaSigs) {
+    const check = verifyRrsetRrsig({
+      ownerName: zone,
+      rrtype: DNS_TYPE_CODES.SOA,
+      rrsetCanonicalRdatas: soaRrs.map((r) => r.canonicalRdata),
+      rrsig: sig,
+      dnskeys: liveDnskeys,
+      expectedSignerZone: zone,
+      nowSeconds,
+      minMarginSeconds: margin,
+    });
+    if (check.valid && check.verifiedKeyTag !== undefined && !verifiedSoaKeyTags.includes(check.verifiedKeyTag)) {
+      verifiedSoaKeyTags.push(check.verifiedKeyTag);
+    }
+  }
+
+  const verifiedPayloadChecks: Array<{ name: string; type: string; valid: boolean; keyTag?: number; reason?: string }> = [];
+  for (const payload of options.requiredPayloads ?? []) {
+    const owner = normalizeFqdn(payload.name);
+    const rrtype = DNS_TYPE_CODES[payload.type];
+    const res = await queryDnsUdp({ host: options.host, port: options.port, name: owner, type: payload.type, rd: false, dnssecOk: true });
+    const matchingRrs = res.answers.filter((r) => r.name === owner && r.type === rrtype);
+    const sigs = res.answers
+      .filter((r) => r.name === owner && r.type === DNS_TYPE_CODES.RRSIG && r.decoded && typeof r.decoded === "object")
+      .map((r) => r.decoded as ParsedRrsig)
+      .filter((sig) => sig.typeCovered === rrtype);
+    let passedKeyTag: number | undefined;
+    let lastReason = matchingRrs.length === 0 ? "rrset_missing" : sigs.length === 0 ? "rrsig_missing" : "verification_failed";
+    for (const sig of sigs) {
+      const check = verifyRrsetRrsig({
+        ownerName: owner,
+        rrtype,
+        rrsetCanonicalRdatas: matchingRrs.map((r) => r.canonicalRdata),
+        rrsig: sig,
+        dnskeys: liveDnskeys,
+        expectedSignerZone: zone,
+        nowSeconds,
+        minMarginSeconds: margin,
+      });
+      if (check.valid) {
+        passedKeyTag = check.verifiedKeyTag;
+        break;
+      }
+      if (check.reason) lastReason = check.reason;
+    }
+    verifiedPayloadChecks.push({
+      name: owner,
+      type: payload.type,
+      valid: res.rcode === "NOERROR" && passedKeyTag !== undefined,
+      ...(passedKeyTag !== undefined ? { keyTag: passedKeyTag } : { reason: lastReason }),
+    });
+  }
+
   const dnssecValid =
     dnskeyRes.rcode === "NOERROR" &&
     soaRes.rcode === "NOERROR" &&
     liveDnskeys.length > 0 &&
-    dnskeySigs.some(validWindow) &&
-    soaSigs.some(validWindow);
+    verifiedDnskeySigningKeyTags.length > 0 &&
+    verifiedSoaKeyTags.length > 0 &&
+    verifiedPayloadChecks.every((c) => c.valid);
+
   return {
     checkedAtSeconds: nowSeconds,
     liveDnskeys,
+    verifiedDnskeySigningKeyTags: verifiedDnskeySigningKeyTags.sort((a, b) => a - b),
+    verifiedSoaKeyTags: verifiedSoaKeyTags.sort((a, b) => a - b),
+    ...(verifiedPayloadChecks.length > 0 ? { verifiedPayloadChecks } : {}),
     dnssecValid,
     detail: dnssecValid
-      ? `verified ${liveDnskeys.length} DNSKEY(s) and valid DNSKEY/SOA RRSIG windows`
-      : `authoritative DNSSEC check failed (DNSKEY=${dnskeyRes.rcode}, SOA=${soaRes.rcode}, keys=${liveDnskeys.length}, keySigs=${dnskeySigs.length}, soaSigs=${soaSigs.length})`,
+      ? `cryptographically verified DNSKEY (keyTags=${verifiedDnskeySigningKeyTags.join(",")}), SOA (keyTags=${verifiedSoaKeyTags.join(",")}), and ${verifiedPayloadChecks.length} payload RRset(s)`
+      : `cryptographic DNSSEC verification failed (DNSKEY=${dnskeyRes.rcode}, SOA=${soaRes.rcode}, verifiedDnskeyTags=[${verifiedDnskeySigningKeyTags.join(",")}], verifiedSoaTags=[${verifiedSoaKeyTags.join(",")}], payloadFailures=${verifiedPayloadChecks.filter((c) => !c.valid).map((c) => `${c.name}/${c.type}:${c.reason}`).join(",")})`,
   };
 }

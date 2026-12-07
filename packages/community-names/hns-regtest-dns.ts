@@ -1,5 +1,5 @@
-// Zero-dependency DNS wire query client (EDNS0 DO=1, RRSIG/DNSKEY/DS/A/AAAA/TXT/NS/NSEC3)
-// and authenticated hsd JSON-RPC parent observer / regtest helper.
+// Zero-dependency DNS wire query client (EDNS0 DO=1, canonical RDATA for RFC 4034
+// DNSSEC RRSIG verification) and authenticated hsd JSON-RPC parent observer.
 import { randomInt } from "node:crypto";
 import dgram from "node:dgram";
 import { isIP } from "node:net";
@@ -40,6 +40,8 @@ export interface ParsedRrsig {
   inception: number;
   keyTag: number;
   signerName: string;
+  /** Raw cryptographic signature bytes (RFC 4034 section 3.1.8). */
+  signature: Uint8Array;
 }
 
 export interface ParsedDnsRecord {
@@ -47,7 +49,14 @@ export interface ParsedDnsRecord {
   type: number;
   ttl: number;
   rdata: Uint8Array;
-  decoded?: string | string[] | ParsedRrsig | DsRecord | { flags: number; protocol: number; algorithm: number; publicKeyBase64: string };
+  /** RFC 4034 section 6.2 canonical uncompressed lowercased RDATA for RRSIG verification. */
+  canonicalRdata: Uint8Array;
+  decoded?:
+    | string
+    | string[]
+    | ParsedRrsig
+    | DsRecord
+    | { flags: number; protocol: number; algorithm: number; publicKeyBase64: string };
 }
 
 export interface DnsQueryResult {
@@ -62,6 +71,17 @@ export interface DnsQueryResult {
   answers: ParsedDnsRecord[];
   authorities: ParsedDnsRecord[];
   additionals: ParsedDnsRecord[];
+}
+
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
 }
 
 function readDnsName(buf: Uint8Array, startOffset: number): { name: string; nextOffset: number } {
@@ -90,6 +110,26 @@ function readDnsName(buf: Uint8Array, startOffset: number): { name: string; next
     offset += 1 + len;
   }
   return { name: labels.length ? `${labels.join(".")}.` : ".", nextOffset: endOffset };
+}
+
+function canonicalizeRdata(buf: Uint8Array, type: number, rdataOffset: number, rdlength: number): Uint8Array {
+  const end = rdataOffset + rdlength;
+  switch (type) {
+    case DNS_TYPE_CODES.NS:
+    case DNS_TYPE_CODES.CNAME: {
+      const target = readDnsName(buf, rdataOffset);
+      return encodeName(target.name.toLowerCase());
+    }
+    case DNS_TYPE_CODES.SOA: {
+      const mname = readDnsName(buf, rdataOffset);
+      const rname = readDnsName(buf, mname.nextOffset);
+      const timers = buf.subarray(rname.nextOffset, end);
+      if (timers.length !== 20) throw new Error("malformed SOA RDATA length");
+      return concatBytes([encodeName(mname.name.toLowerCase()), encodeName(rname.name.toLowerCase()), timers]);
+    }
+    default:
+      return buf.slice(rdataOffset, end);
+  }
 }
 
 function decodeRecordValue(buf: Uint8Array, type: number, rdataOffset: number, rdlength: number) {
@@ -124,8 +164,10 @@ function decodeRecordValue(buf: Uint8Array, type: number, rdataOffset: number, r
       };
     }
     case DNS_TYPE_CODES.RRSIG: {
-      if (rdlength < 18) return undefined;
+      if (rdlength < 19) return undefined;
       const signer = readDnsName(buf, rdataOffset + 18);
+      const sigEnd = rdataOffset + rdlength;
+      if (signer.nextOffset > sigEnd) throw new Error("truncated RRSIG signature");
       return {
         typeCovered: view.getUint16(0),
         algorithm: slice[2]!,
@@ -134,7 +176,8 @@ function decodeRecordValue(buf: Uint8Array, type: number, rdataOffset: number, r
         expiration: view.getUint32(8),
         inception: view.getUint32(12),
         keyTag: view.getUint16(16),
-        signerName: signer.name,
+        signerName: signer.name.toLowerCase(),
+        signature: buf.slice(signer.nextOffset, sigEnd),
       };
     }
     default:
@@ -174,6 +217,7 @@ function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
         type,
         ttl,
         rdata,
+        canonicalRdata: canonicalizeRdata(buf, type, rdataOffset, rdlength),
         decoded: decodeRecordValue(buf, type, rdataOffset, rdlength),
       });
     }
@@ -208,18 +252,16 @@ export function queryDnsUdp(options: {
   const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
   const id = randomInt(1, 0xffff);
   const qname = encodeName(name.toLowerCase());
-  // Header (12) + qname + qtype (2) + qclass (2) + OPT RR (11)
   const packet = new Uint8Array(12 + qname.length + 4 + 11);
   const view = new DataView(packet.buffer);
   view.setUint16(0, id);
-  view.setUint16(2, (rd ? 0x0100 : 0) | (dnssecOk ? 0x0020 : 0)); // RD | AD
-  view.setUint16(4, 1); // QDCOUNT
-  view.setUint16(10, 1); // ARCOUNT = 1 (EDNS0 OPT)
+  view.setUint16(2, (rd ? 0x0100 : 0) | (dnssecOk ? 0x0020 : 0));
+  view.setUint16(4, 1);
+  view.setUint16(10, 1);
   packet.set(qname, 12);
   const qend = 12 + qname.length;
   view.setUint16(qend, DNS_TYPE_CODES[type]);
-  view.setUint16(qend + 2, 1); // IN
-  // EDNS0 OPT record: root name (0), type 41, udp payload 4096, ext rcode 0, version 0, DO flag 0x8000, rdlength 0
+  view.setUint16(qend + 2, 1);
   const opt = qend + 4;
   packet[opt] = 0;
   view.setUint16(opt + 1, DNS_TYPE_CODES.OPT);
@@ -283,9 +325,7 @@ export class HsdRpcClient {
       headers,
       body: JSON.stringify({ method, params }),
     });
-    if (!response.ok) {
-      throw new Error(`hsd RPC ${method} HTTP ${response.status}`);
-    }
+    if (!response.ok) throw new Error(`hsd RPC ${method} HTTP ${response.status}`);
     const body = (await response.json()) as { result?: T; error?: { message?: string } };
     if (body.error) throw new Error(`hsd RPC ${method}: ${body.error.message ?? JSON.stringify(body.error)}`);
     return body.result as T;
@@ -300,7 +340,6 @@ export class HsdRpcClient {
     return this.call<T>(this.config.walletUrl, method, params);
   }
 
-  /** Observe Handshake parent state via authenticated hsd JSON-RPC (never explorer scraping). */
   async observeParent(tld: string, nowSeconds = Math.floor(Date.now() / 1000)): Promise<ParentChainObservation> {
     const normalized = tld.toLowerCase().replace(/\.$/, "");
     const chainInfo = await this.node<{
@@ -308,23 +347,36 @@ export class HsdRpcClient {
       blocks: number;
       bestblockhash: string;
       verificationprogress?: number;
+      initialblockdownload?: boolean;
     }>("getblockchaininfo");
     if (chainInfo.chain !== this.config.expectedNetwork) {
       throw new Error(`hsd network mismatch: expected ${this.config.expectedNetwork}, got ${chainInfo.chain}`);
     }
+    const verificationProgress =
+      typeof chainInfo.verificationprogress === "number" ? chainInfo.verificationprogress : undefined;
+    const synced =
+      chainInfo.initialblockdownload === true
+        ? false
+        : verificationProgress !== undefined
+          ? verificationProgress >= 0.9999 || (chainInfo.chain === "regtest" && chainInfo.blocks > 0)
+          : chainInfo.chain === "regtest" && chainInfo.blocks > 0;
     const header = await this.node<{ hash: string; height: number; time: number }>("getblockheader", [
       chainInfo.bestblockhash,
     ]);
     const nameInfo = await this.node<{
-      info?: { state?: string; stats?: { renewalPeriodEnd?: number; blocksUntilExpire?: number } } | null;
+      info?: { state?: string; stats?: { renewalPeriodEnd?: number } } | null;
     } | null>("getnameinfo", [normalized]);
     const resource = await this.node<{
-      records?: Array<
-        | { type: "NS"; ns?: string }
-        | { type: "GLUE4"; ns?: string; address?: string }
-        | { type: "TXT"; txt?: string[] }
-        | { type: "DS"; keyTag?: number; algorithm?: number; digestType?: number; digest?: string }
-      >;
+      records?: Array<{
+        type?: string;
+        ns?: string;
+        address?: string;
+        txt?: string[];
+        keyTag?: number;
+        algorithm?: number;
+        digestType?: number;
+        digest?: string;
+      }>;
     } | null>("getnameresource", [normalized]);
 
     const state = nameInfo?.info?.state ?? "NONE";
@@ -333,11 +385,18 @@ export class HsdRpcClient {
     const records = resource?.records ?? [];
     const nsTargets: string[] = [];
     const glue4: Array<{ ns: string; address: string }> = [];
+    const glue6: Array<{ ns: string; address: string }> = [];
+    const synth4: string[] = [];
+    const synth6: string[] = [];
     const txtValues: string[] = [];
     const dsRecords: DsRecord[] = [];
+    const unparsedRecordTypes: string[] = [];
     for (const rec of records) {
       if (rec.type === "NS" && rec.ns) nsTargets.push(rec.ns);
       else if (rec.type === "GLUE4" && rec.ns && rec.address) glue4.push({ ns: rec.ns, address: rec.address });
+      else if (rec.type === "GLUE6" && rec.ns && rec.address) glue6.push({ ns: rec.ns, address: rec.address });
+      else if (rec.type === "SYNTH4" && rec.address) synth4.push(rec.address);
+      else if (rec.type === "SYNTH6" && rec.address) synth6.push(rec.address);
       else if (rec.type === "TXT" && Array.isArray(rec.txt)) txtValues.push(...rec.txt);
       else if (
         rec.type === "DS" &&
@@ -352,6 +411,8 @@ export class HsdRpcClient {
           digestType: rec.digestType,
           digest: rec.digest.toLowerCase(),
         });
+      } else {
+        unparsedRecordTypes.push(rec.type ?? "UNKNOWN");
       }
     }
     return {
@@ -362,14 +423,20 @@ export class HsdRpcClient {
       bestBlockHash: chainInfo.bestblockhash,
       blockTimeSeconds: header.time,
       observedAtSeconds: nowSeconds,
+      ...(verificationProgress !== undefined ? { verificationProgress } : {}),
+      synced,
       rootExists: state === "CLOSED",
       nameState: state,
       renewalPeriodEnd,
       remainingBlocks: renewalPeriodEnd !== null ? renewalPeriodEnd - chainInfo.blocks : null,
       nsTargets,
       glue4,
+      glue6,
+      synth4,
+      synth6,
       txtValues,
       dsRecords,
+      unparsedRecordTypes,
     };
   }
 }

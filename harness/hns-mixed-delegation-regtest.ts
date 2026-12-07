@@ -347,21 +347,38 @@ async function main() {
     const projectedV1 = await projectV4ClaimsForZone({
       sourceOptions: await stack.sourceOptions(),
       tld: "pirate",
-      labels: ["member001", "member002"],
+      enumerateFromChain: true,
       proofs: pirateProofs,
     });
+    assert.equal(projectedV1.coverage, "complete");
+    assert.deepEqual(projectedV1.coveredLabels, ["member001", "member002"]);
     const publish1 = await publishSignedZone(pdnsPirate.client, pirateZonePolicy, projectedV1);
     assert.equal(publish1.action, "created");
+    assert.equal(publish1.coverage, "complete");
     assert.deepEqual(publish1.publishedClaimedLabels, ["member001", "member002"]);
     assert.deepEqual(publish1.preservedDelegations, ["partner.pirate."]);
 
     // Observe DS lifecycle BEFORE anchoring DS in Handshake parent -> must be `unsecured`, `dsUpdateRequired=true`.
     let lifecycle = recordIssuedKeyset(createInitialDsLifecycle("pirate"), "pirate.", publish1.dnskeys, Math.floor(Date.now() / 1000));
     const parentBeforeDs = await hsd.observeParent("pirate");
-    const zoneHealth1 = await probeAuthoritativeZoneHealth({ host: "127.0.0.1", port: pdnsPirate.dnsPort, zone: "pirate." });
+    const zoneHealth1 = await probeAuthoritativeZoneHealth({
+      host: "127.0.0.1",
+      port: pdnsPirate.dnsPort,
+      zone: "pirate.",
+      requiredPayloads: [
+        { name: "member001.pirate.", type: "A" },
+        { name: "member001.pirate.", type: "TXT" },
+      ],
+    });
     assert.equal(zoneHealth1.dnssecValid, true, zoneHealth1.detail);
+    assert.ok(zoneHealth1.verifiedDnskeySigningKeyTags.includes(publish1.activeKeyTags[0]!));
+    assert.ok(zoneHealth1.verifiedSoaKeyTags.length > 0);
     lifecycle = applyParentAndZoneObservation(lifecycle, parentBeforeDs, zoneHealth1);
-    const evalBeforeDs = evaluateDsDelegationState(lifecycle, parentBeforeDs.observedAtSeconds, 300);
+    const evalBeforeDs = evaluateDsDelegationState(
+      lifecycle,
+      Math.max(parentBeforeDs.observedAtSeconds, zoneHealth1.checkedAtSeconds),
+      300,
+    );
     assert.equal(evalBeforeDs.delegationSecurity, "unsecured");
     assert.equal(evalBeforeDs.secureDelegationVerified, false);
     assert.equal(evalBeforeDs.dsUpdateRequired, true);
@@ -387,9 +404,19 @@ async function main() {
 
     // Observe DS lifecycle AFTER anchoring DS -> must transition directly to `secure`, `authenticatedRoutingAllowed=true`.
     const parentAfterDs = await hsd.observeParent("pirate");
-    const zoneHealth2 = await probeAuthoritativeZoneHealth({ host: "127.0.0.1", port: pdnsPirate.dnsPort, zone: "pirate." });
+    const zoneHealth2 = await probeAuthoritativeZoneHealth({
+      host: "127.0.0.1",
+      port: pdnsPirate.dnsPort,
+      zone: "pirate.",
+      requiredPayloads: [{ name: "member001.pirate.", type: "A" }],
+    });
+    assert.equal(zoneHealth2.dnssecValid, true, zoneHealth2.detail);
     lifecycle = applyParentAndZoneObservation(lifecycle, parentAfterDs, zoneHealth2);
-    const evalAfterDs = evaluateDsDelegationState(lifecycle, parentAfterDs.observedAtSeconds, 300);
+    const evalAfterDs = evaluateDsDelegationState(
+      lifecycle,
+      Math.max(parentAfterDs.observedAtSeconds, zoneHealth2.checkedAtSeconds),
+      300,
+    );
     assert.equal(evalAfterDs.delegationSecurity, "secure");
     assert.equal(evalAfterDs.parentDsMatchesLiveDnskey, true);
     assert.equal(evalAfterDs.authoritativeDnssecValid, true);
@@ -438,9 +465,10 @@ async function main() {
     const projectedV2 = await projectV4ClaimsForZone({
       sourceOptions: await stack.sourceOptions(),
       tld: "pirate",
-      labels: ["member001", "member002"],
+      enumerateFromChain: true,
       proofs: pirateProofs,
     });
+    assert.equal(projectedV2.coverage, "complete");
     const publish2 = await publishSignedZone(pdnsPirate.client, pirateZonePolicy, projectedV2);
     assert.equal(publish2.action, "patched");
     assert.deepEqual(publish2.activeKeyTags, publish1.activeKeyTags);
@@ -530,7 +558,12 @@ async function main() {
         initialPublish: {
           action: publish1.action,
           serial: publish1.serial,
+          coverage: publish1.coverage,
+          projectionBlockNumber: publish1.projectionBlockNumber,
+          projectionBlockHash: publish1.projectionBlockHash,
           activeKeyTags: publish1.activeKeyTags,
+          verifiedDnskeySigningKeyTags: zoneHealth2.verifiedDnskeySigningKeyTags,
+          verifiedSoaKeyTags: zoneHealth2.verifiedSoaKeyTags,
           sha256Ds: pirateSha256Ds,
           publishedClaimedLabels: publish1.publishedClaimedLabels,
           preservedDelegations: publish1.preservedDelegations,

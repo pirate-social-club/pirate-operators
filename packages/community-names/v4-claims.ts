@@ -625,6 +625,166 @@ export async function resolveSharedNameV4(
   };
 }
 
+export interface ResolvedBatchEntryV4 {
+  label: string;
+  name: string;
+  usableUntil: bigint;
+  token: { tokenId: bigint; generation: bigint; holder: Address; expiry: bigint; recordVersion: bigint };
+  records: {
+    dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>>;
+    text: Record<string, string>;
+    addr: Record<string, string>;
+  };
+}
+
+/** Resolve a complete or partial set of labels in one namespace against ONE pinned safe block.
+ * When `enumerateFromChain` is true (or `labels` is omitted), discovers every issued label
+ * from canonical FreeNameClaimed / NameRegistered / NameImported logs up to the pinned safe block. */
+export async function resolveSharedNamesV4(
+  options: SharedV4SourceOptions,
+  input: {
+    tld: string;
+    labels?: readonly string[];
+    enumerateFromChain?: boolean;
+    dnsTypes?: DnsType[];
+    textKeys?: string[];
+    coinTypes?: bigint[];
+    /** Optional hook invoked after pinning the safe block and before reading label state (tests). */
+    onAfterOpen?: (block: PinnedBlock) => Promise<void>;
+  },
+  proofs: V4NamespaceProofPort,
+) {
+  const tld = input.tld.toLowerCase().replace(/\.$/, "");
+  requireCanonicalSharedLabel(tld);
+  const dnsTypes = input.dnsTypes ?? DNS_TYPES;
+  const textKeys = input.textKeys ?? [];
+  const coinTypes = input.coinTypes ?? [60n];
+
+  const v = await verifySharedSourceV4(options);
+  const ns = await resolutionNamespaceContext(v, tld, proofs);
+  const { namespaceId } = ns.context;
+  if (input.onAfterOpen) await input.onAfterOpen(v.reader.block);
+
+  const enumerate = input.enumerateFromChain ?? input.labels === undefined;
+  let coveredLabels: string[];
+  let coverage: "complete" | "partial";
+
+  if (enumerate) {
+    const fromBlock = BigInt(v.source.deployment.blockNumber);
+    const toBlock = v.reader.block.number;
+    const eventNames = ["FreeNameClaimed", "NameRegistered", "NameImported"] as const;
+    const discovered = new Set<string>();
+    for (const eventName of eventNames) {
+      const eventAbi = v.abi.find((item) => item.type === "event" && item.name === eventName);
+      requireV4(eventAbi?.type === "event", "abi_mismatch", `missing V4 event ${eventName}`);
+      const logs = await v.reader.client.getLogs({
+        address: v.source.registry,
+        event: eventAbi,
+        args: { namespaceId },
+        fromBlock,
+        toBlock,
+      });
+      const parsed = parseEventLogs({ abi: v.abi, eventName, logs, strict: true }) as Array<{
+        removed?: boolean;
+        args?: { namespaceId?: Hex; label?: string };
+      }>;
+      for (const entry of parsed) {
+        if (entry.removed) continue;
+        if (entry.args?.namespaceId === namespaceId && typeof entry.args.label === "string") {
+          discovered.add(entry.args.label.toLowerCase());
+        }
+      }
+    }
+    coveredLabels = Array.from(discovered).sort();
+    coverage = "complete";
+  } else {
+    const unique = new Set<string>();
+    for (const raw of input.labels ?? []) {
+      const normalized = raw.toLowerCase();
+      requireCanonicalSharedLabel(normalized);
+      unique.add(normalized);
+    }
+    coveredLabels = Array.from(unique).sort();
+    coverage = "partial";
+  }
+
+  const activeEntries: ResolvedBatchEntryV4[] = [];
+  for (const label of coveredLabels) {
+    const [tokenId, generation, status] = await readV4<readonly [bigint, bigint, number]>(
+      v, "currentToken", [namespaceId, label],
+    );
+    if (status !== 1 || generation === 0n) continue;
+    requireV4(
+      tokenId === sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), generation),
+      "identity_mismatch",
+      "V4 token identity differs",
+    );
+    const [holder, expiry, tokenNamespace, recordVersion] = await Promise.all([
+      readV4<Address>(v, "effectiveOwner", [tokenId]),
+      readV4<bigint>(v, "expiresAt", [tokenId]),
+      readV4<Hex>(v, "namespaceOf", [tokenId]),
+      readV4<bigint>(v, "recordVersion", [tokenId]),
+    ]);
+    requireV4(tokenNamespace === namespaceId && getAddress(holder) !== ZERO_ADDRESS, "identity_mismatch");
+    const dns: Partial<Record<DnsType, { ttl: number; values: (string | string[])[] }>> = {};
+    for (const type of dnsTypes) {
+      const raw = await readV4<Hex>(v, "record", [tokenId, dnsKey("", RRTYPE[type])]);
+      if (raw === "0x") continue;
+      const set = decodeRRset(raw);
+      dns[type] = { ttl: set.ttl, values: set.rdatas.map((val) => decodeRdata(type, val)) };
+    }
+    requireV4(!dns.CNAME || Object.keys(dns).length === 1, "record_malformed", "CNAME coexists with other records");
+    const text: Record<string, string> = Object.create(null);
+    for (const key of textKeys) {
+      const raw = await readV4<Hex>(v, "record", [tokenId, textKey(key)]);
+      if (raw !== "0x") text[key] = new TextDecoder("utf-8", { fatal: true }).decode(hexToBytes(raw));
+    }
+    const addr: Record<string, string> = {};
+    for (const coin of coinTypes) {
+      const raw = await readV4<Hex>(v, "record", [tokenId, addrKey(coin)]);
+      if (raw === "0x") continue;
+      requireV4(
+        (coin === 60n || (coin & 0x80000000n) !== 0n) && hexToBytes(raw).length === 20,
+        "record_malformed",
+        "unsupported or malformed address record",
+      );
+      addr[coin.toString()] = getAddress(raw);
+    }
+    const usableUntil = expiry < ns.proofValidUntil ? expiry : ns.proofValidUntil;
+    activeEntries.push({
+      label,
+      name: `${label}.${tld}`,
+      usableUntil,
+      token: { tokenId, generation, holder: getAddress(holder), expiry, recordVersion },
+      records: { dns, text, addr },
+    });
+  }
+
+  await ns.finish();
+  await v.finish();
+  const now = v.checkTime();
+  const filtered: ResolvedBatchEntryV4[] = [];
+  for (const entry of activeEntries) {
+    if (now >= entry.usableUntil) continue;
+    for (const set of Object.values(entry.records.dns)) {
+      if (set) set.ttl = Math.min(set.ttl, Number(entry.usableUntil - now));
+    }
+    filtered.push(entry);
+  }
+  return {
+    tld,
+    namespaceId,
+    source: v.selectionSha256,
+    registry: v.source.registry,
+    chainId: v.source.chainId,
+    block: v.reader.block,
+    authority: ns.context.authority,
+    coverage,
+    coveredLabels,
+    activeEntries: filtered,
+  };
+}
+
 export interface SharedV4RecoveryOriginal {
   selectionSha256: string;
   prepared: PreparedSharedClaimV4;

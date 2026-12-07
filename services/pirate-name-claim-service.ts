@@ -1,16 +1,22 @@
 // Standalone pirate-operators V4 grant-only free `label.pirate` claim service.
 // Uses the reviewed SharedNameRegistryV4 interface (pirate-registry a5393f1),
 // enforces strict 8+ canonical labels, separates grantSigner and submitter,
-// persists original claim + signed raw tx in D1 before broadcast, and reconciles
-// canonical receipts via reconcileSharedClaimV4.
+// enforces atomic D1 gas-budget + active-slot CAS guards, validates signed
+// EIP-1559 transaction bytes before persistence and broadcast, resumes saved
+// original claims on explicit same-key retry within window, and allows explicit
+// re-claim only after confirmed expired-unconsumed or Released generation proof.
 import { randomBytes } from "node:crypto";
-import type { D1Database } from "@cloudflare/workers-types";
+import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import {
   createPublicClient,
+  decodeFunctionData,
   encodeFunctionData,
   getAddress,
+  hashTypedData,
   http,
   keccak256,
+  parseTransaction,
+  recoverTransactionAddress,
   recoverTypedDataAddress,
   type Address,
   type Hex,
@@ -23,6 +29,7 @@ import {
   prepareSharedClaimV4,
   quoteScopeClaim,
   reconcileSharedClaimV4,
+  type FreeClaimV4,
   type PreparedSharedClaimV4,
   type ScopeAuthorizationV4,
   type SharedV4Timing,
@@ -61,12 +68,9 @@ export interface PirateClaimServiceConfig {
   proofs: V4ScopeProofPort;
   timing: SharedV4Timing;
   gas: PirateClaimGasConfig;
-  /** Separate grant signing capability (must differ from submitter). */
   signGrant: (typedData: ReturnType<typeof claimTypedDataV4>) => Promise<Hex>;
-  /** Separate EIP-1559 transaction submitter capability (must differ from grantSigner). */
   submitterAddress: Address;
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
-  /** Optional hook after broadcast (e.g. local Anvil block settlement in tests). */
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   nowMs?: () => number;
 }
@@ -118,6 +122,7 @@ interface StoredClaimRow {
   community_id: Hex;
   tld: string;
   label: string;
+  generation: string;
   recipient: Address;
   subject_id: string;
   idempotency_key: string;
@@ -129,12 +134,31 @@ interface StoredClaimRow {
   created_at_ms: number;
 }
 
+interface ActiveSlotRow {
+  namespace_id: Hex;
+  label: string;
+  request_id: Hex;
+  generation: string;
+  revision: number;
+}
+
 interface StoredSignedTx {
   route: "direct";
   raw: TransactionSerializedEIP1559;
   hash: Hex;
   sender: Address;
   nonce: number;
+}
+
+interface StoredPreparedEnvelope {
+  selectionSha256: string;
+  prepared: PreparedSharedClaimV4;
+}
+
+interface SlotSupersedeProof {
+  priorSlot: ActiveSlotRow;
+  reason: "expired_unconsumed" | "released_generation";
+  evidenceDigest: Hex;
 }
 
 export class PirateClaimServiceError extends Error {
@@ -158,6 +182,10 @@ function deserializeWithBigInt<T>(text: string): T {
       ? BigInt(v.__bigint)
       : v,
   ) as T;
+}
+
+function guardId(): string {
+  return `g_${randomBytes(16).toString("hex")}`;
 }
 
 function mapError(error: unknown): PirateClaimServiceError {
@@ -203,6 +231,14 @@ export class PirateNameClaimService {
 
   #nowMs(): number {
     return (this.config.nowMs ?? Date.now)();
+  }
+
+  #decodeEnvelope(row: StoredClaimRow): StoredPreparedEnvelope {
+    const parsed = JSON.parse(row.prepared_json);
+    if (hashJson(parsed) !== row.prepared_digest) {
+      throw new PirateClaimServiceError("service_unavailable", 503, "corrupt stored prepared claim digest");
+    }
+    return deserializeWithBigInt<StoredPreparedEnvelope>(row.prepared_json);
   }
 
   async quoteLabel(label: string, recipient?: Address): Promise<PirateClaimQuoteView> {
@@ -256,11 +292,11 @@ export class PirateNameClaimService {
       .first<StoredClaimRow>();
   }
 
-  async #findByLabel(label: string): Promise<StoredClaimRow | null> {
+  async #findActiveSlot(label: string): Promise<ActiveSlotRow | null> {
     return this.config.db
-      .prepare("SELECT * FROM pirate_v4_claims WHERE namespace_id=? AND label=?")
+      .prepare("SELECT * FROM pirate_v4_active_slots WHERE namespace_id=? AND label=?")
       .bind(this.namespaceId, label)
-      .first<StoredClaimRow>();
+      .first<ActiveSlotRow>();
   }
 
   async #findById(requestId: Hex): Promise<StoredClaimRow | null> {
@@ -287,14 +323,111 @@ export class PirateNameClaimService {
     return map;
   }
 
+  async #validateSignedTxBytes(
+    raw: TransactionSerializedEIP1559,
+    prepared: PreparedSharedClaimV4,
+    grantSignature: Hex,
+    expectedNonce: number,
+    maxGasWei: bigint,
+  ): Promise<StoredSignedTx> {
+    if (typeof raw !== "string" || !raw.startsWith("0x02") || raw.length % 2 !== 0) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "expected EIP-1559 serialized transaction");
+    }
+    const tx = parseTransaction(raw);
+    const expectedSender = getAddress(this.config.submitterAddress);
+    if (getAddress(prepared.submitter) !== expectedSender) {
+      throw new PirateClaimServiceError("authority_changed", 503, "configured submitter differs from scope submitter");
+    }
+    if (
+      tx.type !== "eip1559" ||
+      tx.chainId !== prepared.source.chainId ||
+      tx.to == null ||
+      getAddress(tx.to) !== getAddress(prepared.source.registry) ||
+      (tx.value ?? 0n) !== 0n ||
+      tx.nonce !== expectedNonce ||
+      tx.data === undefined
+    ) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx envelope does not match prepared claim");
+    }
+    if (
+      tx.gas === undefined ||
+      tx.gas <= 0n ||
+      tx.gas > this.config.gas.gasLimit ||
+      tx.maxFeePerGas === undefined ||
+      tx.maxFeePerGas <= 0n ||
+      tx.maxFeePerGas > this.config.gas.maxFeePerGas ||
+      tx.maxPriorityFeePerGas === undefined ||
+      tx.maxPriorityFeePerGas < 0n ||
+      tx.maxPriorityFeePerGas > tx.maxFeePerGas ||
+      tx.maxPriorityFeePerGas > this.config.gas.maxPriorityFeePerGas ||
+      tx.gas * tx.maxFeePerGas > maxGasWei
+    ) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx gas or fee exceeds reserved bounds");
+    }
+    const signer = getAddress(await recoverTransactionAddress({ serializedTransaction: raw }));
+    if (signer !== expectedSender) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx sender mismatch");
+    }
+    const expectedCalldata = encodeFunctionData({
+      abi: sharedRegistryV4Abi,
+      functionName: "claimFreeName",
+      args: [prepared.claim, grantSignature],
+    });
+    if (tx.data !== expectedCalldata) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx calldata differs from prepared claim");
+    }
+    const decoded = decodeFunctionData({ abi: sharedRegistryV4Abi, data: tx.data });
+    if (decoded.functionName !== "claimFreeName" || decoded.args?.length !== 2) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx does not invoke claimFreeName");
+    }
+    const [claimArg] = decoded.args as readonly [FreeClaimV4, Hex];
+    if (hashTypedData(claimTypedDataV4(sharedRegistryV4Abi, prepared.source, claimArg)) !== prepared.requestHash) {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "signed tx claim hash differs from prepared request");
+    }
+    return { route: "direct", raw, hash: keccak256(raw), sender: expectedSender, nonce: expectedNonce };
+  }
+
+  async #evaluateSlotRelease(
+    slot: ActiveSlotRow,
+    currentQuote: { status: number; generation: bigint },
+  ): Promise<SlotSupersedeProof> {
+    const priorRow = await this.#findById(slot.request_id);
+    if (!priorRow) throw new PirateClaimServiceError("service_unavailable", 503, "active slot references missing claim");
+    const envelope = this.#decodeEnvelope(priorRow);
+    const artifacts = await this.#loadArtifacts(priorRow.request_id);
+    const signed = artifacts.transaction ? (JSON.parse(artifacts.transaction) as StoredSignedTx) : undefined;
+    const opts = await this.config.sourceOptions();
+    const rec = await reconcileSharedClaimV4(opts, {
+      selectionSha256: envelope.selectionSha256,
+      prepared: envelope.prepared,
+      ...(signed ? { signed } : {}),
+    });
+    const evidenceDigest = hashJson(JSON.parse(serializeWithBigInt({
+      priorRequestId: priorRow.request_id,
+      reconciledState: rec.state,
+      observedBlockNumber: rec.observedBlock.number.toString(),
+      observedBlockHash: rec.observedBlock.hash,
+      quoteStatus: currentQuote.status,
+      quoteGeneration: currentQuote.generation.toString(),
+    })));
+    if (rec.state === "expired-unconsumed") {
+      return { priorSlot: slot, reason: "expired_unconsumed", evidenceDigest };
+    }
+    if (rec.state === "consumed" && currentQuote.status === 3 && currentQuote.generation > envelope.prepared.claim.generation) {
+      return { priorSlot: slot, reason: "released_generation", evidenceDigest };
+    }
+    throw new PirateClaimServiceError("name_taken", 409, "label still has an active or unconfirmed claim reservation");
+  }
+
   async #persistOriginal(
     subject: PirateClaimSubject,
     idempotencyKey: string,
     selectionSha256: string,
     prepared: PreparedSharedClaimV4,
-  ): Promise<StoredClaimRow> {
+    supersede?: SlotSupersedeProof,
+  ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
-    const envelope = { selectionSha256, prepared };
+    const envelope: StoredPreparedEnvelope = { selectionSha256, prepared };
     const preparedJson = serializeWithBigInt(envelope);
     const preparedDigest = hashJson(JSON.parse(preparedJson));
     const bucket = this.config.gas.budgetBucket;
@@ -311,65 +444,127 @@ export class PirateNameClaimService {
     if (next > this.config.gas.budgetLimitWei) {
       throw new PirateClaimServiceError("budget_exhausted", 409, "sponsorship gas budget exhausted");
     }
+    const nextBudgetRev = (prev?.revision ?? 0) + 1;
     const nowMs = this.#nowMs();
-    const stmts = [
+    const gBudget = guardId();
+    const gSlot = guardId();
+    const requestId = prepared.claim.requestId;
+    const generation = prepared.claim.generation.toString();
+
+    const stmts: D1PreparedStatement[] = [
       this.config.db
         .prepare(
-          `INSERT INTO pirate_v4_claims(request_id, namespace_id, community_id, tld, label, recipient, subject_id,
+          `INSERT INTO pirate_v4_claims(request_id, namespace_id, community_id, tld, label, generation, recipient, subject_id,
             idempotency_key, source_sha256, request_hash, prepared_digest, prepared_json, max_gas_wei, created_at_ms)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .bind(
-          prepared.claim.requestId,
-          this.namespaceId,
-          prepared.claim.communityId,
-          this.config.tld,
-          prepared.claim.label,
-          getAddress(subject.recipient),
-          subject.subjectId,
-          idempotencyKey,
-          selectionSha256,
-          prepared.requestHash,
-          preparedDigest,
-          preparedJson,
-          maxGasWei.toString(),
-          nowMs,
+          requestId, this.namespaceId, prepared.claim.communityId, this.config.tld, prepared.claim.label, generation,
+          getAddress(subject.recipient), subject.subjectId, idempotencyKey, selectionSha256,
+          prepared.requestHash, preparedDigest, preparedJson, maxGasWei.toString(), nowMs,
         ),
-      ...(prev
-        ? [
-            this.config.db
-              .prepare(
-                `UPDATE pirate_v4_claim_budgets SET reserved_wei=?, revision=revision+1, last_request_id=?
-                 WHERE bucket=? AND revision=? AND reserved_wei=? AND limit_wei=?`,
-              )
-              .bind(next.toString(), prepared.claim.requestId, bucket, prev.revision, prev.reserved_wei, limitWei),
-          ]
-        : [
-            this.config.db
-              .prepare(
-                `INSERT INTO pirate_v4_claim_budgets(bucket, limit_wei, reserved_wei, revision, last_request_id)
-                 VALUES(?,?,?,1,?)`,
-              )
-              .bind(bucket, limitWei, next.toString(), prepared.claim.requestId),
-          ]),
     ];
+
+    if (supersede) {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_slot_releases(request_id, namespace_id, label, reason, superseded_by_request_id, evidence_digest, released_at_ms)
+             VALUES(?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            supersede.priorSlot.request_id, this.namespaceId, prepared.claim.label,
+            supersede.reason, requestId, supersede.evidenceDigest, nowMs,
+          ),
+        this.config.db
+          .prepare(
+            `UPDATE pirate_v4_active_slots SET request_id=?, generation=?, revision=revision+1, updated_at_ms=?
+             WHERE namespace_id=? AND label=? AND request_id=? AND revision=?`,
+          )
+          .bind(
+            requestId, generation, nowMs,
+            this.namespaceId, prepared.claim.label, supersede.priorSlot.request_id, supersede.priorSlot.revision,
+          ),
+      );
+    } else {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_active_slots(namespace_id, label, request_id, generation, revision, updated_at_ms)
+             VALUES(?,?,?,?,1,?)`,
+          )
+          .bind(this.namespaceId, prepared.claim.label, requestId, generation, nowMs),
+      );
+    }
+
+    // Atomic slot CAS guard: aborts and rolls back entire batch if active slot did not land on requestId.
+    const expectedSlotRev = supersede ? supersede.priorSlot.revision + 1 : 1;
+    stmts.push(
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_active_slots WHERE namespace_id=? AND label=? AND request_id=? AND revision=?) THEN 1 ELSE 0 END`,
+        )
+        .bind(gSlot, this.namespaceId, prepared.claim.label, requestId, expectedSlotRev),
+    );
+
+    if (prev) {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `UPDATE pirate_v4_claim_budgets SET reserved_wei=?, revision=revision+1, last_request_id=?
+             WHERE bucket=? AND revision=? AND reserved_wei=? AND limit_wei=?`,
+          )
+          .bind(next.toString(), requestId, bucket, prev.revision, prev.reserved_wei, limitWei),
+      );
+    } else {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_claim_budgets(bucket, limit_wei, reserved_wei, revision, last_request_id)
+             VALUES(?,?,?,1,?)`,
+          )
+          .bind(bucket, limitWei, next.toString(), requestId),
+      );
+    }
+
+    // Atomic budget CAS guard: if UPDATE affected 0 rows (concurrent contention), valid=0 rolls back the ENTIRE batch!
+    stmts.push(
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_claim_budgets WHERE bucket=? AND revision=? AND reserved_wei=? AND last_request_id=?) THEN 1 ELSE 0 END`,
+        )
+        .bind(gBudget, bucket, nextBudgetRev, next.toString(), requestId),
+      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?)").bind(gSlot, gBudget),
+    );
+
     try {
       await this.config.db.batch(stmts);
     } catch {
       const existing = await this.#findByIdempotency(subject.subjectId, idempotencyKey);
       if (existing) {
-        if (existing.label !== prepared.claim.label) {
-          throw new PirateClaimServiceError("request_conflict", 409, "idempotency key bound to another label");
+        if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== getAddress(subject.recipient)) {
+          throw new PirateClaimServiceError("request_conflict", 409, "idempotency key bound to another claim");
         }
-        return existing;
+        return { row: existing, created: false };
       }
-      const byLabel = await this.#findByLabel(prepared.claim.label);
-      if (byLabel) throw new PirateClaimServiceError("name_taken", 409, "label already has an original claim");
-      throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist original claim");
+      const latestBudget = await this.config.db
+        .prepare("SELECT limit_wei, reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?")
+        .bind(bucket)
+        .first<{ limit_wei: string; reserved_wei: string }>();
+      if (latestBudget && BigInt(latestBudget.reserved_wei) + maxGasWei > BigInt(latestBudget.limit_wei)) {
+        throw new PirateClaimServiceError("budget_exhausted", 409, "sponsorship gas budget exhausted under contention");
+      }
+      const active = await this.#findActiveSlot(prepared.claim.label);
+      if (active && (!supersede || active.request_id !== supersede.priorSlot.request_id)) {
+        throw new PirateClaimServiceError("name_taken", 409, "label already has an active original claim");
+      }
+      throw new PirateClaimServiceError("service_unavailable", 503, "claim and budget CAS contention; retry request");
     }
-    const saved = await this.#findById(prepared.claim.requestId);
+    const saved = await this.#findById(requestId);
     if (!saved) throw new PirateClaimServiceError("service_unavailable", 503, "persisted claim not found");
-    return saved;
+    return { row: saved, created: true };
   }
 
   async #ensureGrant(row: StoredClaimRow, prepared: PreparedSharedClaimV4): Promise<Hex> {
@@ -386,14 +581,20 @@ export class PirateNameClaimService {
     }
     const payload = { requestHash: prepared.requestHash, grantSigner: prepared.grantSigner, grantSignature };
     const json = JSON.stringify(payload);
-    await this.config.db
-      .prepare(
-        `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, created_at_ms)
-         VALUES(?,'grant',?,?,?)`,
-      )
-      .bind(row.request_id, json, hashJson(payload), this.#nowMs())
-      .run();
-    return grantSignature;
+    try {
+      await this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, created_at_ms)
+           VALUES(?,'grant',?,?,?)`,
+        )
+        .bind(row.request_id, json, hashJson(payload), this.#nowMs())
+        .run();
+      return grantSignature;
+    } catch {
+      const winner = (await this.#loadArtifacts(row.request_id)).grant;
+      if (winner) return (JSON.parse(winner) as { grantSignature: Hex }).grantSignature;
+      throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist grant artifact");
+    }
   }
 
   async #ensureSignedTx(
@@ -402,8 +603,12 @@ export class PirateNameClaimService {
     grantSignature: Hex,
     rpcUrl: string,
   ): Promise<StoredSignedTx> {
+    const maxGasWei = BigInt(row.max_gas_wei);
     const artifacts = await this.#loadArtifacts(row.request_id);
-    if (artifacts.transaction) return JSON.parse(artifacts.transaction) as StoredSignedTx;
+    if (artifacts.transaction) {
+      const saved = JSON.parse(artifacts.transaction) as StoredSignedTx;
+      return this.#validateSignedTxBytes(saved.raw, prepared, grantSignature, saved.nonce, maxGasWei);
+    }
     if (getAddress(this.config.submitterAddress) !== getAddress(prepared.submitter)) {
       throw new PirateClaimServiceError("authority_changed", 503, "configured submitter differs from scope submitter");
     }
@@ -425,46 +630,51 @@ export class PirateNameClaimService {
       value: 0n,
       data,
     });
-    const txHash = keccak256(raw);
-    const stored: StoredSignedTx = {
-      route: "direct",
-      raw,
-      hash: txHash,
-      sender: getAddress(this.config.submitterAddress),
-      nonce,
-    };
-    const json = JSON.stringify(stored);
-    // Persist the exact raw signed transaction BEFORE any broadcast.
-    await this.config.db
-      .prepare(
-        `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, chain_id, sender, nonce, transaction_hash, created_at_ms)
-         VALUES(?,'transaction',?,?,?,?,?,?,?)`,
-      )
-      .bind(
-        row.request_id,
-        json,
-        hashJson(stored),
-        prepared.source.chainId,
-        stored.sender.toLowerCase(),
-        String(nonce),
-        txHash,
-        this.#nowMs(),
-      )
-      .run();
-    return stored;
+    // Validate EVERY signed tx field & signature strictly BEFORE persisting or broadcasting!
+    const verified = await this.#validateSignedTxBytes(raw, prepared, grantSignature, nonce, maxGasWei);
+    const json = JSON.stringify(verified);
+    try {
+      await this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, chain_id, sender, nonce, transaction_hash, created_at_ms)
+           VALUES(?,'transaction',?,?,?,?,?,?,?)`,
+        )
+        .bind(
+          row.request_id, json, hashJson(verified), prepared.source.chainId,
+          verified.sender.toLowerCase(), String(verified.nonce), verified.hash, this.#nowMs(),
+        )
+        .run();
+      return verified;
+    } catch {
+      const winner = (await this.#loadArtifacts(row.request_id)).transaction;
+      if (winner) {
+        const saved = JSON.parse(winner) as StoredSignedTx;
+        return this.#validateSignedTxBytes(saved.raw, prepared, grantSignature, saved.nonce, maxGasWei);
+      }
+      throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist signed transaction artifact");
+    }
   }
 
   async #broadcastAndWait(row: StoredClaimRow, signedTx: StoredSignedTx, rpcUrl: string): Promise<void> {
-    const artifacts = await this.#loadArtifacts(row.request_id);
-    if (artifacts.broadcast) return;
     const client = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
     let state: "acknowledged" | "unknown" = "unknown";
     try {
-      const sentHash = await client.sendRawTransaction({ serializedTransaction: signedTx.raw });
-      if (sentHash.toLowerCase() !== signedTx.hash.toLowerCase()) {
-        throw new PirateClaimServiceError("request_conflict", 503, "broadcast hash differed from signed tx");
+      try {
+        const sentHash = await client.sendRawTransaction({ serializedTransaction: signedTx.raw });
+        if (sentHash.toLowerCase() !== signedTx.hash.toLowerCase()) {
+          throw new PirateClaimServiceError("request_conflict", 503, "broadcast hash differed from signed tx");
+        }
+        state = "acknowledged";
+      } catch (sendError) {
+        // On retry or concurrent convergence, an already-known or already-mined exact tx may be rejected
+        // by sendRawTransaction; check whether the exact transaction is already known on-chain before failing.
+        const existingTx = await client.getTransaction({ hash: signedTx.hash }).catch(() => null);
+        const existingReceipt = existingTx
+          ? null
+          : await client.getTransactionReceipt({ hash: signedTx.hash }).catch(() => null);
+        if (!existingTx && !existingReceipt) throw sendError;
+        state = "acknowledged";
       }
-      state = "acknowledged";
       const receipt = await client.waitForTransactionReceipt({ hash: signedTx.hash });
       if (receipt.status !== "success") {
         throw new PirateClaimServiceError("service_unavailable", 503, "claimFreeName transaction reverted");
@@ -473,14 +683,54 @@ export class PirateNameClaimService {
     } finally {
       const payload = { transactionHash: signedTx.hash, state };
       const json = JSON.stringify(payload);
-      await this.config.db
-        .prepare(
-          `INSERT OR IGNORE INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, created_at_ms)
-           VALUES(?,'broadcast',?,?,?)`,
-        )
-        .bind(row.request_id, json, hashJson(payload), this.#nowMs())
-        .run();
+      try {
+        await this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_claim_artifacts(request_id, kind, payload_json, payload_digest, created_at_ms)
+             VALUES(?,'broadcast',?,?,?)`,
+          )
+          .bind(row.request_id, json, hashJson(payload), this.#nowMs())
+          .run();
+      } catch {
+        const existing = (await this.#loadArtifacts(row.request_id)).broadcast;
+        if (!existing) {
+          throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist broadcast artifact");
+        }
+      }
     }
+  }
+
+  /** Execute or resume a persisted original claim using ONLY its stored PreparedSharedClaimV4. */
+  async #drivePersistedClaim(row: StoredClaimRow, subjectId: string): Promise<PirateClaimView> {
+    const envelope = this.#decodeEnvelope(row);
+    const prepared = envelope.prepared;
+    const opts = await this.config.sourceOptions();
+    const artifacts = await this.#loadArtifacts(row.request_id);
+    const existingSigned = artifacts.transaction ? (JSON.parse(artifacts.transaction) as StoredSignedTx) : undefined;
+
+    // Reconcile first so already-consumed or confirmed expired-unconsumed originals never re-sign or re-send.
+    const precheck = await reconcileSharedClaimV4(opts, {
+      selectionSha256: envelope.selectionSha256,
+      prepared,
+      ...(existingSigned ? { signed: existingSigned } : {}),
+    });
+    if (precheck.state === "consumed" || precheck.state === "expired-unconsumed") {
+      return this.reconcileClaim(row.request_id, subjectId);
+    }
+
+    const nowSec = (opts.now ?? (() => BigInt(Math.floor(Date.now() / 1000))))();
+    if (!existingSigned && nowSec > prepared.submitBy) {
+      // Past submitBy without a signed transaction: do not sign late; return honest reconciliation view.
+      return this.reconcileClaim(row.request_id, subjectId);
+    }
+    if (nowSec > prepared.claim.deadline) {
+      return this.reconcileClaim(row.request_id, subjectId);
+    }
+
+    const grantSignature = await this.#ensureGrant(row, prepared);
+    const signedTx = await this.#ensureSignedTx(row, prepared, grantSignature, opts.rpcUrl);
+    await this.#broadcastAndWait(row, signedTx, opts.rpcUrl);
+    return this.reconcileClaim(row.request_id, subjectId);
   }
 
   async claimFreeName(
@@ -499,25 +749,30 @@ export class PirateNameClaimService {
       throw new PirateClaimServiceError("invalid_label", 422, "eligible free .pirate label requires 8-63 canonical chars");
     }
     const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
-    const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
-    if (existing) {
-      if (existing.label !== input.label || getAddress(existing.recipient) !== recipient) {
-        throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
-      }
-      return this.reconcileClaim(existing.request_id, subject.subjectId);
-    }
-    const slot = await this.#findByLabel(input.label);
-    if (slot) throw new PirateClaimServiceError("name_taken", 409, "label already claimed in durable journal");
-
     try {
+      const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
+      if (existing) {
+        if (existing.label !== input.label || getAddress(existing.recipient) !== recipient) {
+          throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
+        }
+        return await this.#drivePersistedClaim(existing, subject.subjectId);
+      }
+
       const opts = await this.config.sourceOptions();
       const quoted = await quoteScopeClaim(
         opts,
         { tld: this.config.tld, label: input.label, authorization: this.config.authorization },
         this.config.proofs,
       );
+
+      let supersede: SlotSupersedeProof | undefined;
+      const activeSlot = await this.#findActiveSlot(input.label);
+      if (activeSlot) {
+        supersede = await this.#evaluateSlotRelease(activeSlot, quoted.snapshot.quote);
+      }
+
       const requestId = `0x${randomBytes(32).toString("hex")}` as Hex;
-      const prepared = prepareSharedClaimV4(
+      const localPrepared = prepareSharedClaimV4(
         sharedRegistryV4Abi,
         quoted.preparationSource,
         quoted.snapshot,
@@ -526,16 +781,16 @@ export class PirateNameClaimService {
         quoted.observedAt,
         this.config.timing,
       );
-      const row = await this.#persistOriginal(
+      const { row } = await this.#persistOriginal(
         { subjectId: subject.subjectId, recipient },
         input.idempotencyKey,
         quoted.selectionSha256,
-        prepared,
+        localPrepared,
+        supersede,
       );
-      const grantSignature = await this.#ensureGrant(row, prepared);
-      const signedTx = await this.#ensureSignedTx(row, prepared, grantSignature, opts.rpcUrl);
-      await this.#broadcastAndWait(row, signedTx, opts.rpcUrl);
-      return await this.reconcileClaim(row.request_id, subject.subjectId);
+      // Always drive from the persisted winning row (never localPrepared) so concurrent
+      // same-key callers converge on one exact requestId, claim, grant, and transaction.
+      return await this.#drivePersistedClaim(row, subject.subjectId);
     } catch (error) {
       throw mapError(error);
     }
@@ -548,9 +803,7 @@ export class PirateNameClaimService {
       throw new PirateClaimServiceError("not_found", 404, "claim request not found");
     }
     try {
-      const envelope = deserializeWithBigInt<{ selectionSha256: string; prepared: PreparedSharedClaimV4 }>(
-        row.prepared_json,
-      );
+      const envelope = this.#decodeEnvelope(row);
       const artifacts = await this.#loadArtifacts(row.request_id);
       const signed = artifacts.transaction ? (JSON.parse(artifacts.transaction) as StoredSignedTx) : undefined;
       const opts = await this.config.sourceOptions();
