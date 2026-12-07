@@ -5,6 +5,7 @@ import type {
   DanceOperatorReview,
   DanceVerdict,
 } from "../../../../packages/dance/contracts.ts";
+import { sameDanceTarget } from "../../../../packages/dance/production.ts";
 import type { AnyDanceReview } from "./capture.ts";
 import { DanceClientError, privateAccessLost } from "./client.ts";
 import { DanceOwnerReviewSurface } from "./reference-owner-surface.tsx";
@@ -125,26 +126,27 @@ export function createProductionDanceProducer(input: {
         publicityPolicyHash: receipt.publicityPolicyHash, text: "", admission: "review_pending" },
         () => owner.account.current() ? { ...scope, ...owner.account.current()! } : null);
       const held = async (): Promise<never> => { throw Error("dance_fresh_capture_requires_catalogue"); };
-      let songLabel: string | undefined;
-      try {
-        const page = await api.catalogue.options(
-          { communityId: scope.communityId, accountId: scope.accountId, songKey: scope.songKey },
-          signal,
-        );
-        const matched =
-          page.choices.find(
-            (choice) =>
-              choice.songKey === scope.songKey &&
-              choice.songRevision === scope.songRevision &&
-              (choice.reference?.id ?? null) === (scope.reference?.id ?? null),
-          ) ?? page.choices.find((choice) => choice.songKey === scope.songKey);
-        if (matched?.title.trim()) songLabel = matched.title.trim();
-      } catch (error) {
-        if (signal.aborted || privateAccessLost(error)) throw error;
-        // Catalogue metadata is optional for displaying an already-authenticated review.
-      }
-      return { review, songLabel, source: { ...provided, client: { ...provided.client,
+      return { review, source: { ...provided, client: { ...provided.client,
         capture: held, prepareCapture: held } } };
+    },
+    async reviewSongLabel(review: AnyDanceReview, signal: AbortSignal): Promise<string | undefined> {
+      const current = owner.currentOwner();
+      if (disposed || !current) throw new DanceClientError("dance_account_changed");
+      const target = captureTarget(review.capture);
+      if (
+        current.communityId !== target.communityId ||
+        current.accountId !== target.accountId
+      ) {
+        throw new DanceClientError("dance_account_changed");
+      }
+      const page = await api.catalogue.options(
+        { communityId: target.communityId, accountId: target.accountId, songKey: target.songKey },
+        signal,
+      );
+      if (signal.aborted) return undefined;
+      const matched = page.choices.find((choice) => sameDanceTarget(choice, target));
+      const title = matched?.title.trim();
+      return title ? title : undefined;
     },
     dispose() { if (disposed) return; disposed = true; unsubscribe();
       for (const value of [...active]) value.dispose?.(); api.dispose(); owner.dispose(); },
@@ -375,12 +377,18 @@ export function DanceProductionPage(props: {
   onAccessLost(): void;
 }) {
   const route = props.route;
-  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview; songLabel?: string }>();
+  const [loaded, setLoaded] = createSignal<{ source: DanceSourcePorts; review: AnyDanceReview }>();
+  const [songLabel, setSongLabel] = createSignal<string | undefined>(undefined);
   const [songKey, setSongKey] = createSignal(route.kind === "song" ? route.songKey : "");
   const [status, setStatus] = createSignal(route.kind === "post" ? "Loading dance…" : "Loading your recording…");
   const [denied, setDenied] = createSignal(false);
   const request = new AbortController();
-  const clear = () => { loaded()?.source.dispose?.(); setLoaded(undefined); setSongKey(""); };
+  const clear = () => {
+    loaded()?.source.dispose?.();
+    setLoaded(undefined);
+    setSongLabel(undefined);
+    setSongKey("");
+  };
   const unsubscribe = props.producer.account.subscribe(() => {
     request.abort(); clear(); setDenied(true); setStatus("Sign in to view your recording."); props.onAccessLost();
   });
@@ -399,6 +407,19 @@ export function DanceProductionPage(props: {
     void props.producer.reviewSource(route.reviewId, request.signal).then(value => {
       if (request.signal.aborted) { value.source.dispose?.(); return; }
       setLoaded(value);
+      // Optional song title read never blocks rendering the authenticated review or trusted sent date.
+      void props.producer.reviewSongLabel(value.review, request.signal).then(label => {
+        if (request.signal.aborted || loaded()?.review !== value.review) return;
+        setSongLabel(label);
+      }).catch(error => {
+        if (request.signal.aborted) return;
+        if (privateAccessLost(error)) {
+          clear();
+          setDenied(true);
+          setStatus("Sign in to view your recording.");
+          props.onAccessLost();
+        }
+      });
     }).catch(error => {
       if (request.signal.aborted) return;
       clear();
@@ -477,9 +498,9 @@ export function DanceProductionPage(props: {
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
   }
   return <Show when={loaded()} fallback={<main><p role="status">{status()}</p><Show when={denied()}><Button onClick={props.onSignIn}>Sign in</Button></Show><Button onClick={props.onBack}>Back to song</Button></main>} keyed>
-    {value => route.kind === "result" ? <DanceResultPage source={value.source} songLabel={value.songLabel} reviewId={route.reviewId}
+    {value => route.kind === "result" ? <DanceResultPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId}
       onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
-      <DanceReviewPage source={value.source} songLabel={value.songLabel} reviewId={route.reviewId} onBack={props.onBack}
+      <DanceReviewPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId} onBack={props.onBack}
         onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} />}
   </Show>;
 }

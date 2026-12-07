@@ -160,10 +160,10 @@ export const ClaimWaiting: Story = {
       await body.findByRole("button", { name: "Scan palm" }),
     );
     await expect(
-      await body.findByText(/Waiting for Very/),
+      await body.findByText("Scan with the Very app"),
     ).toBeVisible();
     await expect(
-      body.getByText("Scan with the Very app"),
+      body.getByText(/Waiting for Very|Open Very to scan your palm/),
     ).toBeVisible();
     await expect(
       body.getByRole("link", { name: "Open Very" }),

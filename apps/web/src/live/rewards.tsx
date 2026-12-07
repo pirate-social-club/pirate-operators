@@ -174,7 +174,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             amountLabel={verifyingAmountLabel()}
             notice={wallet.notice()}
             busy={wallet.busy()}
-            onScanPalm={() => void wallet.run(() => wallet.verify(creditId()))}
+            onScanPalm={() => wallet.startScanPalm(creditId())}
             onCancel={wallet.dismissClaimPrompt}
           />
         )}
@@ -189,6 +189,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             notice={wallet.notice()}
             busy={wallet.busy()}
             retrying={wallet.failedPolls() >= 5}
+            verifierOpened={wallet.verifierOpened()}
+            onOpenVerifier={wallet.markVerifierOpened}
             onCheck={() => void wallet.run(wallet.resumeVerification)}
             onCancel={wallet.cancelVerification}
           />

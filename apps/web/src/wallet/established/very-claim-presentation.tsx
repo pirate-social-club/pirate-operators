@@ -16,6 +16,30 @@ import {
   Type,
 } from "../../design-system.ts";
 
+export function safeVerifierLaunchUrl(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol === "veros:" && url.hostname === "verify") {
+      return url.toString();
+    }
+    if (url.protocol === "https:") return url.toString();
+    if (
+      url.protocol === "http:" &&
+      (url.hostname === "127.0.0.1" || url.hostname === "localhost")
+    ) {
+      return url.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function VeryClaimPrompt(props: {
   amountLabel?: string;
   notice?: string;
@@ -91,9 +115,13 @@ export function VeryClaimPresentation(props: {
   notice: string;
   busy: boolean;
   retrying: boolean;
+  verifierOpened?: boolean;
+  onOpenVerifier?: () => void;
   onCheck: () => void;
   onCancel: () => void;
 }) {
+  const safeLaunchUrl = () => safeVerifierLaunchUrl(props.intent.launch_url);
+  const waiting = () => props.verifierOpened !== false || !safeLaunchUrl();
   return (
     <Modal
       open
@@ -108,7 +136,7 @@ export function VeryClaimPresentation(props: {
       >
         <section
           data-route-path="/verify/very"
-          data-claim-sheet-state="waiting"
+          data-claim-sheet-state={waiting() ? "waiting" : "ready"}
           class="flex w-full flex-col gap-4 md:gap-5"
         >
           <div
@@ -123,13 +151,17 @@ export function VeryClaimPresentation(props: {
             </ModalTitle>
             <ModalDescription>
               <span role="status">
-                {props.accountLabel
-                  ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
-                  : "Waiting for Very. Come back here when you're done."}
+                {waiting()
+                  ? props.accountLabel
+                    ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
+                    : "Waiting for Very. Come back here when you're done."
+                  : props.accountLabel
+                    ? `Open Very to scan your palm, or scan the QR code below. You'll return to ${props.accountLabel} and this win.`
+                    : "Open Very to scan your palm, or scan the QR code below."}
               </span>
             </ModalDescription>
           </ModalHeader>
-          <Show when={props.qr || props.intent.launch_url}>
+          <Show when={props.qr || safeLaunchUrl()}>
             <div
               data-very-verifier-panel
               class="flex w-full flex-col items-center gap-3 rounded-xl border border-border-soft bg-card p-4"
@@ -152,17 +184,21 @@ export function VeryClaimPresentation(props: {
                   />
                 </div>
               </Show>
-              <Show when={props.intent.launch_url}>
-                <a
-                  href={props.intent.launch_url!}
-                  rel="noreferrer"
-                  class={cn(
-                    buttonVariants(),
-                    "inline-flex h-11 w-full items-center justify-center",
-                  )}
-                >
-                  Open Very
-                </a>
+              <Show when={safeLaunchUrl()}>
+                {(href) => (
+                  <a
+                    href={href()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => props.onOpenVerifier?.()}
+                    class={cn(
+                      buttonVariants(),
+                      "inline-flex h-11 w-full items-center justify-center",
+                    )}
+                  >
+                    Open Very
+                  </a>
+                )}
               </Show>
             </div>
           </Show>

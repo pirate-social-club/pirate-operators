@@ -15,6 +15,7 @@ import {
 } from "./private-reward-scope.ts";
 import { rewardSummary } from "./reward-status.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
+import { safeVerifierLaunchUrl } from "./established/very-claim-presentation.tsx";
 import type {
   RewardCredit,
   RewardWalletView,
@@ -32,6 +33,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [intent, setIntent] = createSignal<VerificationIntent | null>(null),
     [promptCreditId, setPromptCreditId] = createSignal<string | null>(null),
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
+    [verifierOpened, setVerifierOpened] = createSignal(false),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
     [authorityLost, setAuthorityLost] = createSignal(false);
@@ -41,7 +43,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     reloadingAccount = false,
     stopped = false,
     readRequest: AbortController | undefined,
+    pendingPopup: Window | null = null,
     timer: ReturnType<typeof setTimeout> | undefined;
+  function closePopup(target?: Window | null) {
+    if (!target) return;
+    try {
+      if (!target.closed) target.close();
+    } catch {
+      // Ignore cross-origin or synthetic window close restrictions.
+    }
+    if (pendingPopup === target) pendingPopup = null;
+  }
   const summary = createMemo(() =>
     active() && view() ? rewardSummary(view()!, credits()) : null,
   );
@@ -72,6 +84,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setIntent(null);
     setPromptCreditId(null);
     setVerifyingCreditId(null);
+    setVerifierOpened(false);
     setQr("");
     setFailedPolls(0);
     setView(null);
@@ -94,6 +107,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   function invalidateVerification() {
     ++verificationSerial;
     readRequest?.abort();
+    closePopup(pendingPopup);
     clearTimeout(timer);
     timer = undefined;
     return verificationSerial;
@@ -205,6 +219,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         );
         setIntent(null);
         setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
         // The copied WalletWinnings resume machine consumes this URL and claims once.
         // Keep the verified server intent; do not start a competing page-level claim.
@@ -215,6 +230,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         history.replaceState(null, "", "/wallet");
         setIntent(null);
         setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
         await refreshWallet(() => currentVerification(serial));
         if (!currentVerification(serial)) return;
@@ -230,6 +246,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         );
         setIntent(null);
         setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
         return;
       }
@@ -253,56 +270,95 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
-  async function verify(creditId: string) {
-    if (!active()) return;
+  async function verify(
+    creditId: string,
+    options?: { handoffWindow?: Window | null },
+  ) {
+    const handoffWindow = options?.handoffWindow ?? null;
+    let handedOff = false;
+    if (!active()) {
+      closePopup(handoffWindow);
+      return;
+    }
     const serial = invalidateVerification();
+    pendingPopup = handoffWindow;
     setFailedPolls(0);
     setIntent(null);
     setVerifyingCreditId(creditId);
+    setVerifierOpened(false);
     setQr("");
     setNotice("");
     // Verification owns a fresh busy ticket, including when started inside run().
     // An older wrapper's catch/finally must not clear this request's busy state.
-    await perform(
-      async () => {
-        const url = new URL(location.href),
-          candidate =
-            url.pathname === "/verify/very"
-              ? url.searchParams.get("intent")
-              : null,
-          existing =
-            candidate && /^[a-zA-Z0-9_-]{8,128}$/.test(candidate)
-              ? candidate
-              : null;
-        if (url.pathname === "/verify/very" && !existing) {
-          history.replaceState(null, "", "/wallet");
-          setVerifyingCreditId(null);
-          throw Error(
-            "This palm verification link is incomplete. Press Claim to start again.",
-          );
-        }
-        const next = existing ? await data.poll(existing) : await data.intent();
-        if (!currentVerification(serial)) return;
-        setPromptCreditId(null);
-        setIntent(next);
-        const returnTo = `/wallet?claim=${encodeURIComponent(creditId)}`;
-        history.replaceState(
-          null,
-          "",
-          `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
-        );
-        if (next.launch_url) {
-          const image = await QRCode.toDataURL(next.launch_url, {
-            width: 256,
-            margin: 2,
-          });
+    try {
+      await perform(
+        async () => {
+          const url = new URL(location.href),
+            candidate =
+              url.pathname === "/verify/very"
+                ? url.searchParams.get("intent")
+                : null,
+            existing =
+              candidate && /^[a-zA-Z0-9_-]{8,128}$/.test(candidate)
+                ? candidate
+                : null;
+          if (url.pathname === "/verify/very" && !existing) {
+            history.replaceState(null, "", "/wallet");
+            setVerifyingCreditId(null);
+            throw Error(
+              "This palm verification link is incomplete. Press Claim to start again.",
+            );
+          }
+          const next = existing ? await data.poll(existing) : await data.intent();
           if (!currentVerification(serial)) return;
-          setQr(image);
-        }
-        await poll(next.intent_id, creditId, serial);
-      },
-      () => currentVerification(serial),
-    );
+          const safeUrl = safeVerifierLaunchUrl(next.launch_url);
+          if (
+            next.state === "pending" &&
+            safeUrl &&
+            handoffWindow &&
+            !handoffWindow.closed
+          ) {
+            try {
+              handoffWindow.opener = null;
+            } catch {
+              // Ignore read-only opener restrictions.
+            }
+            try {
+              handoffWindow.location.replace(safeUrl);
+              handedOff = true;
+              if (pendingPopup === handoffWindow) pendingPopup = null;
+              setVerifierOpened(true);
+            } catch {
+              closePopup(handoffWindow);
+              setVerifierOpened(false);
+            }
+          } else {
+            closePopup(handoffWindow);
+            setVerifierOpened(false);
+          }
+          setPromptCreditId(null);
+          setIntent(next);
+          const returnTo = `/wallet?claim=${encodeURIComponent(creditId)}`;
+          history.replaceState(
+            null,
+            "",
+            `/verify/very?purpose=reward_claim&return_to=${encodeURIComponent(returnTo)}&intent=${encodeURIComponent(next.intent_id)}`,
+          );
+          if (safeUrl) {
+            const image = await QRCode.toDataURL(safeUrl, {
+              width: 256,
+              margin: 2,
+            });
+            if (!currentVerification(serial)) return;
+            setQr(image);
+          }
+          await poll(next.intent_id, creditId, serial);
+        },
+        () => currentVerification(serial),
+      );
+    } finally {
+      if (!handedOff) closePopup(handoffWindow);
+    }
   }
   async function claim(id: string, resumed = false) {
     if (!active()) return;
@@ -372,6 +428,21 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     intent: () => (active() ? intent() : null),
     promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
+    verifierOpened: () => active() && verifierOpened(),
+    markVerifierOpened() {
+      if (active() && intent()) setVerifierOpened(true);
+    },
+    startScanPalm(creditId: string) {
+      if (busy() || !active()) return;
+      let popup: Window | null = null;
+      try {
+        popup =
+          typeof window.open === "function" ? window.open("", "_blank") : null;
+      } catch {
+        popup = null;
+      }
+      void run(() => verify(creditId, { handoffWindow: popup }));
+    },
     openClaimPrompt(creditId: string) {
       if (!active()) return;
       setNotice("");
@@ -384,6 +455,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         ++busySerial;
         setBusy(false);
         setVerifyingCreditId(null);
+        setVerifierOpened(false);
         setQr("");
         setFailedPolls(0);
       }

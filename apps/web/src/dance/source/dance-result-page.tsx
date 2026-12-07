@@ -237,7 +237,7 @@ export function DanceResultPage(props: {
                   {(r) => (
                     <div class="flex flex-col items-center gap-1">
                       <p class="text-sm text-muted-foreground">
-                        <Show when={props.songLabel}>
+                        <Show when={props.songLabel?.trim()}>
                           {(label) => <>{label()} · </>}
                         </Show>
                         Submitted{" "}
