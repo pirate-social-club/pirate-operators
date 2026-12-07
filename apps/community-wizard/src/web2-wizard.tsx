@@ -310,21 +310,37 @@ export function Web2Wizard() {
     else setStorageError("unreachable");
   }
   // A save lost before this page loaded is reconciled once, on arrival.
-  // Community speech key (PR #136). The section keeps its own save, check
-  // and interrupted-save recovery; it shares the storage step and does not
-  // gate setup.
+  // Community speech key (PR #136), optional on the storage step. Its save,
+  // check and interrupted-save recovery stay in its section: a failed speech
+  // action refreshes state and returns null instead of stopping setup, so
+  // the operator can still continue with storage. An ended pairing still
+  // ends the session.
   async function speechAct(
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
   ): Promise<Web2SpeechOutcome | null> {
-    let outcome: Web2SpeechOutcome | undefined;
-    await perform(async () => {
+    if (busy() || view()?.busy) return null;
+    const ended = (e: unknown) => (e as { status?: number }).status === 401;
+    setBusy(true);
+    try {
       const snap = await send(action, input);
+      setSnapshot(snap);
       const reply = snap.view.outcome;
-      if (reply?.action.startsWith("speech-")) outcome = reply as Web2SpeechOutcome;
-      return snap;
-    });
-    return outcome ?? null;
+      return reply?.action.startsWith("speech-") ? (reply as Web2SpeechOutcome) : null;
+    } catch (e) {
+      if (ended(e)) {
+        setFailure({ kind: "session-ended" });
+        return null;
+      }
+      try {
+        setSnapshot(await api.state());
+      } catch (lost) {
+        if (ended(lost)) setFailure({ kind: "session-ended" });
+      }
+      return null;
+    } finally {
+      setBusy(false);
+    }
   }
   // Saves made on this page settle in saveStorage instead.
   const lostSave = pendingRequest();

@@ -7,6 +7,7 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   NamePage,
+  SpeechKeySection,
   StoragePage,
 } from "./setup-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
@@ -40,6 +41,17 @@ export const AddressesDomainAdded: Story = {
 export const Storage: Story = {
   name: "storage",
   render: () => <StoragePage onBack={back} value="FBK3X9M2QW7RT5LP" />,
+};
+/** Where the host has a speech key vault, the installed storage step adds
+ * the optional ElevenLabs key below storage (web2-speech.tsx renders this
+ * same section). */
+export const StorageWithSpeechKey: Story = {
+  name: "storage-with-speech-key",
+  render: () => (
+    <StoragePage onBack={back} value="FBK3X9M2QW7RT5LP">
+      <SpeechKeySection state="entry" value="" />
+    </StoragePage>
+  ),
 };
 export const ConnectWallet: Story = {
   name: "connect-wallet",

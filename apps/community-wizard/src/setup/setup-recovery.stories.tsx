@@ -1,5 +1,13 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { AddDomainPage, ApprovalPage, CodePage, ConnectDomainPage, NamePage, StoragePage } from "./setup-pages.tsx";
+import {
+  AddDomainPage,
+  ApprovalPage,
+  CodePage,
+  ConnectDomainPage,
+  NamePage,
+  SpeechKeySection,
+  StoragePage,
+} from "./setup-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
@@ -60,6 +68,30 @@ export const StorageNotChecked: Story = {
 export const StorageSavedNotChecked: Story = {
   name: "storage-saved-not-checked",
   render: () => <StoragePage error="saved-unchecked" onBack={back} value="FBK3X9M2QW7RT5LP" />,
+};
+export const SpeechKeyDeclined: Story = {
+  name: "speech-key-declined",
+  render: () => (
+    <StoragePage onBack={back} value="">
+      <SpeechKeySection error="declined" state="entry" value="sk_3f9a7c2e1b8d4a6f0e5c" />
+    </StoragePage>
+  ),
+};
+export const SpeechSaveInterrupted: Story = {
+  name: "speech-save-interrupted",
+  render: () => (
+    <StoragePage onBack={back} value="">
+      <SpeechKeySection error="unreachable" state="interrupted" value="" />
+    </StoragePage>
+  ),
+};
+export const SpeechKeySaved: Story = {
+  name: "speech-key-saved",
+  render: () => (
+    <StoragePage onBack={back} value="">
+      <SpeechKeySection state="saved" value="" />
+    </StoragePage>
+  ),
 };
 export const ApprovalNotFinished: Story = {
   name: "approval-not-finished",

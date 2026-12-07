@@ -4,6 +4,7 @@
 import { For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Button } from "@/components/actions/button/button";
+import { Type } from "@/components/data-display/type/type";
 import { IconCheckCircle, IconGlobe } from "@/components/media/icons";
 import { cn } from "@/lib/cn";
 import {
@@ -221,7 +222,7 @@ export function StoragePage(
     error?: keyof typeof STORAGE_ERRORS;
     filebaseUrl?: string;
     onBack?: () => void;
-    /** Further keys collected on this step, such as the community speech key. */
+    /** Optional keys collected on this step: the speech key section. */
     children?: JSX.Element;
   },
 ) {
@@ -255,6 +256,109 @@ export function StoragePage(
       />
       {props.children}
     </SetupShell>
+  );
+}
+
+export type SpeechKeyState = "entry" | "replace" | "saved" | "interrupted";
+
+const SPEECH_ERRORS = {
+  empty: "Enter a key.",
+  declined: "ElevenLabs declined this key.",
+  revoked: "ElevenLabs declined the saved key. Enter a new one.",
+  unchecked: "Couldn’t check this key. It wasn’t saved.",
+  "check-failed": "ElevenLabs didn’t answer. Try again.",
+  "not-saved": "Not saved. Enter the key again.",
+  unreachable: "Couldn’t reach your server. Try again.",
+} as const;
+export type SpeechKeyError = keyof typeof SPEECH_ERRORS;
+
+export interface SpeechKeySectionProps {
+  state: SpeechKeyState;
+  value: string;
+  onInput?: (value: string) => void;
+  error?: SpeechKeyError;
+  busy?: boolean;
+  /** Save the entered key (entry and replace). */
+  onSave?: () => void;
+  /** Check the saved key, or whether an interrupted save landed. */
+  onCheck?: () => void;
+  onReplace?: () => void;
+  /** Leave replace, or drop an interrupted save to enter the key again. */
+  onCancel?: () => void;
+}
+
+/** The community speech key, below storage on the storage step. It is not
+ * needed to continue: its field has no required mark and its actions are
+ * secondary to the step's Save. */
+export function SpeechKeySection(props: SpeechKeySectionProps) {
+  const fieldError = () =>
+    props.error === "empty" || props.error === "declined" || props.error === "revoked"
+      ? SPEECH_ERRORS[props.error]
+      : undefined;
+  const note = () => (props.error && !fieldError() ? SPEECH_ERRORS[props.error] : undefined);
+  return (
+    <section aria-labelledby="speech-key-title" class="flex flex-col gap-5 border-t border-border-soft pt-7">
+      <div class="flex flex-col gap-1">
+        <Type as="h2" class="m-0 font-sans leading-7" id="speech-key-title" variant="h4">
+          ElevenLabs key
+        </Type>
+        <Type as="p" class="text-muted-foreground" variant="body">
+          For Study and Karaoke.
+        </Type>
+      </div>
+      <Show
+        when={props.state === "saved" || props.state === "interrupted"}
+        fallback={
+          <>
+            <SetupField
+              error={fieldError()}
+              label="API key"
+              note={note()}
+              onInput={props.onInput}
+              optional
+              type="password"
+              value={props.value}
+            />
+            <div class="flex justify-end gap-3">
+              <Show when={props.state === "replace"}>
+                <Button disabled={props.busy} onClick={props.onCancel} variant="ghost">
+                  Cancel
+                </Button>
+              </Show>
+              <Button disabled={props.busy} onClick={props.onSave} variant="outline">
+                Save key
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <div class="flex flex-wrap items-center gap-3">
+          <Show
+            when={props.state === "saved"}
+            fallback={<p class="min-w-0 flex-1 text-base leading-6">The last save didn’t finish.</p>}
+          >
+            <p class="flex min-w-0 flex-1 items-center gap-2 text-base leading-6">
+              <IconCheckCircle aria-hidden="true" class="size-5 shrink-0 text-success" />
+              Key saved
+            </p>
+          </Show>
+          <Button disabled={props.busy} onClick={props.onCheck} size="sm" variant="outline">
+            Check
+          </Button>
+          <Button
+            disabled={props.busy}
+            onClick={props.state === "saved" ? props.onReplace : props.onCancel}
+            size="sm"
+            variant="outline"
+          >
+            {props.state === "saved" ? "Replace" : "Enter again"}
+          </Button>
+        </div>
+        <Show when={props.error}>
+          <SetupAlert>{SPEECH_ERRORS[props.error!]}</SetupAlert>
+        </Show>
+      </Show>
+    </section>
   );
 }
 

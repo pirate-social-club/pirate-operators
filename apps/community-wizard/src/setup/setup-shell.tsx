@@ -202,6 +202,8 @@ export interface SetupFieldProps {
   /** Something else failed, such as a service check: shown under the input only. */
   note?: string;
   type?: "text" | "password";
+  /** Not needed to continue: no required mark. */
+  optional?: boolean;
   inputmode?: string;
   autocomplete?: string;
   placeholder?: string;
@@ -212,15 +214,17 @@ export function SetupField(props: SetupFieldProps) {
     <TextField
       class="gap-2"
       onChange={(value: string) => props.onInput?.(value)}
-      required
+      required={!props.optional}
       validationState={props.error ? "invalid" : "valid"}
       value={props.value}
     >
       <TextFieldLabel class="text-sm leading-5">
         {props.label}
-        <span aria-hidden="true" class="ms-[3px] font-normal text-destructive-text">
-          *
-        </span>
+        <Show when={!props.optional}>
+          <span aria-hidden="true" class="ms-[3px] font-normal text-destructive-text">
+            *
+          </span>
+        </Show>
       </TextFieldLabel>
       <TextFieldInput
         autocomplete={props.autocomplete ?? "off"}
