@@ -830,12 +830,12 @@ test("karaokeAttempt writes publicKaraokeResult before settleTicket and repairs 
       reads: {
         transport: async (input: string | URL) => {
           const u = String(input);
-          if (u.includes(postPin.cid)) {
+          if (u.includes(postPin.uri.slice("ipfs://".length))) {
             return new Response(postBytes, {
               headers: { "content-type": "application/json" },
             });
           }
-          if (u.includes(audioPin.cid)) {
+          if (u.includes(audioPin.uri.slice("ipfs://".length))) {
             return new Response(audioBytes, {
               headers: { "content-type": "audio/mpeg" },
             });
