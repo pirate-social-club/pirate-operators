@@ -119,11 +119,18 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!current()) return;
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
+    const superseded = () => active() && current() && serial !== refreshSerial;
     readRequest?.abort();
     const request = new AbortController();
     readRequest = request;
     const lifetime = { signal: request.signal, current: belongs };
-    const wallet = await privateRequest(() => data.wallet(lifetime), belongs);
+    let wallet: RewardWalletView;
+    try {
+      wallet = await privateRequest(() => data.wallet(lifetime), belongs);
+    } catch (error) {
+      if (superseded() && !rewardAuthorityLost(error)) return;
+      throw error;
+    }
     if (!belongs()) return;
     const owner = rewardWalletOwner(wallet);
     const previousOwner = view() ? rewardWalletOwner(view()!) : null;
@@ -133,10 +140,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       else location.replace("/wallet");
       return;
     }
-    const rows = await privateRequest(
-      () => data.credits(owner, lifetime),
-      belongs,
-    );
+    let rows: RewardCredit[];
+    try {
+      rows = await privateRequest(
+        () => data.credits(owner, lifetime),
+        belongs,
+      );
+    } catch (error) {
+      if (superseded() && !rewardAuthorityLost(error)) return;
+      throw error;
+    }
     if (!belongs()) return;
     rewardSummary(wallet, rows);
     const previous = view();
@@ -209,50 +222,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!currentVerification(serial)) return;
     clearTimeout(timer);
     timer = undefined;
+    let next: VerificationIntent;
     try {
-      const next = await data.poll(id);
-      if (!currentVerification(serial)) return;
-      setFailedPolls(0);
-      setIntent(next);
-      if (next.state === "verified") {
-        history.replaceState(
-          null,
-          "",
-          `/wallet?claim=${encodeURIComponent(creditId)}`,
-        );
-        setIntent(null);
-        setVerifyingCreditId(null);
-        setVerifierOpened(false);
-        setQr("");
-        // The copied WalletWinnings resume machine consumes this URL and claims once.
-        // Keep the verified server intent; do not start a competing page-level claim.
-        await refreshWallet(() => currentVerification(serial));
-        return;
-      }
-      if (next.state === "subject_conflict") {
-        history.replaceState(null, "", "/wallet");
-        setIntent(null);
-        setVerifyingCreditId(null);
-        setVerifierOpened(false);
-        setQr("");
-        await refreshWallet(() => currentVerification(serial));
-        if (!currentVerification(serial)) return;
-        setNotice(
-          "This palm scan is linked to another reward account. Your amount stays held; contact support.",
-        );
-        return;
-      }
-      if (next.state === "expired") {
-        history.replaceState(null, "", "/wallet");
-        setNotice(
-          "Verification expired. Your winnings stay held. Press Claim again.",
-        );
-        setIntent(null);
-        setVerifyingCreditId(null);
-        setVerifierOpened(false);
-        setQr("");
-        return;
-      }
+      next = await data.poll(id);
     } catch (error) {
       if (currentVerification(serial) && rewardAuthorityLost(error)) {
         loseAuthority();
@@ -268,7 +240,65 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           );
           return;
         }
+        timer = setTimeout(() => void poll(id, creditId, serial), 3000);
       }
+      return;
+    }
+    if (!currentVerification(serial)) return;
+    setFailedPolls(0);
+    setIntent(next);
+    if (next.state === "verified") {
+      history.replaceState(
+        null,
+        "",
+        `/wallet?claim=${encodeURIComponent(creditId)}`,
+      );
+      setIntent(null);
+      setVerifyingCreditId(null);
+      setVerifierOpened(false);
+      setQr("");
+      // The copied WalletWinnings resume machine consumes this URL and claims once.
+      // Keep the verified server intent; do not start a competing page-level claim.
+      // Terminal verification must never fall back into poll failure handling or reschedule polling.
+      try {
+        await refreshWallet(() => currentVerification(serial));
+      } catch (error) {
+        if (currentVerification(serial) && rewardAuthorityLost(error)) {
+          loseAuthority();
+        }
+      }
+      return;
+    }
+    if (next.state === "subject_conflict") {
+      history.replaceState(null, "", "/wallet");
+      setIntent(null);
+      setVerifyingCreditId(null);
+      setVerifierOpened(false);
+      setQr("");
+      try {
+        await refreshWallet(() => currentVerification(serial));
+      } catch (error) {
+        if (currentVerification(serial) && rewardAuthorityLost(error)) {
+          loseAuthority();
+          return;
+        }
+      }
+      if (!currentVerification(serial)) return;
+      setNotice(
+        "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+      );
+      return;
+    }
+    if (next.state === "expired") {
+      history.replaceState(null, "", "/wallet");
+      setNotice(
+        "Verification expired. Your winnings stay held. Press Claim again.",
+      );
+      setIntent(null);
+      setVerifyingCreditId(null);
+      setVerifierOpened(false);
+      setQr("");
+      return;
     }
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
