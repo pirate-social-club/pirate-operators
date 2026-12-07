@@ -614,8 +614,11 @@ export async function publishSignedZone(
 export async function probeAuthoritativeZoneHealth(options: {
   host?: string;
   port?: number;
-  /** Delegated IP address represented by host/port (defaults to host; used when probing via local port-forward). */
+  /** Delegated IP address represented by a local loopback port-forward fixture.
+   * Refused unless `allowLocalForwardingOverride === true` AND `host` is loopback. */
   delegatedAddress?: string;
+  /** Explicitly opt into fixture-scoped loopback forwarding address override (disallowed in production). */
+  allowLocalForwardingOverride?: boolean;
   /** Optional list of all delegated authoritative endpoints to probe; every endpoint must verify. */
   endpoints?: Array<{ host: string; port: number; delegatedAddress?: string }>;
   zone: string;
@@ -648,6 +651,15 @@ export async function probeAuthoritativeZoneHealth(options: {
   let allEndpointsValid = true;
 
   for (const endpoint of endpoints) {
+    const isLoopbackHost =
+      endpoint.host === "127.0.0.1" || endpoint.host === "::1" || endpoint.host.toLowerCase() === "localhost";
+    if (endpoint.delegatedAddress !== undefined && endpoint.delegatedAddress !== endpoint.host) {
+      if (options.allowLocalForwardingOverride !== true || !isLoopbackHost) {
+        throw new Error(
+          `delegated_address_override_refused: delegatedAddress override (${endpoint.delegatedAddress}) is only permitted for explicit local loopback forwarding fixtures`,
+        );
+      }
+    }
     const endpointLabel = endpoint.delegatedAddress ?? endpoint.host;
     const [dnskeyRes, soaRes] = await Promise.all([
       queryDnsUdp({ host: endpoint.host, port: endpoint.port, name: zone, type: "DNSKEY", rd: false, dnssecOk: true }),

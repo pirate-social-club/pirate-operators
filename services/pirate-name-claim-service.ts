@@ -688,17 +688,35 @@ export class PirateNameClaimService {
           "chain pending nonce lags behind a canonically consumed claim",
         );
       }
-      // Confirmed expired-unconsumed: verify the old transaction has neither a receipt nor a pending mempool entry.
-      const priorReceipt = await client.getTransactionReceipt({ hash: priorSigned.hash }).catch(() => null);
-      if (priorReceipt) {
+      // Confirmed expired-unconsumed: require explicit JSON-RPC `null` (not-found) on BOTH
+      // eth_getTransactionReceipt and eth_getTransactionByHash. Any transport/HTTP/timeout error
+      // is unknown and MUST fail closed without releasing the nonce reservation.
+      let priorReceipt: unknown;
+      let priorMempoolTx: unknown;
+      try {
+        priorReceipt = await client.request({
+          method: "eth_getTransactionReceipt",
+          params: [priorSigned.hash],
+        });
+        priorMempoolTx = await client.request({
+          method: "eth_getTransactionByHash",
+          params: [priorSigned.hash],
+        });
+      } catch {
+        throw new PirateClaimServiceError(
+          "service_unavailable",
+          503,
+          "unable to verify expired prior nonce transaction absence; preserving nonce reservation",
+        );
+      }
+      if (priorReceipt !== null) {
         throw new PirateClaimServiceError(
           "service_unavailable",
           503,
           "expired prior nonce transaction has an on-chain receipt",
         );
       }
-      const priorMempoolTx = await client.getTransaction({ hash: priorSigned.hash }).catch(() => null);
-      if (priorMempoolTx) {
+      if (priorMempoolTx !== null) {
         throw new PirateClaimServiceError(
           "service_unavailable",
           503,

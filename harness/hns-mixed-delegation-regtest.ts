@@ -370,6 +370,7 @@ async function main() {
       host: "127.0.0.1",
       port: pdnsPirate.dnsPort,
       delegatedAddress: pirateNsIp,
+      allowLocalForwardingOverride: true,
       zone: "pirate.",
       requiredPayloads: [
         { name: "member001.pirate.", type: "A" },
@@ -414,6 +415,7 @@ async function main() {
       host: "127.0.0.1",
       port: pdnsPirate.dnsPort,
       delegatedAddress: pirateNsIp,
+      allowLocalForwardingOverride: true,
       zone: "pirate.",
       requiredPayloads: [
         { name: "member001.pirate.", type: "A" },

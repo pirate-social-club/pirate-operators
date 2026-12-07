@@ -535,8 +535,9 @@ export interface ApplyObservationOptions {
   maxTipAgeSeconds?: number;
   /** Maximum age for pending DS submission evidence before falling back to unsecured/drifted. Default 86400s. */
   maxPendingAgeSeconds?: number;
-  /** Resolved IP addresses of parent NS targets when the parent omits inline GLUE4/GLUE6/SYNTH4/SYNTH6. */
-  resolvedDelegatedAddresses?: readonly string[];
+  /** Resolved IP addresses keyed by normalized parent NS target FQDN (e.g. "ns2.example.net." -> ["10.251.1.20"]).
+   * Every parent NS target without inline glue MUST resolve here and be probed before routing is qualified. */
+  resolvedDelegatedNsAddresses?: Record<string, readonly string[]>;
 }
 
 function sameDnskey(a: DnskeyRecord, b: DnskeyRecord): boolean {
@@ -768,21 +769,46 @@ export function applyParentAndZoneObservation(
     verifiedSignerDs.some((vds) => sameDs(vds, ds)),
   );
 
-  // Verify the health probe actually covered the delegated zone and every delegated parent endpoint!
+  // Verify the health probe actually covered the delegated zone AND every delegated parent endpoint
+  // (all inline GLUE4/GLUE6/SYNTH4/SYNTH6 addresses AND every separate unglued NS target).
+  const normalizeNsFqdn = (ns: string) => ns.trim().toLowerCase().replace(/\.$/, "") + ".";
   const probedZoneMatches =
     typeof zoneHealth.probedZone === "string" &&
     zoneHealth.probedZone.toLowerCase().replace(/\.$/, "") + "." === zone;
-  const rawParentDelegatedIps = [
+  const inlineGlueByNs = new Map<string, string[]>();
+  const addInlineGlue = (ns: string, address: string) => {
+    const key = normalizeNsFqdn(ns);
+    const list = inlineGlueByNs.get(key) ?? [];
+    list.push(address);
+    inlineGlueByNs.set(key, list);
+  };
+  for (const g of parent.glue4) addInlineGlue(g.ns, g.address);
+  for (const g of parent.glue6 ?? []) addInlineGlue(g.ns, g.address);
+
+  const resolvedByNs = new Map<string, readonly string[]>();
+  for (const [ns, ips] of Object.entries(options.resolvedDelegatedNsAddresses ?? {})) {
+    resolvedByNs.set(normalizeNsFqdn(ns), ips);
+  }
+
+  const requiredDelegatedRawIps: string[] = [
     ...parent.glue4.map((g) => g.address),
     ...(parent.glue6 ?? []).map((g) => g.address),
     ...(parent.synth4 ?? []),
     ...(parent.synth6 ?? []),
   ];
-  const effectiveDelegatedRawIps =
-    rawParentDelegatedIps.length > 0
-      ? rawParentDelegatedIps
-      : [...(options.resolvedDelegatedAddresses ?? [])];
-  const canonicalDelegatedIps = effectiveDelegatedRawIps.map(canonicalizeIpAddress);
+  let allNsTargetsAccountedFor = true;
+  for (const rawNs of parent.nsTargets) {
+    const nsKey = normalizeNsFqdn(rawNs);
+    const inlineForNs = inlineGlueByNs.get(nsKey) ?? [];
+    const resolvedForNs = resolvedByNs.get(nsKey) ?? [];
+    if (inlineForNs.length === 0 && resolvedForNs.length === 0) {
+      allNsTargetsAccountedFor = false;
+      break;
+    }
+    requiredDelegatedRawIps.push(...resolvedForNs);
+  }
+
+  const canonicalDelegatedIps = requiredDelegatedRawIps.map(canonicalizeIpAddress);
   const canonicalProbedIps = new Set(
     (zoneHealth.probedAddresses ?? [])
       .map(canonicalizeIpAddress)
@@ -796,6 +822,7 @@ export function applyParentAndZoneObservation(
     parent.rootExists &&
     parent.nameState === "CLOSED" &&
     unparsedRecordsClear &&
+    allNsTargetsAccountedFor &&
     canonicalDelegatedIps.length > 0 &&
     canonicalDelegatedIps.every((ip) => ip !== null && canonicalProbedIps.has(ip));
 

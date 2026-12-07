@@ -33,6 +33,7 @@ import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import {
   buildSignedZonePlan,
   PowerDnsClient,
+  probeAuthoritativeZoneHealth,
   projectV4ClaimsForZone,
   publishSignedZone,
   type PowerDnsCryptokey,
@@ -264,6 +265,7 @@ test("Claim service resumes after temporary signer outage across restart and all
     //     explicit same-key POST retry MUST resume the exact stored grant, signed tx hash & nonce
     //     with ZERO extra signGrant or signSubmitterTx calls!
     let dropFirstBroadcast = true;
+    let failPriorTxLookup = false;
     const baseOpts = await stack.sourceOptions();
     const rpcProxy = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -272,6 +274,10 @@ test("Claim service resumes after temporary signer outage across restart and all
       if (dropFirstBroadcast && bodyStr.includes("eth_sendRawTransaction")) {
         dropFirstBroadcast = false;
         res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: -32000, message: "transient rpc outage before broadcast" } }));
+        return;
+      }
+      if (failPriorTxLookup && (bodyStr.includes("eth_getTransactionReceipt") || bodyStr.includes("eth_getTransactionByHash"))) {
+        res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: -32000, message: "rpc timeout checking prior tx" } }));
         return;
       }
       const upstream = await fetch(baseOpts.rpcUrl, {
@@ -365,11 +371,30 @@ test("Claim service resumes after temporary signer outage across restart and all
         .first();
       assert.equal(member5TxWhilePending, null, "contending claim must not persist conflicting nonce artifact");
 
-      // Advance chain past member004's deadline -> canonically expired-unconsumed -> next ordinary claim
-      // for a DIFFERENT label (`member006`) safely recovers the unused nonce and succeeds!
+      // Advance chain past member004's deadline -> canonically expired-unconsumed.
+      // First: an RPC 503 during eth_getTransactionReceipt / eth_getTransactionByHash is UNKNOWN
+      // and MUST preserve the active nonce reservation rather than treating the error as not-found!
       await stack.testClient.increaseTime({ seconds: 1000 });
       await stack.settle();
-      const recoveredClaim = await callApi(svc2, "/api/pirate-names/claims", "POST", "b", {
+      failPriorTxLookup = true;
+      const unknownLookup = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "b", {
+        idempotencyKey: "recover-nonce-00001",
+        label: "member006",
+      });
+      assert.equal(unknownLookup.status, 503);
+      const releaseDuringOutage = await stack.db
+        .prepare("SELECT request_id FROM pirate_v4_nonce_releases WHERE request_id=?")
+        .bind(strandedTx.request_id)
+        .first();
+      assert.equal(releaseDuringOutage, null, "RPC 503 during tx absence check must not release nonce");
+      const member6TxDuringOutage = await stack.db
+        .prepare("SELECT kind FROM pirate_v4_claim_artifacts WHERE kind='transaction' AND request_id=(SELECT request_id FROM pirate_v4_claims WHERE label='member006')")
+        .first();
+      assert.equal(member6TxDuringOutage, null, "RPC 503 must not persist a conflicting tx artifact");
+
+      // Once the RPC returns explicit JSON-RPC null for both lookups, retrying recovers the unused nonce!
+      failPriorTxLookup = false;
+      const recoveredClaim = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "b", {
         idempotencyKey: "recover-nonce-00001",
         label: "member006",
       });
@@ -1032,6 +1057,64 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
   assert.equal(evaluateDsDelegationState(wrongAuthority, now + 15, 300).delegationSecurity, "bogus");
   assert.equal(evaluateDsDelegationState(wrongAuthority, now + 15, 300).authenticatedRoutingAllowed, false);
 
+  // Mixed inline-glue + separate unglued NS target:
+  // 1) Unresolved unglued NS target (`ns2.example.net.`) MUST withhold routing even though `ns1.pirate.` has inline glue!
+  const mixedParent = parentWithDs(now + 15, [ds1], {
+    glue4: [{ ns: "ns1.pirate.", address: "10.251.1.10" }],
+    nsTargets: ["ns2.example.net."],
+  });
+  const mixedUnresolved = applyParentAndZoneObservation(state, mixedParent, {
+    checkedAtSeconds: now + 15,
+    probedZone: "pirate.",
+    probedAddresses: ["10.251.1.10"],
+    liveDnskeys: [k1.dnskey],
+    verifiedDnskeySigners: [k1.dnskey],
+    verifiedDnskeySigningKeyTags: [k1.keyTag],
+    verifiedSoaKeyTags: [k1.keyTag],
+    verifiedPayloadChecks: goodPayloads,
+    dnssecValid: true,
+  });
+  assert.equal(evaluateDsDelegationState(mixedUnresolved, now + 15, 300).authenticatedRoutingAllowed, false);
+
+  // 2) Resolved `ns2.example.net.` -> `10.251.1.20` STILL withholds routing if only `10.251.1.10` was probed!
+  const mixedPartiallyProbed = applyParentAndZoneObservation(
+    state,
+    mixedParent,
+    {
+      checkedAtSeconds: now + 15,
+      probedZone: "pirate.",
+      probedAddresses: ["10.251.1.10"],
+      liveDnskeys: [k1.dnskey],
+      verifiedDnskeySigners: [k1.dnskey],
+      verifiedDnskeySigningKeyTags: [k1.keyTag],
+      verifiedSoaKeyTags: [k1.keyTag],
+      verifiedPayloadChecks: goodPayloads,
+      dnssecValid: true,
+    },
+    { resolvedDelegatedNsAddresses: { "ns2.example.net.": ["10.251.1.20"] } },
+  );
+  assert.equal(evaluateDsDelegationState(mixedPartiallyProbed, now + 15, 300).authenticatedRoutingAllowed, false);
+
+  // 3) Once BOTH `10.251.1.10` and `10.251.1.20` are probed and verified -> `secure`!
+  const mixedAllProbed = applyParentAndZoneObservation(
+    state,
+    mixedParent,
+    {
+      checkedAtSeconds: now + 15,
+      probedZone: "pirate.",
+      probedAddresses: ["10.251.1.10", "10.251.1.20"],
+      liveDnskeys: [k1.dnskey],
+      verifiedDnskeySigners: [k1.dnskey],
+      verifiedDnskeySigningKeyTags: [k1.keyTag],
+      verifiedSoaKeyTags: [k1.keyTag],
+      verifiedPayloadChecks: goodPayloads,
+      dnssecValid: true,
+    },
+    { resolvedDelegatedNsAddresses: { "ns2.example.net.": ["10.251.1.20"] } },
+  );
+  assert.equal(evaluateDsDelegationState(mixedAllProbed, now + 15, 300).delegationSecurity, "secure");
+  assert.equal(evaluateDsDelegationState(mixedAllProbed, now + 15, 300).authenticatedRoutingAllowed, true);
+
   // Missing required payload checks -> cannot qualify `secure`!
   const noPayloads = applyParentAndZoneObservation(state, parentWithDs(now + 16, [ds1]), {
     checkedAtSeconds: now + 16,
@@ -1238,4 +1321,28 @@ test("Cryptographic RFC 4034 RRSIG verification rejects forged signatures and no
     cacheWindowSeconds: 21_600,
   };
   assert.equal(canRetireManagedZone(participating, cleanRemovedParent, ["ns1.pirate."], retireOpts), false, "destructive retirement is explicitly disabled in Assignment 2");
+});
+
+test("probeAuthoritativeZoneHealth refuses delegatedAddress overrides outside explicit local loopback fixtures", async () => {
+  await assert.rejects(
+    () =>
+      probeAuthoritativeZoneHealth({
+        host: "127.0.0.1",
+        port: 5353,
+        delegatedAddress: "10.251.1.10",
+        zone: "pirate.",
+      }),
+    /delegated_address_override_refused/,
+  );
+  await assert.rejects(
+    () =>
+      probeAuthoritativeZoneHealth({
+        host: "198.51.100.1",
+        port: 53,
+        delegatedAddress: "203.0.113.55",
+        allowLocalForwardingOverride: true,
+        zone: "pirate.",
+      }),
+    /delegated_address_override_refused/,
+  );
 });
