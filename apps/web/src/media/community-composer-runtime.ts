@@ -84,9 +84,6 @@ export function createCommunityComposerRuntime(
       { ownedWrite: true },
     );
     const [lyrics, setLyrics] = createSignal("", { ownedWrite: true });
-    const [allowsDerivatives, setAllowsDerivatives] = createSignal<
-      boolean | null
-    >(null, { ownedWrite: true });
     const [busy, setBusy] = createSignal(false, { ownedWrite: true });
     const [uploading, setUploading] = createSignal(false, { ownedWrite: true });
     const [uploadProgress, setUploadProgress] =
@@ -148,7 +145,6 @@ export function createCommunityComposerRuntime(
           vocalAudioUpload: next.files.vocals,
         });
         setLyrics(next.body.lyrics);
-        setAllowsDerivatives(next.body.terms?.allowsDerivatives ?? null);
       }
     };
     try {
@@ -359,7 +355,6 @@ export function createCommunityComposerRuntime(
       record,
       song,
       lyrics,
-      allowsDerivatives,
       busy,
       uploading,
       uploadProgress,
@@ -375,10 +370,6 @@ export function createCommunityComposerRuntime(
       setLyrics: (next: string) => {
         owner.assert();
         if (!latest) setLyrics(next);
-      },
-      setAllowsDerivatives: (next: boolean) => {
-        owner.assert();
-        if (!latest) setAllowsDerivatives(next);
       },
       setError: (next: string) => {
         if (active()) setError(next);
@@ -431,7 +422,6 @@ export function createCommunityComposerRuntime(
           setSelectedId(undefined);
           setSong({});
           setLyrics("");
-          setAllowsDerivatives(null);
           setDraftVersion((value) => value + 1);
         }),
       stopUpload: () => {

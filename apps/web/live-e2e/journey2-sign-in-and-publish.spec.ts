@@ -543,17 +543,13 @@ for (const viewport of [
       await page.locator("#song-stem-instrumental").setInputFiles(mp3File);
       await page.locator("#song-stem-vocals").setInputFiles(mp3File);
       await page.locator("#song-track-title").fill("Midnight Waves");
-      await page.getByRole("button", { name: "Next", exact: true }).click();
-
-      // Step 2: Release policy — human copy, zero raw policy slug, zero checkboxes.
-      await expect(
-        page.getByRole("heading", { name: "Release policy" }),
-      ).toBeVisible();
-      const rightsText = (await page.locator("main").textContent()) ?? "";
-      expect(rightsText).not.toContain("pirate-owner-catalog/2026-11-13/1");
-      expect(rightsText.toLowerCase()).not.toContain("pirate");
+      // Song has no release-settings or videos choice: Next uploads at once.
+      const songText = (await page.locator("main").textContent()) ?? "";
+      expect(songText).not.toContain("pirate-owner-catalog/2026-11-13/1");
+      expect(songText).not.toContain("Release policy");
+      expect(songText).not.toMatch(/derivative|post videos/i);
       await expect(page.getByRole("checkbox")).toHaveCount(0);
-      await page.getByText("Allow derivative use", { exact: true }).click();
+      await expect(page.getByRole("radio")).toHaveCount(0);
 
       // Hold master audio first (0 of 3 files, zero fabricated percentage),
       // then release master and hold instrumental (1 of 3 files), Stop, and resume (still 1 of 3 files).
@@ -581,12 +577,12 @@ for (const viewport of [
       await expect(stopButton).toBeVisible();
       await stopButton.click();
 
-      // Stopping returns cleanly to Release policy; holding instrumental and vocals on
+      // Stopping returns cleanly to Song; holding instrumental and vocals on
       // resume proves recovered progress starts from the 1 already-confirmed file and
       // advances to 2 of 3 files after instrumental completes.
-      await expect(
-        page.getByRole("heading", { name: "Release policy" }),
-      ).toBeVisible({ timeout: 5000 });
+      await expect(page.locator("#song-track-title")).toBeVisible({
+        timeout: 5000,
+      });
       let releaseInstrumental2!: () => void;
       let releaseVocals!: () => void;
       state.dropCurrentInstrumental = true;
@@ -610,15 +606,17 @@ for (const viewport of [
       releaseVocals();
       state.vocalsGate = null;
 
-      // Step 3: Review — human labels ("Catalog release", "English", "Allowed"), zero raw IDs or disclaimers.
+      // Step 2: Review — Song, Lyrics and a human language label; no release
+      // policy or videos row, zero raw IDs or disclaimers.
       await expect(page.getByRole("heading", { name: "Review" })).toBeVisible({
         timeout: 5000,
       });
       const reviewText = (await page.locator("main").textContent()) ?? "";
       expect(reviewText).toContain("Midnight Waves");
-      expect(reviewText).toContain("Catalog release");
       expect(reviewText).toContain("English");
-      expect(reviewText).toContain("Allowed");
+      expect(reviewText).not.toContain("Release policy");
+      expect(reviewText).not.toContain("Catalog release");
+      expect(reviewText).not.toMatch(/derivative|post videos/i);
       expect(reviewText).not.toContain("pirate-owner-catalog/2026-11-13/1");
       expect(reviewText.toLowerCase()).not.toContain("pirate");
       expect(reviewText).not.toContain("Nothing is published until");

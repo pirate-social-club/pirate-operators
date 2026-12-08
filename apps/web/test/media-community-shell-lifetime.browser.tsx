@@ -425,8 +425,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
           !root.querySelector('input[type="radio"][value="general"]'),
         "unexpected release rating selector",
       );
-      check(next(), "source policy Next missing");
-      next()!.click();
+      // Song's Next starts the upload; there is no release-settings step.
       await until(() => gate.entered.done);
       await until(() => runtime.record()?.pending === "audio");
       const original = runtime.record()!;
@@ -467,7 +466,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         "explicit continuation changed UUID/body or retransmitted committed master",
       );
       results.push(
-        "actual source policy Next preparation/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
+        "actual source Song Next preparation/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
       );
     } finally {
       gate.release.resolve();
