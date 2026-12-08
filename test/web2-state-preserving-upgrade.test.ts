@@ -35,6 +35,7 @@ import {
   createWalletClient,
   encodeFunctionData,
   http,
+  keccak256,
   type Address,
   type Hex,
 } from "viem";
@@ -69,9 +70,14 @@ import {
 } from "../deploy/linux/local-target-controller.ts";
 import maintenanceBootstrap from "../deploy/linux/maintenance.bootstrap.mjs";
 import {
+  createManagedKeyClient,
   startManagedKeyAgent,
   type Web2SigningAdmission,
 } from "../deploy/linux/managed-key-channel.ts";
+import { openCommunitySpeechVault } from "../deploy/linux/community-speech-bootstrap.ts";
+import type { InstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
+import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
+import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import {
   renderPublicIngress,
   type PublicIngress,
@@ -1536,6 +1542,11 @@ process.on("SIGINT", stop);
     bindingDirectory: dirs.plan,
     currentAdmissionFile,
     nativeRuntimeDirectory: dirs.runtime,
+    publisherCustody: {
+      keyReference: "publisher-signing-key",
+      generation: 1,
+      publisher: input.config.publisher,
+    },
     target: gen1Target,
     ingress,
     graph: makeBaseGraph(dirs.gen1Release, []),
@@ -2118,13 +2129,17 @@ process.on("SIGINT", stop);
       },
     },
   ];
+  const speechKeyPath = join(dirs.secrets, "speech-vault-v1.key");
+  await writeFile(speechKeyPath, randomBytes(32), { mode: 0o400 });
   const keyServer = await startManagedKeyAgent({
     directory: dirs.keyAgent,
     socket: keySocket,
     installationId,
     authenticationKey: keyAuthBytes,
     lease: keyLease,
-    keys: [],
+    keys: [
+      { ref: "speech-vault-v1", generation: 1, path: speechKeyPath, bytes: 32 },
+    ],
     signingKeyFile,
     trust,
     permittedProfileDigests: new Set<string>(),
@@ -2286,6 +2301,9 @@ process.on("SIGINT", stop);
     activationFile,
     containerLogFile,
     input,
+    ownerGrant,
+    grantScope: selBody.scope,
+    speechKeyPath,
   };
 }
 
@@ -4194,6 +4212,11 @@ await import(${JSON.stringify(DISPOSABLE_CONTAINER_SCRIPT)});
     bindingDirectory: dirs.plan,
     currentAdmissionFile,
     nativeRuntimeDirectory: dirs.runtime,
+    publisherCustody: {
+      keyReference: "publisher-signing-key",
+      generation: 1,
+      publisher: input.config.publisher,
+    },
     target: gen1Target,
     ingress,
     graph: makeGraph(dirs.gen1Release, []),
@@ -5870,6 +5893,7 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   await f.writeCliConfig(
     {
       serviceConfigurationFile: serviceConfigPath,
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
       readback: {
         sessionCookieFile,
         expectedSessionAuthorId: f.gen1Session.authorId,
@@ -5972,6 +5996,7 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
       controllerApproval: f.gen2Approval,
       rpcTransportUrl: "http://127.0.0.1:1/offline-unreachable",
       serviceConfigurationFile: serviceConfigPath,
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
       readback: { sessionCookieFile, timeoutMs: 15_000 },
     } satisfies Web2UpgradeOperationConfiguration) + "\n",
     { mode: 0o600 },
@@ -5993,6 +6018,7 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
     controllerApprovalDigest: completedReceipt.controllerApprovalDigest,
     targetDigest: completedReceipt.targetDigest,
     serviceConfigurationFile: serviceConfigPath,
+    serviceSpeechDigest: completedReceipt.serviceSpeechDigest,
     predecessorBaseline: completedReceipt.predecessorBaseline,
     upgradeDigest: completedReceipt.upgradeDigest,
   };
@@ -6536,6 +6562,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   const appendCliPath = await f.writeCliConfig(
     {
       serviceConfigurationFile: serviceConfigPath,
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
       readback: {
         sessionCookieFile,
         expectedSessionAuthorId: f.gen1Session.authorId,
@@ -6600,6 +6627,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
             successorPolicy: f.successorPolicy,
             controllerApproval: f.gen2Approval,
             serviceConfigurationFile: serviceConfigPath,
+            serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
             readback: {
               sessionCookieFile,
               expectedSessionAuthorId: f.gen1Session.authorId,
@@ -6654,6 +6682,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
             successorPolicy: f.successorPolicy,
             controllerApproval: f.gen2Approval,
             serviceConfigurationFile: serviceConfigPath,
+            serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
             readback: {
               sessionCookieFile,
               expectedSessionAuthorId: f.gen1Session.authorId,
@@ -6704,6 +6733,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
             successorPolicy: f.successorPolicy,
             controllerApproval: f.gen2Approval,
             serviceConfigurationFile: serviceConfigPath,
+            serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
             readback: {
               sessionCookieFile,
               expectedSessionAuthorId: f.gen1Session.authorId,
@@ -8092,4 +8122,530 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   ]);
   assert.notEqual(badRepeatRes.exitCode, 0);
   assert.match(badRepeatRes.stderr, /web2_restore_backup_binding_mismatch/);
+});
+
+test("successor-only serviceSpeech boot promotion authenticates signed managedInputsFile, validates custody and bootstrap contract pre-stop, promotes 17->18 backend.json, and pins digest across replay", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const serviceDir = join(f.root, "speech-service-boot");
+  const serviceSecretsDir = join(serviceDir, "service-secrets");
+  const serviceWizardDir = join(f.root, "speech-boot-wizard");
+  const serviceNonceDir = join(f.root, "speech-boot-nonces");
+  const vaultKeysDir = join(f.root, "durable-vault-keys");
+  const speechAgentDir = join(f.root, "speech-key-agent");
+  const speechAgentOpDir = join(f.root, "speech-key-agent-op");
+  const speechSigningDir = join(f.root, "speech-web2-signing");
+  await mkdir(serviceSecretsDir, { recursive: true, mode: 0o700 });
+  await chmod(serviceDir, 0o700);
+  await mkdir(serviceWizardDir, { recursive: true, mode: 0o700 });
+  await mkdir(serviceNonceDir, { recursive: true, mode: 0o700 });
+  await mkdir(vaultKeysDir, { recursive: true, mode: 0o700 });
+  await mkdir(speechAgentDir, { recursive: true, mode: 0o700 });
+  await mkdir(speechAgentOpDir, { recursive: true, mode: 0o700 });
+  await mkdir(speechSigningDir, { recursive: true, mode: 0o700 });
+
+  const mediaKeyPath = join(vaultKeysDir, "media-vault-v1.key");
+  const speechKeyPath = join(vaultKeysDir, "speech-vault-v1.key");
+  const speechKeyV2Path = join(vaultKeysDir, "speech-vault-v2.key");
+  await writeFile(mediaKeyPath, randomBytes(32), { mode: 0o400 });
+  await writeFile(speechKeyPath, randomBytes(32), { mode: 0o400 });
+  await writeFile(speechKeyV2Path, randomBytes(32), { mode: 0o400 });
+
+  // Build a REAL signed outer InstalledWeb2ManagedServiceInputs wrapping a REAL signed inner
+  // ManagedPublishingRegistration (with distinct managed custody & bearer refs).
+  const managedServicePair = generateKeyPairSync("ed25519");
+  const managedServiceKey = managedServicePair.privateKey.export({ format: "der", type: "pkcs8" });
+  const managedServiceTrust: TrustAnchor = {
+    keyId: "managed-service-issuer-v1",
+    spki: managedServicePair.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+  const managedCustodyBase = {
+    keyReference: "managed-publisher-custody",
+    generation: 1,
+    installationId: f.installationId,
+    publisher: f.grantScope.publisher,
+  };
+  const rawTx = "0x02f801" as Hex;
+  const managedRegistrationBody: ManagedPublishingRegistration = {
+    schema: "pirate.managed-publishing-registration/1",
+    issuerKeyId: managedServiceTrust.keyId,
+    admissionReference: "upgrade-fixture-admission",
+    serviceOrigin: f.deployment.managedOrigin,
+    scope: f.grantScope,
+    grant: f.ownerGrant,
+    deployment: f.deployment,
+    configurationSha256: hashJson(f.input.config) as Hex,
+    registrationOriginal: {
+      plan: { schema: "pirate.test-plan/1" },
+      rawTransaction: rawTx,
+      transactionHash: keccak256(rawTx),
+    },
+    custody: {
+      ...managedCustodyBase,
+      custodyBindingDigest: hashJson(managedCustodyBase) as Hex,
+    },
+    credential: {
+      keyReference: "managed-publishing-bearer",
+      generation: 1,
+      sha256: hashText("fixture-managed-publishing-bearer-token-32bytes") as Hex,
+    },
+    moderation: {
+      budgetPeriod: "daily",
+      requestCap: 25,
+    },
+  };
+  const signedManagedRegistration = signRecord(
+    managedRegistrationBody,
+    managedServiceTrust,
+    managedServiceKey,
+  );
+  const managedInputsBody: InstalledWeb2ManagedServiceInputs = {
+    schema: "pirate.linux-web2-managed-service-inputs/1",
+    installationId: f.installationId,
+    serviceTrust: managedServiceTrust,
+    registration: signedManagedRegistration,
+    publisherPolicy: f.policyDoc,
+  };
+  const signedManagedInputs = signRecord(managedInputsBody, f.trust, f.signingKey);
+  const managedInputsPath = join(serviceSecretsDir, "managed-inputs.json");
+  await writeFile(managedInputsPath, canonical(signedManagedInputs) + "\n", { mode: 0o600 });
+
+  // Start an independent successor key agent on its own socket/lease while gen-1 keeps running!
+  const speechAgentSocket = join(speechAgentDir, "agent.sock");
+  const speechAuthBytes = randomBytes(32);
+  const speechAuthFile = join(speechAgentDir, "agent.auth");
+  await writeFile(speechAuthFile, speechAuthBytes, { mode: 0o600 });
+  const speechSigningKeyFile = join(vaultKeysDir, "runtime-issuer.pkcs8");
+  await writeFile(speechSigningKeyFile, f.signingKey, { mode: 0o400 });
+  const speechGen2BootstrapFile = join(vaultKeysDir, "gen2-bootstrap.json");
+  await writeFile(
+    speechGen2BootstrapFile,
+    JSON.stringify(f.gen2Bootstrap) + "\n",
+    { mode: 0o600 },
+  );
+  const selfIdentity = await processIdentity(process.pid);
+  assert(selfIdentity);
+  const speechAgentLease = await acquireOperation(
+    speechAgentOpDir,
+    f.installationId,
+    "successor-speech-agent",
+    { kind: "test-speech-agent" },
+    selfIdentity.pidNamespace,
+  );
+  t.after(() => speechAgentLease.release().catch(() => {}));
+  const successorAgent = await startManagedKeyAgent({
+    directory: speechAgentDir,
+    socket: speechAgentSocket,
+    installationId: f.installationId,
+    authenticationKey: speechAuthBytes,
+    lease: speechAgentLease,
+    keys: [
+      { ref: "media-vault", generation: 1, path: mediaKeyPath, bytes: 32 },
+      { ref: "speech-vault-v1", generation: 1, path: speechKeyPath, bytes: 32 },
+      { ref: "speech-vault-v2", generation: 1, path: speechKeyV2Path, bytes: 32 },
+    ],
+    signingKeyFile: speechSigningKeyFile,
+    trust: f.trust,
+    permittedProfileDigests: new Set<string>(),
+    web2Signing: {
+      directory: speechSigningDir,
+      admissions: [
+        {
+          purpose: "full-release",
+          generation: 2,
+          bootstrapFile: speechGen2BootstrapFile,
+          durableScope: f.durableScope,
+        },
+        {
+          purpose: "application-release",
+          generation: 2,
+          bootstrapFile: speechGen2BootstrapFile,
+          durableScope: f.durableScope,
+        },
+        {
+          purpose: "host-admission",
+          generation: 2,
+          hostFingerprint: f.gen2Approval.hostFingerprint,
+          releaseArtifactDigest: f.gen2Bootstrap.body.artifactDigest,
+          targetDigest: f.gen2TargetDigest,
+        },
+        {
+          purpose: "install-plan",
+          generation: 2,
+          durableScope: f.durableScope,
+          hostFingerprint: f.gen2Approval.hostFingerprint,
+          releaseArtifactDigest: f.gen2Bootstrap.body.artifactDigest,
+          releaseSourceDigest: f.gen2Bootstrap.body.sourceDigest,
+          targetDigest: f.gen2TargetDigest,
+          registeredPlan: {
+            currentAdmissionFile: join(f.dirs.plan, "web2-upgrade-admission.json"),
+            boundRuntimeFile: join(f.dirs.plan, "web2-upgrade-bound-runtime.json"),
+            registrationAuthority: f.gen1OriginalPlanBody.registrationAuthority,
+          },
+        },
+      ],
+    },
+    capturedRoots: [f.dirs.plan, f.dirs.database, f.dirs.objects],
+  });
+  t.after(() => successorAgent.close().catch(() => {}));
+
+  // Verify gen-1 HTTP endpoint stays completely undisturbed while the second agent runs!
+  const gen1Check = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/.well-known/pirate-client.json",
+  });
+  assert.equal(gen1Check.status, 200);
+
+  const frontPort = await reserveLoopbackPort();
+  const innerPort = await reserveLoopbackPort();
+  const serviceConfigPath = join(serviceDir, "web2-local-installation.json");
+  const runtimeProfilePath = join(serviceDir, "web2-runtime-profile.json");
+  const backendConfigPath = join(serviceSecretsDir, "backend.json");
+  const {
+    schema: _ds,
+    name: _dn,
+    origin: _do,
+    planId: _dp,
+    directoryProfile: _ddp,
+    ...wizardDeployment
+  } = f.deployment;
+  await writeFile(
+    runtimeProfilePath,
+    JSON.stringify({
+      schema: "pirate.linux-web2-runtime/1",
+      installationId: f.installationId,
+      backendConfigurationFile: join(f.dirs.gen1Release, "source/backend.ts"),
+      wizardDirectory: serviceWizardDir,
+      pairingNonceDirectory: serviceNonceDir,
+      frontPort,
+      innerPort,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  await writeFile(
+    serviceConfigPath,
+    JSON.stringify({
+      schema: "pirate.web2-local-installation/1",
+      release: f.gen1Bootstrap,
+      trust: f.trust,
+      runtimeProfileFile: runtimeProfilePath,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  // Prior gen-1 backend.json has EXACTLY the 17 old keys (media, NO speech)!
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify({
+      schema: "pirate.production-web2-bootstrap/1",
+      installationId: f.installationId,
+      controlDirectory: f.dirs.control,
+      bootstrap: f.gen1Bootstrap,
+      trust: f.trust,
+      bindingPolicy: f.priorPolicy,
+      keyAuthenticationFile: speechAuthFile,
+      keyAgent: { socket: speechAgentSocket, web2SigningDirectory: speechSigningDir },
+      managedInputsFile: managedInputsPath,
+      managedInputsTrust: f.trust,
+      rpcTransportUrl: f.hosted.proxyUrl,
+      signingOrigin: f.origin,
+      wizardDirectory: serviceWizardDir,
+      media: { keyRef: "media-vault", keyGeneration: 1 },
+      dns: { serverIpv4: "127.0.0.1" },
+      canonicalIngress: { port: f.ingress.httpsPort, caFile: f.ingressTlsCertFile },
+      wizard: {
+        notice: "Speech boot promotion test",
+        deployment: wizardDeployment,
+        configuration: {
+          operatorPayments: f.input.config.operatorPayments,
+          signingKeyId: f.input.config.feed.signingKeyId,
+          policies: f.input.config.policies,
+        },
+        policy: f.policyDoc,
+      },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+
+  const sessionCookieFile = join(f.root, "speech-session.txt");
+  await writeFile(sessionCookieFile, f.sessionCookie + "\n", { mode: 0o600 });
+  const stopsBefore = (await f.docker.readState()).counts.stop;
+
+  const makeSpeechCfg = async (name: string, extra: Partial<Web2UpgradeOperationConfiguration>) => {
+    const p = join(f.root, name);
+    await f.writeCliConfig(
+      {
+        keyAuthenticationFile: speechAuthFile,
+        keyAgent: { socket: speechAgentSocket, web2SigningDirectory: speechSigningDir },
+        serviceConfigurationFile: serviceConfigPath,
+        readback: { sessionCookieFile, expectedSessionAuthorId: f.gen1Session.authorId, timeoutMs: 25_000 },
+        ...extra,
+      },
+      p,
+    );
+    return p;
+  };
+
+  // 0. Omitting serviceSpeech on 17-key gen-1 backend.json fails closed pre-stop (0 stops).
+  const missingSpeechRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-omitted.json", {}),
+    "upgrade",
+  );
+  assert.notEqual(missingSpeechRes.exitCode, 0);
+  assert.match(missingSpeechRes.stderr, /web2_upgrade_service_speech_required/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+
+  // 1. Reusing media.keyRef, policy publisherCustody, managed custody, or managed bearer
+  //    ALL fail closed pre-stop with 0 container stops!
+  for (const [label, keyRef] of [
+    ["media", "media-vault"],
+    ["policy-publisher", "publisher-signing-key"],
+    ["managed-custody", "managed-publisher-custody"],
+    ["managed-bearer", "managed-publishing-bearer"],
+  ] as const) {
+    const res = await runOperatorCli(
+      await makeSpeechCfg(`upgrade-speech-reuse-${label}.json`, {
+        serviceSpeech: { keyRef, keyGeneration: 1 },
+      }),
+      "upgrade",
+    );
+    assert.notEqual(res.exitCode, 0, `expected refusal for ${label}`);
+    assert.match(res.stderr, /web2_upgrade_service_speech_key_ref_reused/);
+    assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+  }
+
+  // 2. Tampered/unverifiable managedInputsFile (both outer and inner signatures) fails closed pre-stop (0 stops)!
+  await writeFile(
+    managedInputsPath,
+    canonical({ ...signedManagedInputs, signature: "AA==" }) + "\n",
+    { mode: 0o600 },
+  );
+  const tamperedOuterRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-tampered-outer-managed.json", {
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(tamperedOuterRes.exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+
+  const tamperedInnerInputs = signRecord(
+    {
+      ...managedInputsBody,
+      registration: { ...signedManagedRegistration, signature: "AA==" },
+    },
+    f.trust,
+    f.signingKey,
+  );
+  await writeFile(managedInputsPath, canonical(tamperedInnerInputs) + "\n", { mode: 0o600 });
+  const tamperedInnerRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-tampered-inner-managed.json", {
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(tamperedInnerRes.exitCode, 0);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+  await writeFile(managedInputsPath, canonical(signedManagedInputs) + "\n", { mode: 0o600 });
+
+  // 3. Missing key-agent row fails closed pre-stop via key-agent probe (0 stops)!
+  const missingRowRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-missing-row.json", {
+      serviceSpeech: { keyRef: "nonexistent-speech-ref", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(missingRowRes.exitCode, 0);
+  assert.match(missingRowRes.stderr, /key_ref_denied|key_channel_incomplete/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+
+  // 3b. Pre-speech prior release (ships web2-production-bootstrap.ts WITHOUT
+  //     community-speech-bootstrap.ts) MUST refuse speech injected into prior backend.json (0 stops)!
+  const originalBackendText = await readFile(backendConfigPath, "utf8");
+  const originalBackendObj = JSON.parse(originalBackendText) as Record<string, unknown>;
+  const preSpeechPriorBootstrap = signRecord(
+    {
+      ...f.gen1Bootstrap.body,
+      files: {
+        ...f.gen1Bootstrap.body.files,
+        "source/deploy/linux/web2-production-bootstrap.ts": "a".repeat(64),
+      },
+    },
+    f.trust,
+    f.signingKey,
+  );
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify({
+      ...originalBackendObj,
+      bootstrap: preSpeechPriorBootstrap,
+      speech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const preSpeechInjectedRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-injected-into-pre-speech-prior.json", {}),
+    "upgrade",
+  );
+  assert.notEqual(preSpeechInjectedRes.exitCode, 0);
+  assert.match(preSpeechInjectedRes.stderr, /web2_upgrade_service_boot_entry_mismatch/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+
+  // 3c. Inherited speech from an 18-key speech-capable prior (CLI omits serviceSpeech)
+  //     MUST pin effectiveServiceSpeechDigest in the journal so altering speech before resume
+  //     fails closed with web2_upgrade_journal_conflict!
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify({
+      ...originalBackendObj,
+      speech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  {
+    const ctrl = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(
+        () =>
+          executeWeb2StatePreservingUpgrade({
+            lease: ctrl.lease,
+            trust: f.trust,
+            chain: f.chain,
+            now: Date.now,
+            priorPolicy: f.priorPolicy,
+            successorBootstrap: f.gen2Bootstrap,
+            successorPolicy: f.successorPolicy,
+            controllerApproval: f.gen2Approval,
+            serviceConfigurationFile: serviceConfigPath,
+            readback: { sessionCookieFile, expectedSessionAuthorId: f.gen1Session.authorId, timeoutMs: 25_000 },
+            onPhasePersisted: (phase) => {
+              if (phase === "prepared") {
+                throw new Error("injected_pause_for_inherited_speech_pin");
+              }
+            },
+            signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+            signApplicationRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+            signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
+            signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+          }),
+        /injected_pause_for_inherited_speech_pin/,
+      );
+    } finally {
+      await ctrl.closeControl();
+    }
+  }
+  const pausedJournal = JSON.parse(
+    await readFile(join(f.dirs.plan, "web2-upgrade-journal.json"), "utf8"),
+  ) as Web2UpgradeJournal;
+  assert.equal(
+    pausedJournal.serviceSpeechDigest,
+    canonicalDigest({ keyRef: "speech-vault-v1", keyGeneration: 1 }),
+  );
+  // Altering the inherited speech ref before resume MUST fail closed with web2_upgrade_journal_conflict!
+  await writeFile(
+    backendConfigPath,
+    JSON.stringify({
+      ...originalBackendObj,
+      speech: { keyRef: "speech-vault-v2", keyGeneration: 1 },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const driftedInheritedRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-drifted-inherited.json", {}),
+    "upgrade",
+  );
+  assert.notEqual(driftedInheritedRes.exitCode, 0);
+  assert.match(driftedInheritedRes.stderr, /web2_upgrade_journal_conflict/);
+  // Clean up paused journal & restore original 17-key gen-1 backend.json before full promotion.
+  await rm(join(f.dirs.plan, "web2-upgrade-journal.json"), { force: true });
+  await writeFile(backendConfigPath, originalBackendText, { mode: 0o600 });
+
+  // 4. Full 17->18 promotion with distinct 32-byte speech-vault-v1 SUCCEEDS!
+  const goodSpeechCfg = await makeSpeechCfg("upgrade-speech-good.json", {
+    serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+  });
+  const goodRes = await runOperatorCli(goodSpeechCfg, "upgrade");
+  assert.equal(goodRes.exitCode, 0, goodRes.stderr);
+
+  const promotedBackend = await readPrivateJSON<Record<string, unknown>>(backendConfigPath, 16 * 1024 ** 2);
+  assert.equal(Object.keys(promotedBackend).length, 18);
+  assert.deepEqual(promotedBackend.speech, { keyRef: "speech-vault-v1", keyGeneration: 1 });
+  // Directly passes the REAL successor production bootstrap validator!
+  validateProductionWeb2BootstrapConfiguration(promotedBackend);
+  assert.equal(
+    canonicalDigest(promotedBackend.bootstrap),
+    canonicalDigest(f.gen2Bootstrap),
+  );
+  const completedReceipt = JSON.parse(
+    await readFile(join(f.dirs.plan, "web2-upgrade-completed.json"), "utf8"),
+  ) as CompletedWeb2UpgradeReceipt;
+  assert.equal(
+    completedReceipt.serviceSpeechDigest,
+    canonicalDigest({ keyRef: "speech-vault-v1", keyGeneration: 1 }),
+  );
+
+  // 4b. Open real community speech vault against the promoted backend.json + successor agent
+  //     (provider API key stays unconfigured in vault until entered via Wizard).
+  const speechClient = await createManagedKeyClient({
+    socket: speechAgentSocket,
+    installationId: f.installationId,
+    authenticationKey: Buffer.from(speechAuthBytes),
+    lease: speechAgentLease,
+    web2SigningDirectory: speechSigningDir,
+  });
+  t.after(() => speechClient.dispose());
+  const promotedSpeech = promotedBackend.speech as { keyRef: string; keyGeneration: number };
+  const speechVault = await openCommunitySpeechVault({
+    stateRoot: f.dirs.state,
+    lease: speechAgentLease,
+    channel: speechClient,
+    keyRef: promotedSpeech.keyRef,
+    keyGeneration: promotedSpeech.keyGeneration,
+    installationId: f.installationId,
+  });
+  assert.equal(await speechVault.status(), null);
+
+  // 5. Idempotent replay with matching serviceSpeech succeeds; altered serviceSpeech refuses!
+  const replayOk = await runOperatorCli(goodSpeechCfg, "upgrade");
+  assert.equal(replayOk.exitCode, 0, replayOk.stderr);
+  const alteredReplayRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-altered-replay.json", {
+      serviceSpeech: { keyRef: "speech-vault-v2", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(alteredReplayRes.exitCode, 0);
+  assert.match(alteredReplayRes.stderr, /web2_upgrade_service_boot_entry_mismatch|web2_upgrade_completed_conflict/);
+
+  // 6. Legacy completed receipt recovery (receipt written without serviceSpeechDigest)
+  //    recovers cleanly offline when CLI omits serviceSpeech, while explicit mismatched
+  //    serviceSpeech still refuses!
+  const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+  const savedCompletedText = await readFile(completedPath, "utf8");
+  const { serviceSpeechDigest: _removedDigest, ...legacyCompletedObj } = JSON.parse(
+    savedCompletedText,
+  ) as CompletedWeb2UpgradeReceipt;
+  await writeFile(completedPath, JSON.stringify(legacyCompletedObj) + "\n", { mode: 0o600 });
+  const legacyOfflineCfg = join(f.root, "upgrade-speech-legacy-offline.json");
+  await writeFile(
+    legacyOfflineCfg,
+    JSON.stringify({
+      schema: "pirate.linux-web2-upgrade-operation/1",
+      installationId: f.installationId,
+      controlDirectory: f.dirs.control,
+      trust: f.trust,
+      priorPolicy: f.priorPolicy,
+      successorBootstrap: f.gen2Bootstrap,
+      successorPolicy: f.successorPolicy,
+      controllerApproval: f.gen2Approval,
+      rpcTransportUrl: "http://127.0.0.1:1/offline-unreachable",
+      serviceConfigurationFile: serviceConfigPath,
+      readback: { sessionCookieFile, expectedSessionAuthorId: f.gen1Session.authorId, timeoutMs: 25_000 },
+    } satisfies Web2UpgradeOperationConfiguration) + "\n",
+    { mode: 0o600 },
+  );
+  const legacyRecoverOk = await runOperatorCli(legacyOfflineCfg, "upgrade");
+  assert.equal(legacyRecoverOk.exitCode, 0, legacyRecoverOk.stderr);
+  await writeFile(completedPath, savedCompletedText, { mode: 0o600 });
 });

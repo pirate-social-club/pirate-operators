@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { open, readFile } from "node:fs/promises";
+import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import type { Writable } from "node:stream";
@@ -21,6 +21,36 @@ export interface OwnedCommandInput {
    * completion may precede /proc observation; no key or current-authority use. */
   completedArtifactChild?: true;
 }
+/** Scans `/proc/<pid>/stat` for live processes belonging to `sessionId`.
+ * Treats only `ENOENT` and `ESRCH` as a process that exited after enumeration,
+ * preserving all other read errors and live-descendant checks. */
+export async function scanSessionDescendants(
+  sessionId: number,
+  fsOps: {
+    readdir: (path: string) => Promise<string[]>;
+    readFile: (path: string, encoding: "utf8") => Promise<string>;
+  } = {
+    readdir: (path) => readdir(path),
+    readFile: (path, encoding) => readFile(path, encoding),
+  },
+): Promise<number[]> {
+  const descendants: number[] = [];
+  for (const id of await fsOps.readdir("/proc")) {
+    if (!/^[0-9]+$/.test(id)) continue;
+    let text: string;
+    try {
+      text = await fsOps.readFile("/proc/" + id + "/stat", "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") continue;
+      throw error;
+    }
+    const fields = text.slice(text.lastIndexOf(")") + 2).split(/\s+/);
+    if (Number(fields[3]) === sessionId) descendants.push(Number(id));
+  }
+  return descendants;
+}
+
 export async function runOwnedCommand(input:OwnedCommandInput) {return runCommand(input);}
 export async function runCurrentAuthorityCommand(input:OwnedCommandInput,assertCurrent:()=>Promise<void>){
   assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
@@ -109,15 +139,7 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
       finally { copy.fill(0); }
     }
     const result = await exit; await stdout.sync(); await stderr.sync();
-    const descendants: number[] = [];
-    for (const id of await (await import("node:fs/promises")).readdir("/proc")) {
-      if (!/^[0-9]+$/.test(id)) continue;
-      let text: string;
-      try { text = await readFile("/proc/" + id + "/stat", "utf8"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      const fields = text.slice(text.lastIndexOf(")") + 2).split(/\s+/);
-      if (Number(fields[3]) === (owned?.hostSession??child.pid)) descendants.push(Number(id));
-    }
+    const descendants = await scanSessionDescendants(owned?.hostSession ?? child.pid!);
     const facts = { ...result, timedOut, cancelled, owned, descendants,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}),
       custodyUncertain: custodyError !== undefined || descendants.length > 0 };

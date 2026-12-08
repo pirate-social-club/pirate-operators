@@ -37,6 +37,7 @@ import {
   tryRecoverCompletedWeb2Upgrade,
   type Web2AbortPreSwapRestoreOutcome,
   type Web2RestoreOutcome,
+  type Web2ServiceSpeechKeyReference,
   type Web2StatePreservingUpgradeOutcome,
   type Web2UpgradeOfflineStatus,
   type Web2UpgradeReadbackExpectation,
@@ -56,6 +57,7 @@ export interface Web2UpgradeOperationConfiguration {
   rpcTransportUrl?: string;
   policy?: unknown;
   serviceConfigurationFile?: string;
+  serviceSpeech?: Web2ServiceSpeechKeyReference;
   allowHeadlessWithoutServiceBoot?: boolean;
   backupManifestPath?: string;
   expectedBackupManifestSha256?: string;
@@ -147,6 +149,7 @@ export async function runWeb2UpgradeOperation(
     ...(Object.hasOwn(row, "serviceConfigurationFile")
       ? ["serviceConfigurationFile"]
       : []),
+    ...(Object.hasOwn(row, "serviceSpeech") ? ["serviceSpeech"] : []),
     ...(Object.hasOwn(row, "allowHeadlessWithoutServiceBoot")
       ? ["allowHeadlessWithoutServiceBoot"]
       : []),
@@ -291,6 +294,7 @@ export async function runWeb2UpgradeOperation(
         ...(cfg.serviceConfigurationFile
           ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
           : {}),
+        ...(cfg.serviceSpeech ? { serviceSpeech: cfg.serviceSpeech } : {}),
         ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
           ? {
               allowHeadlessWithoutServiceBoot:
@@ -415,8 +419,20 @@ export async function runWeb2UpgradeOperation(
         successorPolicy: cfg.successorPolicy,
         controllerApproval: approval,
         ...(cfg.serviceConfigurationFile
-          ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
+          ? {
+              serviceConfigurationFile: cfg.serviceConfigurationFile,
+              verifyServiceSpeechKey: async (ref) => {
+                await channel.withKey(ref.keyRef, ref.keyGeneration, async (key) => {
+                  assert.equal(
+                    key.byteLength,
+                    32,
+                    "web2_upgrade_service_speech_key_length_invalid",
+                  );
+                });
+              },
+            }
           : {}),
+        ...(cfg.serviceSpeech ? { serviceSpeech: cfg.serviceSpeech } : {}),
         ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
           ? {
               allowHeadlessWithoutServiceBoot:

@@ -107,14 +107,17 @@ function exactKeys(value: Record<string, unknown>, keys: string[]) {
   assert.deepEqual(Object.keys(value).sort(), [...keys].sort(), "production_web2_configuration_keys_changed");
 }
 
-export async function createProductionWeb2BootstrapInputs(
-  configurationFile: string,
-  proofSeam: Web2ProductionProofSeam = {},
-): Promise<Web2BootstrapInputs> {
-  const cfg = await readPrivateJSON<Configuration>(configurationFile, 16 * 1024 ** 2);
-  const allowedKeys = ["schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
+export function validateProductionWeb2BootstrapConfiguration(raw: unknown) {
+  assert(
+    raw !== null && typeof raw === "object" && !Array.isArray(raw),
+    "production_web2_configuration_keys_changed",
+  );
+  const cfg = raw as Configuration;
+  const allowedKeys = [
+    "schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
-    "media", "speech", "dns", "canonicalIngress", "wizard"];
+    "media", "speech", "dns", "canonicalIngress", "wizard",
+  ];
   exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
   assert(
@@ -123,11 +126,30 @@ export async function createProductionWeb2BootstrapInputs(
       !Array.isArray(cfg.speech) &&
       typeof cfg.speech.keyRef === "string" &&
       cfg.speech.keyRef.length > 0 &&
+      cfg.speech.keyRef.length <= 256 &&
+      !/[\x00-\x1f\x7f\u2028\u2029]/.test(cfg.speech.keyRef) &&
       Number.isSafeInteger(cfg.speech.keyGeneration) &&
       cfg.speech.keyGeneration > 0,
     "production_web2_speech_configuration_required",
   );
   exactKeys(cfg.speech as unknown as Record<string, unknown>, ["keyRef", "keyGeneration"]);
+  assert(
+    cfg.media &&
+      typeof cfg.media === "object" &&
+      !Array.isArray(cfg.media) &&
+      typeof cfg.media.keyRef === "string" &&
+      cfg.media.keyRef.length > 0 &&
+      cfg.media.keyRef.length <= 256 &&
+      !/[\x00-\x1f\x7f\u2028\u2029]/.test(cfg.media.keyRef) &&
+      Number.isSafeInteger(cfg.media.keyGeneration) &&
+      cfg.media.keyGeneration > 0,
+    "production_web2_media_configuration_required",
+  );
+  exactKeys(cfg.media as unknown as Record<string, unknown>, ["keyRef", "keyGeneration"]);
+  assert(
+    cfg.speech.keyRef !== cfg.media.keyRef,
+    "production_web2_speech_media_key_ref_reused",
+  );
   // Signed inventory keys are public filenames. Keep screening their values
   // and the rest of the configuration for embedded private signing material.
   const screenedConfiguration = JSON.stringify(cfg, function (this: unknown, key, value: unknown) {
@@ -148,6 +170,17 @@ export async function createProductionWeb2BootstrapInputs(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph.installationId === cfg.installationId,
     "production_install_binding_changed");
+  if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
+    const policyCustody = bindingPolicy.publisherCustody;
+    assert(policyCustody && typeof policyCustody.keyReference === "string" &&
+      policyCustody.keyReference.length > 0 && policyCustody.keyReference.length <= 256 &&
+      Number.isSafeInteger(policyCustody.generation) && policyCustody.generation > 0 &&
+      typeof policyCustody.publisher === "string", "web2_publisher_custody_selection_required");
+    assert(
+      cfg.speech.keyRef !== policyCustody.keyReference,
+      "production_web2_speech_publisher_key_ref_reused",
+    );
+  }
   const wizardManagedTelegram = web2TelegramPolicyIsWizardManaged(
     bindingPolicy.telegram,
   )
@@ -168,6 +201,16 @@ export async function createProductionWeb2BootstrapInputs(
   }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
+  return { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram };
+}
+
+export async function createProductionWeb2BootstrapInputs(
+  configurationFile: string,
+  proofSeam: Web2ProductionProofSeam = {},
+): Promise<Web2BootstrapInputs> {
+  const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
+  const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram } =
+    validateProductionWeb2BootstrapConfiguration(raw);
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined, authentication: Buffer | undefined;
   let key: KeyClient | undefined, closed = false, closing: Promise<void> | undefined;

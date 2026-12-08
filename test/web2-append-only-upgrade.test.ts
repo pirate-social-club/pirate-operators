@@ -30,6 +30,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { Miniflare } from "miniflare";
 import type { Address, Hex } from "viem";
+import { scanSessionDescendants } from "../deploy/linux/backend-command.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   parseTopLevelAdditiveSqlStatement,
@@ -1660,5 +1661,47 @@ test("acquireWeb2ServiceControl cleans owned lock inode if post-link syncDirecto
     );
   } finally {
     await rm(controlDir, { recursive: true, force: true });
+  }
+});
+
+test("scanSessionDescendants ignores ENOENT and ESRCH per-PID races while failing closed on other errors and live descendants", async () => {
+  const errWithCode = (code: string) =>
+    Object.assign(new Error(`simulated_${code}`), { code });
+
+  // ENOENT and ESRCH disappearances are skipped; live descendants (including comm with spaces/parens) are returned.
+  const found = await scanSessionDescendants(4242, {
+    readdir: async () => ["self", "101", "102", "103", "104", "105"],
+    readFile: async (path) => {
+      if (path === "/proc/101/stat") throw errWithCode("ENOENT");
+      if (path === "/proc/102/stat") throw errWithCode("ESRCH");
+      if (path === "/proc/103/stat") return "103 (worker (sub) 1) S 100 4242 4242 0 -1";
+      if (path === "/proc/104/stat") return "104 (unrelated) S 1 9999 9999 0 -1";
+      if (path === "/proc/105/stat") return "105 (child) R 103 4242 4242 0 -1";
+      throw new Error("unexpected_path:" + path);
+    },
+  });
+  assert.deepEqual(found, [103, 105]);
+
+  // Empty when every scanned PID disappeared with ENOENT or ESRCH.
+  const empty = await scanSessionDescendants(4242, {
+    readdir: async () => ["201", "202"],
+    readFile: async (path) => {
+      throw errWithCode(path === "/proc/201/stat" ? "ENOENT" : "ESRCH");
+    },
+  });
+  assert.deepEqual(empty, []);
+
+  // Any other error (e.g. EACCES / EIO) MUST fail closed rather than being swallowed.
+  for (const code of ["EACCES", "EIO"]) {
+    await assert.rejects(
+      () =>
+        scanSessionDescendants(4242, {
+          readdir: async () => ["301"],
+          readFile: async () => {
+            throw errWithCode(code);
+          },
+        }),
+      (error: unknown) => (error as NodeJS.ErrnoException)?.code === code,
+    );
   }
 });

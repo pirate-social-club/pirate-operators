@@ -61,6 +61,11 @@ import {
   type InstalledContainer,
 } from "./local-target-controller.ts";
 import {
+  authenticateInstalledWeb2ManagedServiceInputs,
+  type InstalledWeb2ManagedServiceInputs,
+} from "./web2-managed-service-inputs.ts";
+import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
+import {
   applyWeb2PrivatePracticeToGraph,
   buildWeb2PrivatePracticeFromPolicy,
   web2PrivatePracticeRevisionBinding,
@@ -147,6 +152,11 @@ export interface Web2UpgradePredecessorBaseline {
   };
 }
 
+export interface Web2ServiceSpeechKeyReference {
+  keyRef: string;
+  keyGeneration: number;
+}
+
 export interface Web2UpgradeJournal {
   schema: "pirate.web2-state-preserving-upgrade-journal/1";
   phase: Web2UpgradePhase;
@@ -164,6 +174,7 @@ export interface Web2UpgradeJournal {
   controllerApprovalDigest: string;
   targetDigest: string;
   serviceConfigurationFile?: string;
+  serviceSpeechDigest?: string;
   schemaMigrationMode?: "append_only";
   appendProfileId?: string;
   appendedMigrations?: Array<{ name: string; sha256: string }>;
@@ -193,6 +204,7 @@ export interface CompletedWeb2UpgradeReceipt {
   controllerApprovalDigest: string;
   targetDigest: string;
   serviceConfigurationFile?: string;
+  serviceSpeechDigest?: string;
   schemaMigrationMode?: "append_only";
   appendProfileId?: string;
   appendedMigrations?: Array<{ name: string; sha256: string }>;
@@ -247,6 +259,16 @@ export interface Web2StatePreservingUpgradeInputs {
    * validated pre-stop and atomically promoted to the verified successor after
    * durable upgrade completion, with crash/retry reconciliation. */
   serviceConfigurationFile?: string;
+  /** Optional successor-only host speech-vault master-key reference written into
+   * the promoted service-secrets/backend.json (required when upgrading from a
+   * 17-key generation-1 config without `speech` onto the 18-key successor
+   * bootstrap contract). Never carries a provider API key and must be distinct
+   * from `media.keyRef`, publisher custody, and managed bearer references. */
+  serviceSpeech?: Web2ServiceSpeechKeyReference;
+  /** Optional pre-stop custody probe (invoked at Stage 0 before stopping
+   * generation 1) verifying the managed key agent holds the planned speech
+   * master-key reference and that its key material is 32 bytes. */
+  verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
   /** Explicit opt-in ONLY for legitimate headless deployments that do not
    * install web2-local-installation.json. On the web2-first-song/1 profile,
    * omitting serviceConfigurationFile without this flag fails closed pre-stop
@@ -1075,6 +1097,7 @@ interface ServiceBootPromotionPlan {
   serviceConfigurationFile: string;
   runtimeProfileFile: string;
   backendConfigurationFile: string;
+  effectiveServiceSpeech: Web2ServiceSpeechKeyReference;
   promote(lease: OperationLease): Promise<void>;
 }
 
@@ -1098,6 +1121,130 @@ const PRODUCTION_BACKEND_CONFIG_KEYS = [
   "wizardDirectory",
 ];
 
+const PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH = [
+  ...PRODUCTION_BACKEND_CONFIG_KEYS,
+  "speech",
+].sort();
+
+function parseServiceSpeechKeyReference(
+  raw: unknown,
+  errorCode: string,
+): Web2ServiceSpeechKeyReference {
+  insist(
+    raw !== null && typeof raw === "object" && !Array.isArray(raw),
+    errorCode,
+    400,
+  );
+  const record = raw as Record<string, unknown>;
+  insist(
+    Object.keys(record).sort().join(",") === "keyGeneration,keyRef" &&
+      typeof record.keyRef === "string" &&
+      record.keyRef.length > 0 &&
+      record.keyRef.length <= 256 &&
+      !/[\x00-\x1f\x7f\u2028\u2029]/.test(record.keyRef) &&
+      typeof record.keyGeneration === "number" &&
+      Number.isSafeInteger(record.keyGeneration) &&
+      record.keyGeneration > 0,
+    errorCode,
+    400,
+  );
+  return {
+    keyRef: record.keyRef as string,
+    keyGeneration: record.keyGeneration as number,
+  };
+}
+
+function isTrustAnchorShape(raw: unknown): raw is TrustAnchor {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    Object.keys(r).sort().join(",") === "keyId,spki" &&
+    typeof r.keyId === "string" &&
+    r.keyId.length > 0 &&
+    typeof r.spki === "string" &&
+    r.spki.length > 0
+  );
+}
+
+async function collectReservedNonSpeechKeyRefs(input: {
+  backendConfig: Record<string, unknown>;
+  installationId: string;
+  priorPolicyBody: Web2RuntimeBindingPolicy;
+  successorPolicyBody: Web2RuntimeBindingPolicy;
+}): Promise<Set<string>> {
+  const { backendConfig, installationId, priorPolicyBody, successorPolicyBody } = input;
+  const reserved = new Set<string>();
+  const media = backendConfig.media;
+  if (
+    media !== null &&
+    typeof media === "object" &&
+    !Array.isArray(media) &&
+    typeof (media as Record<string, unknown>).keyRef === "string"
+  ) {
+    reserved.add((media as Record<string, unknown>).keyRef as string);
+  }
+  if (typeof priorPolicyBody.publisherCustody?.keyReference === "string") {
+    reserved.add(priorPolicyBody.publisherCustody.keyReference);
+  }
+  if (typeof successorPolicyBody.publisherCustody?.keyReference === "string") {
+    reserved.add(successorPolicyBody.publisherCustody.keyReference);
+  }
+  const wizard = backendConfig.wizard;
+  if (wizard !== null && typeof wizard === "object" && !Array.isArray(wizard)) {
+    const policy = (wizard as Record<string, unknown>).policy;
+    if (policy !== null && typeof policy === "object" && !Array.isArray(policy)) {
+      const custody = (policy as Record<string, unknown>).publisherCustody;
+      if (
+        custody !== null &&
+        typeof custody === "object" &&
+        !Array.isArray(custody) &&
+        typeof (custody as Record<string, unknown>).keyReference === "string"
+      ) {
+        reserved.add((custody as Record<string, unknown>).keyReference as string);
+      }
+    }
+  }
+
+  const managedInputsFile = backendConfig.managedInputsFile;
+  const managedInputsTrust = backendConfig.managedInputsTrust;
+  insist(
+    typeof managedInputsFile === "string" &&
+      isAbsolute(managedInputsFile) &&
+      normalize(managedInputsFile) === managedInputsFile &&
+      managedInputsFile !== "/" &&
+      isTrustAnchorShape(managedInputsTrust),
+    "web2_upgrade_managed_inputs_invalid",
+    409,
+  );
+  const hasPolicyCustody =
+    Object.hasOwn(successorPolicyBody, "publisherCustody") ||
+    Object.hasOwn(priorPolicyBody, "publisherCustody");
+  let managedRecord: SignedRecord<InstalledWeb2ManagedServiceInputs> | undefined;
+  try {
+    managedRecord = await readPrivateJSON<
+      SignedRecord<InstalledWeb2ManagedServiceInputs>
+    >(managedInputsFile, 16 * 1024 ** 2);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && hasPolicyCustody) {
+      managedRecord = undefined;
+    } else if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      insist(false, "web2_upgrade_managed_inputs_unavailable", 409);
+    } else {
+      throw error;
+    }
+  }
+  if (managedRecord) {
+    const verified = authenticateInstalledWeb2ManagedServiceInputs(
+      managedRecord,
+      managedInputsTrust,
+      installationId,
+    );
+    reserved.add(verified.r.custody.keyReference);
+    reserved.add(verified.r.credential.keyReference);
+  }
+  return reserved;
+}
+
 async function validateAndPlanServiceBootPromotion(input: {
   serviceConfigurationFile: string;
   installationId: string;
@@ -1105,6 +1252,8 @@ async function validateAndPlanServiceBootPromotion(input: {
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  serviceSpeech?: Web2ServiceSpeechKeyReference;
+  verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
 }): Promise<ServiceBootPromotionPlan> {
   const { serviceConfigurationFile, installationId, trust } = input;
   insist(
@@ -1197,14 +1346,46 @@ async function validateAndPlanServiceBootPromotion(input: {
     backendConfigurationFile,
     16 * 1024 ** 2,
   );
+  const backendKeysSorted = Object.keys(backendConfig).sort().join(",");
+  const backendHasSpeech = Object.hasOwn(backendConfig, "speech");
+  const expectedExistingKeys = backendHasSpeech
+    ? PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH.join(",")
+    : PRODUCTION_BACKEND_CONFIG_KEYS.join(",");
   insist(
     backendConfig.schema === "pirate.production-web2-bootstrap/1" &&
-      Object.keys(backendConfig).sort().join(",") ===
-        PRODUCTION_BACKEND_CONFIG_KEYS.join(",") &&
+      backendKeysSorted === expectedExistingKeys &&
       backendConfig.installationId === installationId &&
       canonicalDigest(backendConfig.trust) === expectedTrustDigest,
     "web2_upgrade_service_boot_entry_mismatch",
     409,
+  );
+  const existingSpeech = backendHasSpeech
+    ? parseServiceSpeechKeyReference(
+        backendConfig.speech,
+        "web2_upgrade_service_boot_entry_mismatch",
+      )
+    : undefined;
+  const requestedSpeech =
+    input.serviceSpeech !== undefined
+      ? parseServiceSpeechKeyReference(
+          input.serviceSpeech,
+          "web2_upgrade_service_speech_invalid",
+        )
+      : undefined;
+  const plannedSpeech = requestedSpeech ?? existingSpeech;
+  if (!plannedSpeech) {
+    insist(false, "web2_upgrade_service_speech_required", 400);
+  }
+  const reservedRefs = await collectReservedNonSpeechKeyRefs({
+    backendConfig,
+    installationId,
+    priorPolicyBody,
+    successorPolicyBody,
+  });
+  insist(
+    !reservedRefs.has(plannedSpeech.keyRef),
+    "web2_upgrade_service_speech_key_ref_reused",
+    400,
   );
   const backendBootstrapRec =
     backendConfig.bootstrap as SignedRecord<Web2BootstrapRelease>;
@@ -1241,18 +1422,41 @@ async function validateAndPlanServiceBootPromotion(input: {
     canonicalDigest(backendPolicyRec) === canonicalDigest(input.priorPolicy);
   const backendPolicyMatchesSuccessor =
     canonicalDigest(backendPolicyRec) === canonicalDigest(input.successorPolicy);
+  const backendSpeechMatchesSuccessor =
+    existingSpeech !== undefined &&
+    canonical(existingSpeech) === canonical(plannedSpeech);
   insist(
     (backendBootstrapMatchesPrior && backendPolicyMatchesPrior) ||
-      (backendBootstrapMatchesSuccessor && backendPolicyMatchesSuccessor),
+      (backendBootstrapMatchesSuccessor &&
+        backendPolicyMatchesSuccessor &&
+        backendSpeechMatchesSuccessor),
     "web2_upgrade_service_boot_entry_mismatch",
     409,
   );
+  if (backendBootstrapMatchesPrior && backendPolicyMatchesPrior && backendHasSpeech) {
+    // Reject `speech` injected into a prior-shaped config when the signed prior
+    // release shipped web2-production-bootstrap.ts without community-speech-bootstrap.ts
+    // (for example, shipped generation-1 b427d02b which refused any 18th key).
+    const priorFiles = backendBootstrap.files;
+    if (
+      Object.hasOwn(priorFiles, "source/deploy/linux/web2-production-bootstrap.ts") &&
+      !Object.hasOwn(priorFiles, "source/deploy/linux/community-speech-bootstrap.ts")
+    ) {
+      insist(false, "web2_upgrade_service_boot_entry_mismatch", 409);
+    }
+    validateProductionWeb2BootstrapConfiguration(backendConfig);
+  }
 
-  const promotedBackend = {
+  const promotedBackend: Record<string, unknown> = {
     ...structuredClone(backendConfig),
     bootstrap: structuredClone(input.successorBootstrap),
     bindingPolicy: structuredClone(input.successorPolicy),
+    speech: structuredClone(plannedSpeech),
   };
+  validateProductionWeb2BootstrapConfiguration(promotedBackend);
+  if (input.verifyServiceSpeechKey) {
+    await input.verifyServiceSpeechKey(structuredClone(plannedSpeech));
+  }
   const promotedRuntimeProfile = {
     ...structuredClone(rawRuntimeProfile),
     backendConfigurationFile: successorBackendPath,
@@ -1266,6 +1470,7 @@ async function validateAndPlanServiceBootPromotion(input: {
     serviceConfigurationFile,
     runtimeProfileFile,
     backendConfigurationFile,
+    effectiveServiceSpeech: structuredClone(plannedSpeech),
     async promote(lease: OperationLease) {
       await lease.assertHeld();
       await privateDirectory(serviceDir);
@@ -1740,6 +1945,30 @@ function matchesCompletedReceipt(
   );
 }
 
+function matchesCompletedReceiptForRecovery(
+  receipt: CompletedWeb2UpgradeReceipt,
+  expected: Omit<
+    CompletedWeb2UpgradeReceipt,
+    | "schema"
+    | "upgradeDigest"
+    | "predecessorBaseline"
+    | "backupManifestPath"
+    | "backupManifestSha256"
+  >,
+  explicitServiceSpeechProvided: boolean,
+): boolean {
+  if (matchesCompletedReceipt(receipt, expected)) return true;
+  if (
+    !explicitServiceSpeechProvided &&
+    receipt.serviceSpeechDigest === undefined &&
+    expected.serviceSpeechDigest !== undefined
+  ) {
+    const { serviceSpeechDigest: _ignored, ...legacyExpected } = expected;
+    return matchesCompletedReceipt(receipt, legacyExpected);
+  }
+  return false;
+}
+
 async function reclaimMaintenanceGuardForRetry(
   directory: string,
   lease: OperationLease,
@@ -1828,6 +2057,7 @@ export async function executeWeb2StatePreservingUpgrade(
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
+    serviceSpeech: inputs.serviceSpeech,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     readback: inputs.readback,
   });
@@ -2050,6 +2280,19 @@ export async function executeWeb2StatePreservingUpgrade(
   ) {
     insist(false, "web2_upgrade_service_boot_entry_required", 409);
   }
+  if (
+    captured.serviceSpeech !== undefined &&
+    !captured.serviceConfigurationFile
+  ) {
+    insist(false, "web2_upgrade_service_speech_requires_service_boot_entry", 400);
+  }
+  const normalizedServiceSpeech =
+    captured.serviceSpeech !== undefined
+      ? parseServiceSpeechKeyReference(
+          captured.serviceSpeech,
+          "web2_upgrade_service_speech_invalid",
+        )
+      : undefined;
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
@@ -2058,8 +2301,19 @@ export async function executeWeb2StatePreservingUpgrade(
         priorPolicy: captured.priorPolicy,
         successorBootstrap: captured.successorBootstrap,
         successorPolicy: captured.successorPolicy,
+        ...(normalizedServiceSpeech
+          ? { serviceSpeech: normalizedServiceSpeech }
+          : {}),
+        ...(inputs.verifyServiceSpeechKey
+          ? { verifyServiceSpeechKey: inputs.verifyServiceSpeechKey }
+          : {}),
       })
     : undefined;
+  const effectiveServiceSpeech =
+    serviceBootPromotion?.effectiveServiceSpeech ?? normalizedServiceSpeech;
+  const serviceSpeechJournalField = effectiveServiceSpeech
+    ? { serviceSpeechDigest: canonicalDigest(effectiveServiceSpeech) }
+    : {};
 
   const baseJournal: Omit<
     Web2UpgradeJournal,
@@ -2088,6 +2342,7 @@ export async function executeWeb2StatePreservingUpgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...serviceSpeechJournalField,
     ...appendJournalFields,
   };
 
@@ -2115,6 +2370,7 @@ export async function executeWeb2StatePreservingUpgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...serviceSpeechJournalField,
     ...appendJournalFields,
   };
 
@@ -2150,7 +2406,13 @@ export async function executeWeb2StatePreservingUpgrade(
     await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
   let journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
   if (existingCompleted) {
-    if (matchesCompletedReceipt(existingCompleted, expectedReceiptBase)) {
+    if (
+      matchesCompletedReceiptForRecovery(
+        existingCompleted,
+        expectedReceiptBase,
+        normalizedServiceSpeech !== undefined,
+      )
+    ) {
       insist(
         committedUpgrade !== null,
         "web2_upgrade_completed_record_missing",
@@ -2176,8 +2438,17 @@ export async function executeWeb2StatePreservingUpgrade(
           backupManifestSha256: _bs,
           ...savedBase
         } = journal;
+        const expectedJournalForCompleted =
+          normalizedServiceSpeech === undefined &&
+          existingCompleted.serviceSpeechDigest === undefined &&
+          savedBase.serviceSpeechDigest === undefined
+            ? (() => {
+                const { serviceSpeechDigest: _ignored, ...legacyBase } = baseJournal;
+                return legacyBase;
+              })()
+            : baseJournal;
         insist(
-          canonical(savedBase) === canonical(baseJournal),
+          canonical(savedBase) === canonical(expectedJournalForCompleted),
           "web2_upgrade_journal_conflict",
           409,
         );
@@ -3422,6 +3693,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     | "successorPolicy"
     | "controllerApproval"
     | "serviceConfigurationFile"
+    | "serviceSpeech"
     | "allowHeadlessWithoutServiceBoot"
     | "readback"
   >,
@@ -3439,6 +3711,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorPolicy: inputs.successorPolicy,
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
+    serviceSpeech: inputs.serviceSpeech,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     readback: inputs.readback,
   });
@@ -3555,6 +3828,19 @@ export async function tryRecoverCompletedWeb2Upgrade(
   ) {
     insist(false, "web2_upgrade_service_boot_entry_required", 409);
   }
+  if (
+    captured.serviceSpeech !== undefined &&
+    !captured.serviceConfigurationFile
+  ) {
+    insist(false, "web2_upgrade_service_speech_requires_service_boot_entry", 400);
+  }
+  const normalizedServiceSpeech =
+    captured.serviceSpeech !== undefined
+      ? parseServiceSpeechKeyReference(
+          captured.serviceSpeech,
+          "web2_upgrade_service_speech_invalid",
+        )
+      : undefined;
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
@@ -3563,8 +3849,16 @@ export async function tryRecoverCompletedWeb2Upgrade(
         priorPolicy: captured.priorPolicy,
         successorBootstrap: captured.successorBootstrap,
         successorPolicy: captured.successorPolicy,
+        ...(normalizedServiceSpeech
+          ? { serviceSpeech: normalizedServiceSpeech }
+          : {}),
       })
     : undefined;
+  const effectiveServiceSpeech =
+    serviceBootPromotion?.effectiveServiceSpeech ?? normalizedServiceSpeech;
+  const serviceSpeechJournalField = effectiveServiceSpeech
+    ? { serviceSpeechDigest: canonicalDigest(effectiveServiceSpeech) }
+    : {};
   const expectedReceiptBase: Omit<
     CompletedWeb2UpgradeReceipt,
     | "schema"
@@ -3589,9 +3883,16 @@ export async function tryRecoverCompletedWeb2Upgrade(
     ...(captured.serviceConfigurationFile
       ? { serviceConfigurationFile: captured.serviceConfigurationFile }
       : {}),
+    ...serviceSpeechJournalField,
     ...appendJournalFields,
   };
-  if (!matchesCompletedReceipt(existingCompleted, expectedReceiptBase)) {
+  if (
+    !matchesCompletedReceiptForRecovery(
+      existingCompleted,
+      expectedReceiptBase,
+      normalizedServiceSpeech !== undefined,
+    )
+  ) {
     if (existingCompleted.generation >= successorPolicy.generation) {
       insist(false, "web2_upgrade_completed_conflict", 409);
     }
@@ -3644,6 +3945,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       ...(captured.serviceConfigurationFile
         ? { serviceConfigurationFile: captured.serviceConfigurationFile }
         : {}),
+      ...serviceSpeechJournalField,
       ...appendJournalFields,
     };
     const {
@@ -3656,8 +3958,17 @@ export async function tryRecoverCompletedWeb2Upgrade(
       backupManifestSha256: _bs,
       ...savedBase
     } = journal;
+    const expectedJournalForCompleted =
+      normalizedServiceSpeech === undefined &&
+      existingCompleted.serviceSpeechDigest === undefined &&
+      savedBase.serviceSpeechDigest === undefined
+        ? (() => {
+            const { serviceSpeechDigest: _ignored, ...legacyBase } = baseJournal;
+            return legacyBase;
+          })()
+        : baseJournal;
     insist(
-      canonical(savedBase) === canonical(baseJournal),
+      canonical(savedBase) === canonical(expectedJournalForCompleted),
       "web2_upgrade_journal_conflict",
       409,
     );
