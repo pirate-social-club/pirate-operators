@@ -6,14 +6,8 @@ set -euo pipefail
 
 WORK_DIR=""
 
-log() {
-  printf '[ci-deps] %s\n' "$*"
-}
-
-die() {
-  printf '[ci-deps] ERROR: %s\n' "$*" >&2
-  exit 1
-}
+log() { printf '[ci-deps] %s\n' "$*"; }
+die() { printf '[ci-deps] ERROR: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
@@ -23,33 +17,68 @@ cleanup() {
 trap cleanup EXIT
 
 run_with_timeout() {
-  local seconds="$1"
-  shift
+  local seconds="$1"; shift
   timeout --kill-after=10 "$seconds" "$@"
 }
 
-# Canonical sorted package lists per profile.
-# The playwright-chromium list matches playwright-core 1.63.0 ubuntu24.04-x64
-# tools + chromium dependencies.
+# Derive Playwright's ubuntu24.04 Chromium system dependency list from the
+# installed playwright-core nativeDeps table at runtime so bumps stay in sync.
+playwright_ubuntu24_chromium_packages() {
+  local app_dir="$1"
+  [[ -n "$app_dir" ]] || die "playwright-chromium profile requires --app-dir"
+  node - "$app_dir" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const appDir = process.argv[2];
+const pwDir = path.join(appDir, "node_modules", "playwright-core");
+const arch = process.arch === "arm64" ? "arm64" : "x64";
+const platform = `ubuntu24.04-${arch}`;
+
+let depsTable;
+const directPath = path.join(pwDir, "lib", "server", "registry", "nativeDeps.js");
+if (fs.existsSync(directPath)) {
+  depsTable = require(directPath).deps;
+} else {
+  const bundlePath = path.join(pwDir, "lib", "coreBundle.js");
+  if (!fs.existsSync(bundlePath)) {
+    throw new Error(`playwright-core nativeDeps source not found under ${pwDir}`);
+  }
+  const src = fs.readFileSync(bundlePath, "utf8");
+  const marker = '"packages/playwright-core/src/server/registry/nativeDeps.ts"() {';
+  const start = src.indexOf(marker);
+  if (start === -1) {
+    throw new Error(`nativeDeps table marker not found in ${bundlePath}`);
+  }
+  const bodyStart = start + marker.length;
+  const end = src.indexOf("\n  }\n});", bodyStart);
+  if (end === -1) {
+    throw new Error(`nativeDeps table end not found in ${bundlePath}`);
+  }
+  const sandbox = { deps: undefined };
+  vm.runInNewContext(src.slice(bodyStart, end), sandbox, { timeout: 2000 });
+  depsTable = sandbox.deps;
+}
+
+const entry = depsTable && depsTable[platform];
+if (!entry || !Array.isArray(entry.tools) || !Array.isArray(entry.chromium)) {
+  throw new Error(`missing tools/chromium entries for ${platform}`);
+}
+const pkgs = Array.from(new Set([...entry.tools, ...entry.chromium])).sort();
+if (pkgs.length < 10 || !pkgs.every((p) => /^[a-z0-9][a-z0-9+.-]+$/.test(p))) {
+  throw new Error(`unexpected package list for ${platform}`);
+}
+process.stdout.write(pkgs.join("\n") + "\n");
+NODE
+}
+
 profile_packages() {
-  case "$1" in
-    ffmpeg)
-      printf '%s\n' ffmpeg
-      ;;
-    playwright-chromium)
-      printf '%s\n' \
-        fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation \
-        fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont \
-        fonts-wqy-zenhei libasound2t64 libatk-bridge2.0-0t64 \
-        libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
-        libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
-        libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 \
-        libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
-        libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
-      ;;
-    *)
-      die "unknown profile: $1"
-      ;;
+  local profile="$1" app_dir="${2:-}"
+  case "$profile" in
+    ffmpeg) printf '%s\n' ffmpeg ;;
+    playwright-chromium) playwright_ubuntu24_chromium_packages "$app_dir" ;;
+    *) die "unknown profile: ${profile}" ;;
   esac
 }
 
@@ -73,7 +102,8 @@ resolve_image_id() {
 
 resolve_package_hash() {
   local profile="$1"
-  profile_packages "$profile" | LC_ALL=C sort -u | sha256sum | cut -c1-16
+  local app_dir="${2:-}"
+  profile_packages "$profile" "$app_dir" | LC_ALL=C sort -u | sha256sum | cut -c1-16
 }
 
 resolve_playwright_version() {
@@ -108,7 +138,7 @@ cmd_resolve_keys() {
 
   local image_id pkg_hash apt_key apt_cache_dir
   image_id="$(resolve_image_id)"
-  pkg_hash="$(resolve_package_hash "$profile")"
+  pkg_hash="$(resolve_package_hash "$profile" "$app_dir")"
   apt_key="ci-apt-debs-v1-${profile}-${image_id}-${pkg_hash}"
   apt_cache_dir="${RUNNER_TEMP:-/tmp}/pirate-apt-cache/${profile}"
 
@@ -148,6 +178,8 @@ verify_ffmpeg_version() {
   fi
 }
 
+# Install local .deb files strictly by file path (never by package name),
+# so runners without /var/lib/apt/lists install completely offline.
 install_debs_offline() {
   run_with_timeout 180 sudo DEBIAN_FRONTEND=noninteractive apt-get \
     -o APT::Sandbox::User=root \
@@ -159,6 +191,7 @@ install_debs_offline() {
 
 cmd_apt() {
   local profile=""
+  local app_dir=""
   local cache_dir=""
   local max_attempts=3
   local update_timeout=45
@@ -167,6 +200,7 @@ cmd_apt() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --profile) profile="${2:-}"; shift 2 ;;
+      --app-dir) app_dir="${2:-}"; shift 2 ;;
       --cache-dir) cache_dir="${2:-}"; shift 2 ;;
       --max-attempts) max_attempts="${2:-}"; shift 2 ;;
       *) die "unknown apt argument: $1" ;;
@@ -178,18 +212,20 @@ cmd_apt() {
     cache_dir="${PWD}/${cache_dir}"
   fi
 
-  mapfile -t packages < <(profile_packages "$profile")
+  mapfile -t packages < <(profile_packages "$profile" "$app_dir")
   local pkg_hash
-  pkg_hash="$(resolve_package_hash "$profile")"
+  pkg_hash="$(printf '%s\n' "${packages[@]}" | LC_ALL=C sort -u | sha256sum | cut -c1-16)"
 
   if [[ "$profile" == "ffmpeg" ]] && command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
     log "ffmpeg and ffprobe are already present; skipping apt install"
+    emit_output "cache_ready" "false"
     verify_ffmpeg_version
     return 0
   fi
 
   if packages_all_installed "${packages[@]}"; then
     log "all packages for ${profile} are already installed; skipping apt install"
+    emit_output "cache_ready" "false"
     if [[ "$profile" == "ffmpeg" ]]; then
       verify_ffmpeg_version
     fi
@@ -203,7 +239,8 @@ cmd_apt() {
     shopt -u nullglob
     log "cache hit for ${profile}: found ${#cached_debs[@]} cached .deb files in ${cache_dir}"
     if [[ "${#cached_debs[@]}" -gt 0 ]] && install_debs_offline "${cached_debs[@]}" && packages_all_installed "${packages[@]}"; then
-      log "offline install succeeded for ${profile} (no network used)"
+      log "apt: installed ${#cached_debs[@]} cached debs offline (${profile})"
+      emit_output "cache_ready" "false"
       if [[ "$profile" == "ffmpeg" ]]; then
         verify_ffmpeg_version
       fi
@@ -288,7 +325,8 @@ cmd_apt() {
   fi
 
   printf 'profile=%s\npkg_hash=%s\n' "$profile" "$pkg_hash" > "$marker"
-  log "installed ${profile} and wrote cache completion marker"
+  log "apt: downloaded and installed ${#staged_debs[@]} debs (${profile})"
+  emit_output "cache_ready" "true"
 
   if [[ "$profile" == "ffmpeg" ]]; then
     verify_ffmpeg_version

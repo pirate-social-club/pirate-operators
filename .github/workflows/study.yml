@@ -31,24 +31,43 @@ jobs:
         id: pw-cache-keys
         timeout-minutes: 2
         run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
-      - name: Cache Playwright system apt packages
-        uses: actions/cache@v4
+      - name: Restore Playwright system apt cache
+        id: pw-apt-cache
+        uses: actions/cache/restore@v4
         timeout-minutes: 3
         with:
           path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
           key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Cache Playwright Chromium browser
-        uses: actions/cache@v4
+      - name: Install Playwright system dependencies
+        id: pw-apt-install
+        timeout-minutes: 5
+        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
+      - name: Save Playwright system apt cache
+        if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
+          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
+      - name: Restore Playwright Chromium browser cache
+        id: pw-browser-cache
+        uses: actions/cache/restore@v4
         timeout-minutes: 3
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Install Playwright system dependencies
-        timeout-minutes: 5
-        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Install matching Chromium
         timeout-minutes: 5
         run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
+      - name: Save Playwright Chromium browser cache
+        if: steps.pw-browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
       - name: Run Study browser scenarios with external networking unavailable
         working-directory: apps/web
         run: |
