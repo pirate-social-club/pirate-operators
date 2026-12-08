@@ -73,6 +73,13 @@ import {
   WEB2_LIVE_REQUIRED_MIGRATIONS,
   type Web2LivePolicySelection,
 } from "./web2-live-release.ts";
+import {
+  applyWeb2PirateNamesToGraph,
+  assertNoDirectPirateNamesGraphBindings,
+  ensureWeb2PirateNamesSigningKey,
+  validateWeb2PirateNamesPolicy,
+  type Web2PirateNamesPolicySelection,
+} from "./web2-pirate-names-release.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
 import {
   web2ApplicationReleaseBody,
@@ -108,6 +115,8 @@ export interface Web2RuntimeBindingPolicy {
   telegram?: Web2TelegramPolicySelection;
   /** Optional opt-in Live broadcast and Swarm storage runtime policy. */
   live?: Web2LivePolicySelection;
+  /** Optional opt-in same-origin `.pirate` names claim proxy policy. */
+  pirateNames?: Web2PirateNamesPolicySelection;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -290,6 +299,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       }
     }
   }
+  assertNoDirectPirateNamesGraphBindings(policy.graph);
+  if (policy.pirateNames) {
+    validateWeb2PirateNamesPolicy(policy.pirateNames, policy.origin);
+  }
   if (policy.privatePractice) {
     assert(
       policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
@@ -444,6 +457,14 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     if (policy.live) {
       finalGraph = applyWeb2LiveToGraph(finalGraph, policy.live).graph;
     }
+    if (policy.pirateNames) {
+      finalGraph = applyWeb2PirateNamesToGraph(
+        finalGraph,
+        policy.pirateNames,
+        draft.enrollment.communityId,
+        draft.origin,
+      ).graph;
+    }
     return finalGraph;
   }
   function admissionFor(
@@ -568,6 +589,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       minimumGeneration: policy.generation,
     });
     await ensurePublishingActivationFile();
+    if (policy.pirateNames?.enabled) {
+      await ensureWeb2PirateNamesSigningKey({
+        signingKeyFile: policy.pirateNames.signingKeyFile,
+        publicKeyFile: policy.pirateNames.publicKeyFile,
+      });
+    }
     return {
       release: bound.release,
       applicationRelease: bound.applicationRelease,
@@ -682,6 +709,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           intent,
         );
         await ensurePublishingActivationFile();
+        if (policy.pirateNames?.enabled) {
+          await ensureWeb2PirateNamesSigningKey({
+            signingKeyFile: policy.pirateNames.signingKeyFile,
+            publicKeyFile: policy.pirateNames.publicKeyFile,
+          });
+        }
         await authenticate(draft);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(
