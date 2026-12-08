@@ -38,7 +38,9 @@ export async function runDanceAsyncResizeBrowserCase(
       await until(() => !!named("Submit for review")); port("arm");
       await click("Submit for review");
     } else {
-      await click("Accept and continue"); await click("Record");
+      if (host.querySelector('[aria-label="Captured Dance terms"]'))
+        throw Error("Captured Dance terms prompt appeared before camera");
+      await click("Record");
     }
     await until(() => host.querySelector("[data-async-held]")?.textContent === "true");
     await driver.resize(1280, 800);

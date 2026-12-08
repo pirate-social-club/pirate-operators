@@ -25,13 +25,15 @@ function harness() {
     kind: "upload",
     upload: { kind: "review", session: f.session },
   };
+  const enterTerms: string[] = [];
   const recorder: ReturnType<typeof createDanceRecorder> = {
     prepare: async () => {
       calls.push("prepare");
       return { kind: "objectives", session: null, context: { consent } };
     },
-    enter: async () => {
+    enter: async (termsHash) => {
       calls.push("enter");
+      enterTerms.push(termsHash);
       return camera;
     },
     record: async () => {
@@ -68,19 +70,15 @@ function harness() {
       pause: recorder.pause,
     }),
   );
-  return { ...f, actor, recorder, calls, camera, processing, review };
+  return { ...f, actor, recorder, calls, enterTerms, camera, processing, review };
 }
-test("one explicit acceptance precedes camera; duplicate Record/Resume cannot overlap capture", async () => {
+test("prepare enters camera directly with catalog terms; duplicate Record/Resume cannot overlap capture", async () => {
   const h = harness();
   h.actor.start();
   try {
-    await waitFor(h.actor, (s) => s.matches("objectives"));
-    assert.equal(h.calls.includes("enter"), false);
-    h.actor.send({ type: "RECORD" });
-    assert.equal(h.calls.includes("record"), false);
-    h.actor.send({ type: "ACCEPT" });
-    h.actor.send({ type: "ACCEPT" });
     await waitFor(h.actor, (s) => s.matches("camera"));
+    assert.deepEqual(h.calls, ["prepare", "enter"]);
+    assert.deepEqual(h.enterTerms, [consent.termsHash]);
     let done!: (v: DanceRecorderView) => void;
     h.recorder.record = async () => {
       h.calls.push("record");
@@ -115,8 +113,6 @@ test("background aborts the actual invocation, ignores late output, foreground o
   };
   h.actor.start();
   try {
-    await waitFor(h.actor, (s) => s.matches("objectives"));
-    h.actor.send({ type: "ACCEPT" });
     await waitFor(h.actor, (s) => s.matches("camera"));
     h.actor.send({ type: "RECORD" });
     await waitFor(h.actor, (s) => s.matches({ processing: "reading" }));
@@ -142,8 +138,6 @@ test("access loss clears actual actor view/review and stops private playback own
   const h = harness();
   h.actor.start();
   try {
-    await waitFor(h.actor, (s) => s.matches("objectives"));
-    h.actor.send({ type: "ACCEPT" });
     await waitFor(h.actor, (s) => s.matches("camera"));
     h.actor.send({ type: "ACCESS_LOST" });
     const s = h.actor.getSnapshot();

@@ -26,7 +26,6 @@ interface JourneyContext {
 type JourneyEvent =
   | {
       readonly type:
-        | "ACCEPT"
         | "RECORD"
         | "RESUME"
         | "RETRY"
@@ -178,14 +177,8 @@ export function createDanceRecorderMachine(operations: Operations) {
       route: {
         always: [
           {
-            guard: ({ context }) =>
-              context.view?.kind === "objectives" &&
-              !!context.view.consentRequested,
-            target: "entering",
-          },
-          {
             guard: ({ context }) => context.view?.kind === "objectives",
-            target: "objectives",
+            target: "entering",
           },
           {
             guard: ({ context }) => context.view?.kind === "camera",
@@ -205,7 +198,6 @@ export function createDanceRecorderMachine(operations: Operations) {
           { target: "recovery" },
         ],
       },
-      objectives: { on: { ACCEPT: "entering" } },
       entering: {
         invoke: {
           src: "enter",

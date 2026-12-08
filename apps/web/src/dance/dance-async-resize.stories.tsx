@@ -70,7 +70,9 @@ async function activationPlay(root: HTMLElement) {
       throw new globalThis.Error("Desktop created a reservation");
     return;
   }
-  await click(root, "Accept and continue"); await click(root, "Record");
+  if (root.querySelector('[aria-label="Captured Dance terms"]'))
+    throw new globalThis.Error("Captured Dance terms prompt appeared before camera");
+  await click(root, "Record");
   await until(root, () => root.querySelector("[data-async-held]")?.textContent === "true");
   port(root, "deny"); port(root, "release");
   await until(root, () => root.querySelector("[data-async-rejected]")?.textContent === "true");

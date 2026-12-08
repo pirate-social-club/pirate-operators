@@ -46,7 +46,7 @@ export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceRevie
   canDecide: boolean;
   status: string;
   previewReady: boolean;
-  reviewDisclosure: string;
+  reviewDisclosure?: string;
   onBack?: () => void;
   onPreview: () => void;
   onSelect: (r: T) => void;
@@ -182,13 +182,6 @@ export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceRevie
                   opening cue is required.
                 </p>
                 <Show when={props.canDecide}>
-                  <p>
-                    By choosing Pass, you confirm you inspected this recording and
-                    accept the performance of the selected dance.
-                  </p>
-                  <Show when={props.reviewDisclosure}>
-                    <p>{props.reviewDisclosure}</p>
-                  </Show>
                   <div class="flex flex-wrap gap-3">
                     <Button
                       disabled={props.loading}

@@ -176,7 +176,6 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         kind: "objectives",
         session: null,
         context: { consent: options.consent },
-        consentRequested: true,
       }),
       resume: async () => {
         const file = await original();

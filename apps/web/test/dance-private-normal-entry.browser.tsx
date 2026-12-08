@@ -359,19 +359,30 @@ export async function runDancePrivateNormalEntryBrowserCase(
       );
       button("Do this dance").click();
       await settle(
-        () => !!host.querySelector('[aria-label="Captured Dance terms"]'),
-        "Actual private media terms did not open",
-      );
-      ensure(
-        pending.length === 0 && cameraCalls === 0,
-        "Capture or camera started before explicit private media acceptance",
-      );
-      button("Accept and continue").click();
-      await settle(
         () => pending.length === 1,
         "Actual production stack did not prepare a capture request",
       );
+      ensure(
+        !host.querySelector('[aria-label="Captured Dance terms"]') &&
+          !host.textContent?.includes("Before you record") &&
+          !host.textContent?.includes("Accept and continue"),
+        "Captured Dance terms prompt appeared after tapping Do this dance",
+      );
+      ensure(
+        cameraCalls === 0,
+        "HTTP request witness opened the camera before capture reservation completed",
+      );
       const body = pending[0]!.body;
+      ensure(
+        JSON.stringify(body.consent) ===
+          JSON.stringify({
+            accepted: true,
+            version: consent.version,
+            termsHash: consent.termsHash,
+            publicityPolicyHash: consent.publicityPolicyHash,
+          }),
+        "Capture request did not carry the catalog consent fields",
+      );
       if (scenario === "legacy") {
         ensure(
           !("version" in body) &&
