@@ -1,5 +1,6 @@
 import type { Hex } from "viem";
-import { canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { bytes32, canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 import { checkSavedWeb2RecoverySelection, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import { authenticateReselection, checkWeb2CutoverHost } from "./web2-installation-reselection.ts";
 import type { LinuxWeb2PlanSummary, LinuxWeb2Reselection } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -43,6 +44,7 @@ import {
   type InstalledTarget,
 } from "./local-target-controller.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
+import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
   authenticateWeb2InstallEnrollment,
@@ -110,8 +112,14 @@ export interface Web2RuntimeBindingPolicy {
   /** Host-selected, issuer-signed predecessor policy retained during retirement. */
   retiredBindingPolicyFile?: string;
   retiredBindingPolicyDigest?: string;
+  /** Optional CSPRNG pre-assigned community key carried in the signed host
+   * policy so per-community contracts can deploy before rev-1 registration. */
+  preassignedCommunityKey?: Hex;
   /** Optional opt-in private Study, Karaoke, and Dance activity graph policy. */
   privatePractice?: Web2PrivatePracticePolicySelection;
+  /** Optional signed private-practice template activated after rev-1 publishing
+   * attach via web2-private-practice-activation.json and an automatic restart. */
+  privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
   /** Optional opt-in signup-free Telegram runtime policy. */
   telegram?: Web2TelegramPolicySelection;
   /** Optional opt-in Live broadcast and Swarm storage runtime policy. */
@@ -259,9 +267,42 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       policy.graph.stateRoots.configuration === policy.bindingDirectory,
     "web2_binding_policy_changed",
   );
+  const publishingActivationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
+  const privatePracticeActivationFile = join(
+    dirname(policy.currentAdmissionFile),
+    "web2-private-practice-activation.json",
+  );
+  const resolvePrivatePracticeRevision = async () => {
+    if (policy.privatePractice) {
+      return web2PrivatePracticeRevisionBinding(policy.privatePractice);
+    }
+    if (!policy.privatePracticeTemplate) return undefined;
+    let raw: string;
+    try {
+      raw = await readPrivateText(privatePracticeActivationFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    if (!raw.length) return undefined;
+    const planRecord = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
+      join(policy.bindingDirectory, "web2-original.json"),
+    );
+    assert(planRecord, "web2_private_practice_activation_plan_missing");
+    const plan = verifyRecord(planRecord, captured.trust);
+    const verified = web2PrivatePracticeActivationBody(
+      verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, captured.trust),
+      plan,
+      policy.privatePracticeTemplate,
+    );
+    return web2PrivatePracticeRevisionBinding(verified.privatePractice);
+  };
   const publishing = input.publishing ? await createWeb2PublishingSetup(input.publishing.directory, {
     hostInstallationId:policy.installationId,publisher:input.publishing.publisher,
-    publishing:{chain,grants:input.publishing.grants},now:()=>Math.floor(now()/1000),
+    publishing:{chain,grants:input.publishing.grants,resolvePrivatePracticeRevision},now:()=>Math.floor(now()/1000),
   }) : null;
   const ingress = publicIngressFrom(policy.ingress);
   assert(
@@ -309,6 +350,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       );
     }
   }
+  if (policy.preassignedCommunityKey !== undefined) {
+    assert(
+      /^0x[0-9a-f]{64}$/.test(policy.preassignedCommunityKey) &&
+        !/^0x0+$/.test(policy.preassignedCommunityKey),
+      "web2_preassigned_community_key_invalid",
+    );
+  }
   if (policy.privatePractice) {
     assert(
       policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
@@ -325,13 +373,51 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       );
     }
   }
+  if (policy.privatePracticeTemplate) {
+    assert(!policy.privatePractice, "web2_private_practice_template_conflict");
+    assert(
+      policy.preassignedCommunityKey !== undefined,
+      "web2_private_practice_template_requires_community_key",
+    );
+    web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate);
+    for (const mod of web2PrivatePracticeActorModules({
+      study: Boolean(policy.privatePracticeTemplate.learning?.study),
+      karaoke: Boolean(policy.privatePracticeTemplate.learning?.karaoke),
+      dance: Boolean(policy.privatePracticeTemplate.dance),
+    })) {
+      assert(
+        Object.hasOwn(bootstrap.files, mod.output),
+        `web2_private_practice_module_missing:${mod.output}`,
+      );
+    }
+    const expectedCommunityId = directoryInstanceId(
+      6343,
+      bytes32(policy.preassignedCommunityKey),
+    );
+    if (policy.privatePracticeTemplate.dance) {
+      assert(
+        policy.privatePracticeTemplate.dance.source.domain.communityId.toLowerCase() ===
+          expectedCommunityId.toLowerCase(),
+        "web2_private_practice_template_community_mismatch",
+      );
+    }
+    for (const root of [
+      policy.privatePracticeTemplate.learning?.karaokeOperator.stateRoot,
+      policy.privatePracticeTemplate.dance?.rendererStateRoot,
+    ]) {
+      if (root !== undefined) {
+        assert(
+          policy.target.allowedWritableRoots.some(
+            (allowed) => root === allowed || root.startsWith(allowed + "/"),
+          ),
+          "web2_private_practice_template_state_root_unwritable",
+        );
+      }
+    }
+  }
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
-  const publishingActivationFile = join(
-    dirname(policy.currentAdmissionFile),
-    "web2-publishing-activation.json",
-  );
   const targetDigest = web2TargetDigest(
     policy.target,
     ingress,
@@ -363,12 +449,37 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       "web2_binding_policy_expired",
     );
   }
-  async function authenticate(draft: LinuxWeb2Draft) {
+  async function authenticate(
+    draft: LinuxWeb2Draft,
+    expectTemplateRevision = false,
+  ) {
     live();
     await lease.assertHeld();
     await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
     assert(draft.origin === policy.origin, "web2_binding_origin_changed");
-    const enrollment = await authenticateWeb2InstallEnrollment(chain, draft);
+    if (policy.preassignedCommunityKey !== undefined) {
+      const expectedCommunityId = directoryInstanceId(
+        6343,
+        bytes32(policy.preassignedCommunityKey),
+      );
+      assert(
+        draft.enrollment.profile.communityKey === policy.preassignedCommunityKey &&
+          draft.enrollment.communityId === expectedCommunityId,
+        "web2_binding_preassigned_community_changed",
+      );
+    }
+    const activePpRev =
+      (await resolvePrivatePracticeRevision()) ??
+      (expectTemplateRevision && policy.privatePracticeTemplate
+        ? web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate)
+        : undefined);
+    const effectiveChain = activePpRev
+      ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
+      : chain;
+    const enrollment = await authenticateWeb2InstallEnrollment(
+      effectiveChain,
+      draft,
+    );
     const controller = await createLocalController(policy.target, lease);
     try {
       const host = await controller.inspectHost(AbortSignal.timeout(45000));
@@ -533,7 +644,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   }
 
   async function hostInputs(
-    bound: BoundRuntime, reselection?: LinuxWeb2Reselection | null,
+    bound: BoundRuntime,
+    reselection?: LinuxWeb2Reselection | null,
+    expectTemplateRevision = false,
   ): Promise<Web2InstallationHostInputs> {
     assert(bound.schema === "pirate.web2-bound-runtime/1");
     const draft = validateIntent(bound.intent);
@@ -551,7 +664,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       ) === canonicalDigest(web2ApplicationReleaseBody(bound.intent.release)),
       "application_release_identity_changed",
     );
-    await authenticate(draft);
+    await authenticate(draft, expectTemplateRevision);
     if (bound.intent.publishingAttachment) {
       assert(publishing,"web2_publishing_authority_unavailable");
       assert(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
@@ -615,6 +728,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       planDirectory: policy.bindingDirectory,
       hostFingerprint: policy.hostFingerprint,
       nativeRuntimeDirectory: policy.nativeRuntimeDirectory,
+      ...(policy.privatePracticeTemplate
+        ? { privatePracticeTemplate: structuredClone(policy.privatePracticeTemplate) }
+        : {}),
       now,
       ...(reselection ? {
         async checkVacancy(plan: Web2InstallPlan, created: boolean) {
@@ -654,10 +770,19 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       await checkCutover(prior);
       return successorFor(draft);
     },
-    async retained(reselection?: LinuxWeb2Reselection | null) {
+    async retained(
+      reselection?: LinuxWeb2Reselection | null,
+      options?: { expectTemplateRevision?: boolean },
+    ) {
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
       if (bound) checkSuccessor(bound.intent.draft, reselection);
-      return bound ? hostInputs(bound, reselection) : null;
+      return bound
+        ? hostInputs(
+            bound,
+            reselection,
+            Boolean(options?.expectTemplateRevision),
+          )
+        : null;
     },
     async bind(value: unknown, reselection?: LinuxWeb2Reselection) {
       assert(!busy, "web2_binding_in_progress");

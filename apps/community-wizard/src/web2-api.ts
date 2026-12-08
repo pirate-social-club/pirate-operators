@@ -23,6 +23,9 @@ export type Web2Action =
   | "publishing-authorize"
   | "publishing-attach"
   | "publishing-reconcile"
+  | "activation-prepare"
+  | "activation-confirm"
+  | "activation-reconcile"
   | "installation-prepare"
   | "install"
   | "installation-reselect"
@@ -51,6 +54,9 @@ const actions: readonly string[] = [
   "publishing-authorize",
   "publishing-attach",
   "publishing-reconcile",
+  "activation-prepare",
+  "activation-confirm",
+  "activation-reconcile",
   "installation-prepare",
   "install",
   "installation-reselect",

@@ -78,13 +78,16 @@ export const PublishApprove: Story = {
   name: "publish-approve",
   render: () => <ApprovalPage kind="publish" rows={publishRows} />,
 };
-export const PublishApproveOwner: Story = {
-  name: "publish-approve-owner",
+export const ActivateApprove: Story = {
+  name: "activate-approve",
   render: () => (
     <ApprovalPage
-      kind="publish"
-      ownerField={{ value: "0xfa170000000000000000000000000000000014b1" }}
-      rows={publishRows}
+      kind="activate"
+      rows={[
+        { label: "Community", value: "Neighborhood songs" },
+        { label: "Address", value: domain },
+      ]}
+      total={4}
     />
   ),
 };

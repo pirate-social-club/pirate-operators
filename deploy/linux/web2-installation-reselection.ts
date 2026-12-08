@@ -152,6 +152,7 @@ async function checkVacatedTarget(policy: Web2RuntimeBindingPolicy, retainedFile
     await checkAbsent(join(configuration, name + ".json"));
   await checkAbsent(policy.currentAdmissionFile);
   await checkAbsent(join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json"));
+  await checkAbsent(join(dirname(policy.currentAdmissionFile), "web2-private-practice-activation.json"));
   await checkAbsent(join(policy.target.maintenanceDirectory, "maintenance-guard.json"));
   for (const spec of policy.target.containers)
     await checkAbsent(join(policy.target.resourceDirectory, evidenceId(spec.key) + ".json"));

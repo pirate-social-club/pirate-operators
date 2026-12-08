@@ -832,6 +832,15 @@ export async function inspectCommunityIngress(
 export interface CommunityCapabilitiesObservation {
   upload: boolean;
   publication: boolean;
+  study?: boolean;
+  studyRuntime?: string;
+  learningServiceMode?: string;
+  dance?: unknown;
+}
+
+export interface CommunityHealthObservation {
+  schema: "pirate.community-application/1";
+  danceOwnerContextExpiresAt?: number;
 }
 
 /** Read-only probe of /api/capabilities through the configured local HTTPS
@@ -903,6 +912,14 @@ export async function inspectCommunityCapabilities(
             return {
               upload: record.upload,
               publication: record.publication,
+              ...(typeof record.study === "boolean" ? { study: record.study } : {}),
+              ...(typeof record.studyRuntime === "string"
+                ? { studyRuntime: record.studyRuntime }
+                : {}),
+              ...(typeof record.learningServiceMode === "string"
+                ? { learningServiceMode: record.learningServiceMode }
+                : {}),
+              ...(record.dance !== undefined ? { dance: record.dance } : {}),
             };
           })().then(resolve, reject);
         });
@@ -914,6 +931,170 @@ export async function inspectCommunityCapabilities(
     });
     req.end();
   });
+}
+
+/** Read-only probe of /health over the configured local HTTPS ingress. */
+export async function inspectCommunityHealth(
+  ingress: PublicIngress,
+  signal?: AbortSignal,
+  requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+): Promise<CommunityHealthObservation> {
+  const bytes =
+    ingress.tls.kind === "local-fixture-ca"
+      ? await readFile(
+          join(
+            ingress.dataDirectory,
+            "pki",
+            "authorities",
+            "local",
+            "root.crt",
+          ),
+        )
+      : undefined;
+  const origin = new URL(ingress.origin);
+  return await new Promise<CommunityHealthObservation>((resolve, reject) => {
+    const req = request(
+      {
+        hostname: "127.0.0.1",
+        port: ingress.httpsPort,
+        servername: origin.hostname,
+        ca: bytes,
+        method: "GET",
+        path: "/health",
+        headers: { Host: origin.host },
+        timeout: requestTimeoutMs,
+        signal,
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (chunk) => {
+          body += String(chunk);
+          if (body.length > 65536)
+            req.destroy(new Error("application_readback_limit"));
+        });
+        res.once("error", reject);
+        res.once("end", () => {
+          void (async () => {
+            if (res.statusCode === 502 || res.statusCode === 503)
+              throw new ApplicationBootPending("application_boot_pending");
+            if (res.statusCode !== 200)
+              throw new CommunityError("web2_private_practice_health_unavailable", 503);
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(body);
+            } catch {
+              throw new CommunityError("web2_private_practice_health_invalid", 502);
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+              throw new CommunityError("web2_private_practice_health_invalid", 502);
+            const record = parsed as Record<string, unknown>;
+            if (record.schema !== "pirate.community-application/1") {
+              throw new CommunityError("web2_private_practice_health_invalid", 502);
+            }
+            return {
+              schema: "pirate.community-application/1" as const,
+              ...(typeof record.danceOwnerContextExpiresAt === "number"
+                ? { danceOwnerContextExpiresAt: record.danceOwnerContextExpiresAt }
+                : {}),
+            };
+          })().then(resolve, reject);
+        });
+      },
+    );
+    req.once("error", reject);
+    req.once("timeout", () => {
+      req.destroy(new ApplicationBootPending("application_readback_timeout"));
+    });
+    req.end();
+  });
+}
+
+/** Verify /api/capabilities and /health after a private-practice rev-2 restart. */
+export async function waitForPrivatePracticeCapabilities(
+  ingress: PublicIngress,
+  assertCurrent: () => Promise<void>,
+  expected: {
+    study: boolean;
+    karaoke: boolean;
+    dance: boolean;
+    danceOwnerContextExpiresAtSeconds?: number;
+  },
+  budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+  requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+): Promise<{
+  capabilities: CommunityCapabilitiesObservation;
+  health: CommunityHealthObservation;
+}> {
+  const deadlineAt = Date.now() + budgetMs;
+  const signal = AbortSignal.timeout(budgetMs);
+  for (;;) {
+    if (signal.aborted)
+      throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
+    await assertCurrent();
+    if (signal.aborted)
+      throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
+    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    try {
+      const capabilities = await inspectCommunityCapabilities(
+        ingress,
+        signal,
+        Math.min(requestTimeoutMs, remainingMs),
+      );
+      const activitiesReady =
+        capabilities.upload === true &&
+        capabilities.publication === true &&
+        (!expected.study ||
+          (capabilities.study === true &&
+            capabilities.studyRuntime === "private-v5")) &&
+        (!expected.karaoke || capabilities.learningServiceMode === "internal");
+      if (activitiesReady) {
+        const health = await inspectCommunityHealth(
+          ingress,
+          signal,
+          Math.min(requestTimeoutMs, Math.max(1, deadlineAt - Date.now())),
+        );
+        const healthReady =
+          (!expected.dance ||
+            expected.danceOwnerContextExpiresAtSeconds === undefined ||
+            health.danceOwnerContextExpiresAt ===
+              expected.danceOwnerContextExpiresAtSeconds);
+        if (healthReady) {
+          await assertCurrent();
+          return { capabilities, health };
+        }
+      }
+      try {
+        await delay(250, undefined, { signal });
+      } catch {
+        throw new CommunityError(
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+      }
+    } catch (error) {
+      if (error instanceof CommunityError) throw error;
+      const notListening =
+        error instanceof Error &&
+        "code" in error &&
+        ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
+      if (!(error instanceof ApplicationBootPending) && !notListening) {
+        if (signal.aborted)
+          throw new CommunityError(
+            "web2_private_practice_capabilities_inactive",
+            503,
+          );
+        throw error;
+      }
+      try {
+        await delay(250, undefined, { signal });
+      } catch {
+        throw new CommunityError(
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+      }
+    }
+  }
 }
 
 /** Verify /api/capabilities over the configured loopback HTTPS ingress until

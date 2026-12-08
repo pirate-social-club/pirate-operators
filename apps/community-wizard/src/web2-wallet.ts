@@ -1,7 +1,12 @@
 import { hashJson, insist } from "../../../packages/community/common.ts";
-import { isAddress, type Address } from "viem";
+import { isAddress, type Address, type Hex } from "viem";
 import type { Web2Wallet } from "../../../deploy/linux/web2-operator-inputs.ts";
+import { checkedCommunityActivationBatch } from "./web2-moss-window.ts";
 
+interface MossReceipt {
+  hash?: string;
+  transactionHash?: string;
+}
 interface Moss {
   initialise(config: {
     network: "testnet";
@@ -17,12 +22,20 @@ interface Moss {
     signature?: string;
     error?: string;
   }>;
+  callContract?(
+    request: Array<{ address: Address; data: Hex; value?: string }>,
+  ): Promise<{
+    status: "approved" | "cancelled" | "error";
+    receipt?: MossReceipt;
+    receipts?: MossReceipt[];
+    error?: string;
+  }>;
 }
 /** Same pinned application initialization and normal SDK transport. Tests may
  * supply the SDK boundary; product code has no global fixture wallet switch. */
 export function createWeb2Wallet(
   load: () => Promise<Moss> = async () =>
-    (await import("@megaeth-labs/wallet-sdk")).mega,
+    (await import("@megaeth-labs/wallet-sdk")).mega as unknown as Moss,
 ): Web2Wallet {
   async function connect() {
     const mega = await load();
@@ -90,6 +103,73 @@ export function createWeb2Wallet(
         return {
           status: "success",
           signature: result.signature as `0x${string}`,
+        };
+      } catch (error) {
+        return {
+          status: "error",
+          code:
+            error instanceof Error && error.message.startsWith("web2_wallet_")
+              ? error.message
+              : "web2_wallet_unavailable",
+        };
+      }
+    },
+    async sendActivationBatch(request) {
+      try {
+        const frozen = structuredClone(request);
+        const expectedController =
+          frozen.expectedController.toLowerCase() as Address;
+        insist(
+          hashJson(frozen.data) === frozen.requestDigest,
+          "web2_wallet_request_changed",
+          409,
+        );
+        const batch = checkedCommunityActivationBatch(
+          frozen.data,
+          expectedController,
+        );
+        const before = await connect();
+        insist(
+          before.address === expectedController,
+          "web2_wallet_account_changed",
+          409,
+        );
+        insist(
+          typeof before.mega.callContract === "function",
+          "web2_wallet_call_contract_unavailable",
+          503,
+        );
+        const result = await before.mega.callContract(
+          batch.calls.map((c) => ({
+            address: c.address,
+            data: c.data,
+            value: "0",
+          })),
+        );
+        const after = await before.mega.connect();
+        insist(
+          after.address?.toLowerCase() === before.address &&
+            after.network === "testnet",
+          "web2_wallet_account_changed",
+          409,
+        );
+        if (result.status === "cancelled") return { status: "cancelled" };
+        if (result.status !== "approved")
+          return { status: "error", code: "web2_wallet_signing_unavailable" };
+        const rawHash =
+          result.receipt?.transactionHash ??
+          result.receipt?.hash ??
+          result.receipts?.[0]?.transactionHash ??
+          result.receipts?.[0]?.hash;
+        insist(
+          typeof rawHash === "string" &&
+            /^0x[0-9a-fA-F]{64}$/.test(rawHash) &&
+            !/^0x0+$/.test(rawHash),
+          "web2_wallet_transaction_hash_invalid",
+        );
+        return {
+          status: "success",
+          transactionHash: rawHash.toLowerCase() as Hex,
         };
       } catch (error) {
         return {
