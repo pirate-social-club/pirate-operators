@@ -207,14 +207,6 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
-import {
-  selectedCommunityMediaPosting,
-  verifyCommunityMediaPostingDecision,
-} from "./community-media-posting.ts";
-import {
-  communityMediaPostingDecisionRecord,
-  type SignedCommunityMediaPostingDecision,
-} from "../packages/community-media/posting-decision.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
@@ -231,7 +223,6 @@ import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from
 export interface DancePrivatePracticeRuntimeInputs {
   policy: DancePrivatePolicyV2;
   renderer: Pick<Fetcher, "fetch">;
-  publicVideoPosting?: unknown;
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
@@ -271,7 +262,6 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DANCE_PRIVATE_V2_POLICY_JSON?: string;
   DANCE_PRIVATE_V2_SOURCE_JSON?: string;
   DANCE_PRIVATE_V2_RENDERER?: Pick<Fetcher, "fetch">;
-  DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON?: string;
   DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
@@ -427,26 +417,6 @@ function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
         env.DANCE_PRIVATE_V2_RENDERER),
   );
 }
-function parseWeb2PublicVideoPostingEnv(
-  raw: string,
-  communityId: string,
-  origin: string,
-): SignedCommunityMediaPostingDecision {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    insist(false, "dance_private_v2_public_video_posting_invalid", 503);
-  }
-  const record = communityMediaPostingDecisionRecord(parsed);
-  insist(
-    record.decision.communityId === communityId &&
-      record.decision.origin === origin,
-    "media_posting_decision_scope_mismatch",
-    409,
-  );
-  return record;
-}
 function resolveWeb2PrivateDanceV2Inputs(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
@@ -481,18 +451,9 @@ function resolveWeb2PrivateDanceV2Inputs(
     db: env.DB,
     communityId,
   });
-  const publicVideoPosting =
-    env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON !== undefined
-      ? parseWeb2PublicVideoPostingEnv(
-          env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON,
-          communityId,
-          deployment.origin,
-        )
-      : undefined;
   return {
     policy,
     renderer: env.DANCE_PRIVATE_V2_RENDERER,
-    ...(publicVideoPosting !== undefined ? { publicVideoPosting } : {}),
     verdictPublisher,
   };
 }
@@ -564,27 +525,6 @@ function web2PrivateDanceV2Factory(
       renderer: selectedInputs.renderer,
       song,
       songByPostId,
-      publicPosting:
-        selectedInputs.publicVideoPosting === undefined
-          ? undefined
-          : selectedCommunityMediaPosting({
-              db: env.DB,
-              config: captured,
-              decision: selectedInputs.publicVideoPosting,
-              verification: {
-                client: publicReads.client,
-                currentConfiguration: async () => {
-                  await current();
-                  return structuredClone(captured);
-                },
-                now: () => Math.floor((now ? now() : Date.now()) / 1000),
-                maxSafeBlockAgeSeconds: BigInt(
-                  isWeb2Deployment(deployment)
-                    ? deployment.freshness.maxSafeBlockAgeSeconds
-                    : 3600,
-                ),
-              },
-            }),
       currentConfiguration: freshConfig,
       current,
       verdictPublisher: selectedInputs.verdictPublisher,
@@ -1786,45 +1726,11 @@ async function communityFetchBusiness(
               503,
             );
           }
-          if (
-            hasProvidedDance ||
-            env.DANCE_PRODUCTION_INPUTS?.publicVideoPosting !== undefined ||
-            env.DANCE_PRIVATE_V2_INPUTS?.publicVideoPosting !== undefined
-          ) {
-            publicVideo = runtime.hasPublicPosting;
-          } else if (
-            env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON !== undefined &&
-            runtime.hasPublicPosting
-          ) {
-            try {
-              const postingDecision = parseWeb2PublicVideoPostingEnv(
-                env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON,
-                config.communityId,
-                deployment.origin,
-              );
-              const readClient =
-                ports.publicReads?.client ??
-                megaethReadClient(undefined, deployment.rpcUrl);
-              await verifyCommunityMediaPostingDecision(
-                postingDecision,
-                config,
-                {
-                  client: readClient,
-                  currentConfiguration: freshAuthority(ports, deployment),
-                  now: () =>
-                    Math.floor((ports.now ? ports.now() : Date.now()) / 1000),
-                  maxSafeBlockAgeSeconds: BigInt(
-                    isWeb2Deployment(deployment)
-                      ? deployment.freshness.maxSafeBlockAgeSeconds
-                      : 3600,
-                  ),
-                },
-              );
-              publicVideo = true;
-            } catch {
-              /* Fail closed when the installed public-video posting decision does not verify. */
-            }
-          }
+          // The installed private-v2 runtime admits every signed-in account (no
+          // join gate) with no release-baked per-member grant, whatever the
+          // song's remix terms; other runtimes advertise public video only when
+          // their explicit posting port is composed.
+          publicVideo = runtime.hasPublicPosting;
           const candidate = await runtime.danceCapability();
           if (candidate) danceCapability = candidate;
         } catch {

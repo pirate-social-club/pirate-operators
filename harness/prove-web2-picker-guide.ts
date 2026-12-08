@@ -1274,7 +1274,7 @@ test(
     };
 
     // --- MEMBER 1 PHONE SESSION:
-    // (a) Locked song Dance page hides New dance;
+    // (a) Locked song Dance page offers New dance (every song is danceable);
     // (b) Ordinary 6.5s video via Home Post -> Post a video stays feed-only;
     // (c) Permitted song Dance page shows New dance -> opens preselected composer with danceIntent: "new_choreography" -> auto-projects routine ---
     const member1Context = await browser.newContext({
@@ -1299,7 +1299,7 @@ test(
     const m1Page = await member1Context.newPage();
     attachErrorListeners(m1Page);
 
-    // (a) Locked derivative song hides New dance in DanceSongPage.
+    // (a) Every song is danceable: an old allowsDerivatives:false song still offers New dance.
     await m1Page.goto(`${origin}/#song-${blockedPublished.post.postId}`);
     const lockedDanceLink = m1Page.getByRole("link", {
       name: "Dance",
@@ -1310,10 +1310,13 @@ test(
     await m1Page
       .getByText("No dances are available for this song yet.", { exact: true })
       .waitFor({ state: "visible" });
+    await m1Page
+      .locator("button[data-dance-new]")
+      .waitFor({ state: "visible" });
     assert.equal(
       await m1Page.locator("button[data-dance-new]").count(),
-      0,
-      "New dance must not appear when allowsDerivatives is false",
+      1,
+      "New dance is available on an old allowsDerivatives:false song",
     );
 
     // (b) Ordinary 6.5s public video via Home Post -> Post a video does NOT become a routine.
@@ -1339,15 +1342,26 @@ test(
       })
       .click();
     await m1Page
-      .locator('[data-song-plan="ineligible"]')
-      .waitFor({ state: "visible" });
-    const alertText = await m1Page
-      .locator('[data-song-plan="ineligible"] [role="alert"]')
-      .textContent();
-    assert.equal(alertText?.trim(), "This song is closed to video posts.");
+      .locator('[data-song-plan="ready"]')
+      .waitFor({ state: "attached" });
+    assert.equal(
+      await m1Page.locator('[data-song-plan="ineligible"]').count(),
+      0,
+      "an old allowsDerivatives:false song must not be ineligible for video posts",
+    );
+    // Re-enter the composer fresh to pick the next song.
+    await m1Page.goto("about:blank");
+    await m1Page.goto(`${origin}/#/`);
     await m1Page
-      .getByRole("button", { name: "Choose another song", exact: true })
-      .click();
+      .getByRole("heading", { name: "Local Dance Web2" })
+      .waitFor({ state: "visible" });
+    await m1Page.getByRole("button", { name: "Post", exact: true }).click();
+    const reenteredPostVideo = m1Page.getByRole("button", {
+      name: "Post a video",
+      exact: true,
+    });
+    await reenteredPostVideo.waitFor({ state: "visible" });
+    await reenteredPostVideo.click();
 
     await m1Page
       .getByRole("button", { name: "Play Permitted reference song" })
@@ -1856,7 +1870,7 @@ test(
           postId: blockedPublished.post.postId,
           songKey: blockedPublished.songKey,
           allowsDerivatives: false,
-          newDanceShownToMember1: false,
+          newDanceShownToMember1: true,
         },
         permitted: {
           postId: allowedPublished.post.postId,

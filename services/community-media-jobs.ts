@@ -30,11 +30,6 @@ export async function processCommunityMedia(
     const song = await service.usable(record);
     if (record.purpose === "public-feed") {
       requireMedia(
-        song.allowsDerivatives !== false,
-        "derivative_video_blocked",
-        403,
-      );
-      requireMedia(
         (await service.capability({ accountId: record.accountId }, song))
           .allowed,
         "media_public_posting_not_permitted",
@@ -74,11 +69,6 @@ export async function processCommunityMedia(
     });
     await service.usable(record);
     if (record.purpose === "public-feed") {
-      requireMedia(
-        song.allowsDerivatives !== false,
-        "derivative_video_blocked",
-        403,
-      );
       requireMedia(
         (await service.capability({ accountId: record.accountId }, song))
           .allowed,

@@ -128,11 +128,6 @@ export function createCommunityMediaReferenceAccess(input: {
 
     const canonicalSong = await input.song(record.songKey, record.songRevision);
     insist(
-      canonicalSong.allowsDerivatives !== false,
-      "media_song_derivatives_disallowed",
-      403,
-    );
-    insist(
       canonicalSong.communityId === communityId &&
         canonicalSong.songKey === record.songKey &&
         canonicalSong.songRevision === record.songRevision &&

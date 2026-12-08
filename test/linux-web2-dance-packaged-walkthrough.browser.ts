@@ -886,7 +886,14 @@ test(
     assert.equal(reviewAfterVerdict.canonical?.verdict, "pass");
     assert.equal(reviewAfterVerdict.canonical?.finality, "safe");
     assert.ok(reviewAfterVerdict.canonical?.transactionHash);
-    assert.equal(reviewAfterVerdict.publicationChoice?.releaseState, "not_permitted");
+    // The member's switch defaults to public, and every song is available for
+    // member videos, so opt-in plus the owner's Pass releases the take.
+    assert.equal(reviewAfterVerdict.publicationChoice?.releaseState, "released");
+    const releasedMediaId = reviewAfterVerdict.publicationChoice?.releasedMediaId;
+    assert.ok(
+      typeof releasedMediaId === "string" && /^[a-f0-9-]{36}$/.test(releasedMediaId),
+    );
+    assert.notEqual(releasedMediaId, storedReceipt.mediaId);
 
     await recordUiAction({
       page: operatorPage,
@@ -949,10 +956,10 @@ test(
       .locator("[data-dance-submitted-meta] time")
       .first()
       .getAttribute("datetime");
-    const expectedPrivateDetail =
-      "Your dance passed review. Your video stays private because public video posting is not currently permitted.";
+    const expectedReleasedDetail =
+      "Your dance passed review. Your video was posted to the community feed.";
     await memberPage
-      .getByText(expectedPrivateDetail, { exact: true })
+      .getByText(expectedReleasedDetail, { exact: true })
       .waitFor({ state: "visible", timeout: 10_000 });
     assert.equal(reviewHeading, "Passed");
     assert.equal(
@@ -969,7 +976,7 @@ test(
         reviewHeading,
         reviewMeta,
         reviewTimeIso,
-        releaseExplanation: expectedPrivateDetail,
+        releaseExplanation: expectedReleasedDetail,
       },
       verifiedFacts: {
         reviewId,
@@ -1004,7 +1011,7 @@ test(
       new Date(storedReceipt.trustedSubmittedAtMs).toISOString(),
     );
     await memberPage
-      .getByText(expectedPrivateDetail, { exact: true })
+      .getByText(expectedReleasedDetail, { exact: true })
       .waitFor({ state: "visible", timeout: 10_000 });
 
     // Confirm signed-out public verdict API returns the exact committed verdict.
@@ -1030,7 +1037,7 @@ test(
         resultTitle,
         resultVerdictHeading,
         resultSubmittedTimeIso,
-        releaseExplanation: expectedPrivateDetail,
+        releaseExplanation: expectedReleasedDetail,
       },
       verifiedFacts: {
         reviewId,
@@ -1049,9 +1056,19 @@ test(
       .locator(`a[href*="#song-${community.songPostId}"]`)
       .first();
     await feedSongLinkAfter.waitFor({ state: "visible", timeout: 20_000 });
+    // The public video section mounts after the capability and feed reads settle.
+    await memberPage
+      .locator('[data-public-video-feed="ready"]')
+      .waitFor({ state: "visible", timeout: 25_000 });
+    await memberPage
+      .locator(`[data-media-post="${releasedMediaId}"]`)
+      .waitFor({ state: "visible", timeout: 15_000 });
     const feedState = await memberPage.evaluate(
-      (args: { mediaId: string; songPostId: string }) => {
+      (args: { mediaId: string; releasedId: string; songPostId: string }) => {
         const publicVideoSection = document.querySelector("[data-public-video-feed]");
+        const releasedCard = document.querySelector(
+          `[data-media-post="${args.releasedId}"]`,
+        );
         const mediaCard = document.querySelector(`[data-media-post="${args.mediaId}"]`);
         const bodyHtml = document.body.innerHTML;
         return {
@@ -1059,14 +1076,20 @@ test(
             document.querySelector(`a[href*="#song-${args.songPostId}"]`),
           ),
           publicVideoSectionPresent: Boolean(publicVideoSection),
+          releasedMediaCardPresent: Boolean(releasedCard),
           privateMediaCardPresent: Boolean(mediaCard),
           privateMediaIdLeakedInDom: bodyHtml.includes(args.mediaId),
         };
       },
-      { mediaId: storedReceipt.mediaId, songPostId: community.songPostId },
+      {
+        mediaId: storedReceipt.mediaId,
+        releasedId: releasedMediaId,
+        songPostId: community.songPostId,
+      },
     );
     assert.equal(feedState.hasSongLink, true);
-    assert.equal(feedState.publicVideoSectionPresent, false);
+    assert.equal(feedState.publicVideoSectionPresent, true);
+    assert.equal(feedState.releasedMediaCardPresent, true);
     assert.equal(feedState.privateMediaCardPresent, false);
     assert.equal(feedState.privateMediaIdLeakedInDom, false);
 
@@ -1075,11 +1098,14 @@ test(
     const mediaFeed = (await mediaFeedRes.json()) as {
       items: Array<{ id: string }>;
     };
-    assert.deepEqual(mediaFeed.items, []);
+    assert.deepEqual(
+      mediaFeed.items.map((item) => item.id),
+      [releasedMediaId],
+    );
     await recordUiAction({
       page: memberPage,
       actor: "member",
-      action: "Member verifies community home feed item identity and private-video non-leakage",
+      action: "Member verifies community home feed released-video identity and private-original non-leakage",
       slug: "member-feed-visibility",
       observedDom: {
         songTitle: community.songTitle,

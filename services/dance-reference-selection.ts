@@ -204,11 +204,6 @@ export async function projectReadyMediaRoutineSelection(
     "dance_song_revision_changed",
     409,
   );
-  insist(
-    post.terms?.allowsDerivatives !== false,
-    "media_song_derivatives_disallowed",
-    403,
-  );
 
   const audio = post.media.filter((m) => m.role === "audio");
   insist(
@@ -611,11 +606,6 @@ export async function projectPublishedSongDanceSelection(
   const matches = songs.filter(({ post }) => post.postId === postId);
   insist(matches.length === 1, "dance_song_not_found", 404);
   const post = matches[0]!.post;
-  insist(
-    post.terms?.allowsDerivatives !== false,
-    "media_song_derivatives_disallowed",
-    403,
-  );
 
   const audio = post.media.filter((m) => m.role === "audio");
   insist(audio.length === 1, "dance_song_audio_changed", 409);

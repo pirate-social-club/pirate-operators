@@ -40,6 +40,15 @@ import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 
+/** Every song is available for member videos. The only gate before this port is
+ * a signed-in community account (an account row with a MOSS 6343 binding, made
+ * at sign-in). There is no join or palm gate. The dancer's opt-in and the
+ * owner's Pass gate Dance release. */
+const SIGNED_IN_ACCOUNT_PUBLIC_POSTING = Object.freeze({
+  allowed: true,
+  reason: "active_member",
+});
+
 export type PrivateMediaJob = {
   kind: "community-media/1";
   communityId: string;
@@ -78,7 +87,9 @@ export class CommunityPrivateDance {
     songByPostId?: CommunityMediaPorts["songByPostId"];
     reservation: NonNullable<CommunityMediaPorts["privateReservation"]>;
     preview(actor: MediaActor, media: MediaRecord): Promise<boolean>;
-    /** Protected Root-composed public-video selection; absent input stays undecided. */
+    /** Explicit public-video port override for harnesses. The installed private-v2
+     * runtime needs none: it admits every signed-in account (no join gate) with
+     * no per-member grant. Other runtimes stay undecided without an override. */
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
@@ -102,7 +113,8 @@ export class CommunityPrivateDance {
     this.catalogue = input.catalogue;
     this.source3 = input.source3;
     this.current = input.current;
-    this.hasPublicPosting = input.publicPosting !== undefined;
+    this.hasPublicPosting =
+      input.publicPosting !== undefined || input.privateV2 !== undefined;
     this.now = input.now;
     this.verdictPublisher = input.verdictPublisher;
     const store = new DanceStore(input.db);
@@ -128,7 +140,11 @@ export class CommunityPrivateDance {
         );
         return fence;
       },
-      publicPosting: input.publicPosting ?? (async () => PUBLIC_POSTING_UNDECIDED),
+      publicPosting:
+        input.publicPosting ??
+        (input.privateV2
+          ? async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING
+          : async () => PUBLIC_POSTING_UNDECIDED),
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
       onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),

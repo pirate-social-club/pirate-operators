@@ -2116,7 +2116,6 @@ export class DancePrivateReviewService {
         durationSamples: freshReview.capture.durationSamples,
         mediaPolicyVersion: freshReview.capture.mediaPolicyVersion,
       });
-      insist(song.allowsDerivatives !== false, "derivative_video_blocked", 403);
       const cap = await this.media.capability(learnerActor, song);
       insist(
         cap.allowed,

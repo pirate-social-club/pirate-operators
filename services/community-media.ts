@@ -65,8 +65,6 @@ export class CommunityMedia {
   }
   async capability(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
-    if (song.allowsDerivatives === false)
-      return { allowed: false, reason: "derivative_video_blocked" };
     return this.ports.publicPosting(actor, song);
   }
   async songFacts(
@@ -101,19 +99,8 @@ export class CommunityMedia {
         ? NEW_CHOREOGRAPHY_CLIP_POLICY
         : SONG_CLIP_POLICY;
     const song = await this.songFacts(actor, postId);
-    requireMedia(
-      song.allowsDerivatives !== false,
-      "derivative_video_blocked",
-      403,
-    );
     const capability = await this.capability(actor, song);
-    requireMedia(
-      capability.allowed,
-      capability.reason === "derivative_video_blocked"
-        ? "derivative_video_blocked"
-        : "media_public_posting_not_permitted",
-      403,
-    );
+    requireMedia(capability.allowed, "media_public_posting_not_permitted", 403);
     let evaluated: MediaIntervalPreflightResult["interval"] = null;
     if (interval !== undefined && interval !== null) {
       requireMedia(typeof interval === "object", "invalid_interval", 400);
@@ -192,11 +179,6 @@ export class CommunityMedia {
       );
     validateIntent(intent, song, policy);
     if (intent.purpose === "public-feed") {
-      requireMedia(
-        song.allowsDerivatives !== false,
-        "derivative_video_blocked",
-        403,
-      );
       requireMedia(
         (await this.capability(actor, song)).allowed,
         "media_public_posting_not_permitted",
@@ -337,11 +319,6 @@ export class CommunityMedia {
     const record = await this.owned(id, actor);
     const song = await this.usable(record);
     if (record.purpose === "public-feed") {
-      requireMedia(
-        song.allowsDerivatives !== false,
-        "derivative_video_blocked",
-        403,
-      );
       requireMedia(
         (await this.capability(actor, song)).allowed,
         "media_public_posting_not_permitted",
