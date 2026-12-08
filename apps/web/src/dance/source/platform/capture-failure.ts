@@ -60,7 +60,10 @@ export function videoAdmissionProblem(facts: {
   )
     return unsupported;
   if (!facts.hasAudio) return "That video has no sound. Choose one with audio.";
-  if (facts.audioCodec !== "aac" || !Number.isFinite(facts.durationSeconds))
+  if (
+    (facts.audioCodec !== "aac" && facts.audioCodec !== "opus") ||
+    !Number.isFinite(facts.durationSeconds)
+  )
     return unsupported;
   if (
     !Number.isInteger(facts.width) ||

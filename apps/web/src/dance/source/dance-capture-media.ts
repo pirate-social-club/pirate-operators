@@ -78,11 +78,15 @@ export async function boundDanceRecording(input: {
       source.getPrimaryAudioTrack(),
     ]);
     current();
+    const [videoCodec, audioCodec] = await Promise.all([
+      video?.getCodec(),
+      audio?.getCodec(),
+    ]);
     if (
       !video ||
       !audio ||
-      (await video.getCodec()) !== "avc" ||
-      (await audio.getCodec()) !== "aac"
+      videoCodec !== "avc" ||
+      (audioCodec !== "aac" && audioCodec !== "opus")
     )
       throw refused();
     const [videoConfig, audioConfig] = await Promise.all([
@@ -92,7 +96,7 @@ export async function boundDanceRecording(input: {
     current();
     if (!videoConfig || !audioConfig) throw refused();
     const videoOutput = new EncodedVideoPacketSource("avc"),
-      audioOutput = new EncodedAudioPacketSource("aac");
+      audioOutput = new EncodedAudioPacketSource(audioCodec);
     output.addVideoTrack(videoOutput);
     output.addAudioTrack(audioOutput);
     await output.start();
