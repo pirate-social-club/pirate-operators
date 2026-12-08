@@ -117,7 +117,9 @@ test("published songs preserve server order and do not invent social/timing fact
   assert.ok(
     posts.every(
       (post) =>
-        post.authorHandle === undefined && post.authorAvatarSrc === undefined,
+        // No public label: the fallback name only (pinned literal for
+        // "publisher-id" from shell/fallback-name.ts), never an avatar.
+        post.authorHandle === "User B58AJA" && post.authorAvatarSrc === undefined,
     ),
   );
   assert.ok(posts.every((post) => post.body === ""));
@@ -158,7 +160,7 @@ test("only an unambiguous bound public projection supplies an author display ide
     },
   ]) {
     const unknown = projectSongPosts(feed, unavailable);
-    assert.equal(unknown[0]!.authorHandle, undefined);
+    assert.equal(unknown[0]!.authorHandle, "User B58AJA");
     assert.equal(unknown[0]!.authorHref, undefined);
   }
 });

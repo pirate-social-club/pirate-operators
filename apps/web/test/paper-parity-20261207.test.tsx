@@ -293,8 +293,6 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
           canSignIn
           canSignOut
           walletAvailable
-          canChooseName
-          chooseName={() => {}}
           learningPolicy={{
             termsUrl: "/learning/terms",
             privacyUrl: "/learning/privacy",
@@ -316,7 +314,8 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     // Backed actions present.
     expect(host.textContent).toContain("View profile");
     expect(host.textContent).toContain("Wallet");
-    expect(host.textContent).toContain("Choose your name");
+    // The handle entry lives on the profile only (Paper Flows/Auth/ChooseHandle).
+    expect(host.textContent).not.toContain("Choose your name");
     expect(host.textContent).toContain("Download private history");
     expect(host.textContent).toContain("Terms");
     expect(host.textContent).toContain("Privacy");

@@ -48,11 +48,11 @@ test("separate instances do not interfere", () => {
   const aFirst = a(feed, named);
   const bRows = b(feed, undefined);
   assert.notEqual(bRows[0], aFirst[0]);
-  assert.equal(bRows[0]!.authorHandle, undefined);
+  assert.equal(bRows[0]!.authorHandle, "User 6Q5JFR"); // fallback for "0xauthor"
   // Projecting later in instance A must never mutate instance B rows.
   a(feed, undefined);
-  assert.equal(bRows[0]!.authorHandle, undefined);
-  assert.equal(aFirst[0]!.authorHandle, undefined);
+  assert.equal(bRows[0]!.authorHandle, "User 6Q5JFR"); // fallback for "0xauthor"
+  assert.equal(aFirst[0]!.authorHandle, "User 6Q5JFR");
 });
 
 test("genuine post change replaces identity", () => {
@@ -72,5 +72,5 @@ test("projectSongPosts stays pure: callers never share or mutate rows", () => {
   const second = projectSongPosts(feed, undefined);
   assert.notEqual(second[0], first[0]);
   assert.equal(first[0]!.authorHandle, "Author One");
-  assert.equal(second[0]!.authorHandle, undefined);
+  assert.equal(second[0]!.authorHandle, "User 6Q5JFR");
 });

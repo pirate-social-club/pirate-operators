@@ -21,9 +21,7 @@ export interface ShellCommunityMembership {
   readonly blocked: boolean;
   readonly label: string;
   readonly notice?: string;
-  readonly canChooseName: boolean;
   join(): void;
-  chooseName(): void;
 }
 /** Resolved public author projection. Delivered through a stable accessor so
  * author resolution never replaces the mounted shell. */

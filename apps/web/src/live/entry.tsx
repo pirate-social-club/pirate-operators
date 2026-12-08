@@ -50,13 +50,15 @@ import {
   fragmentNavigationHref,
   danceRoute,
   danceUrl,
-  memberJoinRoute,
-  memberJoinUrl,
 } from "../shell/routing.ts";
 import { CommunityPages } from "../shell/community-pages.tsx";
 import {
-  acceptedJoin, createCommunityMembership, MemberActionError, type MembershipState,
+  acceptedJoin, createCommunityMembership, type MembershipState,
 } from "../shell/community-membership.ts";
+import { createPirateNamesHttp } from "../shell/pirate-names.ts";
+import {
+  canGetHandle, createHandleStep, emptyHandleStep, needsHandle, type HandleStepState,
+} from "../shell/handle-step.ts";
 import type {
   ShellFeatureContext,
   ShellIntegrations,
@@ -572,8 +574,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
-    const wasMemberRoute = fragment() === "#/join";
-    memberClosing = false;
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);
@@ -586,7 +586,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSinging(null);
     if (boot() && feed()) syncActivity();
     else setDancing(danceRoute(new URL(location.href)));
-    if (!practiceOpen() && !wasMemberRoute && !memberJoinRoute(new URL(location.href)))
+    if (!practiceOpen())
       requestAnimationFrame(() =>
         document.getElementById("app-content")?.focus(),
       );
@@ -1393,12 +1393,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     },
   );
   const [memberState, setMemberState] = createSignal<MembershipState>({
-    ownerKey: null, join: null, name: null, joining: false, naming: false,
-    nameOpen: false, joinUncertain: false, nameUncertain: false, error: null,
+    ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  let joinReturnFocus: HTMLElement | undefined;
-  let memberClosing = false;
   const membershipSupported = () =>
     Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
   const memberIdentity = () => {
@@ -1418,84 +1415,25 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       invalidateDance(); composerRuntime.invalidate(); actionOwner.clear();
       profileIntegration.controller()?.clear(); savedKaraokeHistory.clear();
       setHistoryGeneration(value => value + 1);
-      setSession(null); setStatus("Sign in again to check your membership or original name request.");
-    },
-    sign: async (prepared, assertCurrent) => {
-      assertCurrent();
-      if (prepared.consent.typedData.domain.chainId !== 6343)
-        throw new MemberActionError("wallet_network", "This wallet cannot sign the prepared network. No consent was submitted.");
-      const mega = await moss();
-      assertCurrent();
-      const connected = await mega.connect();
-      assertCurrent();
-      const matches = (value: { status: string; address?: string }) =>
-        value.status === "connected" &&
-        value.address?.toLowerCase() === prepared.recipient.toLowerCase();
-      if (!matches(connected)) throw new MemberActionError("wallet_recipient",
-        "Connect the wallet for the prepared recipient. No consent was submitted.");
-      // This is the exact server SDK ClaimAcceptance, not a reconstructed claim.
-      const result = await mega.signData({ data: prepared.consent.typedData });
-      assertCurrent();
-      const stillConnected = await mega.status();
-      assertCurrent();
-      if (!matches(stillConnected)) throw new MemberActionError("wallet_changed",
-        "The connected wallet changed. Check the original request before signing again.");
-      if (result.status === "cancelled") throw new MemberActionError("wallet_cancelled",
-        "Signing was cancelled. Your original request is unchanged.");
-      if (result.status !== "success" || !result.signature) throw new MemberActionError("wallet_signing_unavailable",
-        "The wallet could not sign the original claim acceptance. No consent was submitted.");
-      return result.signature;
+      setSession(null); setStatus("Sign in again to check your membership.");
     },
   });
   const memberView = () => {
     const current = memberState(), owner = memberIdentity();
     return current.ownerKey === owner?.key ? current : {
-      ownerKey: owner?.key ?? null, join: null, name: null, joining: false,
-      naming: false, nameOpen: false, joinUncertain: false, nameUncertain: false, error: null,
+      ownerKey: owner?.key ?? null, join: null, joining: false, joinUncertain: false, error: null,
     };
   };
-  function openMemberRoute() {
-    if (!membershipSupported() || walletPage || practiceOpen()) return;
-    memberClosing = false;
-    if (document.activeElement instanceof HTMLElement) joinReturnFocus = document.activeElement;
-    const previousHref = location.href, next = memberJoinUrl(new URL(previousHref));
-    if (next.href !== previousHref) history.pushState({
-      ...(history.state && typeof history.state === "object" ? history.state : {}),
-      pirateMemberJoin: { version: 1, previousHref, href: next.href },
-    }, "", next);
-    lastLocation = location.href;
-    setFragment(location.hash); setView(appView(location.hash));
-  }
-  function closeMemberRoute() {
-    joinIntent++;
-    memberClosing = true;
-    membership.dismissName();
-    if (!memberJoinRoute(new URL(location.href))) return;
-    const marker = history.state?.pirateMemberJoin;
-    if (marker?.version === 1 && marker.href === location.href &&
-      typeof marker.previousHref === "string") {
-      try {
-        if (new URL(marker.previousHref).origin === location.origin) { history.back(); return; }
-      } catch { /* Navigation history never grants ownership. */ }
-    }
-    const url = new URL(location.href); url.hash = "#/";
-    history.replaceState(history.state, "", url);
-    lastLocation = ""; syncLocation();
-  }
   async function joinCommunity() {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
-    openMemberRoute();
     if (!session()) {
       if (capabilities()?.signIn !== true) { setStatus("Sign in is unavailable."); return; }
       await run(signIn);
     }
-    if (intent !== joinIntent || boot()?.communityId !== community || !session() ||
-      !memberJoinRoute(new URL(location.href))) return;
+    if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
     membership.sync();
     await membership.join();
-    if (intent === joinIntent && memberJoinRoute(new URL(location.href)) &&
-      acceptedJoin(membership.state())) await membership.openName();
   }
   const shellMembership = () => {
     if (!membershipSupported()) return undefined;
@@ -1509,29 +1447,60 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       label: !session() && capabilities()?.signIn !== true ? "Unavailable" :
         blocked || current.joinUncertain ? "Check membership" : "Join",
       notice: current.error ?? blocked?.correction,
-      canChooseName: joined,
       join: () => {
         if (session() && (blocked || current.joinUncertain || !current.join))
           void membership.loadJoin();
         else void joinCommunity();
       },
-      chooseName: () => { openMemberRoute(); void membership.openName(); },
     };
   };
   createEffect(
     () => memberIdentity()?.key ?? null,
     () => { membership.sync(); if (memberIdentity()) void membership.loadJoin(); },
   );
+  onCleanup(() => { joinIntent++; membership.dispose(); });
+
+  // The .pirate handle step. It stays off until GET /api/pirate-names/mine
+  // answers for this account, so nothing changes before that route exists.
+  const handleOwner = () => {
+    const config = boot(), current = settling() ? null : session();
+    return !walletPage && config && current
+      ? JSON.stringify([config.communityId, current.authorId]) : null;
+  };
+  const [handleState, setHandleState] = createSignal<HandleStepState>(
+    emptyHandleStep(null), { ownedWrite: true });
+  const handleOfferedKey = (owner: string) => "pirate.handle-offered/1:" + owner;
+  const handleStep = createHandleStep({
+    owner: handleOwner,
+    names: createPirateNamesHttp({
+      fetch: (input, init) => fetch(input, init),
+      csrf: () => session()?.csrf ?? null,
+    }),
+    newKey: () => crypto.randomUUID(),
+    changed: setHandleState,
+    offered: (owner) => {
+      try { return localStorage.getItem(handleOfferedKey(owner)) !== null; } catch { return true; }
+    },
+    markOffered: (owner) => {
+      try { localStorage.setItem(handleOfferedKey(owner), "1"); } catch { /* offer stays once per load */ }
+    },
+  });
+  createEffect(() => handleOwner(), () => handleStep.sync());
+  // Posting or going live (the composer), Study, Karaoke and a Dance take are
+  // public. Entering one without a handle opens the sheet with no close.
+  const publicFlow = () => {
+    const dance = dancing();
+    return view() === "publish" || studying() !== null || singing() !== null ||
+      (dance.kind === "dance" && (dance.route.kind === "song" || dance.route.kind === "post"));
+  };
   createEffect(
-    () => [fragment(), memberIdentity()?.key, acceptedJoin(memberView())] as const,
-    () => {
-      if (!memberJoinRoute(new URL(location.href))) {
-        joinIntent++;
-        if (memberState().nameOpen) membership.dismissName();
-      } else if (!memberClosing && acceptedJoin(memberView())) void membership.openName();
+    () => [publicFlow(), needsHandle(handleState())] as const,
+    ([flow, needed]) => {
+      if (flow && needed) void handleStep.open("required");
+      else if (!flow) handleStep.release();
     },
   );
-  onCleanup(() => { joinIntent++; membership.dispose(); });
+  onCleanup(() => handleStep.dispose());
 
   const profileSignIn = async () => {
     await run(signIn);
@@ -1563,7 +1532,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   };
   const recheckDanceSession = () => {
-    if (!walletPage && (dancing().kind !== "none" || memberState().nameOpen) && boot() && !busy() &&
+    if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
   window.addEventListener("focus", recheckDanceSession);
@@ -1575,20 +1544,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     document.removeEventListener("visibilitychange", recheckDanceSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
+  let handleReturnFocus: HTMLElement | undefined;
   createEffect(
-    () => memberView().nameOpen,
+    () => handleState().mode !== null,
     (open) => {
-      if (open) setChooseHandleLoaded(true);
+      if (!open) return;
+      if (document.activeElement instanceof HTMLElement) handleReturnFocus = document.activeElement;
+      setChooseHandleLoaded(true);
     },
   );
   const accountHandle = () => {
     const current = session();
     if (!current || settling()) return undefined;
-    const nameView = memberView().name;
+    const handle = handleState().claim;
     const claimed =
-      nameView?.state === "consumed"
-        ? safeAccountHandle(nameView.claim.name)
-        : undefined;
+      handle?.state === "consumed" ? safeAccountHandle(handle.name) : undefined;
     if (claimed) return claimed;
     const profileState = profileIntegration.state().view;
     if (
@@ -1632,40 +1602,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       composing={view() === "publish" && (canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void run(signIn)}
     >
-      <Show when={membershipSupported() && (memberView().nameOpen || chooseHandleLoaded())}>
+      <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
-          feature="Name picker"
+          feature="Handle picker"
           loadingFallback={null}
           exitLabel="Close"
           onExit={() => {
             setChooseHandleLoaded(false);
-            closeMemberRoute();
+            handleStep.close();
           }}
           class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
         >
           <LazyChooseHandle
-            communityName={name()}
-            state={memberView()}
-            returnFocus={() =>
-              joinReturnFocus?.isConnected
-                ? joinReturnFocus
-                : document.querySelector<HTMLElement>(
-                    "[data-community-name-entry]",
-                  ) ?? undefined
-            }
-            onClose={closeMemberRoute}
-            onPrepare={(label) => {
-              void membership.prepareName(label);
-            }}
-            onConsent={() => {
-              void membership.consent();
-            }}
-            onCheck={() => {
-              void membership.checkName();
-            }}
-            onReconcile={() => {
-              void membership.reconcile();
-            }}
+            state={handleState()}
+            returnFocus={() => handleReturnFocus?.isConnected ? handleReturnFocus : undefined}
+            onInput={(label) => handleStep.input(label)}
+            onSubmit={() => void handleStep.submit()}
+            onClose={() => handleStep.close()}
           />
         </DeferredFeatureBoundary>
       </Show>
@@ -1886,8 +1839,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
           canSignOut={!!session() && !settling()}
           walletAvailable={Boolean(boot() && capabilities()?.rewards === true)}
-          canChooseName={shellMembership()?.canChooseName === true}
-          chooseName={() => shellMembership()?.chooseName()}
+          canGetHandle={canGetHandle(handleState())}
+          getHandle={() => void handleStep.open("profile")}
           learningPolicy={capabilities()?.learningPolicy}
           services={{
             privateHistory: savedKaraokeHistory.available()
