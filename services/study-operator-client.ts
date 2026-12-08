@@ -282,6 +282,24 @@ export async function bindManagedPrivateStudyV5(
   );
   return binding;
 }
+export function fetchPrivateStudyV5Result(
+  ports: StudyOperatorPorts,
+  lessonId: string,
+  checkRequest: () => Promise<void>,
+) {
+  return call<
+    import("../packages/protocol/index.ts").Signed<
+      import("../packages/study/private-v5.ts").StudyPrivateV5ResultBody
+    >
+  >(
+    ports,
+    "/study/v5/private/result",
+    encoded({ lessonId }),
+    {},
+    checkRequest,
+    checkRequest,
+  );
+}
 export function managedPrivateStudyV5Transcriber(
   ports: StudyOperatorPorts,
   binding: import("../packages/study/private-v5.ts").StudyPrivateV5Binding,
