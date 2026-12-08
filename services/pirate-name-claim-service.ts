@@ -1527,9 +1527,10 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
   try {
     if (path === "/api/pirate-names/quote") {
       if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
-      const label = url.searchParams.get("label") ?? "";
       const subject = await ports.authenticate(request);
-      const quote = await ports.service.quoteLabel(label, subject?.recipient);
+      if (!subject) return reply({ error: "unauthorized" }, 401);
+      const label = url.searchParams.get("label") ?? "";
+      const quote = await ports.service.quoteLabel(label, subject.recipient);
       return reply(quote, 200);
     }
     if (path === "/api/pirate-names/suggest") {

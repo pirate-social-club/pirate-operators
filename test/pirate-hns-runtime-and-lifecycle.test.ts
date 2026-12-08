@@ -1236,3 +1236,109 @@ test("HsdRpcClient.observeParent sends strict 2-argument canonical JSON accepted
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   }
 });
+
+test("GET /api/pirate-names/quote requires an Ed25519 bearer token (401 unauthenticated, 200 authenticated)", async () => {
+  const stack = await startLocalV4Stack();
+  const dir = makeTempDir("hns-quote-auth-");
+  try {
+    const pirate = await stack.admitTld({
+      tld: "pirate",
+      authTag: "hns-quote-auth-epoch-1",
+      scopeTag: "hns-quote-auth-scope-1",
+    });
+    const issuerKey = generateKeyPairSync("ed25519");
+    const issuerPublicPem = issuerKey.publicKey.export({ format: "pem", type: "spki" }).toString();
+    const issuerPrivatePem = issuerKey.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+    const authConfig: ClaimAuthConfig = {
+      audience: "pirate-name-claim-service:pirate",
+      maxTokenLifetimeSeconds: 300,
+      issuers: [
+        {
+          issuer: "try.jazleeuw.club",
+          communityId: pirate.scopeAuth.communityId,
+          keyId: "quote-auth-k1",
+          publicKeyPem: issuerPublicPem,
+        },
+      ],
+    };
+    const proofs: V4ScopeProofPort = {
+      verifyNamespace: async () => ({
+        namespaceAuthorizationHash: pirate.authHash,
+        validUntil: (await stack.currentNow()) + 3600n,
+        finish: async () => {},
+      }),
+      verifyScope: async () => ({
+        evidenceHash: pirate.scopeAuth.evidenceHash,
+        validUntil: (await stack.currentNow()) + 3600n,
+        finish: async () => {},
+      }),
+    };
+    const running = await startPirateNameClaimServer({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        tld: "pirate",
+        sqlitePath: join(dir, "claims.sqlite"),
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 300,
+        authorization: pirate.scopeAuth,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 500_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("quote-auth-budget")),
+          budgetLimitWei: 10_000_000_000_000_000n,
+        },
+        auth: authConfig,
+        suggestMaxAttempts: 4,
+      },
+      proofs,
+      sourceOptions: stack.sourceOptions,
+      signGrant: (td) => stack.accounts.grantSigner.signTypedData(td as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+    });
+    try {
+      const unauthRes = await fetch(`${running.url}/api/pirate-names/quote?label=harbor-probe-4821`);
+      assert.equal(unauthRes.status, 401);
+      const unauthJson = (await unauthRes.json()) as { error?: string };
+      assert.equal(unauthJson.error, "unauthorized");
+
+      const badAuthRes = await fetch(`${running.url}/api/pirate-names/quote?label=harbor-probe-4821`, {
+        headers: { authorization: "Bearer invalid.token.value" },
+      });
+      assert.equal(badAuthRes.status, 401);
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const token = await signEd25519ClaimAuthToken(
+        issuerPrivatePem,
+        {
+          iss: "try.jazleeuw.club",
+          aud: authConfig.audience,
+          communityId: pirate.scopeAuth.communityId,
+          subjectId: "quote-member-1",
+          recipient: stack.accounts.memberA.address,
+          iat: nowSec,
+          exp: nowSec + 60,
+        },
+        "quote-auth-k1",
+      );
+      const okRes = await fetch(`${running.url}/api/pirate-names/quote?label=harbor-probe-4821`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(okRes.status, 200);
+      const quoteJson = (await okRes.json()) as { eligible?: boolean; name?: string; schema?: string };
+      assert.equal(quoteJson.schema, "pirate.v4-name-quote/1");
+      assert.equal(quoteJson.name, "harbor-probe-4821.pirate");
+      assert.equal(quoteJson.eligible, true);
+    } finally {
+      await running.close();
+    }
+  } finally {
+    await stack.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
