@@ -99,6 +99,7 @@ import {
   requirePrivateStudy,
 } from "./community-private-practice.ts";
 import {
+  repairScheduledStudyRewardResults,
   web2SimulatedSongRewardSources,
   web2StudyRewardSourceHash,
 } from "./web2-song-rewards.ts";
@@ -2347,6 +2348,63 @@ export async function communityScheduled(
       await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
+      if (
+        privatePractice.activities.study.kind === "private-v5" &&
+        env.STUDY_RUNTIME === "private-v5" &&
+        env.STUDY_PRIVATE_V5_PROFILE &&
+        env.KARAOKE_OPERATOR &&
+        env.KARAOKE_OPERATOR_ADDRESS &&
+        env.KARAOKE_SIGNER_PRIVATE_KEY
+      ) {
+        try {
+          const studyProfile = privateStudyV5Profile(env, config.communityId);
+          const profileHash = digest(studyProfile) as Hex;
+          if (profileHash === privatePractice.activities.study.profileHash) {
+            const operatorAddress =
+              env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+            const signatureChainId = Number(
+              env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                env.KARAOKE_PAYMENT_CHAIN_ID ??
+                config.chainId,
+            );
+            const operatorPorts: StudyOperatorPorts = {
+              binding: env.KARAOKE_OPERATOR,
+              issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+              now: ports.now ?? Date.now,
+              authority: {
+                chainId: studyProfile.chainId,
+                communityId: studyProfile.communityId,
+                contract: studyProfile.contract,
+                operator: operatorAddress,
+              },
+            };
+            await repairScheduledStudyRewardResults({
+              db: env.DB,
+              config,
+              profileHash,
+              operatorAddress,
+              signatureChainId,
+              now: ports.now,
+              fetchResult: (lessonId) =>
+                fetchPrivateStudyV5Result(
+                  operatorPorts,
+                  lessonId,
+                  async () => {},
+                ),
+            });
+          }
+        } catch (error) {
+          console.warn(
+            JSON.stringify({
+              event: "study_reward_result_repair_tick_failed",
+              code:
+                error instanceof Error && error.message
+                  ? error.message
+                  : "study_reward_repair_unavailable",
+            }),
+          );
+        }
+      }
     }
     if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
       insist(ports.privateDance,"dance_private_v2_runtime_required",503);

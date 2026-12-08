@@ -60,6 +60,7 @@ import {
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
   directoryV3Build,
@@ -84,6 +85,7 @@ import {
 } from "../deploy/linux/web2-private-practice-release.ts";
 import {
   communityFetch,
+  communityScheduled,
   type CommunityEnv,
 } from "../services/community-application.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
@@ -93,6 +95,8 @@ import {
 } from "../services/learning-public-readback.ts";
 import { privateStudyV5Result } from "../services/study-v5-operator.ts";
 import {
+  SCHEDULED_STUDY_REPAIR_BATCH_LIMIT,
+  repairScheduledStudyRewardResults,
   web2SimulatedSongRewardSources,
   web2StudyRewardSourceHash,
 } from "../services/web2-song-rewards.ts";
@@ -1771,13 +1775,45 @@ test(
 
       // Once operator recovers, close repairs the missing row without the
       // learner ever returning, counts their exact share, skips the unbound
-      // D1-only row, and persists studyV5RewardResult: durably.
-      const closed = await offers.close("offer_close_repair_01");
+      // D1-only row (logging one structured line with lessonId and code only),
+      // and persists studyV5RewardResult: durably.
+      const closeWarnings: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        closeWarnings.push(args.map((a) => String(a)).join(" "));
+      };
+      let closed;
+      try {
+        closed = await offers.close("offer_close_repair_01");
+      } finally {
+        console.warn = origWarn;
+      }
       assert.equal(closed.state, "closed");
       assert.deepEqual(
         closed.entries?.map((e) => e.accountId),
         [learnerBinding.account_id],
       );
+      const closeSkipLogs = closeWarnings
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            entry !== null &&
+            entry.event === "study_reward_result_repair_skipped" &&
+            entry.scope === "close",
+        );
+      assert.equal(closeSkipLogs.length, 1);
+      assert.deepEqual(closeSkipLogs[0], {
+        event: "study_reward_result_repair_skipped",
+        scope: "close",
+        lessonId: forgedLessonId,
+        code: "study_lesson_not_bound",
+      });
       const afterCloseRows = await f.db
         .prepare("SELECT key, value FROM karaoke_state WHERE key >= ? AND key < ?")
         .bind(
@@ -1822,6 +1858,527 @@ test(
         reread.map((e) => e.accountId),
         [learnerBinding.account_id],
       );
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
+  "scheduled maintenance tick repairs missing Study reward results without an offer or returning learner, survives operator outage and later speech-job expiry, and orders bounded batches oldest-first without starving behind permanent refusals",
+  { timeout: 180_000 },
+  async () => {
+    const port = await pickFreePort();
+    const f = await privateStudyV5Fixture(port);
+    try {
+      const rewardMigs = await splitSql(
+        "apps/community-wizard/infra/migrations",
+        [
+          "0011_manual_rewards.sql",
+          "0014_reward_closure_snapshots.sql",
+          "0024_reward_claim_expiry.sql",
+        ],
+      );
+      for (const mig of rewardMigs) {
+        for (const stmt of mig.statements) {
+          await f.db.prepare(stmt).run();
+        }
+      }
+
+      const auth = await f.login();
+      const learnerWallet = auth["x-study-account"]!.toLowerCase() as Address;
+      const learnerBinding = await f.db
+        .prepare(
+          "SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?",
+        )
+        .bind(learnerWallet)
+        .first<{ account_id: string }>();
+      assert.ok(learnerBinding?.account_id);
+
+      const profile = JSON.parse(f.env.STUDY_PRIVATE_V5_PROFILE!);
+      const profileHash = digest(profile) as Hex;
+      const operatorAddress =
+        f.operatorEnv.OPERATOR_ADDRESS.toLowerCase() as Address;
+      const sigChainId = Number(
+        f.env.KARAOKE_SIGNATURE_CHAIN_ID ??
+          f.env.KARAOKE_PAYMENT_CHAIN_ID ??
+          f.config.chainId,
+      );
+      const studySourceHash = web2StudyRewardSourceHash({
+        communityId: f.config.communityId,
+        profileHash,
+        operatorAddress,
+        signatureChainId: sigChainId,
+      });
+      const karaokeSourceHash = ("0x" + "8a".repeat(32)) as Hex;
+
+      // Build a real Web2 deployment + config + private-practice profile for
+      // communityScheduled using the fixture's exact communityId, origin, and
+      // Study private-v5 profile (with zero reward offers existing yet).
+      const communityKey = ("0x" + "65".repeat(32)) as Hex;
+      const installationId = ("0x" + "66".repeat(32)) as Hex;
+      const directory = ("0x" + "21".repeat(20)) as Address;
+      const web2Deployment: Web2CommunityDeploymentProfile = {
+        schema: "pirate.community-deployment/2",
+        origin: f.config.app.origin,
+        name: "Scheduled Study Repair",
+        planId: "web2-study-scheduled-repair",
+        postingPeriod: "2026-12",
+        rpcUrl: "http://127.0.0.1:8545",
+        ipfsGateways: ["https://ipfs.example/ipfs/"],
+        managedOrigin: "https://managed.example",
+        directoryProfile: {
+          schema: "pirate.web2-directory/3",
+          chainId: 6343,
+          directory,
+          directoryCodeHash: directoryV3Build.runtimeCodeHash,
+          directoryAbiSha256: directoryV3Build.abiSha256,
+          sourceCommit: "d".repeat(40),
+          deploymentBlock: "1",
+          communityId: f.config.communityId as Hex,
+          communityKey,
+          installationId,
+        },
+        posts: {
+          address: f.config.postsContract as Address,
+          deploymentBlock: "1",
+          runtimeCodeHash: ("0x" + "31".repeat(32)) as Hex,
+        },
+        freshness: { maxSafeBlockAgeSeconds: "3600" },
+      };
+      const recognitionBody = {
+        schema: "pirate.recognition-profile/1" as const,
+        namespace: ("0x" + "32".repeat(32)) as Hex,
+        origin: "https://recognition.example",
+        signer: ("0x" + "28".repeat(20)) as Address,
+        providerBindingSha256: ("0x" + "33".repeat(32)) as Hex,
+      };
+      const web2Config: CommunityConfig = {
+        schema: "pirate.community-config/4",
+        chainId: 6343,
+        directory,
+        communityKey,
+        communityId: f.config.communityId as Hex,
+        installationId,
+        configurationRevision: 2,
+        postsContract: f.config.postsContract as Address,
+        controller: f.config.controller as Address,
+        publisher: f.config.publisher as Address,
+        operatorPayments: "0x0000000000000000000000000000000000000000",
+        learningRecords: profile.contract as Address,
+        app: { origin: f.config.app.origin, label: "Scheduled Study Repair" },
+        feed: {
+          endpoint: `${f.config.app.origin}/api/feed`,
+          signingKeyId: "fixture",
+        },
+        policies: {
+          admission: {
+            version: CATALOG_OWNER_POLICY_VERSION,
+            sha256: CATALOG_OWNER_POLICY_HASH,
+          },
+          moderationSigner: ("0x" + "25".repeat(20)) as Address,
+          recognition: { ...recognitionBody, sha256: hashJson(recognitionBody) },
+        },
+        publisherRevocations: [],
+      };
+      const privatePracticeProfile = {
+        schema: "pirate.community-private-practice/1",
+        communityId: f.config.communityId,
+        installationId,
+        deploymentDigest: hashJson(web2Deployment),
+        activities: {
+          study: { kind: "private-v5", profileHash },
+          karaoke: null,
+          dance: null,
+          rewards: null,
+        },
+      };
+
+      const opensAt = f.clock() + 10_000;
+      const cutoffAt = opensAt + 45 * 86_400_000;
+      const { song, lesson } = await f.start(auth);
+      const songKey = songKeyOf({
+        chainId: song.chainId,
+        posts: song.postsContract as Address,
+        communityId: song.communityId as Hex,
+        postId: song.postId as Hex,
+      });
+
+      // Attach a 45-day offer (longer than the 30-day operator speech-job
+      // retention window) before the lesson completes.
+      const rewardProfileConfig: RewardsProfile = {
+        schema: "pirate.manual-rewards/1",
+        programId: ("0x" + "df".repeat(32)) as Hex,
+        mode: "simulated",
+        chainId: 6343,
+        token: ("0x" + "27".repeat(20)) as Address,
+        decimals: 6,
+        operatorWallet: ("0x" + "28".repeat(20)) as Address,
+        payoutWallet: ("0x" + "33".repeat(20)) as Address,
+        ticketWallet: ("0x" + "44".repeat(20)) as Address,
+        veryAppId: "offline-scheduled-repair-very",
+        rpcUrl: "https://offline.invalid",
+        resultSourceHash: karaokeSourceHash,
+      };
+      const sources = web2SimulatedSongRewardSources({
+        db: f.db,
+        config: f.config,
+        profile: rewardProfileConfig,
+        operatorAddress,
+        signatureChainId: sigChainId,
+        study: {
+          sourceHash: studySourceHash,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          fetchResult: async () => {
+            throw new Error("should_not_call_operator_for_already_repaired_row");
+          },
+        },
+        prizeUsdcAtomic: "10000000",
+      });
+      const offers = new RewardOffers(
+        new RewardStore(f.db, rewardProfileConfig),
+        sources,
+        f.clock,
+      );
+      await offers.attach({
+        offerId: "offer_scheduled_repair_01",
+        drawingId: "401",
+        songKey,
+        opensAt,
+        cutoffAt,
+        purchaseHash: hashJson({ purchase: "scheduled-repair-401" }),
+        ticketIds: ["401"],
+      });
+
+      // Complete the lesson early in the 45-day offer while
+      // /study/v5/private/result fails, and clear the operator's result cache
+      // to simulate a pre-sign failure so the scheduled tick genuinely replays
+      // the stored speech jobs.
+      f.advance(20_000);
+      let progress: StudyLesson = lesson;
+      while (progress.current) {
+        f.advance(3_000);
+        const opened = await json<{ attempt: StudyAttempt; lesson: StudyLesson }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            {
+              presentationNumber: progress.current.presentationNumber,
+              takeNumber: progress.current.takeNumber,
+            },
+            auth,
+          ),
+        );
+        f.heard(opened.attempt.line.text);
+        if (progress.progress.resolved === progress.progress.total - 1) {
+          f.lose("/study/v5/private/result");
+        }
+        const submitted = await json<StudyLessonSubmission>(
+          await f.call(
+            path(lesson.lessonId) +
+              "/attempts/" +
+              opened.attempt.attemptId +
+              "/audio",
+            recording(auth),
+          ),
+        );
+        assert.equal(submitted.attempt.state, "assessed");
+        progress = submitted.lesson;
+      }
+      assert.equal(progress.status, "completed");
+      f.store.delete("studyV5PrivateResult:" + lesson.lessonId);
+      assert.equal(privateStudyV5Result(f.store, lesson.lessonId), undefined);
+
+      // No reward row persisted yet, and the learner never returns.
+      const beforeTicks = await f.db
+        .prepare("SELECT key FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(
+          STUDY_V5_REWARD_RESULT_PREFIX,
+          STUDY_V5_REWARD_RESULT_PREFIX + "\uffff",
+        )
+        .all<{ key: string }>();
+      assert.equal(beforeTicks.results.length, 0);
+
+      let failResultCall = true;
+      const scheduledOperatorBinding: Fetcher = {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = new Request(input, init);
+          if (
+            failResultCall &&
+            new URL(req.url).pathname === "/study/v5/private/result"
+          ) {
+            throw new Error("operator_transient_timeout");
+          }
+          return f.operatorCall(req);
+        },
+      } as Fetcher;
+
+      const web2ScheduledEnv: CommunityEnv = {
+        ...(f.env as unknown as CommunityEnv),
+        DB: f.db,
+        MEDIA: {} as R2Bucket,
+        JOBS: { send: async () => {} } as unknown as Queue<never>,
+        ASSETS: {
+          fetch: async () => new Response("not found", { status: 404 }),
+        } as unknown as Fetcher,
+        COMMUNITY_NAME: "Scheduled Study Repair",
+        PLAN_ID: "web2-study-scheduled-repair",
+        APPLICATION_PROFILE_HASH: ("0x" + "aa".repeat(32)) as Hex,
+        MANAGED_PROFILE_HASH: ("0x" + "bb".repeat(32)) as Hex,
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: generatePrivateKey(),
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(web2Deployment),
+        COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify(
+          privatePracticeProfile,
+        ),
+        KARAOKE_OPERATOR: scheduledOperatorBinding,
+      };
+      const web2ScheduledPorts = {
+        deployment: web2Deployment,
+        configuration: async () => web2Config,
+        freshConfiguration: async () => web2Config,
+        verifyLogin: async () => true,
+        creatorHealth: async () => false,
+        now: f.clock,
+      };
+
+      // Tick 1: transient operator outage logs a warning and NEVER fails the tick.
+      const tick1Warnings: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        tick1Warnings.push(args.map((a) => String(a)).join(" "));
+      };
+      try {
+        await communityScheduled(web2ScheduledEnv, web2ScheduledPorts);
+      } finally {
+        console.warn = origWarn;
+      }
+      const failLogs = tick1Warnings
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            entry !== null &&
+            entry.event === "study_reward_result_repair_failed" &&
+            entry.scope === "scheduled",
+        );
+      assert.equal(failLogs.length, 1);
+      assert.deepEqual(failLogs[0], {
+        event: "study_reward_result_repair_failed",
+        scope: "scheduled",
+        lessonId: lesson.lessonId,
+        code: "operator_transient_timeout",
+      });
+      const afterTick1 = await f.db
+        .prepare("SELECT key FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(
+          STUDY_V5_REWARD_RESULT_PREFIX,
+          STUDY_V5_REWARD_RESULT_PREFIX + "\uffff",
+        )
+        .all<{ key: string }>();
+      assert.equal(afterTick1.results.length, 0);
+
+      // Tick 2: operator recovers; scheduled tick repairs the row long before
+      // 30-day retention expires, without the learner ever returning.
+      failResultCall = false;
+      f.advance(60_000);
+      await communityScheduled(web2ScheduledEnv, web2ScheduledPorts);
+
+      const afterTick2 = await f.db
+        .prepare("SELECT key, value FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(
+          STUDY_V5_REWARD_RESULT_PREFIX,
+          STUDY_V5_REWARD_RESULT_PREFIX + "\uffff",
+        )
+        .all<{ key: string; value: string }>();
+      assert.equal(afterTick2.results.length, 1);
+      assert.equal(
+        afterTick2.results[0]!.key,
+        studyV5RewardResultKey(learnerWallet, song.postId, lesson.lessonId),
+      );
+      assert.ok(privateStudyV5Result(f.store, lesson.lessonId));
+
+      // Advance past the 45-day offer cutoff (past 30-day operator speech-job
+      // expiry AND 30-day community study_lessons retention), expire operator
+      // state, and run scheduled retention so study_lessons.state_json is wiped.
+      f.advance(cutoffAt - f.clock() + 5_000);
+      for (const prefix of [
+        "studySpeech:",
+        "studyV5PrivateBinding:",
+        "studyV5PrivateResult:",
+      ]) {
+        for (const { key } of f.store.entries(prefix)) {
+          f.store.delete(key);
+        }
+      }
+      await communityScheduled(web2ScheduledEnv, web2ScheduledPorts);
+      const retainedRow = await f.db
+        .prepare(
+          "SELECT state_json, history_deleted_at FROM study_lessons WHERE lesson_id=?",
+        )
+        .bind(lesson.lessonId)
+        .first<{ state_json: string; history_deleted_at: number | null }>();
+      assert.equal(retainedRow?.state_json, "{}");
+      assert.ok(retainedRow?.history_deleted_at !== null);
+
+      // Close the 45-day offer: the learner's share MUST still be counted from
+      // the scheduled-repaired row even though operator data expired and
+      // study_lessons history was deleted, without calling the operator again.
+      const closed = await offers.close("offer_scheduled_repair_01");
+      assert.equal(closed.state, "closed");
+      assert.deepEqual(
+        closed.entries?.map((e) => e.accountId),
+        [learnerBinding.account_id],
+      );
+
+      // Remove all reward offers to prove scheduled repair operates whether or
+      // not any offer exists, and verify bounded oldest-first batching plus
+      // non-starvation behind permanently refused rows (default cap is 50).
+      await f.db.prepare("DELETE FROM reward_tickets").run();
+      await f.db.prepare("DELETE FROM reward_offers").run();
+      const remainingOffers = await f.db
+        .prepare("SELECT COUNT(*) AS n FROM reward_offers")
+        .first<{ n: number }>();
+      assert.equal(remainingOffers?.n, 0);
+      assert.equal(SCHEDULED_STUDY_REPAIR_BATCH_LIMIT, 50);
+      const batchBaseMs = f.clock() - 60_000;
+      const seededLessons = [
+        { id: "lesson_batch_refused_01", completedAt: batchBaseMs + 1_000, permanent: true },
+        { id: "lesson_batch_refused_02", completedAt: batchBaseMs + 2_000, permanent: true },
+        { id: "lesson_batch_refused_03", completedAt: batchBaseMs + 3_000, permanent: true },
+        { id: "lesson_batch_valid_04", completedAt: batchBaseMs + 4_000, permanent: false },
+        { id: "lesson_batch_valid_05", completedAt: batchBaseMs + 5_000, permanent: false },
+      ];
+      for (const item of seededLessons) {
+        await f.db
+          .prepare(
+            `INSERT INTO study_lessons(lesson_id, account_id, community_id, request_id, song_json, state_json, revision, started_at)
+             VALUES(?, ?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .bind(
+            item.id,
+            learnerBinding.account_id,
+            f.config.communityId,
+            "req_" + item.id,
+            JSON.stringify(song),
+            JSON.stringify({
+              status: "completed",
+              completedAt: item.completedAt,
+              privateV5: {
+                schema: "pirate.study-private-entry/5",
+                version: 5,
+                publication: { kind: "private" },
+                profileHash,
+                learner: learnerWallet,
+              },
+            }),
+            item.completedAt - 5_000,
+          )
+          .run();
+      }
+
+      const fetchedOrder: string[] = [];
+      const batchFetch = async (id: string) => {
+        fetchedOrder.push(id);
+        const found = seededLessons.find((x) => x.id === id);
+        if (!found || found.permanent) {
+          throw new Error("study_lesson_not_bound");
+        }
+        const row = await signedStudyResultRow({
+          operatorKey: f.operatorEnv.PRIVATE_KEY as Hex,
+          signatureChainId: sigChainId,
+          communityId: f.config.communityId as Hex,
+          postId: song.postId as Hex,
+          songKey,
+          lessonId: id,
+          accountId: learnerBinding.account_id,
+          learner: learnerWallet,
+          profileHash,
+          outcomes: [
+            { sourceOrdinal: 1, status: "correct" },
+            { sourceOrdinal: 2, status: "correct" },
+            { sourceOrdinal: 3, status: "correct" },
+            { sourceOrdinal: 4, status: "correct" },
+          ],
+          completedAtSec: Math.floor(found.completedAt / 1000),
+        });
+        return row.signed as Signed<StudyPrivateV5ResultBody>;
+      };
+
+      const batchWarnings: string[] = [];
+      console.warn = (...args: unknown[]) => {
+        batchWarnings.push(args.map((a) => String(a)).join(" "));
+      };
+      let r1, r2, r3, r4;
+      try {
+        r1 = await repairScheduledStudyRewardResults({
+          db: f.db,
+          config: f.config,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          now: f.clock,
+          limit: 2,
+          fetchResult: batchFetch,
+        });
+        r2 = await repairScheduledStudyRewardResults({
+          db: f.db,
+          config: f.config,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          now: f.clock,
+          limit: 2,
+          fetchResult: batchFetch,
+        });
+        r3 = await repairScheduledStudyRewardResults({
+          db: f.db,
+          config: f.config,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          now: f.clock,
+          limit: 2,
+          fetchResult: batchFetch,
+        });
+        r4 = await repairScheduledStudyRewardResults({
+          db: f.db,
+          config: f.config,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          now: f.clock,
+          limit: 2,
+          fetchResult: batchFetch,
+        });
+      } finally {
+        console.warn = origWarn;
+      }
+
+      assert.deepEqual(r1, { repaired: 0, skipped: 2, failed: 0 });
+      assert.deepEqual(r2, { repaired: 1, skipped: 1, failed: 0 });
+      assert.deepEqual(r3, { repaired: 1, skipped: 0, failed: 0 });
+      assert.deepEqual(r4, { repaired: 0, skipped: 0, failed: 0 });
+      assert.deepEqual(fetchedOrder, [
+        "lesson_batch_refused_01",
+        "lesson_batch_refused_02",
+        "lesson_batch_refused_03",
+        "lesson_batch_valid_04",
+        "lesson_batch_valid_05",
+      ]);
+      // Refusal markers in karaoke_state never leak through public readback.
+      const pubKaraoke = await readPublicKaraokeResults({
+        db: f.db,
+        communityId: f.config.communityId,
+        operatorAddress,
+        signatureChainId: sigChainId,
+      });
+      assert.equal(pubKaraoke.items.length, 0);
     } finally {
       await f.dispose();
     }

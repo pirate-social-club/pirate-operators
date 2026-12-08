@@ -20,6 +20,7 @@ import {
   validateStudyPrivateV5ResultBody,
   type StudyPrivateV5ResultBody,
 } from "../packages/study/private-v5.ts";
+import { STUDY_OPEN_LESSON_MAX_MS } from "../packages/study/lesson.ts";
 import { studyId } from "../packages/study/operator-contract.ts";
 import type {
   QualificationEntry,
@@ -48,11 +49,264 @@ const SCAN_BATCH_SIZE = 200;
  * completed v5 lessons missing a studyV5RewardResult: row (community completedAt
  * vs operator assessedAt). */
 const STUDY_REPAIR_WINDOW_SKEW_MS = 300_000;
+export const SCHEDULED_STUDY_REPAIR_BATCH_LIMIT = 50;
+const STUDY_V5_REWARD_REPAIR_REFUSED_PREFIX = "studyV5RewardRepairRefused:";
 const PERMANENT_STUDY_RESULT_REFUSALS = new Set([
   "study_lesson_not_bound",
   "study_lesson_incomplete",
   "study_grader_revision_unsupported",
 ]);
+
+export interface RepairScheduledStudyRewardResultsInput {
+  db: D1Database;
+  config: Pick<CommunityConfig, "chainId" | "postsContract" | "communityId">;
+  profileHash: Hex;
+  operatorAddress: Address;
+  signatureChainId: number;
+  fetchResult: (lessonId: string) => Promise<Signed<StudyPrivateV5ResultBody>>;
+  now?: () => number;
+  limit?: number;
+}
+
+/**
+ * Scheduled maintenance sweep: repairs up to `limit` (default 50) oldest
+ * completed private v5 Study lessons missing a `studyV5RewardResult:` row in
+ * `karaoke_state`, whether or not a reward offer currently exists. Ensures
+ * every completed lesson receives its operator-signed result long before the
+ * operator's 30-day speech-job retention expires. Records permanent refusals
+ * under `studyV5RewardRepairRefused:` so unrepairable rows never starve newer
+ * lessons in the oldest-first batch. Logs transient or permanent failures
+ * (lessonId and error code only) and never fails the scheduled tick.
+ */
+export async function repairScheduledStudyRewardResults(
+  input: RepairScheduledStudyRewardResultsInput,
+): Promise<{ repaired: number; skipped: number; failed: number }> {
+  const communityLower = input.config.communityId.toLowerCase();
+  const postsContractLower = input.config.postsContract.toLowerCase();
+  const profileHashLower = bytes32(input.profileHash).toLowerCase();
+  const operatorAddress = rewardAddress(input.operatorAddress) as Address;
+  const batchLimit = Math.max(
+    1,
+    Math.min(
+      SCHEDULED_STUDY_REPAIR_BATCH_LIMIT,
+      input.limit ?? SCHEDULED_STUDY_REPAIR_BATCH_LIMIT,
+    ),
+  );
+  const nowMs = input.now?.() ?? Date.now();
+  const minCompletedAtMs = Math.max(0, nowMs - 2 * STUDY_OPEN_LESSON_MAX_MS);
+
+  type MissingScheduledRow = {
+    lesson_id: string;
+    account_id: string;
+    post_id: string | null;
+    song_chain_id: number | null;
+    song_posts_contract: string | null;
+    song_community_id: string | null;
+    learner_wallet: string | null;
+  };
+  const rows: MissingScheduledRow[] = (
+    await input.db
+      .prepare(
+        `SELECT l.lesson_id,
+                l.account_id,
+                lower(json_extract(l.song_json, '$.postId')) AS post_id,
+                json_extract(l.song_json, '$.chainId') AS song_chain_id,
+                lower(json_extract(l.song_json, '$.postsContract')) AS song_posts_contract,
+                lower(json_extract(l.song_json, '$.communityId')) AS song_community_id,
+                lower(json_extract(l.state_json, '$.privateV5.learner')) AS learner_wallet
+         FROM study_lessons l
+         WHERE l.community_id = ?
+           AND l.history_deleted_at IS NULL
+           AND json_extract(l.state_json, '$.telegram') IS NULL
+           AND json_extract(l.state_json, '$.status') = 'completed'
+           AND json_extract(l.state_json, '$.privateV5.schema') = 'pirate.study-private-entry/5'
+           AND json_extract(l.state_json, '$.privateV5.version') = 5
+           AND json_extract(l.state_json, '$.privateV5.publication.kind') = 'private'
+           AND lower(json_extract(l.state_json, '$.privateV5.profileHash')) = ?
+           AND json_extract(l.state_json, '$.privateV5.learner') IS NOT NULL
+           AND json_extract(l.song_json, '$.chainId') = ?
+           AND lower(json_extract(l.song_json, '$.postsContract')) = ?
+           AND lower(json_extract(l.song_json, '$.communityId')) = ?
+           AND json_extract(l.song_json, '$.postId') IS NOT NULL
+           AND json_type(l.state_json, '$.completedAt') IN ('integer', 'real')
+           AND CAST(json_extract(l.state_json, '$.completedAt') AS INTEGER) >= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM karaoke_state ks
+             WHERE ks.key = ? || lower(json_extract(l.state_json, '$.privateV5.learner'))
+               || ':' || lower(json_extract(l.song_json, '$.postId'))
+               || ':' || l.lesson_id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM karaoke_state ks_refused
+             WHERE ks_refused.key = ? || l.lesson_id
+           )
+         ORDER BY CAST(json_extract(l.state_json, '$.completedAt') AS INTEGER) ASC,
+                  l.lesson_id ASC
+         LIMIT ?`,
+      )
+      .bind(
+        input.config.communityId,
+        profileHashLower,
+        input.config.chainId,
+        postsContractLower,
+        communityLower,
+        minCompletedAtMs,
+        STUDY_V5_REWARD_RESULT_PREFIX,
+        STUDY_V5_REWARD_REPAIR_REFUSED_PREFIX,
+        batchLimit,
+      )
+      .all<MissingScheduledRow>()
+  ).results;
+
+  let repaired = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const row of rows) {
+    if (
+      !studyId(row.lesson_id) ||
+      typeof row.post_id !== "string" ||
+      !/^0x[0-9a-f]{64}$/.test(row.post_id) ||
+      typeof row.learner_wallet !== "string" ||
+      !/^0x[0-9a-f]{40}$/.test(row.learner_wallet) ||
+      typeof row.song_chain_id !== "number" ||
+      row.song_chain_id !== input.config.chainId ||
+      typeof row.song_posts_contract !== "string" ||
+      row.song_posts_contract !== postsContractLower ||
+      typeof row.song_community_id !== "string" ||
+      row.song_community_id !== communityLower
+    ) {
+      continue;
+    }
+    const postId = row.post_id as Hex;
+    const expectedSongKey = songKeyOf({
+      chainId: input.config.chainId,
+      posts: input.config.postsContract,
+      communityId: input.config.communityId,
+      postId,
+    }).toLowerCase();
+
+    let signed: Signed<StudyPrivateV5ResultBody>;
+    try {
+      signed = await input.fetchResult(row.lesson_id);
+    } catch (error) {
+      const code =
+        error instanceof Error && error.message
+          ? error.message
+          : "study_reward_repair_unavailable";
+      if (PERMANENT_STUDY_RESULT_REFUSALS.has(code)) {
+        skipped += 1;
+        console.warn(
+          JSON.stringify({
+            event: "study_reward_result_repair_skipped",
+            scope: "scheduled",
+            lessonId: row.lesson_id,
+            code,
+          }),
+        );
+        try {
+          await input.db
+            .prepare(
+              "INSERT OR IGNORE INTO karaoke_state(key, value) VALUES(?, ?)",
+            )
+            .bind(
+              STUDY_V5_REWARD_REPAIR_REFUSED_PREFIX + row.lesson_id,
+              JSON.stringify({
+                lessonId: row.lesson_id,
+                code,
+                refusedAt: nowMs,
+              }),
+            )
+            .run();
+        } catch {
+          // Best-effort marker so permanently refused rows do not starve newer lessons.
+        }
+      } else {
+        failed += 1;
+        console.warn(
+          JSON.stringify({
+            event: "study_reward_result_repair_failed",
+            scope: "scheduled",
+            lessonId: row.lesson_id,
+            code,
+          }),
+        );
+      }
+      continue;
+    }
+
+    let body: StudyPrivateV5ResultBody;
+    try {
+      const verified = await verify(
+        signed,
+        STUDY_V5_RESULT_SIGNING_KIND,
+        operatorAddress,
+        input.signatureChainId,
+      );
+      ({ body } = validateStudyPrivateV5ResultBody(verified));
+    } catch {
+      failed += 1;
+      console.warn(
+        JSON.stringify({
+          event: "study_reward_result_repair_failed",
+          scope: "scheduled",
+          lessonId: row.lesson_id,
+          code: "study_reward_result_invalid",
+        }),
+      );
+      continue;
+    }
+
+    if (
+      body.lessonId !== row.lesson_id ||
+      body.accountId !== row.account_id ||
+      body.learner.toLowerCase() !== row.learner_wallet ||
+      body.communityId.toLowerCase() !== communityLower ||
+      body.postId.toLowerCase() !== postId ||
+      body.songKey.toLowerCase() !== expectedSongKey ||
+      body.profileHash.toLowerCase() !== profileHashLower
+    ) {
+      failed += 1;
+      console.warn(
+        JSON.stringify({
+          event: "study_reward_result_repair_failed",
+          scope: "scheduled",
+          lessonId: row.lesson_id,
+          code: "study_reward_result_mismatch",
+        }),
+      );
+      continue;
+    }
+
+    try {
+      const key = studyV5RewardResultKey(
+        row.learner_wallet,
+        postId,
+        row.lesson_id,
+      );
+      await input.db
+        .prepare(
+          "INSERT OR IGNORE INTO karaoke_state(key, value) VALUES(?, ?)",
+        )
+        .bind(
+          key,
+          JSON.stringify({ postId, lessonId: row.lesson_id, result: signed }),
+        )
+        .run();
+      repaired += 1;
+    } catch {
+      failed += 1;
+      console.warn(
+        JSON.stringify({
+          event: "study_reward_result_repair_failed",
+          scope: "scheduled",
+          lessonId: row.lesson_id,
+          code: "study_reward_result_write_failed",
+        }),
+      );
+    }
+  }
+  return { repaired, skipped, failed };
+}
 
 export function web2StudyRewardSourceHash(input: {
   communityId: string;
@@ -460,6 +714,14 @@ export function web2SimulatedSongRewardSources(
             error instanceof Error &&
             PERMANENT_STUDY_RESULT_REFUSALS.has(error.message)
           ) {
+            console.warn(
+              JSON.stringify({
+                event: "study_reward_result_repair_skipped",
+                scope: "close",
+                lessonId: row.lesson_id,
+                code: error.message,
+              }),
+            );
             continue;
           }
           insist(false, "study_reward_repair_unavailable", 503);
