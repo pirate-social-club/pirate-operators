@@ -116,6 +116,42 @@ CREATE TABLE IF NOT EXISTS pirate_v4_transaction_guards (
   valid INTEGER NOT NULL CHECK(valid=1)
 );
 -- @statement
+-- Enforces strictly one active or settled free claim per (namespace_id, subject_id).
+-- Only transitions via CAS when the prior claim is canonically confirmed expired-unconsumed;
+-- a consumed free claim permanently satisfies the one-handle-per-person allowance.
+CREATE TABLE IF NOT EXISTS pirate_v4_subject_claims (
+  namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
+  subject_id TEXT NOT NULL CHECK(length(subject_id) BETWEEN 1 AND 128),
+  request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
+  revision INTEGER NOT NULL CHECK(revision>=1),
+  updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0),
+  PRIMARY KEY(namespace_id, subject_id)
+);
+-- @statement
+-- Enforces strictly one active or settled free claim per (namespace_id, recipient).
+-- Only transitions via CAS when the prior claim is canonically confirmed expired-unconsumed.
+CREATE TABLE IF NOT EXISTS pirate_v4_recipient_claims (
+  namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
+  recipient TEXT NOT NULL CHECK(length(recipient)=42 AND recipient=lower(recipient)),
+  request_id TEXT NOT NULL UNIQUE REFERENCES pirate_v4_claims(request_id),
+  revision INTEGER NOT NULL CHECK(revision>=1),
+  updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=0),
+  PRIMARY KEY(namespace_id, recipient)
+);
+-- @statement
+-- Append-only provenance for expired-unconsumed subject or recipient claim slots safely recovered.
+CREATE TABLE IF NOT EXISTS pirate_v4_account_claim_releases (
+  request_id TEXT NOT NULL REFERENCES pirate_v4_claims(request_id),
+  namespace_id TEXT NOT NULL CHECK(length(namespace_id)=66 AND substr(namespace_id,1,2)='0x'),
+  kind TEXT NOT NULL CHECK(kind IN ('subject','recipient')),
+  account_key TEXT NOT NULL CHECK(length(account_key) BETWEEN 1 AND 128),
+  reason TEXT NOT NULL CHECK(reason IN ('expired_unconsumed')),
+  superseded_by_request_id TEXT NOT NULL REFERENCES pirate_v4_claims(request_id),
+  evidence_digest TEXT NOT NULL CHECK(length(evidence_digest)=66 AND substr(evidence_digest,1,2)='0x'),
+  released_at_ms INTEGER NOT NULL CHECK(released_at_ms>=0),
+  PRIMARY KEY(request_id, kind)
+);
+-- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_claims_no_update BEFORE UPDATE ON pirate_v4_claims BEGIN SELECT RAISE(ABORT,'v4_claim_immutable'); END;
 -- @statement
 CREATE TRIGGER IF NOT EXISTS pirate_v4_claims_no_delete BEFORE DELETE ON pirate_v4_claims BEGIN SELECT RAISE(ABORT,'v4_claim_immutable'); END;
@@ -159,3 +195,15 @@ CREATE TRIGGER IF NOT EXISTS pirate_v4_budgets_no_delete BEFORE DELETE ON pirate
 CREATE TRIGGER IF NOT EXISTS pirate_v4_budgets_revision BEFORE UPDATE ON pirate_v4_claim_budgets WHEN NEW.bucket<>OLD.bucket OR NEW.limit_wei<>OLD.limit_wei OR NEW.revision<>OLD.revision+1 OR NEW.last_request_id IS NULL OR
   length(NEW.reserved_wei)<length(OLD.reserved_wei) OR (length(NEW.reserved_wei)=length(OLD.reserved_wei) AND NEW.reserved_wei<OLD.reserved_wei)
   BEGIN SELECT RAISE(ABORT,'v4_budget_revision'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_subject_claims_no_delete BEFORE DELETE ON pirate_v4_subject_claims BEGIN SELECT RAISE(ABORT,'v4_subject_claim_retained'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_subject_claims_revision BEFORE UPDATE ON pirate_v4_subject_claims WHEN NEW.namespace_id<>OLD.namespace_id OR NEW.subject_id<>OLD.subject_id OR NEW.revision<>OLD.revision+1 BEGIN SELECT RAISE(ABORT,'v4_subject_claim_revision'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_recipient_claims_no_delete BEFORE DELETE ON pirate_v4_recipient_claims BEGIN SELECT RAISE(ABORT,'v4_recipient_claim_retained'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_recipient_claims_revision BEFORE UPDATE ON pirate_v4_recipient_claims WHEN NEW.namespace_id<>OLD.namespace_id OR NEW.recipient<>OLD.recipient OR NEW.revision<>OLD.revision+1 BEGIN SELECT RAISE(ABORT,'v4_recipient_claim_revision'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_account_claim_releases_no_update BEFORE UPDATE ON pirate_v4_account_claim_releases BEGIN SELECT RAISE(ABORT,'v4_account_claim_release_immutable'); END;
+-- @statement
+CREATE TRIGGER IF NOT EXISTS pirate_v4_account_claim_releases_no_delete BEFORE DELETE ON pirate_v4_account_claim_releases BEGIN SELECT RAISE(ABORT,'v4_account_claim_release_immutable'); END;

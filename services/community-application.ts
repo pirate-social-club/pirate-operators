@@ -41,6 +41,11 @@ import { communityCanonicalFetch } from "./community-canonical.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
+import {
+  parsePirateNamesProxyEnv,
+  pirateNamesCommunityProxyApi,
+  type PirateNamesProxyConfig,
+} from "./pirate-name-claim-proxy.ts";
 import { connectedPublicResultsAction } from "./learning-public-results.ts";
 import {
   fenceAuthorityRelay,
@@ -285,6 +290,10 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   TELEGRAM_SELECTED_POST_JSON?: string;
   /** Optional pinned reference-audio selection JSON (pirate.telegram-reference-audio-selection/1). */
   TELEGRAM_REFERENCE_AUDIO_JSON?: string;
+  /** Optional same-origin `.pirate` handle claim proxy config JSON (unset disables proxy -> 404). */
+  PIRATE_NAMES_PROXY_CONFIG_JSON?: string;
+  /** Optional Ed25519 private signing key PEM for the same-origin `.pirate` handle claim proxy. */
+  PIRATE_NAMES_PROXY_SIGNING_KEY_PEM?: string;
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
@@ -308,6 +317,8 @@ export interface CommunityDependencies {
   creatorTransport?: CreatorConnectionService["transport"];
   releaseRuntime?(config: CommunityConfig): FirstSongDriverPorts;
   publicReads?: PublicReadPorts;
+  /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
+  pirateNamesProxy?: PirateNamesProxyConfig;
   alignmentTransport?: ProviderTransport;
   now?: () => number;
   rewards?: Omit<RewardsApiPorts, "db" | "profile" | "now">;
@@ -322,6 +333,8 @@ export function communityPrivateDanceDefaults(
     currentConfiguration?: () => Promise<CommunityConfig>;
     /** Ordinary dependency-owned public post/proof reader for canonical song projection. */
     publicReads?: PublicReadPorts;
+  /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
+  pirateNamesProxy?: PirateNamesProxyConfig;
   },
 ) {
   const profile = deploymentProfile(env);
@@ -1357,6 +1370,31 @@ async function communityFetchBusiness(
         profileResponse.headers.set("vary", "Cookie");
       profileResponse.headers.set("server-timing", timing.header());
       return profileResponse;
+    }
+    if (url.pathname === "/api/pirate-names" || url.pathname.startsWith("/api/pirate-names/")) {
+      const proxyConfig =
+        ports.pirateNamesProxy ??
+        parsePirateNamesProxyEnv(
+          env.PIRATE_NAMES_PROXY_CONFIG_JSON,
+          env.PIRATE_NAMES_PROXY_SIGNING_KEY_PEM,
+          context.communityId,
+        );
+      insist(proxyConfig, "not_found", 404);
+      const proxyResponse = await pirateNamesCommunityProxyApi(request, {
+        db: env.DB,
+        context,
+        proxyConfig,
+        nowMs: ports.now,
+      });
+      if (proxyResponse) {
+        for (const [name, value] of security)
+          proxyResponse.headers.set(name, value);
+        proxyResponse.headers.set("cache-control", "no-store");
+        proxyResponse.headers.set("vary", "Cookie");
+        proxyResponse.headers.set("server-timing", timing.header());
+        return proxyResponse;
+      }
+      insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
       const session = await accountSession(request, env.DB, context),

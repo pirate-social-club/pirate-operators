@@ -60,6 +60,11 @@ export interface PirateClaimGasConfig {
   budgetLimitWei: bigint;
 }
 
+export interface SuggestRateLimitConfig {
+  windowMs: number;
+  maxRequests: number;
+}
+
 export interface PirateClaimServiceConfig {
   db: D1Database;
   tld: string;
@@ -76,6 +81,7 @@ export interface PirateClaimServiceConfig {
   suggest?: {
     maxAttempts?: number;
     generateCandidate?: (attempt: number) => string;
+    rateLimit?: SuggestRateLimitConfig;
   };
 }
 
@@ -85,6 +91,12 @@ export interface PirateClaimSuggestionView {
   label: string;
   name: string;
   quote: PirateClaimQuoteView;
+}
+
+export interface PirateNameMineView {
+  schema: "pirate.v4-name-mine/1";
+  tld: string;
+  claim: PirateClaimView | null;
 }
 
 export interface PirateClaimQuoteView {
@@ -173,14 +185,36 @@ interface SlotSupersedeProof {
   evidenceDigest: Hex;
 }
 
+interface SubjectClaimRow {
+  namespace_id: Hex;
+  subject_id: string;
+  request_id: Hex;
+  revision: number;
+}
+
+interface RecipientClaimRow {
+  namespace_id: Hex;
+  recipient: string;
+  request_id: Hex;
+  revision: number;
+}
+
+interface AccountClaimSupersedeProof {
+  priorRequestId: Hex;
+  priorRevision: number;
+  evidenceDigest: Hex;
+}
+
 export class PirateClaimServiceError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(code: string, status: number, message = code) {
+  readonly retryAfterSeconds?: number;
+  constructor(code: string, status: number, message = code, retryAfterSeconds?: number) {
     super(message);
     this.name = "PirateClaimServiceError";
     this.code = code;
     this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -263,9 +297,17 @@ function mapError(error: unknown): PirateClaimServiceError {
   return new PirateClaimServiceError("service_unavailable", 503, error instanceof Error ? error.message : String(error));
 }
 
+const DEFAULT_SUGGEST_RATE_LIMIT: SuggestRateLimitConfig = Object.freeze({
+  windowMs: 60_000,
+  maxRequests: 10,
+});
+const MAX_SUGGEST_RATE_BUCKETS = 4096;
+
 export class PirateNameClaimService {
   readonly config: PirateClaimServiceConfig;
   readonly namespaceId: Hex;
+  readonly #suggestRateLimit: SuggestRateLimitConfig;
+  readonly #suggestHits = new Map<string, number[]>();
 
   constructor(config: PirateClaimServiceConfig) {
     this.config = config;
@@ -275,6 +317,55 @@ export class PirateNameClaimService {
     }
     if (config.gas.gasLimit <= 0n || config.gas.maxFeePerGas <= 0n || config.gas.maxPriorityFeePerGas > config.gas.maxFeePerGas) {
       throw new PirateClaimServiceError("invalid_gas_config", 500, "invalid EIP-1559 gas bounds");
+    }
+    const rl = config.suggest?.rateLimit ?? DEFAULT_SUGGEST_RATE_LIMIT;
+    if (
+      !Number.isSafeInteger(rl.windowMs) ||
+      rl.windowMs < 1_000 ||
+      rl.windowMs > 3_600_000 ||
+      !Number.isSafeInteger(rl.maxRequests) ||
+      rl.maxRequests < 1 ||
+      rl.maxRequests > 1_000
+    ) {
+      throw new PirateClaimServiceError("invalid_suggest_config", 500, "invalid suggest rate limit bounds");
+    }
+    this.#suggestRateLimit = { windowMs: rl.windowMs, maxRequests: rl.maxRequests };
+  }
+
+  #enforceSuggestRateLimit(callerKeys: readonly string[]): void {
+    const now = this.#nowMs();
+    const cutoff = now - this.#suggestRateLimit.windowMs;
+    const uniqueKeys = Array.from(new Set(callerKeys.filter((k) => k.length > 0)));
+    for (const key of uniqueKeys) {
+      const recent = (this.#suggestHits.get(key) ?? []).filter((ts) => ts > cutoff);
+      if (recent.length >= this.#suggestRateLimit.maxRequests) {
+        const oldest = recent[0]!;
+        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.#suggestRateLimit.windowMs - now) / 1000));
+        this.#suggestHits.set(key, recent);
+        throw new PirateClaimServiceError(
+          "rate_limited",
+          429,
+          "too many handle suggestion requests; retry later",
+          retryAfterSeconds,
+        );
+      }
+    }
+    if (this.#suggestHits.size >= MAX_SUGGEST_RATE_BUCKETS) {
+      for (const [k, hits] of this.#suggestHits) {
+        const alive = hits.filter((ts) => ts > cutoff);
+        if (alive.length === 0) this.#suggestHits.delete(k);
+        else this.#suggestHits.set(k, alive);
+      }
+      while (this.#suggestHits.size >= MAX_SUGGEST_RATE_BUCKETS) {
+        const oldestKey = this.#suggestHits.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.#suggestHits.delete(oldestKey);
+      }
+    }
+    for (const key of uniqueKeys) {
+      const recent = (this.#suggestHits.get(key) ?? []).filter((ts) => ts > cutoff);
+      recent.push(now);
+      this.#suggestHits.set(key, recent);
     }
   }
 
@@ -336,8 +427,12 @@ export class PirateNameClaimService {
 
   async suggestAvailableLabel(
     recipient?: Address,
-    options?: { maxAttempts?: number; generateCandidate?: (attempt: number) => string },
+    options?: { maxAttempts?: number; generateCandidate?: (attempt: number) => string; callerKey?: string },
   ): Promise<PirateClaimSuggestionView> {
+    const rateKeys: string[] = [];
+    if (options?.callerKey) rateKeys.push(`subject:${options.callerKey}`);
+    if (recipient) rateKeys.push(`recipient:${getAddress(recipient).toLowerCase()}`);
+    if (rateKeys.length > 0) this.#enforceSuggestRateLimit(rateKeys);
     const rawMax = options?.maxAttempts ?? this.config.suggest?.maxAttempts ?? 8;
     if (!Number.isSafeInteger(rawMax) || rawMax < 1 || rawMax > 20) {
       throw new PirateClaimServiceError("invalid_suggest_config", 500, "suggest maxAttempts must be between 1 and 20");
@@ -389,6 +484,20 @@ export class PirateNameClaimService {
       .prepare("SELECT * FROM pirate_v4_active_slots WHERE namespace_id=? AND label=?")
       .bind(this.namespaceId, label)
       .first<ActiveSlotRow>();
+  }
+
+  async #findSubjectClaim(subjectId: string): Promise<SubjectClaimRow | null> {
+    return this.config.db
+      .prepare("SELECT namespace_id, subject_id, request_id, revision FROM pirate_v4_subject_claims WHERE namespace_id=? AND subject_id=?")
+      .bind(this.namespaceId, subjectId)
+      .first<SubjectClaimRow>();
+  }
+
+  async #findRecipientClaim(recipient: Address): Promise<RecipientClaimRow | null> {
+    return this.config.db
+      .prepare("SELECT namespace_id, recipient, request_id, revision FROM pirate_v4_recipient_claims WHERE namespace_id=? AND recipient=?")
+      .bind(this.namespaceId, recipient.toLowerCase())
+      .first<RecipientClaimRow>();
   }
 
   async #findById(requestId: Hex): Promise<StoredClaimRow | null> {
@@ -511,12 +620,49 @@ export class PirateNameClaimService {
     throw new PirateClaimServiceError("name_taken", 409, "label still has an active or unconfirmed claim reservation");
   }
 
+  async #evaluateAccountClaimRelease(
+    kind: "subject" | "recipient",
+    priorRequestId: Hex,
+    priorRevision: number,
+  ): Promise<AccountClaimSupersedeProof> {
+    const priorRow = await this.#findById(priorRequestId);
+    if (!priorRow) {
+      throw new PirateClaimServiceError("service_unavailable", 503, `active ${kind} claim references missing request`);
+    }
+    const envelope = this.#decodeEnvelope(priorRow);
+    const artifacts = await this.#loadArtifacts(priorRow.request_id);
+    const signed = artifacts.transaction ? (JSON.parse(artifacts.transaction) as StoredSignedTx) : undefined;
+    const opts = await this.config.sourceOptions();
+    const rec = await reconcileSharedClaimV4(opts, {
+      selectionSha256: envelope.selectionSha256,
+      prepared: envelope.prepared,
+      ...(signed ? { signed } : {}),
+    });
+    if (rec.state === "expired-unconsumed") {
+      const evidenceDigest = hashJson(JSON.parse(serializeWithBigInt({
+        kind,
+        priorRequestId: priorRow.request_id,
+        reconciledState: rec.state,
+        observedBlockNumber: rec.observedBlock.number.toString(),
+        observedBlockHash: rec.observedBlock.hash,
+      })));
+      return { priorRequestId, priorRevision, evidenceDigest };
+    }
+    throw new PirateClaimServiceError(
+      "already_claimed",
+      409,
+      `${kind} already has an active or settled free claim`,
+    );
+  }
+
   async #persistOriginal(
     subject: PirateClaimSubject,
     idempotencyKey: string,
     selectionSha256: string,
     prepared: PreparedSharedClaimV4,
     supersede?: SlotSupersedeProof,
+    subjectSupersede?: AccountClaimSupersedeProof,
+    recipientSupersede?: AccountClaimSupersedeProof,
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const envelope: StoredPreparedEnvelope = { selectionSha256, prepared };
@@ -540,8 +686,12 @@ export class PirateNameClaimService {
     const nowMs = this.#nowMs();
     const gBudget = guardId();
     const gSlot = guardId();
+    const gSubject = guardId();
+    const gRecipient = guardId();
     const requestId = prepared.claim.requestId;
     const generation = prepared.claim.generation.toString();
+    const canonicalRecipient = getAddress(subject.recipient);
+    const recipientLower = canonicalRecipient.toLowerCase();
 
     const stmts: D1PreparedStatement[] = [
       this.config.db
@@ -552,7 +702,7 @@ export class PirateNameClaimService {
         )
         .bind(
           requestId, this.namespaceId, prepared.claim.communityId, this.config.tld, prepared.claim.label, generation,
-          getAddress(subject.recipient), subject.subjectId, idempotencyKey, selectionSha256,
+          canonicalRecipient, subject.subjectId, idempotencyKey, selectionSha256,
           prepared.requestHash, preparedDigest, preparedJson, maxGasWei.toString(), nowMs,
         ),
     ];
@@ -600,6 +750,90 @@ export class PirateNameClaimService {
         .bind(gSlot, this.namespaceId, prepared.claim.label, requestId, expectedSlotRev),
     );
 
+    // Atomic one-handle-per-subject allowance guard.
+    if (subjectSupersede) {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_account_claim_releases(request_id, namespace_id, kind, account_key, reason, superseded_by_request_id, evidence_digest, released_at_ms)
+             VALUES(?,?,'subject',?,'expired_unconsumed',?,?,?)`,
+          )
+          .bind(
+            subjectSupersede.priorRequestId, this.namespaceId, subject.subjectId,
+            requestId, subjectSupersede.evidenceDigest, nowMs,
+          ),
+        this.config.db
+          .prepare(
+            `UPDATE pirate_v4_subject_claims SET request_id=?, revision=revision+1, updated_at_ms=?
+             WHERE namespace_id=? AND subject_id=? AND request_id=? AND revision=?`,
+          )
+          .bind(
+            requestId, nowMs,
+            this.namespaceId, subject.subjectId, subjectSupersede.priorRequestId, subjectSupersede.priorRevision,
+          ),
+      );
+    } else {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_subject_claims(namespace_id, subject_id, request_id, revision, updated_at_ms)
+             VALUES(?,?,?,1,?)`,
+          )
+          .bind(this.namespaceId, subject.subjectId, requestId, nowMs),
+      );
+    }
+    const expectedSubjectRev = subjectSupersede ? subjectSupersede.priorRevision + 1 : 1;
+    stmts.push(
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_subject_claims WHERE namespace_id=? AND subject_id=? AND request_id=? AND revision=?) THEN 1 ELSE 0 END`,
+        )
+        .bind(gSubject, this.namespaceId, subject.subjectId, requestId, expectedSubjectRev),
+    );
+
+    // Atomic one-handle-per-recipient allowance guard.
+    if (recipientSupersede) {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_account_claim_releases(request_id, namespace_id, kind, account_key, reason, superseded_by_request_id, evidence_digest, released_at_ms)
+             VALUES(?,?,'recipient',?,'expired_unconsumed',?,?,?)`,
+          )
+          .bind(
+            recipientSupersede.priorRequestId, this.namespaceId, recipientLower,
+            requestId, recipientSupersede.evidenceDigest, nowMs,
+          ),
+        this.config.db
+          .prepare(
+            `UPDATE pirate_v4_recipient_claims SET request_id=?, revision=revision+1, updated_at_ms=?
+             WHERE namespace_id=? AND recipient=? AND request_id=? AND revision=?`,
+          )
+          .bind(
+            requestId, nowMs,
+            this.namespaceId, recipientLower, recipientSupersede.priorRequestId, recipientSupersede.priorRevision,
+          ),
+      );
+    } else {
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_recipient_claims(namespace_id, recipient, request_id, revision, updated_at_ms)
+             VALUES(?,?,?,1,?)`,
+          )
+          .bind(this.namespaceId, recipientLower, requestId, nowMs),
+      );
+    }
+    const expectedRecipientRev = recipientSupersede ? recipientSupersede.priorRevision + 1 : 1;
+    stmts.push(
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_recipient_claims WHERE namespace_id=? AND recipient=? AND request_id=? AND revision=?) THEN 1 ELSE 0 END`,
+        )
+        .bind(gRecipient, this.namespaceId, recipientLower, requestId, expectedRecipientRev),
+    );
+
     if (prev) {
       stmts.push(
         this.config.db
@@ -628,7 +862,9 @@ export class PirateNameClaimService {
            SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM pirate_v4_claim_budgets WHERE bucket=? AND revision=? AND reserved_wei=? AND last_request_id=?) THEN 1 ELSE 0 END`,
         )
         .bind(gBudget, bucket, nextBudgetRev, next.toString(), requestId),
-      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?)").bind(gSlot, gBudget),
+      this.config.db
+        .prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?,?,?)")
+        .bind(gSlot, gSubject, gRecipient, gBudget),
     );
 
     try {
@@ -636,10 +872,18 @@ export class PirateNameClaimService {
     } catch {
       const existing = await this.#findByIdempotency(subject.subjectId, idempotencyKey);
       if (existing) {
-        if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== getAddress(subject.recipient)) {
+        if (existing.label !== prepared.claim.label || getAddress(existing.recipient) !== canonicalRecipient) {
           throw new PirateClaimServiceError("request_conflict", 409, "idempotency key bound to another claim");
         }
         return { row: existing, created: false };
+      }
+      const existingSubject = await this.#findSubjectClaim(subject.subjectId);
+      if (existingSubject && (!subjectSupersede || existingSubject.request_id !== subjectSupersede.priorRequestId)) {
+        throw new PirateClaimServiceError("already_claimed", 409, "subject already has an active or settled free claim");
+      }
+      const existingRecipient = await this.#findRecipientClaim(canonicalRecipient);
+      if (existingRecipient && (!recipientSupersede || existingRecipient.request_id !== recipientSupersede.priorRequestId)) {
+        throw new PirateClaimServiceError("already_claimed", 409, "recipient already has an active or settled free claim");
       }
       const latestBudget = await this.config.db
         .prepare("SELECT limit_wei, reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?")
@@ -1038,6 +1282,50 @@ export class PirateNameClaimService {
         return await this.#drivePersistedClaim(existing, subject.subjectId);
       }
 
+      const recheckSameKey = async (): Promise<StoredClaimRow | null> => {
+        const winner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
+        if (winner && (winner.label !== input.label || getAddress(winner.recipient) !== recipient)) {
+          throw new PirateClaimServiceError("request_conflict", 409, "idempotencyKey already bound to another claim");
+        }
+        return winner;
+      };
+
+      let subjectSupersede: AccountClaimSupersedeProof | undefined;
+      const existingSubject = await this.#findSubjectClaim(subject.subjectId);
+      if (existingSubject) {
+        const sameKeyWinner = await recheckSameKey();
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId);
+        try {
+          subjectSupersede = await this.#evaluateAccountClaimRelease(
+            "subject",
+            existingSubject.request_id,
+            existingSubject.revision,
+          );
+        } catch (err) {
+          const raced = await recheckSameKey();
+          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId);
+          throw err;
+        }
+      }
+
+      let recipientSupersede: AccountClaimSupersedeProof | undefined;
+      const existingRecipient = await this.#findRecipientClaim(recipient);
+      if (existingRecipient) {
+        const sameKeyWinner = await recheckSameKey();
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId);
+        try {
+          recipientSupersede = await this.#evaluateAccountClaimRelease(
+            "recipient",
+            existingRecipient.request_id,
+            existingRecipient.revision,
+          );
+        } catch (err) {
+          const raced = await recheckSameKey();
+          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId);
+          throw err;
+        }
+      }
+
       const opts = await this.config.sourceOptions();
       const quoted = await quoteScopeClaim(
         opts,
@@ -1087,6 +1375,8 @@ export class PirateNameClaimService {
         quoted.selectionSha256,
         localPrepared,
         supersede,
+        subjectSupersede,
+        recipientSupersede,
       );
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
@@ -1096,10 +1386,67 @@ export class PirateNameClaimService {
     }
   }
 
-  async reconcileClaim(requestId: Hex, subjectId?: string): Promise<PirateClaimView> {
+  async getMyClaim(subject: PirateClaimSubject): Promise<PirateNameMineView> {
+    if (typeof subject.subjectId !== "string" || subject.subjectId.length < 1 || subject.subjectId.length > 128) {
+      throw new PirateClaimServiceError("unauthorized", 401, "invalid authenticated subjectId");
+    }
+    const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
+    try {
+      const [subjectClaim, recipientClaim] = await Promise.all([
+        this.#findSubjectClaim(subject.subjectId),
+        this.#findRecipientClaim(recipient),
+      ]);
+      if (!subjectClaim && !recipientClaim) {
+        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
+      }
+      if (subjectClaim && (!recipientClaim || subjectClaim.request_id === recipientClaim.request_id)) {
+        const view = await this.reconcileClaim(subjectClaim.request_id, subject);
+        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: view };
+      }
+      if (!subjectClaim && recipientClaim) {
+        const view = await this.reconcileClaim(recipientClaim.request_id, subject);
+        if (view.state === "expired-unconsumed") {
+          return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
+        }
+        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: view };
+      }
+      // Both subjectClaim and recipientClaim exist and point to DIFFERENT request_ids.
+      const [subjectView, recipientView] = await Promise.all([
+        this.reconcileClaim(subjectClaim!.request_id, subject),
+        this.reconcileClaim(recipientClaim!.request_id, subject),
+      ]);
+      const subjectBlocking = subjectView.state === "consumed" || subjectView.state === "pending";
+      const recipientBlocking = recipientView.state === "consumed" || recipientView.state === "pending";
+      if (subjectBlocking && recipientBlocking) {
+        throw new PirateClaimServiceError(
+          "account_claim_conflict",
+          409,
+          "authenticated subject and recipient are linked to different active or settled claims",
+        );
+      }
+      if (subjectBlocking) {
+        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: subjectView };
+      }
+      if (recipientBlocking) {
+        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: recipientView };
+      }
+      return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: subjectView };
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  async reconcileClaim(requestId: Hex, caller?: string | PirateClaimSubject): Promise<PirateClaimView> {
     requireNonzeroBytes32(requestId, "request_conflict");
     const row = await this.#findById(requestId);
-    if (!row || (subjectId !== undefined && row.subject_id !== subjectId)) {
+    const authorized =
+      row !== null &&
+      (caller === undefined ||
+        (typeof caller === "string"
+          ? row.subject_id === caller
+          : row.subject_id === caller.subjectId ||
+            getAddress(row.recipient) === getAddress(caller.recipient)));
+    if (!authorized) {
       throw new PirateClaimServiceError("not_found", 404, "claim request not found");
     }
     try {
@@ -1163,6 +1510,7 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
   const url = new URL(request.url);
   const path = url.pathname;
   if (
+    path !== "/api/pirate-names/mine" &&
     path !== "/api/pirate-names/quote" &&
     path !== "/api/pirate-names/suggest" &&
     path !== "/api/pirate-names/claims" &&
@@ -1171,7 +1519,11 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
     return null;
   }
   const headers = new Headers({ "cache-control": "no-store", "x-content-type-options": "nosniff" });
-  const reply = (body: unknown, status = 200) => Response.json(body, { status, headers });
+  const reply = (body: unknown, status = 200, extraHeaders?: Record<string, string>) => {
+    const h = new Headers(headers);
+    for (const [k, v] of Object.entries(extraHeaders ?? {})) h.set(k, v);
+    return Response.json(body, { status, headers: h });
+  };
   try {
     if (path === "/api/pirate-names/quote") {
       if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
@@ -1183,11 +1535,19 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
     if (path === "/api/pirate-names/suggest") {
       if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
       const subject = await ports.authenticate(request);
-      const suggestion = await ports.service.suggestAvailableLabel(subject?.recipient);
+      if (!subject) return reply({ error: "unauthorized" }, 401);
+      const suggestion = await ports.service.suggestAvailableLabel(subject.recipient, {
+        callerKey: subject.subjectId,
+      });
       return reply(suggestion, 200);
     }
     const subject = await ports.authenticate(request);
     if (!subject) return reply({ error: "unauthorized" }, 401);
+    if (path === "/api/pirate-names/mine") {
+      if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+      const mine = await ports.service.getMyClaim(subject);
+      return reply(mine, 200);
+    }
     if (path === "/api/pirate-names/claims") {
       if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
@@ -1208,10 +1568,14 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
     if ((isReconcile && request.method !== "POST") || (!isReconcile && request.method !== "GET")) {
       return reply({ error: "method_not_allowed" }, 405);
     }
-    const view = await ports.service.reconcileClaim(requestId, subject.subjectId);
+    const view = await ports.service.reconcileClaim(requestId, subject);
     return reply(view, 200);
   } catch (error) {
     const mapped = mapError(error);
-    return reply({ error: mapped.code, message: mapped.message }, mapped.status);
+    return reply(
+      { error: mapped.code, message: mapped.message },
+      mapped.status,
+      mapped.retryAfterSeconds !== undefined ? { "retry-after": String(mapped.retryAfterSeconds) } : undefined,
+    );
   }
 }
