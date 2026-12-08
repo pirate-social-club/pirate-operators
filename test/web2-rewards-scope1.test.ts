@@ -101,25 +101,26 @@ const execFileAsync = promisify(execFile);
 const sha256Hex = (value: string) =>
   "0x" + createHash("sha256").update(value).digest("hex");
 
-// Pre-edit golden digests captured on clean origin/main 75c98dc4 before any
-// Deliverable C (Scope 1) edits. Simulated and reward-free installs must stay
-// byte-for-byte identical.
+// Pre-edit golden digests captured on clean origin/main 2b22065f (post-#164
+// and #167, using the real host Unix-socket community-dance-renderer) before
+// any Deliverable C (Scope 1) edits. Simulated and reward-free installs must
+// stay byte-for-byte identical.
 const GOLDEN_PRE_SCOPE1 = {
   noRewards: {
     produced:
-      "0x3a980695a82e24fe0998b331f64daf25de74be64ec463173f512876df4c2ba77",
+      "0x75d865633a3de2b01c0a1f43b8db258a0e2b04c85209b40319bd2fc4b3097626",
     graph:
-      "0x2cc762401509eb6b6e637edf8221b9ab61db23ab53efd615dc5100dd3cea3c7c",
+      "0x5227a904941b1572185a474048801d90166c8dea6b9e105cc3c7aef6ae5bd954",
     renderedConfig:
-      "0x146e441ce4bc13ff1bf8c7972a19cccbc060362a876e0a4e634e11408d3f4f3e",
+      "0xe95a430391bccb6d5b7283a0751da34d93dbf60d5bd4b23cc8e53797f2a16b3b",
   },
   simulatedRewards: {
     produced:
-      "0x6d9665fd28e179a4107a6ebb0e831481d68a6eebe328235b28ea55043473b9ef",
+      "0xa0dc6117bc9ae68a3b57425de0141f67427f573080bb578ca13b4e48d4f27502",
     graph:
-      "0x2b7058bc77895e2f155c850017e475744faf099d798ee2a0e2cb706e2b9c2cdb",
+      "0x7fc75dde12bae46067a8fc67600c75a4525e484ff3d380ca8f5250926bbf92a5",
     renderedConfig:
-      "0x74056a557d8683eadddaa64dd7b5a3ebb7b996ca3e2e7947bcc8f67596c3d46f",
+      "0x916c504d80f583a0f1154fd32277e714a6708e36fd46e77b7e3f84a6c7e601e6",
   },
 } as const;
 
@@ -281,7 +282,6 @@ function goldenInputs() {
     source: danceSource,
     rendererService: "dance-renderer",
     rendererStateRoot: "/var/lib/pirate/dance-renderer",
-    rendererUpstreamUrl: "https://renderer.test/render",
     publisherKeyFile: "/run/pirate/publisher.key",
   };
   const scope = "a".repeat(64);
