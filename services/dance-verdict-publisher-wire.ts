@@ -19,9 +19,36 @@ import {
 import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import type { DancePrivateReview } from "./dance-private-review.ts";
 
+export interface DanceReferenceRegistrationInput {
+  referenceId: string;
+  revision: number;
+  epoch: number;
+  segmentLayoutSha256: Hex;
+  configurationRevision: number;
+}
+
+export interface DanceReferenceRegistrationReceipt {
+  wireReferenceId: Hex;
+  epoch: bigint;
+  revision: bigint;
+  segmentLayoutSha256: Hex;
+  active: boolean;
+  transactionHash: Hex | null;
+}
+
+export function wireDanceReferenceId(referenceId: string): Hex {
+  return hashJson({
+    schema: "pirate.dance-ref/2",
+    id: referenceId,
+  });
+}
+
 export interface DancePrivateVerdictPublisher {
   readonly mode: "local-simulated-chain/1" | "canonical-chain/1";
   readonly source: DanceSourcePin;
+  ensureReference?(
+    input: DanceReferenceRegistrationInput,
+  ): Promise<DanceReferenceRegistrationReceipt>;
   publish(input: {
     review: DancePrivateReview;
     intent: DanceDecisionIntent;
@@ -52,10 +79,7 @@ export function wireCaptureFromPrivateV2(input: {
     capture.reference
       ? {
           present: true,
-          id: hashJson({
-            schema: "pirate.dance-ref/2",
-            id: capture.reference.id,
-          }),
+          id: wireDanceReferenceId(capture.reference.id),
           revision: BigInt(capture.reference.revision),
           epoch: BigInt(capture.reference.epoch),
           segmentLayoutSha256: capture.reference.segmentLayoutSha256 as Hex,
