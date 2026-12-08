@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import type { Address, Hex } from "viem";
-import { canonical, digest } from "../packages/protocol/index.ts";
+import { canonical, digest, verify } from "../packages/protocol/index.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import {
   studyCheck,
   type StudyPrincipal,
@@ -9,6 +10,7 @@ import {
   newLesson,
   studySong,
   type LessonState,
+  type StudyLesson,
 } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
 import { selectStudyLessonLines } from "../packages/study/line-selection.ts";
@@ -21,7 +23,10 @@ import {
   studySourceSelection,
 } from "../packages/study/public-source.ts";
 import {
+  STUDY_V5_RESULT_SIGNING_KIND,
+  studyV5RewardResultKey,
   validatePrivateV5Offer,
+  validateStudyPrivateV5ResultBody,
   type StudyPrivateV5Offer,
 } from "../packages/study/private-v5.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
@@ -33,6 +38,7 @@ import { makeStudyService } from "./study-spoken.ts";
 import { makeStudyLessonService } from "./study-lessons.ts";
 import {
   bindManagedPrivateStudyV5,
+  fetchPrivateStudyV5Result,
   managedPrivateStudyV5Transcriber,
   type StudyOperatorPorts,
 } from "./study-operator-client.ts";
@@ -250,10 +256,72 @@ export function livePrivateStudyV5(
         (item) => item.line,
       ),
   });
+  async function syncRewardResultBestEffort(lesson: StudyLesson) {
+    if (lesson.status !== "completed") return;
+    const wallet = request.session.actor.wallet.toLowerCase() as Address;
+    const postId = lesson.song.postId.toLowerCase() as Hex;
+    const key = studyV5RewardResultKey(wallet, postId, lesson.lessonId);
+    try {
+      const existing = await ports.db
+        .prepare("SELECT 1 AS present FROM karaoke_state WHERE key = ?")
+        .bind(key)
+        .first<{ present: number }>();
+      if (existing) return;
+      const signed = await fetchPrivateStudyV5Result(
+        operator,
+        lesson.lessonId,
+        check,
+      );
+      const sigChainId = Number(
+        ports.env.KARAOKE_SIGNATURE_CHAIN_ID ??
+          ports.env.KARAOKE_PAYMENT_CHAIN_ID ??
+          ports.config.chainId,
+      );
+      const verified = await verify(
+        signed,
+        STUDY_V5_RESULT_SIGNING_KIND,
+        operator.authority.operator,
+        sigChainId,
+      );
+      const { body } = validateStudyPrivateV5ResultBody(verified);
+      const expectedSongKey = songKeyOf({
+        chainId: lesson.song.chainId,
+        posts: lesson.song.postsContract as Address,
+        communityId: lesson.song.communityId as Hex,
+        postId,
+      }).toLowerCase();
+      if (
+        body.lessonId !== lesson.lessonId ||
+        body.accountId !== owner.accountId ||
+        body.learner.toLowerCase() !== wallet ||
+        body.communityId.toLowerCase() !== owner.communityId.toLowerCase() ||
+        body.postId.toLowerCase() !== postId ||
+        body.songKey.toLowerCase() !== expectedSongKey ||
+        body.profileHash.toLowerCase() !== digest(profile).toLowerCase()
+      ) {
+        return;
+      }
+      await check();
+      await ports.db
+        .prepare(
+          "INSERT OR IGNORE INTO karaoke_state(key, value) VALUES(?, ?)",
+        )
+        .bind(
+          key,
+          JSON.stringify({ postId, lessonId: lesson.lessonId, result: signed }),
+        )
+        .run();
+    } catch {
+      // Never block or alter the learner's lesson flow; repaired on next get/recover.
+    }
+  }
   async function get(id: string) {
     await original(id);
     const result = await lessons.get(owner, id);
     await check();
+    if (result.status === "completed") {
+      await syncRewardResultBestEffort(result);
+    }
     return result;
   }
   async function publication(id: string) {
@@ -382,6 +450,9 @@ export function livePrivateStudyV5(
       );
       await check();
       if (!result.ok) throw result.error;
+      if (result.value.lesson.status === "completed") {
+        await syncRewardResultBestEffort(result.value.lesson);
+      }
       return result.value;
     },
   };

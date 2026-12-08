@@ -23,6 +23,8 @@ export interface StudySpeechJob {
   expiresAt: number;
   channel?: "website-study" | "telegram-linked";
   completionEvidence?: Hex;
+  /** Operator's store.now() (Unix seconds) when this job first became assessed. */
+  assessedAt?: number;
 }
 
 /** First terminal receipt wins, across status recovery and late dispatch I/O.
@@ -56,6 +58,9 @@ export function completeStudySpeech(
     const completed = {
       ...current,
       ...sanitizeStudySpeechReceipt(store, current, receipt),
+      ...(receipt.state === "assessed"
+        ? { assessedAt: current.assessedAt ?? store.now() }
+        : {}),
     };
     store.set(key, completed);
     return completed;

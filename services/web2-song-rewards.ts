@@ -12,6 +12,15 @@ import {
   type KaraokeResultBody,
 } from "../packages/protocol/payments.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
+import {
+  STUDY_V5_RESULT_SIGNING_KIND,
+  STUDY_V5_REWARD_RESULT_PREFIX,
+  qualifiesStudyV5Outcomes,
+  studyV5RewardResultKey,
+  validateStudyPrivateV5ResultBody,
+  type StudyPrivateV5ResultBody,
+} from "../packages/study/private-v5.ts";
+import { studyId } from "../packages/study/operator-contract.ts";
 import type {
   QualificationEntry,
   RewardClosureEvidence,
@@ -36,12 +45,35 @@ const VALID_KARAOKE_STATUSES = new Set([
 ]);
 const SCAN_BATCH_SIZE = 200;
 
+export function web2StudyRewardSourceHash(input: {
+  communityId: string;
+  profileHash: string;
+  operatorAddress: string;
+  signatureChainId: number;
+}): Hex {
+  return hashJson({
+    schema: "pirate.web2-study-reward-source/1",
+    communityId: bytes32(input.communityId).toLowerCase(),
+    profileHash: bytes32(input.profileHash).toLowerCase(),
+    operatorAddress: rewardAddress(input.operatorAddress),
+    signatureChainId: input.signatureChainId,
+  }) as Hex;
+}
+
 export interface Web2SimulatedSongRewardSourcesInput {
   db: D1Database;
   config: CommunityConfig;
   profile: RewardsProfile;
   operatorAddress?: Address;
   signatureChainId?: number;
+  /** Optional private v5 Study operator-signed reward source. Only offers
+   * whose pinned resultSources include study.sourceHash admit Study results. */
+  study?: {
+    sourceHash: Hex;
+    profileHash: Hex;
+    operatorAddress: Address;
+    signatureChainId: number;
+  };
   /** Optional canonical DanceVerdictsV2 categorical reward reader. Only offers
    * whose pinned resultSources include dance.sourceHash admit Dance verdicts. */
   dance?: {
@@ -107,27 +139,35 @@ export function web2SimulatedSongRewardSources(
     ? (rewardAddress(input.operatorAddress!) as Address)
     : null;
   const signatureChainId = input.signatureChainId ?? input.config.chainId;
+  const study = input.study
+    ? {
+        sourceHash: bytes32(input.study.sourceHash),
+        profileHash: bytes32(input.study.profileHash),
+        operatorAddress: rewardAddress(input.study.operatorAddress) as Address,
+        signatureChainId: input.study.signatureChainId,
+      }
+    : undefined;
   const dance = input.dance;
   insist(
-    hasKaraoke || dance !== undefined,
+    hasKaraoke || study !== undefined || dance !== undefined,
     "web2_reward_result_source_required",
     503,
   );
   const karaokeSourceHash = hasKaraoke
     ? bytes32(profile.resultSourceHash)
     : null;
+  const studySourceHash = study ? study.sourceHash : null;
   const danceSourceHash = dance ? bytes32(dance.sourceHash) : null;
-  if (karaokeSourceHash && danceSourceHash) {
-    insist(
-      karaokeSourceHash !== danceSourceHash,
-      "reward_result_source_overlap",
-      503,
-    );
-  }
   const acceptedSources = [
     ...(karaokeSourceHash ? [karaokeSourceHash] : []),
+    ...(studySourceHash ? [studySourceHash] : []),
     ...(danceSourceHash ? [danceSourceHash] : []),
   ];
+  insist(
+    new Set(acceptedSources).size === acceptedSources.length,
+    "reward_result_source_overlap",
+    503,
+  );
   const communityLower = input.config.communityId.toLowerCase();
 
   const pinnedFor = (offer: RewardOfferInput): string[] => {
@@ -219,7 +259,7 @@ export function web2SimulatedSongRewardSources(
           communityId: input.config.communityId,
           postId,
         });
-        if (expectedSongKey !== offer.songKey) continue;
+        if (expectedSongKey.toLowerCase() !== songLower) continue;
 
         let body: KaraokeResultBody;
         try {
@@ -290,6 +330,166 @@ export function web2SimulatedSongRewardSources(
     return resolveRewardQualifiers(input.db, candidates);
   }
 
+  async function qualifyStudy(
+    offer: RewardOfferInput,
+  ): Promise<QualificationEntry[]> {
+    insist(study !== undefined, "reward_result_source_unavailable", 503);
+    const prefix = STUDY_V5_REWARD_RESULT_PREFIX;
+    const upperBound = prefix + "\uffff";
+    const songLower = bytes32(offer.songKey).toLowerCase();
+    const profileHashLower = study.profileHash.toLowerCase();
+    const candidates: QualificationEntry[] = [];
+    let cursorKey: string | null = null;
+
+    type StudyStateRow = { key: string; value: string };
+    for (;;) {
+      const rows: StudyStateRow[] = (
+        await input.db
+          .prepare(
+            `SELECT key, value
+             FROM karaoke_state
+             WHERE key >= ?
+               AND key < ?
+               AND (? IS NULL OR key > ?)
+               AND json_valid(value)
+               AND lower(json_extract(value, '$.result.body.communityId')) = ?
+               AND lower(json_extract(value, '$.result.body.songKey')) = ?
+               AND lower(json_extract(value, '$.result.body.profileHash')) = ?
+               AND json_extract(value, '$.result.body.status') = 'completed'
+               AND json_type(value, '$.result.body.completedAt') IN ('integer', 'real')
+               AND CAST(json_extract(value, '$.result.body.completedAt') AS INTEGER) * 1000 >= ?
+               AND CAST(json_extract(value, '$.result.body.completedAt') AS INTEGER) * 1000 < ?
+             ORDER BY key ASC
+             LIMIT ?`,
+          )
+          .bind(
+            prefix,
+            upperBound,
+            cursorKey,
+            cursorKey,
+            communityLower,
+            songLower,
+            profileHashLower,
+            offer.opensAt,
+            offer.cutoffAt,
+            SCAN_BATCH_SIZE,
+          )
+          .all<StudyStateRow>()
+      ).results;
+      if (rows.length === 0) break;
+      cursorKey = rows[rows.length - 1]!.key;
+
+      for (const row of rows) {
+        let parsed: {
+          postId?: string;
+          lessonId?: string;
+          result?: Signed<StudyPrivateV5ResultBody>;
+        };
+        try {
+          parsed = JSON.parse(row.value);
+        } catch {
+          continue;
+        }
+        if (
+          typeof parsed.postId !== "string" ||
+          !/^0x[0-9a-fA-F]{64}$/.test(parsed.postId) ||
+          typeof parsed.lessonId !== "string" ||
+          !studyId(parsed.lessonId) ||
+          !parsed.result
+        ) {
+          continue;
+        }
+        const postId = bytes32(parsed.postId.toLowerCase()) as Hex;
+        const expectedSongKey = songKeyOf({
+          chainId: input.config.chainId,
+          posts: input.config.postsContract,
+          communityId: input.config.communityId,
+          postId,
+        });
+        if (expectedSongKey.toLowerCase() !== songLower) continue;
+
+        let verified: StudyPrivateV5ResultBody;
+        try {
+          verified = await verify(
+            parsed.result,
+            STUDY_V5_RESULT_SIGNING_KIND,
+            study.operatorAddress,
+            study.signatureChainId,
+          );
+        } catch {
+          continue;
+        }
+        let body: StudyPrivateV5ResultBody;
+        let outcomes: ReturnType<typeof validateStudyPrivateV5ResultBody>["outcomes"];
+        try {
+          ({ body, outcomes } = validateStudyPrivateV5ResultBody(verified));
+        } catch {
+          continue;
+        }
+        if (
+          body.communityId.toLowerCase() !== communityLower ||
+          body.postId.toLowerCase() !== postId.toLowerCase() ||
+          body.songKey.toLowerCase() !== songLower ||
+          body.lessonId !== parsed.lessonId ||
+          body.profileHash.toLowerCase() !== profileHashLower ||
+          row.key !==
+            studyV5RewardResultKey(body.learner, body.postId, body.lessonId)
+        ) {
+          continue;
+        }
+        const completedAt = body.completedAt * 1000;
+        if (
+          !Number.isSafeInteger(completedAt) ||
+          completedAt < offer.opensAt ||
+          completedAt >= offer.cutoffAt
+        ) {
+          continue;
+        }
+        if (!qualifiesStudyV5Outcomes(outcomes)) {
+          continue;
+        }
+        candidates.push({
+          accountId: body.accountId,
+          wallet: rewardAddress(body.learner),
+          completedAt,
+          evidenceHash: hashJson({
+            schema: "pirate.web2-study-qualifier/1",
+            communityId: input.config.communityId,
+            postId,
+            lessonId: body.lessonId,
+            signature: parsed.result.signature,
+          }),
+        });
+        insist(
+          candidates.length <= MAX_QUALIFIER_RESULTS,
+          "reward_entry_limit",
+          409,
+        );
+      }
+      if (rows.length < SCAN_BATCH_SIZE) break;
+    }
+
+    if (candidates.length === 0) return [];
+    const wallets = [...new Set(candidates.map((c) => c.wallet))];
+    const boundAccounts = new Map<string, string>();
+    for (let i = 0; i < wallets.length; i += 90) {
+      const chunk = wallets.slice(i, i + 90);
+      const owners = await input.db
+        .prepare(
+          `SELECT account_id, subject FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject IN (${chunk.map(() => "?").join(",")})`,
+        )
+        .bind(...chunk)
+        .all<{ account_id: string; subject: string }>();
+      for (const owner of owners.results) {
+        boundAccounts.set(owner.subject.toLowerCase(), owner.account_id);
+      }
+    }
+    const matched = candidates.filter(
+      (candidate) => boundAccounts.get(candidate.wallet) === candidate.accountId,
+    );
+    return deduplicateQualifiers(matched);
+  }
+
   const readBlock = async (number: bigint): Promise<Cutoff> => {
     insist(dance !== undefined, "reward_closure_unavailable", 503);
     const b = await dance.reads.client.getBlock({ blockNumber: number });
@@ -319,6 +519,17 @@ export function web2SimulatedSongRewardSources(
             communityId: input.config.communityId,
             operatorAddress,
             signatureChainId,
+          }),
+        });
+      } else if (hash === studySourceHash && study !== undefined) {
+        evidence.push({
+          sourceHash: hash,
+          policyEvidenceHash: hashJson({
+            schema: "pirate.web2-study-reward-policy-evidence/1",
+            communityId: input.config.communityId,
+            profileHash: study.profileHash,
+            operatorAddress: study.operatorAddress,
+            signatureChainId: study.signatureChainId,
           }),
         });
       } else {
@@ -364,8 +575,13 @@ export function web2SimulatedSongRewardSources(
       karaokeSourceHash !== null && pins.includes(karaokeSourceHash)
         ? await qualifyKaraoke(offer)
         : [];
+    const studyEntries =
+      studySourceHash !== null && pins.includes(studySourceHash)
+        ? await qualifyStudy(offer)
+        : [];
     insist(
-      danceEntries.length + karaokeEntries.length <= MAX_QUALIFIER_RESULTS,
+      danceEntries.length + karaokeEntries.length + studyEntries.length <=
+        MAX_QUALIFIER_RESULTS,
       "reward_entry_limit",
       409,
     );
@@ -376,18 +592,18 @@ export function web2SimulatedSongRewardSources(
     );
     return {
       head,
-      entries: [...karaokeEntries, ...danceEntries],
+      entries: [...karaokeEntries, ...studyEntries, ...danceEntries],
       captured: new Set(danceEntries.map(hashJson)),
     };
   };
 
   return {
     mode: "simulated",
-    ...(danceSourceHash !== null
+    ...(studySourceHash !== null || danceSourceHash !== null
       ? {
           resultSources: {
             accepted: acceptedSources,
-            current: karaokeSourceHash ?? danceSourceHash,
+            current: karaokeSourceHash ?? studySourceHash ?? danceSourceHash!,
             defaults: acceptedSources,
           },
         }
@@ -426,7 +642,15 @@ export function web2SimulatedSongRewardSources(
         );
         return deduplicateQualifiers(result.entries);
       }
-      return qualifyKaraoke(offer);
+      const entries: QualificationEntry[] = [];
+      if (karaokeSourceHash !== null && pins.includes(karaokeSourceHash)) {
+        entries.push(...(await qualifyKaraoke(offer)));
+      }
+      if (studySourceHash !== null && pins.includes(studySourceHash)) {
+        entries.push(...(await qualifyStudy(offer)));
+      }
+      insist(entries.length <= MAX_QUALIFIER_RESULTS, "reward_entry_limit", 409);
+      return deduplicateQualifiers(entries);
     },
     ...(dance !== undefined && danceSourceHash !== null
       ? {
