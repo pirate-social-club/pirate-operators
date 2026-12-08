@@ -1,6 +1,6 @@
 // Reproducible Assignment 2 mixed-delegation regtest proof.
 // Proves end to end on local ephemeral infrastructure (zero mainnet/public writes):
-//  1. SharedNameRegistryV4 (pirate-registry a5393f1) verified on Anvil (--code-size-limit 524288).
+//  1. SharedNameRegistryV4 (pirate-registry main 491fc951 / commit 9c6a951c, tree f2ff1ca5) verified on Anvil (--code-size-limit 524288).
 //  2. Eligible free 8+ label.pirate claims delivered via pirate-operators claim service + D1 custody.
 //  3. Signed `.pirate.` zone published to PowerDNS 5.1 (ECDSAP256SHA256 + NSEC3) with DS anchored in hsd regtest.
 //  4. Mixed delegation verified end to end through hsd 8.0.0 DNSSEC-validating recursive resolver:
@@ -43,7 +43,7 @@ import {
 } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Build, sharedRegistryV4Sizes, v4RegistryArtifact } from "../packages/community-names/v4-source.ts";
 import { pirateNameClaimApi, PirateNameClaimService, type PirateClaimView } from "../services/pirate-name-claim-service.ts";
-import { startLocalV4Stack } from "./hns-v4-local-stack.ts";
+import { assertPinnedV4ArtifactFingerprints, startLocalV4Stack } from "./hns-v4-local-stack.ts";
 
 const PDNS_IMAGE = process.env.PIRATE_PDNS_IMAGE ?? "powerdns/pdns-auth-51:latest";
 const HSD_IMAGE = process.env.PIRATE_HSD_REGTEST_IMAGE ?? "pirate-hsd-regtest:hns-import-plan";
@@ -139,6 +139,7 @@ async function main() {
   const hsdName = `pirate-a2-hsd-${runId}`;
   const containers = [pdnsPirateName, pdnsDelegatedName, hsdName];
 
+  assertPinnedV4ArtifactFingerprints();
   const stack = await startLocalV4Stack();
   try {
     const { subnetPrefix } = createIsolatedBridge(netName);
@@ -539,6 +540,9 @@ async function main() {
       timestampUtc: new Date().toISOString(),
       v4Interface: {
         sourceCommit: v4RegistryArtifact.provenance.commit,
+        mergeCommit: v4RegistryArtifact.provenance.mergeCommit,
+        tree: v4RegistryArtifact.provenance.tree,
+        sourceSha256: sharedRegistryV4Build.sourceSha256,
         abiSha256: sharedRegistryV4Build.abiSha256,
         initCodeSha256: sharedRegistryV4Build.initCodeSha256,
         runtimeTemplateSha256: sharedRegistryV4Build.runtimeTemplateSha256,

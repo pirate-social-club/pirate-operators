@@ -1,7 +1,8 @@
 // Independently owned V4 source & safe-block bytecode verifier.
-// Provenance: adapted from pirate-social-club/pirate-registry commit
-// a5393f1c5ae89e0775cd4564e4d7f1340fb282c6 (packages/resolver/src/{evm,shared-v4-source}.ts)
-// pinned against v4-registry-artifact.json; no workspace link back to pirate-registry.
+// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
+// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
+// packages/resolver/src/{evm,shared-v4-source}.ts) pinned against v4-registry-artifact.json;
+// no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
@@ -26,7 +27,7 @@ import { requireNonzeroAddress, requireNonzeroBytes32, requireV4, V4RegistryErro
 
 export interface OwnedV4Artifact {
   schema: "pirate.shared-registry-v4-owned-artifact/1";
-  provenance: { repository: string; commit: string; note: string };
+  provenance: { repository: string; commit: string; mergeCommit?: string; tree?: string; note: string };
   protocolVersion: 4;
   build: {
     sourceSha256: string;

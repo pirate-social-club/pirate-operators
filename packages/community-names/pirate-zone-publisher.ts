@@ -41,7 +41,7 @@ export interface StaticZonePolicy {
   /** Optional explicit V4 namespaceId binding; defaults to sharedNamespaceIdFor(zone). */
   expectedNamespaceId?: Hex;
   nameservers: string[];
-  glue: Array<{ name: string; type: "A" | "AAAA"; address: string }>;
+  glue: Array<{ name: string; type: "A" | "AAAA"; address: string; ttl?: number }>;
   extraStaticRrsets?: ZoneRrset[];
   delegations: DelegatedSubzoneSpec[];
   /** Delegations explicitly scheduled for retirement; any other existing subzone delegation
@@ -76,6 +76,9 @@ export interface PublishZoneOptions {
    * "authoritative-full-zone" requires coverage === "complete" and still protects unlisted
    * subzone delegations unless explicitly named in policy.retireDelegations. */
   deletionPolicy?: "managed-only" | "authoritative-full-zone";
+  /** When true, refuse to auto-create a missing zone (protects pre-existing signed live zones
+   * such as ns1.pirate/ns2.pirate from accidentally minting new DNSSEC keys on a 404). */
+  requireExistingZone?: boolean;
 }
 
 export interface PowerDnsConfig {
@@ -166,7 +169,7 @@ export function buildSignedZonePlan(
   for (const glue of policy.glue) {
     const owner = normalizeFqdn(glue.name);
     protectedOwners.add(owner);
-    addRrset({ name: owner, type: glue.type, ttl: 300, records: [glue.address] });
+    addRrset({ name: owner, type: glue.type, ttl: glue.ttl ?? 300, records: [glue.address] });
   }
   for (const extra of policy.extraStaticRrsets ?? []) {
     protectedOwners.add(normalizeFqdn(extra.name));
@@ -488,6 +491,9 @@ export async function publishSignedZone(
   const plan = buildSignedZonePlan(policy, snapshot.records, preservedUnlistedDelegations);
 
   if (existing.status === 404 || !existing.data) {
+    if (options.requireExistingZone) {
+      throw new Error(`existing_zone_required: refusing to auto-create missing signed zone ${plan.zone}`);
+    }
     await pdns.createSignedZone(plan, policy.nameservers, policy.nsec3Param ?? "1 0 0 -");
     const created = await pdns.getZone(plan.zone);
     if (!created.data) throw new Error(`created zone ${plan.zone} could not be read back`);
