@@ -41,14 +41,19 @@ jobs:
           forge build
       - name: Build Wizard assets for integration tests
         run: npm run build --prefix apps/community-wizard
+      - name: Resolve media test tool cache key
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Cache media test tool apt packages
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
       - name: Install media test tools
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version
-          ffprobe -version
+        timeout-minutes: 6
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
       - name: Install pinned Caddy for real HTTPS ingress tests
         run: |
           set -euo pipefail
@@ -124,14 +129,19 @@ jobs:
           forge build
       - name: Validate Worker packaging
         run: npm run build
+      - name: Resolve media test tool cache key
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Cache media test tool apt packages
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
       - name: Install media test tools
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version
-          ffprobe -version
+        timeout-minutes: 6
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
       - name: Type, Solidity and repeatable acceptance without external networking
         run: |
           mkdir -p .local

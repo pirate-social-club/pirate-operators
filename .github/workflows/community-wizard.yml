@@ -38,7 +38,31 @@ jobs:
       - name: Build actual contracts for the Web2 browser journey
         working-directory: .
         run: forge build
-      - run: npx playwright install --with-deps chromium
+      - name: Resolve Playwright dependency cache keys
+        id: pw-cache-keys
+        working-directory: .
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/community-wizard
+      - name: Cache Playwright system apt packages
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
+          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
+      - name: Install Playwright system dependencies
+        working-directory: .
+        timeout-minutes: 5
+        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
+      - name: Install Playwright Chromium
+        working-directory: .
+        timeout-minutes: 5
+        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/community-wizard
       - run: npm run check
       - run: npm run build-storybook
       - run: npm run test:browser

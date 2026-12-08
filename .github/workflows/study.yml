@@ -27,9 +27,28 @@ jobs:
       - name: Build the Study screen
         working-directory: apps/web
         run: node_modules/.bin/vite build --config vite.study.config.ts
+      - name: Resolve Playwright dependency cache keys
+        id: pw-cache-keys
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
+      - name: Cache Playwright system apt packages
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
+          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        timeout-minutes: 3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
+      - name: Install Playwright system dependencies
+        timeout-minutes: 5
+        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Install matching Chromium
-        working-directory: apps/web
-        run: npx playwright install --with-deps chromium
+        timeout-minutes: 5
+        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
       - name: Run Study browser scenarios with external networking unavailable
         working-directory: apps/web
         run: |
