@@ -1388,8 +1388,8 @@ test(
 
     // Case B: Switch to song with allowsDerivatives: true, upload 6s clip on phone camera surface, post & render via FFmpeg.
     // Re-enter the composer fresh to pick the next song.
+    await page.goto("about:blank");
     await page.goto(`${origin}/#/`);
-    await page.reload();
     await page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });

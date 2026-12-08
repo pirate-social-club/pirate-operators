@@ -1350,8 +1350,8 @@ test(
       "an old allowsDerivatives:false song must not be ineligible for video posts",
     );
     // Re-enter the composer fresh to pick the next song.
+    await m1Page.goto("about:blank");
     await m1Page.goto(`${origin}/#/`);
-    await m1Page.reload();
     await m1Page
       .getByRole("heading", { name: "Local Dance Web2" })
       .waitFor({ state: "visible" });
