@@ -1006,7 +1006,7 @@ test("showPubliclyIfPassed=false still allows authorized operator private playba
   const unrelated = await f.signIn(f.member1);
   const participant = await f.signIn(f.member2);
 
-  // 1. Participant toggles Show publicly if it passes OFF (false):
+  // 1. Participant toggles Post if it passes OFF (false):
   // authorized non-self operator STILL gets blind queue/detail and 200 private playback.
   const privateOffTake = await recordAndSealTake(f, participant, "public-off");
   const subPrivateOff = await f.apiCall("/api/dance/reviews", {
