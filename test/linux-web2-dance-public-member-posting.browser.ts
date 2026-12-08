@@ -2,8 +2,9 @@
 // public-video ruling. Every song is danceable and available for member videos,
 // including an already-published song whose signed terms say
 // allowsDerivatives:false. The installed community carries no release-baked
-// per-member posting grant; the dancer's opt-in, the owner's Pass verdict and
-// ordinary membership and publication checks decide everything.
+// per-member posting grant; the dancer's opt-in, the owner's Pass verdict, a
+// signed-in account (no join gate) and ordinary publication checks decide
+// everything.
 //
 //  - Old song (allowsDerivatives:false) + opt-in + Pass: reference selection,
 //    capture and public member publication all succeed; the signed-out feed
@@ -455,7 +456,7 @@ test(
       );
       assert.ok(catalogue.choices.some((c) => c.songKey === community.songKey));
 
-      // Normal entry: ordinary members are admitted, with no grant, by membership.
+      // Normal entry: any signed-in account is admitted with no grant and no join gate.
       const ordinary = { allowed: true, reason: "active_member" };
       assert.deepEqual(await capabilityFor(community, community.member), ordinary);
       assert.deepEqual(await capabilityFor(community, secondMember), ordinary);
@@ -589,7 +590,7 @@ test(
       );
       assert.deepEqual(await mediaFeedIds(community), [releasedId]);
 
-      // A second ordinary member also publishes with no grant of any kind.
+      // A second signed-in account also publishes with no grant of any kind.
       const secondOn = await submitAndPassTakeViaApi({
         community,
         actor: secondMember,

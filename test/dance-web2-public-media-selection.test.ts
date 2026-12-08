@@ -31,7 +31,7 @@ import {
   BoundMediaProcessor,
   communityMediaRender,
 } from "../packages/community-media/processor-transport.ts";
-import { sha256 } from "../packages/community-media/validation.ts";
+import { MediaError, sha256 } from "../packages/community-media/validation.ts";
 import {
   communityFetch,
   communityQueue,
@@ -43,7 +43,10 @@ import {
   selectedCommunityMediaPosting,
   verifyCommunityMediaPostingDecision,
 } from "../services/community-media-posting.ts";
-import { CommunityPrivateDance } from "../services/community-private-dance.ts";
+import {
+  CommunityPrivateDance,
+  createPrivatePracticeDance,
+} from "../services/community-private-dance.ts";
 import { DANCE_HOST_INPUTS_SCHEMA_PROPOSAL } from "../services/dance-account-facts-store.ts";
 import {
   DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL,
@@ -1219,7 +1222,7 @@ test(
       };
     };
 
-    // Ordinary installed membership advertises public video with no grant.
+    // The installed runtime advertises public video with no grant.
     const caps = await fetchCaps(undefined);
     assert.equal(caps.publicVideo, true);
 
@@ -1230,6 +1233,62 @@ test(
       (await fetchCaps(JSON.stringify({ decision: {}, signature: "0x" })))
         .publicVideo,
       true,
+    );
+
+    // The signed-in account is the only gate. The ordinary port admits any
+    // account with a MOSS 6343 binding, whatever the song's terms, and the
+    // service refuses an account without one before consulting any port.
+    const post = (path: string, body: unknown, more: Record<string, string> = {}) =>
+      communityFetch(
+        new Request(`${c.app.origin}${path}`, {
+          method: "POST",
+          headers: {
+            origin: c.app.origin,
+            "content-type": "application/json",
+            ...more,
+          },
+          body: JSON.stringify(body),
+        }),
+        makeEnv(),
+        installedPorts,
+      );
+    await signIn(post, learner);
+    const bound = await runtime.db
+      .prepare("SELECT account_id FROM credential_bindings WHERE subject=?")
+      .bind(learner.address.toLowerCase())
+      .first<{ account_id: string }>();
+    assert.ok(bound);
+    const privateRuntime = createPrivatePracticeDance({
+      db: runtime.db,
+      bucket: runtime.media,
+      config: c,
+      reads: installedPorts.publicReads!,
+      policy: dancePolicy,
+      renderer: { fetch: async () => new Response("unused", { status: 500 }) },
+      enqueue: async () => {},
+    });
+    const oldTermsSong: PublishedMediaSong = {
+      communityId: c.communityId,
+      songKey: hex(201),
+      songRevision: 1,
+      audioSha256: "a".repeat(64),
+      durationSamples: 30 * 48_000,
+      title: "Old terms song",
+      allowsDerivatives: false,
+    };
+    assert.deepEqual(
+      await privateRuntime.media.capability({ accountId: bound.account_id }, oldTermsSong),
+      { allowed: true, reason: "active_member" },
+    );
+    await assert.rejects(
+      privateRuntime.media.capability(
+        { accountId: "account_without_moss_binding" },
+        oldTermsSong,
+      ),
+      (error: unknown) =>
+        error instanceof MediaError &&
+        error.code === "media_account_inactive" &&
+        error.status === 403,
     );
   },
 );

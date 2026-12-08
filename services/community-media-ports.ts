@@ -22,9 +22,9 @@ export interface CommunityMediaPorts {
   song(key: string, revision: number): Promise<PublishedMediaSong>;
   /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
   songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
-  /** Ordinary public-video authority for an active member. There is no
-   * per-member grant and no song-level veto: every song is available for member
-   * videos. Opt-in and Pass gate Dance release. */
+  /** Ordinary public-video authority for a signed-in community account (no join
+   * gate). There is no per-member grant and no song-level veto: every song is
+   * available for member videos. Opt-in and Pass gate Dance release. */
   publicPosting(
     actor: MediaActor,
     song: PublishedMediaSong,

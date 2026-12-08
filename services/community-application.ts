@@ -1726,9 +1726,10 @@ async function communityFetchBusiness(
               503,
             );
           }
-          // The installed private-v2 runtime admits ordinary members with no
-          // release-baked per-member grant, whatever the song's remix terms; other runtimes advertise
-          // public video only when their explicit posting port is composed.
+          // The installed private-v2 runtime admits every signed-in account (no
+          // join gate) with no release-baked per-member grant, whatever the
+          // song's remix terms; other runtimes advertise public video only when
+          // their explicit posting port is composed.
           publicVideo = runtime.hasPublicPosting;
           const candidate = await runtime.danceCapability();
           if (candidate) danceCapability = candidate;
