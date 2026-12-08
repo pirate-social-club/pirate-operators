@@ -233,8 +233,10 @@ function CommunityHostView(
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
           // Every song can be used in members' videos and dances; there is
-          // no setting to choose.
-          allowsDerivatives: true,
+          // no setting to choose. A draft saved before this change keeps its
+          // saved terms, because the controller refuses to resume a saved
+          // release whose body would change.
+          allowsDerivatives: r.record()?.body.terms?.allowsDerivatives ?? true,
         });
         return lease.active();
       } catch {
