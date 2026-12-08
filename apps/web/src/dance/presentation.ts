@@ -61,6 +61,11 @@ export function danceError(e: unknown) {
     return "The original command was recovered. Check its current result before continuing.";
   if (/account_changed|forbidden|unavailable|revoked/.test(code))
     return "This recording is unavailable with your current access.";
+  if (
+    code === "dance_chain_time_pending" ||
+    code === "dance_verdict_finality_pending"
+  )
+    return "Waiting for chain confirmation. Retry the same decision in a moment.";
   if (/admission_held/.test(code))
     return "Community Dance admission is still pending.";
   return "Couldn’t check your recording";

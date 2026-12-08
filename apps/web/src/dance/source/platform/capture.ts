@@ -190,25 +190,57 @@ export interface OriginalVideoCaptureInput {
   }) => void;
 }
 
+async function resolveVideoAcceleration(
+  width: number,
+  height: number,
+  profile: string,
+): Promise<"prefer-hardware" | "no-preference" | null> {
+  for (const hardwareAcceleration of [
+    "prefer-hardware",
+    "no-preference",
+  ] as const) {
+    if (
+      await canEncodeVideo("avc", {
+        width,
+        height,
+        quality: videoQuality,
+        fullCodecString: profile,
+        hardwareAcceleration,
+        latencyMode: "realtime",
+      })
+    ) {
+      return hardwareAcceleration;
+    }
+  }
+  return null;
+}
+
+async function resolveAudioCodec(
+  numberOfChannels: number,
+  sampleRate: number,
+): Promise<"aac" | "opus" | null> {
+  for (const codec of ["aac", "opus"] as const) {
+    if (
+      await canEncodeAudio(codec, {
+        numberOfChannels,
+        sampleRate,
+        quality: audioQuality,
+      })
+    ) {
+      return codec;
+    }
+  }
+  return null;
+}
+
 async function assertRecordingCapability(): Promise<void> {
   if (
     !globalThis.isSecureContext ||
     !navigator.mediaDevices?.getUserMedia ||
     !("VideoEncoder" in globalThis) ||
     !("AudioEncoder" in globalThis) ||
-    !(await canEncodeVideo("avc", {
-      width: 720,
-      height: 1280,
-      quality: videoQuality,
-      fullCodecString: "avc1.42e01f",
-      hardwareAcceleration: "prefer-hardware",
-      latencyMode: "realtime",
-    })) ||
-    !(await canEncodeAudio("aac", {
-      numberOfChannels: 1,
-      sampleRate: 48_000,
-      quality: audioQuality,
-    }))
+    !(await resolveVideoAcceleration(720, 1280, "avc1.42e01f")) ||
+    !(await resolveAudioCodec(1, 48_000))
   ) {
     throw new VideoCaptureError(
       "capability_unavailable",
@@ -463,22 +495,17 @@ export async function startOriginalVideoCapture(
         : pixels <= 720 * 1280
           ? "avc1.42e01f"
           : "avc1.42e028";
-    if (
-      pixels > 1080 * 1920 ||
-      !(await canEncodeVideo("avc", {
-        width,
-        height,
-        quality: videoQuality,
-        fullCodecString: profile,
-        hardwareAcceleration: "prefer-hardware",
-        latencyMode: "realtime",
-      })) ||
-      !(await canEncodeAudio("aac", {
-        numberOfChannels: sound.channelCount ?? 1,
-        sampleRate: sound.sampleRate ?? 48_000,
-        quality: audioQuality,
-      }))
-    ) {
+    const hardwareAcceleration =
+      pixels <= 1080 * 1920
+        ? await resolveVideoAcceleration(width, height, profile)
+        : null;
+    const audioCodec = hardwareAcceleration
+      ? await resolveAudioCodec(
+          sound.channelCount ?? 1,
+          sound.sampleRate ?? 48_000,
+        )
+      : null;
+    if (!hardwareAcceleration || !audioCodec) {
       throw new VideoCaptureError(
         "capability_unavailable",
         "This browser can’t record with this phone’s camera and microphone.",
@@ -489,11 +516,11 @@ export async function startOriginalVideoCapture(
       quality: videoQuality,
       fullCodecString: profile,
       keyFrameInterval: 1,
-      hardwareAcceleration: "prefer-hardware",
+      hardwareAcceleration,
       latencyMode: "realtime",
     };
     const audioConfig: AudioEncodingConfig = {
-      codec: "aac",
+      codec: audioCodec,
       quality: audioQuality,
     };
     if (input.onSourceSample || input.videoFirst) {
