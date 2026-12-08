@@ -1274,6 +1274,24 @@ async function communityFetchBusiness(
                 },
               }
           : rewardVeryProvider(fetch));
+      const readChainCutoffTimestamp = () =>
+        confirmedRewardTimestamp(
+          {
+            chainId: () => publicReads.client.getChainId(),
+            safeTimestampSeconds: async () =>
+              (
+                await publicReads.client.getBlock({
+                  blockTag: "safe",
+                })
+              ).timestamp,
+          },
+          profile.chainId,
+        );
+      const needsWeb2DanceClosureClock =
+        web2 &&
+        profile.mode === "simulated" &&
+        ports.rewards?.confirmedCutoffTimestamp === undefined &&
+        Boolean(web2DanceRewardReader || sources?.closure);
       const result = await rewardsCommunityApi(
         request,
         {
@@ -1285,23 +1303,23 @@ async function communityFetchBusiness(
           now: ports.now,
           confirmedCutoffTimestamp:
             ports.rewards?.confirmedCutoffTimestamp ??
-            (web2 && profile.mode === "simulated" && !web2DanceRewardReader
+            (web2 && profile.mode === "simulated"
               ? () => Promise.resolve((ports.now ?? Date.now)())
               : ports.rewards
                 ? undefined
-                : () =>
-                    confirmedRewardTimestamp(
-                      {
-                        chainId: () => publicReads.client.getChainId(),
-                        safeTimestampSeconds: async () =>
-                          (
-                            await publicReads.client.getBlock({
-                              blockTag: "safe",
-                            })
-                          ).timestamp,
-                      },
-                      profile.chainId,
-                    )),
+                : readChainCutoffTimestamp),
+          ...(needsWeb2DanceClosureClock
+            ? {
+                closureConfirmedCutoffTimestamp:
+                  ports.rewards?.closureConfirmedCutoffTimestamp ??
+                  readChainCutoffTimestamp,
+              }
+            : ports.rewards?.closureConfirmedCutoffTimestamp
+              ? {
+                  closureConfirmedCutoffTimestamp:
+                    ports.rewards.closureConfirmedCutoffTimestamp,
+                }
+              : {}),
           songs:
             ports.rewards?.songs ??
             (async () =>

@@ -24,6 +24,7 @@ import {
   type PaymentRow,
 } from "../packages/rewards/store.ts";
 import { RewardOffers, offerView } from "../packages/rewards/offers.ts";
+import { requiresRewardClosure } from "../packages/rewards/closure.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
@@ -48,6 +49,10 @@ export interface RewardsApiPorts {
   songs?: () => Promise<{ songKey: string; title: string; postId?: string }[]>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
   confirmedCutoffTimestamp?: () => Promise<number>;
+  /** Optional safe-confirmed chain timestamp in Unix milliseconds for offers
+   * whose stored purchase requires on-chain closure evidence (such as Dance-
+   * pinned offers on a simulated Web2 installation). */
+  closureConfirmedCutoffTimestamp?: () => Promise<number>;
 }
 /** Uses the pilot's host-only account cookie. No central persona or Privy authentication is accepted. */
 export async function rewardsCommunityApi(
@@ -278,28 +283,80 @@ export async function rewardsCommunityApi(
               : "accepted"
         ] += amount;
       }
-      let confirmedTimestamp: number | null = null;
-      if (
-        ports.confirmedCutoffTimestamp &&
-        offers.results.some(
-          (offer) => offer.state === "open" && offer.cutoff_at <= checkedAt,
-        )
-      ) {
-        try {
-          const timestamp = await ports.confirmedCutoffTimestamp();
-          if (Number.isSafeInteger(timestamp) && timestamp >= 0)
-            confirmedTimestamp = timestamp;
-        } catch {
-          // Keep balances and liabilities available when confirmation cannot be read.
+      const viewedOffers = offers.results.map(offerView);
+      const closureOfferIds = new Set<string>();
+      for (const row of offers.results) {
+        if (row.state === "open" && requiresRewardClosure(row)) {
+          closureOfferIds.add(row.offer_id);
         }
       }
+      const hasClosureClock = Boolean(ports.closureConfirmedCutoffTimestamp);
+      const readClock = async (
+        reader: (() => Promise<number>) | undefined,
+      ): Promise<number | null> => {
+        if (!reader) return null;
+        try {
+          const timestamp = await reader();
+          return Number.isSafeInteger(timestamp) && timestamp >= 0
+            ? timestamp
+            : null;
+        } catch {
+          // Keep balances and liabilities available when confirmation cannot be read.
+          return null;
+        }
+      };
+      const needsDefaultClock = offers.results.some(
+        (offer) =>
+          offer.state === "open" &&
+          offer.cutoff_at <= checkedAt &&
+          (!hasClosureClock || !closureOfferIds.has(offer.offer_id)),
+      );
+      const needsClosureClock =
+        hasClosureClock &&
+        offers.results.some(
+          (offer) =>
+            offer.state === "open" &&
+            offer.cutoff_at <= checkedAt &&
+            closureOfferIds.has(offer.offer_id),
+        );
+      const [defaultConfirmedTimestamp, closureConfirmedTimestamp] =
+        await Promise.all([
+          needsDefaultClock
+            ? readClock(ports.confirmedCutoffTimestamp)
+            : Promise.resolve(null),
+          needsClosureClock
+            ? readClock(ports.closureConfirmedCutoffTimestamp)
+            : Promise.resolve(null),
+        ]);
+      const closeReadiness = hasClosureClock
+        ? {
+            schema: "pirate.reward-close-readiness/1" as const,
+            checkedAt,
+            offers: {
+              ...rewardCloseReadiness(
+                viewedOffers.filter(
+                  (offer) => !closureOfferIds.has(offer.offerId),
+                ),
+                checkedAt,
+                defaultConfirmedTimestamp,
+              ).offers,
+              ...rewardCloseReadiness(
+                viewedOffers.filter((offer) =>
+                  closureOfferIds.has(offer.offerId),
+                ),
+                checkedAt,
+                closureConfirmedTimestamp,
+              ).offers,
+            },
+          }
+        : rewardCloseReadiness(
+            viewedOffers,
+            checkedAt,
+            defaultConfirmedTimestamp,
+          );
       return reply({
-        closeReadiness: rewardCloseReadiness(
-          offers.results.map(offerView),
-          checkedAt,
-          confirmedTimestamp,
-        ),
-        offers: offers.results.map(offerView),
+        closeReadiness,
+        offers: viewedOffers,
         // What a new offer accepts when the operator names no sources.
         resultSources: ports.sources?.resultSources ?? null,
         payments: await Promise.all(

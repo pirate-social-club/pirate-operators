@@ -4,14 +4,31 @@ import { execFile } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
-import { createPublicClient, http, type Address, type Hex } from "viem";
+import {
+  createPublicClient,
+  encodeAbiParameters,
+  encodeEventTopics,
+  http,
+  keccak256,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { CommunityError, canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { validatePost } from "../packages/community/post-manifest.ts";
 import { hashPrivateDanceCaptureV2, type PrivateCaptureSnapshotV2 } from "../packages/dance/capture-v2.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
 import {
   danceOfferId,
 } from "../packages/dance-chain/v2/wire.ts";
+import {
+  createDancePrivateCatalogue,
+  type DancePrivatePolicyV2,
+} from "../services/dance-private-catalogue.ts";
+import type { DanceSelectedSong } from "../services/dance-selected-catalogue.ts";
 import {
   createLocalDancePublicationSourceV2,
   createLocalSimulatedVerdictPublisher,
@@ -19,11 +36,18 @@ import {
 } from "../services/dance-private-verdict-publisher.ts";
 import { rewardDanceV2Reader } from "../services/reward-dance-v2-reader.ts";
 import { web2SimulatedSongRewardSources } from "../services/web2-song-rewards.ts";
+import {
+  closeAvailability,
+  type RewardCloseReadinessV1,
+} from "../packages/rewards/close-readiness.ts";
 import { REWARD_CLAIM_EXPIRY_MS } from "../packages/rewards/validation.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
   directoryV3Build,
@@ -1269,6 +1293,39 @@ test(
         .first<{ input_hash: string }>();
       const sharedOfferInputHash = sharedOfferRow!.input_hash;
 
+      // 2b. Seed a legacy pre-Dance simulated offer (no resultSources, no closureVersion)
+      // to verify legacy simulated offers retain wall-clock readiness when Dance is enabled.
+      const legacyOfferInput = {
+        offerId: "offer_legacy_karaoke_03",
+        drawingId: "103",
+        songKey,
+        cutoffAt,
+        purchaseHash: hashJson({ purchase: "legacy-103" }),
+        ticketIds: ["103"],
+        opensAt,
+      };
+      await db
+        .prepare(
+          `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,opens_at,cutoff_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+           VALUES(?,?,?,?,?,?,?,?,?,?,'open')`,
+        )
+        .bind(
+          rewardProfileConfig.programId,
+          legacyOfferInput.offerId,
+          legacyOfferInput.drawingId,
+          songKey,
+          opensAt,
+          cutoffAt,
+          legacyOfferInput.purchaseHash,
+          JSON.stringify(legacyOfferInput.ticketIds),
+          hashJson(legacyOfferInput),
+          JSON.stringify({
+            mode: "simulated",
+            receiptHash: hashJson({ receipt: "legacy-103" }),
+          }),
+        )
+        .run();
+
       // Helper to persist retained D1 Dance capture/consent/review and commit a canonical V2 verdict.
       async function recordAndPublishDance(
         user: typeof userDancerOnly,
@@ -1452,11 +1509,140 @@ test(
           .run();
       }
 
-      // Advance past cutoff and seal canonical Dance chain past cutoffAt.
+      // Advance past wall-clock cutoff BEFORE sealing canonical Dance chain:
+      // - Dance+Karaoke offer must report awaiting_confirmation (UI Close disabled) until safe block reaches cutoffAt.
+      // - Karaoke-only offer must report ready immediately on wall time (UI Close enabled) and close cleanly.
       now = cutoffAt + 10_000;
-      simPublisher.sealCutoff(cutoffAt);
+      const readinessBeforeSealRes = await authed(
+        operator,
+        "/api/operator/rewards",
+      );
+      assert.equal(readinessBeforeSealRes.status, 200);
+      const readinessBeforeSeal = (await readinessBeforeSealRes.json()) as {
+        offers: Array<{ offerId: string; cutoffAt: number; state: string }>;
+        closeReadiness: RewardCloseReadinessV1;
+      };
+      assert.equal(
+        readinessBeforeSeal.closeReadiness.offers.offer_dance_and_karaoke_01
+          ?.state,
+        "awaiting_confirmation",
+      );
+      assert.equal(
+        readinessBeforeSeal.closeReadiness.offers.offer_karaoke_only_02?.state,
+        "ready",
+      );
+      assert.equal(
+        readinessBeforeSeal.closeReadiness.offers.offer_legacy_karaoke_03
+          ?.state,
+        "ready",
+      );
+      const sharedViewBefore = readinessBeforeSeal.offers.find(
+        (o) => o.offerId === "offer_dance_and_karaoke_01",
+      )!;
+      const karOnlyViewBefore = readinessBeforeSeal.offers.find(
+        (o) => o.offerId === "offer_karaoke_only_02",
+      )!;
+      const legacyViewBefore = readinessBeforeSeal.offers.find(
+        (o) => o.offerId === "offer_legacy_karaoke_03",
+      )!;
+      assert.equal(
+        closeAvailability(
+          sharedViewBefore,
+          readinessBeforeSeal.closeReadiness,
+          now,
+        ).ready,
+        false,
+      );
+      assert.equal(
+        closeAvailability(
+          karOnlyViewBefore,
+          readinessBeforeSeal.closeReadiness,
+          now,
+        ).ready,
+        true,
+      );
+      assert.equal(
+        closeAvailability(
+          legacyViewBefore,
+          readinessBeforeSeal.closeReadiness,
+          now,
+        ).ready,
+        true,
+      );
 
-      // 3. Close & settle shared Karaoke+Dance offer -> exactly 3 equal shares (3,000,000 each)!
+      // 3. Verify actual close matches readiness BEFORE canonical chain cutoff is sealed:
+      // - Dance+Karaoke offer fails closed with 409 reward_cutoff_not_confirmed.
+      // - Karaoke-only and legacy offers close cleanly on wall time (ONLY userBoth and userSingerOnly qualify!).
+      const closeSharedBeforeSeal = await authed(
+        operator,
+        "/api/operator/rewards/offers/offer_dance_and_karaoke_01/close",
+        "POST",
+        {},
+      );
+      assert.equal(closeSharedBeforeSeal.status, 409);
+      assert.match(
+        await closeSharedBeforeSeal.text(),
+        /reward_cutoff_not_confirmed/,
+      );
+      const closeKarOnly = await authed(
+        operator,
+        "/api/operator/rewards/offers/offer_karaoke_only_02/close",
+        "POST",
+        {},
+      );
+      assert.equal(closeKarOnly.status, 200);
+      const closedKarOnly = (await closeKarOnly.json()) as {
+        state: string;
+        entries: { accountId: string }[];
+      };
+      assert.deepEqual(
+        closedKarOnly.entries.map((e) => e.accountId).sort(),
+        [userBoth.accountId, userSingerOnly.accountId].sort(),
+      );
+      const closeLegacy = await authed(
+        operator,
+        "/api/operator/rewards/offers/offer_legacy_karaoke_03/close",
+        "POST",
+        {},
+      );
+      assert.equal(closeLegacy.status, 200);
+      const closedLegacy = (await closeLegacy.json()) as {
+        state: string;
+        entries: { accountId: string }[];
+      };
+      assert.deepEqual(
+        closedLegacy.entries.map((e) => e.accountId).sort(),
+        [userBoth.accountId, userSingerOnly.accountId].sort(),
+      );
+
+      // Seal canonical Dance chain past cutoffAt and verify shared Dance+Karaoke offer is now ready.
+      simPublisher.sealCutoff(cutoffAt);
+      const readinessAfterSealRes = await authed(
+        operator,
+        "/api/operator/rewards",
+      );
+      assert.equal(readinessAfterSealRes.status, 200);
+      const readinessAfterSeal = (await readinessAfterSealRes.json()) as {
+        offers: Array<{ offerId: string; cutoffAt: number; state: string }>;
+        closeReadiness: RewardCloseReadinessV1;
+      };
+      assert.equal(
+        readinessAfterSeal.closeReadiness.offers.offer_dance_and_karaoke_01
+          ?.state,
+        "ready",
+      );
+      assert.equal(
+        closeAvailability(
+          readinessAfterSeal.offers.find(
+            (o) => o.offerId === "offer_dance_and_karaoke_01",
+          )!,
+          readinessAfterSeal.closeReadiness,
+          now,
+        ).ready,
+        true,
+      );
+
+      // 4. Close & settle shared Karaoke+Dance offer -> exactly 3 equal shares (3,000,000 each)!
       const closeShared = await authed(
         operator,
         "/api/operator/rewards/offers/offer_dance_and_karaoke_01/close",
@@ -1487,23 +1673,6 @@ test(
         {},
       );
       assert.equal(settleShared.status, 200);
-
-      // 4. Close Karaoke-only offer -> ONLY userBoth and userSingerOnly qualify (userDancerOnly excluded!).
-      const closeKarOnly = await authed(
-        operator,
-        "/api/operator/rewards/offers/offer_karaoke_only_02/close",
-        "POST",
-        {},
-      );
-      assert.equal(closeKarOnly.status, 200);
-      const closedKarOnly = (await closeKarOnly.json()) as {
-        state: string;
-        entries: { accountId: string }[];
-      };
-      assert.deepEqual(
-        closedKarOnly.entries.map((e) => e.accountId).sort(),
-        [userBoth.accountId, userSingerOnly.accountId].sort(),
-      );
 
       // 5. Actual Wallet & Credits readback for Dance-only member (ZERO Karaoke takes!):
       const dancerWallet = (await (
@@ -1551,6 +1720,562 @@ test(
         await authed(userFailedDancer, "/api/rewards/credits")
       ).json()) as { items: RewardCredit[] };
       assert.equal(failedCredits.items.length, 0);
+    } finally {
+      await dispose();
+    }
+  },
+);
+
+test(
+  "private Dance catalogue filters settled, closed, past-cutoff, and future offers before LIMIT while preserving ordinary Dance re-entry and fail-closed guards",
+  { timeout: 60_000 },
+  async () => {
+    const { db, dispose } = await createFreshWeb2Db();
+    try {
+      const extraMigs = await splitSql("apps/community-wizard/infra/migrations", [
+        "0022_dance_private_practice.sql",
+        "0023_dance_private_verdict_release.sql",
+      ]);
+      for (const m of extraMigs) {
+        for (const stmt of m.statements) {
+          await db.prepare(stmt).run();
+        }
+      }
+
+      const origin = "https://dance-catalogue-offers.web2-offline.example";
+      const communityKey = ("0x" + "51".repeat(32)) as Hex;
+      const communityId = directoryInstanceId(6343, communityKey);
+      const installationId = ("0x" + "52".repeat(32)) as Hex;
+      const directory = ("0x" + "61".repeat(20)) as Address;
+      const postsContract = ("0x" + "62".repeat(20)) as Address;
+      const controllerAccount = privateKeyToAccount(generatePrivateKey());
+      const controller = controllerAccount.address.toLowerCase() as Address;
+      const memberAccount = privateKeyToAccount(generatePrivateKey());
+      const memberWallet = memberAccount.address.toLowerCase() as Address;
+      const publisher = ("0x" + "64".repeat(20)) as Address;
+      const moderationSigner = ("0x" + "65".repeat(20)) as Address;
+      const studyContract = ("0x" + "66".repeat(20)) as Address;
+      const code = "0x6000" as Hex;
+      const postsRuntimeHash = keccak256(code);
+      const programId = ("0x" + "71".repeat(32)) as Hex;
+
+      const config: CommunityConfig = {
+        schema: "pirate.community-config/1",
+        chainId: 6343,
+        directory,
+        communityId,
+        registry: ("0x" + "67".repeat(20)) as Address,
+        tld: "example",
+        configurationRevision: 1,
+        postsContract,
+        controller,
+        publisher,
+        operatorPayments: "0x0000000000000000000000000000000000000000",
+        learningRecords: studyContract,
+        app: {
+          origin,
+          label: "Dance Catalogue Offer Filtering",
+          tokenGeneration: "0",
+          httpsAlias: null,
+          hnsIngress: "none",
+        },
+        feed: { endpoint: `${origin}/api/feed`, signingKeyId: "fixture" },
+        policies: {
+          admission: {
+            version: UNREGISTERED_OWNER_POLICY_VERSION,
+            sha256: UNREGISTERED_OWNER_POLICY_HASH,
+          },
+          moderationSigner,
+        },
+        publisherRevocations: [],
+      };
+
+      const rulesDoc = "dance-catalogue-rules";
+      const termsDoc = "dance-catalogue-terms";
+      const rubricDoc = "dance-catalogue-rubric";
+      const mediaPolicyDoc = canonical(DANCE_PRIVATE_MEDIA_POLICY);
+      const publicityPolicyHash = hashText("dance-catalogue-publicity");
+      const v2Bundle = createLocalDancePublicationSourceV2({
+        communityId,
+        directory,
+        posts: postsContract,
+        rulesSha256: hashText(rulesDoc),
+        termsSha256: hashText(termsDoc),
+        rubricSha256: hashText(rubricDoc),
+        mediaPolicySha256: hashText(mediaPolicyDoc),
+        publicityPolicyHash,
+        deploymentBlock: 10n,
+      });
+
+      const policy: DancePrivatePolicyV2 = {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 1,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText(termsDoc),
+          publicityPolicyHash,
+          text: termsDoc,
+          admission: "admitted",
+        },
+        rulesDocument: rulesDoc,
+        rubricText: rubricDoc,
+        mediaPolicyDocument: mediaPolicyDoc,
+      };
+
+      const audioBytes = new TextEncoder().encode("catalogue offer filter song audio");
+      const audio = await preparePin(audioBytes, "audio/mpeg");
+      const postId = ("0x" + "81".repeat(32)) as Hex;
+      const authorId = ("0x" + "82".repeat(32)) as Hex;
+      const post = validatePost({
+        schema: "pirate.community-post/3",
+        chainId: 6343,
+        postsContract,
+        communityId,
+        postId,
+        authorId,
+        kind: "song",
+        revision: 1,
+        configurationRevision: 1,
+        publishedAt: Date.now(),
+        title: "Offer Filtered Song",
+        language: "und",
+        rating: "general",
+        media: [{ role: "audio", ...audio }],
+        admission: {
+          policyVersion: UNREGISTERED_OWNER_POLICY_VERSION,
+          policySha256: UNREGISTERED_OWNER_POLICY_HASH,
+          decision: "publish",
+          rating: "general",
+          coverDisplayed: false,
+          evidenceSha256: ("0x" + "83".repeat(32)) as Hex,
+          automatedContent: "deferred",
+          declarationSource: "operator_declared",
+        },
+        registration: { status: "absent", reason: "deferred_for_launch" },
+      });
+      const manifest = await preparePin(
+        new TextEncoder().encode(canonical(post)),
+        "application/json",
+      );
+      const songKey = songKeyOf({
+        chainId: 6343,
+        posts: postsContract,
+        communityId,
+        postId,
+      });
+
+      const blockHash = ("0x" + "91".repeat(32)) as Hex;
+      const txHash = ("0x" + "92".repeat(32)) as Hex;
+      const nowMs = Date.now();
+      await db.batch([
+        db
+          .prepare("INSERT INTO application_identity(id,community_id,community_origin) VALUES(1,?,?)")
+          .bind(communityId, origin),
+        db
+          .prepare(
+            `INSERT INTO public_configurations(community_id,revision,publisher,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash)
+             VALUES(?,1,?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            communityId,
+            publisher,
+            "ipfs://config-rev-1",
+            hashText(canonical(config)),
+            canonical(config),
+            "90",
+            ("0x" + "93".repeat(32)) as Hex,
+            ("0x" + "94".repeat(32)) as Hex,
+          ),
+        db
+          .prepare(
+            `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
+             VALUES(?,?,1,?,1,?,?,?,?,?,?,0,0)`,
+          )
+          .bind(
+            communityId,
+            postId,
+            authorId,
+            manifest.uri,
+            manifest.sha256,
+            canonical(post),
+            "100",
+            blockHash,
+            txHash,
+          ),
+        db
+          .prepare(
+            "INSERT INTO chain_scan_state(chain_id,contract_address,next_block,checkpoint_hash) VALUES(6343,?,'101',?)",
+          )
+          .bind(postsContract, blockHash),
+        db
+          .prepare("INSERT INTO reward_programs(program_id,profile_hash,revision) VALUES(?,?,0)")
+          .bind(programId, ("0x" + "72".repeat(32)) as Hex),
+        db
+          .prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)")
+          .bind("controller-acct", authorId, nowMs),
+        db
+          .prepare(
+            "INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)",
+          )
+          .bind("binding-controller", "controller-acct", controller, nowMs),
+        db
+          .prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)")
+          .bind("member-acct", ("0x" + "84".repeat(32)) as Hex, nowMs),
+        db
+          .prepare(
+            "INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)",
+          )
+          .bind("binding-member", "member-acct", memberWallet, nowMs),
+      ]);
+
+      const log = {
+        address: postsContract,
+        blockNumber: 100n,
+        blockHash,
+        transactionHash: txHash,
+        logIndex: 0,
+        transactionIndex: 0,
+        removed: false,
+        topics: encodeEventTopics({
+          abi: postsAbi,
+          eventName: "PostRevisionPublished",
+          args: { communityId, postId, authorId },
+        }),
+        data: encodeAbiParameters(
+          [
+            { type: "uint8" },
+            { type: "uint64" },
+            { type: "uint64" },
+            { type: "bytes32" },
+            { type: "string" },
+          ],
+          [0, 1n, 1n, manifest.sha256 as Hex, manifest.uri],
+        ),
+      };
+      const safeBlock = {
+        number: 100n,
+        hash: blockHash,
+        timestamp: BigInt(Math.floor(nowMs / 1000)),
+        transactions: [],
+      };
+      const client = {
+        getChainId: async () => 6343,
+        getBlockNumber: async () => 101n,
+        getCode: async () => code,
+        getBlock: async () => safeBlock,
+        getTransactionReceipt: async () => ({
+          status: "success",
+          transactionHash: txHash,
+          blockHash,
+          blockNumber: 100n,
+          logs: [log],
+        }),
+        readContract: async ({ functionName }: { functionName: string }) => {
+          if (functionName === "directory") return directory;
+          if (functionName === "getPost") {
+            return {
+              authorId,
+              kind: 0,
+              revision: 1n,
+              configurationRevision: 1n,
+              manifestSha256: manifest.sha256,
+              manifestURI: manifest.uri,
+            };
+          }
+          throw new Error(`unexpected readContract ${functionName}`);
+        },
+      } as unknown as PublicClient;
+
+      const transport = async (request: Request) => {
+        if (request.url.includes(audio.uri.replace("ipfs://", ""))) {
+          return new Response(audioBytes, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      const probe = async () => ({
+        sampleRate: 48_000 as const,
+        samples: 10 * 48_000,
+        receiptBytes: canonical({ fixture: "catalogue-probe", sha: audio.sha256 }),
+      });
+
+      const catalogue = createDancePrivateCatalogue({
+        db,
+        config,
+        reads: {
+          client,
+          profile: {
+            address: postsContract,
+            runtimeCodeHash: postsRuntimeHash,
+            deploymentBlock: 1n,
+          },
+          transport,
+        },
+        policy,
+        verdictSourcePin: v2Bundle.sourcePin,
+      });
+
+      const controllerActor = {
+        accountId: "controller-acct",
+        wallet: controller,
+        bindingId: "binding-controller",
+        authorId,
+      };
+      const memberActor = {
+        accountId: "member-acct",
+        wallet: memberWallet,
+        bindingId: "binding-member",
+        authorId: ("0x" + "84".repeat(32)) as Hex,
+      };
+
+      const insertOffer = async (spec: {
+        offerId: string;
+        drawingId: string;
+        opensAt: number;
+        cutoffAt: number;
+        state: "open" | "closed" | "settled" | "no_prize";
+      }) => {
+        const input = {
+          offerId: spec.offerId,
+          drawingId: spec.drawingId,
+          songKey,
+          cutoffAt: spec.cutoffAt,
+          purchaseHash: hashText(`purchase-${spec.offerId}`),
+          ticketIds: [spec.drawingId],
+          opensAt: spec.opensAt,
+          resultSources: [v2Bundle.source.sourceHash],
+        };
+        const inputHash = hashJson(input);
+        const purchaseEvidence = JSON.stringify({
+          mode: "simulated",
+          receiptHash: hashText(`receipt-${spec.offerId}`),
+          resultSources: input.resultSources,
+        });
+        await db
+          .prepare(
+            `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,opens_at,cutoff_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+          )
+          .bind(
+            programId,
+            spec.offerId,
+            spec.drawingId,
+            songKey,
+            spec.opensAt,
+            spec.cutoffAt,
+            input.purchaseHash,
+            JSON.stringify(input.ticketIds),
+            inputHash,
+            purchaseEvidence,
+            spec.state,
+          )
+          .run();
+        return { input, inputHash };
+      };
+
+      // 1. Select ordinary Dance (offer_id = '').
+      const ordinaryRes = await catalogue.selectPublishedSong(
+        controllerActor,
+        postId,
+        { startSample: 0, durationSamples: 7 * 48_000, probe },
+      );
+      assert.equal(ordinaryRes.body.selected.offer, null);
+
+      // 2. Attach & select a future offer (not yet open) and an active open offer via selectPublishedSong.
+      await insertOffer({
+        offerId: "offer_future_01",
+        drawingId: "200",
+        opensAt: nowMs + 600_000,
+        cutoffAt: nowMs + 1_200_000,
+        state: "open",
+      });
+      await catalogue.selectPublishedSong(controllerActor, postId, {
+        startSample: 0,
+        durationSamples: 7 * 48_000,
+        offerId: "offer_future_01",
+        probe,
+      });
+
+      await insertOffer({
+        offerId: "offer_active_01",
+        drawingId: "201",
+        opensAt: nowMs - 60_000,
+        cutoffAt: nowMs + 600_000,
+        state: "open",
+      });
+      await catalogue.selectPublishedSong(controllerActor, postId, {
+        startSample: 0,
+        durationSamples: 7 * 48_000,
+        offerId: "offer_active_01",
+        probe,
+      });
+
+      // Selecting an already-past-cutoff unclosed offer must fail closed.
+      await insertOffer({
+        offerId: "offer_expired_unclosed_01",
+        drawingId: "202",
+        opensAt: nowMs - 600_000,
+        cutoffAt: nowMs - 10_000,
+        state: "open",
+      });
+      await assert.rejects(
+        catalogue.selectPublishedSong(controllerActor, postId, {
+          startSample: 0,
+          durationSamples: 7 * 48_000,
+          offerId: "offer_expired_unclosed_01",
+          probe,
+        }),
+        /dance_offer_changed/,
+      );
+
+      // 3. Seed 22 historical ended offers (settled, closed, no_prize, and past-cutoff open)
+      // with alphabetically earlier offer_ids ('offer_00'..'offer_21') so a pre-filter LIMIT 21
+      // would both trip dance_private_catalogue_limit and hide 'offer_active_01'.
+      const states: Array<"settled" | "closed" | "no_prize" | "open"> = [
+        "settled",
+        "closed",
+        "no_prize",
+        "open",
+      ];
+      for (let i = 0; i < 22; i++) {
+        const offerId = `offer_${String(i).padStart(2, "0")}`;
+        const state = states[i % states.length]!;
+        const opensAt = nowMs - 900_000 - i * 1_000;
+        const cutoffAt = nowMs - 300_000 - i * 1_000;
+        const { inputHash } = await insertOffer({
+          offerId,
+          drawingId: String(300 + i),
+          opensAt,
+          cutoffAt,
+          state,
+        });
+        const sel: DanceSelectedSong = {
+          ...structuredClone(ordinaryRes.body.selected),
+          offerProgramId: programId,
+          offer: {
+            offerId,
+            offerIdCommitment: danceOfferId(v2Bundle.source.domain, offerId),
+            inputHash,
+            sourceHash: v2Bundle.source.sourceHash,
+            opensAtMs: opensAt,
+            cutoffAtMs: cutoffAt,
+          },
+        };
+        await db
+          .prepare(
+            "INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json) VALUES(?,?,'',?,1,?)",
+          )
+          .bind(communityId, songKey, offerId, canonical(sel))
+          .run();
+      }
+
+      // 4. list() returns ordinary Dance + active offer only, ignoring all 22 ended offers and the future offer.
+      const listedActive = await catalogue.list(memberActor, songKey, null);
+      assert.deepEqual(
+        listedActive.page.choices.map((c) => c.offerId),
+        [null, "offer_active_01"],
+      );
+
+      // Direct select() on future, settled, or past-cutoff open offers must still fail closed.
+      const baseTarget = {
+        communityId,
+        songKey,
+        songRevision: 1,
+        audioSha256: audio.sha256,
+        reference: null,
+      };
+      await assert.rejects(
+        catalogue.select(memberActor, { ...baseTarget, offerId: "offer_future_01" }),
+      );
+      await assert.rejects(
+        catalogue.select(memberActor, { ...baseTarget, offerId: "offer_00" }),
+        /dance_offer_changed/,
+      );
+      await assert.rejects(
+        catalogue.select(memberActor, { ...baseTarget, offerId: "offer_03" }),
+      );
+
+      // 5. After offer_active_01 settles, member re-entry still sees the ordinary Dance cleanly.
+      await db
+        .prepare("UPDATE reward_offers SET state='settled' WHERE program_id=? AND offer_id=?")
+        .bind(programId, "offer_active_01")
+        .run();
+      const listedPostSettlement = await catalogue.list(memberActor, songKey, null);
+      assert.deepEqual(
+        listedPostSettlement.page.choices.map((c) => c.offerId),
+        [null],
+      );
+      const ordinarySelect = await catalogue.select(memberActor, {
+        ...baseTarget,
+        offerId: null,
+      });
+      assert.equal(ordinarySelect.capture.offer, null);
+      await assert.rejects(
+        catalogue.select(memberActor, { ...baseTarget, offerId: "offer_active_01" }),
+        /dance_offer_changed/,
+      );
+
+      // 6. If a song has no ordinary selection and only settled/future offers, list() returns [] (200) instead of 409.
+      await db
+        .prepare(
+          "DELETE FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id='' AND offer_id=''",
+        )
+        .bind(communityId, songKey)
+        .run();
+      const listedEmpty = await catalogue.list(memberActor, songKey, null);
+      assert.deepEqual(listedEmpty.page.choices, []);
+
+      // 7. More than 20 simultaneously active offers still enforce dance_private_catalogue_limit (503).
+      for (let i = 0; i < 21; i++) {
+        const offerId = `offer_live_${String(i).padStart(2, "0")}`;
+        await insertOffer({
+          offerId,
+          drawingId: String(400 + i),
+          opensAt: nowMs - 60_000,
+          cutoffAt: nowMs + 600_000,
+          state: "open",
+        });
+        await catalogue.selectPublishedSong(controllerActor, postId, {
+          startSample: 0,
+          durationSamples: 7 * 48_000,
+          offerId,
+          probe,
+        });
+      }
+      await assert.rejects(
+        catalogue.list(memberActor, songKey, null),
+        /dance_private_catalogue_limit/,
+      );
+
+      // 8. An orphaned offer selection with no matching reward_offers row fails closed (409 dance_offer_changed).
+      await db
+        .prepare("DELETE FROM dance_host_selections WHERE community_id=? AND song_key=?")
+        .bind(communityId, songKey)
+        .run();
+      const orphanSel: DanceSelectedSong = {
+        ...structuredClone(ordinaryRes.body.selected),
+        offerProgramId: programId,
+        offer: {
+          offerId: "offer_orphaned_01",
+          offerIdCommitment: danceOfferId(v2Bundle.source.domain, "offer_orphaned_01"),
+          inputHash: hashText("orphan-input"),
+          sourceHash: v2Bundle.source.sourceHash,
+          opensAtMs: nowMs - 60_000,
+          cutoffAtMs: nowMs + 600_000,
+        },
+      };
+      await db
+        .prepare(
+          "INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json) VALUES(?,?,'',?,1,?)",
+        )
+        .bind(communityId, songKey, "offer_orphaned_01", canonical(orphanSel))
+        .run();
+      await assert.rejects(
+        catalogue.list(memberActor, songKey, null),
+        /dance_offer_changed/,
+      );
     } finally {
       await dispose();
     }

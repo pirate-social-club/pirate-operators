@@ -474,28 +474,90 @@ export function createDancePrivateCatalogue(input: {
     songKey: string,
     cursor: string | null,
   ) {
-    bytes32(songKey);
+    const normalizedSongKey = bytes32(songKey);
     insist(cursor === null, "dance_invalid_cursor", 409);
-    const rows = await db
+    const nonOfferRows = (
+      await db
+        .prepare(
+          "SELECT reference_id,offer_id FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id='' ORDER BY reference_id LIMIT 21",
+        )
+        .bind(community, normalizedSongKey)
+        .all<{ reference_id: string; offer_id: string }>()
+    ).results;
+    insist(nonOfferRows.length <= 20, "dance_private_catalogue_limit", 503);
+    const hasOfferRows = await db
       .prepare(
-        "SELECT reference_id,offer_id FROM dance_host_selections WHERE community_id=? AND song_key=? ORDER BY reference_id,offer_id LIMIT 21",
+        "SELECT 1 AS present FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id!='' LIMIT 1",
       )
-      .bind(community, songKey)
-      .all<{ reference_id: string; offer_id: string }>();
-    insist(rows.results.length <= 20, "dance_private_catalogue_limit", 503);
+      .bind(community, normalizedSongKey)
+      .first<{ present: number }>();
+    let activeOfferRows: { reference_id: string; offer_id: string }[] = [];
+    if (hasOfferRows) {
+      const orphaned = await db
+        .prepare(
+          `SELECT 1 AS orphaned
+           FROM dance_host_selections s
+           WHERE s.community_id=?
+             AND s.song_key=?
+             AND s.offer_id!=''
+             AND NOT EXISTS(
+               SELECT 1 FROM reward_offers o
+               WHERE o.program_id=json_extract(s.body_json,'$.offerProgramId')
+                 AND o.offer_id=s.offer_id
+                 AND o.song_key=s.song_key
+             )
+           LIMIT 1`,
+        )
+        .bind(community, normalizedSongKey)
+        .first<{ orphaned: number }>();
+      insist(!orphaned, "dance_offer_changed", 409);
+      activeOfferRows = (
+        await db
+          .prepare(
+            `SELECT s.reference_id,s.offer_id
+             FROM dance_host_selections s
+             JOIN reward_offers o
+               ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
+              AND o.offer_id=s.offer_id
+              AND o.song_key=s.song_key
+             WHERE s.community_id=?
+               AND s.song_key=?
+               AND s.offer_id!=''
+               AND o.state='open'
+               AND o.opens_at<=${DANCE_DB_NOW}
+               AND o.cutoff_at>${DANCE_DB_NOW}
+             ORDER BY s.reference_id,s.offer_id
+             LIMIT ?`,
+          )
+          .bind(community, normalizedSongKey, 21 - nonOfferRows.length)
+          .all<{ reference_id: string; offer_id: string }>()
+      ).results;
+    }
+    const rows = [...nonOfferRows, ...activeOfferRows].sort((a, b) =>
+      a.reference_id < b.reference_id
+        ? -1
+        : a.reference_id > b.reference_id
+          ? 1
+          : a.offer_id < b.offer_id
+            ? -1
+            : a.offer_id > b.offer_id
+              ? 1
+              : 0,
+    );
+    insist(rows.length <= 20, "dance_private_catalogue_limit", 503);
     const choices = [],
       op = await operator(actor),
       fences = [...op.fences];
-    for (const row of rows.results) {
+    for (const row of rows) {
       const chosen = await resources.selected(
-          songKey,
+          normalizedSongKey,
           row.reference_id || null,
           row.offer_id || null,
         ),
         s = chosen.song;
       const target = {
         communityId: community,
-        songKey,
+        songKey: normalizedSongKey,
         songRevision: s.songRevision,
         audioSha256: s.audioSha256,
         reference: s.reference
@@ -640,7 +702,7 @@ export function createDancePrivateCatalogue(input: {
       const matches = (
         await db
           .prepare(
-            "SELECT * FROM reward_offers WHERE offer_id=? AND song_key=? AND state='open'",
+            `SELECT * FROM reward_offers WHERE offer_id=? AND song_key=? AND state='open' AND cutoff_at>${DANCE_DB_NOW}`,
           )
           .bind(options.offerId, songKey)
           .all<OfferRow & { program_id: string }>()
@@ -673,7 +735,7 @@ export function createDancePrivateCatalogue(input: {
         },
       };
       authorityFences.push({
-        sql: "EXISTS(SELECT 1 FROM reward_offers WHERE program_id=? AND offer_id=? AND state='open' AND input_hash=? AND song_key=? AND drawing_id=? AND opens_at=? AND cutoff_at=?)",
+        sql: `EXISTS(SELECT 1 FROM reward_offers WHERE program_id=? AND offer_id=? AND state='open' AND input_hash=? AND song_key=? AND drawing_id=? AND opens_at=? AND cutoff_at=? AND cutoff_at>${DANCE_DB_NOW})`,
         values: [
           row.program_id,
           row.offer_id,
