@@ -106,6 +106,11 @@ import {
   type PublishedMediaSong,
   type RenditionFacts,
 } from "../../packages/community-media/contracts.ts";
+import {
+  COMMUNITY_PUBLIC_VIDEO_PURPOSE,
+  communityMediaPostingDecisionTypedData,
+  type SignedCommunityMediaPostingDecision,
+} from "../../packages/community-media/posting-decision.ts";
 import { FFmpegMediaProcessor } from "../../packages/community-media/ffmpeg.ts";
 import { sha256 as mediaSha256 } from "../../packages/community-media/validation.ts";
 import { verifyVideoTiming } from "../../packages/community-media/video-timing.ts";
@@ -152,6 +157,9 @@ const registrarAccount = privateKeyToAccount(
 );
 export const memberAccount = privateKeyToAccount(
   "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
+);
+export const secondMemberAccount = privateKeyToAccount(
+  "0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6",
 );
 const reviewerDelegatedAccount = privateKeyToAccount(
   "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
@@ -252,6 +260,7 @@ export interface PackagedDanceCommunity {
   songKey: Hex;
   songTitle: string;
   danceContract: Address;
+  dancePolicy: DancePrivatePolicyV2;
   publicationSource: DancePublicationSourceV2;
   reviewerConsentVersion: string;
   proxyUrl: string;
@@ -275,6 +284,19 @@ export interface PackagedDanceCommunity {
     sql: string,
     params: Array<string | number | null>,
   ): Promise<T | undefined>;
+  signInDisposableMember(
+    account?: typeof memberAccount,
+  ): Promise<SignedInSession>;
+  rebindPublicVideoPosting(input: {
+    accountId: string;
+    wallet: Address;
+    validFrom?: number;
+    expiresAt?: number;
+    signer?: typeof controllerAccount;
+  }): Promise<{
+    decision: SignedCommunityMediaPostingDecision;
+    applicationBindingNames: string[];
+  }>;
   syncAnvilClockAheadOf(
     targetMs?: number,
     headroomSeconds?: number,
@@ -1981,6 +2003,18 @@ async function deployWeb2ContractsOnAnvil(
     regTx,
     regReceipt,
     rev2Receipt,
+    async grantDanceVerdictConsent(
+      acct: typeof memberAccount,
+      nonceLabel: string,
+    ) {
+      await grantConsent(
+        acct,
+        "dance-verdict",
+        learnerConsentPolicyHash,
+        nonceLabel,
+      );
+      await anvil.rpc("evm_mine", []);
+    },
   };
 }
 
@@ -2788,15 +2822,18 @@ if (cmd[0] === "info") {
       mode: 0o600,
     });
 
-    const bootInstalledRuntime = async () => {
+    const bootInstalledRuntime = async (
+      policyRecord = signedBindingPolicy,
+      configPath = launchConfigPath,
+    ) => {
       const speech = await openInstalledCommunitySpeech(
         wizardStateDir,
-        { policy: signedBindingPolicy, trust: releaseTrust, lease },
+        { policy: policyRecord, trust: releaseTrust, lease },
         { channel: keyClient, keyRef: "speech-master-key", keyGeneration: 1, send: fakeElevenLabsHttp },
       );
       const launchChild = spawn(
         process.execPath,
-        [join(releaseRoot, "full-launch.mjs"), launchConfigPath],
+        [join(releaseRoot, "full-launch.mjs"), configPath],
         { stdio: ["ignore", "pipe", "pipe"] },
       );
       let launchLogs = "";
@@ -3140,6 +3177,122 @@ if (cmd[0] === "info") {
     );
     cleanups.push(() => proxy.close());
 
+    let rebindCount = 0;
+    const rebindPublicVideoPosting: PackagedDanceCommunity["rebindPublicVideoPosting"] =
+      async (input) => {
+        rebindCount += 1;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const decisionBody = {
+          schema: "pirate.community-media-posting-decision/1" as const,
+          purpose: COMMUNITY_PUBLIC_VIDEO_PURPOSE,
+          communityId: chain.communityId,
+          origin: WALKTHROUGH_ORIGIN,
+          accountId: input.accountId,
+          wallet: input.wallet.toLowerCase() as Address,
+          validFrom: input.validFrom ?? nowSec - 60,
+          expiresAt: input.expiresAt ?? nowSec + 7200,
+        };
+        const typed = communityMediaPostingDecisionTypedData(
+          decisionBody,
+          chain.config,
+        );
+        const signature = await (input.signer ?? controllerAccount).signTypedData(
+          typed,
+        );
+        const signedDecision: SignedCommunityMediaPostingDecision = {
+          decision: decisionBody,
+          signature,
+        };
+
+        await rt.close();
+
+        const rebindDir = join(planDir, `rebind-${rebindCount}`);
+        const rebindWizardDir = join(workDir, `wizard-rebind-${rebindCount}`);
+        await mkdir(rebindDir, { recursive: true, mode: 0o700 });
+        await mkdir(rebindWizardDir, { recursive: true, mode: 0o700 });
+        await writeFile(
+          join(rebindDir, "web2-original.json"),
+          await readFile(join(planDir, "web2-original.json")),
+          { mode: 0o600 },
+        );
+        const rebindAdmissionFile = join(rebindDir, "web2-host-admission.json");
+        const rebindPolicyBody: Web2RuntimeBindingPolicy = {
+          ...structuredClone(bindingPolicyBody),
+          graph: {
+            ...structuredClone(bindingPolicyBody.graph),
+            stateRoots: {
+              ...structuredClone(bindingPolicyBody.graph.stateRoots),
+              configuration: rebindDir,
+            },
+          },
+          currentAdmissionFile: rebindAdmissionFile,
+          bindingDirectory: rebindDir,
+          privatePractice: {
+            ...structuredClone(privatePracticePolicy),
+            dance: {
+              ...structuredClone(privatePracticePolicy.dance!),
+              publicVideoPosting: signedDecision,
+            },
+          },
+        };
+        const signedRebindPolicy = signRecord(
+          rebindPolicyBody,
+          releaseTrust,
+          releasePkcs8,
+        );
+        const rebindBinder = await createWeb2RuntimeBinder(
+          {
+            bootstrap: signedBootstrap,
+            trust: releaseTrust,
+            policy: signedRebindPolicy,
+            lease,
+            chain: {
+              client: binderChainClient,
+              send: communityIpfsTransport(chain.deployment, fixtureFetch),
+              now: () => BigInt(Math.floor(Date.now() / 1000)),
+              maxSafeBlockAgeSeconds: 3600n,
+              deployment: directoryDeployment,
+              registrar: registrarAccount.address.toLowerCase() as Address,
+              registrarRevision: 1n,
+            },
+            now: () => Date.now(),
+            signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+            signApplicationRelease: async (body) =>
+              signRecord(body, releaseTrust, releasePkcs8),
+            signAdmission: async (body) =>
+              signRecord(body, releaseTrust, releasePkcs8),
+            signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+          },
+          rebindWizardDir,
+        );
+        const reboundHost = await rebindBinder.bind(boundDraft);
+        assert.equal(
+          canonicalDigest(web2ApplicationReleaseBody(reboundHost.release.body)),
+          canonicalDigest(launchConfig.applicationRelease.body),
+          "rebinding publicVideoPosting must keep applicationRelease identity unchanged",
+        );
+        const reboundLaunchConfig: Web2LaunchConfiguration = {
+          ...launchConfig,
+          release: reboundHost.release,
+          currentAdmissionFile: rebindAdmissionFile,
+        };
+        const reboundLaunchConfigPath = join(rebindDir, "web2-launch.json");
+        await writeFile(
+          reboundLaunchConfigPath,
+          JSON.stringify(reboundLaunchConfig) + "\n",
+          { mode: 0o600 },
+        );
+        rt = await bootInstalledRuntime(
+          signedRebindPolicy,
+          reboundLaunchConfigPath,
+        );
+        return {
+          decision: signedDecision,
+          applicationBindingNames:
+            reboundHost.release.body.graph.applicationBindings.map((b) => b.name),
+        };
+      };
+
     return {
       origin: WALKTHROUGH_ORIGIN,
       communityId: chain.communityId,
@@ -3148,6 +3301,7 @@ if (cmd[0] === "info") {
       songKey: chain.songKey,
       songTitle: WALKTHROUGH_SONG_TITLE,
       danceContract: chain.dance.address,
+      dancePolicy: chain.dancePolicy,
       publicationSource: chain.publicationSource,
       reviewerConsentVersion: chain.dancePolicy.reviewerConsent!.version,
       proxyUrl: proxy.proxyUrl,
@@ -3166,8 +3320,16 @@ if (cmd[0] === "info") {
       rewardCutoffAt,
       memberSeededBalanceAtomic,
       anvilClient: anvil.client,
-      call: rt.call,
+      call: (path, init) => rt.call(path, init),
       readSqliteRow,
+      signInDisposableMember: async (acct = secondMemberAccount) => {
+        await chain.grantDanceVerdictConsent(
+          acct,
+          `walkthrough-member-grant-${acct.address.toLowerCase()}`,
+        );
+        return signInViaHttp("member", acct);
+      },
+      rebindPublicVideoPosting,
       async syncAnvilClockAheadOf(targetMs = Date.now(), headroomSeconds = 5) {
         const latest = await anvil.client.getBlock({ blockTag: "latest" });
         const targetSec = Math.max(
