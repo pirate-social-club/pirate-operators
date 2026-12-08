@@ -1,5 +1,5 @@
 // Offline, CI-safe integration and regression tests for Assignment 2:
-//  - Real SharedNameRegistryV4 (a5393f1) on ephemeral Anvil + real Miniflare D1 claim custody.
+//  - Real SharedNameRegistryV4 (pirate-registry main 491fc951 / 9c6a951c) on ephemeral Anvil + real Miniflare D1 claim custody.
 //  - Claim resume after temporary signer outage or pre-broadcast failure across service restart.
 //  - Explicit later eligibility after confirmed expired-unconsumed or Released generation.
 //  - Atomic D1 gas-budget CAS under contention, concurrent same-key convergence, and pre-send tx validation.

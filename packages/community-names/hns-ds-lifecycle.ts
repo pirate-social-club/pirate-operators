@@ -91,6 +91,13 @@ export interface ParentChainObservation {
   dsRecords: DsRecord[];
   /** Any HNS resource record types returned by the node that were not parsed. */
   unparsedRecordTypes?: string[];
+  /** Highest block height whose Handshake Urkel tree root is committed (<= chainHeight).
+   * When omitted, derived conservatively as floor(chainHeight / treeCommitIntervalBlocks) * treeCommitIntervalBlocks. */
+  committedTreeHeight?: number;
+  /** Optional block height at which the observed parent resource/DS set was mined on chain (<= chainHeight). */
+  resourceUpdatedAtHeight?: number;
+  /** Optional Handshake Urkel tree commit interval in blocks reported by the observer (36 main, 5 regtest). */
+  treeCommitIntervalBlocks?: number;
 }
 
 export interface AuthoritativeZoneHealth {
@@ -130,6 +137,11 @@ export interface DsLifecycleRecord {
   lastParentChainHeight: number | null;
   lastParentBlockHash: string | null;
   lastParentBlockTimeSeconds: number | null;
+  lastCommittedTreeHeight: number | null;
+  matchingDsDigestKey?: string;
+  matchingDsFirstObservedHeight: number | null;
+  committedTreeDepthSatisfied: boolean;
+  committedTreeBlocksRemaining: number | null;
   lastZoneHealthCheckedAtSeconds: number | null;
   lastObservationProvider: string | null;
   stateChangedAtSeconds: number | null;
@@ -157,6 +169,8 @@ export interface EvaluatedDsSecurityView {
   rolloverState: KeyRolloverState;
   parentDsMatchesLiveDnskey: boolean;
   authoritativeDnssecValid: boolean;
+  committedTreeDepthSatisfied: boolean;
+  committedTreeBlocksRemaining?: number;
   observationFresh: boolean;
   /** Single derived predicate; authenticatedRoutingAllowed is an exact alias. */
   secureDelegationVerified: boolean;
@@ -456,6 +470,10 @@ export function createInitialDsLifecycle(
     lastParentChainHeight: null,
     lastParentBlockHash: null,
     lastParentBlockTimeSeconds: null,
+    lastCommittedTreeHeight: null,
+    matchingDsFirstObservedHeight: null,
+    committedTreeDepthSatisfied: false,
+    committedTreeBlocksRemaining: null,
     lastZoneHealthCheckedAtSeconds: null,
     lastObservationProvider: null,
     stateChangedAtSeconds: null,
@@ -538,6 +556,13 @@ export interface ApplyObservationOptions {
   /** Resolved IP addresses keyed by normalized parent NS target FQDN (e.g. "ns2.example.net." -> ["10.251.1.20"]).
    * Every parent NS target without inline glue MUST resolve here and be probed before routing is qualified. */
   resolvedDelegatedNsAddresses?: Record<string, readonly string[]>;
+  /** Minimum committed-tree confirmation depth (in blocks) required after a matching parent DS is first
+   * observed (or after parent.resourceUpdatedAtHeight when provided) before transitioning to `secure`
+   * and authorizing authenticated routing. Defaults to 36 blocks on `main` (one Handshake tree interval)
+   * and 0 on `regtest` unless explicitly specified. */
+  minCommittedTreeDepth?: number;
+  /** Handshake Urkel tree commit interval in blocks (defaults to 36 on `main`, 5 on `regtest`). */
+  treeCommitIntervalBlocks?: number;
 }
 
 function sameDnskey(a: DnskeyRecord, b: DnskeyRecord): boolean {
@@ -570,12 +595,30 @@ export function applyParentAndZoneObservation(
   const heightValid = Number.isSafeInteger(parent.chainHeight) && parent.chainHeight >= 0;
   const blockTimeValid = Number.isSafeInteger(parent.blockTimeSeconds) && parent.blockTimeSeconds > 0;
   const blockHashValid = typeof parent.bestBlockHash === "string" && parent.bestBlockHash.trim().length > 0;
-  if (!observedAtValid || !checkedAtValid || !heightValid || !blockTimeValid || !blockHashValid) {
+  const committedHeightValid =
+    parent.committedTreeHeight === undefined ||
+    (Number.isSafeInteger(parent.committedTreeHeight) &&
+      parent.committedTreeHeight >= 0 &&
+      parent.committedTreeHeight <= parent.chainHeight);
+  const resourceUpdatedValid =
+    parent.resourceUpdatedAtHeight === undefined ||
+    (Number.isSafeInteger(parent.resourceUpdatedAtHeight) &&
+      parent.resourceUpdatedAtHeight >= 0 &&
+      parent.resourceUpdatedAtHeight <= parent.chainHeight);
+  if (
+    !observedAtValid ||
+    !checkedAtValid ||
+    !heightValid ||
+    !blockTimeValid ||
+    !blockHashValid ||
+    !committedHeightValid ||
+    !resourceUpdatedValid
+  ) {
     return recordObservationOutage(
       state,
       "observe_parent_ds",
       "invalid_observation_fields",
-      "parent or zone health observation contains non-finite or invalid height, hash, or timestamp fields",
+      "parent or zone health observation contains non-finite or invalid height, hash, tree-commit, or timestamp fields",
       observedAtValid ? parent.observedAtSeconds : Math.floor(Date.now() / 1000),
     );
   }
@@ -626,6 +669,36 @@ export function applyParentAndZoneObservation(
       parent.observedAtSeconds,
     );
   }
+  if (
+    options.minCommittedTreeDepth !== undefined &&
+    (!Number.isSafeInteger(options.minCommittedTreeDepth) || options.minCommittedTreeDepth < 0)
+  ) {
+    return recordObservationOutage(
+      state,
+      "observe_parent_ds",
+      "invalid_tree_depth_policy",
+      `minCommittedTreeDepth must be a non-negative safe integer, got ${String(options.minCommittedTreeDepth)}`,
+      parent.observedAtSeconds,
+    );
+  }
+  const rawTreeInterval =
+    options.treeCommitIntervalBlocks ??
+    parent.treeCommitIntervalBlocks ??
+    (state.network === "main" ? 36 : 5);
+  if (!Number.isSafeInteger(rawTreeInterval) || rawTreeInterval < 1) {
+    return recordObservationOutage(
+      state,
+      "observe_parent_ds",
+      "invalid_tree_depth_policy",
+      `treeCommitIntervalBlocks must be a positive safe integer, got ${String(rawTreeInterval)}`,
+      parent.observedAtSeconds,
+    );
+  }
+  const requiredTreeDepth =
+    options.minCommittedTreeDepth ?? (state.network === "main" ? 36 : 0);
+  const effectiveCommittedTreeHeight =
+    parent.committedTreeHeight ?? Math.floor(parent.chainHeight / rawTreeInterval) * rawTreeInterval;
+
   if (options.maxTipAgeSeconds !== undefined && (!Number.isFinite(options.maxTipAgeSeconds) || options.maxTipAgeSeconds <= 0)) {
     return recordObservationOutage(
       state,
@@ -720,6 +793,11 @@ export function applyParentAndZoneObservation(
     next.lastParentChainHeight = parent.chainHeight;
     next.lastParentBlockHash = parent.bestBlockHash;
     next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
+    next.lastCommittedTreeHeight = effectiveCommittedTreeHeight;
+    next.matchingDsDigestKey = undefined;
+    next.matchingDsFirstObservedHeight = null;
+    next.committedTreeDepthSatisfied = false;
+    next.committedTreeBlocksRemaining = null;
     next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
     next.lastObservationProvider = parent.provider;
     next.observedDs = annotated;
@@ -742,6 +820,11 @@ export function applyParentAndZoneObservation(
     next.lastParentChainHeight = parent.chainHeight;
     next.lastParentBlockHash = parent.bestBlockHash;
     next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
+    next.lastCommittedTreeHeight = effectiveCommittedTreeHeight;
+    next.matchingDsDigestKey = undefined;
+    next.matchingDsFirstObservedHeight = null;
+    next.committedTreeDepthSatisfied = false;
+    next.committedTreeBlocksRemaining = null;
     next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
     next.lastObservationProvider = parent.provider;
     next.observedDs = annotated;
@@ -856,10 +939,51 @@ export function applyParentAndZoneObservation(
     options.maxPendingAgeSeconds > 0
       ? options.maxPendingAgeSeconds
       : 86_400;
+
+  let matchingDsDigestKey: string | undefined;
+  let matchingDsFirstObservedHeight: number | null = null;
+  let committedTreeDepthSatisfied = false;
+  let committedTreeBlocksRemaining: number | null = null;
+
+  if (parentDsMatches) {
+    matchingDsDigestKey = matchingDsRecords.map(formatDsString).sort().join(",");
+    if (parent.resourceUpdatedAtHeight !== undefined) {
+      matchingDsFirstObservedHeight = parent.resourceUpdatedAtHeight;
+    } else if (
+      state.matchingDsDigestKey === matchingDsDigestKey &&
+      state.matchingDsFirstObservedHeight !== null
+    ) {
+      matchingDsFirstObservedHeight = state.matchingDsFirstObservedHeight;
+    } else {
+      matchingDsFirstObservedHeight = parent.chainHeight;
+    }
+    if (requiredTreeDepth === 0) {
+      committedTreeDepthSatisfied = true;
+      committedTreeBlocksRemaining = 0;
+    } else {
+      const observedDepth = parent.chainHeight - matchingDsFirstObservedHeight;
+      const depthRemaining = Math.max(0, requiredTreeDepth - observedDepth);
+      const boundarySatisfied = effectiveCommittedTreeHeight >= matchingDsFirstObservedHeight;
+      const nextBoundaryHeight =
+        Math.ceil(matchingDsFirstObservedHeight / rawTreeInterval) * rawTreeInterval;
+      const boundaryRemaining = boundarySatisfied
+        ? 0
+        : Math.max(1, nextBoundaryHeight - parent.chainHeight);
+      committedTreeBlocksRemaining = Math.max(depthRemaining, boundaryRemaining);
+      committedTreeDepthSatisfied = observedDepth >= requiredTreeDepth && boundarySatisfied;
+    }
+  }
+
   let nextSecurity: DelegationSecurityState;
   if (parentDsMatches) {
-    nextSecurity = fullChainValid ? "secure" : "bogus";
-    if (fullChainValid) next.pendingEvidence = undefined;
+    if (!fullChainValid) {
+      nextSecurity = "bogus";
+    } else if (!committedTreeDepthSatisfied) {
+      nextSecurity = "pending";
+    } else {
+      nextSecurity = "secure";
+      next.pendingEvidence = undefined;
+    }
   } else if (state.delegationSecurity === "secure" || state.delegationSecurity === "bogus" || state.delegationSecurity === "drifted") {
     nextSecurity = "drifted";
   } else if (state.delegationSecurity === "pending" && state.pendingEvidence) {
@@ -885,6 +1009,11 @@ export function applyParentAndZoneObservation(
   next.lastParentChainHeight = parent.chainHeight;
   next.lastParentBlockHash = parent.bestBlockHash;
   next.lastParentBlockTimeSeconds = parent.blockTimeSeconds;
+  next.lastCommittedTreeHeight = effectiveCommittedTreeHeight;
+  next.matchingDsDigestKey = matchingDsDigestKey;
+  next.matchingDsFirstObservedHeight = matchingDsFirstObservedHeight;
+  next.committedTreeDepthSatisfied = parentDsMatches && fullChainValid && committedTreeDepthSatisfied;
+  next.committedTreeBlocksRemaining = committedTreeBlocksRemaining;
   next.lastZoneHealthCheckedAtSeconds = zoneHealth.checkedAtSeconds;
   next.lastObservationProvider = parent.provider;
   next.observedDs = annotated;
@@ -914,12 +1043,14 @@ export function evaluateDsDelegationState(
     nowSeconds >= state.lastZoneHealthCheckedAtSeconds &&
     nowSeconds - state.lastZoneHealthCheckedAtSeconds <= maxObservationAgeSeconds;
   const observationFresh = parentFresh && zoneHealthFresh;
+  const committedTreeDepthSatisfied = state.committedTreeDepthSatisfied === true;
   const secureDelegationVerified =
     state.delegationSecurity === "secure" &&
     state.rolloverState === "none" &&
     !state.invariantAlarm &&
     state.parentDsMatchesLiveDnskey &&
     state.authoritativeDnssecValid &&
+    committedTreeDepthSatisfied &&
     observationFresh;
   const dsUpdateRequired =
     !state.parentDsMatchesLiveDnskey &&
@@ -931,6 +1062,10 @@ export function evaluateDsDelegationState(
     rolloverState: state.rolloverState,
     parentDsMatchesLiveDnskey: state.parentDsMatchesLiveDnskey,
     authoritativeDnssecValid: state.authoritativeDnssecValid,
+    committedTreeDepthSatisfied,
+    ...(state.committedTreeBlocksRemaining !== null && state.committedTreeBlocksRemaining !== undefined
+      ? { committedTreeBlocksRemaining: state.committedTreeBlocksRemaining }
+      : {}),
     observationFresh,
     secureDelegationVerified,
     authenticatedRoutingAllowed: secureDelegationVerified,
