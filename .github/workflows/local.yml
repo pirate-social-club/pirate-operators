@@ -54,8 +54,8 @@ jobs:
           key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
       - name: Install media test tools
         id: ffmpeg-install
-        # Script worst case: 6m25s cold / 7m35s warm-fallback; 9m leaves >1m margin.
-        timeout-minutes: 9
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
         run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
       - name: Save media test tool apt cache
         if: steps.ffmpeg-apt-cache.outputs.cache-hit != 'true' && steps.ffmpeg-install.outputs.cache_ready == 'true'
@@ -153,8 +153,8 @@ jobs:
           key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
       - name: Install media test tools
         id: ffmpeg-install
-        # Script worst case: 6m25s cold / 7m35s warm-fallback; 9m leaves >1m margin.
-        timeout-minutes: 9
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
         run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
       - name: Save media test tool apt cache
         if: steps.ffmpeg-apt-cache.outputs.cache-hit != 'true' && steps.ffmpeg-install.outputs.cache_ready == 'true'

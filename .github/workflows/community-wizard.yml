@@ -53,8 +53,8 @@ jobs:
       - name: Install Playwright system dependencies
         id: pw-apt-install
         working-directory: .
-        # Script worst case: 6m25s cold / 7m35s warm-fallback; 9m leaves >1m margin.
-        timeout-minutes: 9
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
         run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/community-wizard --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Save Playwright system apt cache
         if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
