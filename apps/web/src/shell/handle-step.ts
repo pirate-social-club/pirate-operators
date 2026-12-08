@@ -177,7 +177,16 @@ export function createHandleStep(options: {
     quoteTimer = undefined;
     const g = generation, s = ++sheet;
     const problem = labelProblem(value);
-    if (problem === "short") { update({ label: value, phase: "editing", invalid: null }); return; }
+    if (problem === "short") {
+      update({ label: value, phase: "editing", invalid: null });
+      // A last hyphen may just be typing; say the rule once the person pauses.
+      if (value.length >= 8 && value.endsWith("-"))
+        quoteTimer = setTimer(() => {
+          quoteTimer = undefined;
+          if (sheetCurrent(g, s) && state.label === value) update({ phase: "invalid", invalid: "hyphens" });
+        }, options.quoteDelayMs ?? 300);
+      return;
+    }
     if (problem) { update({ label: value, phase: "invalid", invalid: problem }); return; }
     update({ label: value, phase: "checking", invalid: null });
     quoteTimer = setTimer(async () => {

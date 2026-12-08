@@ -679,7 +679,10 @@ test("reference PostCard owns the compact SongPlayer and post detail owns its ac
   });
   await page.goto(origin);
   const card = page.locator("[data-community-post]").first();
-  await expect(card.getByText("Unknown author", { exact: true })).toBeVisible();
+  // No public label: the author reads as "User" plus six characters from
+  // catalogAuthorId (pinned literal from shell/fallback-name.ts).
+  await expect(card.getByText("User N3EXAQ", { exact: true })).toBeVisible();
+  await expect(card.getByText("Unknown author", { exact: true })).toHaveCount(0);
   await expect(card).not.toContainText("0x" + "4".repeat(64));
   const play = card.getByRole("button", {
     name: "Play Published fixture song",

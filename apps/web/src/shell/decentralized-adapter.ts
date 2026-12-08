@@ -1,3 +1,4 @@
+import { fallbackUserName } from "./fallback-name.ts";
 import { createSignal } from "solid-js";
 import type { CommunityFeed } from "../api-contract.ts";
 import type { LibrarySong } from "./reference/your-songs-page.tsx";
@@ -23,7 +24,8 @@ const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
 
 /** Shared pure author-join resolution for every projection flavor. An
  * ambiguous authors projection is not an authoritative public identity, and
- * no avatar or profile link is asserted without a public label. */
+ * no avatar or profile link is asserted without a public label. Without one
+ * the author reads as "User" plus six characters from the author id. */
 function authorJoinResolver(
   feed: CommunityFeed,
   authors?: ShellPostAuthors,
@@ -37,7 +39,7 @@ function authorJoinResolver(
     const label =
       profile?.publicHandle?.trim() || profile?.displayName?.trim();
     return {
-      handle: label || undefined,
+      handle: label || fallbackUserName(authorId),
       avatarSrc: label ? publicProfilePath(profile?.avatarRef) : undefined,
       href: label ? publicProfilePath(profile?.profileHref) : undefined,
     };

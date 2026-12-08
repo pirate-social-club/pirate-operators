@@ -10,6 +10,7 @@ import {
 import {
   fixtureClaim, fixtureMine, fixtureQuote, fixtureSuggestion,
 } from "../../test/pirate-names-fixtures.ts";
+import { fallbackUserName } from "./fallback-name.ts";
 
 const flush = () => new Promise<void>(done => setImmediate(done));
 function harness(names: Partial<PirateNamesPort>, opts: { offered?: boolean } = {}) {
@@ -254,4 +255,26 @@ test("HTTP adapter: same-origin paths, CSRF on the claim, exact body, mine 404 m
   replies["/api/pirate-names/suggest"] = json({ error: "suggestion_unavailable" }, 503);
   await assert.rejects(names.suggest(), (error: unknown) =>
     error instanceof PirateNamesError && error.code === "suggestion_unavailable");
+});
+
+test("a last hyphen is neutral while typing and shows the hyphen rule after the pause", async () => {
+  const h = harness({}, { offered: true });
+  h.step.sync(); await flush();
+  await h.step.open("profile");
+  h.step.input("night-owl-");
+  assert.deepEqual([h.state().phase, h.state().invalid], ["editing", null]);
+  await h.tick();
+  assert.deepEqual([h.state().phase, h.state().invalid], ["invalid", "hyphens"]);
+  h.step.input("night-owl-7");
+  await h.tick();
+  assert.equal(h.state().phase, "available");
+});
+
+test("an account without a handle reads as User plus six stable characters", () => {
+  const id = "0x" + "ab".repeat(32);
+  // Pinned literal: the derivation must not drift between releases.
+  assert.equal(fallbackUserName(id), "User NXYC7R");
+  assert.equal(fallbackUserName(id), fallbackUserName(id));
+  assert.match(fallbackUserName("fixture-author-1"), /^User [0-9A-HJKMNP-TV-Z]{6}$/);
+  assert.notEqual(fallbackUserName("fixture-author-1"), fallbackUserName("fixture-author-2"));
 });

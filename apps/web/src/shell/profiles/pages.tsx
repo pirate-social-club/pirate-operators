@@ -1,3 +1,4 @@
+import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
 import { CommunityAccountSettings } from "./settings.tsx";
 export { CommunityAccountSettings } from "./settings.tsx";
@@ -105,7 +106,7 @@ function activityDependencies(
             mediaTitle: song.manifest.title,
             body: "",
             technicalAuthorId: song.manifest.authorId,
-            authorHandle: page.profile.displayName ?? undefined,
+            authorHandle: page.profile.displayName ?? fallbackUserName(page.profile.authorId),
             authorAvatarSrc: page.profile.avatarRef ?? undefined,
             authorHref: publicHref(profileId),
             readPlayback: async () => publicPlaybackAccess(song.audioUrl),
@@ -267,7 +268,7 @@ export function CommunityProfilePage(
             run: () => {
               void shareCommunityLink(
                 profileShareUrl(),
-                value().displayName ?? "Profile",
+                value().displayName ?? fallbackUserName(value().authorId),
               );
             },
           },
@@ -300,7 +301,7 @@ export function CommunityProfilePage(
             data-persona-profile-state="success"
           >
             <ProfileLayout
-              name={value().displayName ?? "Profile"}
+              name={value().displayName ?? fallbackUserName(value().authorId)}
               avatarRef={value().avatarRef}
               coverRef={value().coverRef}
               bio={value().bio}
