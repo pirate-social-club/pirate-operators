@@ -187,12 +187,13 @@ verify_ffmpeg_version() {
 
 # Install local .deb files strictly by file path with empty apt sources/lists
 # so apt-get never contacts remote repositories and never requires /var/lib/apt/lists.
+# Worst-case bound: 60s + 10s --kill-after = 70s.
 install_debs_offline() {
   ensure_work_dir
   local offline_dir="${WORK_DIR}/offline"
   mkdir -p "${offline_dir}/lists/partial" "${offline_dir}/empty.list.d"
   : > "${offline_dir}/empty.list"
-  run_with_timeout 180 sudo DEBIAN_FRONTEND=noninteractive apt-get \
+  run_with_timeout 60 sudo DEBIAN_FRONTEND=noninteractive apt-get \
     -o "Dir::Etc::sourcelist=${offline_dir}/empty.list" \
     -o "Dir::Etc::sourceparts=${offline_dir}/empty.list.d" \
     -o "Dir::State::lists=${offline_dir}/lists" \
@@ -224,9 +225,14 @@ cmd_apt() {
   local profile=""
   local app_dir=""
   local cache_dir=""
+  # Worst-case wall time (with --kill-after=10 on every timeout):
+  #   3 download attempts: 3 * ((25 + 10) + (55 + 10)) = 300s
+  #   retry sleeps: 5 + 10 = 15s
+  #   offline install: 60 + 10 = 70s (x2 if a warm cache hit falls back = 140s)
+  #   total: 385s (6m25s) cold, 455s (7m35s) warm-fallback -> fits inside 9m step timeout.
   local max_attempts=3
-  local update_timeout=35
-  local download_timeout=75
+  local update_timeout=25
+  local download_timeout=55
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -373,7 +379,9 @@ cmd_apt() {
 }
 
 cmd_playwright_browser() {
-  local app_dir="" browser="chromium" max_attempts=3 attempt_timeout=90
+  # Worst-case wall time (with --kill-after=10):
+  #   3 attempts * (75 + 10) + sleeps (5 + 10) = 270s (4m30s) -> fits inside 6m step timeout.
+  local app_dir="" browser="chromium" max_attempts=3 attempt_timeout=75
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --app-dir) app_dir="${2:-}"; shift 2 ;;
