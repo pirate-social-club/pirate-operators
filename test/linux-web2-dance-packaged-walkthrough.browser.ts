@@ -17,6 +17,10 @@ import type {
   DancePublicVerdictsPage,
   DanceReview,
 } from "../packages/dance/contracts.ts";
+import type {
+  RewardCredit,
+  RewardWalletView,
+} from "../packages/rewards/contracts.ts";
 import {
   startPackagedDanceCommunity,
   verifyMediaPlaybackProvenance,
@@ -1037,28 +1041,75 @@ test(
       .getByText("$2.50", { exact: false })
       .first()
       .waitFor({ state: "visible", timeout: 15_000 });
+    const [walletApiRes, creditsApiRes] = await Promise.all([
+      community.call("/api/rewards/wallet", {
+        headers: { cookie: community.member.cookieHeader },
+      }),
+      community.call("/api/rewards/credits", {
+        headers: { cookie: community.member.cookieHeader },
+      }),
+    ]);
+    assert.equal(walletApiRes.status, 200);
+    assert.equal(creditsApiRes.status, 200);
+    const walletApi = (await walletApiRes.json()) as RewardWalletView;
+    const creditsApi = (await creditsApiRes.json()) as { items: RewardCredit[] };
+    assert.equal(walletApi.schema, "pirate.learner-wallet/1");
+    assert.equal(walletApi.address.toLowerCase(), community.member.wallet);
+    assert.equal(walletApi.balanceAtomic, community.memberSeededBalanceAtomic);
+    assert.equal(walletApi.drawings.length, 1, "expected exactly one attached drawing in member wallet response");
+    const expectedDrawing = walletApi.drawings[0]!;
+    assert.equal(expectedDrawing.offerId, community.rewardOfferId);
+    assert.equal(expectedDrawing.drawingId, "1");
+    assert.equal(expectedDrawing.cutoffAt, community.rewardCutoffAt);
+    assert.equal(expectedDrawing.state, "open");
+    assert.equal(expectedDrawing.qualified, null);
+    assert.equal(creditsApi.items.length, 0, "expected zero pre-settlement credits");
+
     const winningsGroup = memberPage.locator('div[role="group"][aria-label="Pool winnings"]');
     await winningsGroup.waitFor({ state: "visible", timeout: 15_000 });
+    assert.equal(
+      await winningsGroup.locator('[role="alert"]').count(),
+      0,
+      "Pool winnings must not render a load-error alert",
+    );
+    assert.equal(
+      await winningsGroup.locator("button").count(),
+      0,
+      "Pre-settlement Pool winnings must not render a Try again or Claim button",
+    );
+    const expectedDrawingDate = await memberPage.evaluate(
+      (cutoffMs: number) => new Date(cutoffMs).toLocaleDateString(),
+      expectedDrawing.cutoffAt,
+    );
+    const expectedWinningsLine = `${expectedDrawingDate}: Eligibility is still being checked.`;
     const walletSummaryText = (await walletHub.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     const winningsText = (await winningsGroup.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     assert.ok(walletSummaryText.includes("Balance"), walletSummaryText);
     assert.ok(walletSummaryText.includes("$2.50"), walletSummaryText);
     assert.ok(walletSummaryText.includes("test USDm"), walletSummaryText);
     assert.ok(walletSummaryText.includes("Pending rewards: $0.00"), walletSummaryText);
-    assert.ok(winningsText.length > 0, "expected attached open drawing row in Pool winnings");
+    assert.equal(
+      winningsText,
+      expectedWinningsLine,
+      `expected exact open drawing row "${expectedWinningsLine}", got "${winningsText}"`,
+    );
     await recordUiAction({
       page: memberPage,
       actor: "member",
-      action: "Member opens Wallet UI and verifies concrete balance, rewards summary, and Pool winnings",
+      action: "Member opens Wallet UI and verifies concrete balance, rewards summary, and open Pool winnings drawing",
       slug: "member-wallet-state",
       observedDom: {
         walletSummaryText,
         winningsText,
+        expectedWinningsLine,
+        winningsAlertCount: 0,
       },
       verifiedFacts: {
         memberWallet: community.member.wallet,
         seededBalanceAtomic: community.memberSeededBalanceAtomic,
         rewardOfferId: community.rewardOfferId,
+        drawing: expectedDrawing,
+        preSettlementCreditCount: creditsApi.items.length,
       },
     });
 

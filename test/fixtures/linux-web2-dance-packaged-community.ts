@@ -267,6 +267,7 @@ export interface PackagedDanceCommunity {
     canonicalSongToneHz: number;
   };
   rewardOfferId: string;
+  rewardCutoffAt: number;
   memberSeededBalanceAtomic: string;
   anvilClient: ReturnType<typeof createPublicClient>;
   call(path: string, init?: RequestInit): Promise<Response>;
@@ -330,7 +331,7 @@ async function loadArtifact(name: string) {
   return raw as { abi: Abi; bytecode: { object: Hex } };
 }
 
-async function startLocalAnvil(port: number) {
+async function startLocalAnvil() {
   const initialTimestamp = Math.floor(Date.now() / 1000) - 90;
   const child = spawn(
     "anvil",
@@ -338,49 +339,156 @@ async function startLocalAnvil(port: number) {
       "--host",
       "127.0.0.1",
       "--port",
-      String(port),
+      "0",
       "--chain-id",
       String(WALKTHROUGH_CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
-      "--silent",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  const client = createPublicClient({
-    chain: web2ChainDef,
-    transport: http(rpcUrl),
-    cacheTime: 0,
-  });
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      const id = await client.getChainId();
-      if (id === WALKTHROUGH_CHAIN_ID) break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 100));
+  let settledExit = false;
+  let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      child.once("exit", (code, signal) => {
+        settledExit = true;
+        exitInfo = { code, signal };
+        resolve(exitInfo);
+      });
+    },
+  );
+  let stopPromise: Promise<void> | undefined;
+  const stop = () => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      if (settledExit || child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      child.kill("SIGTERM");
+      const graceful = await Promise.race([
+        exited.then(() => true),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 5_000)),
+      ]);
+      if (!graceful && !settledExit && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await Promise.race([
+          exited,
+          new Promise<void>((r) => setTimeout(r, 2_000)),
+        ]);
+      }
+    })();
+    return stopPromise;
+  };
+
+  // Keep only a small rolling stderr tail during startup and scan stdout
+  // line-by-line (never buffering unbounded output or emitting Anvil's
+  // development-key startup banner in error messages).
+  const MAX_LINE_BYTES = 4096;
+  const MAX_STDERR_BYTES = 2048;
+  let pendingStdoutLine = "";
+  let stderrTail = "";
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let done = false;
+      const onStdout = (chunk: Buffer) => {
+        if (done) return;
+        pendingStdoutLine += chunk.toString("utf8");
+        const lines = pendingStdoutLine.split(/\r?\n/);
+        pendingStdoutLine = lines.pop() ?? "";
+        if (pendingStdoutLine.length > MAX_LINE_BYTES) {
+          pendingStdoutLine = pendingStdoutLine.slice(-MAX_LINE_BYTES);
+        }
+        for (const line of lines) {
+          const match = /^\s*Listening on 127\.0\.0\.1:(\d+)\s*$/.exec(line);
+          if (match) {
+            const parsedPort = Number(match[1]);
+            if (
+              Number.isInteger(parsedPort) &&
+              parsedPort > 0 &&
+              parsedPort <= 65535
+            ) {
+              finish(() => resolve(parsedPort));
+              return;
+            }
+          }
+        }
+      };
+      const onStderr = (chunk: Buffer) => {
+        if (done) return;
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(
+          -MAX_STDERR_BYTES,
+        );
+      };
+      const onError = (err: Error) => finish(() => reject(err));
+      const timer = setTimeout(() => {
+        finish(() =>
+          reject(
+            new Error(
+              `anvil_startup_timeout${stderrTail ? `\nstderr:\n${stderrTail}` : ""}`,
+            ),
+          ),
+        );
+      }, 15_000);
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.stdout.off("data", onStdout);
+        child.stderr.off("data", onStderr);
+        child.off("error", onError);
+        // Drain streams after startup so Anvil cannot block on full pipes.
+        child.stdout.resume();
+        child.stderr.resume();
+        fn();
+      };
+      child.stdout.on("data", onStdout);
+      child.stderr.on("data", onStderr);
+      child.once("error", onError);
+      void exited.then((info) =>
+        finish(() =>
+          reject(
+            new Error(
+              `anvil_exited_before_listening(code=${info.code},signal=${info.signal})${stderrTail ? `\nstderr:\n${stderrTail}` : ""}`,
+            ),
+          ),
+        ),
+      );
+    });
+
+    const rpcUrl = `http://127.0.0.1:${port}`;
+    const client = createPublicClient({
+      chain: web2ChainDef,
+      transport: http(rpcUrl),
+      cacheTime: 0,
+    });
+    const [chainId, genesisBlock] = await Promise.all([
+      client.getChainId(),
+      client.getBlock({ blockTag: "latest" }),
+    ]);
+    assert.equal(chainId, WALKTHROUGH_CHAIN_ID, "anvil chainId mismatch");
+    assert.equal(genesisBlock.number, 0n, "expected fresh anvil genesis block 0");
+    assert.equal(
+      genesisBlock.timestamp,
+      BigInt(initialTimestamp),
+      "expected anvil genesis timestamp to match this spawned child",
+    );
+
+    async function rpc(method: string, params: unknown[] = []) {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const parsed = (await res.json()) as { result?: unknown; error?: unknown };
+      assert.equal(parsed.error, undefined, JSON.stringify(parsed.error));
+      return parsed.result;
     }
+    return { rpcUrl, client, rpc, stop };
+  } catch (err) {
+    await stop();
+    throw err;
   }
-  assert.equal(await client.getChainId(), WALKTHROUGH_CHAIN_ID, "anvil did not start");
-  async function rpc(method: string, params: unknown[] = []) {
-    const res = await fetch(rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const parsed = (await res.json()) as { result?: unknown; error?: unknown };
-    assert.equal(parsed.error, undefined, JSON.stringify(parsed.error));
-    return parsed.result;
-  }
-  async function stop() {
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      if (child.exitCode !== null) resolve();
-      else child.once("exit", () => resolve());
-    });
-  }
-  return { rpcUrl, client, rpc, stop };
 }
 
 async function generateSelfSignedTls(dir: string, hostname: string) {
@@ -1904,8 +2012,7 @@ export async function startPackagedDanceCommunity(options: {
       await rm(workDir, { recursive: true, force: true });
     });
 
-    const anvilPort = await pickFreePort();
-    const anvil = await startLocalAnvil(anvilPort);
+    const anvil = await startLocalAnvil();
     cleanups.push(() => anvil.stop());
 
     const fakeDeviceDir = join(workDir, "fake-device");
@@ -3056,6 +3163,7 @@ if (cmd[0] === "info") {
         canonicalSongToneHz: CANONICAL_SONG_TONE_HZ,
       },
       rewardOfferId,
+      rewardCutoffAt,
       memberSeededBalanceAtomic,
       anvilClient: anvil.client,
       call: rt.call,
