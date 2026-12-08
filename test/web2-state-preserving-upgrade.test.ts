@@ -102,6 +102,7 @@ import {
   deriveWeb2SuccessorInputs,
   executeWeb2StatePreservingUpgrade,
   inspectWeb2UpgradeStatus,
+  isKnownLegacy17KeyCompatibleBootstrapRelease,
   restoreWeb2PreMigrationBackup,
   type CompletedWeb2UpgradeReceipt,
   type Web2RestoreCompletedReceipt,
@@ -379,6 +380,7 @@ async function createImmutableReleaseTree(
   marker: string,
   trust: TrustAnchor,
   privateKey: Uint8Array,
+  overrideBootstrapModuleBytes?: Uint8Array,
 ): Promise<SignedRecord<Web2BootstrapRelease>> {
   const files = new Map<string, Uint8Array>();
   const put = (path: string, content: string) =>
@@ -403,6 +405,19 @@ async function createImmutableReleaseTree(
     "source/services/linux-community.ts",
   ]) {
     put(path, `// fixture ${marker} ${path}\n`);
+  }
+  if (overrideBootstrapModuleBytes !== undefined) {
+    files.set(
+      "source/deploy/linux/web2-production-bootstrap.ts",
+      overrideBootstrapModuleBytes,
+    );
+  } else if (marker !== "gen1") {
+    files.set(
+      "source/deploy/linux/web2-production-bootstrap.ts",
+      await readFile(
+        new URL("../deploy/linux/web2-production-bootstrap.ts", import.meta.url),
+      ),
+    );
   }
   put("wizard/index.html", `<!doctype html><!-- ${marker} -->\n`);
   for (const path of [
@@ -3869,6 +3884,14 @@ process.on("SIGINT", stop);
       "source/services/linux-community.ts",
     ]) {
       put(path, `// docker fixture ${marker} ${path}\n`);
+    }
+    if (marker !== "gen1") {
+      files.set(
+        "source/deploy/linux/web2-production-bootstrap.ts",
+        await readFile(
+          new URL("../deploy/linux/web2-production-bootstrap.ts", import.meta.url),
+        ),
+      );
     }
     put("wizard/index.html", `<!doctype html><!-- ${marker} -->\n`);
     for (const path of [
@@ -8226,12 +8249,11 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
   assert(selfIdentity);
   const speechAgentLease = await acquireOperation(
     speechAgentOpDir,
-    f.installationId,
     "successor-speech-agent",
+    f.installationId,
     { kind: "test-speech-agent" },
     selfIdentity.pidNamespace,
   );
-  t.after(() => speechAgentLease.release().catch(() => {}));
   const successorAgent = await startManagedKeyAgent({
     directory: speechAgentDir,
     socket: speechAgentSocket,
@@ -8286,7 +8308,9 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
     },
     capturedRoots: [f.dirs.plan, f.dirs.database, f.dirs.objects],
   });
-  t.after(() => successorAgent.close().catch(() => {}));
+  let speechClient: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;
+  const extraFrozenReleaseDirs: string[] = [];
+  try {
 
   // Verify gen-1 HTTP endpoint stays completely undisturbed while the second agent runs!
   const gen1Check = await httpsCall({
@@ -8447,7 +8471,113 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
   );
   assert.notEqual(tamperedInnerRes.exitCode, 0);
   assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+
+  // 2b. Present JSON null or false in managedInputsFile MUST fail closed pre-stop (0 stops)!
+  for (const [label, literal] of [
+    ["null", "null\n"],
+    ["false", "false\n"],
+  ] as const) {
+    await writeFile(managedInputsPath, literal, { mode: 0o600 });
+    const badLiteralRes = await runOperatorCli(
+      await makeSpeechCfg(`upgrade-speech-managed-${label}.json`, {
+        serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+      }),
+      "upgrade",
+    );
+    assert.notEqual(badLiteralRes.exitCode, 0, `expected refusal for managed-inputs=${label}`);
+    assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
+  }
+
+  // 2c. ENOENT managedInputsFile when successorPolicy omits publisherCustody (even if priorPolicy
+  //     carries publisherCustody!) MUST fail closed pre-stop with web2_upgrade_managed_inputs_unavailable (0 stops)!
+  await rm(managedInputsPath, { force: true });
+  const { publisherCustody: _removedSuccessorCustody, ...successorBodyWithoutCustody } =
+    f.successorPolicy.body;
+  const successorWithoutCustody = signRecord(
+    successorBodyWithoutCustody,
+    f.trust,
+    f.signingKey,
+  );
+  const missingRequiredManagedRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-missing-required-managed.json", {
+      successorPolicy: successorWithoutCustody,
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(missingRequiredManagedRes.exitCode, 0);
+  assert.match(missingRequiredManagedRes.stderr, /web2_upgrade_managed_inputs_unavailable/);
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
   await writeFile(managedInputsPath, canonical(signedManagedInputs) + "\n", { mode: 0o600 });
+
+  const rebindSuccessorPolicyReleaseRoot = (
+    relDir: string,
+    relBoot: SignedRecord<Web2BootstrapRelease>,
+  ) => {
+    const oldRoot = f.dirs.gen2Release;
+    const swap = (s: string) => (s.startsWith(oldRoot) ? relDir + s.slice(oldRoot.length) : s);
+    return signRecord(
+      {
+        ...f.successorPolicy.body,
+        bootstrapArtifactDigest: relBoot.body.artifactDigest,
+        bootstrapSourceDigest: relBoot.body.sourceDigest,
+        graph: {
+          ...f.successorPolicy.body.graph,
+          releaseRoot: relDir,
+          schemaPath: join(relDir, "workerd.capnp"),
+          migrationPlanFile: join(relDir, "migration-plan.json"),
+        },
+        target: {
+          ...f.successorPolicy.body.target,
+          allowedReadOnlyRoots: f.successorPolicy.body.target.allowedReadOnlyRoots.map(swap),
+          containers: f.successorPolicy.body.target.containers.map((c) => ({
+            ...c,
+            argv: c.argv.map(swap),
+            mounts: c.mounts.map((m) => ({
+              ...m,
+              source: swap(m.source),
+              target: swap(m.target),
+            })),
+          })),
+        },
+      },
+      f.trust,
+      f.signingKey,
+    );
+  };
+
+  // 2d. Mismatched signed successor web2-production-bootstrap.ts digest (e.g. a 17-key-only
+  //     successor release!) MUST fail closed pre-stop with web2_upgrade_successor_bootstrap_module_mismatch (0 stops)!
+  const mismatchedSuccessorDir = join(f.root, "release-gen2-17only");
+  extraFrozenReleaseDirs.push(mismatchedSuccessorDir);
+  const mismatchedSuccessorBootstrap = await createImmutableReleaseTree(
+    mismatchedSuccessorDir,
+    GEN2_SOURCE_HEAD,
+    f.gen2Bootstrap.body.sourceTree,
+    f.gen2Bootstrap.body.imageId,
+    f.gen2MigrationPlan,
+    "gen1", // omits current web2-production-bootstrap.ts -> mismatched digest!
+    f.trust,
+    f.signingKey,
+  );
+  const mismatchedSuccessorPolicy = rebindSuccessorPolicyReleaseRoot(
+    mismatchedSuccessorDir,
+    mismatchedSuccessorBootstrap,
+  );
+  const mismatchedBootstrapRes = await runOperatorCli(
+    await makeSpeechCfg("upgrade-speech-mismatched-successor-bootstrap.json", {
+      successorBootstrap: mismatchedSuccessorBootstrap,
+      successorPolicy: mismatchedSuccessorPolicy,
+      serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
+    }),
+    "upgrade",
+  );
+  assert.notEqual(mismatchedBootstrapRes.exitCode, 0);
+  assert.match(
+    mismatchedBootstrapRes.stderr,
+    /web2_upgrade_successor_bootstrap_module_mismatch/,
+  );
+  assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
 
   // 3. Missing key-agent row fails closed pre-stop via key-agent probe (0 stops)!
   const missingRowRes = await runOperatorCli(
@@ -8587,14 +8717,13 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
 
   // 4b. Open real community speech vault against the promoted backend.json + successor agent
   //     (provider API key stays unconfigured in vault until entered via Wizard).
-  const speechClient = await createManagedKeyClient({
+  speechClient = await createManagedKeyClient({
     socket: speechAgentSocket,
     installationId: f.installationId,
     authenticationKey: Buffer.from(speechAuthBytes),
     lease: speechAgentLease,
     web2SigningDirectory: speechSigningDir,
   });
-  t.after(() => speechClient.dispose());
   const promotedSpeech = promotedBackend.speech as { keyRef: string; keyGeneration: number };
   const speechVault = await openCommunitySpeechVault({
     stateRoot: f.dirs.state,
@@ -8647,5 +8776,189 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
   );
   const legacyRecoverOk = await runOperatorCli(legacyOfflineCfg, "upgrade");
   assert.equal(legacyRecoverOk.exitCode, 0, legacyRecoverOk.stderr);
+
+  // 7. True 17-key legacy successor backend.json (already pointing at successor bootstrap/policy
+  //    without `speech`, plus legacy receipt without serviceSpeechDigest) MUST refuse with explicit
+  //    web2_upgrade_legacy_17key_successor_boot_unsupported whether serviceSpeech is omitted or supplied!
+  const savedPromotedBackendText = await readFile(backendConfigPath, "utf8");
+  const { speech: _removedSpeech, ...legacy17SuccessorBackend } = JSON.parse(
+    savedPromotedBackendText,
+  ) as Record<string, unknown>;
+  await writeFile(backendConfigPath, JSON.stringify(legacy17SuccessorBackend) + "\n", { mode: 0o600 });
+  const legacy17OmittedRes = await runOperatorCli(legacyOfflineCfg, "upgrade");
+  assert.notEqual(legacy17OmittedRes.exitCode, 0);
+  assert.match(
+    legacy17OmittedRes.stderr,
+    /web2_upgrade_legacy_17key_successor_boot_unsupported/,
+  );
+  const legacy17WithSpeechRes = await runOperatorCli(goodSpeechCfg, "upgrade");
+  assert.notEqual(legacy17WithSpeechRes.exitCode, 0);
+  assert.match(
+    legacy17WithSpeechRes.stderr,
+    /web2_upgrade_legacy_17key_successor_boot_unsupported/,
+  );
+
+  // 8. Closed-world legacy 17-key allowlist:
+  //    - Known optional-speech ff43d8cf digest (3399cb94...) is admitted;
+  //    - Required-speech f56d5ef3 digest (0eecfc62956d1940d2597366aaa751bceda0acff16403424360a4b8555c07bcf),
+  //      current HEAD digest, mismatched files/sourceHashes, and omitted bootstrap MUST refuse!
+  const F56D5EF3_BOOTSTRAP_SHA256 =
+    "0eecfc62956d1940d2597366aaa751bceda0acff16403424360a4b8555c07bcf";
+  const FF43D8CF_BOOTSTRAP_SHA256 =
+    "3399cb94171f87cc36460524fa8f9209842aeeade45280b387d1b19de29a8fe4";
+  assert.equal(
+    isKnownLegacy17KeyCompatibleBootstrapRelease({
+      files: { "source/deploy/linux/web2-production-bootstrap.ts": FF43D8CF_BOOTSTRAP_SHA256 },
+      sourceHashes: { "deploy/linux/web2-production-bootstrap.ts": FF43D8CF_BOOTSTRAP_SHA256 },
+    }),
+    true,
+  );
+  assert.equal(
+    isKnownLegacy17KeyCompatibleBootstrapRelease({
+      files: { "source/deploy/linux/web2-production-bootstrap.ts": F56D5EF3_BOOTSTRAP_SHA256 },
+      sourceHashes: { "deploy/linux/web2-production-bootstrap.ts": F56D5EF3_BOOTSTRAP_SHA256 },
+    }),
+    false,
+  );
+  assert.equal(
+    isKnownLegacy17KeyCompatibleBootstrapRelease({
+      files: { "source/deploy/linux/web2-production-bootstrap.ts": FF43D8CF_BOOTSTRAP_SHA256 },
+      sourceHashes: { "deploy/linux/web2-production-bootstrap.ts": F56D5EF3_BOOTSTRAP_SHA256 },
+    }),
+    false,
+  );
+  assert.equal(
+    isKnownLegacy17KeyCompatibleBootstrapRelease({ files: {}, sourceHashes: {} }),
+    false,
+  );
+
+  // 8b. End-to-end CLI replay checks on 17-key already-promoted successor configs:
+  const savedLocalText = await readFile(serviceConfigPath, "utf8");
+  const savedProfileText = await readFile(runtimeProfilePath, "utf8");
+  const savedUpgradeText = await readFile(join(f.dirs.plan, "web2-upgrade.json"), "utf8");
+  const run17KeyReplayCase = async (
+    tag: string,
+    overrideBootstrapBytes?: Uint8Array,
+  ) => {
+    const relDir = join(f.root, `release-gen2-${tag}`);
+    extraFrozenReleaseDirs.push(relDir);
+    const relBoot = await createImmutableReleaseTree(
+      relDir,
+      GEN2_SOURCE_HEAD,
+      f.gen2Bootstrap.body.sourceTree,
+      f.gen2Bootstrap.body.imageId,
+      f.gen2MigrationPlan,
+      "gen1",
+      f.trust,
+      f.signingKey,
+      overrideBootstrapBytes,
+    );
+    const relPol = rebindSuccessorPolicyReleaseRoot(relDir, relBoot);
+    await writeFile(
+      backendConfigPath,
+      JSON.stringify({ ...legacy17SuccessorBackend, bootstrap: relBoot, bindingPolicy: relPol }) + "\n",
+      { mode: 0o600 },
+    );
+    await writeFile(
+      runtimeProfilePath,
+      JSON.stringify({
+        ...(JSON.parse(savedProfileText) as Record<string, unknown>),
+        backendConfigurationFile: join(relDir, "source/backend.ts"),
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    await writeFile(
+      serviceConfigPath,
+      JSON.stringify({
+        ...(JSON.parse(savedLocalText) as Record<string, unknown>),
+        release: relBoot,
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    const td = web2TargetDigest(
+      relPol.body.target,
+      relPol.body.ingress,
+      relPol.body.nativeRuntimeDirectory,
+    );
+    const appr = await f.signControllerApproval(
+      2,
+      relBoot.body.artifactDigest as Hex,
+      relBoot.body.sourceDigest as Hex,
+      td,
+    );
+    const compObj: CompletedWeb2UpgradeReceipt = {
+      ...legacyCompletedObj,
+      successorBootstrapDigest: canonicalDigest(relBoot),
+      successorPolicyDigest: canonicalDigest(relPol),
+      controllerApprovalDigest: canonicalDigest(appr),
+      targetDigest: td,
+    };
+    await writeFile(completedPath, JSON.stringify(compObj) + "\n", { mode: 0o600 });
+    const cfgP = join(f.root, `upgrade-speech-${tag}-offline.json`);
+    await writeFile(
+      cfgP,
+      JSON.stringify({
+        schema: "pirate.linux-web2-upgrade-operation/1",
+        installationId: f.installationId,
+        controlDirectory: f.dirs.control,
+        trust: f.trust,
+        priorPolicy: f.priorPolicy,
+        successorBootstrap: relBoot,
+        successorPolicy: relPol,
+        controllerApproval: appr,
+        rpcTransportUrl: "http://127.0.0.1:1/offline-unreachable",
+        serviceConfigurationFile: serviceConfigPath,
+        readback: { sessionCookieFile, expectedSessionAuthorId: f.gen1Session.authorId, timeoutMs: 25_000 },
+      } satisfies Web2UpgradeOperationConfiguration) + "\n",
+      { mode: 0o600 },
+    );
+    return runOperatorCli(cfgP, "upgrade");
+  };
+
+  // Unidentifiable synthetic 17-key successor (omits web2-production-bootstrap.ts) MUST fail closed!
+  const unknown17Res = await run17KeyReplayCase("unknown17", undefined);
+  assert.notEqual(unknown17Res.exitCode, 0);
+  assert.match(unknown17Res.stderr, /web2_upgrade_legacy_17key_successor_boot_unsupported/);
+
+  // When running inside a git checkout, also replay with actual git historical bytes for
+  // ff43d8cf (known optional-speech -> exits 0, preserves 17-key backend untouched) and
+  // f56d5ef3 (required-speech 0eecfc62... -> refuses with legacy_17key_successor_boot_unsupported)!
+  const readHistoricalBootstrap = async (rev: string): Promise<Uint8Array | null> => {
+    try {
+      const { stdout } = await execFileAsync(
+        "git",
+        ["show", `${rev}:deploy/linux/web2-production-bootstrap.ts`],
+        { encoding: "buffer", maxBuffer: 2 * 1024 * 1024 },
+      );
+      return new Uint8Array(stdout);
+    } catch {
+      return null;
+    }
+  };
+  const ff43Bytes = await readHistoricalBootstrap("ff43d8cf");
+  if (ff43Bytes && hash(ff43Bytes) === FF43D8CF_BOOTSTRAP_SHA256) {
+    const ff43ReplayRes = await run17KeyReplayCase("ff43d8cf17", ff43Bytes);
+    assert.equal(ff43ReplayRes.exitCode, 0, ff43ReplayRes.stderr);
+    const ff43BackendAfter = await readPrivateJSON<Record<string, unknown>>(backendConfigPath, 16 * 1024 ** 2);
+    assert.equal(Object.keys(ff43BackendAfter).length, 17);
+    assert.equal(Object.hasOwn(ff43BackendAfter, "speech"), false);
+  }
+  const f56dBytes = await readHistoricalBootstrap("f56d5ef3");
+  if (f56dBytes && hash(f56dBytes) === F56D5EF3_BOOTSTRAP_SHA256) {
+    const f56dReplayRes = await run17KeyReplayCase("f56d5ef317", f56dBytes);
+    assert.notEqual(f56dReplayRes.exitCode, 0);
+    assert.match(f56dReplayRes.stderr, /web2_upgrade_legacy_17key_successor_boot_unsupported/);
+  }
+
+  await writeFile(backendConfigPath, savedPromotedBackendText, { mode: 0o600 });
+  await writeFile(runtimeProfilePath, savedProfileText, { mode: 0o600 });
+  await writeFile(serviceConfigPath, savedLocalText, { mode: 0o600 });
+  await writeFile(join(f.dirs.plan, "web2-upgrade.json"), savedUpgradeText, { mode: 0o600 });
   await writeFile(completedPath, savedCompletedText, { mode: 0o600 });
+  } finally {
+    speechClient?.dispose();
+    await successorAgent.close().catch(() => {});
+    await speechAgentLease.release().catch(() => {});
+    for (const d of extraFrozenReleaseDirs) await restoreWritable(d);
+  }
 });

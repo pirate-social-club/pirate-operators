@@ -8,6 +8,7 @@ import { lstat, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import type { Hex } from "viem";
 import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
@@ -1097,7 +1098,7 @@ interface ServiceBootPromotionPlan {
   serviceConfigurationFile: string;
   runtimeProfileFile: string;
   backendConfigurationFile: string;
-  effectiveServiceSpeech: Web2ServiceSpeechKeyReference;
+  effectiveServiceSpeech?: Web2ServiceSpeechKeyReference;
   promote(lease: OperationLease): Promise<void>;
 }
 
@@ -1166,6 +1167,45 @@ function isTrustAnchorShape(raw: unknown): raw is TrustAnchor {
   );
 }
 
+/** Closed-world allowlist of historical deploy/linux/web2-production-bootstrap.ts
+ * SHA-256 digests (from b427d02b through ff43d8cf before #145) whose production
+ * bootstrap accepted a 17-key backend.json without `speech`. Any required-speech
+ * digest (including f56d5ef3 0eecfc62...) or unknown/absent digest fails closed. */
+export const KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S: ReadonlySet<string> =
+  new Set([
+    "8b113b3e6dc163eef194b216380e5e5dd56d7a6647de224b4b7fc91bcde878c7", // b427d02b (gen-1 17-key only)
+    "a95ab165431f12550677f98ffaf723f32da596870ecf8e660fd838300917c0d3", // d3b4a18c (17-key only)
+    "381d5d1773b88e680616ed49a2d1652e56c83f2eb165897b7a3a640d570f878c", // 76693bfe (17-key only)
+    "1d9b760f8da6bf48c910dcc822c578fb19c27cf0a35b043993d35368b744f41a", // 57025528 (optional speech)
+    "94b35208b12a0d04809533423fa7d2da7b5ed6cf1666d94ca0e88dbeb861748a", // f9b9836f (optional speech)
+    "31172f9db92055492bfa78fa186f1c9753cb75a847fe10647fda9797d3d05f23", // b5b97636 (optional speech)
+    "d9ce1e84af765e37e1fd838a6e7b5012e660b90b302224a22626c8294c34956a", // d7024db2 (optional speech)
+    "3399cb94171f87cc36460524fa8f9209842aeeade45280b387d1b19de29a8fe4", // 518fd4ce..ff43d8cf (optional speech)
+  ]);
+
+export function isKnownLegacy17KeyCompatibleBootstrapRelease(
+  release: Pick<Web2BootstrapRelease, "files" | "sourceHashes">,
+): boolean {
+  const fileSha = release.files["source/deploy/linux/web2-production-bootstrap.ts"];
+  const sourceSha = release.sourceHashes["deploy/linux/web2-production-bootstrap.ts"];
+  return (
+    typeof fileSha === "string" &&
+    fileSha === sourceSha &&
+    KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S.has(fileSha)
+  );
+}
+
+let cachedRunningProductionBootstrapSha256: string | undefined;
+async function runningProductionBootstrapSha256(): Promise<string> {
+  if (!cachedRunningProductionBootstrapSha256) {
+    const modulePath = fileURLToPath(
+      new URL("./web2-production-bootstrap.ts", import.meta.url),
+    );
+    cachedRunningProductionBootstrapSha256 = hash(await readFile(modulePath));
+  }
+  return cachedRunningProductionBootstrapSha256;
+}
+
 async function collectReservedNonSpeechKeyRefs(input: {
   backendConfig: Record<string, unknown>;
   installationId: string;
@@ -1216,26 +1256,35 @@ async function collectReservedNonSpeechKeyRefs(input: {
     "web2_upgrade_managed_inputs_invalid",
     409,
   );
-  const hasPolicyCustody =
-    Object.hasOwn(successorPolicyBody, "publisherCustody") ||
-    Object.hasOwn(priorPolicyBody, "publisherCustody");
-  let managedRecord: SignedRecord<InstalledWeb2ManagedServiceInputs> | undefined;
+  // Mirror successor startup (web2-production-bootstrap.ts): managedInputsFile
+  // may be ENOENT only when the successor policy carries publisherCustody.
+  const successorHasPolicyCustody = Object.hasOwn(
+    successorPolicyBody,
+    "publisherCustody",
+  );
+  let managedRecordPresent = false;
+  let managedRecord: unknown = undefined;
   try {
-    managedRecord = await readPrivateJSON<
-      SignedRecord<InstalledWeb2ManagedServiceInputs>
-    >(managedInputsFile, 16 * 1024 ** 2);
+    managedRecord = await readPrivateJSON<unknown>(
+      managedInputsFile,
+      16 * 1024 ** 2,
+    );
+    managedRecordPresent = true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && hasPolicyCustody) {
-      managedRecord = undefined;
+    if (
+      (error as NodeJS.ErrnoException)?.code === "ENOENT" &&
+      successorHasPolicyCustody
+    ) {
+      managedRecordPresent = false;
     } else if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
       insist(false, "web2_upgrade_managed_inputs_unavailable", 409);
     } else {
       throw error;
     }
   }
-  if (managedRecord) {
+  if (managedRecordPresent) {
     const verified = authenticateInstalledWeb2ManagedServiceInputs(
-      managedRecord,
+      managedRecord as SignedRecord<InstalledWeb2ManagedServiceInputs>,
       managedInputsTrust,
       installationId,
     );
@@ -1254,6 +1303,12 @@ async function validateAndPlanServiceBootPromotion(input: {
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   serviceSpeech?: Web2ServiceSpeechKeyReference;
   verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
+  /** True ONLY on completed-receipt replay when existingCompleted has no
+   * serviceSpeechDigest and the caller omitted serviceSpeech. Allows read-only
+   * offline replay of a genuinely completed 17-key optional-speech installation
+   * without mutating it, while still failing closed on forward upgrades and on
+   * required-speech successors. */
+  allowCompletedLegacy17KeyReplay?: boolean;
 }): Promise<ServiceBootPromotionPlan> {
   const { serviceConfigurationFile, installationId, trust } = input;
   insist(
@@ -1270,6 +1325,16 @@ async function validateAndPlanServiceBootPromotion(input: {
   const priorPolicyBody = verifyRecord(input.priorPolicy, trust);
   const successorBootstrapBody = verifyRecord(input.successorBootstrap, trust);
   const successorPolicyBody = verifyRecord(input.successorPolicy, trust);
+  const expectedBootstrapModuleSha = await runningProductionBootstrapSha256();
+  const successorMatchesRunningBootstrap =
+    successorBootstrapBody.files[
+      "source/deploy/linux/web2-production-bootstrap.ts"
+    ] === expectedBootstrapModuleSha &&
+    successorBootstrapBody.sourceHashes[
+      "deploy/linux/web2-production-bootstrap.ts"
+    ] === expectedBootstrapModuleSha;
+  const successorIsKnownLegacy17KeyCompatible =
+    isKnownLegacy17KeyCompatibleBootstrapRelease(successorBootstrapBody);
   const priorBackendPath = join(
     priorPolicyBody.graph.releaseRoot,
     "source/backend.ts",
@@ -1359,34 +1424,6 @@ async function validateAndPlanServiceBootPromotion(input: {
     "web2_upgrade_service_boot_entry_mismatch",
     409,
   );
-  const existingSpeech = backendHasSpeech
-    ? parseServiceSpeechKeyReference(
-        backendConfig.speech,
-        "web2_upgrade_service_boot_entry_mismatch",
-      )
-    : undefined;
-  const requestedSpeech =
-    input.serviceSpeech !== undefined
-      ? parseServiceSpeechKeyReference(
-          input.serviceSpeech,
-          "web2_upgrade_service_speech_invalid",
-        )
-      : undefined;
-  const plannedSpeech = requestedSpeech ?? existingSpeech;
-  if (!plannedSpeech) {
-    insist(false, "web2_upgrade_service_speech_required", 400);
-  }
-  const reservedRefs = await collectReservedNonSpeechKeyRefs({
-    backendConfig,
-    installationId,
-    priorPolicyBody,
-    successorPolicyBody,
-  });
-  insist(
-    !reservedRefs.has(plannedSpeech.keyRef),
-    "web2_upgrade_service_speech_key_ref_reused",
-    400,
-  );
   const backendBootstrapRec =
     backendConfig.bootstrap as SignedRecord<Web2BootstrapRelease>;
   const backendPolicyRec =
@@ -1422,6 +1459,95 @@ async function validateAndPlanServiceBootPromotion(input: {
     canonicalDigest(backendPolicyRec) === canonicalDigest(input.priorPolicy);
   const backendPolicyMatchesSuccessor =
     canonicalDigest(backendPolicyRec) === canonicalDigest(input.successorPolicy);
+  if (
+    input.allowCompletedLegacy17KeyReplay === true &&
+    successorIsKnownLegacy17KeyCompatible &&
+    localMatchesSuccessor &&
+    parsedRuntimeProfile.backendConfigurationFile === successorBackendPath &&
+    backendBootstrapMatchesSuccessor &&
+    backendPolicyMatchesSuccessor &&
+    !backendHasSpeech
+  ) {
+    // Preserve read-only offline replay of an already-completed installation
+    // whose signed successor bootstrap is in the closed-world allowlist of
+    // historical 17-key-compatible releases (e.g. ff43d8cf before #145).
+    const preservedBackendDigest = canonicalDigest(backendConfig);
+    const preservedProfileDigest = canonicalDigest(rawRuntimeProfile);
+    const preservedLocalDigest = canonicalDigest(localConfig);
+    return {
+      serviceConfigurationFile,
+      runtimeProfileFile,
+      backendConfigurationFile,
+      async promote(lease: OperationLease) {
+        await lease.assertHeld();
+        const currentBackend = await readPrivateJSON<unknown>(
+          backendConfigurationFile,
+          16 * 1024 ** 2,
+        );
+        const currentProfile = await readPrivateJSON<unknown>(
+          runtimeProfileFile,
+          65536,
+        );
+        const currentLocal = await readPrivateJSON<unknown>(
+          serviceConfigurationFile,
+          16 * 1024 ** 2,
+        );
+        insist(
+          canonicalDigest(currentBackend) === preservedBackendDigest &&
+            canonicalDigest(currentProfile) === preservedProfileDigest &&
+            canonicalDigest(currentLocal) === preservedLocalDigest,
+          "web2_upgrade_service_boot_entry_mismatch",
+          409,
+        );
+      },
+    };
+  }
+  if (
+    backendBootstrapMatchesSuccessor &&
+    backendPolicyMatchesSuccessor &&
+    !backendHasSpeech
+  ) {
+    // Any 17-key already-promoted successor whose bootstrap is NOT in the closed-world
+    // legacy-17-key allowlist (including f56d5ef3 0eecfc62..., current HEAD, or any
+    // unknown/unlisted release) fails closed explicitly.
+    insist(false, "web2_upgrade_legacy_17key_successor_boot_unsupported", 409);
+  }
+  // Cryptographically bind the CLI's in-process bootstrap validator to the signed
+  // successor release inventory before stopping generation 1 so this planner cannot
+  // emit an 18-key backend.json for a 17-key-only or mismatched successor release.
+  insist(
+    successorMatchesRunningBootstrap,
+    "web2_upgrade_successor_bootstrap_module_mismatch",
+    409,
+  );
+  const existingSpeech = backendHasSpeech
+    ? parseServiceSpeechKeyReference(
+        backendConfig.speech,
+        "web2_upgrade_service_boot_entry_mismatch",
+      )
+    : undefined;
+  const requestedSpeech =
+    input.serviceSpeech !== undefined
+      ? parseServiceSpeechKeyReference(
+          input.serviceSpeech,
+          "web2_upgrade_service_speech_invalid",
+        )
+      : undefined;
+  const plannedSpeech = requestedSpeech ?? existingSpeech;
+  if (!plannedSpeech) {
+    insist(false, "web2_upgrade_service_speech_required", 400);
+  }
+  const reservedRefs = await collectReservedNonSpeechKeyRefs({
+    backendConfig,
+    installationId,
+    priorPolicyBody,
+    successorPolicyBody,
+  });
+  insist(
+    !reservedRefs.has(plannedSpeech.keyRef),
+    "web2_upgrade_service_speech_key_ref_reused",
+    400,
+  );
   const backendSpeechMatchesSuccessor =
     existingSpeech !== undefined &&
     canonical(existingSpeech) === canonical(plannedSpeech);
@@ -2293,6 +2419,8 @@ export async function executeWeb2StatePreservingUpgrade(
           "web2_upgrade_service_speech_invalid",
         )
       : undefined;
+  const existingCompleted =
+    await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
         serviceConfigurationFile: captured.serviceConfigurationFile,
@@ -2307,6 +2435,10 @@ export async function executeWeb2StatePreservingUpgrade(
         ...(inputs.verifyServiceSpeechKey
           ? { verifyServiceSpeechKey: inputs.verifyServiceSpeechKey }
           : {}),
+        allowCompletedLegacy17KeyReplay:
+          existingCompleted !== null &&
+          existingCompleted.serviceSpeechDigest === undefined &&
+          normalizedServiceSpeech === undefined,
       })
     : undefined;
   const effectiveServiceSpeech =
@@ -2402,8 +2534,6 @@ export async function executeWeb2StatePreservingUpgrade(
   // Verify local durable completion evidence BEFORE requiring live policy expiry
   // or fresh remote chain authority so lost replies and cleanup-tail retries
   // recover offline without repeating any signing or container effects.
-  const existingCompleted =
-    await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
   let journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
   if (existingCompleted) {
     if (
@@ -3852,6 +3982,9 @@ export async function tryRecoverCompletedWeb2Upgrade(
         ...(normalizedServiceSpeech
           ? { serviceSpeech: normalizedServiceSpeech }
           : {}),
+        allowCompletedLegacy17KeyReplay:
+          existingCompleted.serviceSpeechDigest === undefined &&
+          normalizedServiceSpeech === undefined,
       })
     : undefined;
   const effectiveServiceSpeech =
