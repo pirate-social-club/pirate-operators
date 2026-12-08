@@ -38,7 +38,52 @@ jobs:
       - name: Build actual contracts for the Web2 browser journey
         working-directory: .
         run: forge build
-      - run: npx playwright install --with-deps chromium
+      - name: Resolve Playwright dependency cache keys
+        id: pw-cache-keys
+        working-directory: .
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/community-wizard
+      - name: Restore Playwright system apt cache
+        id: pw-apt-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
+          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
+      - name: Install Playwright system dependencies
+        id: pw-apt-install
+        working-directory: .
+        # Script worst case: 6m25s cold / 7m35s warm-fallback; 9m leaves >1m margin.
+        timeout-minutes: 9
+        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/community-wizard --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
+      - name: Save Playwright system apt cache
+        if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
+          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
+      - name: Restore Playwright Chromium browser cache
+        id: pw-browser-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
+      - name: Install Playwright Chromium
+        working-directory: .
+        # Script worst case: 3 * (75s + 10s) + 15s = 4m30s; 6m leaves 1m30s margin.
+        timeout-minutes: 6
+        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/community-wizard
+      - name: Save Playwright Chromium browser cache
+        if: steps.pw-browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
       - run: npm run check
       - run: npm run build-storybook
       - run: npm run test:browser
