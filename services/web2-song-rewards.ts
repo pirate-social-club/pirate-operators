@@ -29,6 +29,11 @@ import type {
   RewardSources,
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
+import {
+  MEGAPOT_DEFAULT_RPC_URL,
+  megapotPurchase,
+  megapotWinnings,
+} from "../packages/rewards/megapot.ts";
 import { MAX_QUALIFIER_RESULTS, offerInput } from "../packages/rewards/offers.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -323,7 +328,63 @@ export function web2StudyRewardSourceHash(input: {
   }) as Hex;
 }
 
-export interface Web2SimulatedSongRewardSourcesInput {
+export function assertPublicHttpsRewardsUrl(
+  raw: unknown,
+  code: string,
+  status = 409,
+): URL {
+  insist(typeof raw === "string" && raw.length > 0, code, status);
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    insist(false, code, status);
+  }
+  const host = parsed!.hostname.toLowerCase();
+  const bareHost = host.startsWith("[") && host.endsWith("]")
+    ? host.slice(1, -1)
+    : host;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bareHost);
+  const isPrivateIpv4 =
+    ipv4 !== null &&
+    (() => {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168)
+      );
+    })();
+  const isPrivateIpv6 =
+    bareHost === "::1" ||
+    bareHost === "::" ||
+    bareHost.startsWith("fc") ||
+    bareHost.startsWith("fd") ||
+    bareHost.startsWith("fe80:");
+  const isLocalOrTest =
+    isPrivateIpv4 ||
+    isPrivateIpv6 ||
+    bareHost === "localhost" ||
+    bareHost.endsWith(".localhost") ||
+    bareHost.endsWith(".local") ||
+    bareHost.endsWith(".example") ||
+    bareHost.endsWith(".test") ||
+    bareHost.endsWith(".invalid");
+  insist(
+    parsed!.protocol === "https:" &&
+      !parsed!.username &&
+      !parsed!.password &&
+      !isLocalOrTest,
+    code,
+    status,
+  );
+  return parsed!;
+}
+
+export interface Web2SongRewardSourcesBaseInput {
   db: D1Database;
   config: CommunityConfig;
   profile: RewardsProfile;
@@ -351,7 +412,19 @@ export interface Web2SimulatedSongRewardSourcesInput {
     reader: CategoricalRewardReader;
     reads: Pick<PublicReadPorts, "client">;
   };
+}
+
+export interface Web2SimulatedSongRewardSourcesInput
+  extends Web2SongRewardSourcesBaseInput {
   prizeUsdcAtomic: string;
+}
+
+export interface Web2LiveTestnetSongRewardSourcesInput
+  extends Web2SongRewardSourcesBaseInput {
+  /** Base mainnet (8453) HTTPS RPC URL for Megapot receipt verification. */
+  megapotRpcUrl?: string;
+  /** Optional transport override for offline CI tests only. */
+  megapotFetch?: typeof fetch;
 }
 
 type Cutoff = { number: bigint; timestamp: bigint; hash: Hex };
@@ -384,26 +457,12 @@ function deduplicateQualifiers(
 }
 
 /**
- * Offline simulated Web2 song-reward source:
- * - Models one ticket per song and drawing (enforced at attachment).
- * - Implements the owner ruling that anyone who genuinely sings earns an equal
- *   share: qualifies operator-signed Karaoke results in `karaoke_state` matching
- *   community, song key, and `[opensAt, cutoffAt)` with actual singing audio and
- *   at least one assessed line (no minimum score or measured-line cutoff), while
- *   excluding forged, unattempted/empty, and out-of-window rows and deduplicating
- *   repeated takes per account.
- * - Pushes community, song-key, and offer-window filtering into SQL so unrelated
- *   history never consumes scan budget or hides an in-window singer, and fails
- *   closed rather than silently truncating if matching results exceed the bound.
- * - Uses simulated purchase and settlement evidence only; no live network,
- *   private key, or real financial operation occurs here.
+ * Shared Web2 song-reward qualifier and closure reader used by both offline
+ * simulated rehearsals and Scope 1 real manual-pilot installs (Karaoke,
+ * private v5 Study with close-time repair, and canonical DanceVerdictsV2).
  */
-export function web2SimulatedSongRewardSources(
-  input: Web2SimulatedSongRewardSourcesInput,
-): RewardSources {
+function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
   const profile = structuredClone(input.profile);
-  insist(profile.mode === "simulated", "web2_simulated_rewards_required", 503);
-  const prizeUsdcAtomic = rewardAmount(input.prizeUsdcAtomic).toString();
   const hasKaraoke = input.operatorAddress !== undefined;
   const operatorAddress = hasKaraoke
     ? (rewardAddress(input.operatorAddress!) as Address)
@@ -1037,7 +1096,7 @@ export function web2SimulatedSongRewardSources(
   };
 
   return {
-    mode: "simulated",
+    profile,
     ...(studySourceHash !== null || danceSourceHash !== null
       ? {
           resultSources: {
@@ -1047,31 +1106,6 @@ export function web2SimulatedSongRewardSources(
           },
         }
       : {}),
-    async purchase(offer: RewardOfferInput, current: RewardsProfile) {
-      insist(
-        canonical(current) === canonical(profile) &&
-          current.mode === "simulated",
-        "reward_purchase_mode_mismatch",
-        503,
-      );
-      insist(
-        offer.ticketIds.length === 1,
-        "web2_reward_single_ticket_required",
-        409,
-      );
-      return {
-        mode: "simulated",
-        receiptHash: hashJson({
-          schema: "pirate.web2-simulated-purchase/1",
-          programId: profile.programId,
-          offerId: offer.offerId,
-          drawingId: offer.drawingId,
-          songKey: offer.songKey,
-          purchaseHash: offer.purchaseHash,
-          ticketIds: offer.ticketIds,
-        }),
-      };
-    },
     async qualifiers(offer: RewardOfferInput): Promise<QualificationEntry[]> {
       const pins = pinnedFor(offer);
       if (danceSourceHash !== null && pins.includes(danceSourceHash)) {
@@ -1171,6 +1205,58 @@ export function web2SimulatedSongRewardSources(
           },
         }
       : {}),
+  };
+}
+
+/**
+ * Offline simulated Web2 song-reward source:
+ * - Models one ticket per song and drawing (enforced at attachment).
+ * - Reuses the shared Karaoke, Study, and canonical Dance V2 qualifier readers.
+ * - Uses simulated purchase and settlement evidence only; no live network,
+ *   private key, or real financial operation occurs here.
+ */
+export function web2SimulatedSongRewardSources(
+  input: Web2SimulatedSongRewardSourcesInput,
+): RewardSources {
+  insist(
+    input.profile.mode === "simulated",
+    "web2_simulated_rewards_required",
+    503,
+  );
+  const prizeUsdcAtomic = rewardAmount(input.prizeUsdcAtomic).toString();
+  const { profile, resultSources, qualifiers, closure } =
+    web2SongRewardQualifierBase(input);
+
+  return {
+    mode: "simulated",
+    ...(resultSources ? { resultSources } : {}),
+    async purchase(offer: RewardOfferInput, current: RewardsProfile) {
+      insist(
+        canonical(current) === canonical(profile) &&
+          current.mode === "simulated",
+        "reward_purchase_mode_mismatch",
+        503,
+      );
+      insist(
+        offer.ticketIds.length === 1,
+        "web2_reward_single_ticket_required",
+        409,
+      );
+      return {
+        mode: "simulated",
+        receiptHash: hashJson({
+          schema: "pirate.web2-simulated-purchase/1",
+          programId: profile.programId,
+          offerId: offer.offerId,
+          drawingId: offer.drawingId,
+          songKey: offer.songKey,
+          purchaseHash: offer.purchaseHash,
+          ticketIds: offer.ticketIds,
+        }),
+      };
+    },
+    qualifiers,
+    ...(closure ? { closure } : {}),
     async winnings(
       offer: RewardOfferInput,
       current: RewardsProfile,
@@ -1198,6 +1284,92 @@ export function web2SimulatedSongRewardSources(
           ticketIds: offer.ticketIds,
           usdcAtomic: prizeUsdcAtomic,
         }),
+      };
+    },
+  };
+}
+
+/**
+ * Scope 1 real manual-pilot Web2 song-reward source (D11):
+ * - Reuses the shared Web2 Karaoke, Study (with close-time repair), and
+ *   canonical Dance V2 qualifier/closure readers.
+ * - Verifies real Base mainnet (8453) Megapot v2 ticket purchase and winnings
+ *   collection receipts through `megapotPurchase` / `megapotWinnings`.
+ * - Caps real-money exposure per offer at one 1 USDC ticket (`ticketIds.length === 1`).
+ * - Refuses simulated `rehearsal` / `rehearsalHistory` profiles so no simulated
+ *   offer can ever be attached in this mode (D5, D11).
+ */
+export function web2LiveTestnetSongRewardSources(
+  input: Web2LiveTestnetSongRewardSourcesInput,
+): RewardSources {
+  insist(
+    input.profile.mode === "live-testnet",
+    "web2_live_rewards_required",
+    503,
+  );
+  insist(
+    input.profile.rehearsal === undefined &&
+      input.profile.rehearsalHistory === undefined,
+    "web2_live_rewards_rehearsal_refused",
+    503,
+  );
+  const rpcUrl = input.megapotRpcUrl ?? MEGAPOT_DEFAULT_RPC_URL;
+  assertPublicHttpsRewardsUrl(rpcUrl, "web2_live_rewards_megapot_rpc_invalid", 503);
+  const megapotOptions = {
+    rpcUrl,
+    ...(input.megapotFetch ? { fetchFn: input.megapotFetch } : {}),
+  };
+  const { profile, resultSources, qualifiers, closure } =
+    web2SongRewardQualifierBase(input);
+
+  return {
+    mode: "live-testnet",
+    ...(resultSources ? { resultSources } : {}),
+    async purchase(offer: RewardOfferInput, current: RewardsProfile) {
+      insist(
+        canonical(current) === canonical(profile) &&
+          current.mode === "live-testnet",
+        "reward_purchase_mode_mismatch",
+        503,
+      );
+      insist(
+        current.rehearsal === undefined &&
+          current.rehearsalHistory === undefined,
+        "web2_live_rewards_rehearsal_refused",
+        503,
+      );
+      insist(
+        offer.ticketIds.length === 1,
+        "web2_reward_single_ticket_required",
+        409,
+      );
+      return {
+        mode: "live-testnet",
+        ...(await megapotPurchase(offer, current, megapotOptions)),
+      };
+    },
+    qualifiers,
+    ...(closure ? { closure } : {}),
+    async winnings(
+      offer: RewardOfferInput,
+      current: RewardsProfile,
+      claimHash?: string,
+    ) {
+      insist(
+        canonical(current) === canonical(profile) &&
+          current.mode === "live-testnet",
+        "reward_settlement_mode_mismatch",
+        503,
+      );
+      insist(
+        current.rehearsal === undefined &&
+          current.rehearsalHistory === undefined,
+        "web2_live_rewards_rehearsal_refused",
+        503,
+      );
+      return {
+        mode: "live-testnet",
+        ...(await megapotWinnings(offer, current, claimHash, megapotOptions)),
       };
     },
   };

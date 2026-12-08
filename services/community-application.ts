@@ -99,10 +99,13 @@ import {
   requirePrivateStudy,
 } from "./community-private-practice.ts";
 import {
+  assertPublicHttpsRewardsUrl,
   repairScheduledStudyRewardResults,
+  web2LiveTestnetSongRewardSources,
   web2SimulatedSongRewardSources,
   web2StudyRewardSourceHash,
 } from "./web2-song-rewards.ts";
+import { MEGAPOT_DEFAULT_RPC_URL } from "../packages/rewards/megapot.ts";
 import {
   fetchPrivateStudyV5Result,
   type StudyOperatorPorts,
@@ -260,6 +263,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
   WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL?: string;
   WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL?: string;
+  WEB2_REWARDS_MEGAPOT_RPC_URL?: string;
   WEB2_REWARDS_STUDY_SOURCE_HASH?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
@@ -331,7 +335,10 @@ export interface CommunityDependencies {
   pirateNamesProxy?: PirateNamesProxyConfig;
   alignmentTransport?: ProviderTransport;
   now?: () => number;
-  rewards?: Omit<RewardsApiPorts, "db" | "profile" | "now">;
+  rewards?: Partial<Omit<RewardsApiPorts, "db" | "profile" | "now">> & {
+    megapotFetch?: typeof fetch;
+    veryFetch?: typeof fetch;
+  };
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
   privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
@@ -1126,9 +1133,54 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
-      const web2DanceRewardReader =
+      if (web2 && profile.mode === "simulated") {
+        insist(
+          env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
+          "web2_simulated_rewards_megapot_rpc_refused",
+          503,
+        );
+      }
+      const web2LiveMegapotRpcUrl =
+        web2 && profile.mode === "live-testnet"
+          ? (() => {
+              insist(
+                profile.rehearsal === undefined &&
+                  profile.rehearsalHistory === undefined,
+                "web2_live_rewards_rehearsal_refused",
+                503,
+              );
+              insist(
+                env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
+                  env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
+                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
+                "web2_live_rewards_simulated_input_refused",
+                503,
+              );
+              insist(
+                env.REWARDS_RESULT_SOURCE_JSON === undefined,
+                "web2_live_rewards_result_source_refused",
+                503,
+              );
+              assertPublicHttpsRewardsUrl(
+                profile.rpcUrl,
+                "web2_live_rewards_rpc_invalid",
+                503,
+              );
+              const rpcUrl =
+                env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
+              assertPublicHttpsRewardsUrl(
+                rpcUrl,
+                "web2_live_rewards_megapot_rpc_invalid",
+                503,
+              );
+              return rpcUrl;
+            })()
+          : undefined;
+      const web2RewardsMode =
         web2 &&
-        profile.mode === "simulated" &&
+        (profile.mode === "simulated" || profile.mode === "live-testnet");
+      const web2DanceRewardReader =
+        web2RewardsMode &&
         privatePractice?.activities.dance?.kind === "private-v2" &&
         env.DANCE_PRIVATE_V2_SOURCE_JSON
           ? createCanonicalDanceV2RewardReaderFromEnv({
@@ -1142,8 +1194,7 @@ async function communityFetchBusiness(
         privatePractice?.activities.karaoke && env.KARAOKE_OPERATOR_ADDRESS,
       );
       const web2StudyRewardConfig =
-        web2 &&
-        profile.mode === "simulated" &&
+        web2RewardsMode &&
         privatePractice?.activities.study?.kind === "private-v5" &&
         env.STUDY_RUNTIME === "private-v5" &&
         env.STUDY_PRIVATE_V5_PROFILE &&
@@ -1213,21 +1264,17 @@ async function communityFetchBusiness(
             })()
           : undefined;
       if (
-        web2 &&
-        profile.mode === "simulated" &&
+        web2RewardsMode &&
         web2StudyRewardConfig === undefined &&
         env.WEB2_REWARDS_STUDY_SOURCE_HASH !== undefined
       ) {
         insist(false, "study_reward_source_changed", 503);
       }
-      const web2SimulatedSources =
-        web2 &&
-        profile.mode === "simulated" &&
-        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
-        (hasWeb2KaraokeRewards ||
-          web2StudyRewardConfig !== undefined ||
-          web2DanceRewardReader !== undefined)
-          ? web2SimulatedSongRewardSources({
+      const web2RewardBaseInput =
+        hasWeb2KaraokeRewards ||
+        web2StudyRewardConfig !== undefined ||
+        web2DanceRewardReader !== undefined
+          ? {
               db: env.DB,
               config,
               profile,
@@ -1252,12 +1299,35 @@ async function communityFetchBusiness(
                     },
                   }
                 : {}),
+            }
+          : undefined;
+      const web2SimulatedSources =
+        web2 &&
+        profile.mode === "simulated" &&
+        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
+        web2RewardBaseInput !== undefined
+          ? web2SimulatedSongRewardSources({
+              ...web2RewardBaseInput,
               prizeUsdcAtomic: env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC,
+            })
+          : undefined;
+      const web2LiveTestnetSources =
+        web2 &&
+        profile.mode === "live-testnet" &&
+        env.REWARDS_RESULT_SOURCE_JSON === undefined &&
+        web2RewardBaseInput !== undefined
+          ? web2LiveTestnetSongRewardSources({
+              ...web2RewardBaseInput,
+              megapotRpcUrl: web2LiveMegapotRpcUrl,
+              ...(ports.rewards?.megapotFetch
+                ? { megapotFetch: ports.rewards.megapotFetch }
+                : {}),
             })
           : undefined;
       const sources =
         ports.rewards?.sources ??
         web2SimulatedSources ??
+        web2LiveTestnetSources ??
         (profile.mode === "live-testnet" && env.REWARDS_RESULT_SOURCE_JSON
           ? liveRewardSources({
               db: env.DB,
@@ -1320,7 +1390,7 @@ async function communityFetchBusiness(
                   insist(false, "web2_simulated_very_endpoints_required", 503);
                 },
               }
-          : rewardVeryProvider(fetch));
+          : rewardVeryProvider(ports.rewards?.veryFetch ?? fetch));
       const readChainCutoffTimestamp = () =>
         confirmedRewardTimestamp(
           {
