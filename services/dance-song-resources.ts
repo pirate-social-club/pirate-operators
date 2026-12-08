@@ -33,7 +33,7 @@ import {
   joinDanceFences,
   type HostRow,
 } from "./dance-account-facts-store.ts";
-import type { PublicReadPorts } from "./community-public.ts";
+import { publicSongs, type PublicReadPorts } from "./community-public.ts";
 import type { DanceSelectedSong } from "./dance-selected-catalogue.ts";
 
 export function createDanceSongResources(input: {
@@ -209,12 +209,26 @@ export function createDanceSongResources(input: {
   }
   async function publication(songKey: string, s: DanceSelectedSong) {
     const head = await verifiedPostsHead(reads.client, reads.profile, config);
-    const scan = await db
-      .prepare(
-        "SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE chain_id=6343 AND contract_address=?",
-      )
-      .bind(config.postsContract)
-      .first<{ next_block: string; checkpoint_hash: string }>();
+    const readScan = () =>
+      db
+        .prepare(
+          "SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE chain_id=6343 AND contract_address=?",
+        )
+        .bind(config.postsContract)
+        .first<{ next_block: string; checkpoint_hash: string | null }>();
+    let scan = await readScan();
+    // Refresh an absent or lagging index cursor through the verified Posts reader
+    // so normal chain advancement during capture or direct Dance entry does not
+    // depend on an unrelated /api/feed read catching up first.
+    if (
+      !scan ||
+      (Boolean(scan.checkpoint_hash) &&
+        /^[0-9]+$/.test(scan.next_block) &&
+        BigInt(scan.next_block) <= head)
+    ) {
+      await publicSongs(db, config, reads, s.postId);
+      scan = await readScan();
+    }
     insist(
       scan &&
         /^[0-9]+$/.test(scan.next_block) &&
