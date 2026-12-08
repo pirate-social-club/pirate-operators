@@ -12,7 +12,7 @@
  * - Operator queue and operator detail emit only a minimal blind projection
  *   omitting participant accountId, wallet, consent, and video release choice.
  */
-import type { Address, Hex } from "viem";
+import { zeroHash, type Address, type Hex } from "viem";
 import {
   bytes32,
   canonical,
@@ -390,10 +390,7 @@ export class DancePrivateReviewService {
   }
 
   private operatorDisclosure(): DanceOperatorDisclosure | undefined {
-    const rc = this.catalogue.reviewerConsent;
-    if (!this.verdictPublisher || !rc || rc.admission !== "admitted")
-      return undefined;
-    return { version: rc.version, text: rc.text };
+    return undefined;
   }
 
   private async clockNow(): Promise<number> {
@@ -1249,27 +1246,11 @@ export class DancePrivateReviewService {
       return prior;
     }
 
-    const reviewerConsent = this.catalogue.reviewerConsent;
-    insist(
-      reviewerConsent !== null &&
-        reviewerConsent.admission === "admitted" &&
-        typeof consentVersion === "string" &&
-        consentVersion === reviewerConsent.version,
-      "dance_reviewer_consent_required",
-      403,
-    );
-
     const op = await this.observed(this.catalogue.operator(actor));
     insist(op.allowed, "dance_reviewer_forbidden", 403);
 
     const review = await this.observed(
       loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      review.capture.consent?.publicityPolicyHash ===
-        reviewerConsent.publicityPolicyHash,
-      "dance_reviewer_policy_mismatch",
-      409,
     );
     insist(
       review.capture.learner.accountId !== actor.accountId &&
@@ -1377,8 +1358,9 @@ export class DancePrivateReviewService {
         review.capture.expected.configurationRevision,
       expectedRulesEpoch: review.capture.expected.rulesEpoch,
       expectedMediaEpoch: review.capture.expected.mediaEpoch,
-      consentVersion: reviewerConsent.version,
-      publicityPolicyHash: reviewerConsent.publicityPolicyHash,
+      consentVersion: consentVersion ?? "community-terms",
+      publicityPolicyHash:
+        review.capture.consent?.publicityPolicyHash ?? zeroHash,
       consentAccepted: true,
     };
     const preimage: DecisionIntentPreimage = {
@@ -1397,12 +1379,6 @@ export class DancePrivateReviewService {
       verdict,
       intentAcceptedAtMs: now,
       publicationChoiceSnapshot: choiceSnapshot,
-      reviewerDisclosure: {
-        version: reviewerConsent.version,
-        termsHash: reviewerConsent.termsHash,
-        publicityPolicyHash: reviewerConsent.publicityPolicyHash,
-        acceptedAtMs: now,
-      },
       publicationMode: this.verdictPublisher.mode,
     };
     const intent: DanceDecisionIntent = {

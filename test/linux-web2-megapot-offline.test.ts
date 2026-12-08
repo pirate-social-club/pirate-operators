@@ -1028,11 +1028,6 @@ test(
         communityId,
         directory,
         posts: postsContract,
-        rulesSha256: hashText(rulesDoc),
-        termsSha256: hashText(termsDoc),
-        rubricSha256: hashText(rubricDoc),
-        mediaPolicySha256: hashText(mediaPolicyDoc),
-        publicityPolicyHash,
         deploymentBlock: 10n,
       });
 
@@ -1858,11 +1853,6 @@ test(
         communityId,
         directory,
         posts: postsContract,
-        rulesSha256: hashText(rulesDoc),
-        termsSha256: hashText(termsDoc),
-        rubricSha256: hashText(rubricDoc),
-        mediaPolicySha256: hashText(mediaPolicyDoc),
-        publicityPolicyHash,
         deploymentBlock: 10n,
       });
 

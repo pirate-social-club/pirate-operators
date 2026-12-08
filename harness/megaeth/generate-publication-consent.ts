@@ -45,7 +45,7 @@ function verifyMetadata(
     metadata.compiler.version !== "0.8.30+commit.73712a01" ||
     metadata.settings.compilationTarget[source] !== name
   )
-    throw Error("wrong_consent_metadata_target");
+    throw Error("wrong_publication_metadata_target");
   for (const [path, pin] of Object.entries(metadata.sources) as [
     string,
     { keccak256: string },
@@ -67,13 +67,13 @@ function load(name: string, source: string, ir: boolean, runs: number) {
     s.optimizer.runs !== runs ||
     (s.viaIR ?? false) !== ir
   )
-    throw Error("wrong_consent_build_profile");
+    throw Error("wrong_publication_build_profile");
   const runtime: string = artifact.deployedBytecode.object;
   if (
     !/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(runtime) ||
     (runtime.length - 2) / 2 > 24576
   )
-    throw Error("invalid_consent_runtime");
+    throw Error("invalid_publication_runtime");
   const abi: Entry[] = artifact.abi;
   if (!Array.isArray(abi)) throw Error("missing_abi");
   const sha = (v: unknown) =>
@@ -127,62 +127,6 @@ export function generatePublicationConsent() {
     true,
     1,
   );
-  const intf = JSON.parse(
-    readFileSync(
-      "out/ICommunityPublicationConsentV1.sol/ICommunityPublicationConsentV1.json",
-      "utf8",
-    ),
-  );
-  verifyMetadata(
-    intf,
-    "contracts/interfaces/community/ICommunityPublicationConsentV1.sol",
-    "ICommunityPublicationConsentV1",
-  );
-  function parameterShape(p: Parameter, member = false): unknown {
-    return {
-      type: p.type,
-      indexed: p.indexed,
-      name: member ? p.name : undefined,
-      components: p.components?.map((c) => parameterShape(c, true)),
-    };
-  }
-  function entryShape(e: Entry) {
-    return JSON.stringify({
-      type: e.type,
-      name: e.name,
-      stateMutability: e.stateMutability,
-      anonymous: e.anonymous,
-      inputs: e.inputs?.map((p) => parameterShape(p)),
-      outputs: e.outputs?.map((p) => parameterShape(p)),
-    });
-  }
-  // Solidity may rename top-level arguments when overriding an interface.
-  // Retain tuple member names/order/types and every ABI encoding distinction.
-  for (const entry of intf.abi as Entry[]) {
-    if (
-      !learning.abi.some(
-        (candidate) => entryShape(candidate) === entryShape(entry),
-      )
-    )
-      throw Error(`interface_implementation_mismatch:${entry.name}`);
-  }
-  const fields = (fn: string) => {
-    const entry = learning.abi.find(
-      (e) => e.type === "function" && e.name === fn,
-    );
-    const tuple = entry?.inputs?.[0];
-    if (tuple?.type !== "tuple" || !tuple.components)
-      throw Error(`missing_consent_tuple:${fn}`);
-    return tuple.components.map(({ name, type }) => ({ name, type }));
-  };
-  emit("packages/protocol/generated/publication-consent-v1.ts", {
-    publicationConsentAbi: intf.abi,
-    publicationConsentTypes: {
-      PublicationGrant: fields("grant"),
-      PublicationWithdrawal: fields("withdraw"),
-      PublicationCorrection: fields("correctionDigest"),
-    },
-  });
   emit("packages/protocol/generated/learning-results-v5.ts", {
     learningResultsV5Abi: learning.abi,
     learningResultsV5Build: learning.profile,
@@ -247,7 +191,7 @@ export function generatePublicationConsent() {
     payloads[fn] = struct(name, "payload");
   }
   const shapes = Object.fromEntries(
-    ["Capture", "Consent", "Submission", "Decision", "Policy", "SourcePin"].map(
+    ["Capture", "Submission", "Decision", "SourcePin"].map(
       (n) => [
         n[0].toLowerCase() + n.slice(1),
         struct(n, n[0].toLowerCase() + n.slice(1)),

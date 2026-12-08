@@ -229,7 +229,7 @@ for (const kind of [
     if (kind === "foreign UUID") retained.accountId = accountB;
     if (kind === "public wallet ID") retained.accountId = e.capture.learner;
     if (kind === "mutated retained capture")
-      retained.capture.publicationGrantId = word(989);
+      retained.capture.reservedAtMs += 1n;
     await assert.rejects(
       read(f),
       denied("dance_v2_retained_capture_unverified"),
@@ -298,7 +298,7 @@ for (const kind of [
   "submission mismatch",
   "event time",
   "window flag",
-  "grant ID",
+  "account commitment",
   "event trailing bytes",
 ] as const)
   test(`V2 preimage and event binding rejects ${kind}`, async () => {
@@ -315,8 +315,8 @@ for (const kind of [
       e.verdict.withinFrozenOfferWindow = false;
       e.encodeEvent();
     }
-    if (kind === "grant ID") {
-      e.capture.publicationGrantId = word(998);
+    if (kind === "account commitment") {
+      e.capture.accountCommitment = word(998);
       e.encodeEvent();
     }
     if (kind === "event trailing bytes") {
@@ -332,7 +332,7 @@ for (const kind of [
         "submission mismatch": "dance_registration_hash_changed",
         "event time": "dance_event_context_changed",
         "window flag": "dance_verdict_binding_changed",
-        "grant ID": "dance_verdict_binding_changed",
+        "account commitment": "dance_verdict_binding_changed",
         "event trailing bytes": "dance_v2_event_encoding_invalid",
       }[kind];
       await assert.rejects(read(f), denied(code));
@@ -342,6 +342,7 @@ for (const kind of [
 for (const kind of [
   "wrong chain",
   "V1 source",
+  "unadmitted source",
   "source hash",
   "peer code",
   "unsafe cutoff",
@@ -356,9 +357,10 @@ for (const kind of [
     let requestedCutoff: typeof f.cutoff = f.cutoff;
     if (kind === "wrong chain") f.state.chainId = 84532;
     if (kind === "V1 source") f.state.version = 1;
+    if (kind === "unadmitted source") f.state.admitted = false;
     if (kind === "source hash") f.state.sourceHash = word(995);
     if (kind === "peer code")
-      f.state.codes.set(f.source.pin.consentRegistry, "0x6001");
+      f.state.codes.set(f.source.pin.learningRecords, "0x6001");
     if (kind === "unsafe cutoff") f.state.safeNumber = 14n;
     if (kind === "changed cutoff") f.blocks.get(15n)!.hash = word(995);
     if (kind === "incomplete cutoff") {
@@ -373,6 +375,7 @@ for (const kind of [
     const code = {
       "wrong chain": "dance_wrong_chain",
       "V1 source": "dance_v2_historical_runtime_changed",
+      "unadmitted source": "dance_v2_historical_runtime_changed",
       "source hash": "dance_v2_historical_runtime_changed",
       "peer code": "dance_v2_historical_runtime_changed",
       "unsafe cutoff": "dance_verdict_not_confirmed",

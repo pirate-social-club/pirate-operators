@@ -111,18 +111,11 @@ export interface CanonicalDanceSourceV2Json {
   pin: {
     directory: Address;
     directoryRuntimeHash: string;
-    consentRegistry: Address;
-    consentRegistryRuntimeHash: string;
+    learningRecords: Address;
+    learningRecordsRuntimeHash: string;
     posts: Address;
     postsRuntimeHash: string;
     executionRule: string;
-    learnerConsentPolicyHash: string;
-    reviewerConsentPolicyHash: string;
-    publicityPolicyHash: string;
-    rulesSha256: string;
-    termsSha256: string;
-    rubricSha256: string;
-    mediaPolicySha256: string;
     deploymentBlock: string;
     runtimeCodeHash: string;
   };
@@ -213,7 +206,7 @@ export function web2PrivatePracticeRevisionBinding(
     );
   }
   const studyContract = selection.learning?.contract;
-  const danceContract = selection.dance?.source.pin.consentRegistry;
+  const danceContract = selection.dance?.source.pin.learningRecords;
   if (studyContract && danceContract) {
     assert(
       studyContract.toLowerCase() === danceContract.toLowerCase(),

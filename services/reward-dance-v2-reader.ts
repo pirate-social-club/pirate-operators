@@ -40,7 +40,6 @@ export interface RewardDanceV2Proofs {
     identityEpoch?: bigint;
     groupId?: Hex;
     groupEpoch?: bigint;
-    publicationGrantId?: Hex;
   }): Promise<{ accountId: string; capture: DanceCapture } | null>;
   authenticateSong(
     song: DanceCapture["song"],
@@ -125,13 +124,14 @@ function createV2CanonicalVerifier(
     const peers = [
       [domain.verifier, pin.runtimeCodeHash],
       [pin.directory, pin.directoryRuntimeHash],
-      [pin.consentRegistry, pin.consentRegistryRuntimeHash],
+      [pin.learningRecords, pin.learningRecordsRuntimeHash],
       [pin.posts, pin.postsRuntimeHash],
       [source.capturePolicy, source.capturePolicyRuntimeHash],
     ] as const;
-    const [version, hash, community, policy, policyHash, code] =
+    const [version, admitted, hash, community, policy, policyHash, code] =
       await Promise.all([
         client.readContract({ ...read, functionName: "VERSION" }),
+        client.readContract({ ...read, functionName: "isAdmitted" }),
         client.readContract({ ...read, functionName: "sourceHash" }),
         client.readContract({ ...read, functionName: "communityId" }),
         client.readContract({ ...read, functionName: "capturePolicy" }),
@@ -145,6 +145,7 @@ function createV2CanonicalVerifier(
       ]);
     insist(
       version === 2 &&
+        admitted === true &&
         same(hash, source.sourceHash) &&
         same(community, domain.communityId) &&
         same(policy, source.capturePolicy) &&
@@ -244,8 +245,6 @@ function createV2CanonicalVerifier(
       learnerAccountCommitment,
       sourceHash,
       verdict: decision,
-      learnerPublicationGrantId,
-      reviewerPublicationGrantId,
       configurationRevision,
     } = args;
     const topics = encodeEventTopics({
@@ -261,8 +260,6 @@ function createV2CanonicalVerifier(
             learnerAccountCommitment,
             sourceHash,
             decision,
-            learnerPublicationGrantId,
-            reviewerPublicationGrantId,
             configurationRevision,
           ]),
         ),
@@ -275,8 +272,6 @@ function createV2CanonicalVerifier(
         digest(decision.commandHash) &&
         digest(decision.submissionHash) &&
         digest(learnerAccountCommitment) &&
-        digest(learnerPublicationGrantId) &&
-        digest(reviewerPublicationGrantId) &&
         configurationRevision > 0n &&
         (decision.category === 1 || decision.category === 2) &&
         decision.committedAtSeconds === block.timestamp,
@@ -317,7 +312,6 @@ function createV2CanonicalVerifier(
       same(submission.submissionId, submissionId) &&
         same(capture.learner, learner) &&
         same(capture.accountCommitment, learnerAccountCommitment) &&
-        same(capture.publicationGrantId, learnerPublicationGrantId) &&
         capture.identityEpoch > 0n &&
         capture.reservedAtMs <= submission.trustedSubmittedAtMs &&
         completedMs >= submission.trustedSubmittedAtMs &&
@@ -325,11 +319,7 @@ function createV2CanonicalVerifier(
         decision.withinFrozenOfferWindow === within &&
         capture.song.chainId === domain.chainId &&
         same(capture.song.communityId, domain.communityId) &&
-        same(capture.song.posts, pin.posts) &&
-        same(capture.rulesSha256, pin.rulesSha256) &&
-        same(capture.termsSha256, pin.termsSha256) &&
-        same(capture.rubricSha256, pin.rubricSha256) &&
-        same(capture.mediaPolicySha256, pin.mediaPolicySha256),
+        same(capture.song.posts, pin.posts),
       "dance_verdict_binding_changed",
       503,
     );
@@ -584,7 +574,6 @@ export function rewardDanceV2Reader(input: {
               identityEpoch: c.identityEpoch,
               groupId: c.groupId,
               groupEpoch: c.groupEpoch,
-              publicationGrantId: c.publicationGrantId,
             }),
             authenticateSong(
               structuredClone(c.song),

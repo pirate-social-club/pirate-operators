@@ -107,7 +107,7 @@ export function createProductionDanceProducer(input: {
       id: string,
       revision: number,
       verdict: DanceVerdict,
-      consentVersion: string,
+      consentVersion: string | undefined,
       signal: AbortSignal,
       commandId?: string,
     ) {
@@ -247,16 +247,16 @@ function DanceOperatorQueueView(props: {
   const decide = (verdict: DanceVerdict) =>
     void run(async (signal) => {
       const r = detail();
-      const disclosure = r?.reviewDisclosure;
-      if (!r || !disclosure) return;
-      const key = `${r.reviewId}:${r.revision}:${verdict}:${disclosure.version}`;
+      if (!r) return;
+      const disclosure = r.reviewDisclosure;
+      const key = `${r.reviewId}:${r.revision}:${verdict}:${disclosure?.version ?? ""}`;
       const commandId = verdictCommands.get(key) ?? crypto.randomUUID();
       verdictCommands.set(key, commandId);
       await props.producer.decide(
         r.reviewId,
         r.revision,
         verdict,
-        disclosure.version,
+        disclosure?.version,
         signal,
         commandId,
       );
@@ -345,8 +345,7 @@ function DanceOperatorQueueView(props: {
         canPreview={!!detail() && detail()!.state === "awaiting_review"}
         canDecide={
           !!detail() &&
-          detail()!.state === "awaiting_review" &&
-          !!detail()!.reviewDisclosure
+          detail()!.state === "awaiting_review"
         }
         status={detail() ? "Waiting for review." : ""}
         onBack={props.onBack}

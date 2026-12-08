@@ -1,6 +1,6 @@
 /** Capture writes use the existing Store transaction and the same D1 tables.
  * This is an implementation boundary, not another command or nonce journal. */
-import { canonical, insist, token } from "../community/common.ts";
+import { canonical, insist } from "../community/common.ts";
 import type { DanceFence, SqlValue } from "./contracts.ts";
 import type { DanceCaptureV2 } from "./capture-v2.ts";
 import { parseDanceCaptureV2 } from "./capture-v2.ts";
@@ -45,11 +45,15 @@ export async function reserveCaptureV2(
 ) {
   const c = parseDanceCaptureV2(value, false);
   insist(
-    c.consent === null && actor === c.learner.accountId && fences.length > 0,
+    c.consent === null &&
+      actor === c.learner.accountId &&
+      fences.length > 0 &&
+      c.publication.kind === "private" &&
+      join.kind === "private" &&
+      Object.keys(join).length === 1,
     "dance_v2_capture_join_invalid",
     409,
   );
-  const statements: D1PreparedStatement[] = [];
   const current: DanceFence[] = [
     ...fences,
     {
@@ -61,51 +65,7 @@ export async function reserveCaptureV2(
       values: [c.reservedAtMs, c.expiresAtMs],
     },
   ];
-  if (c.publication.kind === "private") {
-    insist(
-      join.kind === "private" && Object.keys(join).length === 1,
-      "dance_v2_capture_join_invalid",
-      409,
-    );
-  } else {
-    insist(
-      join.kind === "publication-bound",
-      "dance_v2_capture_join_invalid",
-      409,
-    );
-    const plan = join.bindingPlan;
-    insist(
-      plan.commandId === c.publication.publicationCommandId &&
-        plan.captureHash === c.captureHash &&
-        plan.grant.accountId === actor &&
-        canonical(plan.grant.binding) === canonical(c.publication.binding) &&
-        plan.fences.length > 0 &&
-        plan.statements.length > 0,
-      "dance_v2_capture_join_invalid",
-      409,
-    );
-    current.push(...plan.fences);
-    statements.push(...plan.statements);
-    // Check the actual immutable binding after its writes, in this SAME
-    // accepting batch. No supplied plan can replace the retained identity.
-    const expected = c as import("./capture-v2.ts").PublicationCaptureV2;
-    statements.push(
-      store.stmt(
-        "INSERT INTO dance_transaction_guards SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM dance_publication_bindings WHERE community_id=? AND capture_id=? AND capture_hash=? AND account_id=? AND purpose='dance-verdict' AND command_id=? AND json_extract(value_json,'$.kind')='capture' AND json_extract(value_json,'$.binding')=? AND json_extract(value_json,'$.configurationRevision')=? AND json_extract(value_json,'$.ownerEpoch')=? AND json_extract(value_json,'$.boundAtMs')=?) THEN 1 ELSE 0 END",
-        token(),
-        c.communityId,
-        c.captureId,
-        c.captureHash,
-        actor,
-        expected.publication.publicationCommandId,
-        canonical(expected.publication.binding),
-        expected.expected.configurationRevision,
-        expected.expected.ownerEpoch,
-        c.reservedAtMs,
-      ),
-    );
-  }
-  statements.push(
+  await store.atomic(current, [
     store.stmt(
       "INSERT INTO dance_captures VALUES(?,?,?,?,?,?)",
       c.captureId,
@@ -115,8 +75,7 @@ export async function reserveCaptureV2(
       hash,
       JSON.stringify(c),
     ),
-  );
-  await store.atomic(current, statements);
+  ]);
 }
 export async function acceptConsentV2(
   store: CaptureStoreV2,

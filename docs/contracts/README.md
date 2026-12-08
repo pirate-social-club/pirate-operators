@@ -26,9 +26,10 @@ new naming successor. Web2 enrollment does not require naming.
 source foundation. Optional HNS naming requires its own verified attachment and issuance
 authority; existing manifests and deployments are not silently migrated.
 
-The first-song profile has no learning-results target. The merged
-[separate publication-consent specification](publication-consent-v1.md) defines
-the inactive V5/Dance V2 foundation, not an activated application profile. The
+The first-song profile has no learning-results target. LearningResultsV5 and
+DanceVerdictsV2 publish under community Terms served at `/terms` and `/privacy`
+without per-member publication grants or on-chain document hashes, and become
+admitted once a community moves to configuration revision 2 or later. The
 [V4 sign-in specification](../deferred/learning-results-v4-sign-in.md),
 [V4 rollout](../deferred/learning-v4-rollout.md), LearningRecords and LearningResultsV2/V3
 remain retained source and history, not alternative new-community setup paths.

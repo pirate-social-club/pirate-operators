@@ -18,26 +18,9 @@ import type {
   DanceRevokeContext,
 } from "./control-contracts.ts";
 import type { DanceCaptureV2, StoredDanceCapture } from "./capture-v2.ts";
-import type { BoundPublicationGrantV1 } from "../protocol/publication-runtime-v1.ts";
 
-/** Constructed by the authenticated service, never decoded from a request.
- * Structural plan matches the original publication journal without importing
- * a service implementation into this package. */
-export type CaptureAtomicJoinV2 =
-  | { readonly kind: "private" }
-  | {
-      readonly kind: "publication-bound";
-      readonly bindingPlan: {
-        readonly commandId: string;
-        readonly captureHash: string;
-        readonly grant: {
-          readonly accountId: string;
-          readonly binding: BoundPublicationGrantV1;
-        };
-        readonly fences: readonly DanceFence[];
-        readonly statements: readonly D1PreparedStatement[];
-      };
-    };
+/** Constructed by the authenticated service, never decoded from a request. */
+export type CaptureAtomicJoinV2 = { readonly kind: "private" };
 
 export interface DanceCaptureRepositoryV2 extends DanceRepository {
   storedCapture(id: string): Promise<StoredDanceCapture>;

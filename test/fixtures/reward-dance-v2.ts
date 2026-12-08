@@ -20,7 +20,6 @@ import { danceShapes } from "../../packages/dance-chain/v2/wire-shapes.ts";
 import {
   danceAccountCommitment,
   danceCaptureHash,
-  danceConsentHash,
   danceMediaBinding,
   danceOfferId,
   danceRecordingBinding,
@@ -57,18 +56,11 @@ export function rewardDanceV2Fixture() {
   const pin = {
     directory: address(3),
     directoryRuntimeHash: codeHash,
-    consentRegistry: address(4),
-    consentRegistryRuntimeHash: codeHash,
+    learningRecords: address(4),
+    learningRecordsRuntimeHash: codeHash,
     posts: address(5),
     postsRuntimeHash: codeHash,
     executionRule: keccak256(stringToHex("directory-current-publisher/1")),
-    learnerConsentPolicyHash: word(6),
-    reviewerConsentPolicyHash: word(7),
-    publicityPolicyHash: word(8),
-    rulesSha256: word(9),
-    termsSha256: word(10),
-    rubricSha256: word(11),
-    mediaPolicySha256: word(12),
     deploymentBlock: 10n,
     runtimeCodeHash: codeHash,
   };
@@ -164,6 +156,7 @@ export function rewardDanceV2Fixture() {
   const state = {
     chainId: 6343,
     version: 2,
+    admitted: true,
     sourceHash: source.sourceHash,
     songVerified: true,
     reads: [] as string[],
@@ -173,7 +166,7 @@ export function rewardDanceV2Fixture() {
       [
         domain.verifier,
         pin.directory,
-        pin.consentRegistry,
+        pin.learningRecords,
         pin.posts,
         source.capturePolicy,
       ].map((a) => [a, code]),
@@ -201,13 +194,8 @@ export function rewardDanceV2Fixture() {
       identityEpoch: 1n,
       groupId: danceSingletonId(domain, commitment),
       groupEpoch: 1n,
-      publicationGrantId: word(300 + i),
       reservedAtMs: baseS * 1000n,
       song: structuredClone(song),
-      rulesSha256: pin.rulesSha256,
-      termsSha256: pin.termsSha256,
-      rubricSha256: pin.rubricSha256,
-      mediaPolicySha256: pin.mediaPolicySha256,
       referenceSelection: {
         present: false,
         id: word(0),
@@ -240,13 +228,6 @@ export function rewardDanceV2Fixture() {
     const submission: DanceSubmission = {
       submissionId: danceSubmissionId(domain, learner, capture.captureId),
       captureHash,
-      consentHash: danceConsentHash(domain, {
-        accepted: true,
-        acceptedAtMs: capture.reservedAtMs,
-        captureHash,
-        termsSha256: pin.termsSha256,
-        publicityPolicyHash: pin.publicityPolicyHash,
-      }),
       mediaBindingHash: binding,
       mediaIdCommitment: word(500 + i),
       mediaGeneration: 1n,
@@ -315,8 +296,6 @@ export function rewardDanceV2Fixture() {
           capture.accountCommitment,
           source.sourceHash,
           verdict,
-          capture.publicationGrantId,
-          word(701),
           1n,
         ]);
         this.receipt.logs = [structuredClone(log)];
@@ -419,6 +398,12 @@ export function rewardDanceV2Fixture() {
                 abi: danceVerdictsAbi,
                 functionName: "VERSION",
                 result: state.version,
+              });
+            case "isAdmitted":
+              return encodeFunctionResult({
+                abi: danceVerdictsAbi,
+                functionName: "isAdmitted",
+                result: state.admitted,
               });
             case "sourceHash":
               return encodeFunctionResult({

@@ -64,7 +64,6 @@ export function wireCaptureFromPrivateV2(input: {
   source: DancePublicationSourceV2;
   capture: PrivateCaptureV2;
   songPostId: Hex;
-  publicationGrantId?: Hex;
 }): WireDanceCapture {
   const { source, capture, songPostId } = input;
   const domain = source.domain;
@@ -124,7 +123,6 @@ export function wireCaptureFromPrivateV2(input: {
     identityEpoch: 1n,
     groupId,
     groupEpoch: 1n,
-    publicationGrantId: input.publicationGrantId ?? zeroHash,
     reservedAtMs: BigInt(capture.reservedAtMs),
     song: {
       chainId: domain.chainId,
@@ -135,10 +133,6 @@ export function wireCaptureFromPrivateV2(input: {
       manifestSha256: capture.manifestSha256 as Hex,
       audioSha256: capture.audioSha256 as Hex,
     },
-    rulesSha256: capture.rulesHash as Hex,
-    termsSha256: capture.termsHash as Hex,
-    rubricSha256: capture.rubricHash as Hex,
-    mediaPolicySha256: capture.mediaPolicyHash as Hex,
     referenceSelection,
     offer,
   };

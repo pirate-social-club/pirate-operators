@@ -167,7 +167,6 @@ import {
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import {
   danceCommand,
-  dancePolicyHash,
   danceSourceHash,
   danceSubmissionId,
   decodeDanceRegistration,
@@ -1304,39 +1303,21 @@ async function deployWeb2ContractsOnAnvil(
   );
 
   const consentText = "Private practice and operator review terms.";
-  const reviewerDisclosureText =
-    "Your verdict is permanent and recorded publicly against the dancer wallet.";
   const rulesDocument = "private-rules-v2";
   const rubricText = "Stay on rhythm for the 7-second interval.";
   const mediaPolicyDocument = canonical(DANCE_PRIVATE_MEDIA_POLICY);
-  const documents = {
-    rulesSha256: hashText(rulesDocument),
-    termsSha256: hashText(consentText),
-    rubricSha256: hashText(rubricText),
-    mediaPolicySha256: hashText(mediaPolicyDocument),
-    consentDisclosureSha256: hashText(reviewerDisclosureText),
-    privacySha256: hashText("privacy-policy-v2"),
-  };
-  const learnerConsentPolicyHash = keccak256(
-    stringToHex("pirate.dance-learner-consent-policy/2"),
-  );
-  const reviewerConsentPolicyHash = keccak256(
-    stringToHex("pirate.dance-reviewer-consent-policy/2"),
-  );
+  const publicityPolicyHash = hashText("install-local-publicity/2");
   const dancePins = {
     communityId,
     directory: directory.address,
     directoryRuntimeHash: dirCodeHash,
-    consentRegistry: learning.address,
-    consentRegistryRuntimeHash: learningCodeHash,
+    learningRecords: learning.address,
+    learningRecordsRuntimeHash: learningCodeHash,
     posts: posts.address,
     postsRuntimeHash: postsCodeHash,
-    learnerConsentPolicyHash,
-    reviewerConsentPolicyHash,
   };
   const dance = await deploy(adminWallet, danceArt, [
     dancePins,
-    documents,
     capturePolicy.address,
     capturePolicyCodeHash,
   ]);
@@ -1348,7 +1329,6 @@ async function deployWeb2ContractsOnAnvil(
     verifier: dance.address,
     communityId,
   };
-  const publicityPolicyHash = dancePolicyHash(documents);
 
   // Configure owner + second-operator reviewer on DanceVerdictsV2.
   const nowSec = (await client.getBlock({ blockTag: "latest" })).timestamp;
@@ -1362,11 +1342,10 @@ async function deployWeb2ContractsOnAnvil(
       expectedConfigurationRevision: 2n,
       expectedController: controllerAccount.address,
       expectedPublisher: publisherAccount.address,
-      expectedConsentRegistry: learning.address,
+      expectedLearningRecords: learning.address,
       ownerWallet: controllerAccount.address,
       validFromSeconds: nowSec,
-      expiresAtSeconds: nowSec + 14n * 86_400n,
-      policyHash: publicityPolicyHash,
+      expiresAtSeconds: nowSec + 10n * 365n * 86_400n,
     },
   );
   const cfgOwnerTx = await controllerWallet.sendTransaction({
@@ -1400,104 +1379,6 @@ async function deployWeb2ContractsOnAnvil(
     "success",
   );
 
-  // Configure LearningResultsV5 purposes and grant learner + reviewer.
-  const learningAbi = learningArt.abi;
-  for (const [purposeName, policyHash] of [
-    ["dance-verdict", learnerConsentPolicyHash],
-    ["dance-review-attribution", reviewerConsentPolicyHash],
-  ] as const) {
-    const tx = await controllerWallet.writeContract({
-      address: learning.address,
-      abi: learningAbi,
-      functionName: "configurePurpose",
-      args: [
-        purposeName,
-        0n,
-        2n,
-        {
-          target: dance.address,
-          runtimeHash: danceCodeHash,
-          policyHash,
-          maxGrantDurationSeconds: 30n * 86_400n,
-          maxSubmissionDelaySeconds: 900n,
-          enabled: true,
-        },
-      ],
-    });
-    assert.equal(
-      (await client.waitForTransactionReceipt({ hash: tx })).status,
-      "success",
-    );
-  }
-
-  async function grantConsent(
-    acct: typeof learnerAccount,
-    purposeName: string,
-    policyHash: Hex,
-    nonceLabel: string,
-  ): Promise<Hex> {
-    const tSec = (await client.getBlock({ blockTag: "latest" })).timestamp;
-    const purposeRes = (await client.readContract({
-      address: learning.address,
-      abi: learningAbi,
-      functionName: "purpose",
-      args: [keccak256(stringToHex(purposeName))],
-    })) as readonly [bigint, unknown];
-    const withdrawalEpoch = (await client.readContract({
-      address: learning.address,
-      abi: learningAbi,
-      functionName: "withdrawalEpoch",
-      args: [acct.address, keccak256(stringToHex(purposeName))],
-    })) as bigint;
-    const grantStruct = {
-      learner: acct.address,
-      communityId,
-      purpose: purposeName,
-      publicationTarget: dance.address,
-      publicationTargetRuntimeHash: danceCodeHash,
-      permissionRevision: purposeRes[0],
-      policyHash,
-      withdrawalEpoch,
-      nonce: hashText(nonceLabel),
-      issuedAt: tSec - 60n,
-      validAfter: tSec - 60n,
-      expiresAt: tSec + 14n * 86_400n,
-      submitBefore: tSec + 600n,
-    };
-    const grantId = (await client.readContract({
-      address: learning.address,
-      abi: learningAbi,
-      functionName: "grantDigest",
-      args: [grantStruct],
-    })) as Hex;
-    const sig = await acct.sign({ hash: grantId });
-    const tx = await publisherWallet.writeContract({
-      address: learning.address,
-      abi: learningAbi,
-      functionName: "grant",
-      args: [grantStruct, sig],
-    });
-    assert.equal(
-      (await client.waitForTransactionReceipt({ hash: tx })).status,
-      "success",
-    );
-    return grantId;
-  }
-
-  const learnerGrantId = await grantConsent(
-    learnerAccount,
-    "dance-verdict",
-    learnerConsentPolicyHash,
-    "learner-grant-1",
-  );
-  const reviewerGrantId = await grantConsent(
-    controllerAccount,
-    "dance-review-attribution",
-    reviewerConsentPolicyHash,
-    "reviewer-grant-1",
-  );
-
-  // Advance chain time slightly so grant validFromSeconds < subsequent captures.
   await anvil.rpc("evm_increaseTime", [5]);
   await anvil.rpc("evm_mine", []);
 
@@ -1510,18 +1391,11 @@ async function deployWeb2ContractsOnAnvil(
   const sourcePinStruct = {
     directory: directory.address,
     directoryRuntimeHash: dirCodeHash,
-    consentRegistry: learning.address,
-    consentRegistryRuntimeHash: learningCodeHash,
+    learningRecords: learning.address,
+    learningRecordsRuntimeHash: learningCodeHash,
     posts: posts.address,
     postsRuntimeHash: postsCodeHash,
     executionRule: keccak256(stringToHex("directory-current-publisher/1")),
-    learnerConsentPolicyHash,
-    reviewerConsentPolicyHash,
-    publicityPolicyHash,
-    rulesSha256: documents.rulesSha256,
-    termsSha256: documents.termsSha256,
-    rubricSha256: documents.rubricSha256,
-    mediaPolicySha256: documents.mediaPolicySha256,
     deploymentBlock,
     runtimeCodeHash: danceCodeHash,
   };
@@ -1548,7 +1422,7 @@ async function deployWeb2ContractsOnAnvil(
     fromBlock: deploymentBlock.toString(),
     communityId,
     publisher: publisherAccount.address.toLowerCase(),
-    policyHash: publicityPolicyHash,
+    policyHash: onChainSourceHash,
     sourceHash: onChainSourceHash,
   };
 
@@ -1560,16 +1434,9 @@ async function deployWeb2ContractsOnAnvil(
     captureTtlMs: 600_000,
     consent: {
       version: "private-review-v2",
-      termsHash: documents.termsSha256,
+      termsHash: hashText(consentText),
       publicityPolicyHash,
       text: consentText,
-      admission: "admitted",
-    },
-    reviewerConsent: {
-      version: "operator-disclosure-v2",
-      publicityPolicyHash,
-      termsHash: documents.consentDisclosureSha256,
-      text: reviewerDisclosureText,
       admission: "admitted",
     },
     rulesDocument,
@@ -1795,10 +1662,6 @@ async function deployWeb2ContractsOnAnvil(
     regReceipt,
     rev2Tx,
     rev2Receipt,
-    grants: new Map<string, Hex>([
-      [`learner:${learnerAccount.address.toLowerCase()}`, learnerGrantId],
-      [`reviewer:${controllerAccount.address.toLowerCase()}`, reviewerGrantId],
-    ]),
   };
 }
 
@@ -4559,7 +4422,6 @@ if (cmd[0] === "info") {
       commandId: "cmd-launch-verdict-1",
       revision: 1,
       verdict: "pass",
-      consentVersion: chain.dancePolicy.reviewerConsent!.version,
     });
 
     // 11a. Chain time lagging recorded decision time: publisher must refuse
@@ -4727,9 +4589,12 @@ if (cmd[0] === "info") {
     await rt.close();
     disposed = true;
 
-    // 11c. Verify canonical publisher refuses policy hash mismatches without overwriting them.
+    // 11c. Verify canonical publisher refuses a mismatched sourceHash pin without sending a transaction.
     const mismatchPublisher = createCanonicalChainVerdictPublisher({
-      source: chain.publicationSource,
+      source: {
+        ...chain.publicationSource,
+        sourceHash: hashText("tampered-dance-source-hash"),
+      },
       sourcePin: chain.danceSourcePin,
       client: anvil.client,
       walletClient: chain.publisherWallet,
@@ -4756,65 +4621,76 @@ if (cmd[0] === "info") {
       [danceCapture.captureId],
     );
     assert.ok(savedReviewRow);
-    const tamperedCapture = {
+    const savedCapture = {
       ...JSON.parse(savedReviewRow.capture_json),
       consent: JSON.parse(savedReviewRow.consent_json),
-      rulesHash: hashText("tampered-rules-document"),
     };
+    const savedPreimage = JSON.parse(savedReviewRow.preimage_json);
     await assert.rejects(
       () =>
         mismatchPublisher.publish({
           review: {
             reviewId: danceCapture.captureId,
-            capture: tamperedCapture,
+            capture: savedCapture,
             receipt: JSON.parse(savedReviewRow.receipt_json),
             media: JSON.parse(savedReviewRow.media_json),
           } as never,
           intent: {
             intentId: savedReviewRow.command_id,
             commandId: savedReviewRow.command_id,
-            preimage: JSON.parse(savedReviewRow.preimage_json),
+            preimage: savedPreimage,
             localIntegrityHash: savedReviewRow.local_integrity_hash,
           },
           verdict: "pass",
           committedAtMs: Date.now(),
         }),
       (err: { code?: string; status?: number }) =>
-        err?.code === "dance_policy_mismatch" && err?.status === 409,
+        err?.code === "dance_canonical_source_hash_mismatch" &&
+        err?.status === 503,
     );
 
-    // 11d. Verify canonical publisher refuses denied/missing publication grant
-    //      with 403 dance_publication_grant_missing at valid chain time (keeping
-    //      permission checks intact).
-    const ungrantedCapture = {
-      ...JSON.parse(savedReviewRow.capture_json),
-      captureId: hashText("ungranted-dance-capture-1"),
-      learner: {
-        accountId: "acct_ungranted",
-        wallet: reviewerAccount.address.toLowerCase(),
-      },
-      consent: JSON.parse(savedReviewRow.consent_json),
+    // 11d. Verify canonical publisher refuses an unauthorized reviewer wallet
+    //      with 403 dance_canonical_reviewer_unauthorized.
+    const validPublisher = createCanonicalChainVerdictPublisher({
+      source: chain.publicationSource,
+      sourcePin: chain.danceSourcePin,
+      client: anvil.client,
+      walletClient: chain.publisherWallet,
+      publisherAccount,
+      songPostIdForKey: (key) => (key === chain.songKey ? chain.songPostId : null),
+    });
+    const unauthCapture = {
+      ...savedCapture,
+      captureId: hashText("unauthorized-reviewer-dance-capture-1"),
     };
     await assert.rejects(
       () =>
-        mismatchPublisher.publish({
+        validPublisher.publish({
           review: {
-            reviewId: ungrantedCapture.captureId,
-            capture: ungrantedCapture,
+            reviewId: unauthCapture.captureId,
+            capture: unauthCapture,
             receipt: JSON.parse(savedReviewRow.receipt_json),
             media: JSON.parse(savedReviewRow.media_json),
           } as never,
           intent: {
-            intentId: savedReviewRow.command_id,
-            commandId: savedReviewRow.command_id,
-            preimage: JSON.parse(savedReviewRow.preimage_json),
+            intentId: "cmd-unauth-reviewer-1",
+            commandId: "cmd-unauth-reviewer-1",
+            preimage: {
+              ...savedPreimage,
+              reviewer: {
+                ...savedPreimage.reviewer,
+                accountId: "acct_unauth_reviewer",
+                wallet: "0x0000000000000000000000000000000000009999",
+              },
+            },
             localIntegrityHash: savedReviewRow.local_integrity_hash,
           },
           verdict: "pass",
           committedAtMs: Date.now(),
         }),
       (err: { code?: string; status?: number }) =>
-        err?.code === "dance_publication_grant_missing" && err?.status === 403,
+        err?.code === "dance_canonical_reviewer_unauthorized" &&
+        err?.status === 403,
     );
 
     // Shift reward_offers.settled_at back by 30 days in D1 while stopped so
