@@ -39,9 +39,8 @@ function fixtureMp3(name: string) {
 }
 
 function ComposerPreview(props: {
-  initialStep: 1 | 2 | 3;
+  initialStep: 1 | 2;
   prefilled?: boolean;
-  allowsDerivatives?: boolean | null;
   uploading?: boolean;
   uploadProgress?: { completedFiles: number; totalFiles: number } | null;
   submitError?: string | null;
@@ -63,10 +62,7 @@ function ComposerPreview(props: {
   const [lyrics, setLyrics] = createSignal(
     props.prefilled ? "Hold the melody across the water\nUnder harbor lights" : "",
   );
-  const [allowsDerivatives, setAllowsDerivatives] = createSignal<boolean | null>(
-    props.allowsDerivatives ?? null,
-  );
-  const [prepared, setPrepared] = createSignal(props.initialStep === 3);
+  const [prepared, setPrepared] = createSignal(props.initialStep === 2);
   const [progress, setProgress] = createSignal<SongUploadProgress | null>(
     props.uploadProgress ?? null,
   );
@@ -90,13 +86,8 @@ function ComposerPreview(props: {
           release={{
             authorized: () => true,
             policy: () => CATALOG_RELEASE_POLICY,
-            allowsDerivatives,
-            onAllowsDerivatives: setAllowsDerivatives,
             language: () => "en",
-            issue: () =>
-              allowsDerivatives() === null
-                ? "Choose whether derivative use is allowed before uploading."
-                : "",
+            issue: () => "",
           }}
           songFlowRuntime={{
             get prepared() {
@@ -157,18 +148,11 @@ export const SongStepReady: Story = {
   render: () => <ComposerPreview initialStep={1} prefilled />,
 };
 
-export const ReleasePolicy: Story = {
-  render: () => (
-    <ComposerPreview initialStep={2} prefilled allowsDerivatives={true} />
-  ),
-};
-
 export const Uploading: Story = {
   render: () => (
     <ComposerPreview
-      initialStep={2}
+      initialStep={1}
       prefilled
-      allowsDerivatives={true}
       uploading
       uploadProgress={{ completedFiles: 1, totalFiles: 3 }}
     />
@@ -178,9 +162,8 @@ export const Uploading: Story = {
 export const UploadFailed: Story = {
   render: () => (
     <ComposerPreview
-      initialStep={2}
+      initialStep={1}
       prefilled
-      allowsDerivatives={true}
       submitError="The release service is temporarily unavailable. Your recording is saved. Try this step again."
     />
   ),
@@ -188,7 +171,7 @@ export const UploadFailed: Story = {
 
 export const Review: Story = {
   render: () => (
-    <ComposerPreview initialStep={3} prefilled allowsDerivatives={true} />
+    <ComposerPreview initialStep={2} prefilled />
   ),
 };
 
@@ -198,17 +181,15 @@ export const ReleaseFlowWalkthrough: Story = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "Next" }));
-    await expect(
-      canvas.getByRole("heading", { name: "Release policy" }),
-    ).toBeVisible();
-    await userEvent.click(canvas.getByText("Allow derivative use"));
+    // Song goes straight to Review: no release-policy or videos step.
     await userEvent.click(canvas.getByRole("button", { name: "Next" }));
     await expect(
       await canvas.findByRole("heading", { name: "Review" }),
     ).toBeVisible();
-    await expect(canvas.getByText("Catalog release")).toBeVisible();
     await expect(canvas.getByText("English")).toBeVisible();
+    await expect(canvas.queryByText("Release policy")).toBeNull();
+    await expect(canvas.queryByText("Catalog release")).toBeNull();
+    await expect(canvas.queryByText(/derivative|videos/i)).toBeNull();
   },
 };
 

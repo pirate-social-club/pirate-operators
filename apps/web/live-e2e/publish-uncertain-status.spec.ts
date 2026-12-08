@@ -235,8 +235,6 @@ async function submitSong(page: import("@playwright/test").Page, origin: string)
   await page.locator("#song-stem-vocals").setInputFiles(makeFile("midnight-harbor-vox.mp3"));
   await page.locator("#song-track-title").fill("Midnight Harbor");
   await page.locator("[data-composer-forward]").click();
-  await page.getByText("Do not allow derivative use", { exact: true }).click();
-  await page.locator("[data-composer-forward]").click();
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await page.locator("[data-posted-song]").waitFor({ timeout: 10000 });
 }

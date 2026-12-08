@@ -8,7 +8,6 @@ import { PendingSongs } from "./reference/src/features/posts/song-submission/pen
 import { Button, ErrorState } from "../design-system.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
-  CATALOG_RELEASE_POLICY,
   songCapability,
   type CommunityHostContext,
 } from "./community-contracts.ts";
@@ -184,12 +183,7 @@ function CommunityHostView(
     (r.active()
       ? owner.current.capabilities.policyVersion
       : context.capabilities.policyVersion);
-  const issue = () =>
-    !capability().allowed
-      ? capability().reason
-      : policy() === CATALOG_RELEASE_POLICY && r.allowsDerivatives() === null
-        ? "Choose whether derivative use is allowed before uploading."
-        : "";
+  const issue = () => (!capability().allowed ? capability().reason : "");
   const flow = {
     get prepared() {
       return (
@@ -238,7 +232,9 @@ function CommunityHostView(
           file: r.song().primaryAudioUpload!,
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
-          allowsDerivatives: r.allowsDerivatives(),
+          // Every song can be used in members' videos and dances; there is
+          // no setting to choose.
+          allowsDerivatives: true,
         });
         return lease.active();
       } catch {
@@ -271,7 +267,7 @@ function CommunityHostView(
     },
     songFlowRuntime: flow,
     get initialSongStep() {
-      return flow.prepared ? 3 : r.record() ? 2 : 1;
+      return flow.prepared ? 2 : 1;
     },
     get submit() {
       return {
@@ -315,8 +311,6 @@ function CommunityHostView(
         release={{
           authorized: () => capability().allowed,
           policy,
-          allowsDerivatives: r.allowsDerivatives,
-          onAllowsDerivatives: r.setAllowsDerivatives,
           language: () =>
             r.record()?.body.language ??
             (r.active() ? owner.current.language : context.language),

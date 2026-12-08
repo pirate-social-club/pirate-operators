@@ -15,10 +15,6 @@ async function composerCase(root: HTMLElement, policy: string) {
   let prepareCalls = 0,
     posted = 0,
     finish!: (value: boolean) => void;
-  const [allowsDerivatives, setAllowsDerivatives] = createSignal<
-    boolean | null
-  >(null);
-  const catalog = policy === "pirate-owner-catalog/2026-11-13/1";
   const [prepared, setPrepared] = createSignal(false);
   const file = new File(["fixture"], "fixture.mp3", { type: "audio/mpeg" });
   const dispose = render(
@@ -37,13 +33,8 @@ async function composerCase(root: HTMLElement, policy: string) {
         release={{
           authorized: () => true,
           policy: () => policy,
-          allowsDerivatives,
-          onAllowsDerivatives: setAllowsDerivatives,
           language: () => "en",
-          issue: () =>
-            catalog && allowsDerivatives() === null
-              ? "Choose the required release settings"
-              : "",
+          issue: () => "",
         }}
         songFlowRuntime={{
           get prepared() {
@@ -75,52 +66,24 @@ async function composerCase(root: HTMLElement, policy: string) {
     Array.from(root.querySelectorAll("button")).find(
       (value) => value.textContent?.trim() === text,
     );
+  const noReleaseSettings = (where: string) => {
+    const text = root.textContent ?? "";
+    check(!text.includes(policy), `raw policy identifier leaked on ${where}`);
+    check(!text.includes("Release policy"), `release policy shown on ${where}`);
+    check(!/derivative|videos/i.test(text), `videos setting shown on ${where}`);
+    check(
+      !root.querySelector('input[type="checkbox"], input[type="radio"]'),
+      `unexpected release choice on ${where}`,
+    );
+  };
   try {
     await settle();
+    noReleaseSettings("Song");
     const next = button("Next");
     check(next, "source Song Next absent");
+    // Song's Next uploads straight away; there is no release-settings step.
     next.click();
-    await settle();
-    check(
-      root.textContent?.includes("Release policy") &&
-        Number(prepareCalls) === 0,
-      "uploaded before selecting release settings",
-    );
-    const checkbox = root.querySelector<HTMLInputElement>(
-      'input[type="checkbox"]',
-    );
-    check(!checkbox, "unexpected release acknowledgement checkbox");
-    check(
-      !root.textContent?.includes(policy),
-      "raw policy identifier leaked on Release policy step",
-    );
-    for (const path of ["/terms", "/privacy"])
-      check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
-    check(!root.querySelector('[aria-label="Declared release rating"]'), "unexpected age selector");
-    check(
-      !root.textContent?.includes("Collaborator credits and royalty splits are unavailable"),
-      "permanent unsupported-feature copy remained on Release policy step",
-    );
-    if (catalog) {
-      button("Next")!.click();
-      await settle();
-      check(
-        Number(prepareCalls) === 0,
-        "missing derivative choice started upload",
-      );
-      const deny = root.querySelector<HTMLInputElement>(
-        'input[type="radio"][value="deny"]',
-      );
-      check(deny, "explicit derivative permission producer absent");
-      deny.click();
-      await settle();
-      check(
-        allowsDerivatives() === false,
-        "denied derivative choice was not retained",
-      );
-    }
-    button("Next")!.click();
-    button("Next")!.click();
+    button("Next")?.click();
     await settle();
     check(
       Number(prepareCalls) === 1,
@@ -129,7 +92,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     finish(false);
     await settle();
     check(
-      root.textContent?.includes("Release policy"),
+      button("Next") && !button("Post"),
       "failed prepare advanced",
     );
     button("Next")!.click();
@@ -142,11 +105,10 @@ async function composerCase(root: HTMLElement, policy: string) {
       "backend review claims unsupported licensing",
     );
     check(!root.textContent?.includes("Declared rating"), "unexpected age on Review");
-    if (catalog)
-      check(
-        root.textContent?.includes("Not allowed"),
-        "review omitted the captured derivative decision",
-      );
+    for (const path of ["/terms", "/privacy"])
+      check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
+    noReleaseSettings("Review");
+    check(root.textContent?.includes("English"), "review omitted the language");
     const post = button("Post");
     check(post, "source Post action absent");
     post.click();
@@ -154,7 +116,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     return {
       cases: [
         "source step composition",
-        "release choices before prepare",
+        "Song uploads with no release-settings step",
         "same-call duplicate guard",
         "failed prepare stays",
         "prepared review submits",

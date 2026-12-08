@@ -117,11 +117,10 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(onTabChange).not.toHaveBeenCalled();
   });
 
-  test("Release policy and Review show human labels ('Catalog release', 'English') instead of raw policy ID and bare 'en'", () => {
+  test("Song goes straight to Review, which shows Song, Lyrics and a human language label with no release policy or videos row", () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
-    const [allowsDerivatives, setAllowsDerivatives] = createSignal<boolean | null>(true);
 
-    const rightsHost = mount(() => (
+    const reviewHost = mount(() => (
       <CommunitySongComposer
         mode="song"
         availableCapabilities={["song"]}
@@ -137,51 +136,26 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         release={{
           authorized: () => true,
           policy: () => CATALOG_RELEASE_POLICY,
-          allowsDerivatives,
-          onAllowsDerivatives: setAllowsDerivatives,
           language: () => "en",
           issue: () => "",
         }}
         submit={{ label: "Post", onSubmit: () => {} }}
       />
     ));
-    expect(rightsHost.textContent).not.toContain(CATALOG_RELEASE_POLICY);
-    expect(rightsHost.textContent?.toLowerCase()).not.toContain("pirate");
-    expect(rightsHost.textContent).toContain("Derivative use");
-    expect(rightsHost.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
-
-    const reviewHost = mount(() => (
-      <CommunitySongComposer
-        mode="song"
-        availableCapabilities={["song"]}
-        canCreateSongPost
-        presentation="inline"
-        initialSongStep={3}
-        song={{
-          title: "Midnight Waves",
-          primaryAudioUpload: file,
-          instrumentalAudioUpload: file,
-          vocalAudioUpload: file,
-        }}
-        release={{
-          authorized: () => true,
-          policy: () => CATALOG_RELEASE_POLICY,
-          allowsDerivatives,
-          onAllowsDerivatives: setAllowsDerivatives,
-          language: () => "en",
-          issue: () => "",
-        }}
-        submit={{ label: "Post", onSubmit: () => {} }}
-      />
-    ));
+    expect(reviewHost.textContent).toContain("Review");
+    expect(reviewHost.textContent).toContain("Midnight Waves");
+    expect(reviewHost.textContent).toContain("English");
     expect(reviewHost.textContent).not.toContain(CATALOG_RELEASE_POLICY);
     expect(reviewHost.textContent?.toLowerCase()).not.toContain("pirate");
-    expect(reviewHost.textContent).toContain("Catalog release");
-    expect(reviewHost.textContent).toContain("English");
+    expect(reviewHost.textContent).not.toContain("Release policy");
+    expect(reviewHost.textContent).not.toContain("Catalog release");
+    expect(reviewHost.textContent?.toLowerCase()).not.toContain("derivative");
+    expect(reviewHost.textContent).not.toContain("Videos");
     expect(reviewHost.textContent).not.toContain("Nothing is published until");
+    expect(reviewHost.querySelectorAll('input[type="radio"], input[type="checkbox"]')).toHaveLength(0);
   });
 
-  test("advancing past Release policy shows explicit Paper Uploading view with progress and Stop button", async () => {
+  test("advancing past Song shows explicit Paper Uploading view with progress and Stop button", async () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     const onStopUpload = vi.fn();
     const [progress, setProgress] = createSignal<{
@@ -195,7 +169,7 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         availableCapabilities={["song"]}
         canCreateSongPost
         presentation="inline"
-        initialSongStep={2}
+        initialSongStep={1}
         song={{
           title: "Midnight Waves",
           primaryAudioUpload: file,
@@ -205,8 +179,6 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         release={{
           authorized: () => true,
           policy: () => CATALOG_RELEASE_POLICY,
-          allowsDerivatives: () => true,
-          onAllowsDerivatives: () => {},
           language: () => "en",
           issue: () => "",
         }}
