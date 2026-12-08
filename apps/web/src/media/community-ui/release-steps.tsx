@@ -68,8 +68,12 @@ function ReviewRow(props: {
   );
 }
 export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
+  // An uploaded draft is retained: Song's title, lyrics and files are fixed
+  // from then on, so Review offers no Change that could not edit them.
   const change = () =>
-    props.runtime?.locked ? undefined : () => props.steps.set("song");
+    props.runtime?.locked || props.runtime?.retained
+      ? undefined
+      : () => props.steps.set("song");
   return (
     <StepCard {...props}>
       <div class="rounded-[var(--radius-lg)] px-1">

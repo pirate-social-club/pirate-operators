@@ -21,7 +21,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production CommunitySongComposer and CommunityComposerHost route states matching Paper Flows/Posts/Song launch (node ZTS-0): Song step, Release policy, Uploading, Review, and distinct profile/community ErrorStates.",
+          "Production CommunitySongComposer and CommunityComposerHost route states matching Paper Flows/Posts/Song launch (node ZTS-0): Song step, Uploading, Review (Song, Lyrics, Language), and distinct profile/community ErrorStates. There is no Release policy or videos step: every song can be used in members' videos and dances.",
       },
     },
   },
@@ -93,7 +93,9 @@ function ComposerPreview(props: {
             get prepared() {
               return prepared();
             },
-            retained: false,
+            get retained() {
+              return prepared();
+            },
             locked: props.uploading === true,
             uploading: props.uploading === true,
             get uploadProgress() {
@@ -169,10 +171,22 @@ export const UploadFailed: Story = {
   ),
 };
 
+// The normal uploaded state: the draft is retained, so Song and Lyrics show
+// without Change, and Post is ready.
 export const Review: Story = {
   render: () => (
     <ComposerPreview initialStep={2} prefilled />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("heading", { name: "Review" }),
+    ).toBeVisible();
+    await expect(canvas.getByText("Midnight Waves")).toBeVisible();
+    await expect(canvas.getByText("English")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Change" })).toBeNull();
+    await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
+  },
 };
 
 export const ReleaseFlowWalkthrough: Story = {
@@ -190,6 +204,7 @@ export const ReleaseFlowWalkthrough: Story = {
     await expect(canvas.queryByText("Release policy")).toBeNull();
     await expect(canvas.queryByText("Catalog release")).toBeNull();
     await expect(canvas.queryByText(/derivative|videos/i)).toBeNull();
+    await expect(canvas.queryByRole("button", { name: "Change" })).toBeNull();
   },
 };
 

@@ -23,6 +23,11 @@ const supportPaths = [
   "test/dance-async-resize-story-fixtures.tsx",
   "test/dance-source-fixtures.ts",
   "test/dance-command-storage.ts",
+  "test/dance-private-review-story-fixtures.tsx",
+  "test/dance-private-v2-fixtures.ts",
+  // Repo-level pure DTO builder for real private v2 captures (shared with
+  // the node tests); traversed like the other support modules.
+  "../../test/fixtures/dance-capture-v2.ts",
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
 ];

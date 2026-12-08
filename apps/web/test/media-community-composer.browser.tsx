@@ -40,7 +40,9 @@ async function composerCase(root: HTMLElement, policy: string) {
           get prepared() {
             return prepared();
           },
-          retained: false,
+          get retained() {
+            return prepared();
+          },
           locked: false,
           prepare: async () => {
             prepareCalls++;
@@ -108,6 +110,7 @@ async function composerCase(root: HTMLElement, policy: string) {
     for (const path of ["/terms", "/privacy"])
       check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
     noReleaseSettings("Review");
+    check(!button("Change"), "uploaded draft offered Change on fixed fields");
     check(root.textContent?.includes("English"), "review omitted the language");
     const post = button("Post");
     check(post, "source Post action absent");

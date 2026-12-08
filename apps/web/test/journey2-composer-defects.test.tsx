@@ -155,6 +155,43 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(reviewHost.querySelectorAll('input[type="radio"], input[type="checkbox"]')).toHaveLength(0);
   });
 
+  test("uploaded (retained) Review offers no Change on fixed Song and Lyrics, and Post stays available", () => {
+    const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
+    const host = mount(() => (
+      <CommunitySongComposer
+        mode="song"
+        availableCapabilities={["song"]}
+        canCreateSongPost
+        presentation="inline"
+        initialSongStep={2}
+        song={{
+          title: "Midnight Waves",
+          primaryAudioUpload: file,
+          instrumentalAudioUpload: file,
+          vocalAudioUpload: file,
+        }}
+        release={{
+          authorized: () => true,
+          policy: () => CATALOG_RELEASE_POLICY,
+          language: () => "en",
+          issue: () => "",
+        }}
+        songFlowRuntime={{
+          prepared: true,
+          retained: true,
+          locked: false,
+          prepare: async () => true,
+        }}
+        submit={{ label: "Post", onSubmit: () => {} }}
+      />
+    ));
+    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim());
+    expect(host.textContent).toContain("Midnight Waves");
+    expect(host.textContent).toContain("English");
+    expect(buttons).not.toContain("Change");
+    expect(buttons).toContain("Post");
+  });
+
   test("advancing past Song shows explicit Paper Uploading view with progress and Stop button", async () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     const onStopUpload = vi.fn();
