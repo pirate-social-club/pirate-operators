@@ -1,4 +1,9 @@
 import {
+  isRetryableMediaRenderError,
+  MediaError,
+  mediaRetryDelaySeconds,
+} from "../packages/community-media/validation.ts";
+import {
   makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
   StudySpeechError,
@@ -2633,8 +2638,13 @@ export async function communityQueue(
         await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
-    } catch {
-      message.retry({ delaySeconds: 60 });
+    } catch (error) {
+      const delaySeconds =
+        error instanceof MediaError &&
+        isRetryableMediaRenderError(error.code)
+          ? mediaRetryDelaySeconds(error.code, message.attempts)
+          : 60;
+      message.retry({ delaySeconds });
     }
   }
 }

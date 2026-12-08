@@ -14,3 +14,8 @@ export const communitySpeechSocket = (readbackKeyFile: string) =>
  * secrets into Worker env or signed graphs. */
 export const communityTelegramSocket = (readbackKeyFile: string) =>
   join(dirname(readbackKeyFile), "community-telegram.sock");
+
+/** Private host socket mediating Dance FFmpeg rendering from the dance-renderer
+ * actor without TCP ports, public URLs, or outbound egress. */
+export const communityDanceRendererSocket = (readbackKeyFile: string) =>
+  join(dirname(readbackKeyFile), "community-dance-renderer.sock");

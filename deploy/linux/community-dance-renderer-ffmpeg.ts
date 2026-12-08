@@ -1,0 +1,253 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
+import { requireMedia, sha256 } from "../../packages/community-media/validation.ts";
+import { privateDirectory } from "./backend-state.ts";
+
+const exec = promisify(execFile);
+
+export const PINNED_FFMPEG_MAJOR = 6;
+export const PINNED_FFMPEG_MINOR = 1;
+export const REQUIRED_FFMPEG_ENCODERS = ["libx264", "aac"] as const;
+
+const DIGEST_HEX_RE = /^[0-9a-f]{64}$/;
+
+export interface PinnedFfmpegObservation {
+  ffmpegPath: string;
+  ffprobePath: string;
+  ffmpegVersion: string;
+  ffprobeVersion: string;
+  major: number;
+  minor: number;
+  encoders: readonly string[];
+  verifiedAt: number;
+}
+
+export function parseFfmpegVersionLine(
+  output: string,
+  tool: "ffmpeg" | "ffprobe",
+): { raw: string; major: number; minor: number } | null {
+  const firstLine = output.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const prefix = new RegExp(`^${tool}\\s+version\\s+(\\S+)`);
+  const match = prefix.exec(firstLine);
+  if (!match?.[1]) return null;
+  const raw = match[1];
+  const semver = /^n?(\d+)\.(\d+)(?:\.\d+)?/.exec(raw);
+  if (!semver?.[1] || !semver[2]) return null;
+  const major = Number(semver[1]);
+  const minor = Number(semver[2]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor)) return null;
+  return { raw, major, minor };
+}
+
+/** Verifies that pinned ffmpeg and ffprobe (6.1.x, identical version strings,
+ * with libx264 and aac encoders) are installed on the host. Fails closed. */
+export async function verifyPinnedFfmpegTools(options?: {
+  ffmpegPath?: string;
+  ffprobePath?: string;
+}): Promise<PinnedFfmpegObservation> {
+  const ffmpegPath = options?.ffmpegPath ?? "ffmpeg";
+  const ffprobePath = options?.ffprobePath ?? "ffprobe";
+
+  let ffmpegStdout: string;
+  try {
+    ({ stdout: ffmpegStdout } = await exec(ffmpegPath, ["-version"], {
+      timeout: 5_000,
+      maxBuffer: 256 * 1024,
+      killSignal: "SIGKILL",
+    }));
+  } catch (error) {
+    throw new Error(
+      `dance_renderer_ffmpeg_missing:${ffmpegPath}:${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let ffprobeStdout: string;
+  try {
+    ({ stdout: ffprobeStdout } = await exec(ffprobePath, ["-version"], {
+      timeout: 5_000,
+      maxBuffer: 256 * 1024,
+      killSignal: "SIGKILL",
+    }));
+  } catch (error) {
+    throw new Error(
+      `dance_renderer_ffprobe_missing:${ffprobePath}:${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const parsedFfmpeg = parseFfmpegVersionLine(ffmpegStdout, "ffmpeg");
+  const parsedFfprobe = parseFfmpegVersionLine(ffprobeStdout, "ffprobe");
+  if (!parsedFfmpeg) {
+    throw new Error("dance_renderer_ffmpeg_version_unparseable");
+  }
+  if (!parsedFfprobe) {
+    throw new Error("dance_renderer_ffprobe_version_unparseable");
+  }
+  if (parsedFfmpeg.raw !== parsedFfprobe.raw) {
+    throw new Error(
+      `dance_renderer_ffmpeg_ffprobe_version_mismatch:${parsedFfmpeg.raw}!=${parsedFfprobe.raw}`,
+    );
+  }
+  if (
+    parsedFfmpeg.major !== PINNED_FFMPEG_MAJOR ||
+    parsedFfmpeg.minor !== PINNED_FFMPEG_MINOR
+  ) {
+    throw new Error(
+      `dance_renderer_ffmpeg_version_unpinned:${parsedFfmpeg.raw}:expected_${PINNED_FFMPEG_MAJOR}.${PINNED_FFMPEG_MINOR}.x`,
+    );
+  }
+
+  let encodersStdout: string;
+  try {
+    ({ stdout: encodersStdout } = await exec(
+      ffmpegPath,
+      ["-hide_banner", "-encoders"],
+      {
+        timeout: 5_000,
+        maxBuffer: 512 * 1024,
+        killSignal: "SIGKILL",
+      },
+    ));
+  } catch (error) {
+    throw new Error(
+      `dance_renderer_ffmpeg_encoders_unreadable:${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  for (const encoder of REQUIRED_FFMPEG_ENCODERS) {
+    const pattern = new RegExp(`^\\s*[A-Z.]{6}\\s+${encoder}\\b`, "m");
+    if (!pattern.test(encodersStdout)) {
+      throw new Error(`dance_renderer_ffmpeg_encoder_missing:${encoder}`);
+    }
+  }
+
+  return {
+    ffmpegPath,
+    ffprobePath,
+    ffmpegVersion: parsedFfmpeg.raw,
+    ffprobeVersion: parsedFfprobe.raw,
+    major: parsedFfmpeg.major,
+    minor: parsedFfmpeg.minor,
+    encoders: [...REQUIRED_FFMPEG_ENCODERS],
+    verifiedAt: Date.now(),
+  };
+}
+
+/** Removes all files and subdirectories inside a private working directory
+ * without deleting the directory itself. Used on startup, restart, and shutdown. */
+export async function purgeDirectoryContents(directory: string): Promise<void> {
+  await privateDirectory(directory);
+  const entries = await readdir(directory);
+  for (const entry of entries) {
+    await rm(join(directory, entry), { recursive: true, force: true });
+  }
+}
+
+export interface HostVerifiedAudioCache {
+  has(audioSha256: string): Promise<boolean>;
+  read(audioSha256: string): Promise<Uint8Array | null>;
+  write(audioSha256: string, bytes: Uint8Array): Promise<void>;
+}
+
+/** Host-side sha256-keyed verified audio cache (memory LRU + private 0700 disk).
+ * Re-verifies SHA-256 on every read so corrupted bytes are never trusted. */
+export function createHostVerifiedAudioCache(options: {
+  directory?: string;
+  maxMemoryEntries?: number;
+  maxMemoryBytes?: number;
+}): HostVerifiedAudioCache {
+  const maxEntries = options.maxMemoryEntries ?? 16;
+  const maxBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024;
+  const memory = new Map<string, Uint8Array>();
+  let memoryBytes = 0;
+
+  const remember = (key: string, bytes: Uint8Array) => {
+    const existing = memory.get(key);
+    if (existing) {
+      memoryBytes -= existing.byteLength;
+      memory.delete(key);
+    }
+    if (bytes.byteLength > maxBytes) return;
+    memory.set(key, Uint8Array.from(bytes));
+    memoryBytes += bytes.byteLength;
+    while (memory.size > maxEntries || memoryBytes > maxBytes) {
+      const oldest = memory.keys().next().value;
+      if (!oldest) break;
+      memoryBytes -= memory.get(oldest)?.byteLength ?? 0;
+      memory.delete(oldest);
+    }
+  };
+
+  const diskPath = (key: string) => join(options.directory!, `${key}.audio`);
+
+  return {
+    async has(audioSha256: string) {
+      return (await this.read(audioSha256)) !== null;
+    },
+    async read(audioSha256: string) {
+      if (!DIGEST_HEX_RE.test(audioSha256)) return null;
+      const inMem = memory.get(audioSha256);
+      if (inMem) {
+        if ((await sha256(inMem)) === audioSha256) {
+          memory.delete(audioSha256);
+          memory.set(audioSha256, inMem);
+          return inMem.slice();
+        }
+        memoryBytes -= inMem.byteLength;
+        memory.delete(audioSha256);
+      }
+      if (!options.directory) return null;
+      try {
+        await privateDirectory(options.directory);
+        const raw = new Uint8Array(await readFile(diskPath(audioSha256)));
+        if (
+          raw.byteLength > 0 &&
+          raw.byteLength <= MAX_AUDIO_BYTES &&
+          (await sha256(raw)) === audioSha256
+        ) {
+          remember(audioSha256, raw);
+          return raw;
+        }
+        await rm(diskPath(audioSha256), { force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          await rm(diskPath(audioSha256), { force: true }).catch(() => {});
+        }
+      }
+      return null;
+    },
+    async write(audioSha256: string, bytes: Uint8Array) {
+      requireMedia(
+        DIGEST_HEX_RE.test(audioSha256) &&
+          bytes.byteLength > 0 &&
+          bytes.byteLength <= MAX_AUDIO_BYTES &&
+          (await sha256(bytes)) === audioSha256,
+        "media_song_audio_mismatch",
+        422,
+      );
+      remember(audioSha256, bytes);
+      if (!options.directory) return;
+      await privateDirectory(options.directory);
+      const target = diskPath(audioSha256);
+      const tmp = join(
+        options.directory,
+        `.tmp-${audioSha256.slice(0, 12)}-${randomBytes(8).toString("hex")}`,
+      );
+      const handle = await open(tmp, "wx", 0o600);
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      try {
+        await rename(tmp, target);
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw error;
+      }
+    },
+  };
+}

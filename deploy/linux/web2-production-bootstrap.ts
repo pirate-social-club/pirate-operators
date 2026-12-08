@@ -176,6 +176,13 @@ export async function createProductionWeb2BootstrapInputs(
       );
     }
   }
+  const danceRendererEnabled = Boolean(bindingPolicy.privatePractice?.dance);
+  if (danceRendererEnabled) {
+    assert(
+      bindingPolicy.privatePractice?.dance?.rendererUpstreamUrl === undefined,
+      "web2_dance_renderer_upstream_url_forbidden_in_production",
+    );
+  }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
@@ -508,6 +515,13 @@ export async function createProductionWeb2BootstrapInputs(
               ...(proofSeam.telegramTransport
                 ? { transport: proofSeam.telegramTransport }
                 : {}),
+            },
+          }
+        : {}),
+      ...(danceRendererEnabled
+        ? {
+            communityDanceRenderer: {
+              ipfsGateways: cfg.wizard.deployment.ipfsGateways,
             },
           }
         : {}),

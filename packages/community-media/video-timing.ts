@@ -15,6 +15,7 @@ export async function verifyVideoTiming(
   seconds: number,
   kind: "source" | "rendition",
   ffprobe = "ffprobe",
+  signal?: AbortSignal,
 ) {
   const { stdout } = await exec(
     ffprobe,
@@ -36,7 +37,12 @@ export async function verifyVideoTiming(
       "json",
       path,
     ],
-    { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 },
+    {
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+      killSignal: "SIGKILL",
+      ...(signal ? { signal } : {}),
+    },
   );
   const frames =
     (JSON.parse(stdout) as { frames?: DecodedFrame[] }).frames ?? [];
