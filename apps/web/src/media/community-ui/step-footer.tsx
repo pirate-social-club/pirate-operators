@@ -22,10 +22,7 @@ import { animateComposerBarEnter } from "../reference/src/features/posts/post-co
 import type { PostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import type { CommunityReleaseUI } from "./release-steps.tsx";
 import { PublishButton } from "../reference/src/features/posts/post-composer/submit-actions.tsx";
-import {
-  getNextComposerStep,
-  getPreviousComposerStep,
-} from "../reference/src/features/posts/post-composer/utils.ts";
+import { adjacentSongStep } from "./song-steps.ts";
 import type { SongFlowRuntime } from "../reference/src/features/posts/post-composer/types.ts";
 
 export function PostComposerStepFooter(props: {
@@ -72,7 +69,6 @@ export function PostComposerStepFooter(props: {
     },
   );
   const locked = () => props.runtime?.locked === true;
-  const termsIssue = () => props.release.issue();
 
   const canAdvance = () => {
     if (preparing() || locked() || controller.submit.loading) return false;
@@ -90,17 +86,13 @@ export function PostComposerStepFooter(props: {
           Boolean(controller.song.state.title?.trim()) &&
           props.release.authorized()
         );
-      case "rights":
-        return termsIssue() === "";
       default:
         return true;
     }
   };
 
   const goBack = () => {
-    props.steps.set(
-      getPreviousComposerStep(props.steps.current(), controller.tabs.activeTab),
-    );
+    props.steps.set(adjacentSongStep(props.steps, props.steps.current(), -1));
   };
   const goNext = async () => {
     // Signal writes are not visible to a second handler in the same tick.
@@ -108,17 +100,14 @@ export function PostComposerStepFooter(props: {
     // advance while the audio preparation is still awaiting its response.
     if (!live || advancing || !canAdvance()) return;
     advancing = true;
-    const target = getNextComposerStep(
-      props.steps.current(),
-      controller.tabs.activeTab,
-    );
+    const target = adjacentSongStep(props.steps, props.steps.current(), 1);
     try {
       if (
-        props.steps.current() === "rights" &&
+        props.steps.current() === "song" &&
         props.runtime &&
         !props.runtime.prepared
       ) {
-        // Advancing past the release choices uploads the audio first; a failed or uncertain
+        // Advancing past Song uploads the audio first; a failed or uncertain
         // upload stays on this step with the host's error surfaced. The target
         // is computed before the await because a successful upload re-seeds the
         // step state, which would otherwise advance a second time.
@@ -183,7 +172,7 @@ export function PostComposerStepFooter(props: {
 
   // The final step's PublishButton renders the submit error beside itself.
   // Earlier steps have no such button, so an audio upload that fails on
-  // Continue would otherwise leave the author on the release step with no explanation.
+  // Continue would otherwise leave the author on the Song step with no explanation.
   const stepError = (className?: string) => (
     <Show
       when={

@@ -8,12 +8,12 @@ import {
   Type,
   cn,
 } from "../../design-system.ts";
-import { createComposerSteps } from "../reference/src/features/posts/post-composer/composer-steps.ts";
 import { PostComposerRequiredSheet } from "../reference/src/features/posts/post-composer/required-post-sheet.tsx";
 import { PublishButton } from "../reference/src/features/posts/post-composer/submit-actions.tsx";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import { SongStep } from "./song-step.tsx";
-import { SongReviewStep, SongRightsStep } from "./release-steps.tsx";
+import { SongReviewStep } from "./release-steps.tsx";
+import { createCommunitySongSteps } from "./song-steps.ts";
 import { PostComposerStepFooter } from "./step-footer.tsx";
 import type { CommunitySongComposerProps } from "./release-steps.tsx";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
@@ -27,12 +27,9 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   const phoneLayout = createPhoneLayout();
   const controller = createPostComposerController(props, {
     isMobile: phoneLayout,
-    copy: {
-      ...defaultComposerCopy,
-      steps: { ...defaultComposerCopy.steps, rights: "Release policy" },
-    },
+    copy: defaultComposerCopy,
   });
-  const steps = createComposerSteps(
+  const steps = createCommunitySongSteps(
     () => controller.tabs.activeTab,
     () => props.initialSongStep,
   );
@@ -123,15 +120,6 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         return (
           <SongStep
             controller={controller}
-            runtime={props.songFlowRuntime}
-            release={props.release}
-          />
-        );
-      case "rights":
-        return (
-          <SongRightsStep
-            controller={controller}
-            recipients={props.recipientProfiles}
             runtime={props.songFlowRuntime}
             release={props.release}
           />
