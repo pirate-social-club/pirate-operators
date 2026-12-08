@@ -5,6 +5,17 @@ import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-p
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import type { SignedOwnerAuthorization } from "../../packages/community/owner-authorization.ts";
 
+export interface Web2ActivationBatchCall {
+  address: Address;
+  data: Hex;
+  value: "0";
+}
+export interface Web2ActivationBatchData {
+  schema: "pirate.web2-community-activation-batch/1";
+  chainId: 6343;
+  communityId: Hex;
+  calls: readonly [Web2ActivationBatchCall, Web2ActivationBatchCall];
+}
 export interface Web2Wallet {
   connect(): Promise<{ address: Address; network: "testnet" }>;
   signTypedData(request: {
@@ -13,6 +24,15 @@ export interface Web2Wallet {
     data: TypedDataDefinition;
   }): Promise<
     | { status: "success"; signature: Hex }
+    | { status: "cancelled" }
+    | { status: "error"; code: string }
+  >;
+  sendActivationBatch?(request: {
+    expectedController: Address;
+    requestDigest: Hex;
+    data: Web2ActivationBatchData;
+  }): Promise<
+    | { status: "success"; transactionHash: Hex }
     | { status: "cancelled" }
     | { status: "error"; code: string }
   >;

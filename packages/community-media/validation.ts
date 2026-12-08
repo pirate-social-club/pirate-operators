@@ -12,6 +12,20 @@ export const PRIVATE_RETENTION_MS = 7 * 86_400_000;
 export const UNSUBMITTED_TTL_MS = 2 * 86_400_000;
 export const PUBLIC_RETENTION_MS = 30 * 86_400_000;
 export const MAX_ATTEMPTS = 3;
+export const RETRYABLE_MEDIA_RENDER_ERRORS: ReadonlySet<string> = new Set([
+  "media_processor_busy",
+  "media_render_timeout",
+  "media_song_audio_unavailable",
+  "media_renderer_interrupted",
+]);
+export function isRetryableMediaRenderError(code: string): boolean {
+  return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
+}
+export function mediaRetryDelaySeconds(code: string, attempt: number): number {
+  const step = Math.max(1, Number.isFinite(attempt) ? Math.floor(attempt) : 1);
+  if (code === "media_processor_busy") return Math.min(30, 2 * step);
+  return Math.min(60, 5 * step);
+}
 export class MediaError extends Error {
   readonly code: string;
   readonly status: number;

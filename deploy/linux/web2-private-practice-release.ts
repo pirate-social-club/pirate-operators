@@ -260,6 +260,7 @@ export interface Web2PrivatePracticeReleaseBindings {
   applicationBindings: NativeBinding[];
   secretBindings: Array<{ name: string; path: string }>;
   communitySpeech: boolean;
+  communityDanceRenderer: boolean;
 }
 
 const SERVICE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -591,7 +592,11 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     if (dance.rendererUpstreamUrl !== undefined) {
       const upstream = new URL(dance.rendererUpstreamUrl);
       assert(
-        upstream.protocol === "https:" || upstream.protocol === "http:",
+        (upstream.protocol === "https:" || upstream.protocol === "http:") &&
+          (upstream.hostname === "127.0.0.1" ||
+            upstream.hostname === "localhost" ||
+            upstream.hostname.endsWith(".example") ||
+            upstream.hostname.endsWith(".test")),
         "web2_dance_renderer_upstream_invalid",
       );
     }
@@ -635,10 +640,26 @@ export function buildWeb2PrivatePracticeReleaseBindings(
           { name: "RENDERER_UPSTREAM_URL", text: dance.rendererUpstreamUrl },
         ],
       });
-      requiredRoles.push(rendererRole);
-      if (dance.rendererStateRoot) {
-        stateRoots[rendererRole] = dance.rendererStateRoot;
-      }
+    } else {
+      actors.push({
+        service: dance.rendererService,
+        module: rendererModule,
+        role: rendererRole,
+        namespaces: [],
+        bindings: [
+          { name: "DB", d1: true },
+          { name: "MEDIA", r2: true },
+          { name: "COMMUNITY_ID", text: communityId },
+          {
+            name: "COMMUNITY_DANCE_RENDERER_SERVICE",
+            service: "community-dance-renderer",
+          },
+        ],
+      });
+    }
+    requiredRoles.push(rendererRole);
+    if (dance.rendererStateRoot) {
+      stateRoots[rendererRole] = dance.rendererStateRoot;
     }
   }
 
@@ -846,6 +867,7 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     applicationBindings,
     secretBindings,
     communitySpeech: studySelected || karaokeSelected,
+    communityDanceRenderer: danceSelected && !dance?.rendererUpstreamUrl,
   };
 }
 
@@ -971,6 +993,8 @@ export function applyWeb2PrivatePracticeToGraph(
     merged.socket,
     options?.communityPins ?? true,
     produced.communitySpeech,
+    false,
+    produced.communityDanceRenderer,
   );
   return { graph: merged, renderedConfig };
 }

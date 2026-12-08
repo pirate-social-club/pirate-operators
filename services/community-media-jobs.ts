@@ -1,6 +1,8 @@
 import type { CommunityMedia } from "./community-media.ts";
 import {
   digest,
+  isRetryableMediaRenderError,
+  MediaError,
   requireMedia,
   sha256,
 } from "../packages/community-media/validation.ts";
@@ -101,12 +103,19 @@ export async function processCommunityMedia(
       await service.ports.onRoutineReady(readyRecord);
     }
   } catch (error) {
-    await reconcileMediaArtifact(
+    const reconciled = await reconcileMediaArtifact(
       service,
       record,
       outputKey,
       "rendition",
       error,
     );
+    const code =
+      error instanceof Error && /^media_[a-z_]+$/.test(error.message)
+        ? error.message
+        : "";
+    if (reconciled.state === "queued" && isRetryableMediaRenderError(code)) {
+      throw error instanceof MediaError ? error : new MediaError(code, 503);
+    }
   }
 }

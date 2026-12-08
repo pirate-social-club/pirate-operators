@@ -1,4 +1,9 @@
 import {
+  isRetryableMediaRenderError,
+  MediaError,
+  mediaRetryDelaySeconds,
+} from "../packages/community-media/validation.ts";
+import {
   makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
   StudySpeechError,
@@ -284,6 +289,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
+  WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
@@ -1480,6 +1486,11 @@ async function communityFetchBusiness(
       } catch {
         /* A private job is never public readiness evidence. */
       }
+      const danceOwnerContextExpiresAt =
+        env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT &&
+        /^[1-9][0-9]{0,15}$/.test(env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT)
+          ? Number(env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT)
+          : undefined;
       return reply({
         schema: "pirate.community-application/1",
         planId: env.PLAN_ID,
@@ -1488,6 +1499,10 @@ async function communityFetchBusiness(
         firstSong: publicReady ? "ready" : "not_ready",
         signIn: "available",
         creatorConnection: (await creatorHealth) ? "available" : "unavailable",
+        ...(danceOwnerContextExpiresAt !== undefined &&
+        Number.isSafeInteger(danceOwnerContextExpiresAt)
+          ? { danceOwnerContextExpiresAt }
+          : {}),
       });
     }
     if (
@@ -2703,8 +2718,13 @@ export async function communityQueue(
         await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
-    } catch {
-      message.retry({ delaySeconds: 60 });
+    } catch (error) {
+      const delaySeconds =
+        error instanceof MediaError &&
+        isRetryableMediaRenderError(error.code)
+          ? mediaRetryDelaySeconds(error.code, message.attempts)
+          : 60;
+      message.retry({ delaySeconds });
     }
   }
 }

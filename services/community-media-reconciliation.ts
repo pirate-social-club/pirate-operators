@@ -1,6 +1,8 @@
 import type { CommunityMedia } from "./community-media.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import {
+  isRetryableMediaRenderError,
+  MAX_ATTEMPTS,
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -28,12 +30,23 @@ export async function reconcileMediaArtifact(
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)
         ? error.message
         : "media_processing_failed";
+    const retryable =
+      kind === "rendition" &&
+      isRetryableMediaRenderError(code) &&
+      (code === "media_processor_busy" || current.attempts < MAX_ATTEMPTS);
+    const nextState =
+      kind === "source" ? "uploading" : retryable ? "queued" : "failed";
     try {
       current = await repository.save(current, {
-        state: kind === "source" ? "uploading" : "failed",
+        state: nextState,
         claim: undefined,
         leaseUntil: undefined,
-        ...(kind === "rendition" ? { error: code } : {}),
+        ...(retryable && code === "media_processor_busy"
+          ? { attempts: Math.max(0, current.attempts - 1) }
+          : {}),
+        ...(kind === "rendition"
+          ? { error: retryable ? undefined : code }
+          : {}),
       });
     } catch {
       // Includes a lost response to the fencing write itself. Never assume it

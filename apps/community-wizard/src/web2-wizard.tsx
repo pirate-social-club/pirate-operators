@@ -1,6 +1,7 @@
 import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import type { TypedDataDefinition } from "viem";
+import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
+import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
@@ -76,26 +77,6 @@ const walletError = (code: string) =>
     code,
   );
 
-const PUBLISHING_OWNER_PREFIX = "pirate.web2.publishingOwner:";
-function readStoredOwner(communityId: string): string | null {
-  try {
-    return window.sessionStorage.getItem(PUBLISHING_OWNER_PREFIX + communityId);
-  } catch {
-    return null;
-  }
-}
-function writeStoredOwner(communityId: string, value: string): void {
-  try {
-    if (value) window.sessionStorage.setItem(PUBLISHING_OWNER_PREFIX + communityId, value);
-    else window.sessionStorage.removeItem(PUBLISHING_OWNER_PREFIX + communityId);
-  } catch {}
-}
-function clearStoredOwner(communityId: string): void {
-  try {
-    window.sessionStorage.removeItem(PUBLISHING_OWNER_PREFIX + communityId);
-  } catch {}
-}
-
 export function Web2Wizard() {
   const api = createWeb2WizardClient();
   const [snapshot, setSnapshot] = createSignal<Web2Snapshot>();
@@ -123,8 +104,6 @@ export function Web2Wizard() {
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
-  const [ownerDraft, setOwnerDraft] = createSignal<string | null>(null);
-  const [ownerError, setOwnerError] = createSignal<string>();
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
 
@@ -232,6 +211,21 @@ export function Web2Wizard() {
     if (result.status === "cancelled") throw new WalletError("not-finished", "Signing cancelled.");
     if (result.status === "error") throw walletError(result.code);
     return result.signature;
+  }
+  async function executeActivationBatch(
+    data: Web2ActivationBatchData,
+    requestDigest: Hex,
+  ): Promise<Hex> {
+    const w = wallet();
+    if (!w.sendActivationBatch) throw new WalletError("popup-blocked", "The signing window is unavailable.");
+    const result = await w.sendActivationBatch({
+      expectedController: view()!.selection!.controller,
+      requestDigest,
+      data,
+    });
+    if (result.status === "cancelled") throw new WalletError("not-finished", "Approval cancelled.");
+    if (result.status === "error") throw walletError(result.code);
+    return result.transactionHash;
   }
 
   // Where a fresh or reloaded session resumes before enrollment: the earliest
@@ -722,7 +716,7 @@ export function Web2Wizard() {
   type Stage =
     | {
         page: "wait";
-        kind: "resuming" | "preparing" | "installing" | "registering" | "activating";
+        kind: "resuming" | "preparing" | "installing" | "registering" | "activating" | "activating-activities";
         /** A step to run once, by key. Afterwards, if the page still asks for
          * it: `every` repeats a read-only observation after that many
          * milliseconds while the server is idle; `unsettled` stops setup with
@@ -737,7 +731,12 @@ export function Web2Wizard() {
         ];
       }
     | { page: "failed"; message: string }
-    | { page: "approve"; kind: "register" | "install" | "publish"; approve: () => Promise<Web2Snapshot>; expired?: boolean }
+    | {
+        page: "approve";
+        kind: "register" | "install" | "publish" | "activate";
+        approve: () => Promise<Web2Snapshot>;
+        expired?: boolean;
+      }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
   const stage = (): Stage => {
@@ -746,7 +745,17 @@ export function Web2Wizard() {
     if (installing()) return { page: "wait", kind: "installing" };
     // While the server works on a step, show its wait and start nothing new.
     if (v.busy && next.page !== "live")
-      return { page: "wait", kind: next.page === "wait" ? next.kind : v.publishing?.pending ? "activating" : "installing" };
+      return {
+        page: "wait",
+        kind:
+          next.page === "wait"
+            ? next.kind
+            : v.activation?.pending
+              ? "activating-activities"
+              : v.publishing?.pending
+                ? "activating"
+                : "installing",
+      };
     return next;
   };
   const nextStage = (): Stage => {
@@ -876,23 +885,11 @@ export function Web2Wizard() {
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     if (!publishing) {
       const controller = v.selection!.controller;
-      const communityId = v.selection!.communityId;
       return {
         page: "approve",
         kind: "publish",
         approve: async () => {
-          const raw = (ownerDraft() ?? readStoredOwner(communityId) ?? controller).trim();
-          const chosen = (raw || controller).toLowerCase();
-          if (!/^0x[0-9a-f]{40}$/.test(chosen) || /^0x0+$/.test(chosen)) {
-            setOwnerError("Enter a valid wallet address.");
-            return snapshot()!;
-          }
-          setOwnerError(undefined);
-          const prepared = await send("publishing-prepare", { ownerWallet: chosen, rolesReviewed: true });
-          clearStoredOwner(communityId);
-          setOwnerDraft(null);
-          // Immediately surface the server-retained Owner row before opening the
-          // signing window so the visible approval always matches what is signed.
+          const prepared = await send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
           setSnapshot(prepared);
           const pub = prepared.view.publishing!;
           const sig = await sign(pub.typedData, pub.requestDigest);
@@ -922,6 +919,37 @@ export function Web2Wizard() {
       return { page: "wait", kind: "activating", auto: [action, () => send(action)] };
     }
     if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
+    const activation = v.activation;
+    if (activation && !activation.live) {
+      if (!activation.prepared || !activation.batch || !activation.requestDigest) {
+        return {
+          page: "wait",
+          kind: "activating-activities",
+          auto: ["activation-prepare", () => send("activation-prepare")],
+        };
+      }
+      if (activation.transactionHash) {
+        return {
+          page: "wait",
+          kind: "activating-activities",
+          auto: [
+            "activation-reconcile",
+            () => send("activation-reconcile"),
+            { every: OBSERVE_MS },
+          ],
+        };
+      }
+      const batch = activation.batch;
+      const requestDigest = activation.requestDigest;
+      return {
+        page: "approve",
+        kind: "activate",
+        approve: async () => {
+          const transactionHash = await executeActivationBatch(batch, requestDigest);
+          return send("activation-confirm", { transactionHash, requestDigest });
+        },
+      };
+    }
     return { page: "live", origin: v.selection!.origin };
   };
   const progress = (kind: WaitKind) => {
@@ -937,6 +965,7 @@ export function Web2Wizard() {
     if (!v) return false;
     return Boolean(
       v.publishing?.pending ||
+        v.activation?.pending ||
         v.installationUnconfirmed ||
         v.observation?.state === "starting" ||
         v.registrationRetryRequired,
@@ -1035,7 +1064,7 @@ export function Web2Wizard() {
     });
   }
 
-  const approvalRows = (kind: "register" | "install" | "publish") => {
+  const approvalRows = (kind: "register" | "install" | "publish" | "activate") => {
     const v = view()!;
     if (kind === "publish") {
       const rows = [{ label: "Publisher", value: "This server" }];
@@ -1195,26 +1224,8 @@ export function Web2Wizard() {
                   setFailure(null);
                   void perform(s().approve);
                 }}
-                ownerField={
-                  s().kind === "publish" && !view()?.publishing && view()?.selection
-                    ? {
-                        value:
-                          ownerDraft() ??
-                          readStoredOwner(view()!.selection!.communityId) ??
-                          view()!.selection!.controller,
-                        disabled: busy() || Boolean(view()?.busy),
-                        error: ownerError(),
-                        onInput: (value) => {
-                          if (busy() || view()?.busy) return;
-                          setOwnerDraft(value);
-                          setOwnerError(undefined);
-                          const cid = view()?.selection?.communityId;
-                          if (cid) writeStoredOwner(cid, value.trim());
-                        },
-                      }
-                    : undefined
-                }
                 rows={approvalRows(s().kind)}
+                total={view()?.activation ? 4 : 3}
               />
             )}
           </Match>

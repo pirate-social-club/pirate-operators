@@ -6,6 +6,8 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/installation-prepare":
     case "/api/web2/publishing-attach":
     case "/api/web2/publishing-reconcile":
+    case "/api/web2/activation-confirm":
+    case "/api/web2/activation-reconcile":
       return 420_000;
     case "/api/web2/install":
       return 360_000;
@@ -13,6 +15,7 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/installation-status":
     case "/api/web2/publishing-prepare":
     case "/api/web2/publishing-authorize":
+    case "/api/web2/activation-prepare":
       return 180_000;
     default:
       return 30_000;

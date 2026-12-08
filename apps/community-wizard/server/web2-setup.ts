@@ -6,6 +6,11 @@ import {
   type Web2PublishingView,
 } from "./web2-publishing-setup.ts";
 import {
+  createWeb2ActivationSetup,
+  type Web2ActivationHostPort,
+  type Web2ActivationView,
+} from "./web2-activation-setup.ts";
+import {
   createWeb2StorageSetup,
   type Web2MediaStorageView,
   type Web2StorageOutcome,
@@ -42,6 +47,7 @@ declare global {
 }
 import { isAddress, type Hex } from "viem";
 import {
+  bytes32,
   canonical,
   CommunityError,
   exact,
@@ -52,6 +58,8 @@ import {
   object,
   text,
 } from "../../../packages/community/common.ts";
+import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
+import { directoryV3Abi } from "../../../packages/community/web2-directory.ts";
 import {
   address,
   httpsOrigin,
@@ -100,6 +108,9 @@ export interface Web2WizardView {
     custodyBindingDigest: `0x${string}`;
   } | null;
   publishing: Web2PublishingView;
+  /** Optional post-enrollment Study, Karaoke, and Dance activation state.
+   * Null when the host policy has no privatePracticeTemplate. */
+  activation: Web2ActivationView | null;
   notice: string;
   policy: {
     chainId: number;
@@ -162,6 +173,12 @@ export interface Web2SetupInputs {
   signingOrigin?:string;
   publisherProof?: PublisherProofSigner;
   publishing?: Web2PublishingInputs;
+  /** Optional CSPRNG pre-assigned community key from the signed host policy. */
+  preassignedCommunityKey?: Hex;
+  /** Optional on-chain check refusing an already-registered pre-assigned ID. */
+  checkCommunityUnregistered?(communityId: Hex): Promise<void>;
+  /** Optional post-enrollment rev-2 Study, Karaoke, and Dance activation port. */
+  activation?: Web2ActivationHostPort;
   notice: string;
   /** Actual shared deployment inputs, before any community exists. No dummy ID. */
   deployment: Omit<
@@ -230,6 +247,10 @@ export async function createWeb2Setup(
     "policies",
   ]);
   const notice = input.notice;
+  const preassignedCommunityKey =
+    input.preassignedCommunityKey !== undefined
+      ? bytes32(input.preassignedCommunityKey.toLowerCase())
+      : undefined;
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
   const store =
     await createWeb2Journal(
@@ -239,6 +260,13 @@ export async function createWeb2Setup(
       clock,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
+  if (preassignedCommunityKey !== undefined && journal.plan) {
+    insist(
+      journal.plan.profile.communityKey === preassignedCommunityKey,
+      "web2_preassigned_community_key_changed",
+      409,
+    );
+  }
   // A journal written before the stored registration marker may hold
   // pending "reconcile" from a reconcile that redeemed: a running
   // installation with its approved commitment and no registration. Store it
@@ -276,6 +304,40 @@ export async function createWeb2Setup(
       checkObservation(observation, p);
       journal.observation = observation;
       if (observation.state === "running") journal.phase = "running";
+    },
+  });
+  const activation = await createWeb2ActivationSetup(directoryInput, {
+    activation: input.activation,
+    pinConfiguration: input.pinConfiguration,
+    now: clock,
+    checkActivationAdmission: async () => {
+      if (
+        !journal.installPlan ||
+        !input.installation?.checkPrivatePracticeActivation
+      )
+        return;
+      const p = journal.installPlan;
+      await input.installation.checkPrivatePracticeActivation({
+        planId: p.planId,
+        planDigest: p.planDigest,
+      });
+    },
+    activateRuntime: async (activationDigest) => {
+      if (
+        !journal.installPlan ||
+        !input.installation?.activatePrivatePractice
+      )
+        return;
+      const p = journal.installPlan;
+      const observation = await input.installation.activatePrivatePractice(
+        { planId: p.planId, planDigest: p.planDigest },
+        activationDigest,
+      );
+      const { restartElapsedMs, ...baseObservation } = observation;
+      checkObservation(baseObservation, p);
+      journal.observation = baseObservation;
+      if (baseObservation.state === "running") journal.phase = "running";
+      return { restartElapsedMs };
     },
   });
   const serverPublisher = input.publisherProof
@@ -356,6 +418,7 @@ export async function createWeb2Setup(
       signingOrigin,
       serverPublisher,
       publishing: publishing.snapshot(),
+      activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
       telegram: telegramCache,
@@ -531,11 +594,68 @@ export async function createWeb2Setup(
             409,
           );
         } else {
+          if (preassignedCommunityKey !== undefined) {
+            const expectedCommunityId = directoryInstanceId(
+              policy.deployment.chainId,
+              preassignedCommunityKey,
+            );
+            if (input.checkCommunityUnregistered) {
+              await input.checkCommunityUnregistered(expectedCommunityId);
+            } else {
+              const chainClient =
+                input.activation?.chain.client ?? input.publishing?.chain.client;
+              insist(
+                chainClient,
+                "web2_preassigned_community_check_unavailable",
+                503,
+              );
+              let alreadyRegistered = false;
+              try {
+                const existing = (await chainClient.readContract({
+                  address: policy.deployment.directory,
+                  abi: directoryV3Abi,
+                  functionName: "getCommunity",
+                  args: [expectedCommunityId],
+                })) as { configurationRevision: bigint };
+                if (existing.configurationRevision > 0n) alreadyRegistered = true;
+              } catch (error) {
+                const walk = (e: unknown): boolean => {
+                  if (!e || typeof e !== "object") return false;
+                  const row = e as {
+                    data?: { errorName?: string };
+                    raw?: string;
+                    cause?: unknown;
+                    shortMessage?: string;
+                  };
+                  if (
+                    row.data?.errorName === "UnknownCommunity" ||
+                    row.raw === "0x965fdda9" ||
+                    (typeof row.shortMessage === "string" &&
+                      row.shortMessage.includes("UnknownCommunity"))
+                  )
+                    return true;
+                  return walk(row.cause);
+                };
+                if (!walk(error)) {
+                  throw new CommunityError(
+                    "web2_preassigned_community_check_unavailable",
+                    503,
+                  );
+                }
+              }
+              insist(
+                !alreadyRegistered,
+                "web2_preassigned_community_already_registered",
+                409,
+              );
+            }
+          }
           const { plan, deployment } = await prepareWeb2WizardRegistration(
             policy,
             configuration,
             template,
             selected,
+            preassignedCommunityKey,
           );
           journal.request = selected;
           journal.plan = wire(planDocument(plan));
@@ -782,6 +902,27 @@ export async function createWeb2Setup(
         if (action !== "publishing-reconcile") await requireVerifiedSpeech();
         const draft = enrollmentDraft();
         await publishing.act(action, body, draft);
+      } else if (action.startsWith("activation-")) {
+        insist(
+          journal.request &&
+            journal.enrollment &&
+            journal.deployment &&
+            journal.plan &&
+            journal.enrollment.operations.some(
+              (op) => op.kind === "registration" && op.state === "consumed",
+            ),
+          "safe_registration_required",
+          409,
+        );
+        const pub = publishing.snapshot();
+        insist(
+          !input.publishing || (pub !== null && pub.attached && pub.live),
+          "web2_publishing_attachment_required",
+          409,
+        );
+        if (action !== "activation-reconcile") await requireVerifiedSpeech();
+        const draft = enrollmentDraft();
+        await activation.act(action, body, draft);
       } else if (
         action === "installation-prepare" ||
         action === "install" ||

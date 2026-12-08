@@ -11,6 +11,8 @@ import { canonical, CommunityError, insist } from "../../packages/community/comm
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
+import { web2PrivatePracticeActivationBody, web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
+import { web2PrivatePracticeRevisionBinding } from "./web2-private-practice-release.ts";
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
@@ -176,6 +178,22 @@ export async function createProductionWeb2BootstrapInputs(
       );
     }
   }
+  if (bindingPolicy.privatePracticeTemplate) {
+    assert(
+      !bindingPolicy.privatePractice,
+      "web2_private_practice_template_conflict",
+    );
+  }
+  const activeOrTemplateDance = (
+    bindingPolicy.privatePractice ?? bindingPolicy.privatePracticeTemplate
+  )?.dance;
+  const danceRendererEnabled = Boolean(activeOrTemplateDance);
+  if (danceRendererEnabled) {
+    assert(
+      activeOrTemplateDance?.rendererUpstreamUrl === undefined,
+      "web2_dance_renderer_upstream_url_forbidden_in_production",
+    );
+  }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
@@ -279,6 +297,7 @@ export async function createProductionWeb2BootstrapInputs(
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
       deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
     const activationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-publishing-activation.json");
+    const privatePracticeActivationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-private-practice-activation.json");
     const originalPath = join(bindingPolicy.bindingDirectory, "web2-original.json");
     const readOriginalPlan = async () => {
       try {
@@ -287,6 +306,28 @@ export async function createProductionWeb2BootstrapInputs(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw error;
       }
+    };
+    const resolvePrivatePracticeRevision = async () => {
+      if (bindingPolicy.privatePractice) {
+        return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
+      }
+      if (!bindingPolicy.privatePracticeTemplate) return undefined;
+      let raw: string;
+      try {
+        raw = await readPrivateText(privatePracticeActivationFile);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+      if (!raw.length) return undefined;
+      const plan = await readOriginalPlan();
+      assert(plan, "web2_private_practice_activation_plan_missing");
+      const verified = web2PrivatePracticeActivationBody(
+        verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, cfg.trust),
+        plan,
+        bindingPolicy.privatePracticeTemplate,
+      );
+      return web2PrivatePracticeRevisionBinding(verified.privatePractice);
     };
     function assertSameRegistration(retained: LinuxWeb2Draft, current: LinuxWeb2Draft) {
       const identity = (draft: LinuxWeb2Draft) => ({
@@ -367,7 +408,11 @@ export async function createProductionWeb2BootstrapInputs(
       }
       insist(draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed"),
         "web2_publishing_registration_required", 409);
-      const authority = await authenticateWeb2InstallEnrollment(chain, draft);
+      const activePpRev = await resolvePrivatePracticeRevision();
+      const authority = await authenticateWeb2InstallEnrollment(
+        activePpRev ? { ...chain, privatePracticeRevision: activePpRev } : chain,
+        draft,
+      );
       assert(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required");
       return { plan, draft, transactionHash: authority.transactionHash };
     }
@@ -447,16 +492,105 @@ export async function createProductionWeb2BootstrapInputs(
       } finally { await rm(temporary, { force: true }); }
       return canonicalDigest(body);
     }
-    const publishing = { chain, grants, activate };
+    const publishing = { chain, grants, activate, resolvePrivatePracticeRevision };
+    const activatePrivatePractice = async (
+      activationInput: {
+        configurationRevision: number;
+        configurationUri: string;
+        configurationSha256: Hex;
+        activationTransactionHash: Hex;
+        danceOwnerContextExpiresAtSeconds: number;
+      },
+      draft: LinuxWeb2Draft,
+    ) => {
+      insist(
+        bindingPolicy.privatePracticeTemplate,
+        "web2_private_practice_template_unavailable",
+        409,
+      );
+      const plan = await readOriginalPlan();
+      insist(plan, "web2_publishing_registration_required", 409);
+      assertSameRegistration(linuxWeb2DraftFrom(plan.draft), draft);
+      const body = web2PrivatePracticeActivationBodyFor({
+        plan,
+        configurationRevision: activationInput.configurationRevision,
+        configurationUri: activationInput.configurationUri,
+        configurationSha256: activationInput.configurationSha256,
+        activationTransactionHash: activationInput.activationTransactionHash,
+        danceOwnerContextExpiresAtSeconds:
+          activationInput.danceOwnerContextExpiresAtSeconds,
+        privatePractice: bindingPolicy.privatePracticeTemplate,
+      });
+      async function readCurrent() {
+        try {
+          return await readPrivateText(privatePracticeActivationFile);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+          throw error;
+        }
+      }
+      const current = await readCurrent();
+      if (current.length > 0) {
+        const retained = web2PrivatePracticeActivationBody(
+          verifyRecord(
+            JSON.parse(current) as SignedRecord<unknown>,
+            cfg.trust,
+          ),
+          plan,
+          bindingPolicy.privatePracticeTemplate,
+        );
+        insist(
+          canonical(retained) === canonical(body),
+          "web2_private_practice_activation_changed",
+          409,
+        );
+        return canonicalDigest(retained);
+      }
+      await lease.assertHeld();
+      const signed = await signDynamic(
+        "private-practice-activation",
+        body,
+        body.generation,
+      );
+      const bytes = canonical(signed) + "\n";
+      const temporary =
+        privatePracticeActivationFile +
+        ".tmp-" +
+        randomBytes(12).toString("hex");
+      const file = await open(temporary, "wx", 0o600);
+      try {
+        try {
+          await file.writeFile(bytes);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await lease.assertHeld();
+        insist(
+          (await readCurrent()) === current,
+          "web2_private_practice_activation_changed",
+          409,
+        );
+        await rename(temporary, privatePracticeActivationFile);
+        await syncDirectory(dirname(privatePracticeActivationFile));
+      } finally {
+        await rm(temporary, { force: true });
+      }
+      return canonicalDigest(body);
+    };
     const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft) => {
       const scope = attachmentCallScope.getStore();
       if (scope?.consumed && scope.draftCanonical === canonical(draft))
         return scope.consumed;
-      return authenticateWeb2InstallEnrollment(chain, draft);
+      const activePpRev = await resolvePrivatePracticeRevision();
+      return authenticateWeb2InstallEnrollment(
+        activePpRev ? { ...chain, privatePracticeRevision: activePpRev } : chain,
+        draft,
+      );
     };
     const publishingReader = await createWeb2PublishingSetup(cfg.wizardDirectory, {
       hostInstallationId: cfg.installationId, publisher: publisherProof,
-      publishing: { chain, grants, authenticateEnrollment: authenticateScopedEnrollment },
+      publishing: { chain, grants, authenticateEnrollment: authenticateScopedEnrollment, resolvePrivatePracticeRevision },
       now: () => Math.floor(Date.now() / 1000),
     });
     const currentAttachment = async () =>
@@ -511,6 +645,13 @@ export async function createProductionWeb2BootstrapInputs(
             },
           }
         : {}),
+      ...(danceRendererEnabled
+        ? {
+            communityDanceRenderer: {
+              ipfsGateways: cfg.wizard.deployment.ipfsGateways,
+            },
+          }
+        : {}),
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -557,6 +698,18 @@ export async function createProductionWeb2BootstrapInputs(
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
+          ...(bindingPolicy.preassignedCommunityKey
+            ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }
+            : {}),
+          ...(bindingPolicy.privatePracticeTemplate
+            ? {
+                activation: {
+                  template: bindingPolicy.privatePracticeTemplate,
+                  chain,
+                  activate: activatePrivatePractice,
+                },
+              }
+            : {}),
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
             if (!pins) {
