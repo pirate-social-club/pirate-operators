@@ -24,6 +24,10 @@ export interface SpeechAdmissionPolicy {
   websiteStudyReservedUnits: number;
   telegramTrialUnits: number;
 }
+import {
+  communityMediaPostingDecisionRecord,
+  type SignedCommunityMediaPostingDecision,
+} from "../../packages/community-media/posting-decision.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import {
   renderFullNativeConfig,
@@ -140,6 +144,7 @@ export interface Web2PrivatePracticeDanceSelection {
   rendererStateRoot?: string;
   rendererUpstreamUrl?: string;
   publisherKeyFile: string;
+  publicVideoPosting?: SignedCommunityMediaPostingDecision;
 }
 
 export interface Web2PrivatePracticeRewardsSelection {
@@ -613,6 +618,22 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         service: dance.rendererService,
       },
     );
+    if (dance.publicVideoPosting !== undefined) {
+      const parsedPosting = communityMediaPostingDecisionRecord(
+        dance.publicVideoPosting,
+      );
+      insist(
+        parsedPosting.decision.communityId.toLowerCase() ===
+          communityId.toLowerCase() &&
+          parsedPosting.decision.origin === deployment.origin,
+        "web2_dance_public_video_posting_scope_mismatch",
+        409,
+      );
+      applicationBindings.push({
+        name: "DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON",
+        text: JSON.stringify(parsedPosting),
+      });
+    }
     secretBindings.push({
       name: "DANCE_PUBLISHER_PRIVATE_KEY",
       path: dance.publisherKeyFile,
