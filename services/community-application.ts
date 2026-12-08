@@ -102,6 +102,10 @@ import {
   web2SimulatedSongRewardSources,
   web2StudyRewardSourceHash,
 } from "./web2-song-rewards.ts";
+import {
+  fetchPrivateStudyV5Result,
+  type StudyOperatorPorts,
+} from "./study-operator-client.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
@@ -1175,11 +1179,35 @@ async function communityFetchBusiness(
                   503,
                 );
               }
+              const operatorPorts: StudyOperatorPorts | undefined =
+                env.KARAOKE_OPERATOR && env.KARAOKE_SIGNER_PRIVATE_KEY
+                  ? {
+                      binding: env.KARAOKE_OPERATOR,
+                      issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+                      now: ports.now ?? Date.now,
+                      authority: {
+                        chainId: studyProfile.chainId,
+                        communityId: studyProfile.communityId,
+                        contract: studyProfile.contract,
+                        operator: operatorAddress,
+                      },
+                    }
+                  : undefined;
               return {
                 sourceHash,
                 profileHash,
                 operatorAddress,
                 signatureChainId,
+                ...(operatorPorts
+                  ? {
+                      fetchResult: (lessonId: string) =>
+                        fetchPrivateStudyV5Result(
+                          operatorPorts,
+                          lessonId,
+                          async () => {},
+                        ),
+                    }
+                  : {}),
               };
             })()
           : undefined;

@@ -70,6 +70,9 @@ import type {
   RewardVerificationProvider,
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
+import { RewardOffers } from "../packages/rewards/offers.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
+import { fetchPrivateStudyV5Result } from "../services/study-operator-client.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   initializeWeb2Schema,
@@ -1538,6 +1541,289 @@ test(
       );
     } finally {
       await dispose();
+    }
+  },
+);
+
+test(
+  "qualification-time repair recovers completed Study share at close when /result fails at completion and the learner never returns, fails closed on transient operator outage, and skips unbound D1-only study_lessons rows",
+  { timeout: 180_000 },
+  async () => {
+    const port = await pickFreePort();
+    const f = await privateStudyV5Fixture(port);
+    try {
+      // Apply the manual-rewards migrations onto the fixture DB so RewardOffers
+      // runs its real attach + close SQL path.
+      const rewardMigs = await splitSql(
+        "apps/community-wizard/infra/migrations",
+        [
+          "0011_manual_rewards.sql",
+          "0014_reward_closure_snapshots.sql",
+          "0024_reward_claim_expiry.sql",
+        ],
+      );
+      for (const mig of rewardMigs) {
+        for (const stmt of mig.statements) {
+          await f.db.prepare(stmt).run();
+        }
+      }
+
+      const auth = await f.login();
+      const learnerWallet = auth["x-study-account"]!.toLowerCase() as Address;
+      const other = await f.login(6);
+      const otherWallet = other["x-study-account"]!.toLowerCase() as Address;
+      const learnerBinding = await f.db
+        .prepare(
+          "SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?",
+        )
+        .bind(learnerWallet)
+        .first<{ account_id: string }>();
+      const otherBinding = await f.db
+        .prepare(
+          "SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?",
+        )
+        .bind(otherWallet)
+        .first<{ account_id: string }>();
+      assert.ok(learnerBinding?.account_id);
+      assert.ok(otherBinding?.account_id);
+
+      const profile = JSON.parse(f.env.STUDY_PRIVATE_V5_PROFILE!);
+      const profileHash = digest(profile) as Hex;
+      const operatorAddress =
+        f.operatorEnv.OPERATOR_ADDRESS.toLowerCase() as Address;
+      const sigChainId = Number(
+        f.env.KARAOKE_SIGNATURE_CHAIN_ID ??
+          f.env.KARAOKE_PAYMENT_CHAIN_ID ??
+          f.config.chainId,
+      );
+      const studySourceHash = web2StudyRewardSourceHash({
+        communityId: f.config.communityId,
+        profileHash,
+        operatorAddress,
+        signatureChainId: sigChainId,
+      });
+      const karaokeSourceHash = ("0x" + "89".repeat(32)) as Hex;
+      const rewardProfileConfig: RewardsProfile = {
+        schema: "pirate.manual-rewards/1",
+        programId: ("0x" + "de".repeat(32)) as Hex,
+        mode: "simulated",
+        chainId: 6343,
+        token: ("0x" + "27".repeat(20)) as Address,
+        decimals: 6,
+        operatorWallet: ("0x" + "28".repeat(20)) as Address,
+        payoutWallet: ("0x" + "33".repeat(20)) as Address,
+        ticketWallet: ("0x" + "44".repeat(20)) as Address,
+        veryAppId: "offline-repair-very",
+        rpcUrl: "https://offline.invalid",
+        resultSourceHash: karaokeSourceHash,
+      };
+
+      let repairFetchCalls = 0;
+      const operatorPorts = {
+        binding: f.env.KARAOKE_OPERATOR!,
+        issuerKey: f.env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+        now: f.clock,
+        authority: {
+          chainId: profile.chainId,
+          communityId: profile.communityId,
+          contract: profile.contract,
+          operator: operatorAddress,
+        },
+      };
+      const sources = web2SimulatedSongRewardSources({
+        db: f.db,
+        config: f.config,
+        profile: rewardProfileConfig,
+        operatorAddress,
+        signatureChainId: sigChainId,
+        study: {
+          sourceHash: studySourceHash,
+          profileHash,
+          operatorAddress,
+          signatureChainId: sigChainId,
+          fetchResult: async (lessonId: string) => {
+            repairFetchCalls += 1;
+            return fetchPrivateStudyV5Result(
+              operatorPorts,
+              lessonId,
+              async () => {},
+            );
+          },
+        },
+        prizeUsdcAtomic: "10000000",
+      });
+      const offers = new RewardOffers(
+        new RewardStore(f.db, rewardProfileConfig),
+        sources,
+        f.clock,
+      );
+
+      // Attach offer opening in +10s and closing in +300s.
+      const opensAt = f.clock() + 10_000;
+      const cutoffAt = opensAt + 300_000;
+      const { song, lesson } = await f.start(auth);
+      const songKey = songKeyOf({
+        chainId: song.chainId,
+        posts: song.postsContract as Address,
+        communityId: song.communityId as Hex,
+        postId: song.postId as Hex,
+      });
+      await offers.attach({
+        offerId: "offer_close_repair_01",
+        drawingId: "301",
+        songKey,
+        opensAt,
+        cutoffAt,
+        purchaseHash: hashJson({ purchase: "close-repair-301" }),
+        ticketIds: ["301"],
+      });
+
+      // Advance into [opensAt, cutoffAt) and complete all 10 exercises while
+      // dropping /study/v5/private/result on the completing submit.
+      f.advance(20_000);
+      let progress: StudyLesson = lesson;
+      while (progress.current) {
+        f.advance(3_000);
+        const opened = await json<{ attempt: StudyAttempt; lesson: StudyLesson }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            {
+              presentationNumber: progress.current.presentationNumber,
+              takeNumber: progress.current.takeNumber,
+            },
+            auth,
+          ),
+        );
+        f.heard(opened.attempt.line.text);
+        if (progress.progress.resolved === progress.progress.total - 1) {
+          f.lose("/study/v5/private/result");
+        }
+        const submitted = await json<StudyLessonSubmission>(
+          await f.call(
+            path(lesson.lessonId) +
+              "/attempts/" +
+              opened.attempt.attemptId +
+              "/audio",
+            recording(auth),
+          ),
+        );
+        assert.equal(submitted.attempt.state, "assessed");
+        progress = submitted.lesson;
+      }
+      assert.equal(progress.status, "completed");
+
+      // Confirm NO studyV5RewardResult: row was persisted at completion, and
+      // the learner NEVER reopens the lesson (no GET /api/study/lessons/:id).
+      const beforeCloseRows = await f.db
+        .prepare("SELECT key FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(
+          STUDY_V5_REWARD_RESULT_PREFIX,
+          STUDY_V5_REWARD_RESULT_PREFIX + "\uffff",
+        )
+        .all<{ key: string }>();
+      assert.equal(beforeCloseRows.results.length, 0);
+
+      // Seed a forged D1-only completed study_lessons row for another account
+      // (never bound on operator -> study_lesson_not_bound) to prove permanent
+      // operator refusal does not DoS offer close.
+      const forgedLessonId = "lesson_forged_d1_only_01";
+      await f.db
+        .prepare(
+          `INSERT INTO study_lessons(lesson_id, account_id, community_id, request_id, song_json, state_json, revision, started_at)
+           VALUES(?, ?, ?, ?, ?, ?, 1, ?)`,
+        )
+        .bind(
+          forgedLessonId,
+          otherBinding.account_id,
+          f.config.communityId,
+          "req_forged_d1_only_01",
+          JSON.stringify(song),
+          JSON.stringify({
+            status: "completed",
+            completedAt: opensAt + 40_000,
+            privateV5: {
+              schema: "pirate.study-private-entry/5",
+              version: 5,
+              publication: { kind: "private" },
+              profileHash,
+              learner: otherWallet,
+            },
+          }),
+          opensAt + 10_000,
+        )
+        .run();
+
+      // Advance past cutoff.
+      f.advance(cutoffAt - f.clock() + 5_000);
+
+      // Transient operator outage during close MUST fail closed (503) instead
+      // of silently closing the offer without the learner's share.
+      f.lose("/study/v5/private/result");
+      await assert.rejects(
+        offers.close("offer_close_repair_01"),
+        /study_reward_repair_unavailable/,
+      );
+      const stillOpen = await f.db
+        .prepare("SELECT state FROM reward_offers WHERE offer_id=?")
+        .bind("offer_close_repair_01")
+        .first<{ state: string }>();
+      assert.equal(stillOpen?.state, "open");
+
+      // Once operator recovers, close repairs the missing row without the
+      // learner ever returning, counts their exact share, skips the unbound
+      // D1-only row, and persists studyV5RewardResult: durably.
+      const closed = await offers.close("offer_close_repair_01");
+      assert.equal(closed.state, "closed");
+      assert.deepEqual(
+        closed.entries?.map((e) => e.accountId),
+        [learnerBinding.account_id],
+      );
+      const afterCloseRows = await f.db
+        .prepare("SELECT key, value FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(
+          STUDY_V5_REWARD_RESULT_PREFIX,
+          STUDY_V5_REWARD_RESULT_PREFIX + "\uffff",
+        )
+        .all<{ key: string; value: string }>();
+      assert.equal(afterCloseRows.results.length, 1);
+      assert.equal(
+        afterCloseRows.results[0]!.key,
+        studyV5RewardResultKey(
+          learnerWallet,
+          song.postId,
+          lesson.lessonId,
+        ),
+      );
+      assert.equal(
+        afterCloseRows.results[0]!.value.toLowerCase().includes("transcript"),
+        false,
+      );
+
+      // Re-reading qualifiers hits karaoke_state directly for the repaired
+      // lesson without calling the operator again for that lesson.
+      const callsBeforeReread = repairFetchCalls;
+      // Remove the forged unbound row so we verify 0 operator calls for the repaired real lesson.
+      await f.db
+        .prepare("DELETE FROM study_lessons WHERE lesson_id=?")
+        .bind(forgedLessonId)
+        .run();
+      const reread = await sources.qualifiers({
+        offerId: "offer_close_repair_01",
+        drawingId: "301",
+        songKey,
+        opensAt,
+        cutoffAt,
+        purchaseHash: hashJson({ purchase: "close-repair-301" }),
+        ticketIds: ["301"],
+        resultSources: [karaokeSourceHash, studySourceHash],
+      });
+      assert.equal(repairFetchCalls, callsBeforeReread);
+      assert.deepEqual(
+        reread.map((e) => e.accountId),
+        [learnerBinding.account_id],
+      );
+    } finally {
+      await f.dispose();
     }
   },
 );

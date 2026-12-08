@@ -44,6 +44,15 @@ const VALID_KARAOKE_STATUSES = new Set([
   "payment_missing",
 ]);
 const SCAN_BATCH_SIZE = 200;
+/** Clock-skew slack around [opensAt, cutoffAt) when scanning study_lessons for
+ * completed v5 lessons missing a studyV5RewardResult: row (community completedAt
+ * vs operator assessedAt). */
+const STUDY_REPAIR_WINDOW_SKEW_MS = 300_000;
+const PERMANENT_STUDY_RESULT_REFUSALS = new Set([
+  "study_lesson_not_bound",
+  "study_lesson_incomplete",
+  "study_grader_revision_unsupported",
+]);
 
 export function web2StudyRewardSourceHash(input: {
   communityId: string;
@@ -73,6 +82,13 @@ export interface Web2SimulatedSongRewardSourcesInput {
     profileHash: Hex;
     operatorAddress: Address;
     signatureChainId: number;
+    /** Community-level operator fetch to repair completed v5 lessons in
+     * study_lessons that are missing a studyV5RewardResult: row in
+     * karaoke_state (e.g. if /result failed at completion and the learner
+     * never returned). */
+    fetchResult?: (
+      lessonId: string,
+    ) => Promise<Signed<StudyPrivateV5ResultBody>>;
   };
   /** Optional canonical DanceVerdictsV2 categorical reward reader. Only offers
    * whose pinned resultSources include dance.sourceHash admit Dance verdicts. */
@@ -145,6 +161,7 @@ export function web2SimulatedSongRewardSources(
         profileHash: bytes32(input.study.profileHash),
         operatorAddress: rewardAddress(input.study.operatorAddress) as Address,
         signatureChainId: input.study.signatureChainId,
+        fetchResult: input.study.fetchResult,
       }
     : undefined;
   const dance = input.dance;
@@ -330,10 +347,170 @@ export function web2SimulatedSongRewardSources(
     return resolveRewardQualifiers(input.db, candidates);
   }
 
+  async function repairMissingStudyRewardResults(
+    offer: RewardOfferInput,
+  ): Promise<void> {
+    insist(study !== undefined, "reward_result_source_unavailable", 503);
+    const songLower = bytes32(offer.songKey).toLowerCase();
+    const profileHashLower = study.profileHash.toLowerCase();
+    const windowStart = Math.max(0, offer.opensAt - STUDY_REPAIR_WINDOW_SKEW_MS);
+    const windowEnd = offer.cutoffAt + STUDY_REPAIR_WINDOW_SKEW_MS;
+    let cursorLessonId: string | null = null;
+    let repairedCount = 0;
+
+    type MissingStudyLessonRow = {
+      lesson_id: string;
+      account_id: string;
+      post_id: string | null;
+      song_chain_id: number | null;
+      song_posts_contract: string | null;
+      song_community_id: string | null;
+      learner_wallet: string | null;
+    };
+    for (;;) {
+      const rows: MissingStudyLessonRow[] = (
+        await input.db
+          .prepare(
+            `SELECT l.lesson_id,
+                    l.account_id,
+                    lower(json_extract(l.song_json, '$.postId')) AS post_id,
+                    json_extract(l.song_json, '$.chainId') AS song_chain_id,
+                    lower(json_extract(l.song_json, '$.postsContract')) AS song_posts_contract,
+                    lower(json_extract(l.song_json, '$.communityId')) AS song_community_id,
+                    lower(json_extract(l.state_json, '$.privateV5.learner')) AS learner_wallet
+             FROM study_lessons l
+             WHERE l.community_id = ?
+               AND l.history_deleted_at IS NULL
+               AND (? IS NULL OR l.lesson_id > ?)
+               AND json_extract(l.state_json, '$.telegram') IS NULL
+               AND json_extract(l.state_json, '$.status') = 'completed'
+               AND json_extract(l.state_json, '$.privateV5.schema') = 'pirate.study-private-entry/5'
+               AND json_extract(l.state_json, '$.privateV5.version') = 5
+               AND json_extract(l.state_json, '$.privateV5.publication.kind') = 'private'
+               AND lower(json_extract(l.state_json, '$.privateV5.profileHash')) = ?
+               AND json_extract(l.state_json, '$.privateV5.learner') IS NOT NULL
+               AND json_type(l.state_json, '$.completedAt') IN ('integer', 'real')
+               AND CAST(json_extract(l.state_json, '$.completedAt') AS INTEGER) >= ?
+               AND CAST(json_extract(l.state_json, '$.completedAt') AS INTEGER) < ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM karaoke_state ks
+                 WHERE ks.key = ? || lower(json_extract(l.state_json, '$.privateV5.learner'))
+                   || ':' || lower(json_extract(l.song_json, '$.postId'))
+                   || ':' || l.lesson_id
+               )
+             ORDER BY l.lesson_id ASC
+             LIMIT ?`,
+          )
+          .bind(
+            input.config.communityId,
+            cursorLessonId,
+            cursorLessonId,
+            profileHashLower,
+            windowStart,
+            windowEnd,
+            STUDY_V5_REWARD_RESULT_PREFIX,
+            SCAN_BATCH_SIZE,
+          )
+          .all<MissingStudyLessonRow>()
+      ).results;
+      if (rows.length === 0) break;
+      cursorLessonId = rows[rows.length - 1]!.lesson_id;
+
+      for (const row of rows) {
+        if (
+          !studyId(row.lesson_id) ||
+          typeof row.post_id !== "string" ||
+          !/^0x[0-9a-f]{64}$/.test(row.post_id) ||
+          typeof row.learner_wallet !== "string" ||
+          !/^0x[0-9a-f]{40}$/.test(row.learner_wallet) ||
+          typeof row.song_chain_id !== "number" ||
+          row.song_chain_id !== input.config.chainId ||
+          typeof row.song_posts_contract !== "string" ||
+          row.song_posts_contract !== input.config.postsContract.toLowerCase() ||
+          typeof row.song_community_id !== "string" ||
+          row.song_community_id !== communityLower
+        ) {
+          continue;
+        }
+        const postId = row.post_id as Hex;
+        const expectedSongKey = songKeyOf({
+          chainId: input.config.chainId,
+          posts: input.config.postsContract,
+          communityId: input.config.communityId,
+          postId,
+        });
+        if (expectedSongKey.toLowerCase() !== songLower) continue;
+
+        repairedCount += 1;
+        insist(
+          repairedCount <= MAX_QUALIFIER_RESULTS,
+          "reward_entry_limit",
+          409,
+        );
+        insist(
+          study.fetchResult !== undefined,
+          "study_reward_repair_unavailable",
+          503,
+        );
+        let signed: Signed<StudyPrivateV5ResultBody>;
+        try {
+          signed = await study.fetchResult(row.lesson_id);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            PERMANENT_STUDY_RESULT_REFUSALS.has(error.message)
+          ) {
+            continue;
+          }
+          insist(false, "study_reward_repair_unavailable", 503);
+        }
+        let body: StudyPrivateV5ResultBody;
+        try {
+          const verified = await verify(
+            signed,
+            STUDY_V5_RESULT_SIGNING_KIND,
+            study.operatorAddress,
+            study.signatureChainId,
+          );
+          ({ body } = validateStudyPrivateV5ResultBody(verified));
+        } catch {
+          insist(false, "study_reward_repair_unavailable", 503);
+        }
+        insist(
+          body.lessonId === row.lesson_id &&
+            body.accountId === row.account_id &&
+            body.learner.toLowerCase() === row.learner_wallet &&
+            body.communityId.toLowerCase() === communityLower &&
+            body.postId.toLowerCase() === postId &&
+            body.songKey.toLowerCase() === songLower &&
+            body.profileHash.toLowerCase() === profileHashLower,
+          "study_reward_repair_unavailable",
+          503,
+        );
+        const key = studyV5RewardResultKey(
+          row.learner_wallet,
+          postId,
+          row.lesson_id,
+        );
+        await input.db
+          .prepare(
+            "INSERT OR IGNORE INTO karaoke_state(key, value) VALUES(?, ?)",
+          )
+          .bind(
+            key,
+            JSON.stringify({ postId, lessonId: row.lesson_id, result: signed }),
+          )
+          .run();
+      }
+      if (rows.length < SCAN_BATCH_SIZE) break;
+    }
+  }
+
   async function qualifyStudy(
     offer: RewardOfferInput,
   ): Promise<QualificationEntry[]> {
     insist(study !== undefined, "reward_result_source_unavailable", 503);
+    await repairMissingStudyRewardResults(offer);
     const prefix = STUDY_V5_REWARD_RESULT_PREFIX;
     const upperBound = prefix + "\uffff";
     const songLower = bytes32(offer.songKey).toLowerCase();
