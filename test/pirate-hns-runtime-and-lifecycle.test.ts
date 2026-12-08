@@ -27,6 +27,7 @@ import {
   type DnskeyRecord,
   type ParentChainObservation,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
+import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
 import {
   PowerDnsClient,
   publishSignedZone,
@@ -1120,4 +1121,118 @@ test("Committed-tree depth lag check withholds authenticated routing on mainnet 
     makeHealth(now + 180),
   );
   assert.equal(impossibleTree.lastFailure?.code, "invalid_observation_fields");
+});
+
+test("HsdRpcClient.observeParent sends strict 2-argument canonical JSON accepted by the read-only mainnet reader", async () => {
+  const expectedKey = "reader-test-client-key-01";
+  const expectedAuth = `Basic ${Buffer.from(`x:${expectedKey}`).toString("base64")}`;
+  const bestHash = "0000000000000033de473cfe0f4474e4f2bf92578ca4a9f6f072ea3adf6837c5";
+  const namePattern = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+  const hashPattern = /^[0-9a-f]{64}$/u;
+  const recordedBodies: string[] = [];
+
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.headers.authorization !== expectedAuth) {
+      res.writeHead(401).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks).toString("utf8");
+    const parsed = JSON.parse(body) as { method?: unknown; params?: unknown };
+    // Enforce the exact allowlist contract of the host read-only mainnet hsd reader (127.0.0.1:12039).
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      Object.keys(parsed).join(",") !== "method,params" ||
+      !Array.isArray(parsed.params) ||
+      JSON.stringify(parsed) !== body
+    ) {
+      res.writeHead(403).end();
+      return;
+    }
+    const params = parsed.params;
+    let allowed = false;
+    switch (parsed.method) {
+      case "getblockchaininfo":
+        allowed = params.length === 0;
+        break;
+      case "getblockheader":
+        allowed = params.length === 2 && typeof params[0] === "string" && hashPattern.test(params[0]) && params[1] === true;
+        break;
+      case "getnameinfo":
+      case "getnameresource":
+        allowed =
+          params.length === 2 &&
+          typeof params[0] === "string" &&
+          namePattern.test(params[0]) &&
+          typeof params[1] === "boolean";
+        break;
+      default:
+        allowed = false;
+    }
+    if (!allowed) {
+      res.writeHead(403).end();
+      return;
+    }
+    recordedBodies.push(body);
+    let result: unknown;
+    if (parsed.method === "getblockchaininfo") {
+      result = {
+        chain: "main",
+        blocks: 359206,
+        bestblockhash: bestHash,
+        verificationprogress: 1,
+        initialblockdownload: false,
+      };
+    } else if (parsed.method === "getblockheader") {
+      result = { hash: bestHash, height: 359206, time: 1796737182 };
+    } else if (parsed.method === "getnameinfo") {
+      result = { info: { state: "CLOSED", stats: { renewalPeriodEnd: 443416 } } };
+    } else {
+      result = {
+        records: [
+          { type: "GLUE4", ns: "ns1.pirate.", address: "81.15.150.162" },
+          { type: "NS", ns: "ns1.pirate." },
+        ],
+      };
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result, error: null, id: null }));
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const client = new HsdRpcClient({
+      nodeUrl: `http://127.0.0.1:${addr.port}/`,
+      apiKey: expectedKey,
+      expectedNetwork: "main",
+    });
+    const observed = await client.observeParent("pirate.", 1796737200);
+    assert.equal(observed.network, "main");
+    assert.equal(observed.tld, "pirate");
+    assert.equal(observed.chainHeight, 359206);
+    assert.equal(observed.synced, true);
+    assert.equal(observed.rootExists, true);
+    assert.deepEqual(observed.glue4, [{ ns: "ns1.pirate.", address: "81.15.150.162" }]);
+    assert.deepEqual(recordedBodies, [
+      '{"method":"getblockchaininfo","params":[]}',
+      `{"method":"getblockheader","params":["${bestHash}",true]}`,
+      '{"method":"getnameinfo","params":["pirate",false]}',
+      '{"method":"getnameresource","params":["pirate",false]}',
+      '{"method":"getblockchaininfo","params":[]}',
+    ]);
+    // Confirm the strict stub rejects 1-argument calls with HTTP 403 (regression guard).
+    await assert.rejects(() => client.node("getblockheader", [bestHash]), /HTTP 403/);
+    await assert.rejects(() => client.node("getnameinfo", ["pirate"]), /HTTP 403/);
+    await assert.rejects(() => client.node("getnameresource", ["pirate"]), /HTTP 403/);
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
 });

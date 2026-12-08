@@ -373,9 +373,9 @@ export class HsdRpcClient {
       if (before.chain !== this.config.expectedNetwork) {
         throw new Error(`hsd network mismatch: expected ${this.config.expectedNetwork}, got ${before.chain}`);
       }
-      const hdr = await this.node<HeaderInfo>("getblockheader", [before.bestblockhash]);
-      const nInfo = await this.node<NameInfo>("getnameinfo", [normalized]);
-      const res = await this.node<ResourceInfo>("getnameresource", [normalized]);
+      const hdr = await this.node<HeaderInfo>("getblockheader", [before.bestblockhash, true]);
+      const nInfo = await this.node<NameInfo>("getnameinfo", [normalized, false]);
+      const res = await this.node<ResourceInfo>("getnameresource", [normalized, false]);
       const after = await this.node<ChainInfo>("getblockchaininfo");
       if (
         after.chain === before.chain &&
