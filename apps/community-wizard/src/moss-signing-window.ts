@@ -1,5 +1,6 @@
 import {createWeb2Wallet} from "./web2-wallet.ts";
 import {MOSS_WINDOW_PROTOCOL,checkedMossWindowRequest,loopbackSigningOpener,mossSigningOrigin,type MossWindowRequest,type MossWindowResponse} from "./web2-moss-window.ts";
+import type {Web2ActivationBatchData} from "../../../deploy/linux/web2-operator-inputs.ts";
 const status=document.querySelector<HTMLElement>("#status")!,cancel=document.querySelector<HTMLButtonElement>("#cancel")!;
 let openerOrigin:string,signingOrigin:string,opener:Window|null,request:MossWindowRequest|null=null,finished=false;
 function unavailable(){finished=true;status.textContent="This signing window is unavailable. Return to the original paired Wizard and retry.";cancel.disabled=true;}
@@ -8,7 +9,7 @@ try {
   if(window.top!==window.self||url.hash||[...url.searchParams.keys()].join(",")!=="openerOrigin")throw Error("invalid window");
   openerOrigin=loopbackSigningOpener(url.searchParams.get("openerOrigin")!);signingOrigin=mossSigningOrigin(url.origin);opener=window.opener;
   if(!opener||opener.closed)throw Error("missing opener");
-  const reply=(result:({status:"connected";address:`0x${string}`}|{status:"signed";address:`0x${string}`;signature:`0x${string}`}|{status:"cancelled"}|{status:"error";code:string}))=>{
+  const reply=(result:({status:"connected";address:`0x${string}`}|{status:"signed";address:`0x${string}`;signature:`0x${string}`}|{status:"executed";address:`0x${string}`;transactionHash:`0x${string}`}|{status:"cancelled"}|{status:"error";code:string}))=>{
     if(finished||!request)return;finished=true;cancel.disabled=true;
     const response:MossWindowResponse={protocol:MOSS_WINDOW_PROTOCOL,kind:"response",channel:request.channel,requestDigest:request.requestDigest,purpose:request.purpose,network:"testnet",...result};
     opener!.postMessage(response,openerOrigin);status.textContent="Result returned to the paired Wizard. You may close this window.";
@@ -26,6 +27,14 @@ try {
         const after=await wallet.connect();
         if(before.address!==after.address||before.network!=="testnet"||after.network!=="testnet")throw Error("web2_wallet_account_changed");
         reply({status:"connected",address:after.address});
+      } else if(captured.purpose==="community-activation") {
+        const result=await wallet.sendActivationBatch!({
+          expectedController:captured.expectedController!,
+          requestDigest:captured.requestDigest,
+          data:captured.data as Web2ActivationBatchData,
+        });
+        if(result.status==="success")reply({status:"executed",transactionHash:result.transactionHash,address:captured.expectedController!});
+        else reply(result);
       } else {
         const result=await wallet.signTypedData({expectedController:captured.expectedController!,requestDigest:captured.requestDigest,data:captured.data as Parameters<typeof wallet.signTypedData>[0]["data"]});
         if(result.status==="success")reply({status:"signed",signature:result.signature,address:captured.expectedController!});

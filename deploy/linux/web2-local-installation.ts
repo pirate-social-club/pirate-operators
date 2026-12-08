@@ -6,7 +6,7 @@ import { open, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {needsRegistrationWitness} from "./web2-plan-signing.ts";
 import type { Hex } from "viem";
-import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import {
   retainWeb2Record as retain,
   optionalWeb2Record as optionalRecord,
@@ -75,6 +75,15 @@ import {
   web2PublishingActivationBody,
   type Web2PublishingActivation,
 } from "../../packages/community/web2-publishing-activation.ts";
+import {
+  web2PrivatePracticeActivationBody,
+  type Web2PrivatePracticeActivation,
+} from "../../packages/community/web2-private-practice-activation.ts";
+import {
+  web2PrivatePracticeRevisionBinding,
+  type Web2PrivatePracticePolicySelection,
+} from "./web2-private-practice-release.ts";
+import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
 
@@ -134,6 +143,37 @@ interface PublishingActivationAppliedReceipt {
   }>;
 }
 
+interface PrivatePracticeActivationRestartIntent {
+  schema: "pirate.web2-private-practice-activation-restart/1";
+  planId: string;
+  planDigest: string;
+  activationDigest: string;
+  containers: Array<{
+    key: string;
+    id: string;
+    running: boolean;
+    startedAt: string;
+  }>;
+}
+
+export interface PrivatePracticeActivationAppliedReceipt {
+  schema: "pirate.web2-private-practice-activation-applied/1";
+  planId: string;
+  planDigest: string;
+  activationDigest: string;
+  configurationRevision: number;
+  activationTransactionHash: Hex;
+  learningRecords: string;
+  danceVerdicts?: string;
+  danceOwnerContextExpiresAtSeconds?: number;
+  restartElapsedMs: number;
+  containers: Array<{
+    key: string;
+    id: string;
+    startedAt: string;
+  }>;
+}
+
 async function writeAtomicPrivateJson(path: string, value: unknown) {
   const temporary = path + ".tmp-" + randomBytes(12).toString("hex");
   const file = await open(temporary, "wx", 0o600);
@@ -165,6 +205,9 @@ export interface Web2InstallationHostInputs {
   planDirectory: string;
   hostFingerprint: string;
   nativeRuntimeDirectory: string;
+  /** Optional signed private-practice template activated after rev-1 publishing
+   * attach via web2-private-practice-activation.json and an automatic restart. */
+  privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
   now: () => number;
   checkVacancy?(plan: Web2InstallPlan, created: boolean): Promise<void>;
   signProfile(
@@ -192,6 +235,9 @@ export async function createWeb2Installation(
     planDirectory: input.planDirectory,
     hostFingerprint: input.hostFingerprint,
     nativeRuntimeDirectory: input.nativeRuntimeDirectory,
+    ...(input.privatePracticeTemplate
+      ? { privatePracticeTemplate: input.privatePracticeTemplate }
+      : {}),
   });
   const chain = ownWeb2ChainAuthority(input.chain),
     ingress = publicIngressFrom(input.ingress);
@@ -277,7 +323,92 @@ export async function createWeb2Installation(
     appliedReceiptPath = join(
       selected.planDirectory,
       "web2-publishing-activation-applied.json",
+    ),
+    privatePracticeActivationFile = join(
+      dirname(selected.currentAdmissionFile),
+      "web2-private-practice-activation.json",
+    ),
+    privatePracticeRestartIntentPath = join(
+      selected.planDirectory,
+      "web2-private-practice-activation-restart.json",
+    ),
+    privatePracticeAppliedReceiptPath = join(
+      selected.planDirectory,
+      "web2-private-practice-activation-applied.json",
     );
+  async function readSignedPrivatePracticeActivation(
+    body: Web2InstallPlan,
+  ): Promise<{ digest: string; body: Web2PrivatePracticeActivation } | null> {
+    if (!selected.privatePracticeTemplate) return null;
+    let raw: string;
+    try {
+      raw = await readPrivateText(privatePracticeActivationFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    if (raw.length === 0) return null;
+    try {
+      const verified = web2PrivatePracticeActivationBody(
+        verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, selected.trust),
+        body,
+        selected.privatePracticeTemplate,
+      );
+      return { digest: canonicalDigest(verified), body: verified };
+    } catch (error) {
+      if (error instanceof CommunityError) throw error;
+      throw new CommunityError("web2_private_practice_activation_changed", 409);
+    }
+  }
+  async function readStrictPrivatePracticeRestartIntent(
+    body: Web2InstallPlan,
+  ): Promise<PrivatePracticeActivationRestartIntent | null> {
+    let raw: string;
+    try {
+      raw = await readPrivateText(privatePracticeRestartIntentPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new CommunityError(
+        "web2_private_practice_activation_state_ambiguous",
+        409,
+      );
+    }
+    const row =
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    const planDigest = canonicalDigest(body);
+    insist(
+      row !== null &&
+        row.schema === "pirate.web2-private-practice-activation-restart/1" &&
+        row.planId === body.planId &&
+        row.planDigest === planDigest &&
+        typeof row.activationDigest === "string" &&
+        row.activationDigest.length > 0 &&
+        row.activationDigest.length <= 256 &&
+        Array.isArray(row.containers) &&
+        row.containers.length > 0 &&
+        row.containers.every(
+          (c) =>
+            c !== null &&
+            typeof c === "object" &&
+            !Array.isArray(c) &&
+            typeof (c as Record<string, unknown>).key === "string" &&
+            typeof (c as Record<string, unknown>).id === "string" &&
+            typeof (c as Record<string, unknown>).running === "boolean" &&
+            typeof (c as Record<string, unknown>).startedAt === "string",
+        ),
+      "web2_private_practice_activation_state_ambiguous",
+      409,
+    );
+    return parsed as PrivatePracticeActivationRestartIntent;
+  }
   async function readSignedPublishingActivation(
     body: Web2InstallPlan,
   ): Promise<{ digest: string; body: Web2PublishingActivation } | null> {
@@ -354,6 +485,12 @@ export async function createWeb2Installation(
   let inFlightActivation:
     | { key: string; promise: Promise<LinuxWeb2Observation> }
     | undefined;
+  let inFlightPrivatePracticeActivation:
+    | {
+        key: string;
+        promise: Promise<LinuxWeb2Observation & { restartElapsedMs?: number }>;
+      }
+    | undefined;
   let idle = Promise.resolve(),
     finish: () => void = () => {};
   const open = async () => {
@@ -377,6 +514,7 @@ export async function createWeb2Installation(
     draft: LinuxWeb2Draft,
     planId?: string,
     retainedGeneration = selected.minimumGeneration,
+    expectTemplateRevision = false,
   ) {
     await open();
     assert(
@@ -403,10 +541,39 @@ export async function createWeb2Installation(
         ...(planId ? { planId } : {}),
       });
     await host();
+    let effectiveChain = chain;
+    if (selected.privatePracticeTemplate) {
+      const originalRecord =
+        await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
+      if (originalRecord) {
+        const originalPlan = verifyRecord(originalRecord, selected.trust);
+        const signedPrivatePractice =
+          await readSignedPrivatePracticeActivation(originalPlan);
+        if (signedPrivatePractice) {
+          effectiveChain = ownWeb2ChainAuthority({
+            ...chain,
+            privatePracticeRevision: web2PrivatePracticeRevisionBinding(
+              signedPrivatePractice.body.privatePractice,
+            ),
+          });
+        } else if (expectTemplateRevision) {
+          effectiveChain = ownWeb2ChainAuthority({
+            ...chain,
+            privatePracticeRevision: web2PrivatePracticeRevisionBinding(
+              selected.privatePracticeTemplate,
+            ),
+          });
+        }
+      }
+    }
     let registrationWitness: Hex | undefined;
-    const evidence = await authenticateWeb2InstallEnrollment(chain, draft, raw => {
-      if (needsRegistrationWitness(draft)) registrationWitness = raw;
-    });
+    const evidence = await authenticateWeb2InstallEnrollment(
+      effectiveChain,
+      draft,
+      (raw) => {
+        if (needsRegistrationWitness(draft)) registrationWitness = raw;
+      },
+    );
     const admission = await host();
     const actual = await controller.inspectHost(AbortSignal.timeout(45000));
     assert(
@@ -482,21 +649,40 @@ export async function createWeb2Installation(
       },
     };
   }
-  function installationProbe(body: Web2InstallPlan) {
-    return body.enrollment.schema ===
+  async function installationProbe(body: Web2InstallPlan) {
+    if (
+      body.enrollment.schema !==
       "pirate.linux-web2-installation-authorization/1"
+    )
+      return undefined;
+    const signedPrivatePractice =
+      await readSignedPrivatePracticeActivation(body);
+    const configuration = signedPrivatePractice
       ? {
-          enrollmentId: body.enrollment.enrollmentId,
-          configuration: body.draft.configuration,
-          generation: body.generation,
-          planId: body.planId,
-          durableScope: body.durableScope,
-          releaseArtifactDigest: body.releaseArtifactDigest as Hex,
-          releaseSourceDigest: body.releaseSourceDigest as Hex,
-          targetDigest: body.targetDigest,
-          hostFingerprint: body.hostFingerprint,
+          ...body.draft.configuration,
+          configurationRevision:
+            signedPrivatePractice.body.configurationRevision,
+          learningRecords: signedPrivatePractice.body.learningRecords,
         }
-      : undefined;
+      : body.draft.configuration;
+    if (signedPrivatePractice) {
+      assert(
+        hashJson(configuration) ===
+          signedPrivatePractice.body.configurationSha256,
+        "web2_private_practice_activation_config_mismatch",
+      );
+    }
+    return {
+      enrollmentId: body.enrollment.enrollmentId,
+      configuration,
+      generation: body.generation,
+      planId: body.planId,
+      durableScope: body.durableScope,
+      releaseArtifactDigest: body.releaseArtifactDigest as Hex,
+      releaseSourceDigest: body.releaseSourceDigest as Hex,
+      targetDigest: body.targetDigest,
+      hostFingerprint: body.hostFingerprint,
+    };
   }
   async function observation(
     selection: LinuxWeb2PlanSelection,
@@ -535,7 +721,7 @@ export async function createWeb2Installation(
         body.draft.enrollment.communityId,
         true,
         undefined,
-        installationProbe(body),
+        await installationProbe(body),
       );
       await authorize(body.draft, body.planId, body.generation);
       assert(
@@ -583,7 +769,7 @@ export async function createWeb2Installation(
         ingress,
         body.draft.enrollment.communityId,
         current,
-        installationProbe(body),
+        await installationProbe(body),
         { observe: (obs) => { ingressWait = obs; } },
       );
     } finally {
@@ -719,7 +905,7 @@ export async function createWeb2Installation(
           join(selected.planDirectory, "web2-start-intent.json"),
         );
         if (!startIntent) return;
-        const probe = installationProbe(body);
+        const probe = await installationProbe(body);
         const { admission } = await authorize(
           body.draft,
           body.planId,
@@ -779,7 +965,7 @@ export async function createWeb2Installation(
           "web2_publishing_activation_changed",
           409,
         );
-        const probe = installationProbe(body);
+        const probe = await installationProbe(body);
         const checkCurrent = async () =>
           (await authorize(body.draft, body.planId, body.generation)).admission;
         const current = async () => {
@@ -1041,6 +1227,376 @@ export async function createWeb2Installation(
       inFlightActivation = { key, promise: run };
       return run;
     },
+    checkPrivatePracticeActivation: (selection) =>
+      exclusive(async () => {
+        insist(
+          selected.privatePracticeTemplate,
+          "web2_private_practice_template_unavailable",
+          409,
+        );
+        const owned = structuredClone(selection),
+          { body } = await load(owned);
+        assert(!ingressFailure, "original_ingress_custody_unresolved");
+        const startIntent = await optionalRecord(
+          join(selected.planDirectory, "web2-start-intent.json"),
+        );
+        if (!startIntent) return;
+        const probe = await installationProbe(body);
+        const { admission } = await authorize(
+          body.draft,
+          body.planId,
+          body.generation,
+          true,
+        );
+        const before = await controller.inspect(
+          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+        );
+        for (const row of before.resources) {
+          insist(
+            row.actual !== null &&
+              !row.actual.State.Paused &&
+              !row.actual.State.Restarting &&
+              !row.actual.State.Dead,
+            "web2_private_practice_activation_state_ambiguous",
+            409,
+          );
+        }
+        const containerCount = Math.max(1, before.resources.length);
+        const allStopped = before.resources.every(
+          (r) => !r.actual!.State.Running,
+        );
+        const requiredBufferMs = allStopped
+          ? publishingActivationStartAdmissionBufferMs(
+              Boolean(probe),
+              containerCount,
+            )
+          : publishingActivationAdmissionBufferMs(Boolean(probe), containerCount);
+        insist(
+          admission.expiresAt - now() >= requiredBufferMs,
+          "web2_host_admission_buffer_insufficient",
+          409,
+        );
+      }),
+    activatePrivatePractice(selection, activationDigest) {
+      assert(
+        typeof activationDigest === "string" &&
+          activationDigest.length > 0 &&
+          activationDigest.length <= 256,
+        "web2_private_practice_activation_digest_invalid",
+      );
+      const owned = structuredClone(selection);
+      const key = `${owned.planId}:${owned.planDigest}:${activationDigest}`;
+      if (
+        inFlightPrivatePracticeActivation &&
+        inFlightPrivatePracticeActivation.key === key
+      )
+        return inFlightPrivatePracticeActivation.promise;
+      const run = exclusive(async () => {
+        insist(
+          selected.privatePracticeTemplate,
+          "web2_private_practice_template_unavailable",
+          409,
+        );
+        const { body } = await load(owned);
+        assert(!ingressFailure, "original_ingress_custody_unresolved");
+        const startIntent = await optionalRecord(
+          join(selected.planDirectory, "web2-start-intent.json"),
+        );
+        if (!startIntent) return observation(owned);
+        const signedActivation = await readSignedPrivatePracticeActivation(body);
+        insist(
+          signedActivation !== null &&
+            signedActivation.digest === activationDigest,
+          "web2_private_practice_activation_changed",
+          409,
+        );
+        const probe = await installationProbe(body);
+        const checkCurrent = async () =>
+          (await authorize(body.draft, body.planId, body.generation)).admission;
+        const current = async () => {
+          await checkCurrent();
+        };
+        const admission = await checkCurrent();
+        const before = await controller.inspect(
+          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+        );
+        for (const row of before.resources) {
+          insist(
+            row.actual !== null &&
+              !row.actual.State.Paused &&
+              !row.actual.State.Restarting &&
+              !row.actual.State.Dead,
+            "web2_private_practice_activation_state_ambiguous",
+            409,
+          );
+        }
+        const planDigest = canonicalDigest(body);
+        const rawIntent = await readStrictPrivatePracticeRestartIntent(body);
+        const rawApplied =
+          await optionalRecord<PrivatePracticeActivationAppliedReceipt>(
+            privatePracticeAppliedReceiptPath,
+          );
+        if (rawIntent) {
+          insist(
+            rawIntent.containers.length === before.resources.length &&
+              before.resources.every((r) => {
+                const recorded = rawIntent.containers.find(
+                  (c) => c.key === r.spec.key,
+                );
+                return recorded !== undefined && recorded.id === r.actual!.Id;
+              }),
+            "web2_private_practice_activation_state_ambiguous",
+            409,
+          );
+        }
+        const matchingIntent =
+          rawIntent && rawIntent.activationDigest === activationDigest
+            ? rawIntent
+            : null;
+        const matchingApplied =
+          rawApplied &&
+          rawApplied.schema ===
+            "pirate.web2-private-practice-activation-applied/1" &&
+          rawApplied.planId === body.planId &&
+          rawApplied.planDigest === planDigest &&
+          rawApplied.activationDigest === activationDigest &&
+          (!rawIntent || rawIntent.activationDigest === activationDigest) &&
+          Array.isArray(rawApplied.containers) &&
+          rawApplied.containers.length === before.resources.length &&
+          before.resources.every((r) => {
+            const recorded = rawApplied.containers.find(
+              (c) => c.key === r.spec.key,
+            );
+            return (
+              recorded !== undefined &&
+              recorded.id === r.actual!.Id &&
+              r.actual!.State.Running &&
+              typeof r.actual!.State.StartedAt === "string" &&
+              r.actual!.State.StartedAt.length > 0 &&
+              r.actual!.State.StartedAt === recorded.startedAt
+            );
+          })
+            ? rawApplied
+            : null;
+        const containerCount = Math.max(1, before.resources.length);
+        const fullBufferMs = publishingActivationAdmissionBufferMs(
+          Boolean(probe),
+          containerCount,
+        );
+        const startBufferMs = publishingActivationStartAdmissionBufferMs(
+          Boolean(probe),
+          containerCount,
+        );
+        const assertStopBuffer = async () => {
+          const latest = await checkCurrent();
+          insist(
+            latest.expiresAt - now() >= fullBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+        };
+        const assertStartBuffer = async () => {
+          const latest = await checkCurrent();
+          insist(
+            latest.expiresAt - now() >= startBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+        };
+        const allStopped = before.resources.every(
+          (r) => !r.actual!.State.Running,
+        );
+        const alreadyRestarted =
+          matchingIntent !== null &&
+          before.resources.every((r) => {
+            const recorded = matchingIntent.containers.find(
+              (c) => c.key === r.spec.key,
+            )!;
+            return (
+              r.actual!.State.Running &&
+              typeof r.actual!.State.StartedAt === "string" &&
+              r.actual!.State.StartedAt.length > 0 &&
+              r.actual!.State.StartedAt !== recorded.startedAt
+            );
+          });
+        let expectedPriorStartedAt: Map<string, string> | null = null;
+        const restartStartedAt = Date.now();
+        if (matchingApplied) {
+          // Already applied exact activation on this container instance.
+        } else if (alreadyRestarted) {
+          expectedPriorStartedAt = new Map(
+            matchingIntent!.containers.map((c) => [c.key, c.startedAt]),
+          );
+        } else if (matchingIntent !== null && allStopped) {
+          expectedPriorStartedAt = new Map(
+            matchingIntent.containers.map((c) => [c.key, c.startedAt]),
+          );
+          insist(
+            admission.expiresAt - now() >= startBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+          await controller.start(
+            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            assertStartBuffer,
+          );
+        } else {
+          if (matchingIntent !== null) {
+            const allOriginalRunning = before.resources.every((r) => {
+              const recorded = matchingIntent.containers.find(
+                (c) => c.key === r.spec.key,
+              )!;
+              return (
+                r.actual!.State.Running &&
+                String(r.actual!.State.StartedAt ?? "") === recorded.startedAt
+              );
+            });
+            insist(
+              allOriginalRunning,
+              "web2_private_practice_activation_state_ambiguous",
+              409,
+            );
+          }
+          const requiredBufferMs = allStopped ? startBufferMs : fullBufferMs;
+          insist(
+            admission.expiresAt - now() >= requiredBufferMs,
+            "web2_host_admission_buffer_insufficient",
+            409,
+          );
+          const intentContainers = before.resources.map((r) => ({
+            key: r.spec.key,
+            id: String(r.actual!.Id),
+            running: Boolean(r.actual!.State.Running),
+            startedAt: String(r.actual!.State.StartedAt ?? ""),
+          }));
+          expectedPriorStartedAt = new Map(
+            intentContainers.map((c) => [c.key, c.startedAt]),
+          );
+          if (!matchingIntent) {
+            const restartIntent: PrivatePracticeActivationRestartIntent = {
+              schema: "pirate.web2-private-practice-activation-restart/1",
+              planId: body.planId,
+              planDigest,
+              activationDigest,
+              containers: intentContainers,
+            };
+            await writeAtomicPrivateJson(
+              privatePracticeRestartIntentPath,
+              restartIntent,
+            );
+            await lease.record(
+              "web2-private-practice-activation-restart-intent",
+              restartIntent,
+            );
+          }
+          if (!allStopped) {
+            await assertStopBuffer();
+            await controller.stopForRestart(
+              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
+              assertStopBuffer,
+            );
+          }
+          await assertStartBuffer();
+          await controller.start(
+            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            assertStartBuffer,
+          );
+        }
+        await waitForUpstreamReadiness(body, current);
+        await current();
+        await ensurePublicIngress(current);
+        const pp = signedActivation.body.privatePractice;
+        await waitForPrivatePracticeCapabilities(
+          ingress,
+          current,
+          {
+            study: Boolean(pp.learning?.study),
+            karaoke: Boolean(pp.learning?.karaoke),
+            dance: Boolean(pp.dance),
+            danceOwnerContextExpiresAtSeconds:
+              signedActivation.body.danceOwnerContextExpiresAtSeconds,
+          },
+          PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+        );
+        const restartElapsedMs = matchingApplied
+          ? matchingApplied.restartElapsedMs
+          : Date.now() - restartStartedAt;
+        const postSigned = await readSignedPrivatePracticeActivation(body);
+        insist(
+          postSigned !== null && postSigned.digest === activationDigest,
+          "web2_private_practice_activation_changed",
+          409,
+        );
+        const after = await controller.inspect(
+          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+        );
+        for (const row of after.resources) {
+          insist(
+            row.actual !== null &&
+              row.actual.State.Running &&
+              typeof row.actual.State.StartedAt === "string" &&
+              row.actual.State.StartedAt.length > 0,
+            "web2_private_practice_activation_state_ambiguous",
+            409,
+          );
+          if (expectedPriorStartedAt) {
+            const priorStartedAt = expectedPriorStartedAt.get(row.spec.key);
+            insist(
+              priorStartedAt !== undefined &&
+                row.actual.State.StartedAt !== priorStartedAt,
+              "web2_private_practice_activation_state_ambiguous",
+              409,
+            );
+          }
+        }
+        const result = await observation(owned);
+        insist(
+          result.state === "running",
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+        const appliedReceipt: PrivatePracticeActivationAppliedReceipt = {
+          schema: "pirate.web2-private-practice-activation-applied/1",
+          planId: body.planId,
+          planDigest,
+          activationDigest: postSigned.digest,
+          configurationRevision: postSigned.body.configurationRevision,
+          activationTransactionHash: postSigned.body.activationTransactionHash,
+          learningRecords: postSigned.body.learningRecords,
+          ...(postSigned.body.danceVerdicts
+            ? { danceVerdicts: postSigned.body.danceVerdicts }
+            : {}),
+          ...(postSigned.body.danceOwnerContextExpiresAtSeconds !== undefined
+            ? {
+                danceOwnerContextExpiresAtSeconds:
+                  postSigned.body.danceOwnerContextExpiresAtSeconds,
+              }
+            : {}),
+          restartElapsedMs,
+          containers: after.resources.map((r) => ({
+            key: r.spec.key,
+            id: String(r.actual!.Id),
+            startedAt: String(r.actual!.State.StartedAt ?? ""),
+          })),
+        };
+        await writeAtomicPrivateJson(
+          privatePracticeAppliedReceiptPath,
+          appliedReceipt,
+        );
+        await rm(privatePracticeRestartIntentPath, { force: true });
+        await syncDirectory(selected.planDirectory);
+        await lease.record(
+          "web2-private-practice-activation-verified",
+          appliedReceipt,
+        );
+        return { ...result, restartElapsedMs };
+      }).finally(() => {
+        if (inFlightPrivatePracticeActivation?.key === key)
+          inFlightPrivatePracticeActivation = undefined;
+      });
+      inFlightPrivatePracticeActivation = { key, promise: run };
+      return run;
+    },
     status: (selection) => observation(structuredClone(selection)),
     async resumeOriginal() {
       await open();
@@ -1092,6 +1648,45 @@ export async function createWeb2Installation(
             staleActivationDigest: restartIntent.activationDigest,
             currentActivationDigest: signedActivation.digest,
           });
+          return observation(selection);
+        });
+      }
+      const ppRestartIntent =
+        await readStrictPrivatePracticeRestartIntent(original);
+      if (ppRestartIntent) {
+        const signedPrivatePractice =
+          await readSignedPrivatePracticeActivation(original);
+        insist(
+          signedPrivatePractice !== null,
+          "web2_private_practice_activation_changed",
+          409,
+        );
+        if (signedPrivatePractice.digest === ppRestartIntent.activationDigest) {
+          return service.activatePrivatePractice!(
+            selection,
+            signedPrivatePractice.digest,
+          );
+        }
+        return exclusive(async () => {
+          const current = async () => {
+            await authorize(original.draft, original.planId, original.generation);
+          };
+          await current();
+          const state = await controller.inspect(
+            AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
+          );
+          if (state.resources.every((r) => r.actual?.State.Running)) {
+            await ensurePublicIngress(current);
+          }
+          await lease.record(
+            "web2-private-practice-activation-intent-superseded",
+            {
+              planId: original.planId,
+              planDigest: canonicalDigest(original),
+              staleActivationDigest: ppRestartIntent.activationDigest,
+              currentActivationDigest: signedPrivatePractice.digest,
+            },
+          );
           return observation(selection);
         });
       }

@@ -300,7 +300,7 @@ export async function openInstalledCommunityDanceRenderer(
     403,
   );
   insist(
-    Boolean(policy.privatePractice?.dance),
+    Boolean((policy.privatePractice ?? policy.privatePracticeTemplate)?.dance),
     "community_dance_renderer_policy_required",
     409,
   );

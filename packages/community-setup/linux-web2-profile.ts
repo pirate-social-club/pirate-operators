@@ -112,6 +112,15 @@ export interface LinuxWeb2Installation {
     selection: LinuxWeb2PlanSelection,
     activationDigest: string,
   ): Promise<LinuxWeb2Observation>;
+  /** Read-only check before a post-enrollment private-practice activation restart. */
+  checkPrivatePracticeActivation?(selection: LinuxWeb2PlanSelection): Promise<void>;
+  /** Restart a running installed service so it loads a newly written
+   * web2-private-practice-activation.json (moving rev 1 -> rev 2) and verify
+   * Study, Karaoke, Dance capabilities and /health readback. */
+  activatePrivatePractice?(
+    selection: LinuxWeb2PlanSelection,
+    activationDigest: string,
+  ): Promise<LinuxWeb2Observation & { restartElapsedMs?: number }>;
   status(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
   close(): Promise<void>;
 }

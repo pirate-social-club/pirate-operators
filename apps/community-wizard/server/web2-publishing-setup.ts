@@ -1,6 +1,6 @@
 import type { Web2SetupInputs } from "./web2-setup.ts";
 import type { SelectionInput } from "./web2-journal.ts";
-import { publicId } from "../../../packages/community/common.ts";
+import { bytes32, publicId } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import {
   parseWeb2ProfileDocument as parseProfile,
@@ -37,6 +37,7 @@ import {
   authenticateWeb2Enrollment,
   ownWeb2ChainAuthority,
   type Web2ChainAuthority,
+  type Web2PrivatePracticeRevisionBinding,
 } from "../../../deploy/linux/web2-profile-authority.ts";
 import {
   configuredGrantSelection,
@@ -57,6 +58,11 @@ export interface Web2PublishingInputs {
   grants: ManagedOwnerGrantPort;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
   authenticateEnrollment?(draft: LinuxWeb2Draft): Promise<unknown>;
+  /** Optional dynamic rev >= 2 private-practice revision binding once
+   * post-enrollment activation has written web2-private-practice-activation.json. */
+  resolvePrivatePracticeRevision?(): Promise<
+    Web2PrivatePracticeRevisionBinding | undefined
+  >;
   activate?(
     attachment: Web2PublishingAttachment,
     draft: LinuxWeb2Draft,
@@ -123,9 +129,15 @@ export async function createWeb2PublishingSetup(
       "web2_publishing_authority_unavailable",
       503,
     );
+    const ppRev =
+      (await input.publishing.resolvePrivatePracticeRevision?.()) ??
+      chain.privatePracticeRevision;
+    const effectiveChain = ppRev
+      ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
+      : chain;
     await (input.publishing.authenticateEnrollment
       ? input.publishing.authenticateEnrollment(draft)
-      : authenticateWeb2Enrollment(chain, draft));
+      : authenticateWeb2Enrollment(effectiveChain, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&
@@ -156,7 +168,11 @@ export async function createWeb2PublishingSetup(
       postsContract: config.postsContract,
       publisher: config.publisher,
     };
+    const zeroAddress = "0x0000000000000000000000000000000000000000";
     const currentConfiguration = async () => {
+      const activePpRev =
+        (await input.publishing?.resolvePrivatePracticeRevision?.()) ??
+        chain.privatePracticeRevision;
       const read = await readWeb2Community(
         chain.client,
         parseWeb2ProfileDocument(draft.deployment.directoryProfile),
@@ -167,17 +183,44 @@ export async function createWeb2PublishingSetup(
         chain.send,
         chain.cache,
       );
-      insist(
-        read.eligibility.status === "available" &&
-          canonical(read.config) === canonical(config),
-        "web2_first_song_configuration_changed",
-        409,
-      );
+      const rev1 = read.history[0];
+      const matches = activePpRev
+        ? Boolean(
+            read.eligibility.status === "available" &&
+              rev1 &&
+              canonical(rev1) === canonical(config) &&
+              rev1.configurationRevision === 1 &&
+              rev1.learningRecords === zeroAddress &&
+              read.config.configurationRevision >= 2 &&
+              (activePpRev.configurationRevision === undefined ||
+                read.config.configurationRevision ===
+                  activePpRev.configurationRevision) &&
+              read.config.communityId === config.communityId &&
+              read.config.controller === config.controller &&
+              read.config.publisher === config.publisher &&
+              read.config.operatorPayments === config.operatorPayments &&
+              read.config.app.origin === config.app.origin &&
+              read.config.postsContract === config.postsContract &&
+              canonical(read.config.policies.admission) ===
+                canonical(config.policies.admission) &&
+              read.config.learningRecords.toLowerCase() ===
+                activePpRev.learningContract.toLowerCase(),
+          )
+        : read.eligibility.status === "available" &&
+          canonical(read.config) === canonical(config);
+      insist(matches, "web2_first_song_configuration_changed", 409);
       return read.config;
     };
     if (!options?.skipInitialConfigRecheck) await currentConfiguration();
+    const activeConfig = ppRev
+      ? {
+          ...config,
+          configurationRevision: ppRev.configurationRevision ?? 2,
+          learningRecords: ppRev.learningContract.toLowerCase() as Address,
+        }
+      : config;
     return {
-      config,
+      config: activeConfig,
       scope,
       selected,
       verification: {
@@ -424,8 +467,12 @@ export async function prepareWeb2WizardRegistration(
   configuration: Web2SetupInputs["configuration"],
   template: Web2SetupInputs["deployment"],
   selected: SelectionInput,
+  preassignedCommunityKey?: Hex,
 ) {
-  const communityKey = publicId(),
+  const communityKey =
+      preassignedCommunityKey !== undefined
+        ? bytes32(preassignedCommunityKey.toLowerCase())
+        : publicId(),
     installationId = publicId();
   const profile = parseProfile({
     ...policy.deployment,

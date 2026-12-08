@@ -120,6 +120,12 @@ export async function createWeb2BootstrapInstallation(
     busy = false,
     inFlightActivation:
       | { key: string; promise: Promise<LinuxWeb2Observation> }
+      | undefined,
+    inFlightPrivatePracticeActivation:
+      | {
+          key: string;
+          promise: Promise<LinuxWeb2Observation & { restartElapsedMs?: number }>;
+        }
       | undefined;
   let idle = Promise.resolve(),
     finish: () => void = () => {};
@@ -178,6 +184,39 @@ export async function createWeb2BootstrapInstallation(
         if (inFlightActivation?.key === key) inFlightActivation = undefined;
       });
       inFlightActivation = { key, promise: run };
+      return run;
+    },
+    checkPrivatePracticeActivation: (selection) =>
+      exclusive(async () => {
+        assert(
+          installation?.checkPrivatePracticeActivation,
+          "original_web2_runtime_unavailable",
+        );
+        assert(
+          await binder.retained(undefined, { expectTemplateRevision: true }),
+          "original_web2_runtime_unavailable",
+        );
+        return installation.checkPrivatePracticeActivation(selection);
+      }),
+    activatePrivatePractice: (selection, activationDigest) => {
+      const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
+      if (
+        inFlightPrivatePracticeActivation &&
+        inFlightPrivatePracticeActivation.key === key
+      )
+        return inFlightPrivatePracticeActivation.promise;
+      const run = exclusive(async () => {
+        assert(
+          installation?.activatePrivatePractice,
+          "original_web2_runtime_unavailable",
+        );
+        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        return installation.activatePrivatePractice(selection, activationDigest);
+      }).finally(() => {
+        if (inFlightPrivatePracticeActivation?.key === key)
+          inFlightPrivatePracticeActivation = undefined;
+      });
+      inFlightPrivatePracticeActivation = { key, promise: run };
       return run;
     },
     status: (selection) =>
