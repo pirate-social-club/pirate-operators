@@ -533,13 +533,22 @@ export function createDancePrivateCatalogue(input: {
                AND o.opens_at<=${DANCE_DB_NOW}
                AND o.cutoff_at>${DANCE_DB_NOW}
              ORDER BY s.reference_id,s.offer_id
-             LIMIT ?`,
+             LIMIT 21`,
           )
-          .bind(community, normalizedSongKey, 21 - nonOfferRows.length)
+          .bind(community, normalizedSongKey)
           .all<{ reference_id: string; offer_id: string }>()
       ).results;
     }
-    const rows = [...nonOfferRows, ...activeOfferRows].sort((a, b) =>
+    const offeredReferences = new Set(
+      activeOfferRows
+        .map((row) => row.reference_id)
+        .filter((referenceId) => referenceId !== ""),
+    );
+    const visibleNonOfferRows = nonOfferRows.filter(
+      (row) =>
+        row.reference_id === "" || !offeredReferences.has(row.reference_id),
+    );
+    const rows = [...visibleNonOfferRows, ...activeOfferRows].sort((a, b) =>
       a.reference_id < b.reference_id
         ? -1
         : a.reference_id > b.reference_id

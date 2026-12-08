@@ -642,19 +642,25 @@ test(
 
       // 3. Another member explicitly selects the named owner routine carrying
       //    the attached reward offer, captures, uploads, and submits; owner
-      //    watches and issues Pass.
+      //    watches and issues Pass. While the offer is open, the catalogue must
+      //    show EXACTLY ONE choice for the owner's reference, carrying the offer.
       const memberChoices = await fetchCatalogueChoices(
         community,
         community.member,
       );
-      const rewardedRoutineChoice = memberChoices.find(
-        (c) =>
-          c.reference?.id === ownerRoutine.referenceId &&
-          c.offerId === routineOfferId,
+      const ownerRoutineChoicesWhileOpen = memberChoices.filter(
+        (c) => c.reference?.id === ownerRoutine.referenceId,
       );
-      assert.ok(
-        rewardedRoutineChoice,
-        `expected catalogue choice with reference=${ownerRoutine.referenceId} and offerId=${routineOfferId}, got ${JSON.stringify(memberChoices)}`,
+      assert.equal(
+        ownerRoutineChoicesWhileOpen.length,
+        1,
+        `expected exactly one catalogue choice for owner routine while offer is open, got ${JSON.stringify(ownerRoutineChoicesWhileOpen)}`,
+      );
+      const rewardedRoutineChoice = ownerRoutineChoicesWhileOpen[0]!;
+      assert.equal(
+        rewardedRoutineChoice.offerId,
+        routineOfferId,
+        `expected the sole owner routine choice to carry offerId=${routineOfferId}`,
       );
 
       const ownerRoutineTake = await submitWatchAndPassRoutineTake({
@@ -841,6 +847,22 @@ test(
       );
       assert.ok(routineCredit, "member must receive reward credit for routine take");
       assert.equal(routineCredit.amount_atomic, "10000000");
+
+      // Once the offer closes and settles, the owner's routine automatically
+      // returns to the member catalogue as a single unrewarded choice.
+      const choicesAfterOfferSettled = await fetchCatalogueChoices(
+        community,
+        community.member,
+      );
+      const ownerRoutineChoicesAfterSettled = choicesAfterOfferSettled.filter(
+        (c) => c.reference?.id === ownerRoutine.referenceId,
+      );
+      assert.equal(
+        ownerRoutineChoicesAfterSettled.length,
+        1,
+        `expected one unrewarded choice for owner routine after offer settles, got ${JSON.stringify(ownerRoutineChoicesAfterSettled)}`,
+      );
+      assert.equal(ownerRoutineChoicesAfterSettled[0]!.offerId, null);
 
       // 6. Member-posted unrewarded routine proof:
       //    - secondMember posts a New dance routine -> setReference publishes cleanly
