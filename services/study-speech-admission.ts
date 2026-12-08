@@ -1,3 +1,4 @@
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { check, digest } from "../packages/protocol/index.ts";
 
 export const SPEECH_ADMISSION_SCHEMA = "pirate.speech-admission/1" as const;
