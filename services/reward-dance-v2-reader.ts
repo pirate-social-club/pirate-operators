@@ -37,6 +37,10 @@ export interface RewardDanceV2Proofs {
     sourceHash: Hex;
     captureId: Hex;
     captureHash: Hex;
+    identityEpoch?: bigint;
+    groupId?: Hex;
+    groupEpoch?: bigint;
+    publicationGrantId?: Hex;
   }): Promise<{ accountId: string; capture: DanceCapture } | null>;
   authenticateSong(
     song: DanceCapture["song"],
@@ -577,6 +581,10 @@ export function rewardDanceV2Reader(input: {
               sourceHash: source.sourceHash,
               captureId: c.captureId,
               captureHash: result.submission.captureHash,
+              identityEpoch: c.identityEpoch,
+              groupId: c.groupId,
+              groupEpoch: c.groupEpoch,
+              publicationGrantId: c.publicationGrantId,
             }),
             authenticateSong(
               structuredClone(c.song),
