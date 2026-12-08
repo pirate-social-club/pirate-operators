@@ -214,19 +214,6 @@ export function CommunityAccountSettings(
                     />
                   </button>
                 </Show>
-                <Show when={props.canChooseName}>
-                  <button
-                    type="button"
-                    class={settingsRowClass}
-                    onClick={() => props.chooseName?.()}
-                  >
-                    <span>Choose your name</span>
-                    <IconCaretRight
-                      aria-hidden="true"
-                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
-                    />
-                  </button>
-                </Show>
                 <Show when={props.services?.telegram}>
                   <div class="py-3">{props.services?.telegram?.()}</div>
                 </Show>

@@ -46,9 +46,9 @@ export interface CommunityAccountProps {
   /** Existing authenticated session can log out while profile/config reads fail. */
   canSignOut?: boolean;
   walletAvailable: boolean;
-  /** The deferred community-naming entry from the membership integration. */
-  canChooseName?: boolean;
-  chooseName?: () => void;
+  /** Get handle: shown on your own profile until a .pirate handle settles. */
+  canGetHandle?: boolean;
+  getHandle?: () => void;
   /** The community's learning policy documents for the settings page. */
   learningPolicy?: {
     termsUrl: string;
@@ -313,13 +313,12 @@ export function CommunityProfilePage(
               moreActions={moreActions()}
               settingsControl={
                 <Show when={owns()}>
-                  <Show when={props.canChooseName}>
+                  <Show when={props.canGetHandle}>
                     <Button
-                      variant="outline"
-                      class="w-full rounded-lg bg-transparent"
-                      onClick={() => props.chooseName?.()}
+                      class="w-full rounded-lg"
+                      onClick={() => props.getHandle?.()}
                     >
-                      Get a name
+                      Get handle
                     </Button>
                   </Show>
                   <a

@@ -308,6 +308,10 @@ export async function serveV4(
         return json({ state: "bound", receipt: null });
       return json(found);
     }
+    // The .pirate handle route is not mounted yet; the worker's plain 404
+    // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
+    if (path === "/api/pirate-names/mine")
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path.startsWith("/api/"))
       throw Error(`Unexpected V4 fixture route ${path}`);
     if (path === "/fixture.mp3")
