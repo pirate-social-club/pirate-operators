@@ -12,7 +12,17 @@ import {
   publicReferenceAudioResource,
   telegramReferenceAudioPort,
 } from "./public-reference-audio.ts";
-import { CommunitySpeechAdmission } from "./study-speech-admission.ts";
+import {
+  CommunitySpeechAdmission,
+  openExistingLocalSpeechAdmission,
+  parseSpeechAdmissionPolicy,
+  speechAdmissionObjectName,
+  TELEGRAM_LOCAL_SPEECH_KEY_GENERATION,
+} from "./study-speech-admission.ts";
+import type {
+  LegacyTelegramSpeechAdmission,
+  TelegramSpeechAdmission,
+} from "./telegram-speech.ts";
 import { telegramApi } from "./telegram-api.ts";
 import { telegramPublishedCatalog } from "./telegram-catalog.ts";
 import {
@@ -2551,8 +2561,53 @@ export class TelegramSignupFreeStateImplementation {
         },
         input.apiTransport,
       ),
-      keyGeneration = "telegram-signup-free-v1",
-      now = ports.now ?? Date.now,
+      now = ports.now ?? Date.now;
+    let keyGeneration: string;
+    let admission: TelegramSpeechAdmission;
+    let legacyAdmission: LegacyTelegramSpeechAdmission | undefined;
+    let sharedAdmission = false;
+    if (env.SPEECH_ADMISSION_CONFIG || env.SPEECH_BUDGET) {
+      telegramCheck(
+        env.SPEECH_ADMISSION_CONFIG,
+        "speech_admission_unconfigured",
+        503,
+      );
+      telegramCheck(env.SPEECH_BUDGET, "speech_budget_unconfigured", 503);
+      let policy;
+      try {
+        policy = parseSpeechAdmissionPolicy(env.SPEECH_ADMISSION_CONFIG);
+      } catch {
+        telegramCheck(false, "speech_admission_policy_invalid", 503);
+      }
+      telegramCheck(
+        policy.communityId === config.communityId,
+        "telegram_speech_admission_wrong_community",
+        503,
+      );
+      const budget = env.SPEECH_BUDGET.getByName(
+        speechAdmissionObjectName(policy),
+      );
+      keyGeneration = policy.keyGeneration;
+      sharedAdmission = true;
+      admission = {
+        reserve: (reserveInput) => budget.reserve(reserveInput),
+        dispatch: (id) => budget.dispatch(id),
+        get: (id) => budget.reservation(id),
+        resolve: (id, state, evidenceDigest) =>
+          budget.resolve(id, state, evidenceDigest),
+      };
+      // Only in-flight local-ledger reservations finish on legacyAdmission;
+      // previously charged local guest units (at most 60 on
+      // telegram-signup-free-v1) are not imported into SPEECH_BUDGET on the
+      // UTC cutover day. For a strict daily cap, cut over at a UTC day
+      // boundary with old work drained and no current-day old-ledger charges.
+      legacyAdmission = openExistingLocalSpeechAdmission(
+        this.ctx.storage,
+        config.communityId,
+        TELEGRAM_LOCAL_SPEECH_KEY_GENERATION,
+      );
+    } else {
+      keyGeneration = TELEGRAM_LOCAL_SPEECH_KEY_GENERATION;
       admission = new CommunitySpeechAdmission(
         this.ctx.storage,
         {
@@ -2564,6 +2619,7 @@ export class TelegramSignupFreeStateImplementation {
         },
         now,
       );
+    }
     let catalog;
     if (env.TELEGRAM_SELECTED_POST_JSON) {
       const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
@@ -2617,6 +2673,8 @@ export class TelegramSignupFreeStateImplementation {
       catalog,
       speech: {
         admission,
+        ...(legacyAdmission ? { legacyAdmission } : {}),
+        ...(sharedAdmission ? { sharedAdmission: true } : {}),
         keyGeneration,
         transcriber: env.COMMUNITY_SPEECH_SERVICE
           ? makeStudySpeechServiceTranscriber(

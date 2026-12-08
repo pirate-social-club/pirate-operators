@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { STUDY_SPEECH_ENDPOINT } from "../../packages/study/speech-transcriber.ts";
 import { telegramId } from "../../packages/telegram/contracts.ts";
+import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { privateFile } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 
@@ -506,6 +507,21 @@ export async function verifyWeb2TelegramSecretCustody(
       speechKey.length > 0 && !/\s/.test(speechKey),
       "web2_telegram_speech_api_key_invalid",
     );
+  }
+
+  const speechAdmissionBinding = graph.applicationBindings.find(
+    (entry) => entry.name === "SPEECH_ADMISSION_CONFIG",
+  );
+  const speechBudgetBinding = graph.applicationBindings.find(
+    (entry) => entry.name === "SPEECH_BUDGET",
+  );
+  if (speechAdmissionBinding || speechBudgetBinding) {
+    assert(
+      typeof speechAdmissionBinding?.text === "string" &&
+        speechBudgetBinding?.durable !== undefined,
+      "web2_telegram_speech_budget_binding_incomplete",
+    );
+    parseSpeechAdmissionPolicy(speechAdmissionBinding.text);
   }
 
   for (const name of [

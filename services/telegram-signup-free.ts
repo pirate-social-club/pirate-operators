@@ -23,6 +23,7 @@ import { TelegramOutbox } from "./telegram-outbox.ts";
 import { telegramRuntime } from "./telegram-runtime.ts";
 import {
   TelegramTrialSpeech,
+  type LegacyTelegramSpeechAdmission,
   type TelegramSpeechAdmission,
   type TelegramVoiceFiles,
 } from "./telegram-speech.ts";
@@ -52,6 +53,8 @@ export function telegramSignupFreeCommunity(options: {
   catalog: TelegramCatalogPort;
   speech: {
     admission: TelegramSpeechAdmission;
+    legacyAdmission?: LegacyTelegramSpeechAdmission;
+    sharedAdmission?: boolean;
     keyGeneration: string;
     transcriber: StudyTranscriber;
   };
@@ -104,8 +107,12 @@ export function telegramSignupFreeCommunity(options: {
     config: {
       communityId: registration.communityId,
       keyGeneration: options.speech.keyGeneration,
+      ...(options.speech.sharedAdmission ? { sharedAdmission: true } : {}),
     },
     admission: options.speech.admission,
+    ...(options.speech.legacyAdmission
+      ? { legacyAdmission: options.speech.legacyAdmission }
+      : {}),
     transcriber: options.speech.transcriber,
     files: options.files,
     permit: (job) => study.permit(job as TelegramStudyWork),

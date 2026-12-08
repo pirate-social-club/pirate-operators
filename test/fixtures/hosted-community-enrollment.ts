@@ -147,53 +147,207 @@ function compile() {
   );
   return artifacts;
 }
-export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean } = {}) {
-  const chainId = options.chainId ?? 31337,
-    // Explicit compatible fees keep the chain's real EIP-1559 validation active
-    // under the opt-in low-fee quote; viem's oracle-derived tip would exceed the
-    // low base fee cap. Unset otherwise so default consumers are unchanged.
-    adminFees = options.lowFeeQuote ? { maxFeePerGas: 30000000n, maxPriorityFeePerGas: 1000000n } : {},
-    fixtureChain = { ...foundry, id: chainId };
-  const compiled = compile(),
-    portReservation = createServer();
-  portReservation.listen(0, "127.0.0.1");
-  await once(portReservation, "listening");
-  const portAddress = portReservation.address();
-  assert(portAddress && typeof portAddress !== "string");
-  const port = portAddress.port;
-  await new Promise<void>((resolve) => portReservation.close(() => resolve()));
-  const child = spawn(
-    "anvil",
-    [
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--chain-id",
-      String(chainId),
-      "--timestamp",
-      String(options.packaged || chainId === 6343 ? Math.floor(Date.now() / 1000) - 30 : 1800000000),
-      "--slots-in-an-epoch",
-      "1",
-      "--max-persisted-states",
-      "10000",
-      // Opt-in low-fee quote for packaged publication rehearsal: the signed
-      // runtime caps gasPrice at 30,000,000 wei and anvil's default 1 gwei min
-      // priority floor alone exceeds that. Off by default; other consumers keep
-      // the prior fee market. Matches web2-first-song-chain.ts when enabled.
-      ...(options.lowFeeQuote
-        ? ["--block-base-fee-per-gas", "1000000", "--gas-price", "1000000", "--disable-min-priority-fee"]
-        : []),
-      "--silent",
-    ],
-    { stdio: ["ignore", "ignore", "pipe"] },
+const ANVIL_LISTENING_LINE = /^\s*Listening on 127\.0\.0\.1:(\d+)\s*$/;
+const ANVIL_MAX_STDOUT_LINE_BYTES = 4096;
+const ANVIL_MAX_STDERR_BYTES = 2048;
+
+export function parseAnvilListeningLine(line: string): number | null {
+  const match = ANVIL_LISTENING_LINE.exec(line);
+  if (!match) return null;
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+
+async function waitExitedWithin(
+  exited: Promise<unknown>,
+  ms: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      exited.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function startHostedAnvil(options: {
+  chainId: number;
+  initialTimestamp: number;
+  lowFeeQuote?: boolean;
+  command?: string;
+  args?: string[];
+  startupTimeoutMs?: number;
+  stopGraceMs?: number;
+  killGraceMs?: number;
+}) {
+  const {
+    chainId,
+    initialTimestamp,
+    lowFeeQuote = false,
+    command = "anvil",
+    startupTimeoutMs = 15_000,
+    stopGraceMs = 5_000,
+    killGraceMs = 2_000,
+  } = options;
+  const fixtureChain = { ...foundry, id: chainId };
+  const args = options.args ?? [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "0",
+    "--chain-id",
+    String(chainId),
+    "--timestamp",
+    String(initialTimestamp),
+    "--slots-in-an-epoch",
+    "1",
+    "--max-persisted-states",
+    "10000",
+    // Opt-in low-fee quote for packaged publication rehearsal: the signed
+    // runtime caps gasPrice at 30,000,000 wei and anvil's default 1 gwei min
+    // priority floor alone exceeds that. Off by default; other consumers keep
+    // the prior fee market. Matches web2-first-song-chain.ts when enabled.
+    ...(lowFeeQuote
+      ? [
+          "--block-base-fee-per-gas",
+          "1000000",
+          "--gas-price",
+          "1000000",
+          "--disable-min-priority-fee",
+        ]
+      : []),
+  ];
+  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const exitState: {
+    settled: boolean;
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  } = { settled: false, code: null, signal: null };
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      child.once("exit", (code, signal) => {
+        exitState.settled = true;
+        exitState.code = code;
+        exitState.signal = signal;
+        resolve({ code, signal });
+      });
+    },
   );
-  let errors = "";
-  child.stderr.on("data", (data) => {
-    errors += String(data);
-  });
-  const url = `http://127.0.0.1:${port}`,
-    rpc = async (method: string, params: unknown[] = []) => {
+  let stopPromise: Promise<void> | undefined;
+  const stop = () => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      if (
+        child.pid === undefined ||
+        exitState.settled ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+      ) {
+        return;
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
+      }
+      const graceful = await waitExitedWithin(exited, stopGraceMs);
+      if (
+        !graceful &&
+        !exitState.settled &&
+        child.exitCode === null &&
+        child.signalCode === null
+      ) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          return;
+        }
+        await waitExitedWithin(exited, killGraceMs);
+      }
+    })();
+    return stopPromise;
+  };
+
+  // Keep only a bounded rolling stderr tail during startup and scan stdout
+  // line-by-line (never buffering unbounded output or emitting Anvil's
+  // development-key startup banner in error messages).
+  let pendingStdoutLine = "";
+  let stdoutLineTruncated = false;
+  let stderrTail = "";
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let done = false;
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.stdout.off("data", onStdout);
+        child.stderr.off("data", onStderr);
+        child.off("error", onError);
+        // Drain streams after startup so Anvil cannot block on full pipes.
+        child.stdout.resume();
+        child.stderr.resume();
+        fn();
+      };
+      const onStdout = (chunk: Buffer) => {
+        if (done) return;
+        pendingStdoutLine += chunk.toString("utf8");
+        const lines = pendingStdoutLine.split(/\r?\n/);
+        pendingStdoutLine = lines.pop() ?? "";
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!;
+          if (i === 0 && stdoutLineTruncated) {
+            stdoutLineTruncated = false;
+            continue;
+          }
+          const parsedPort = parseAnvilListeningLine(line);
+          if (parsedPort !== null) {
+            finish(() => resolve(parsedPort));
+            return;
+          }
+        }
+        if (pendingStdoutLine.length > ANVIL_MAX_STDOUT_LINE_BYTES) {
+          pendingStdoutLine = "";
+          stdoutLineTruncated = true;
+        }
+      };
+      const onStderr = (chunk: Buffer) => {
+        if (done) return;
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(
+          -ANVIL_MAX_STDERR_BYTES,
+        );
+      };
+      const onError = (err: Error) => finish(() => reject(err));
+      const timer = setTimeout(() => {
+        finish(() =>
+          reject(
+            new Error(
+              `anvil_startup_timeout${stderrTail ? `\nstderr:\n${stderrTail}` : ""}`,
+            ),
+          ),
+        );
+      }, startupTimeoutMs);
+      child.stdout.on("data", onStdout);
+      child.stderr.on("data", onStderr);
+      child.once("error", onError);
+      void exited.then((info) =>
+        finish(() =>
+          reject(
+            new Error(
+              `anvil_exited_before_listening(code=${info.code},signal=${info.signal})${stderrTail ? `\nstderr:\n${stderrTail}` : ""}`,
+            ),
+          ),
+        ),
+      );
+    });
+
+    const url = `http://127.0.0.1:${port}`;
+    const rpc = async (method: string, params: unknown[] = []) => {
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -206,25 +360,114 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       if (result.error) throw Error(JSON.stringify(result.error));
       return result.result;
     };
-  const local = createPublicClient({
-    transport: http(url, { retryCount: 0 }),
-    chain: fixtureChain,
+    const local = createPublicClient({
+      transport: http(url, { retryCount: 0 }),
+      chain: fixtureChain,
+    });
+
+    let verified = false;
+    let lastVerifyError: unknown;
+    const verifyDeadline = Date.now() + Math.min(startupTimeoutMs, 5_000);
+    while (Date.now() < verifyDeadline) {
+      if (exitState.settled || child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(
+          `anvil_exited_before_ready(code=${exitState.code ?? child.exitCode},signal=${exitState.signal ?? child.signalCode})${stderrTail ? `\nstderr:\n${stderrTail}` : ""}`,
+        );
+      }
+      const remainingMs = verifyDeadline - Date.now();
+      if (remainingMs <= 0) break;
+      const probeClient = createPublicClient({
+        transport: http(url, {
+          retryCount: 0,
+          timeout: Math.max(50, Math.min(1_000, remainingMs)),
+        }),
+        chain: fixtureChain,
+      });
+      try {
+        const [observedChainId, genesisBlock] = await Promise.all([
+          probeClient.getChainId(),
+          probeClient.getBlock({ blockTag: "latest" }),
+        ]);
+        assert.equal(observedChainId, chainId, "anvil chainId mismatch");
+        assert.equal(genesisBlock.number, 0n, "expected fresh anvil genesis block 0");
+        assert.equal(
+          genesisBlock.timestamp,
+          BigInt(initialTimestamp),
+          "expected anvil genesis timestamp to match spawned child",
+        );
+        assert.equal(
+          exitState.settled || child.exitCode !== null || child.signalCode !== null,
+          false,
+          "expected spawned anvil child to remain alive after readiness check",
+        );
+        verified = true;
+        break;
+      } catch (err) {
+        lastVerifyError = err;
+        if (err instanceof assert.AssertionError) throw err;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    if (!verified) {
+      throw lastVerifyError instanceof Error
+        ? lastVerifyError
+        : new Error("anvil readiness verification failed");
+    }
+
+    return {
+      pid: child.pid,
+      port,
+      url,
+      local,
+      rpc,
+      stop,
+    };
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, options: { packaged?: boolean; chainId?: 31337 | 6343; lowFeeQuote?: boolean } = {}) {
+  const chainId = options.chainId ?? 31337,
+    initialTimestamp =
+      options.packaged || chainId === 6343
+        ? Math.floor(Date.now() / 1000) - 30
+        : 1800000000,
+    // Explicit compatible fees keep the chain's real EIP-1559 validation active
+    // under the opt-in low-fee quote; viem's oracle-derived tip would exceed the
+    // low base fee cap. Unset otherwise so default consumers are unchanged.
+    adminFees = options.lowFeeQuote ? { maxFeePerGas: 30000000n, maxPriorityFeePerGas: 1000000n } : {},
+    fixtureChain = { ...foundry, id: chainId };
+  const compiled = compile();
+  const anvil = await startHostedAnvil({
+    chainId,
+    initialTimestamp,
+    lowFeeQuote: options.lowFeeQuote,
   });
-  const journal = options.packaged ? await mkdtemp(join(tmpdir(), "hosted-worker-journal-")) : undefined;
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default {fetch(){return new Response('unused fixture')}}",
-    compatibilityDate: "2026-08-06",
-    d1Databases: { DB: "hosted-fixture" },
-    ...(journal ? { d1Persist: journal } : {}),
-  });
+  const { url, rpc, local } = anvil;
+  let journal: string | undefined;
+  let mf: Miniflare;
+  try {
+    journal = options.packaged ? await mkdtemp(join(tmpdir(), "hosted-worker-journal-")) : undefined;
+    mf = new Miniflare({
+      modules: true,
+      script: "export default {fetch(){return new Response('unused fixture')}}",
+      compatibilityDate: "2026-08-06",
+      d1Databases: { DB: "hosted-fixture" },
+      ...(journal ? { d1Persist: journal } : {}),
+    });
+  } catch (error) {
+    await anvil.stop();
+    throw error;
+  }
   const pins = new Map<string, Uint8Array>(),
     installations = new Map<string, { config: Web2CommunityConfig; publisherAccount: (typeof fixtureAccounts)[number] }>(),
     state = {
       dropSend: 0,
       dropBeforeSend: 0,
       sendCount: 0,
-      clock: options.packaged || chainId === 6343 ? Math.floor(Date.now() / 1000) : 1800000030,
+      clock: initialTimestamp + 30,
       invalidPin: false,
       redirectPin: false,
       installationStatus: 200,
@@ -286,18 +529,6 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     res.end(text);
   });
   try {
-    let ready = false;
-    for (let i = 0; i < 100; i++) {
-      if (child.exitCode !== null) throw Error(errors);
-      try {
-        await local.getChainId();
-        ready = true;
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-    }
-    assert(ready, "anvil readiness");
     proxy.listen(0, "127.0.0.1");
     await once(proxy, "listening");
     const proxyAddress = proxy.address();
@@ -757,23 +988,27 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       enrollment,
       funding,
       async close() {
-        proxy.closeAllConnections();
-        await new Promise<void>((resolve) => proxy.close(() => resolve()));
-        await mf.dispose();
-        await evidence("cleanup", { anvilPid: child.pid, pidMeaning: "runner namespace-local, not host ID", proxyClosed: true, miniflareDisposed: true, journalRetained: journal });
-        if (child.exitCode === null) {
-          child.kill("SIGTERM");
-          await once(child, "exit");
+        try {
+          proxy.closeAllConnections();
+          if (proxy.listening) {
+            await new Promise<void>((resolve) => proxy.close(() => resolve()));
+          }
+          await mf.dispose();
+          await evidence("cleanup", { anvilPid: anvil.pid, pidMeaning: "runner namespace-local, not host ID", proxyClosed: true, miniflareDisposed: true, journalRetained: journal });
+        } finally {
+          await anvil.stop();
         }
       },
     };
   } catch (error) {
-    proxy.closeAllConnections();
-    proxy.close();
-    await mf.dispose();
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-      await once(child, "exit");
+    try {
+      proxy.closeAllConnections();
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
+      await mf.dispose().catch(() => {});
+    } finally {
+      await anvil.stop();
     }
     throw error;
   }
