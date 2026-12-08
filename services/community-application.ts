@@ -98,7 +98,15 @@ import {
   requirePrivateRewards,
   requirePrivateStudy,
 } from "./community-private-practice.ts";
-import { web2SimulatedSongRewardSources } from "./web2-song-rewards.ts";
+import {
+  repairScheduledStudyRewardResults,
+  web2SimulatedSongRewardSources,
+  web2StudyRewardSourceHash,
+} from "./web2-song-rewards.ts";
+import {
+  fetchPrivateStudyV5Result,
+  type StudyOperatorPorts,
+} from "./study-operator-client.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
@@ -252,6 +260,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
   WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL?: string;
   WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL?: string;
+  WEB2_REWARDS_STUDY_SOURCE_HASH?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
   REWARDS_RESULT_SUCCESSORS_JSON?: string;
@@ -1132,11 +1141,92 @@ async function communityFetchBusiness(
       const hasWeb2KaraokeRewards = Boolean(
         privatePractice?.activities.karaoke && env.KARAOKE_OPERATOR_ADDRESS,
       );
+      const web2StudyRewardConfig =
+        web2 &&
+        profile.mode === "simulated" &&
+        privatePractice?.activities.study?.kind === "private-v5" &&
+        env.STUDY_RUNTIME === "private-v5" &&
+        env.STUDY_PRIVATE_V5_PROFILE &&
+        env.KARAOKE_OPERATOR_ADDRESS
+          ? (() => {
+              const studyProfile = privateStudyV5Profile(
+                env,
+                config.communityId,
+              );
+              const profileHash = digest(studyProfile) as Hex;
+              insist(
+                profileHash === privatePractice.activities.study.profileHash,
+                "study_private_v5_runtime_required",
+                503,
+              );
+              const operatorAddress =
+                env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+              const signatureChainId = Number(
+                env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                  env.KARAOKE_PAYMENT_CHAIN_ID ??
+                  config.chainId,
+              );
+              const sourceHash = web2StudyRewardSourceHash({
+                communityId: config.communityId,
+                profileHash,
+                operatorAddress,
+                signatureChainId,
+              });
+              if (env.WEB2_REWARDS_STUDY_SOURCE_HASH !== undefined) {
+                insist(
+                  bytes32(env.WEB2_REWARDS_STUDY_SOURCE_HASH).toLowerCase() ===
+                    sourceHash.toLowerCase(),
+                  "study_reward_source_changed",
+                  503,
+                );
+              }
+              const operatorPorts: StudyOperatorPorts | undefined =
+                env.KARAOKE_OPERATOR && env.KARAOKE_SIGNER_PRIVATE_KEY
+                  ? {
+                      binding: env.KARAOKE_OPERATOR,
+                      issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+                      now: ports.now ?? Date.now,
+                      authority: {
+                        chainId: studyProfile.chainId,
+                        communityId: studyProfile.communityId,
+                        contract: studyProfile.contract,
+                        operator: operatorAddress,
+                      },
+                    }
+                  : undefined;
+              return {
+                sourceHash,
+                profileHash,
+                operatorAddress,
+                signatureChainId,
+                ...(operatorPorts
+                  ? {
+                      fetchResult: (lessonId: string) =>
+                        fetchPrivateStudyV5Result(
+                          operatorPorts,
+                          lessonId,
+                          async () => {},
+                        ),
+                    }
+                  : {}),
+              };
+            })()
+          : undefined;
+      if (
+        web2 &&
+        profile.mode === "simulated" &&
+        web2StudyRewardConfig === undefined &&
+        env.WEB2_REWARDS_STUDY_SOURCE_HASH !== undefined
+      ) {
+        insist(false, "study_reward_source_changed", 503);
+      }
       const web2SimulatedSources =
         web2 &&
         profile.mode === "simulated" &&
         env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
-        (hasWeb2KaraokeRewards || web2DanceRewardReader !== undefined)
+        (hasWeb2KaraokeRewards ||
+          web2StudyRewardConfig !== undefined ||
+          web2DanceRewardReader !== undefined)
           ? web2SimulatedSongRewardSources({
               db: env.DB,
               config,
@@ -1152,6 +1242,7 @@ async function communityFetchBusiness(
                     ),
                   }
                 : {}),
+              ...(web2StudyRewardConfig ? { study: web2StudyRewardConfig } : {}),
               ...(web2DanceRewardReader
                 ? {
                     dance: {
@@ -2257,6 +2348,63 @@ export async function communityScheduled(
       await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
+      if (
+        privatePractice.activities.study.kind === "private-v5" &&
+        env.STUDY_RUNTIME === "private-v5" &&
+        env.STUDY_PRIVATE_V5_PROFILE &&
+        env.KARAOKE_OPERATOR &&
+        env.KARAOKE_OPERATOR_ADDRESS &&
+        env.KARAOKE_SIGNER_PRIVATE_KEY
+      ) {
+        try {
+          const studyProfile = privateStudyV5Profile(env, config.communityId);
+          const profileHash = digest(studyProfile) as Hex;
+          if (profileHash === privatePractice.activities.study.profileHash) {
+            const operatorAddress =
+              env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+            const signatureChainId = Number(
+              env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                env.KARAOKE_PAYMENT_CHAIN_ID ??
+                config.chainId,
+            );
+            const operatorPorts: StudyOperatorPorts = {
+              binding: env.KARAOKE_OPERATOR,
+              issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+              now: ports.now ?? Date.now,
+              authority: {
+                chainId: studyProfile.chainId,
+                communityId: studyProfile.communityId,
+                contract: studyProfile.contract,
+                operator: operatorAddress,
+              },
+            };
+            await repairScheduledStudyRewardResults({
+              db: env.DB,
+              config,
+              profileHash,
+              operatorAddress,
+              signatureChainId,
+              now: ports.now,
+              fetchResult: (lessonId) =>
+                fetchPrivateStudyV5Result(
+                  operatorPorts,
+                  lessonId,
+                  async () => {},
+                ),
+            });
+          }
+        } catch (error) {
+          console.warn(
+            JSON.stringify({
+              event: "study_reward_result_repair_tick_failed",
+              code:
+                error instanceof Error && error.message
+                  ? error.message
+                  : "study_reward_repair_unavailable",
+            }),
+          );
+        }
+      }
     }
     if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
       insist(ports.privateDance,"dance_private_v2_runtime_required",503);

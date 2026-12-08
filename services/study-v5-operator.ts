@@ -1,23 +1,52 @@
 // Reuses issuer authentication, retained speech jobs, admission and recovery.
 // Private V5 allocates no public grant, enrollment, sponsorship, fee or nonce.
-import { sha256 } from "viem";
-import { canonical, check, digest } from "../packages/protocol/index.ts";
+import { sha256, type Address, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import {
+  canonical,
+  check,
+  digest,
+  sign,
+  type Signed,
+} from "../packages/protocol/index.ts";
+import {
+  packStudyOutcomes,
+  studyExercisesHash,
+  type StudyOutcome,
+} from "../packages/protocol/learning-results-v3.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
+import { gradeStudySpeech } from "../packages/study/assessment.ts";
+import {
+  STUDY_SCHEMA,
+  type StudyAttempt,
+} from "../packages/study/contracts.ts";
 import {
   studyId,
   type StudySpeechParameters,
 } from "../packages/study/operator-contract.ts";
 import { verifyStudyAuthorization } from "../packages/study/operator-auth.ts";
 import {
+  REPRODUCIBLE_STUDY_V5_GRADERS,
+  STUDY_V5_RESULT_SCHEMA,
+  STUDY_V5_RESULT_SIGNING_KIND,
   validatePrivateV5Offer,
+  validateStudyPrivateV5ResultBody,
   type StudyPrivateV5Binding,
   type StudyPrivateV5Offer,
+  type StudyPrivateV5ResultBody,
 } from "../packages/study/private-v5.ts";
 import {
   STUDY_MAX_TAKES,
   STUDY_OPEN_LESSON_MAX_MS,
+  consumeLessonGrade,
+  newLesson,
   studyPresentationCap,
+  studySong,
 } from "../packages/study/lesson.ts";
-import { STUDY_SOURCE_MAX_BYTES } from "../packages/study/public-source.ts";
+import {
+  STUDY_SOURCE_MAX_BYTES,
+  studySourceSelection,
+} from "../packages/study/public-source.ts";
 import {
   makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
@@ -27,6 +56,7 @@ import {
 import { withSafeStudySpeechRetries } from "../packages/study/speech-retries.ts";
 import type { ResultStore } from "./learning-transactions.ts";
 import type { Env } from "./runtime.ts";
+import { signatureChainId } from "./service-call.ts";
 import {
   privateStudyV5Profile,
   type StudyPrivateV5Env,
@@ -41,8 +71,12 @@ import {
 import { closedStudyPublication } from "./study-private-publication.ts";
 
 const bindingKey = (id: string) => "studyV5PrivateBinding:" + id;
+const resultKey = (id: string) => "studyV5PrivateResult:" + id;
 export function privateStudyV5Binding(store: ResultStore, id: string) {
   return store.get<StudyPrivateV5Binding>(bindingKey(id));
+}
+export function privateStudyV5Result(store: ResultStore, id: string) {
+  return store.get<Signed<StudyPrivateV5ResultBody>>(resultKey(id));
 }
 /** At most the existing open + export windows, never an unbounded private copy. */
 export function expirePrivateStudyV5Bindings(store: ResultStore) {
@@ -51,8 +85,10 @@ export function expirePrivateStudyV5Bindings(store: ResultStore) {
     if (
       binding.offer.startedAt + 2 * STUDY_OPEN_LESSON_MAX_MS <=
       store.now() * 1000
-    )
+    ) {
       store.delete(key);
+      store.delete(resultKey(binding.offer.lessonId));
+    }
   }
 }
 export async function studyPrivateV5OperatorRoute(
@@ -250,7 +286,8 @@ export async function studyPrivateV5OperatorRoute(
   }
   check(
     path === "/study/v5/private/bind" ||
-      path === "/study/v5/private/speech/status",
+      path === "/study/v5/private/speech/status" ||
+      path === "/study/v5/private/result",
     "study_v5_public_admission_unavailable",
   );
   check(canonical(auth.parameters) === "{}", "invalid_study_parameters");
@@ -318,6 +355,192 @@ export async function studyPrivateV5OperatorRoute(
         };
         store.set(bindingKey(offer.lessonId), bound);
         return bound;
+      }),
+    );
+  }
+  if (path === "/study/v5/private/result") {
+    check(
+      value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        studyId(value.lessonId) &&
+        Object.keys(value).sort().join() === "lessonId",
+      "invalid_study_result_request",
+    );
+    const lessonId = value.lessonId as string;
+    const rawBound = privateStudyV5Binding(store, lessonId);
+    check(
+      rawBound &&
+        rawBound.offer.profileHash === digest(profile) &&
+        rawBound.offerHash === digest(rawBound.offer) &&
+        !closedStudyPublication(store, lessonId),
+      "study_lesson_not_bound",
+    );
+    check(
+      REPRODUCIBLE_STUDY_V5_GRADERS.has(rawBound.offer.graderRevision),
+      "study_grader_revision_unsupported",
+    );
+    validatePrivateV5Offer(rawBound.offer, profile, store.now());
+    const cached = privateStudyV5Result(store, lessonId);
+    if (cached) {
+      check(
+        cached.kind === STUDY_V5_RESULT_SIGNING_KIND &&
+          cached.body.lessonId === lessonId &&
+          cached.body.communityId === profile.communityId &&
+          cached.body.profileHash === digest(profile),
+        "study_v5_result_changed",
+      );
+      return reply(cached);
+    }
+    const offer = rawBound.offer;
+    const selected = studySourceSelection(
+      offer.source,
+      offer.exercises.map((item) => item.ordinal),
+    );
+    const song = studySong({
+      chainId: offer.source.chainId,
+      postsContract: offer.source.postsContract,
+      communityId: offer.source.communityId,
+      postId: offer.source.postId,
+      lyricRevision: offer.source.revision,
+    });
+    let state = newLesson(
+      song,
+      selected.selected,
+      offer.startedAt,
+      offer.graderRevision,
+    );
+    let finalAssessedAt: number | null = null;
+    const maxSteps =
+      studyPresentationCap(state.items.length) * STUDY_MAX_TAKES + 1;
+    let steps = 0;
+    while (state.status === "active") {
+      steps += 1;
+      check(steps <= maxSteps && state.currentIndex !== null, "study_lesson_incomplete");
+      const expectedLine = state.items[state.currentIndex]!.line;
+      const presentationNumber = state.presentationCount + 1;
+      const takeNumber = state.takeNumber;
+      const slot = `studySpeechSlot:${lessonId}:${presentationNumber}:${takeNumber}`;
+      const attemptId = store.get<string>(slot);
+      check(
+        typeof attemptId === "string" && attemptId.length > 0,
+        "study_lesson_incomplete",
+      );
+      const job = store.get<StudySpeechJob>("studySpeech:" + attemptId);
+      check(
+        job &&
+          job.bindingHash === rawBound.offerHash &&
+          job.channel === "website-study" &&
+          job.parameters.lessonId === lessonId &&
+          job.parameters.attemptId === attemptId &&
+          job.parameters.lineId === expectedLine.lineId &&
+          job.parameters.presentationNumber === presentationNumber &&
+          job.parameters.takeNumber === takeNumber &&
+          job.receipt.state === "assessed" &&
+          job.receipt.transcript !== undefined &&
+          !job.receipt.grade &&
+          typeof job.assessedAt === "number" &&
+          Number.isSafeInteger(job.assessedAt) &&
+          job.assessedAt >= 0,
+        "study_lesson_incomplete",
+      );
+      const grade = gradeStudySpeech(
+        expectedLine,
+        job.receipt.transcript,
+        offer.graderRevision,
+        takeNumber,
+      );
+      check(
+        grade.policyRevision === offer.graderRevision,
+        "study_grader_revision_unsupported",
+      );
+      finalAssessedAt = job.assessedAt;
+      const completedAtMs = Math.max(offer.startedAt, job.assessedAt * 1000);
+      const syntheticAttempt: StudyAttempt = {
+        schema: STUDY_SCHEMA,
+        kind: "say-it-back",
+        attemptId,
+        line: expectedLine,
+        policy: offer.graderRevision,
+        startedAt: offer.startedAt,
+        completedAt: completedAtMs,
+        state: "assessed",
+        grade,
+        failure: null,
+        lesson: { lessonId, presentationNumber, takeNumber },
+        recordingDurationMs: job.parameters.durationMs,
+        qualification: "not_evaluated",
+      };
+      state = consumeLessonGrade(
+        { ...state, currentAttemptId: attemptId },
+        syntheticAttempt,
+        completedAtMs,
+      );
+    }
+    check(
+      state.status === "completed" && finalAssessedAt !== null,
+      "study_lesson_incomplete",
+    );
+    const outcomes: StudyOutcome[] = offer.exercises.map((exercise, index) => {
+      const firstPass = state.items[index]!.firstPassOutcome;
+      check(
+        firstPass === "correct" || firstPass === "incorrect",
+        "study_lesson_incomplete",
+      );
+      return { sourceOrdinal: exercise.ordinal, status: firstPass };
+    });
+    const packedOutcomes = packStudyOutcomes(outcomes).toLowerCase() as Hex;
+    const exercisesHash = studyExercisesHash(
+      outcomes.map((item) => item.sourceOrdinal),
+    ).toLowerCase() as Hex;
+    const songKey = songKeyOf({
+      chainId: offer.source.chainId,
+      posts: offer.source.postsContract,
+      communityId: offer.source.communityId,
+      postId: offer.source.postId,
+    }).toLowerCase() as Hex;
+    const body: StudyPrivateV5ResultBody = {
+      schema: STUDY_V5_RESULT_SCHEMA,
+      version: 5,
+      communityId: offer.source.communityId.toLowerCase() as Hex,
+      postId: offer.source.postId.toLowerCase() as Hex,
+      songKey,
+      lessonId,
+      accountId: offer.accountId,
+      learner: offer.learner.toLowerCase() as Address,
+      profileHash: offer.profileHash.toLowerCase() as Hex,
+      graderRevision: offer.graderRevision,
+      exercisesHash,
+      outcomes: packedOutcomes,
+      status: "completed",
+      completedAt: finalAssessedAt,
+    };
+    validateStudyPrivateV5ResultBody(body);
+    check(
+      privateKeyToAccount(env.PRIVATE_KEY).address.toLowerCase() ===
+        env.OPERATOR_ADDRESS.toLowerCase(),
+      "study_operator_signer_mismatch",
+    );
+    current();
+    const signed = await sign(
+      STUDY_V5_RESULT_SIGNING_KIND,
+      body,
+      env.PRIVATE_KEY,
+      signatureChainId(env),
+    );
+    return reply(
+      store.transaction(() => {
+        current();
+        check(
+          !closedStudyPublication(store, lessonId) &&
+            privateStudyV5Binding(store, lessonId)?.offerHash ===
+              rawBound.offerHash,
+          "study_binding_changed",
+        );
+        const existing = privateStudyV5Result(store, lessonId);
+        if (existing) return existing;
+        store.set(resultKey(lessonId), signed);
+        return signed;
       }),
     );
   }

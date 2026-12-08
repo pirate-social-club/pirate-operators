@@ -25,6 +25,7 @@ export interface SpeechAdmissionPolicy {
   telegramTrialUnits: number;
 }
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
+import { web2StudyRewardSourceHash } from "../../services/web2-song-rewards.ts";
 import {
   renderFullNativeConfig,
   type NativeBinding,
@@ -681,6 +682,26 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         text: rewards.simulatedVeryVerifierUrl,
       },
     );
+    if (studySelected && learning && studyProfileHash) {
+      const studyRewardSourceHash = web2StudyRewardSourceHash({
+        communityId,
+        profileHash: studyProfileHash,
+        operatorAddress: learning.karaokeOperator.address,
+        signatureChainId: learning.karaokeOperator.signatureChainId,
+      });
+      insist(
+        (!karaokeSelected ||
+          studyRewardSourceHash !== validatedRewards.resultSourceHash) &&
+          (!dance ||
+            studyRewardSourceHash !== dance.source.sourceHash.toLowerCase()),
+        "web2_reward_result_source_overlap",
+        409,
+      );
+      applicationBindings.push({
+        name: "WEB2_REWARDS_STUDY_SOURCE_HASH",
+        text: studyRewardSourceHash,
+      });
+    }
   }
 
   const rawProfile = {
