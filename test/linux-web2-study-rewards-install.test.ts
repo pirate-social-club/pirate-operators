@@ -423,10 +423,12 @@ async function callHttpsListener(
         method: init.method ?? "GET",
         headers,
         ca,
+        agent: false,
         servername: url.hostname,
       },
       (res) => {
         const chunks: Buffer[] = [];
+        res.on("error", reject);
         res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
         res.on("end", () => {
           const responseHeaders = new Headers();
