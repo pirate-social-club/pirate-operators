@@ -13,7 +13,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { keccak256, stringToHex, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import { keccak256, stringToHex, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import { mnemonicToAccount } from "viem/accounts";
 import {
   applyParentAndZoneObservation,
   computeDnskeyTag,
@@ -44,8 +45,9 @@ import {
 import { sharedRegistryV4Abi, sharedRegistryV4Build, v4RegistryArtifact } from "../packages/community-names/v4-source.ts";
 import {
   parseClaimServerConfig,
-  signClaimAuthToken,
+  signEd25519ClaimAuthToken,
   startPirateNameClaimServer,
+  type ClaimAuthConfig,
   type PirateClaimServerConfig,
 } from "../services/pirate-name-claim-server.ts";
 import {
@@ -264,11 +266,27 @@ test("Synced V4 491fc951/9c6a951c pin supports 5-arg setNamespaceOperator(..., r
   }
 });
 
-test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstraps SQLite D1 durably, enforces auth, and shuts down cleanly", { timeout: 60_000 }, async () => {
+test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /suggest, atomic one-claim-per-subject/recipient, SQLite durability, and graceful shutdown", { timeout: 60_000 }, async () => {
   const stack = await startLocalV4Stack();
   const tmpDir = makeTempDir("pirate-claim-server-test-");
   const sqlitePath = join(tmpDir, "claims-v4.sqlite");
-  const authSecret = "test-claim-server-hmac-secret-0123456789abcdef";
+  const issuerA = generateKeyPairSync("ed25519");
+  const issuerAPubPem = issuerA.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const issuerAPrivPem = issuerA.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const issuerB = generateKeyPairSync("ed25519");
+  const issuerBPubPem = issuerB.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const issuerBPrivPem = issuerB.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const rogueIssuer = generateKeyPairSync("ed25519");
+  const roguePrivPem = rogueIssuer.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const nonEdKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const nonEdPubPem = nonEdKey.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const audience = "pirate-name-claim-service:pirate";
+  const otherCommunityId = keccak256(stringToHex("other-community-scope"));
+  const testMnemonic = "test test test test test test test test test test test junk";
+  const addrC = mnemonicToAccount(testMnemonic, { addressIndex: 11 }).address;
+  const addrD = mnemonicToAccount(testMnemonic, { addressIndex: 12 }).address;
+  const addrE = mnemonicToAccount(testMnemonic, { addressIndex: 13 }).address;
+  const addrF = mnemonicToAccount(testMnemonic, { addressIndex: 14 }).address;
   try {
     const pirate = await stack.admitTld({
       tld: "pirate",
@@ -284,6 +302,26 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       async verifyScope() {
         return { evidenceHash: pirate.scopeAuth.evidenceHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
       },
+    };
+
+    const authConfig: ClaimAuthConfig = {
+      audience,
+      maxTokenLifetimeSeconds: 300,
+      clockSkewSeconds: 30,
+      issuers: [
+        {
+          issuer: "community-alpha",
+          communityId: pirate.scopeAuth.communityId,
+          publicKeyPem: issuerAPubPem,
+          keyId: "k1",
+        },
+        {
+          issuer: "community-beta",
+          communityId: otherCommunityId,
+          publicKeyPem: issuerBPubPem,
+          keyId: "k1",
+        },
+      ],
     };
 
     const baseConfig: PirateClaimServerConfig = {
@@ -304,18 +342,38 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
         budgetBucket: keccak256(stringToHex("server-test-budget")),
         budgetLimitWei: 10_000_000_000_000_000n,
       },
-      authSecret,
+      auth: authConfig,
       suggestMaxAttempts: 6,
     };
 
-    // Config validation rejects mismatched source hash, weak secret, invalid port, and invalid gas bounds.
+    // Config validation rejects mismatched source hash, bad auth config, non-Ed25519 key, invalid port, and invalid gas bounds.
     assert.throws(
       () => parseClaimServerConfig({ ...baseConfig, expectedSourceSha256: "f".repeat(64) }),
       /expectedSourceSha256/,
     );
     assert.throws(
-      () => parseClaimServerConfig({ ...baseConfig, authSecret: "too-short" }),
-      /authSecret/,
+      () => parseClaimServerConfig({ ...baseConfig, auth: { ...authConfig, maxTokenLifetimeSeconds: 3600 } }),
+      /maxTokenLifetimeSeconds/,
+    );
+    assert.throws(
+      () => parseClaimServerConfig({ ...baseConfig, auth: { ...authConfig, issuers: [] } }),
+      /issuers/,
+    );
+    assert.throws(
+      () =>
+        parseClaimServerConfig({
+          ...baseConfig,
+          auth: { ...authConfig, issuers: [{ ...authConfig.issuers[0]!, publicKeyPem: "not-a-pem" }] },
+        }),
+      /publicKeyPem/,
+    );
+    assert.throws(
+      () =>
+        parseClaimServerConfig({
+          ...baseConfig,
+          auth: { ...authConfig, issuers: [{ ...authConfig.issuers[0]!, publicKeyPem: nonEdPubPem }] },
+        }),
+      /Ed25519 public key/,
     );
     assert.throws(
       () => parseClaimServerConfig({ ...baseConfig, port: 70_000 }),
@@ -325,6 +383,35 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       () => parseClaimServerConfig({ ...baseConfig, gas: { ...baseConfig.gas, maxPriorityFeePerGas: 3_000_000_000n } }),
       /maxPriorityFeePerGas/,
     );
+
+    const mintToken = (opts: {
+      subjectId: string;
+      recipient: Address;
+      issuer?: string;
+      aud?: string;
+      communityId?: Hex;
+      lifetimeSec?: number;
+      iatOffsetSec?: number;
+      keyPem?: string;
+      keyId?: string;
+    }) => {
+      const now = Math.floor(Date.now() / 1000);
+      const iat = now + (opts.iatOffsetSec ?? 0);
+      const exp = iat + (opts.lifetimeSec ?? 120);
+      return signEd25519ClaimAuthToken(
+        opts.keyPem ?? issuerAPrivPem,
+        {
+          iss: opts.issuer ?? "community-alpha",
+          aud: opts.aud ?? audience,
+          communityId: opts.communityId ?? pirate.scopeAuth.communityId,
+          subjectId: opts.subjectId,
+          recipient: opts.recipient,
+          iat,
+          exp,
+        },
+        opts.keyId ?? "k1",
+      );
+    };
 
     const server1 = await startPirateNameClaimServer({
       config: baseConfig,
@@ -337,18 +424,41 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
     });
 
     try {
-      // 1. /healthz reports V4 provenance and never leaks secrets.
+      // 1. /healthz reports V4 provenance and rejects non-GET methods.
       const healthRes = await fetch(`${server1.url}/healthz`);
       assert.equal(healthRes.status, 200);
-      const healthText = await healthRes.text();
-      assert.ok(!healthText.includes(authSecret), "/healthz must never include authSecret");
-      const health = JSON.parse(healthText) as Record<string, unknown>;
+      const health = (await healthRes.json()) as Record<string, unknown>;
       assert.equal(health.ok, true);
       assert.equal(health.sourceCommit, PINNED_V4_FINGERPRINTS.commit);
       assert.equal(health.abiSha256, PINNED_V4_FINGERPRINTS.abiSha256);
+      assert.equal((await fetch(`${server1.url}/healthz`, { method: "POST" })).status, 405);
 
-      // 2. GET /api/pirate-names/suggest returns a canonical 8-63 char available label.
-      const suggestRes = await fetch(`${server1.url}/api/pirate-names/suggest`);
+      const tokenA = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address });
+
+      // 2. GET /api/pirate-names/suggest requires valid Ed25519 bearer auth (prevents anonymous RPC amplification).
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`)).status, 401);
+      // Reject wrong audience, cross-community issuer, over-lifetime (>300s), expired, and rogue-key tokens!
+      const wrongAud = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, aud: "wrong-aud" });
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${wrongAud}` } })).status, 401);
+      const crossCommunity = await mintToken({
+        subjectId: "member-a",
+        recipient: stack.accounts.memberA.address,
+        issuer: "community-beta",
+        communityId: pirate.scopeAuth.communityId,
+        keyPem: issuerBPrivPem,
+      });
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${crossCommunity}` } })).status, 401);
+      const overLifetime = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, lifetimeSec: 600 });
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${overLifetime}` } })).status, 401);
+      const expiredTok = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, iatOffsetSec: -200, lifetimeSec: 60 });
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${expiredTok}` } })).status, 401);
+      const rogueTok = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, keyPem: roguePrivPem });
+      assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${rogueTok}` } })).status, 401);
+
+      // Valid Ed25519 token gets a canonical 8-63 char available suggestion.
+      const suggestRes = await fetch(`${server1.url}/api/pirate-names/suggest`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
       assert.equal(suggestRes.status, 200);
       const suggestion = (await suggestRes.json()) as PirateClaimSuggestionView;
       assert.equal(suggestion.schema, "pirate.v4-name-suggestion/1");
@@ -359,10 +469,12 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       assert.equal(suggestion.quote.initialPriceAtomic, "0");
 
       // Non-GET on /suggest is refused.
-      const badMethodSuggest = await fetch(`${server1.url}/api/pirate-names/suggest`, { method: "POST" });
-      assert.equal(badMethodSuggest.status, 405);
+      assert.equal(
+        (await fetch(`${server1.url}/api/pirate-names/suggest`, { method: "POST", headers: { authorization: `Bearer ${tokenA}` } })).status,
+        405,
+      );
 
-      // 3. Auth boundary: unauthenticated POST /claims -> 401; tampered bearer on /suggest -> 401.
+      // 3. Unauthenticated POST /claims -> 401; valid token claims handle in SQLite and consumes on-chain.
       const unauthClaim = await fetch(`${server1.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -370,17 +482,6 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       });
       assert.equal(unauthClaim.status, 401);
 
-      const badTokenSuggest = await fetch(`${server1.url}/api/pirate-names/suggest`, {
-        headers: { authorization: "Bearer tampered.signature" },
-      });
-      assert.equal(badTokenSuggest.status, 401);
-
-      // 4. Authenticated claim via HTTP server persists in on-disk SQLite and consumes on-chain.
-      const tokenA = signClaimAuthToken(authSecret, {
-        subjectId: "member-a",
-        recipient: stack.accounts.memberA.address,
-        exp: Math.floor(Date.now() / 1000) + 600,
-      });
       const claimRes = await fetch(`${server1.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenA}` },
@@ -392,6 +493,64 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       assert.equal(claimed.label, suggestion.label);
       assert.ok(claimed.receipt);
 
+      // 4. One handle per person (Blocker 2):
+      //    (a) Same subjectId with a new idempotencyKey and DIFFERENT recipient MUST fail 409 already_claimed!
+      const tokenASecondAddr = await mintToken({ subjectId: "member-a", recipient: addrC });
+      const secondForSameSubject = await fetch(`${server1.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenASecondAddr}` },
+        body: JSON.stringify({ idempotencyKey: "server-claim-second-1", label: "secondhandle1" }),
+      });
+      assert.equal(secondForSameSubject.status, 409);
+      assert.equal(((await secondForSameSubject.json()) as Record<string, unknown>).error, "already_claimed");
+
+      //    (b) Different subjectId with the SAME recipient MUST ALSO fail 409 already_claimed!
+      const tokenOtherSubjSameRecip = await mintToken({ subjectId: "member-impostor", recipient: stack.accounts.memberA.address });
+      const secondForSameRecip = await fetch(`${server1.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenOtherSubjSameRecip}` },
+        body: JSON.stringify({ idempotencyKey: "server-claim-second-2", label: "secondhandle2" }),
+      });
+      assert.equal(secondForSameRecip.status, 409);
+      assert.equal(((await secondForSameRecip.json()) as Record<string, unknown>).error, "already_claimed");
+
+      //    (c) Concurrent race: two simultaneous POSTs with DIFFERENT idempotencyKeys and labels for the SAME subject
+      //        must atomically admit strictly ONE claim and reject the loser with 409 already_claimed (zero leaked slot/budget)!
+      const tokenRaceSubj = await mintToken({ subjectId: "member-race-subj", recipient: addrC });
+      const [raceS1, raceS2] = await Promise.all([
+        fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRaceSubj}` },
+          body: JSON.stringify({ idempotencyKey: "race-subj-key-0001", label: "racesubj01" }),
+        }),
+        fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRaceSubj}` },
+          body: JSON.stringify({ idempotencyKey: "race-subj-key-0002", label: "racesubj02" }),
+        }),
+      ]);
+      const raceSubjStatuses = [raceS1.status, raceS2.status].sort((a, b) => a - b);
+      assert.deepEqual(raceSubjStatuses, [200, 409], "exactly one concurrent claim per subject may succeed");
+
+      //    (d) Concurrent race: two simultaneous POSTs with DIFFERENT subjects for the SAME recipient
+      //        must atomically admit strictly ONE claim and reject the loser with 409 already_claimed!
+      const tokenRaceRecip1 = await mintToken({ subjectId: "member-race-r1", recipient: addrD });
+      const tokenRaceRecip2 = await mintToken({ subjectId: "member-race-r2", recipient: addrD });
+      const [raceR1, raceR2] = await Promise.all([
+        fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRaceRecip1}` },
+          body: JSON.stringify({ idempotencyKey: "race-recip-key-0001", label: "racerecip01" }),
+        }),
+        fetch(`${server1.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRaceRecip2}` },
+          body: JSON.stringify({ idempotencyKey: "race-recip-key-0002", label: "racerecip02" }),
+        }),
+      ]);
+      const raceRecipStatuses = [raceR1.status, raceR2.status].sort((a, b) => a - b);
+      assert.deepEqual(raceRecipStatuses, [200, 409], "exactly one concurrent claim per recipient may succeed");
+
       // 5. Graceful shutdown closes HTTP server and SQLite cleanly.
       await server1.close();
       await assert.rejects(() => fetch(`${server1.url}/healthz`), "closed server must refuse new connections");
@@ -400,11 +559,18 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
       //    Must skip invalid, reserved (`partner01`), premium (`flagship`), and already-claimed `suggestion.label`,
       //    then pick `quiet-harbor-4821`!
       const candidates = ["short77", "partner01", "flagship", suggestion.label, "quiet-harbor-4821"];
+      let failNextGrant = false;
       const server2 = await startPirateNameClaimServer({
         config: baseConfig,
         proofs,
         sourceOptions: stack.sourceOptions,
-        signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
+        signGrant: async (typedData) => {
+          if (failNextGrant) {
+            failNextGrant = false;
+            throw new Error("simulated transient grant outage");
+          }
+          return stack.accounts.grantSigner.signTypedData(typedData as never);
+        },
         submitterAddress: stack.accounts.submitter.address,
         signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
         afterBroadcast: async () => { await stack.settle(); },
@@ -422,11 +588,76 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
         assert.equal(replayed.requestId, claimed.requestId);
         assert.equal(replayed.transactionHash, claimed.transactionHash);
 
-        const filteredSuggestRes = await fetch(`${server2.url}/api/pirate-names/suggest`);
+        const filteredSuggestRes = await fetch(`${server2.url}/api/pirate-names/suggest`, {
+          headers: { authorization: `Bearer ${tokenA}` },
+        });
         assert.equal(filteredSuggestRes.status, 200);
         const filtered = (await filteredSuggestRes.json()) as PirateClaimSuggestionView;
         assert.equal(filtered.label, "quiet-harbor-4821");
         assert.equal(filtered.quote.eligible, true);
+
+        // Expired-unconsumed recovery: if an account's first attempt fails and expires past deadline,
+        // the SAME subject + recipient can reclaim once, and then is permanently capped at one settled handle!
+        failNextGrant = true;
+        const tokenRecover = await mintToken({ subjectId: "member-recover", recipient: addrE });
+        const failedFirst = await fetch(`${server2.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecover}` },
+          body: JSON.stringify({ idempotencyKey: "recover-first-00001", label: "recoverone1" }),
+        });
+        assert.equal(failedFirst.status, 503);
+        // While pending within deadline, a different idempotencyKey for the same subject is blocked (409 already_claimed).
+        const blockedWhilePending = await fetch(`${server2.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecover}` },
+          body: JSON.stringify({ idempotencyKey: "recover-second-0001", label: "recovertwo2" }),
+        });
+        assert.equal(blockedWhilePending.status, 409);
+        assert.equal(((await blockedWhilePending.json()) as Record<string, unknown>).error, "already_claimed");
+
+        // Advance chain past 900s deadline -> confirmed expired-unconsumed -> same subject & recipient can now claim!
+        await stack.testClient.increaseTime({ seconds: 1000 });
+        await stack.settle();
+        const recovered = await fetch(`${server2.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecover}` },
+          body: JSON.stringify({ idempotencyKey: "recover-second-0001", label: "recovertwo2" }),
+        });
+        assert.equal(recovered.status, 200);
+        assert.equal(((await recovered.json()) as PirateClaimView).state, "consumed");
+
+        // Once settled, a third attempt by that subject fails 409 already_claimed.
+        const tokenRecoverOtherAddr = await mintToken({ subjectId: "member-recover", recipient: addrF });
+        const blockedAfterSettle = await fetch(`${server2.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecoverOtherAddr}` },
+          body: JSON.stringify({ idempotencyKey: "recover-third-00001", label: "recoverthree" }),
+        });
+        assert.equal(blockedAfterSettle.status, 409);
+        assert.equal(((await blockedAfterSettle.json()) as Record<string, unknown>).error, "already_claimed");
+
+        // Verify atomic SQLite custody counts across all claims, concurrent races, and expired-unconsumed recovery:
+        //  - 4 settled handles (member-a, race-subj winner, race-recip winner, member-recover recovered) + 1 expired attempt (recoverone1) = 5 total claim rows
+        //  - 4 subject claim slots, 4 recipient claim slots, 2 append-only account release provenance rows (subject + recipient for recoverone1)
+        const claimCount = await server2.service.config.db.prepare("SELECT count(*) AS n FROM pirate_v4_claims").first<{ n: number }>();
+        const subjectCount = await server2.service.config.db.prepare("SELECT count(*) AS n FROM pirate_v4_subject_claims").first<{ n: number }>();
+        const recipientCount = await server2.service.config.db.prepare("SELECT count(*) AS n FROM pirate_v4_recipient_claims").first<{ n: number }>();
+        const acctReleaseCount = await server2.service.config.db
+          .prepare("SELECT count(*) AS n FROM pirate_v4_account_claim_releases WHERE reason='expired_unconsumed'")
+          .first<{ n: number }>();
+        const budgetRow = await server2.service.config.db
+          .prepare("SELECT reserved_wei, revision FROM pirate_v4_claim_budgets WHERE bucket=?")
+          .bind(baseConfig.gas.budgetBucket)
+          .first<{ reserved_wei: string; revision: number }>();
+        assert.equal(claimCount?.n, 5, "losing concurrent claims must roll back completely from pirate_v4_claims");
+        assert.equal(subjectCount?.n, 4, "exactly one subject allowance row per distinct subject");
+        assert.equal(recipientCount?.n, 4, "exactly one recipient allowance row per distinct recipient");
+        assert.equal(acctReleaseCount?.n, 2, "expired-unconsumed recovery records both subject and recipient release provenance");
+        assert.deepEqual(budgetRow, { reserved_wei: "5000000000000000", revision: 5 }, "rolled-back concurrent losers must leak zero gas budget");
+        await assert.rejects(
+          () => server2.service.config.db.prepare("DELETE FROM pirate_v4_account_claim_releases").run(),
+          /v4_account_claim_release_immutable/,
+        );
       } finally {
         await server2.close();
       }
@@ -442,7 +673,9 @@ test("Claim HTTP server mounts /healthz and /api/pirate-names/suggest, bootstrap
         suggestGenerateCandidate: (attempt) => ["partner01", "flagship", suggestion.label][attempt] ?? "partner01",
       });
       try {
-        const exhaustedRes = await fetch(`${server3.url}/api/pirate-names/suggest`);
+        const exhaustedRes = await fetch(`${server3.url}/api/pirate-names/suggest`, {
+          headers: { authorization: `Bearer ${tokenA}` },
+        });
         assert.equal(exhaustedRes.status, 503);
         const exhaustedBody = (await exhaustedRes.json()) as Record<string, unknown>;
         assert.equal(exhaustedBody.error, "suggestion_unavailable");

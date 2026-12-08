@@ -11,7 +11,8 @@ import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { test } from "node:test";
 import type { D1Database } from "@cloudflare/workers-types";
-import { keccak256, stringToHex, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import { keccak256, stringToHex, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import { mnemonicToAccount } from "viem/accounts";
 import {
   applyParentAndZoneObservation,
   buildRrsigSignedData,
@@ -222,8 +223,21 @@ test("Claim service resumes after temporary signer outage across restart and all
         afterBroadcast: async () => { await stack.settle(); },
       });
 
-    const callApi = async (svc: PirateNameClaimService, path: string, method: "GET" | "POST", member: "a" | "b", body?: unknown) => {
-      const recipient = member === "a" ? stack.accounts.memberA.address : stack.accounts.memberB.address;
+    const testMnemonic = "test test test test test test test test test test test junk";
+    const memberRecipients: Record<string, Address> = {
+      a: stack.accounts.memberA.address,
+      b: stack.accounts.memberB.address,
+      c: mnemonicToAccount(testMnemonic, { addressIndex: 11 }).address,
+      d: mnemonicToAccount(testMnemonic, { addressIndex: 12 }).address,
+      e: mnemonicToAccount(testMnemonic, { addressIndex: 13 }).address,
+      f: mnemonicToAccount(testMnemonic, { addressIndex: 14 }).address,
+      g: mnemonicToAccount(testMnemonic, { addressIndex: 15 }).address,
+      h: mnemonicToAccount(testMnemonic, { addressIndex: 16 }).address,
+      i: mnemonicToAccount(testMnemonic, { addressIndex: 17 }).address,
+      j: mnemonicToAccount(testMnemonic, { addressIndex: 18 }).address,
+    };
+    const callApi = async (svc: PirateNameClaimService, path: string, method: "GET" | "POST", member: string, body?: unknown) => {
+      const recipient = memberRecipients[member]!;
       const req = new Request(`https://claim.pirate.test${path}`, {
         method,
         headers: { "content-type": "application/json" },
@@ -350,7 +364,7 @@ test("Claim service resumes after temporary signer outage across restart and all
       //     - Once canonically expired-unconsumed, the next claim safely recovers the unused nonce while
       //       preserving the old signed transaction artifact immutably and recording pirate_v4_nonce_releases!
       dropFirstBroadcast = true;
-      const strandedRes = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "a", {
+      const strandedRes = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "c", {
         idempotencyKey: "stranded-nonce-0001",
         label: "member004",
       });
@@ -361,7 +375,7 @@ test("Claim service resumes after temporary signer outage across restart and all
       assert.ok(strandedTx, "stranded signed transaction must be persisted");
 
       // While member004 is still pending before deadline, a different label MUST NOT steal its nonce!
-      const blockedOnPendingNonce = await callApi(svc2, "/api/pirate-names/claims", "POST", "b", {
+      const blockedOnPendingNonce = await callApi(svc2, "/api/pirate-names/claims", "POST", "d", {
         idempotencyKey: "blocked-nonce-00001",
         label: "member005",
       });
@@ -377,7 +391,7 @@ test("Claim service resumes after temporary signer outage across restart and all
       await stack.testClient.increaseTime({ seconds: 1000 });
       await stack.settle();
       failPriorTxLookup = true;
-      const unknownLookup = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "b", {
+      const unknownLookup = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "e", {
         idempotencyKey: "recover-nonce-00001",
         label: "member006",
       });
@@ -394,7 +408,7 @@ test("Claim service resumes after temporary signer outage across restart and all
 
       // Once the RPC returns explicit JSON-RPC null for both lookups, retrying recovers the unused nonce!
       failPriorTxLookup = false;
-      const recoveredClaim = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "b", {
+      const recoveredClaim = await callApi(preBroadcastSvc, "/api/pirate-names/claims", "POST", "e", {
         idempotencyKey: "recover-nonce-00001",
         label: "member006",
       });
@@ -424,7 +438,7 @@ test("Claim service resumes after temporary signer outage across restart and all
       });
       await assert.rejects(() => stack.db.prepare("DELETE FROM pirate_v4_nonce_releases").run(), /v4_nonce_release_immutable/);
       // Following claim advances naturally to nonce + 1!
-      const nextAfterRecover = await callApi(svc2, "/api/pirate-names/claims", "POST", "a", {
+      const nextAfterRecover = await callApi(svc2, "/api/pirate-names/claims", "POST", "f", {
         idempotencyKey: "post-recover-000001",
         label: "member007",
       });
@@ -436,7 +450,7 @@ test("Claim service resumes after temporary signer outage across restart and all
 
     // 4. Pre-send signed tx validation refuses wrong signer BEFORE persisting transaction artifact!
     const badSvc = makeService({ badTxSigner: true });
-    const badTxRes = await callApi(badSvc, "/api/pirate-names/claims", "POST", "b", { idempotencyKey: "badtx-member2-0001", label: "member002" });
+    const badTxRes = await callApi(badSvc, "/api/pirate-names/claims", "POST", "g", { idempotencyKey: "badtx-member2-0001", label: "member002" });
     assert.equal(badTxRes.status, 503);
     assert.equal(badTxRes.json.error, "tx_validation_failed");
     const badRow = await stack.db.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='member002'").first<{ request_id: Hex }>();
@@ -448,7 +462,7 @@ test("Claim service resumes after temporary signer outage across restart and all
     assert.equal(badTxArtifact, null, "invalid signed transaction must not be persisted");
 
     // 5. While member002 is still pending within deadline, a different idempotency key is refused (409/name_taken).
-    const blockedFresh = await callApi(svc2, "/api/pirate-names/claims", "POST", "a", { idempotencyKey: "other-member2-0001", label: "member002" });
+    const blockedFresh = await callApi(svc2, "/api/pirate-names/claims", "POST", "h", { idempotencyKey: "other-member2-0001", label: "member002" });
     assert.equal(blockedFresh.status, 409);
     assert.equal(blockedFresh.json.error, "name_taken");
 
@@ -456,7 +470,7 @@ test("Claim service resumes after temporary signer outage across restart and all
     //    while preserving the old claim row immutably and recording pirate_v4_slot_releases!
     await stack.testClient.increaseTime({ seconds: 1000 });
     await stack.settle();
-    const afterExpiry = await callApi(svc2, "/api/pirate-names/claims", "POST", "a", { idempotencyKey: "fresh-member2-0002", label: "member002" });
+    const afterExpiry = await callApi(svc2, "/api/pirate-names/claims", "POST", "h", { idempotencyKey: "fresh-member2-0002", label: "member002" });
     assert.equal(afterExpiry.status, 200);
     const freshTwo = afterExpiry.json as unknown as PirateClaimView;
     assert.equal(freshTwo.state, "consumed");
@@ -481,7 +495,7 @@ test("Claim service resumes after temporary signer outage across restart and all
       1n,
     ]);
     await stack.settle();
-    const gen2Res = await callApi(svc2, "/api/pirate-names/claims", "POST", "b", { idempotencyKey: "gen2-member1-00001", label: "member001" });
+    const gen2Res = await callApi(svc2, "/api/pirate-names/claims", "POST", "i", { idempotencyKey: "gen2-member1-00001", label: "member001" });
     assert.equal(gen2Res.status, 200);
     const gen2 = gen2Res.json as unknown as PirateClaimView;
     assert.equal(gen2.state, "consumed");
@@ -617,9 +631,13 @@ test("Atomic gas-budget CAS rolls back contending claim when budget UPDATE match
       signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
       afterBroadcast: async () => { await stack.settle(); },
     });
+    const testMnemonic2 = "test test test test test test test test test test test junk";
+    const concurAddr = mnemonicToAccount(testMnemonic2, { addressIndex: 11 }).address;
+    const stagAddr = mnemonicToAccount(testMnemonic2, { addressIndex: 12 }).address;
+    const slowAddr = mnemonicToAccount(testMnemonic2, { addressIndex: 13 }).address;
     const [sameA, sameB] = await Promise.all([
-      sameKeySvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "same-key-concurrent-1", label: "concur01" }),
-      sameKeySvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "same-key-concurrent-1", label: "concur01" }),
+      sameKeySvc.claimFreeName({ subjectId: "member-c", recipient: concurAddr }, { idempotencyKey: "same-key-concurrent-1", label: "concur01" }),
+      sameKeySvc.claimFreeName({ subjectId: "member-c", recipient: concurAddr }, { idempotencyKey: "same-key-concurrent-1", label: "concur01" }),
     ]);
     assert.equal(sameA.requestId, sameB.requestId, "concurrent same-key callers must converge on one winning requestId");
     assert.equal(sameA.transactionHash, sameB.transactionHash, "concurrent same-key callers must converge on one transactionHash");
@@ -691,8 +709,8 @@ test("Atomic gas-budget CAS rolls back contending claim when budget UPDATE match
       },
     });
     const [stagA, stagB] = await Promise.all([
-      staggeredSvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
-      staggeredSvc.claimFreeName({ subjectId: "member-a", recipient: stack.accounts.memberA.address }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
+      staggeredSvc.claimFreeName({ subjectId: "member-d", recipient: stagAddr }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
+      staggeredSvc.claimFreeName({ subjectId: "member-d", recipient: stagAddr }, { idempotencyKey: "staggered-key-00001", label: "staggr01" }),
     ]);
     assert.equal(stagA.requestId, stagB.requestId);
     assert.equal(stagA.state, "consumed");
@@ -742,7 +760,7 @@ test("Atomic gas-budget CAS rolls back contending claim when budget UPDATE match
         },
       });
       const lateView = await slowSignerSvc.claimFreeName(
-        { subjectId: "member-b", recipient: stack.accounts.memberB.address },
+        { subjectId: "member-e", recipient: slowAddr },
         { idempotencyKey: "slow-signer-bound-1", label: "slowtx01" },
       );
       assert.equal(lateBroadcastAttempted, false, "driver must not broadcast after submitBy closes during slow signing");

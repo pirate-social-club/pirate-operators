@@ -2,8 +2,7 @@
 // Mounts `pirateNameClaimApi` (/api/pirate-names/{quote,suggest,claims,...}) + GET /healthz,
 // provides an atomic SQLite/D1 storage adapter with schema bootstrap for
 // `schema/pirate-name-claims-v4.sql`, explicit typed configuration validation,
-// HMAC bearer authentication, and graceful shutdown.
-import { createHmac, timingSafeEqual } from "node:crypto";
+// asymmetric Ed25519 per-community bearer authentication, and graceful shutdown.
 import { mkdirSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, resolve } from "node:path";
@@ -38,12 +37,29 @@ import {
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
 import {
+  ClaimAuthError,
+  createEd25519TokenVerifier,
+  parseEd25519PublicKeyDer,
+  signEd25519ClaimAuthToken,
+  type ClaimAuthConfig,
+  type ClaimAuthTokenPayload,
+  type ClaimTokenIssuerConfig,
+} from "./pirate-name-claim-auth.ts";
+import {
   pirateNameClaimApi,
   PirateClaimServiceError,
   PirateNameClaimService,
   type PirateClaimGasConfig,
   type PirateClaimSubject,
+  type SuggestRateLimitConfig,
 } from "./pirate-name-claim-service.ts";
+
+export {
+  signEd25519ClaimAuthToken,
+  type ClaimAuthConfig,
+  type ClaimAuthTokenPayload,
+  type ClaimTokenIssuerConfig,
+};
 
 const MAX_REQUEST_BODY_BYTES = 16_384;
 const CLAIMS_SCHEMA_URL = new URL("../schema/pirate-name-claims-v4.sql", import.meta.url);
@@ -182,69 +198,21 @@ export function openClaimsSqliteD1(sqlitePath: string): {
   };
 }
 
-export interface ClaimAuthTokenPayload {
-  subjectId: string;
-  recipient: Address;
-  exp: number;
-}
-
-export function signClaimAuthToken(secret: string, payload: ClaimAuthTokenPayload): string {
-  if (typeof secret !== "string" || secret.length < 32) {
-    throw new Error("invalid_config: authSecret must be at least 32 characters");
-  }
-  const body = Buffer.from(JSON.stringify({
-    subjectId: payload.subjectId,
-    recipient: getAddress(payload.recipient),
-    exp: payload.exp,
-  })).toString("base64url");
-  const sig = createHmac("sha256", secret).update(body).digest("base64url");
-  return `${body}.${sig}`;
-}
-
-export function createHmacBearerAuthenticator(
-  secret: string,
+export function createEd25519BearerAuthenticator(
+  auth: ClaimAuthConfig,
+  expectedCommunityId: Hex,
   nowSec: () => number = () => Math.floor(Date.now() / 1000),
 ): (request: Request) => Promise<PirateClaimSubject | null> {
-  if (typeof secret !== "string" || secret.length < 32) {
-    throw new Error("invalid_config: authSecret must be at least 32 characters");
-  }
+  const verify = createEd25519TokenVerifier(auth, expectedCommunityId, nowSec);
   return async (request: Request): Promise<PirateClaimSubject | null> => {
-    const header = request.headers.get("authorization");
-    if (header === null || header.trim() === "") return null;
-    const match = /^Bearer\s+([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(header.trim());
-    if (!match) {
-      throw new PirateClaimServiceError("unauthorized", 401, "malformed bearer token");
-    }
-    const [, body, providedSig] = match;
-    const expectedSig = createHmac("sha256", secret).update(body!).digest("base64url");
-    const a = Buffer.from(providedSig!, "utf8");
-    const b = Buffer.from(expectedSig, "utf8");
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
-      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token signature");
-    }
-    let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(Buffer.from(body!, "base64url").toString("utf8")) as Record<string, unknown>;
-    } catch {
-      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token payload");
+      return await verify(request.headers.get("authorization"));
+    } catch (error) {
+      if (error instanceof ClaimAuthError) {
+        throw new PirateClaimServiceError("unauthorized", 401, error.message);
+      }
+      throw error;
     }
-    if (
-      typeof parsed.subjectId !== "string" ||
-      parsed.subjectId.length < 1 ||
-      parsed.subjectId.length > 128 ||
-      typeof parsed.exp !== "number" ||
-      !Number.isSafeInteger(parsed.exp) ||
-      parsed.exp <= nowSec()
-    ) {
-      throw new PirateClaimServiceError("unauthorized", 401, "expired or invalid bearer token");
-    }
-    let recipient: Address;
-    try {
-      recipient = requireNonzeroAddress(parsed.recipient, "unauthorized");
-    } catch {
-      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token recipient");
-    }
-    return { subjectId: parsed.subjectId, recipient };
   };
 }
 
@@ -271,9 +239,10 @@ export interface PirateClaimServerConfig {
   gas: PirateClaimGasConfig;
   grantSignerPrivateKey?: Hex;
   submitterPrivateKey?: Hex;
-  authSecret?: string;
+  auth?: ClaimAuthConfig;
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
+  suggestRateLimit?: SuggestRateLimitConfig;
 }
 
 function assertObject(value: unknown, label: string): Record<string, unknown> {
@@ -409,9 +378,43 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     }
   }
 
-  const authSecret = obj.authSecret === undefined ? undefined : String(obj.authSecret);
-  if (authSecret !== undefined && authSecret.length < 32) {
-    throw new Error("invalid_config: authSecret must be at least 32 characters");
+  let auth: ClaimAuthConfig | undefined;
+  if (obj.auth !== undefined) {
+    const rawAuthCfg = assertObject(obj.auth, "auth");
+    const audience = typeof rawAuthCfg.audience === "string" ? rawAuthCfg.audience.trim() : "";
+    if (!audience) {
+      throw new Error("invalid_config: auth.audience must be non-empty");
+    }
+    const maxTokenLifetimeSeconds = Number(rawAuthCfg.maxTokenLifetimeSeconds ?? 300);
+    if (!Number.isSafeInteger(maxTokenLifetimeSeconds) || maxTokenLifetimeSeconds < 1 || maxTokenLifetimeSeconds > 600) {
+      throw new Error("invalid_config: auth.maxTokenLifetimeSeconds must be between 1 and 600");
+    }
+    const clockSkewSeconds = Number(rawAuthCfg.clockSkewSeconds ?? 30);
+    if (!Number.isSafeInteger(clockSkewSeconds) || clockSkewSeconds < 0 || clockSkewSeconds > 60) {
+      throw new Error("invalid_config: auth.clockSkewSeconds must be between 0 and 60");
+    }
+    if (!Array.isArray(rawAuthCfg.issuers) || rawAuthCfg.issuers.length === 0) {
+      throw new Error("invalid_config: auth.issuers must contain at least one Ed25519 issuer");
+    }
+    const seenIssuers = new Set<string>();
+    const issuers: ClaimTokenIssuerConfig[] = rawAuthCfg.issuers.map((item, idx) => {
+      const entry = assertObject(item, `auth.issuers[${idx}]`);
+      const issuer = typeof entry.issuer === "string" ? entry.issuer.trim() : "";
+      const keyId = entry.keyId === undefined ? "default" : String(entry.keyId).trim();
+      if (!issuer || issuer.includes(":") || !keyId) {
+        throw new Error(`invalid_config: auth.issuers[${idx}] requires non-empty issuer (without ':') and keyId`);
+      }
+      requireNonzeroBytes32(entry.communityId, "invalid_config");
+      const publicKeyPem = typeof entry.publicKeyPem === "string" ? entry.publicKeyPem : "";
+      parseEd25519PublicKeyDer(publicKeyPem, `auth.issuers[${idx}].publicKeyPem`);
+      const dedupKey = `${issuer}\0${keyId}`;
+      if (seenIssuers.has(dedupKey)) {
+        throw new Error(`invalid_config: duplicate issuer/keyId (${issuer}/${keyId})`);
+      }
+      seenIssuers.add(dedupKey);
+      return { issuer, communityId: entry.communityId, publicKeyPem, keyId };
+    });
+    auth = { audience, maxTokenLifetimeSeconds, clockSkewSeconds, issuers };
   }
 
   let hsd: HsdProofConfig | undefined;
@@ -442,6 +445,24 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     throw new Error("invalid_config: suggestMaxAttempts must be between 1 and 20");
   }
 
+  let suggestRateLimit: SuggestRateLimitConfig | undefined;
+  if (obj.suggestRateLimit !== undefined) {
+    const rawRl = assertObject(obj.suggestRateLimit, "suggestRateLimit");
+    const windowMs = Number(rawRl.windowMs);
+    const maxRequests = Number(rawRl.maxRequests);
+    if (
+      !Number.isSafeInteger(windowMs) ||
+      windowMs < 1_000 ||
+      windowMs > 3_600_000 ||
+      !Number.isSafeInteger(maxRequests) ||
+      maxRequests < 1 ||
+      maxRequests > 1_000
+    ) {
+      throw new Error("invalid_config: suggestRateLimit requires windowMs (1000..3600000) and maxRequests (1..1000)");
+    }
+    suggestRateLimit = { windowMs, maxRequests };
+  }
+
   return {
     host,
     port,
@@ -462,9 +483,10 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     },
     ...(grantSignerPrivateKey ? { grantSignerPrivateKey } : {}),
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
-    ...(authSecret !== undefined ? { authSecret } : {}),
+    ...(auth ? { auth } : {}),
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
+    ...(suggestRateLimit ? { suggestRateLimit } : {}),
   };
 }
 
@@ -578,9 +600,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       throw new Error("invalid_config: either hsd config or injected proofs port is required");
     }
     const authenticate =
-      options.authenticate ?? (config.authSecret ? createHmacBearerAuthenticator(config.authSecret) : undefined);
+      options.authenticate ??
+      (config.auth
+        ? createEd25519BearerAuthenticator(config.auth, config.authorization.communityId)
+        : undefined);
     if (!authenticate) {
-      throw new Error("invalid_config: either authSecret or injected authenticate port is required");
+      throw new Error("invalid_config: either auth (Ed25519 issuer config) or injected authenticate port is required");
     }
 
     const grantAccount = config.grantSignerPrivateKey ? privateKeyToAccount(config.grantSignerPrivateKey) : undefined;
@@ -623,6 +648,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       ...(options.nowMs ? { nowMs: options.nowMs } : {}),
       suggest: {
         maxAttempts: config.suggestMaxAttempts,
+        ...(config.suggestRateLimit ? { rateLimit: config.suggestRateLimit } : {}),
         ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
       },
     });
@@ -786,7 +812,6 @@ async function runCli(): Promise<void> {
   const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
   const merged: Record<string, unknown> = {
     ...raw,
-    ...(process.env.PIRATE_CLAIM_AUTH_SECRET ? { authSecret: process.env.PIRATE_CLAIM_AUTH_SECRET } : {}),
     ...(process.env.PIRATE_CLAIM_GRANT_SIGNER_KEY ? { grantSignerPrivateKey: process.env.PIRATE_CLAIM_GRANT_SIGNER_KEY } : {}),
     ...(process.env.PIRATE_CLAIM_SUBMITTER_KEY ? { submitterPrivateKey: process.env.PIRATE_CLAIM_SUBMITTER_KEY } : {}),
   };

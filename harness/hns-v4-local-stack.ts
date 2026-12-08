@@ -224,6 +224,7 @@ export async function startLocalV4Stack() {
       tld: string;
       authTag: string;
       scopeTag: string;
+      communityId?: Hex;
       operatorIndex?: number;
       payeeAddress?: Address;
       pirateFeeBps?: number;
@@ -268,7 +269,7 @@ export async function startLocalV4Stack() {
       }
       const scopeAuth: ScopeAuthorizationV4 = {
         namespaceId: nsId,
-        communityId: platformCommunity,
+        communityId: opts.communityId ?? platformCommunity,
         installationId: keccak256(stringToHex(`${opts.scopeTag}-installation`)),
         controller: accounts[opts.operatorIndex ?? 0]!.address,
         namespaceAuthorizationHash: authHash,
