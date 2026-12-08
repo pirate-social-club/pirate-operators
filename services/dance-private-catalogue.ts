@@ -84,6 +84,80 @@ const targetOf = (
   offerId: c.offer?.offerId ?? null,
 });
 
+const DANCE_CATALOGUE_PAGE_SIZE = 20;
+
+interface DanceCatalogueCursor {
+  v: 1;
+  communityId: string;
+  songKey: string;
+  priority: 0 | 1 | 2;
+  readyAt: number;
+  referenceId: string;
+  offerId: string;
+}
+
+function parseCatalogueCursor(
+  raw: string,
+  communityId: string,
+  songKey: string,
+): DanceCatalogueCursor {
+  insist(raw.length <= 2048, "dance_invalid_cursor", 409);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    insist(false, "dance_invalid_cursor", 409);
+  }
+  insist(
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed),
+    "dance_invalid_cursor",
+    409,
+  );
+  const record = parsed as Record<string, unknown>;
+  const keys = Object.keys(record);
+  const expected = [
+    "v",
+    "communityId",
+    "songKey",
+    "priority",
+    "readyAt",
+    "referenceId",
+    "offerId",
+  ];
+  insist(
+    keys.length === expected.length && expected.every((k) => k in record),
+    "dance_invalid_cursor",
+    409,
+  );
+  insist(
+    record.v === 1 &&
+      record.communityId === communityId &&
+      record.songKey === songKey &&
+      (record.priority === 0 ||
+        record.priority === 1 ||
+        record.priority === 2) &&
+      typeof record.readyAt === "number" &&
+      Number.isSafeInteger(record.readyAt) &&
+      record.readyAt >= 0 &&
+      typeof record.referenceId === "string" &&
+      record.referenceId.length <= 128 &&
+      typeof record.offerId === "string" &&
+      record.offerId.length <= 128 &&
+      (record.priority === 0 ? record.offerId !== "" : record.offerId === ""),
+    "dance_invalid_cursor",
+    409,
+  );
+  return {
+    v: 1,
+    communityId,
+    songKey,
+    priority: record.priority as 0 | 1 | 2,
+    readyAt: record.readyAt as number,
+    referenceId: record.referenceId as string,
+    offerId: record.offerId as string,
+  };
+}
+
 export function createDancePrivateCatalogue(input: {
   db: D1Database;
   config: CommunityConfig;
@@ -481,23 +555,20 @@ export function createDancePrivateCatalogue(input: {
     cursor: string | null,
   ) {
     const normalizedSongKey = bytes32(songKey);
-    insist(cursor === null, "dance_invalid_cursor", 409);
-    const nonOfferRows = (
-      await db
-        .prepare(
-          "SELECT reference_id,offer_id FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id='' ORDER BY reference_id LIMIT 21",
-        )
-        .bind(community, normalizedSongKey)
-        .all<{ reference_id: string; offer_id: string }>()
-    ).results;
-    insist(nonOfferRows.length <= 20, "dance_private_catalogue_limit", 503);
+    const after =
+      cursor === null
+        ? null
+        : parseCatalogueCursor(cursor, community, normalizedSongKey);
+    const controllerWallet =
+      "controller" in config && typeof config.controller === "string"
+        ? config.controller
+        : "";
     const hasOfferRows = await db
       .prepare(
         "SELECT 1 AS present FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id!='' LIMIT 1",
       )
       .bind(community, normalizedSongKey)
       .first<{ present: number }>();
-    let activeOfferRows: { reference_id: string; offer_id: string }[] = [];
     if (hasOfferRows) {
       const orphaned = await db
         .prepare(
@@ -517,53 +588,166 @@ export function createDancePrivateCatalogue(input: {
         .bind(community, normalizedSongKey)
         .first<{ orphaned: number }>();
       insist(!orphaned, "dance_offer_changed", 409);
-      activeOfferRows = (
-        await db
-          .prepare(
-            `SELECT s.reference_id,s.offer_id
-             FROM dance_host_selections s
-             JOIN reward_offers o
-               ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
-              AND o.offer_id=s.offer_id
-              AND o.song_key=s.song_key
-             WHERE s.community_id=?
-               AND s.song_key=?
-               AND s.offer_id!=''
-               AND o.state='open'
-               AND o.opens_at<=${DANCE_DB_NOW}
-               AND o.cutoff_at>${DANCE_DB_NOW}
-             ORDER BY s.reference_id,s.offer_id
-             LIMIT 21`,
-          )
-          .bind(community, normalizedSongKey)
-          .all<{ reference_id: string; offer_id: string }>()
-      ).results;
     }
-    const offeredReferences = new Set(
-      activeOfferRows
-        .map((row) => row.reference_id)
-        .filter((referenceId) => referenceId !== ""),
-    );
-    const visibleNonOfferRows = nonOfferRows.filter(
-      (row) =>
-        row.reference_id === "" || !offeredReferences.has(row.reference_id),
-    );
-    const rows = [...visibleNonOfferRows, ...activeOfferRows].sort((a, b) =>
-      a.reference_id < b.reference_id
-        ? -1
-        : a.reference_id > b.reference_id
-          ? 1
-          : a.offer_id < b.offer_id
-            ? -1
-            : a.offer_id > b.offer_id
-              ? 1
-              : 0,
-    );
-    insist(rows.length <= 20, "dance_private_catalogue_limit", 503);
+    const afterClause = after
+      ? `WHERE (
+           priority > ?
+           OR (priority = ? AND ready_at < ?)
+           OR (priority = ? AND ready_at = ? AND reference_id < ?)
+           OR (priority = ? AND ready_at = ? AND reference_id = ? AND offer_id > ?)
+         )`
+      : "";
+    const afterParams: Array<string | number> = after
+      ? [
+          after.priority,
+          after.priority,
+          after.readyAt,
+          after.priority,
+          after.readyAt,
+          after.referenceId,
+          after.priority,
+          after.readyAt,
+          after.referenceId,
+          after.offerId,
+        ]
+      : [];
+    type CatalogueListRow = {
+      reference_id: string;
+      offer_id: string;
+      priority: 0 | 1 | 2;
+      ready_at: number;
+    };
+    const rows = hasOfferRows
+      ? (
+          await db
+            .prepare(
+              `WITH active_offers AS (
+                 SELECT s.reference_id, s.offer_id, s.body_json
+                 FROM dance_host_selections s
+                 JOIN reward_offers o
+                   ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
+                  AND o.offer_id=s.offer_id
+                  AND o.song_key=s.song_key
+                 WHERE s.community_id=?
+                   AND s.song_key=?
+                   AND s.offer_id!=''
+                   AND o.state='open'
+                   AND o.opens_at<=${DANCE_DB_NOW}
+                   AND o.cutoff_at>${DANCE_DB_NOW}
+               ),
+               visible AS (
+                 SELECT
+                   ao.reference_id,
+                   ao.offer_id,
+                   0 AS priority,
+                   COALESCE(m.ready_at, 0) AS ready_at
+                 FROM active_offers ao
+                 LEFT JOIN community_media m
+                   ON ao.reference_id!=''
+                  AND m.community_id=?
+                  AND m.id=json_extract(ao.body_json,'$.reference.resourceId')
+                 UNION ALL
+                 SELECT
+                   s.reference_id,
+                   s.offer_id,
+                   CASE
+                     WHEN s.reference_id!='' AND m.account_id IS NOT NULL AND EXISTS(
+                       SELECT 1
+                       FROM community_accounts a
+                       JOIN credential_bindings b ON b.account_id=a.account_id
+                       WHERE a.account_id=m.account_id
+                         AND b.namespace='moss'
+                         AND b.network=6343
+                         AND LOWER(b.subject)=LOWER(?)
+                     ) THEN 1
+                     ELSE 2
+                   END AS priority,
+                   COALESCE(m.ready_at, 0) AS ready_at
+                 FROM dance_host_selections s
+                 LEFT JOIN community_media m
+                   ON s.reference_id!=''
+                  AND m.community_id=s.community_id
+                  AND m.id=json_extract(s.body_json,'$.reference.resourceId')
+                 WHERE s.community_id=?
+                   AND s.song_key=?
+                   AND s.offer_id=''
+                   AND (
+                     s.reference_id=''
+                     OR NOT EXISTS(
+                       SELECT 1 FROM active_offers ao WHERE ao.reference_id=s.reference_id
+                     )
+                   )
+               )
+               SELECT reference_id, offer_id, priority, ready_at
+               FROM visible
+               ${afterClause}
+               ORDER BY priority ASC, ready_at DESC, reference_id DESC, offer_id ASC
+               LIMIT ?`,
+            )
+            .bind(
+              community,
+              normalizedSongKey,
+              community,
+              controllerWallet,
+              community,
+              normalizedSongKey,
+              ...afterParams,
+              DANCE_CATALOGUE_PAGE_SIZE + 1,
+            )
+            .all<CatalogueListRow>()
+        ).results
+      : (
+          await db
+            .prepare(
+              `WITH visible AS (
+                 SELECT
+                   s.reference_id,
+                   s.offer_id,
+                   CASE
+                     WHEN s.reference_id!='' AND m.account_id IS NOT NULL AND EXISTS(
+                       SELECT 1
+                       FROM community_accounts a
+                       JOIN credential_bindings b ON b.account_id=a.account_id
+                       WHERE a.account_id=m.account_id
+                         AND b.namespace='moss'
+                         AND b.network=6343
+                         AND LOWER(b.subject)=LOWER(?)
+                     ) THEN 1
+                     ELSE 2
+                   END AS priority,
+                   COALESCE(m.ready_at, 0) AS ready_at
+                 FROM dance_host_selections s
+                 LEFT JOIN community_media m
+                   ON s.reference_id!=''
+                  AND m.community_id=s.community_id
+                  AND m.id=json_extract(s.body_json,'$.reference.resourceId')
+                 WHERE s.community_id=?
+                   AND s.song_key=?
+                   AND s.offer_id=''
+               )
+               SELECT reference_id, offer_id, priority, ready_at
+               FROM visible
+               ${afterClause}
+               ORDER BY priority ASC, ready_at DESC, reference_id DESC, offer_id ASC
+               LIMIT ?`,
+            )
+            .bind(
+              controllerWallet,
+              community,
+              normalizedSongKey,
+              ...afterParams,
+              DANCE_CATALOGUE_PAGE_SIZE + 1,
+            )
+            .all<CatalogueListRow>()
+        ).results;
+    const hasMore = rows.length > DANCE_CATALOGUE_PAGE_SIZE;
+    const pageRows = hasMore
+      ? rows.slice(0, DANCE_CATALOGUE_PAGE_SIZE)
+      : rows;
     const choices = [],
       op = await operator(actor),
       fences = [...op.fences];
-    for (const row of rows) {
+    for (const row of pageRows) {
       const chosen = await resources.selected(
           normalizedSongKey,
           row.reference_id || null,
@@ -593,6 +777,19 @@ export function createDancePrivateCatalogue(input: {
       });
     }
     await store.assert(fences);
+    const last = pageRows.length > 0 ? pageRows[pageRows.length - 1]! : null;
+    const nextCursor =
+      hasMore && last
+        ? JSON.stringify({
+            v: 1,
+            communityId: community,
+            songKey: normalizedSongKey,
+            priority: last.priority,
+            readyAt: last.ready_at,
+            referenceId: last.reference_id,
+            offerId: last.offer_id,
+          } satisfies DanceCatalogueCursor)
+        : null;
     return {
       page: {
         version: "pirate.dance-catalogue/1" as const,
@@ -601,7 +798,7 @@ export function createDancePrivateCatalogue(input: {
         choices,
         consent: structuredClone(policy.consent),
         owner: op.allowed,
-        cursor: null,
+        cursor: nextCursor,
       },
       fences,
     };

@@ -177,10 +177,12 @@ export async function dancePrivateCommunityApi(
   }
   if (url.pathname === "/api/dance/catalogue") {
     insist(request.method === "GET", "method_not_allowed", 405);
+    const cursor = url.searchParams.get("cursor");
+    insist(cursor === null || cursor.length <= 2048, "dance_invalid_cursor");
     const selected = await catalogue.list(
       session.actor,
       text(url.searchParams.get("songKey"), 128),
-      url.searchParams.get("cursor"),
+      cursor,
     );
     return reply(selected.page, selected.fences);
   }
