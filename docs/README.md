@@ -34,9 +34,7 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Application contract inventory](contracts/inventory.md) — current source inventory, retained predecessors, and exclusions.
 - [Web2-first Directory V3](contracts/community-directory-v3.md) — current directory foundation.
 - [Community posts V1](contracts/community-posts.md) — publication records and revisions.
-- [Publication consent V1 and learning results V5](contracts/publication-consent-v1.md) — inactive separate-consent foundation.
 - [Dance V2 publication admission](self-hosting/dance-v2-publication-reader.md) — publication admission reader boundary.
-- [Publication consent application boundary](self-hosting/publication-consent-application.md) — application API boundary for future consent.
 - [V5 command journal foundation](self-hosting/v5-command-journal-foundation.md) — journal foundation, not an enabled feature.
 - [Operator payments](operator-payments.md) — payment specification retained for operator billing.
 

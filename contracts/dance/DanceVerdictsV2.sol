@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.30;
 
+import {ICommunityDirectoryV1 as Directory} from "../interfaces/community/ICommunityDirectoryV1.sol";
 import {DanceCapturePolicyV2} from "./DanceCapturePolicyV2.sol";
 import {DanceVerdictAuthorityV2} from "./DanceVerdictAuthorityV2.sol";
 import {DanceVerdictWireV2 as Wire} from "./DanceVerdictWireV2.sol";
@@ -12,11 +13,10 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
     uint64 public constant REVIEW_WINDOW_MS = 604_800_000;
     // ABI lengths of the V2 static tuples. No offsets or trailing words are admitted.
     uint256 private constant CAPTURE_OFFSET = 4 * 32;
-    uint256 private constant CONSENT_OFFSET = CAPTURE_OFFSET + 33 * 32;
-    uint256 private constant SUBMISSION_OFFSET = CONSENT_OFFSET + 5 * 32;
-    uint256 private constant RECORDING_OFFSET = SUBMISSION_OFFSET + 11 * 32;
+    uint256 private constant SUBMISSION_OFFSET = CAPTURE_OFFSET + 28 * 32;
+    uint256 private constant RECORDING_OFFSET = SUBMISSION_OFFSET + 10 * 32;
     uint256 private constant REGISTRATION_BYTES = RECORDING_OFFSET + 32;
-    uint256 private constant DECISION_BYTES = 15 * 32;
+    uint256 private constant DECISION_BYTES = 13 * 32;
     uint8 public constant PASS = 1;
     uint8 public constant NOT_PASSED = 2;
 
@@ -63,8 +63,6 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
         bytes32 submissionHash,
         uint64 trustedSubmittedAtMs,
         uint64 reviewDeadlineMs,
-        bytes32 publicationGrantId,
-        bytes32 privateConsentHash,
         uint64 configurationRevision
     );
     event SubmissionInvalidatedV2(
@@ -77,20 +75,15 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
         bytes32 learnerAccountCommitment,
         bytes32 sourceHash,
         Verdict verdict,
-        bytes32 learnerPublicationGrantId,
-        bytes32 reviewerPublicationGrantId,
         uint64 configurationRevision
     );
 
     DanceCapturePolicyV2 public immutable capturePolicy;
     bytes32 public immutable capturePolicyRuntimeHash;
 
-    constructor(
-        Deployment memory deployment,
-        Wire.Policy memory docs,
-        DanceCapturePolicyV2 verifier,
-        bytes32 verifierHash
-    ) DanceVerdictAuthorityV2(deployment, docs) {
+    constructor(Deployment memory deployment, DanceCapturePolicyV2 verifier, bytes32 verifierHash)
+        DanceVerdictAuthorityV2(deployment)
+    {
         if (address(verifier).code.length == 0 || address(verifier).codehash != verifierHash || verifier.VERSION() != 2)
         {
             revert InvalidSource();
@@ -99,6 +92,15 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
         // contract's runtime code hash and thus by the V2 source hash.
         capturePolicy = verifier;
         capturePolicyRuntimeHash = verifierHash;
+    }
+
+    function isAdmitted() public view override returns (bool) {
+        return super.isAdmitted() && _hasCode(address(capturePolicy), capturePolicyRuntimeHash);
+    }
+
+    function _admittedCommunity() internal view override returns (Directory.Community memory c) {
+        c = super._admittedCommunity();
+        if (!_hasCode(address(capturePolicy), capturePolicyRuntimeHash)) revert InvalidSource();
     }
 
     function _pinnedCapturePolicy() private view returns (DanceCapturePolicyV2 verifier) {
@@ -139,7 +141,7 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
         if (recordingUsed[facts.recordingReplayKey]) revert RecordingAlreadyUsed();
         recordingUsed[facts.recordingReplayKey] = true;
         registrations[subId] = Registration(
-            encoded[CAPTURE_OFFSET:CONSENT_OFFSET],
+            encoded[CAPTURE_OFFSET:SUBMISSION_OFFSET],
             encoded[SUBMISSION_OFFSET:RECORDING_OFFSET],
             facts.submissionHash,
             facts.trustedSubmittedAtMs,
@@ -154,8 +156,6 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
             facts.submissionHash,
             facts.trustedSubmittedAtMs,
             facts.reviewDeadlineMs,
-            facts.publicationGrantId,
-            facts.privateConsentHash,
             configuration
         );
         return _remember(id, hash, Wire.Operation.RegisterSubmission, subId, 1);
@@ -200,8 +200,6 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
             captured.accountCommitment,
             sourceHash(),
             verdict,
-            captured.publicationGrantId,
-            decision.reviewerPublicationGrantId,
             decision.expectedConfigurationRevision
         );
         return _remember(id, hash, Wire.Operation.CommitVerdict, decision.submissionId, current.epoch);
@@ -226,10 +224,11 @@ contract DanceVerdictsV2 is DanceVerdictAuthorityV2 {
         Wire.Domain memory scope = _domain();
         Receipt memory prior = _existing(id, hash, Wire.Operation.InvalidateSubmission, abi.encode(p));
         if (prior.operation != Wire.Operation.Unknown) return prior;
+        Directory.Community memory c = _admittedCommunity();
         if (p.learnerWallet == address(0) || p.captureId == 0 || p.reason == 0 || p.reason > 5) {
             revert InvalidSubmission();
         }
-        if (msg.sender != p.learnerWallet && msg.sender != _directoryCommunity().configuration.publisher) {
+        if (msg.sender != p.learnerWallet && msg.sender != c.configuration.publisher) {
             revert Unauthorized();
         }
         bytes32 subId = Wire.submissionId(scope, p.learnerWallet, p.captureId);

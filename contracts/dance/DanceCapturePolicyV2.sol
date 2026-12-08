@@ -2,26 +2,15 @@
 pragma solidity ^0.8.30;
 
 import {ICommunityPostsV1 as Posts} from "../interfaces/community/ICommunityPostsV1.sol";
-import {
-    ICommunityPublicationConsentV1 as ConsentRegistry
-} from "../interfaces/community/ICommunityPublicationConsentV1.sol";
 import {DanceVerdictWireV2 as Wire} from "./DanceVerdictWireV2.sol";
 
 interface DanceCaptureContextV2 {
-    function learnerConsentPolicyHash() external view returns (bytes32);
-    function reviewerConsentPolicyHash() external view returns (bytes32);
     function communityId() external view returns (bytes32);
     function posts() external view returns (Posts);
     function sourceHash() external view returns (bytes32);
-    function publicityPolicyHash() external view returns (bytes32);
-    function rulesSha256() external view returns (bytes32);
-    function termsSha256() external view returns (bytes32);
-    function rubricSha256() external view returns (bytes32);
-    function mediaPolicySha256() external view returns (bytes32);
     function references(bytes32 id) external view returns (uint64, uint64, bytes32, bool);
     function identities(bytes32 account) external view returns (address, uint64, bytes32, uint64, bool);
     function groups(bytes32 group) external view returns (uint64, uint64, uint64, bytes32, bool);
-    function consentRegistry() external view returns (ConsentRegistry);
 }
 
 /// @notice Stateless validator pinned by the verdict contract's immutable
@@ -31,10 +20,10 @@ contract DanceCapturePolicyV2 {
     uint64 private constant MAX_SAFE_MS = 9_007_199_254_740_991;
     uint64 private constant REVIEW_WINDOW_MS = 604_800_000;
     uint256 private constant CAPTURE_OFFSET = 4 * 32;
-    uint256 private constant CONSENT_OFFSET = CAPTURE_OFFSET + 33 * 32;
-    uint256 private constant SUBMISSION_OFFSET = CONSENT_OFFSET + 5 * 32;
-    uint256 private constant RECORDING_OFFSET = SUBMISSION_OFFSET + 11 * 32;
+    uint256 private constant SUBMISSION_OFFSET = CAPTURE_OFFSET + 28 * 32;
+    uint256 private constant RECORDING_OFFSET = SUBMISSION_OFFSET + 10 * 32;
     uint256 private constant REGISTRATION_BYTES = RECORDING_OFFSET + 32;
+    uint256 private constant DECISION_BYTES = 13 * 32;
 
     struct CaptureFacts {
         address learner;
@@ -42,7 +31,6 @@ contract DanceCapturePolicyV2 {
         bytes32 groupId;
         uint64 opensAtMs;
         uint64 cutoffAtMs;
-        bytes32 publicationGrantId;
     }
 
     struct RegistrationFacts {
@@ -53,17 +41,13 @@ contract DanceCapturePolicyV2 {
         bytes32 recordingReplayKey;
         uint64 trustedSubmittedAtMs;
         uint64 reviewDeadlineMs;
-        bytes32 publicationGrantId;
-        bytes32 privateConsentHash;
     }
 
     error InvalidCapture();
-    error InvalidConsent();
     error InvalidReference();
     error InvalidSubmission();
     error InvalidWindow();
     error InvalidIdentity();
-    error AuthorizationChanged();
     error SelfReview();
 
     function _scope(DanceCaptureContextV2 ctx) private view returns (Wire.Domain memory) {
@@ -95,18 +79,6 @@ contract DanceCapturePolicyV2 {
                 || boundWallet != wallet || boundEpoch != epoch || boundGroup != group || boundGroupEpoch != groupEpoch
                 || !groupActive || currentGroupEpoch != groupEpoch
         ) revert InvalidIdentity();
-    }
-
-    function _authorization(DanceCaptureContextV2 ctx, address wallet, bytes32 id, uint64 boundMs, bytes32 purposeHash)
-        private
-        view
-    {
-        ConsentRegistry registry = ctx.consentRegistry();
-        bytes32 expectedPolicy = purposeHash == keccak256("dance-verdict")
-            ? ctx.learnerConsentPolicyHash()
-            : ctx.reviewerConsentPolicyHash();
-        (bool allowed,) = registry.checkGrant(id, wallet, purposeHash, address(ctx), expectedPolicy, boundMs / 1000);
-        if (!allowed) revert AuthorizationChanged();
     }
 
     function _reference(DanceCaptureContextV2 ctx, Wire.Reference memory ref) private view {
@@ -150,15 +122,10 @@ contract DanceCapturePolicyV2 {
         view
         returns (CaptureFacts memory)
     {
-        if (
-            cap.captureId == 0 || !_validMs(cap.reservedAtMs) || cap.reservedAtMs > nowMs
-                || cap.rulesSha256 != ctx.rulesSha256() || cap.termsSha256 != ctx.termsSha256()
-                || cap.rubricSha256 != ctx.rubricSha256() || cap.mediaPolicySha256 != ctx.mediaPolicySha256()
-        ) {
+        if (cap.captureId == 0 || !_validMs(cap.reservedAtMs) || cap.reservedAtMs > nowMs) {
             revert InvalidCapture();
         }
         _identity(ctx, cap.accountCommitment, cap.learner, cap.identityEpoch, cap.groupId, cap.groupEpoch);
-        _authorization(ctx, cap.learner, cap.publicationGrantId, cap.reservedAtMs, keccak256("dance-verdict"));
         Wire.Song memory song = cap.song;
         Posts posts = ctx.posts();
         if (
@@ -174,14 +141,7 @@ contract DanceCapturePolicyV2 {
         ) revert InvalidCapture();
         _reference(ctx, cap.referenceSelection);
         _offer(ctx, cap.offer);
-        return CaptureFacts(
-            cap.learner,
-            cap.accountCommitment,
-            cap.groupId,
-            cap.offer.opensAtMs,
-            cap.offer.cutoffAtMs,
-            cap.publicationGrantId
-        );
+        return CaptureFacts(cap.learner, cap.accountCommitment, cap.groupId, cap.offer.opensAtMs, cap.offer.cutoffAtMs);
     }
 
     function verifyVerdictContext(bytes calldata captureAbi, bytes calldata decisionAbi)
@@ -190,7 +150,7 @@ contract DanceCapturePolicyV2 {
         returns (CaptureFacts memory facts)
     {
         DanceCaptureContextV2 ctx = DanceCaptureContextV2(msg.sender);
-        if (captureAbi.length != CONSENT_OFFSET - CAPTURE_OFFSET || decisionAbi.length != 15 * 32) {
+        if (captureAbi.length != SUBMISSION_OFFSET - CAPTURE_OFFSET || decisionAbi.length != DECISION_BYTES) {
             revert InvalidCapture();
         }
         Wire.Domain memory scope = _scope(ctx);
@@ -208,16 +168,6 @@ contract DanceCapturePolicyV2 {
             d.reviewerAccountCommitment == facts.accountCommitment || d.reviewerWallet == facts.learner
                 || d.reviewerGroupId == facts.groupId
         ) revert SelfReview();
-        _authorization(
-            ctx,
-            d.reviewerWallet,
-            d.reviewerPublicationGrantId,
-            d.intentAcceptedAtMs,
-            keccak256("dance-review-attribution")
-        );
-        if (d.reviewerConsentHash != Wire.reviewerConsentHash(scope, d, ctx.publicityPolicyHash())) {
-            revert InvalidConsent();
-        }
     }
 
     function verifyRegistration(bytes calldata encoded) external view returns (RegistrationFacts memory) {
@@ -227,10 +177,8 @@ contract DanceCapturePolicyV2 {
         Wire.RegisterSubmission memory p = abi.decode(encoded, (Wire.RegisterSubmission));
         uint64 nowMs = _nowMs();
         _capture(ctx, scope, p.capture, nowMs);
-        bytes32 capHash = Wire.captureHashAbi(scope, encoded[CAPTURE_OFFSET:CONSENT_OFFSET]);
-        _submission(
-            ctx, scope, p, nowMs, capHash, Wire.consentHashAbi(scope, encoded[CONSENT_OFFSET:SUBMISSION_OFFSET])
-        );
+        bytes32 capHash = Wire.captureHashAbi(scope, encoded[CAPTURE_OFFSET:SUBMISSION_OFFSET]);
+        _submission(scope, p, nowMs, capHash);
         Wire.Submission memory sub = p.submission;
         return RegistrationFacts(
             p.capture.learner,
@@ -239,20 +187,14 @@ contract DanceCapturePolicyV2 {
             Wire.submissionHashAbi(scope, encoded[SUBMISSION_OFFSET:RECORDING_OFFSET]),
             sub.recordingReplayKey,
             sub.trustedSubmittedAtMs,
-            sub.reviewDeadlineMs,
-            p.capture.publicationGrantId,
-            sub.consentHash
+            sub.reviewDeadlineMs
         );
     }
 
-    function _submission(
-        DanceCaptureContextV2 ctx,
-        Wire.Domain memory scope,
-        Wire.RegisterSubmission memory p,
-        uint64 nowMs,
-        bytes32 capHash,
-        bytes32 consentHash
-    ) private view {
+    function _submission(Wire.Domain memory scope, Wire.RegisterSubmission memory p, uint64 nowMs, bytes32 capHash)
+        private
+        pure
+    {
         Wire.Submission memory sub = p.submission;
         if (
             sub.submissionId != Wire.submissionId(scope, p.capture.learner, p.capture.captureId)
@@ -260,18 +202,11 @@ contract DanceCapturePolicyV2 {
                 || p.recordingSha256 == 0
         ) revert InvalidSubmission();
         if (
-            !p.consent.accepted || p.consent.captureHash != capHash || p.consent.termsSha256 != p.capture.termsSha256
-                || p.consent.publicityPolicyHash != ctx.publicityPolicyHash()
-                || p.consent.acceptedAtMs < p.capture.reservedAtMs || p.consent.acceptedAtMs > sub.trustedSubmittedAtMs
-                || sub.consentHash != consentHash
-        ) revert InvalidConsent();
-        if (
             !_validMs(sub.trustedSubmittedAtMs) || sub.trustedSubmittedAtMs > nowMs
-                || sub.trustedSubmittedAtMs > MAX_SAFE_MS - REVIEW_WINDOW_MS
-                || !_validMs(sub.reviewDeadlineMs) || sub.reviewDeadlineMs <= sub.trustedSubmittedAtMs
+                || sub.trustedSubmittedAtMs > MAX_SAFE_MS - REVIEW_WINDOW_MS || !_validMs(sub.reviewDeadlineMs)
+                || sub.reviewDeadlineMs <= sub.trustedSubmittedAtMs
                 || sub.reviewDeadlineMs > sub.trustedSubmittedAtMs + REVIEW_WINDOW_MS
-                || sub.reviewDeadlineMs < p.capture.reservedAtMs + REVIEW_WINDOW_MS
-                || nowMs >= sub.reviewDeadlineMs
+                || sub.reviewDeadlineMs < p.capture.reservedAtMs + REVIEW_WINDOW_MS || nowMs >= sub.reviewDeadlineMs
                 || !_validMs(sub.mediaExpiresAtMs) || sub.mediaExpiresAtMs < sub.reviewDeadlineMs
         ) revert InvalidWindow();
         bytes32 binding =

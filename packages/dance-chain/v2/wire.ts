@@ -22,17 +22,11 @@ export type DancePayload<K extends DanceMutation> = AbiParameterToPrimitiveType<
 export type DanceCapture = AbiParameterToPrimitiveType<
   typeof danceShapes.capture
 >;
-export type DanceConsent = AbiParameterToPrimitiveType<
-  typeof danceShapes.consent
->;
 export type DanceSubmission = AbiParameterToPrimitiveType<
   typeof danceShapes.submission
 >;
 export type DanceDecision = AbiParameterToPrimitiveType<
   typeof danceShapes.decision
->;
-export type DancePolicy = AbiParameterToPrimitiveType<
-  typeof danceShapes.policy
 >;
 export type DanceSourcePin = AbiParameterToPrimitiveType<
   typeof danceShapes.sourcePin
@@ -57,9 +51,6 @@ const media = parseAbiParameters(
 );
 const recordingBinding = parseAbiParameters(
   "bytes32 recordingSha256,bytes32 mediaBindingHash",
-);
-const reviewerConsent = parseAbiParameters(
-  "bytes32 account,address wallet,bytes32 policy,uint64 acceptedAtMs",
 );
 const literal = (value: string) => keccak256(stringToHex(value));
 const scope = (d: DanceDomain, label: string) =>
@@ -121,8 +112,6 @@ export const danceSingletonId = (d: DanceDomain, accountCommitment: Hex) =>
   committed(d, "known-group", bytes32, [accountCommitment]);
 export const danceCaptureHash = (d: DanceDomain, value: DanceCapture) =>
   committed(d, "capture", [danceShapes.capture], [value]);
-export const danceConsentHash = (d: DanceDomain, value: DanceConsent) =>
-  committed(d, "consent", [danceShapes.consent], [value]);
 export const danceSubmissionHash = (d: DanceDomain, value: DanceSubmission) =>
   committed(d, "submission", [danceShapes.submission], [value]);
 export const danceSubmissionId = (
@@ -154,28 +143,8 @@ export const danceRecordingBinding = (
 ) => committed(d, "recording-binding", recordingBinding, [recording, binding]);
 export const danceOfferId = (d: DanceDomain, id: string) =>
   committed(d, "offer-id", bytes32, [literal(rewardId(id))]);
-export const danceReviewerConsent = (
-  d: DanceDomain,
-  account: Hex,
-  reviewer: Address,
-  policy: Hex,
-  acceptedAtMs: bigint,
-) =>
-  committed(d, "reviewer-consent", reviewerConsent, [
-    account,
-    reviewer,
-    policy,
-    acceptedAtMs,
-  ]);
 export const danceSourceHash = (d: DanceDomain, value: DanceSourcePin) =>
   committed(d, "verdict-source", [danceShapes.sourcePin], [value]);
-export const dancePolicyHash = (value: DancePolicy) =>
-  keccak256(
-    encodeAbiParameters(
-      [bytes32[0], danceShapes.policy],
-      [literal("pirate.dance-policy/2"), value],
-    ),
-  );
 
 /** The contract stores immutable static ABI preimages. Refuse noncanonical or
  * trailing data and verify that both tuples name the committed submission. */

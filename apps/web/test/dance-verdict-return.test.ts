@@ -182,6 +182,17 @@ test("DanceClient.updateVisibility posts pending visibility updates and producti
     assert.equal(receipt.revision, 2);
     assert.equal(verdictBodies[0]?.consentVersion, "operator-disclosure-v2");
 
+    const receiptNoConsent = await api.decide(
+      c.captureId,
+      1,
+      "pass",
+      undefined,
+      new AbortController().signal,
+      "cmd-op-no-disclosure",
+    );
+    assert.equal(receiptNoConsent.commandId, "cmd-op-no-disclosure");
+    assert.equal(Object.hasOwn(verdictBodies[1]!, "consentVersion"), false);
+
     await assert.rejects(
       api.decide(
         c.captureId,

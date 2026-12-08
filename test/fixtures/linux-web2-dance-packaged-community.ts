@@ -115,7 +115,6 @@ import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
 import {
   danceCommand,
-  dancePolicyHash,
   danceSourceHash,
   type DanceDomain,
 } from "../../packages/dance-chain/v2/wire.ts";
@@ -1554,38 +1553,20 @@ async function deployWeb2ContractsOnAnvil(
   );
 
   const consentText = "Private practice and operator review terms.";
-  const reviewerDisclosureText =
-    "Your verdict is permanent and recorded publicly against the dancer wallet.";
   const rulesDocument = "private-rules-v2";
   const rubricText = "Stay on rhythm for the 7-second interval.";
   const mediaPolicyDocument = canonical(DANCE_PRIVATE_MEDIA_POLICY);
-  const documents = {
-    rulesSha256: hashText(rulesDocument),
-    termsSha256: hashText(consentText),
-    rubricSha256: hashText(rubricText),
-    mediaPolicySha256: hashText(mediaPolicyDocument),
-    consentDisclosureSha256: hashText(reviewerDisclosureText),
-    privacySha256: hashText("privacy-policy-v2"),
-  };
-  const learnerConsentPolicyHash = keccak256(
-    stringToHex("pirate.dance-learner-consent-policy/2"),
-  );
-  const reviewerConsentPolicyHash = keccak256(
-    stringToHex("pirate.dance-reviewer-consent-policy/2"),
-  );
+  const publicityPolicyHash = hashText("walkthrough-local-publicity/2");
   const dance = await deploy(adminWallet, danceArt, [
     {
       communityId,
       directory: directory.address,
       directoryRuntimeHash: dirCodeHash,
-      consentRegistry: learning.address,
-      consentRegistryRuntimeHash: learningCodeHash,
+      learningRecords: learning.address,
+      learningRecordsRuntimeHash: learningCodeHash,
       posts: posts.address,
       postsRuntimeHash: postsCodeHash,
-      learnerConsentPolicyHash,
-      reviewerConsentPolicyHash,
     },
-    documents,
     capturePolicy.address,
     capturePolicyCodeHash,
   ]);
@@ -1595,7 +1576,6 @@ async function deployWeb2ContractsOnAnvil(
     verifier: dance.address,
     communityId,
   };
-  const publicityPolicyHash = dancePolicyHash(documents);
 
   const nowSec = (await client.getBlock({ blockTag: "latest" })).timestamp;
   const cfgOwnerCmd = danceCommand(
@@ -1608,11 +1588,10 @@ async function deployWeb2ContractsOnAnvil(
       expectedConfigurationRevision: 2n,
       expectedController: controllerAccount.address,
       expectedPublisher: publisherAccount.address,
-      expectedConsentRegistry: learning.address,
+      expectedLearningRecords: learning.address,
       ownerWallet: controllerAccount.address,
       validFromSeconds: nowSec,
-      expiresAtSeconds: nowSec + 14n * 86_400n,
-      policyHash: publicityPolicyHash,
+      expiresAtSeconds: nowSec + 10n * 365n * 86_400n,
     },
   );
   assert.equal(
@@ -1651,100 +1630,6 @@ async function deployWeb2ContractsOnAnvil(
     ).status,
     "success",
   );
-
-  for (const [purposeName, policyHash] of [
-    ["dance-verdict", learnerConsentPolicyHash],
-    ["dance-review-attribution", reviewerConsentPolicyHash],
-  ] as const) {
-    const tx = await controllerWallet.writeContract({
-      address: learning.address,
-      abi: learningArt.abi,
-      functionName: "configurePurpose",
-      args: [
-        purposeName,
-        0n,
-        2n,
-        {
-          target: dance.address,
-          runtimeHash: danceCodeHash,
-          policyHash,
-          maxGrantDurationSeconds: 30n * 86_400n,
-          maxSubmissionDelaySeconds: 900n,
-          enabled: true,
-        },
-      ],
-    });
-    assert.equal(
-      (await client.waitForTransactionReceipt({ hash: tx })).status,
-      "success",
-    );
-  }
-
-  async function grantConsent(
-    acct: typeof memberAccount,
-    purposeName: string,
-    policyHash: Hex,
-    nonceLabel: string,
-  ) {
-    const tSec = (await client.getBlock({ blockTag: "latest" })).timestamp;
-    const purposeRes = (await client.readContract({
-      address: learning.address,
-      abi: learningArt.abi,
-      functionName: "purpose",
-      args: [keccak256(stringToHex(purposeName))],
-    })) as readonly [bigint, unknown];
-    const withdrawalEpoch = (await client.readContract({
-      address: learning.address,
-      abi: learningArt.abi,
-      functionName: "withdrawalEpoch",
-      args: [acct.address, keccak256(stringToHex(purposeName))],
-    })) as bigint;
-    const grantStruct = {
-      learner: acct.address,
-      communityId,
-      purpose: purposeName,
-      publicationTarget: dance.address,
-      publicationTargetRuntimeHash: danceCodeHash,
-      permissionRevision: purposeRes[0],
-      policyHash,
-      withdrawalEpoch,
-      nonce: hashText(nonceLabel),
-      issuedAt: tSec - 60n,
-      validAfter: tSec - 60n,
-      expiresAt: tSec + 14n * 86_400n,
-      submitBefore: tSec + 600n,
-    };
-    const grantId = (await client.readContract({
-      address: learning.address,
-      abi: learningArt.abi,
-      functionName: "grantDigest",
-      args: [grantStruct],
-    })) as Hex;
-    const sig = await acct.sign({ hash: grantId });
-    const tx = await publisherWallet.writeContract({
-      address: learning.address,
-      abi: learningArt.abi,
-      functionName: "grant",
-      args: [grantStruct, sig],
-    });
-    assert.equal(
-      (await client.waitForTransactionReceipt({ hash: tx })).status,
-      "success",
-    );
-  }
-
-  await grantConsent(
-    memberAccount,
-    "dance-verdict",
-    learnerConsentPolicyHash,
-    "walkthrough-member-grant-1",
-  );
-  await grantConsent(
-    controllerAccount,
-    "dance-review-attribution",
-    reviewerConsentPolicyHash,
-    "walkthrough-operator-grant-1",
-  );
   await anvil.rpc("evm_increaseTime", [5]);
   await anvil.rpc("evm_mine", []);
 
@@ -1756,18 +1641,11 @@ async function deployWeb2ContractsOnAnvil(
   const sourcePinStruct = {
     directory: directory.address,
     directoryRuntimeHash: dirCodeHash,
-    consentRegistry: learning.address,
-    consentRegistryRuntimeHash: learningCodeHash,
+    learningRecords: learning.address,
+    learningRecordsRuntimeHash: learningCodeHash,
     posts: posts.address,
     postsRuntimeHash: postsCodeHash,
     executionRule: keccak256(stringToHex("directory-current-publisher/1")),
-    learnerConsentPolicyHash,
-    reviewerConsentPolicyHash,
-    publicityPolicyHash,
-    rulesSha256: documents.rulesSha256,
-    termsSha256: documents.termsSha256,
-    rubricSha256: documents.rubricSha256,
-    mediaPolicySha256: documents.mediaPolicySha256,
     deploymentBlock,
     runtimeCodeHash: danceCodeHash,
   };
@@ -1794,16 +1672,9 @@ async function deployWeb2ContractsOnAnvil(
     captureTtlMs: 600_000,
     consent: {
       version: "private-review-v2",
-      termsHash: documents.termsSha256,
+      termsHash: hashText(consentText),
       publicityPolicyHash,
       text: consentText,
-      admission: "admitted",
-    },
-    reviewerConsent: {
-      version: "operator-disclosure-v2",
-      publicityPolicyHash,
-      termsHash: documents.consentDisclosureSha256,
-      text: reviewerDisclosureText,
       admission: "admitted",
     },
     rulesDocument,
@@ -1966,18 +1837,6 @@ async function deployWeb2ContractsOnAnvil(
     regTx,
     regReceipt,
     rev2Receipt,
-    async grantDanceVerdictConsent(
-      acct: typeof memberAccount,
-      nonceLabel: string,
-    ) {
-      await grantConsent(
-        acct,
-        "dance-verdict",
-        learnerConsentPolicyHash,
-        nonceLabel,
-      );
-      await anvil.rpc("evm_mine", []);
-    },
   };
 }
 
@@ -3175,7 +3034,7 @@ if (cmd[0] === "info") {
       danceContract: chain.dance.address,
       dancePolicy: chain.dancePolicy,
       publicationSource: chain.publicationSource,
-      reviewerConsentVersion: chain.dancePolicy.reviewerConsent!.version,
+      reviewerConsentVersion: "community-terms",
       proxyUrl: proxy.proxyUrl,
       member,
       operator,
@@ -3195,10 +3054,6 @@ if (cmd[0] === "info") {
       call: (path, init) => rt.call(path, init),
       readSqliteRow,
       signInDisposableMember: async (acct = secondMemberAccount) => {
-        await chain.grantDanceVerdictConsent(
-          acct,
-          `walkthrough-member-grant-${acct.address.toLowerCase()}`,
-        );
         return signInViaHttp("member", acct);
       },
       async syncAnvilClockAheadOf(targetMs = Date.now(), headroomSeconds = 5) {

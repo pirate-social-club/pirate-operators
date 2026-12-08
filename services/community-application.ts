@@ -137,6 +137,7 @@ import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { readCommunityDeploymentProfile, communityIpfsTransport, isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { firstSong } from "./first-song-profile.ts";
 import { learningPolicyPage } from "./learning-policy-pages.ts";
+import { web2PolicyPage } from "./web2-policy-pages.ts";
 import { learningV3Disclosure } from "./learning-policy-v3.ts";
 import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
@@ -939,10 +940,12 @@ async function communityFetchBusiness(
     if(web2 && !danceProduction && !privateDanceV2Route && !privateKaraokeRoute && !privateRewardsRoute && privatePracticeAllows(privatePractice,url.pathname) &&
       !["/api/study","/study","/api/public/study/results"].some(prefix=>url.pathname===prefix || url.pathname.startsWith(prefix+"/")))
       insist(false,"private_activity_runtime_unavailable",503);
-    const policy = !web2 && learningPolicyPage(
-      url.pathname,
-      !!env.STUDY_RESULTS_V4_CONTRACT,
-    );
+    const policy = web2
+      ? web2PolicyPage(url.pathname)
+      : learningPolicyPage(
+          url.pathname,
+          !!env.STUDY_RESULTS_V4_CONTRACT,
+        );
     if (policy) return policy;
     const context = {
       communityId: deployment.directoryProfile.communityId,

@@ -1118,11 +1118,6 @@ test(
       communityId: config.communityId,
       directory: config.directory as `0x${string}`,
       posts: config.postsContract as `0x${string}`,
-      rulesSha256: hashText(policy.rulesDocument),
-      termsSha256: policy.consent.termsHash as Hex,
-      rubricSha256: hashText(policy.rubricText),
-      mediaPolicySha256: hashText(policy.mediaPolicyDocument),
-      publicityPolicyHash: policy.consent.publicityPolicyHash as Hex,
       deploymentBlock: 10n,
     });
 
