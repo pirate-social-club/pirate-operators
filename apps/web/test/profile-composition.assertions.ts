@@ -2,8 +2,10 @@
 import { expect, type Page } from "@playwright/test";
 export async function assertEmptyProfile(page: Page) {
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
+  // A profile without a name reads as "User" plus six characters from its
+  // author id (0x22…22; pinned literal from shell/fallback-name.ts).
   await expect(
-    page.getByRole("heading", { name: "Profile", exact: true }),
+    page.getByRole("heading", { name: "User NK79VD", exact: true }),
   ).toBeVisible();
   await expect(page.locator("[data-profile-layout]")).not.toContainText(
     "private-fixture-account",

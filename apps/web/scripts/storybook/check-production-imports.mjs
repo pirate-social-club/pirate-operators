@@ -19,6 +19,7 @@ const supportPaths = [
   "src/wallet/wallet-story-fixtures.ts",
   "src/wallet/reward-operator-story-fixtures.ts",
   "test/dance-story-fixtures.tsx",
+  "test/pirate-names-fixtures.ts",
   "test/dance-repair-story-fixtures.tsx",
   "test/dance-async-resize-story-fixtures.tsx",
   "test/dance-source-fixtures.ts",

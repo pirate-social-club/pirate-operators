@@ -8,15 +8,19 @@ import { accountSession } from "../packages/community/accounts.ts";
 import { hashText } from "../packages/community/common.ts";
 import { communityNamesApi, type CommunityMemberPorts } from "../services/community-names-api.ts";
 import { CommunityMemberJournal, type OriginalGrant, type OriginalTransaction } from "../packages/community-names/member-journal.ts";
-import { canonicalMemberLabel, decimal, parseConsent, nativeProfileDigest, type MemberHex } from "../packages/community-names/member-api.ts";
+import { canonicalMemberLabel, decimal, parseConsent, nativeProfileDigest, type MemberHex, type MemberNameView } from "../packages/community-names/member-api.ts";
 import type { MemberContext, MemberNamePorts, NameObservation, NamePreparation } from "../packages/community-names/member-authorization.ts";
-import { decodeJoin, decodeName } from "../apps/web/src/shell/community-membership.ts";
+import { decodeJoin } from "../apps/web/src/shell/community-membership.ts";
 
 async function readJoin(response: Response | Promise<Response>) {
   return decodeJoin(await (await response).json());
 }
+// The web client no longer reads this API (the .pirate handle step replaced
+// it), so the producer's own type is the contract here.
 async function readName(response: Response | Promise<Response>) {
-  return decodeName(await (await response).json());
+  const view = await (await response).json() as MemberNameView;
+  assert.equal(view.schema, "pirate.member-name/1");
+  return view;
 }
 async function readPrepared(response: Response | Promise<Response>) {
   const view=await readName(response);assert.ok(view.state==="awaiting_consent");return view;

@@ -5,6 +5,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { CommunityFeed, PublicSongView } from "../src/api-contract.ts";
+import type { PirateNameClaimView } from "../src/shell/pirate-names.ts";
+import {
+  fixtureClaim, fixtureMine, fixtureQuote, fixtureSuggestion,
+} from "../test/pirate-names-fixtures.ts";
 
 export const origin = "https://community.example";
 export const communityId = "0x" + "2".repeat(64);
@@ -149,12 +153,15 @@ export async function serveCommunity(
     liveStore?: LiveFixtureStore;
     /** Designated live host; defaults to the publisher. */
     liveHost?: boolean;
+    /** Mounts /api/pirate-names/* with the claim service's response shapes. */
+    pirateNames?: boolean;
   } = {},
 ) {
   const liveStore = options.liveStore ?? createLiveFixtureStore();
   const accountId = randomUUID(),
     releases: Release[] = [],
     byKey = new Map<string, Release>();
+  let handleClaim: PirateNameClaimView | null = null;
   const events: { path: string; method: string }[] = [],
     reservationRequests: { key: string; rawBody: string; digest: string }[] =
       [];
@@ -681,6 +688,31 @@ export async function serveCommunity(
         body: file,
       });
     }
+    if (options.pirateNames && path.startsWith("/api/pirate-names/")) {
+      if (!authenticated) return json({ error: "unauthorized" }, 401);
+      if (path === "/api/pirate-names/mine" && method === "GET")
+        return json(fixtureMine(handleClaim));
+      if (path === "/api/pirate-names/suggest" && method === "GET")
+        return json(fixtureSuggestion());
+      if (path === "/api/pirate-names/quote" && method === "GET")
+        return json(fixtureQuote(url.searchParams.get("label") ?? ""));
+      if (path === "/api/pirate-names/claims" && method === "POST") {
+        csrf();
+        const body = JSON.parse(request.postData() ?? "{}");
+        expect(Object.keys(body).sort()).toEqual(["idempotencyKey", "label"]);
+        handleClaim = fixtureClaim(body.label, "pending");
+        return json(handleClaim);
+      }
+      if (handleClaim && path === "/api/pirate-names/claims/" + handleClaim.requestId && method === "GET") {
+        handleClaim = fixtureClaim(handleClaim.label, "consumed");
+        return json(handleClaim);
+      }
+      throw new Error(`Unexpected names fixture call: ${method} ${path}`);
+    }
+    // The .pirate handle route is not mounted yet; the worker's plain 404
+    // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
+    if (path === "/api/pirate-names/mine")
+      return route.fulfill({ status: 404, body: "not_found" });
     if (path.startsWith("/api/"))
       throw new Error(`Unexpected fixture call: ${method} ${path}`);
     const filename = path.startsWith("/app/assets/")

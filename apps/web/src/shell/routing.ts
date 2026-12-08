@@ -191,16 +191,3 @@ export function danceUrl(current: URL, communityId: string, route: DanceProducti
   return url;
 }
 
-/** Public navigation only. An open sheet is never evidence of admission or a
- * claim; no label, signature, operation ID or ownership data enters the URL. */
-export function memberJoinRoute(url: URL): boolean {
-  return url.pathname === "/" && url.hash === "#/join" &&
-    !["study", "sing", "lesson", "dance"].some(key => url.searchParams.has(key));
-}
-export function memberJoinUrl(current: URL): URL {
-  if (current.pathname !== "/" || activityRoute(current).kind !== "none" ||
-    danceRoute(current).kind !== "none") throw Error("join_route_unavailable");
-  const next = new URL(current);
-  next.hash = "#/join";
-  return next;
-}

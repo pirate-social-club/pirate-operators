@@ -1,3 +1,4 @@
+import { fallbackUserName } from "../fallback-name.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   Avatar,
@@ -168,13 +169,13 @@ export function CommunityAccountSettings(
           {(value) => (
             <div class="flex items-center gap-3 pb-4 pt-2">
               <Avatar
-                fallback={value().profile.displayName ?? "Profile"}
+                fallback={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
                 src={value().profile.avatarRef ?? undefined}
-                fallbackSeed={value().profile.displayName ?? "Profile"}
+                fallbackSeed={value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
               />
               <div class="min-w-0">
                 <Type as="p" variant="body-strong" class="truncate">
-                  {value().profile.displayName ?? "Profile"}
+                  {value().profile.displayName ?? fallbackUserName(value().profile.authorId)}
                 </Type>
               </div>
             </div>
@@ -208,19 +209,6 @@ export function CommunityAccountSettings(
                     onClick={() => props.navigate("/wallet")}
                   >
                     <span>Wallet</span>
-                    <IconCaretRight
-                      aria-hidden="true"
-                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
-                    />
-                  </button>
-                </Show>
-                <Show when={props.canChooseName}>
-                  <button
-                    type="button"
-                    class={settingsRowClass}
-                    onClick={() => props.chooseName?.()}
-                  >
-                    <span>Choose your name</span>
                     <IconCaretRight
                       aria-hidden="true"
                       class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
