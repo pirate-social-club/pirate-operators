@@ -290,6 +290,9 @@ export class TelegramStudyService {
               reservation: {
                 keyGeneration: this.options.speech.config.keyGeneration,
                 started: false,
+                ...(this.options.speech.config.sharedAdmission
+                  ? { shared: true }
+                  : {}),
               },
             }
           : {}),

@@ -51,6 +51,15 @@ export interface TelegramSpeechAdmission {
     evidenceDigest: string,
   ): unknown | Promise<unknown>;
 }
+export interface LegacyTelegramSpeechAdmission {
+  keyGeneration: string;
+  get(id: string): unknown | Promise<unknown>;
+  resolve(
+    id: string,
+    state: "succeeded" | "refused" | "unknown",
+    evidenceDigest: string,
+  ): unknown | Promise<unknown>;
+}
 export interface TelegramVoiceFiles {
   read(actor: ChatActor, voice: TelegramVoiceInput): Promise<Request>;
 }
@@ -86,7 +95,7 @@ export interface TelegramSpeechJob {
   failure: string | null;
   dispatchToken?: string;
   submissionStarted?: boolean;
-  reservation?: { keyGeneration: string; started: boolean };
+  reservation?: { keyGeneration: string; started: boolean; shared?: boolean };
   resolution?: {
     state: "succeeded" | "refused" | "unknown";
     evidenceDigest: string;
@@ -114,8 +123,9 @@ const capacityRefused = (error: unknown) =>
   ].includes(error.message);
 export class TelegramTrialSpeech {
   readonly store: TelegramJournal;
-  readonly config: { communityId: string; keyGeneration: string };
+  readonly config: { communityId: string; keyGeneration: string; sharedAdmission?: boolean };
   readonly admission: TelegramSpeechAdmission;
+  readonly legacyAdmission?: LegacyTelegramSpeechAdmission;
   readonly transcriber: StudyTranscriber;
   readonly files: TelegramVoiceFiles;
   readonly permit: (job: TelegramSpeechJob) => void | Promise<void>;
@@ -124,8 +134,9 @@ export class TelegramTrialSpeech {
   readonly grading: TelegramTrialGradingPort;
   constructor(options: {
     store: TelegramJournal;
-    config: { communityId: string; keyGeneration: string };
+    config: { communityId: string; keyGeneration: string; sharedAdmission?: boolean };
     admission: TelegramSpeechAdmission;
+    legacyAdmission?: LegacyTelegramSpeechAdmission;
     transcriber: StudyTranscriber;
     files: TelegramVoiceFiles;
     permit: (job: TelegramSpeechJob) => void | Promise<void>;
@@ -136,6 +147,7 @@ export class TelegramTrialSpeech {
     this.store = options.store;
     this.config = options.config;
     this.admission = options.admission;
+    this.legacyAdmission = options.legacyAdmission;
     this.transcriber = options.transcriber;
     this.files = options.files;
     this.permit = options.permit;
@@ -178,38 +190,90 @@ export class TelegramTrialSpeech {
   private requestId(job: TelegramSpeechJob) {
     return "telegram:" + job.id + ":" + job.retry;
   }
-  private sameAdmissionScope(job: TelegramSpeechJob) {
-    return (
-      job.actor.communityId === this.config.communityId &&
-      (!job.reservation ||
-        job.reservation.keyGeneration === this.config.keyGeneration)
+  private isLegacyReservation(job: TelegramSpeechJob) {
+    return Boolean(
+      this.legacyAdmission &&
+        job.reservation?.started &&
+        !job.reservation.shared &&
+        job.reservation.keyGeneration === this.legacyAdmission.keyGeneration,
     );
   }
-  private async reservationStatus(job: TelegramSpeechJob) {
-    if (!this.sameAdmissionScope(job)) return null;
-    try {
-      const row = (await this.admission.get(this.requestId(job))) as {
-        state?: string;
-        evidenceDigest?: string | null;
-        payloadDigest?: string;
-        communityId?: string;
-        keyGeneration?: string;
-      } | null;
-      if (
-        !row ||
-        (job.audioDigest &&
-          row.payloadDigest !== undefined &&
-          row.payloadDigest !== job.audioDigest) ||
-        (row.communityId !== undefined &&
-          row.communityId !== this.config.communityId) ||
-        (row.keyGeneration !== undefined &&
-          row.keyGeneration !== this.config.keyGeneration)
-      )
-        return null;
-      return row;
-    } catch {
-      return null;
+  private sameAdmissionScope(job: TelegramSpeechJob) {
+    if (job.actor.communityId !== this.config.communityId) return false;
+    if (!job.reservation || !job.reservation.started) return true;
+    if (job.reservation.keyGeneration === this.config.keyGeneration) return true;
+    return this.isLegacyReservation(job);
+  }
+  private admissionForExisting(job: TelegramSpeechJob): {
+    kind: "legacy" | "primary";
+    keyGeneration: string;
+    port: Pick<TelegramSpeechAdmission, "get" | "resolve">;
+  } | null {
+    if (job.actor.communityId !== this.config.communityId) return null;
+    if (this.isLegacyReservation(job) && this.legacyAdmission) {
+      return {
+        kind: "legacy",
+        keyGeneration: this.legacyAdmission.keyGeneration,
+        port: this.legacyAdmission,
+      };
     }
+    if (
+      !job.reservation ||
+      job.reservation.keyGeneration === this.config.keyGeneration
+    ) {
+      return {
+        kind: "primary",
+        keyGeneration: this.config.keyGeneration,
+        port: this.admission,
+      };
+    }
+    return null;
+  }
+  private async readReservation(job: TelegramSpeechJob): Promise<
+    | {
+        state: "found";
+        row: {
+          state?: string;
+          evidenceDigest?: string | null;
+          payloadDigest?: string;
+          communityId?: string;
+          keyGeneration?: string;
+        };
+      }
+    | { state: "absent" }
+    | { state: "unavailable" }
+    | { state: "mismatch" }
+  > {
+    const owner = this.admissionForExisting(job);
+    if (!owner) return { state: "mismatch" };
+    let row: {
+      state?: string;
+      evidenceDigest?: string | null;
+      payloadDigest?: string;
+      communityId?: string;
+      keyGeneration?: string;
+    } | null;
+    try {
+      row = (await owner.port.get(this.requestId(job))) as typeof row;
+    } catch {
+      return { state: "unavailable" };
+    }
+    if (!row) return { state: "absent" };
+    if (
+      (job.audioDigest &&
+        row.payloadDigest !== undefined &&
+        row.payloadDigest !== job.audioDigest) ||
+      (row.communityId !== undefined &&
+        row.communityId !== this.config.communityId) ||
+      (row.keyGeneration !== undefined &&
+        row.keyGeneration !== owner.keyGeneration)
+    )
+      return { state: "mismatch" };
+    return { state: "found", row };
+  }
+  private async reservationStatus(job: TelegramSpeechJob) {
+    const lookup = await this.readReservation(job);
+    return lookup.state === "found" ? lookup.row : null;
   }
   private context(job: TelegramSpeechJob) {
     return {
@@ -222,11 +286,26 @@ export class TelegramTrialSpeech {
     };
   }
   private async release(job: TelegramSpeechJob) {
-    const row = await this.reservationStatus(job);
-    if (!row) {
-      // Absence is inconclusive while a reserve RPC may still commit.
+    const owner = this.admissionForExisting(job);
+    if (!owner) return this.get(job.id);
+    const lookup = await this.readReservation(job);
+    if (lookup.state === "unavailable" || lookup.state === "mismatch") {
       return this.get(job.id);
     }
+    if (lookup.state === "absent") {
+      // For a remote SPEECH_BUDGET RPC, absence is inconclusive while a reserve
+      // RPC may still commit. For the retired synchronous local SQLite ledger
+      // in this same DO, a successful get returning null proves no local
+      // reservation committed.
+      if (owner.kind !== "legacy") return this.get(job.id);
+      return this.advance(job, {
+        state: job.releaseTo ?? "cancelled",
+        finishedAt: this.now(),
+        voice: null,
+        resolution: undefined,
+      });
+    }
+    const row = lookup.row;
     let evidenceDigest = row.evidenceDigest ?? undefined;
     if (row.state === "reserved" || row.state === "dispatched") {
       const requestId = this.requestId(job);
@@ -235,7 +314,7 @@ export class TelegramTrialSpeech {
         reason: "telegram_submission_not_started",
       });
       try {
-        await this.admission.resolve(requestId, "refused", evidenceDigest);
+        await owner.port.resolve(requestId, "refused", evidenceDigest);
       } catch {
         return this.get(job.id);
       }
@@ -294,9 +373,11 @@ export class TelegramTrialSpeech {
     return this.stopUnsent(job, "cancelled", "telegram_authority_changed");
   }
   private async settle(job: TelegramSpeechJob) {
+    const owner = this.admissionForExisting(job);
+    if (!owner) return this.get(job.id);
     const resolution = job.resolution!;
     try {
-      await this.admission.resolve(
+      await owner.port.resolve(
         this.requestId(job),
         resolution.state,
         resolution.evidenceDigest,
@@ -487,8 +568,52 @@ export class TelegramTrialSpeech {
       return this.stopUnsent(job, "cancelled", "telegram_recording_expired");
     const ownership = telegramWorkClaim<TelegramSpeechJob>(this.store, id);
     if (activeSubmission(job)) {
+      const owner = this.admissionForExisting(job);
+      if (owner?.kind === "legacy") {
+        // Release any unsent reservation in the retired local ledger before
+        // re-queuing onto the shared SPEECH_BUDGET ledger so new provider calls
+        // are always governed by the signed SPEECH_ADMISSION_CONFIG policy.
+        // Only a successful read returning absent or refused/cancelled may
+        // requeue; errors or incompatible rows keep the legacy job retryable.
+        const lookup = await this.readReservation(job);
+        if (lookup.state === "unavailable" || lookup.state === "mismatch") {
+          return this.get(id);
+        }
+        if (lookup.state === "found") {
+          const existing = lookup.row;
+          if (existing.state === "reserved" || existing.state === "dispatched") {
+            try {
+              await owner.port.resolve(
+                this.requestId(job),
+                "refused",
+                digest({
+                  requestId: this.requestId(job),
+                  reason: "telegram_switched_to_shared_admission",
+                }),
+              );
+            } catch {
+              return this.get(id);
+            }
+          } else if (
+            existing.state !== "refused" &&
+            existing.state !== "cancelled"
+          ) {
+            return this.recover(job);
+          }
+        }
+      }
       job = ownership.resetUnsent(job) ?? this.get(id);
       if (job.state !== "queued") return job;
+      if (owner?.kind === "legacy") {
+        job = this.advance(job, {
+          reservation: {
+            keyGeneration: this.config.keyGeneration,
+            started: false,
+            ...(this.config.sharedAdmission ? { shared: true } : {}),
+          },
+        });
+        if (job.state !== "queued") return job;
+      }
     }
     const audio = await readStudyAudio(
       await this.files.read(job.actor, job.voice!),
@@ -506,6 +631,7 @@ export class TelegramTrialSpeech {
       reservation: {
         keyGeneration: this.config.keyGeneration,
         started: hadReservation,
+        ...(this.config.sharedAdmission ? { shared: true } : {}),
       },
     });
     if (!claimed) return this.get(id);
@@ -522,7 +648,8 @@ export class TelegramTrialSpeech {
       });
       try {
         await this.admission.reserve({
-          ...this.config,
+          communityId: this.config.communityId,
+          keyGeneration: this.config.keyGeneration,
           channel: "telegram-trial",
           requestId,
           payloadDigest: audioDigest,
