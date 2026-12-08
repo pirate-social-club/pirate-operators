@@ -1338,13 +1338,13 @@ test(
     await videoSwitch.waitFor({ state: "visible" });
     assert.equal(
       await videoSwitch.getAttribute("aria-label"),
-      "Show publicly if it passes",
+      "Post if it passes",
       "Review switch must carry the December 2 ruling label",
     );
     assert.equal(
       await videoSwitch.getAttribute("aria-checked"),
       "true",
-      "Show publicly if it passes switch must be default-on on Review screen",
+      "Post if it passes switch must be default-on on Review screen",
     );
     const submitBtn = m2Page.getByRole("button", { name: "Submit for review", exact: true });
     await submitBtn.waitFor({ state: "visible" });
@@ -1377,7 +1377,7 @@ test(
     const screenshotReviewOn = join(evidenceDir, "01-participant-review-default-on.png");
     await m2Page.screenshot({ path: screenshotReviewOn });
 
-    // Participant toggles "Show publicly if it passes" OFF before submitting.
+    // Participant toggles "Post if it passes" OFF before submitting.
     await videoSwitch.click();
     assert.equal(
       await videoSwitch.getAttribute("aria-checked"),
@@ -1509,7 +1509,7 @@ test(
 
     await previewRecordingBtn.click();
     const operatorPlayback = await pollUntil(
-      "Operator decoded private <video> playback (even with Show publicly if it passes OFF)",
+      "Operator decoded private <video> playback (even with Post if it passes OFF)",
       async () => {
         const state = await opPage.evaluate(async () => {
           const video = document.querySelector("video[data-dance-operator-video]") as HTMLVideoElement | null;
@@ -1624,7 +1624,7 @@ test(
       participantSubmission: {
         captureId: capture.captureId,
         mediaId: privateMediaId,
-        switchLabel: "Show publicly if it passes",
+        switchLabel: "Post if it passes",
         defaultSwitchChecked: true,
         toggledOffBeforeSubmit: true,
         submittedShowPubliclyIfPassed: submittedReview.receipt.showPubliclyIfPassed,

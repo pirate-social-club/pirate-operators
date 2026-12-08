@@ -80,7 +80,7 @@ export const Desktop = {
   globals: { viewport: { value: "danceDesktop" } },
 };
 // Legacy v1 capture: a v1 take carries no public-video choice, so Review must
-// not offer "Show publicly if it passes". Private v2 takes are covered by
+// not offer "Post if it passes". Private v2 takes are covered by
 // Dance/Flows/Private review (dance-private-review.stories.tsx).
 export const RecordAndReview = {
   name: "Record and review (legacy v1 capture)",
@@ -99,7 +99,7 @@ export const RecordAndReview = {
     const media = root.querySelector('video[aria-label="Your private recording"]');
     if (media?.hasAttribute("controls") || !root.querySelector('button[aria-label="Back to dance"]') || ![...root.querySelectorAll("button")].some(b => b.textContent?.trim() === "Play recording")) throw new globalThis.Error("Review must keep full-media playback and direct exit");
     for (const copy of ["Perform the whole selected dance, keeping your full body visible.", "This recording is private. Public posting is not enabled.", "Same rewards either way."]) if (root.textContent?.includes(copy)) throw new globalThis.Error("Rejected product copy returned");
-    if (root.textContent?.includes("Show publicly if it passes"))
+    if (root.textContent?.includes("Post if it passes"))
       throw new globalThis.Error("A legacy v1 take must not offer the public choice");
   },
 };

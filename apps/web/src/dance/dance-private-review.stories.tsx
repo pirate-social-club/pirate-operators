@@ -1,4 +1,4 @@
-// Private v2 Dance takes: the dancer's "Show publicly if it passes" choice on
+// Private v2 Dance takes: the dancer's "Post if it passes" choice on
 // Review, and the three settled results. Every song allows members' videos, so
 // the choice is always offered on phone. Captures and reviews are the real
 // private v2 shapes from test/dance-private-v2-fixtures.ts; ports are
@@ -25,7 +25,7 @@ export default {
     docs: {
       description: {
         component:
-          "Actual DanceReviewPage and DanceResultPage on private v2 takes. Review offers \"Show publicly if it passes\"; results are passed and posted, passed and kept private, and not passed. Simulated ports; no provider, chain or upload acceptance.",
+          "Actual DanceReviewPage and DanceResultPage on private v2 takes. Review offers \"Post if it passes\"; results are passed and posted, passed and kept private, and not passed. Simulated ports; no provider, chain or upload acceptance.",
       },
     },
   },
@@ -49,9 +49,9 @@ export const ReviewWithSharingChoice = {
     const toggle = await waitFor(
       () =>
         root.querySelector<HTMLButtonElement>(
-          'button[role="switch"][aria-label="Show publicly if it passes"]',
+          'button[role="switch"][aria-label="Post if it passes"]',
         ),
-      "the Show publicly if it passes switch",
+      "the Post if it passes switch",
     );
     if (toggle.getAttribute("aria-checked") !== "true")
       throw new globalThis.Error("Sharing should default to on");
