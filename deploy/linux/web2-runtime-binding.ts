@@ -75,6 +75,7 @@ import {
 } from "./web2-live-release.ts";
 import {
   applyWeb2PirateNamesToGraph,
+  assertDurablePirateNamesSigningKeyStorage,
   assertNoDirectPirateNamesGraphBindings,
   ensureWeb2PirateNamesSigningKey,
   validateWeb2PirateNamesPolicy,
@@ -302,6 +303,11 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   assertNoDirectPirateNamesGraphBindings(policy.graph);
   if (policy.pirateNames) {
     validateWeb2PirateNamesPolicy(policy.pirateNames, policy.origin);
+    if (policy.pirateNames.enabled && !policy.graph.fixtureTransport) {
+      await assertDurablePirateNamesSigningKeyStorage(
+        policy.pirateNames.signingKeyFile,
+      );
+    }
   }
   if (policy.privatePractice) {
     assert(
@@ -593,6 +599,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       await ensureWeb2PirateNamesSigningKey({
         signingKeyFile: policy.pirateNames.signingKeyFile,
         publicKeyFile: policy.pirateNames.publicKeyFile,
+        ...(policy.graph.fixtureTransport ? { allowVolatileForTest: true } : {}),
       });
     }
     return {
@@ -713,6 +720,9 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           await ensureWeb2PirateNamesSigningKey({
             signingKeyFile: policy.pirateNames.signingKeyFile,
             publicKeyFile: policy.pirateNames.publicKeyFile,
+            ...(policy.graph.fixtureTransport
+              ? { allowVolatileForTest: true }
+              : {}),
           });
         }
         await authenticate(draft);

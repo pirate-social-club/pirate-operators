@@ -5,8 +5,8 @@
 import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { lstat, open, realpath, statfs } from "node:fs/promises";
+import { basename, dirname, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type { Hex } from "viem";
@@ -23,6 +23,10 @@ export const MIN_PIRATE_NAMES_TIMEOUT_MS = 500;
 export const MAX_PIRATE_NAMES_TIMEOUT_MS = 30_000;
 export const PIRATE_NAMES_PROXY_CONFIG_BINDING = "PIRATE_NAMES_PROXY_CONFIG_JSON";
 export const PIRATE_NAMES_PROXY_SIGNING_KEY_BINDING = "PIRATE_NAMES_PROXY_SIGNING_KEY_PEM";
+export const LINUX_TMPFS_MAGIC = 0x01021994;
+export const LINUX_RAMFS_MAGIC = 0x858458f6;
+
+const VOLATILE_SIGNING_KEY_ROOTS = ["/run", "/var/run", "/dev/shm", "/tmp", "/var/tmp"] as const;
 
 export type Web2PirateNamesPolicySelection =
   | { schema: "pirate.web2-pirate-names-policy/1"; enabled: false }
@@ -87,6 +91,42 @@ function assertPrivatePath(value: unknown, code: string): asserts value is strin
     typeof value === "string" && value.startsWith("/") && value.length > 1 && value.length <= 4096 &&
       !/[\x00-\x1f\x7f]/.test(value) && !value.split("/").includes(".."),
     code,
+  );
+}
+
+/** Refuse signing-key paths under volatile locations (`/run`, `/var/run`,
+ * `/dev/shm`, `/tmp`, `/var/tmp`) that do not survive host reboot. */
+export function assertDurablePirateNamesSigningKeyPath(signingKeyFile: string): void {
+  assertPrivatePath(signingKeyFile, "web2_pirate_names_signing_key_file_invalid");
+  const normalized = posix.normalize(signingKeyFile);
+  for (const root of VOLATILE_SIGNING_KEY_ROOTS) {
+    assert(
+      normalized !== root && !normalized.startsWith(`${root}/`),
+      "web2_pirate_names_signing_key_volatile_path_refused",
+    );
+  }
+}
+
+/** Verify the signing key directory survives reboot: refuses volatile path
+ * prefixes (before and after symlink resolution) and refuses Linux `tmpfs`
+ * (`0x01021994`) / `ramfs` (`0x858458f6`) filesystems via `fs.statfs`. */
+export async function assertDurablePirateNamesSigningKeyStorage(
+  signingKeyFile: string,
+  options?: { statfsFn?: (path: string) => Promise<{ type: number }> },
+): Promise<void> {
+  assertDurablePirateNamesSigningKeyPath(signingKeyFile);
+  let probeDir = dirname(posix.normalize(signingKeyFile));
+  while (!(await pathExists(probeDir))) {
+    const parent = dirname(probeDir);
+    if (parent === probeDir) break;
+    probeDir = parent;
+  }
+  const resolvedDir = await realpath(probeDir);
+  assertDurablePirateNamesSigningKeyPath(resolvedDir);
+  const fsInfo = await (options?.statfsFn ?? statfs)(resolvedDir);
+  assert(
+    fsInfo.type !== LINUX_TMPFS_MAGIC && fsInfo.type !== LINUX_RAMFS_MAGIC,
+    "web2_pirate_names_signing_key_tmpfs_refused",
   );
 }
 
@@ -320,10 +360,15 @@ async function pathExists(path: string): Promise<boolean> {
 export async function ensureWeb2PirateNamesSigningKey(input: {
   signingKeyFile: string;
   publicKeyFile: string;
+  /** Disposable test seam only; production bootstrap, binder, and CLI always enforce durable non-tmpfs storage. */
+  allowVolatileForTest?: boolean;
 }): Promise<Web2PirateNamesKeyMaterializationResult> {
   assertPrivatePath(input.signingKeyFile, "web2_pirate_names_signing_key_file_invalid");
   assertPrivatePath(input.publicKeyFile, "web2_pirate_names_public_key_file_invalid");
   assert(input.signingKeyFile !== input.publicKeyFile, "web2_pirate_names_key_paths_must_be_distinct");
+  if (!input.allowVolatileForTest) {
+    await assertDurablePirateNamesSigningKeyStorage(input.signingKeyFile);
+  }
   await privateDirectory(dirname(input.signingKeyFile));
   await assertCanonicalNonSymlinkDirectory(dirname(input.publicKeyFile));
 
@@ -380,6 +425,7 @@ export async function verifyWeb2PirateNamesSecretCustody(
   graph: NativeGraph,
   expectedCommunityId?: Hex,
   expectedOrigin?: string,
+  options?: { allowVolatileForTest?: boolean },
 ): Promise<void> {
   const appBindings = graph.applicationBindings.filter((e) => e.name.startsWith("PIRATE_NAMES_"));
   const secretBindings = graph.secretBindings.filter((e) => e.name.startsWith("PIRATE_NAMES_"));
@@ -417,6 +463,9 @@ export async function verifyWeb2PirateNamesSecretCustody(
   assertTimeoutMs(parsed.timeoutMs);
   assert(graph.allowedOrigins.includes(claimUrl.origin), "web2_pirate_names_claim_origin_not_allowed");
   assert(graph.secretBindings.filter((e) => e.path === keyEntry!.path).length === 1, "web2_pirate_names_secret_files_must_be_distinct");
+  if (!graph.fixtureTransport && !options?.allowVolatileForTest) {
+    await assertDurablePirateNamesSigningKeyStorage(keyEntry!.path);
+  }
   await readValidatedPrivateEd25519(keyEntry!.path);
 }
 

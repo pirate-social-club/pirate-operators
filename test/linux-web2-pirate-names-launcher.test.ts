@@ -54,13 +54,18 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
+import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
 import {
   applyWeb2PirateNamesToGraph,
+  assertDurablePirateNamesSigningKeyPath,
+  assertDurablePirateNamesSigningKeyStorage,
   assertNoDirectPirateNamesGraphBindings,
   DEFAULT_PIRATE_NAMES_AUDIENCE,
   DEFAULT_PIRATE_NAMES_TOKEN_LIFETIME_SECONDS,
   ensureWeb2PirateNamesSigningKey,
   exportWeb2PirateNamesIssuerEntry,
+  LINUX_RAMFS_MAGIC,
+  LINUX_TMPFS_MAGIC,
   PIRATE_NAMES_PROXY_CONFIG_BINDING,
   PIRATE_NAMES_PROXY_SIGNING_KEY_BINDING,
   validateWeb2PirateNamesPolicy,
@@ -557,6 +562,7 @@ test("golden origin/main digest invariance, policy validation, host key custody,
   const generated = await ensureWeb2PirateNamesSigningKey({
     signingKeyFile,
     publicKeyFile,
+    allowVolatileForTest: true,
   });
   assert.equal(generated.created, true);
   assert.match(
@@ -574,6 +580,7 @@ test("golden origin/main digest invariance, policy validation, host key custody,
   const secondEnsure = await ensureWeb2PirateNamesSigningKey({
     signingKeyFile,
     publicKeyFile,
+    allowVolatileForTest: true,
   });
   assert.equal(secondEnsure.created, false);
   assert.equal(secondEnsure.publicKeyPem, generated.publicKeyPem);
@@ -584,6 +591,7 @@ test("golden origin/main digest invariance, policy validation, host key custody,
   const restoredPub = await ensureWeb2PirateNamesSigningKey({
     signingKeyFile,
     publicKeyFile,
+    allowVolatileForTest: true,
   });
   assert.equal(restoredPub.created, false);
   assert.equal(restoredPub.publicKeyPem, generated.publicKeyPem);
@@ -594,7 +602,12 @@ test("golden origin/main digest invariance, policy validation, host key custody,
     .toString();
   await writeFile(publicKeyFile, otherPubPem, { mode: 0o644 });
   await assert.rejects(
-    () => ensureWeb2PirateNamesSigningKey({ signingKeyFile, publicKeyFile }),
+    () =>
+      ensureWeb2PirateNamesSigningKey({
+        signingKeyFile,
+        publicKeyFile,
+        allowVolatileForTest: true,
+      }),
     /web2_pirate_names_public_key_mismatch/,
   );
   await writeFile(publicKeyFile, generated.publicKeyPem, { mode: 0o644 });
@@ -655,6 +668,7 @@ test("golden origin/main digest invariance, policy validation, host key custody,
     enabledResult.graph,
     communityId,
     communityOrigin,
+    { allowVolatileForTest: true },
   );
   await assert.rejects(
     () =>
@@ -662,8 +676,79 @@ test("golden origin/main digest invariance, policy validation, host key custody,
         enabledResult.graph,
         communityId,
         "https://wrong-host.example",
+        { allowVolatileForTest: true },
       ),
     /web2_pirate_names_issuer_must_match_community_host/,
+  );
+
+  // Volatile locations (/run, /var/run, /dev/shm, /tmp, /var/tmp) and tmpfs/ramfs
+  // filesystems are refused on the durable storage path so keys survive reboot.
+  for (const volatilePath of [
+    "/run/pirate/pirate-names-issuer.pkcs8.pem",
+    "/var/run/pirate/pirate-names-issuer.pkcs8.pem",
+    "/dev/shm/pirate/pirate-names-issuer.pkcs8.pem",
+    "/tmp/pirate/pirate-names-issuer.pkcs8.pem",
+    "//tmp/pirate/pirate-names-issuer.pkcs8.pem",
+    "/var/tmp/pirate/pirate-names-issuer.pkcs8.pem",
+  ]) {
+    assert.throws(
+      () => assertDurablePirateNamesSigningKeyPath(volatilePath),
+      /web2_pirate_names_signing_key_volatile_path_refused/,
+    );
+    await assert.rejects(
+      () => assertDurablePirateNamesSigningKeyStorage(volatilePath),
+      /web2_pirate_names_signing_key_volatile_path_refused/,
+    );
+    await assert.rejects(
+      () =>
+        ensureWeb2PirateNamesSigningKey({
+          signingKeyFile: volatilePath,
+          publicKeyFile,
+        }),
+      /web2_pirate_names_signing_key_volatile_path_refused/,
+    );
+    await assert.rejects(
+      () =>
+        verifyWeb2PirateNamesSecretCustody(
+          {
+            ...enabledResult.graph,
+            secretBindings: enabledResult.graph.secretBindings.map((s) =>
+              s.name === PIRATE_NAMES_PROXY_SIGNING_KEY_BINDING
+                ? { ...s, path: volatilePath }
+                : s,
+            ),
+          },
+          communityId,
+          communityOrigin,
+        ),
+      /web2_pirate_names_signing_key_volatile_path_refused/,
+    );
+  }
+  await assert.rejects(
+    () =>
+      assertDurablePirateNamesSigningKeyStorage(
+        "/var/lib/pirate/secrets/pirate-names-issuer.pkcs8.pem",
+        { statfsFn: async () => ({ type: LINUX_TMPFS_MAGIC }) },
+      ),
+    /web2_pirate_names_signing_key_tmpfs_refused/,
+  );
+  await assert.rejects(
+    () =>
+      assertDurablePirateNamesSigningKeyStorage(
+        "/var/lib/pirate/secrets/pirate-names-issuer.pkcs8.pem",
+        { statfsFn: async () => ({ type: LINUX_RAMFS_MAGIC }) },
+      ),
+    /web2_pirate_names_signing_key_tmpfs_refused/,
+  );
+  // Real tmpfs mount symlinked from a non-volatile path is also refused.
+  const volatileSymlinkDir = join(dir, "link-to-shm");
+  await symlink("/dev/shm", volatileSymlinkDir);
+  await assert.rejects(
+    () =>
+      assertDurablePirateNamesSigningKeyStorage(
+        join(volatileSymlinkDir, "pirate-names-issuer.pkcs8.pem"),
+      ),
+    /web2_pirate_names_signing_key_volatile_path_refused/,
   );
 
   // Symlinked secret key fails closed.
@@ -681,13 +766,19 @@ test("golden origin/main digest invariance, policy validation, host key custody,
       },
       communityId,
       communityOrigin,
+      { allowVolatileForTest: true },
     ),
   );
 
   // Lost signing key while publicKeyFile exists MUST refuse (never mint a new identity).
   await rm(signingKeyFile);
   await assert.rejects(
-    () => ensureWeb2PirateNamesSigningKey({ signingKeyFile, publicKeyFile }),
+    () =>
+      ensureWeb2PirateNamesSigningKey({
+        signingKeyFile,
+        publicKeyFile,
+        allowVolatileForTest: true,
+      }),
     /web2_pirate_names_signing_key_lost_public_key_exists/,
   );
   await assert.rejects(() => lstat(signingKeyFile));
@@ -697,6 +788,7 @@ test("golden origin/main digest invariance, policy validation, host key custody,
       enabledResult.graph,
       communityId,
       communityOrigin,
+      { allowVolatileForTest: true },
     ),
   );
   await assert.rejects(() => lstat(signingKeyFile));
@@ -1856,11 +1948,115 @@ if (cmd[0] === "info") {
       `disabled launcher exit: ${disabledLauncher.logs()}`,
     );
 
-    // 6. PART B — ENABLED INSTALL: host key generation during bind, SPKI handoff to local startPirateNameClaimServer.
+    // 6. PART B — ENABLED INSTALL: production binder refuses volatile signingKeyFile, then host key generation + SPKI handoff.
     const signingKeyFile = join(secretsDir, "pirate-names-issuer.pkcs8.pem");
     const publicKeyFile = join(planDir, "pirate-names-issuer.spki.pem");
     const keyId = "launch-20261208";
     const audience = DEFAULT_PIRATE_NAMES_AUDIENCE;
+
+    // Production binder (without fixtureTransport) refuses volatile /run, /dev/shm, /tmp, /var/tmp signingKeyFile.
+    for (const volatilePath of [
+      "/run/pirate/pirate-names-issuer.pkcs8.pem",
+      "/dev/shm/pirate/pirate-names-issuer.pkcs8.pem",
+      "/tmp/pirate/pirate-names-issuer.pkcs8.pem",
+      "/var/tmp/pirate/pirate-names-issuer.pkcs8.pem",
+    ]) {
+      const prodPolicy = await makeBindingPolicy(
+        planDir,
+        join(planDir, "web2-host-admission.json"),
+        {
+          schema: WEB2_PIRATE_NAMES_POLICY_SCHEMA,
+          enabled: true,
+          claimServiceBaseUrl: claimOrigin,
+          audience,
+          issuer: originHost,
+          keyId,
+          signingKeyFile: volatilePath,
+          publicKeyFile,
+          tokenLifetimeSeconds: 60,
+        },
+        dirs,
+      );
+      delete prodPolicy.graph.fixtureTransport;
+      await assert.rejects(
+        () =>
+          createWeb2RuntimeBinder(
+            {
+              bootstrap: signedBootstrap,
+              trust: releaseTrust,
+              policy: signRecord(prodPolicy, releaseTrust, releasePkcs8),
+              lease,
+              chain: binderChain,
+              now: () => Date.now(),
+              signRelease: async (body) =>
+                signRecord(body, releaseTrust, releasePkcs8),
+              signApplicationRelease: async (body) =>
+                signRecord(body, releaseTrust, releasePkcs8),
+              signAdmission: async (body) =>
+                signRecord(body, releaseTrust, releasePkcs8),
+              signProfile: async (body) =>
+                signRecord(body, releaseTrust, releasePkcs8),
+            },
+            wizardDir,
+          ),
+        /web2_pirate_names_signing_key_volatile_path_refused/,
+      );
+    }
+
+    // Production bootstrap (createProductionWeb2BootstrapInputs) also refuses volatile signingKeyFile.
+    const volatileBootstrapPolicy = await makeBindingPolicy(
+      planDir,
+      join(planDir, "web2-host-admission.json"),
+      {
+        schema: WEB2_PIRATE_NAMES_POLICY_SCHEMA,
+        enabled: true,
+        claimServiceBaseUrl: claimOrigin,
+        audience,
+        issuer: originHost,
+        keyId,
+        signingKeyFile: "/run/pirate/pirate-names-issuer.pkcs8.pem",
+        publicKeyFile,
+        tokenLifetimeSeconds: 60,
+      },
+      dirs,
+    );
+    delete volatileBootstrapPolicy.graph.fixtureTransport;
+    const volatileBootstrapFile = join(secretsDir, "volatile-backend.json");
+    await writeFile(
+      volatileBootstrapFile,
+      JSON.stringify({
+        schema: "pirate.production-web2-bootstrap/1",
+        installationId,
+        controlDirectory: leaseDir,
+        bootstrap: signedBootstrap,
+        trust: releaseTrust,
+        bindingPolicy: signRecord(
+          volatileBootstrapPolicy,
+          releaseTrust,
+          releasePkcs8,
+        ),
+        keyAuthenticationFile: readbackKeyFile,
+        keyAgent: {
+          socket: join(privateRuntimeDirectory, "key-agent.sock"),
+          web2SigningDirectory: secretsDir,
+        },
+        managedInputsFile: join(secretsDir, "managed-inputs.json"),
+        managedInputsTrust: releaseTrust,
+        rpcTransportUrl: "https://rpc.fixture.test",
+        signingOrigin: origin,
+        wizardDirectory: wizardDir,
+        media: { keyRef: "media-key", keyGeneration: 1 },
+        speech: { keyRef: "speech-key", keyGeneration: 1 },
+        dns: { serverIpv4: "127.0.0.1" },
+        canonicalIngress: { port: listenPort, caFile: tlsCertFile },
+        wizard: { notice: "test", deployment, configuration: input.config, policy: {} },
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => createProductionWeb2BootstrapInputs(volatileBootstrapFile),
+      /web2_pirate_names_signing_key_volatile_path_refused/,
+    );
 
     const enabledBound = await bindAndWriteLaunchConfig(
       planDir,
