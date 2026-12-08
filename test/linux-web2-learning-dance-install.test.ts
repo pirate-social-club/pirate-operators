@@ -4144,6 +4144,70 @@ if (cmd[0] === "info") {
     if (Date.now() < rewardCutoffAt + 300) {
       await new Promise((r) => setTimeout(r, rewardCutoffAt + 300 - Date.now()));
     }
+    // Because offer_installed_01 omits explicit resultSources on this combined
+    // Study+Karaoke+Dance install, it pins both Karaoke and Dance with
+    // closureVersion=1 and must wait for a confirmed chain cutoff on Anvil.
+    const preSealOverviewRes = await rt.call("/api/operator/rewards", {
+      headers: { cookie: reviewer.cookie },
+    });
+    assert.equal(
+      preSealOverviewRes.status,
+      200,
+      await preSealOverviewRes.clone().text(),
+    );
+    const preSealOverview = (await preSealOverviewRes.json()) as {
+      closeReadiness: { offers: Record<string, { state: string }> };
+    };
+    assert.equal(
+      preSealOverview.closeReadiness.offers[rewardOfferId]?.state,
+      "awaiting_confirmation",
+    );
+    const preSealCloseRes = await rt.call(
+      `/api/operator/rewards/offers/${rewardOfferId}/close`,
+      { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },
+    );
+    assert.equal(preSealCloseRes.status, 409);
+    assert.match(await preSealCloseRes.text(), /reward_cutoff_not_confirmed/);
+
+    // Advance Anvil with one block strictly inside [rewardOpensAt, rewardCutoffAt)
+    // and one block at/after rewardCutoffAt (waiting for wall clock so Anvil stays
+    // aligned with Date.now() for subsequent Dance verdict steps).
+    const latestBeforeCutoff = await anvil.client.getBlock({ blockTag: "latest" });
+    const latestTs = Number(latestBeforeCutoff.timestamp);
+    const openSec = Math.ceil(rewardOpensAt / 1000);
+    const cutoffSec = Math.ceil(rewardCutoffAt / 1000);
+    const inWindowTs = Math.max(latestTs + 1, openSec);
+    assert.ok(
+      inWindowTs * 1000 < rewardCutoffAt,
+      `expected in-window Anvil timestamp < rewardCutoffAt (${inWindowTs * 1000} vs ${rewardCutoffAt})`,
+    );
+    const postCutoffTs = Math.max(inWindowTs + 1, cutoffSec);
+    if (Date.now() < postCutoffTs * 1000 + 100) {
+      await new Promise((r) =>
+        setTimeout(r, postCutoffTs * 1000 + 100 - Date.now()),
+      );
+    }
+    await anvil.rpc("evm_setNextBlockTimestamp", [inWindowTs]);
+    await anvil.rpc("evm_mine", []);
+    await anvil.rpc("evm_setNextBlockTimestamp", [postCutoffTs]);
+    await anvil.rpc("evm_mine", []);
+
+    const postSealOverviewRes = await rt.call("/api/operator/rewards", {
+      headers: { cookie: reviewer.cookie },
+    });
+    assert.equal(
+      postSealOverviewRes.status,
+      200,
+      await postSealOverviewRes.clone().text(),
+    );
+    const postSealOverview = (await postSealOverviewRes.json()) as {
+      closeReadiness: { offers: Record<string, { state: string }> };
+    };
+    assert.equal(
+      postSealOverview.closeReadiness.offers[rewardOfferId]?.state,
+      "ready",
+    );
+
     const closeOfferRes = await rt.call(
       `/api/operator/rewards/offers/${rewardOfferId}/close`,
       { method: "POST", headers: rewardHeaders(reviewer), body: "{}" },

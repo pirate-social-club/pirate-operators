@@ -56,7 +56,10 @@ import {
   readPublicKaraokeResults,
   readPublicStudyResults,
 } from "./learning-public-readback.ts";
-import { createCanonicalChainVerdictPublisherFromEnv } from "./dance-canonical-verdict-publisher.ts";
+import {
+  createCanonicalChainVerdictPublisherFromEnv,
+  createCanonicalDanceV2RewardReaderFromEnv,
+} from "./dance-canonical-verdict-publisher.ts";
 import {
   installationReadbackMessage,
   installationReadbackTypedData,
@@ -1158,22 +1161,50 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
+      const web2DanceRewardReader =
+        web2 &&
+        profile.mode === "simulated" &&
+        privatePractice?.activities.dance?.kind === "private-v2" &&
+        env.DANCE_PRIVATE_V2_SOURCE_JSON
+          ? createCanonicalDanceV2RewardReaderFromEnv({
+              sourceJson: env.DANCE_PRIVATE_V2_SOURCE_JSON,
+              db: env.DB,
+              config,
+              reads: publicReads,
+            })
+          : undefined;
+      const hasWeb2KaraokeRewards = Boolean(
+        privatePractice?.activities.karaoke && env.KARAOKE_OPERATOR_ADDRESS,
+      );
       const web2SimulatedSources =
         web2 &&
         profile.mode === "simulated" &&
-        privatePractice?.activities.karaoke &&
-        env.KARAOKE_OPERATOR_ADDRESS &&
-        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined
+        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
+        (hasWeb2KaraokeRewards || web2DanceRewardReader !== undefined)
           ? web2SimulatedSongRewardSources({
               db: env.DB,
               config,
               profile,
-              operatorAddress: env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address,
-              signatureChainId: Number(
-                env.KARAOKE_SIGNATURE_CHAIN_ID ??
-                  env.KARAOKE_PAYMENT_CHAIN_ID ??
-                  config.chainId,
-              ),
+              ...(hasWeb2KaraokeRewards
+                ? {
+                    operatorAddress:
+                      env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address,
+                    signatureChainId: Number(
+                      env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                        env.KARAOKE_PAYMENT_CHAIN_ID ??
+                        config.chainId,
+                    ),
+                  }
+                : {}),
+              ...(web2DanceRewardReader
+                ? {
+                    dance: {
+                      sourceHash: web2DanceRewardReader.source.sourceHash,
+                      reader: web2DanceRewardReader.reader,
+                      reads: publicReads,
+                    },
+                  }
+                : {}),
               prizeUsdcAtomic: env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC,
             })
           : undefined;
@@ -1243,6 +1274,24 @@ async function communityFetchBusiness(
                 },
               }
           : rewardVeryProvider(fetch));
+      const readChainCutoffTimestamp = () =>
+        confirmedRewardTimestamp(
+          {
+            chainId: () => publicReads.client.getChainId(),
+            safeTimestampSeconds: async () =>
+              (
+                await publicReads.client.getBlock({
+                  blockTag: "safe",
+                })
+              ).timestamp,
+          },
+          profile.chainId,
+        );
+      const needsWeb2DanceClosureClock =
+        web2 &&
+        profile.mode === "simulated" &&
+        ports.rewards?.confirmedCutoffTimestamp === undefined &&
+        Boolean(web2DanceRewardReader || sources?.closure);
       const result = await rewardsCommunityApi(
         request,
         {
@@ -1258,19 +1307,19 @@ async function communityFetchBusiness(
               ? () => Promise.resolve((ports.now ?? Date.now)())
               : ports.rewards
                 ? undefined
-                : () =>
-                    confirmedRewardTimestamp(
-                      {
-                        chainId: () => publicReads.client.getChainId(),
-                        safeTimestampSeconds: async () =>
-                          (
-                            await publicReads.client.getBlock({
-                              blockTag: "safe",
-                            })
-                          ).timestamp,
-                      },
-                      profile.chainId,
-                    )),
+                : readChainCutoffTimestamp),
+          ...(needsWeb2DanceClosureClock
+            ? {
+                closureConfirmedCutoffTimestamp:
+                  ports.rewards?.closureConfirmedCutoffTimestamp ??
+                  readChainCutoffTimestamp,
+              }
+            : ports.rewards?.closureConfirmedCutoffTimestamp
+              ? {
+                  closureConfirmedCutoffTimestamp:
+                    ports.rewards.closureConfirmedCutoffTimestamp,
+                }
+              : {}),
           songs:
             ports.rewards?.songs ??
             (async () =>

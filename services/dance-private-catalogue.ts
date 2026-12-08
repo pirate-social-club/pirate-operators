@@ -1,7 +1,8 @@
 /** Fresh private practice over the existing selected-song tables and Posts
  * proof. Policy activation is explicit; historical V4 context is never inferred
  * as private V2 policy. No public grant or learning-authority read occurs here. */
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
+import { danceOfferId } from "../packages/dance-chain/v2/wire.ts";
 import {
   bytes32,
   canonical,
@@ -17,6 +18,7 @@ import {
   type DanceConsentPolicy,
   type DanceFence,
   type DanceReviewerConsentPolicy,
+  type DanceSourcePin,
 } from "../packages/dance/contracts.ts";
 import { danceId } from "../packages/dance/validation.ts";
 import type { PrivateCaptureV2 } from "../packages/dance/capture-v2.ts";
@@ -88,6 +90,7 @@ export function createDancePrivateCatalogue(input: {
   operator?: (
     actor: DancePrivateActor,
   ) => Promise<{ allowed: boolean; fences: readonly DanceFence[] }>;
+  verdictSourcePin?: DanceSourcePin;
   now?: () => number;
 }) {
   const { db } = input,
@@ -240,14 +243,19 @@ export function createDancePrivateCatalogue(input: {
       .prepare("SELECT * FROM reward_offers WHERE program_id=? AND offer_id=?")
       .bind(s.offerProgramId, s.offer.offerId)
       .first<OfferRow>();
+    const viewed = row ? offerView(row) : null;
     insist(
       row &&
+        viewed &&
         row.state === "open" &&
         row.song_key === resources.songKeyForPost(s.postId) &&
         row.input_hash === s.offer.inputHash &&
-        hashJson(offerInput(offerView(row))) === row.input_hash &&
+        hashJson(offerInput(viewed)) === row.input_hash &&
         row.opens_at === s.offer.opensAtMs &&
-        row.cutoff_at === s.offer.cutoffAtMs,
+        row.cutoff_at === s.offer.cutoffAtMs &&
+        viewed.resultSources?.some(
+          (hash) => hash.toLowerCase() === s.offer!.sourceHash.toLowerCase(),
+        ),
       "dance_offer_changed",
       409,
     );
@@ -466,28 +474,90 @@ export function createDancePrivateCatalogue(input: {
     songKey: string,
     cursor: string | null,
   ) {
-    bytes32(songKey);
+    const normalizedSongKey = bytes32(songKey);
     insist(cursor === null, "dance_invalid_cursor", 409);
-    const rows = await db
+    const nonOfferRows = (
+      await db
+        .prepare(
+          "SELECT reference_id,offer_id FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id='' ORDER BY reference_id LIMIT 21",
+        )
+        .bind(community, normalizedSongKey)
+        .all<{ reference_id: string; offer_id: string }>()
+    ).results;
+    insist(nonOfferRows.length <= 20, "dance_private_catalogue_limit", 503);
+    const hasOfferRows = await db
       .prepare(
-        "SELECT reference_id,offer_id FROM dance_host_selections WHERE community_id=? AND song_key=? ORDER BY reference_id,offer_id LIMIT 21",
+        "SELECT 1 AS present FROM dance_host_selections WHERE community_id=? AND song_key=? AND offer_id!='' LIMIT 1",
       )
-      .bind(community, songKey)
-      .all<{ reference_id: string; offer_id: string }>();
-    insist(rows.results.length <= 20, "dance_private_catalogue_limit", 503);
+      .bind(community, normalizedSongKey)
+      .first<{ present: number }>();
+    let activeOfferRows: { reference_id: string; offer_id: string }[] = [];
+    if (hasOfferRows) {
+      const orphaned = await db
+        .prepare(
+          `SELECT 1 AS orphaned
+           FROM dance_host_selections s
+           WHERE s.community_id=?
+             AND s.song_key=?
+             AND s.offer_id!=''
+             AND NOT EXISTS(
+               SELECT 1 FROM reward_offers o
+               WHERE o.program_id=json_extract(s.body_json,'$.offerProgramId')
+                 AND o.offer_id=s.offer_id
+                 AND o.song_key=s.song_key
+             )
+           LIMIT 1`,
+        )
+        .bind(community, normalizedSongKey)
+        .first<{ orphaned: number }>();
+      insist(!orphaned, "dance_offer_changed", 409);
+      activeOfferRows = (
+        await db
+          .prepare(
+            `SELECT s.reference_id,s.offer_id
+             FROM dance_host_selections s
+             JOIN reward_offers o
+               ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
+              AND o.offer_id=s.offer_id
+              AND o.song_key=s.song_key
+             WHERE s.community_id=?
+               AND s.song_key=?
+               AND s.offer_id!=''
+               AND o.state='open'
+               AND o.opens_at<=${DANCE_DB_NOW}
+               AND o.cutoff_at>${DANCE_DB_NOW}
+             ORDER BY s.reference_id,s.offer_id
+             LIMIT ?`,
+          )
+          .bind(community, normalizedSongKey, 21 - nonOfferRows.length)
+          .all<{ reference_id: string; offer_id: string }>()
+      ).results;
+    }
+    const rows = [...nonOfferRows, ...activeOfferRows].sort((a, b) =>
+      a.reference_id < b.reference_id
+        ? -1
+        : a.reference_id > b.reference_id
+          ? 1
+          : a.offer_id < b.offer_id
+            ? -1
+            : a.offer_id > b.offer_id
+              ? 1
+              : 0,
+    );
+    insist(rows.length <= 20, "dance_private_catalogue_limit", 503);
     const choices = [],
       op = await operator(actor),
       fences = [...op.fences];
-    for (const row of rows.results) {
+    for (const row of rows) {
       const chosen = await resources.selected(
-          songKey,
+          normalizedSongKey,
           row.reference_id || null,
           row.offer_id || null,
         ),
         s = chosen.song;
       const target = {
         communityId: community,
-        songKey,
+        songKey: normalizedSongKey,
         songRevision: s.songRevision,
         audioSha256: s.audioSha256,
         reference: s.reference
@@ -594,6 +664,7 @@ export function createDancePrivateCatalogue(input: {
     options: {
       startSample?: number;
       durationSamples?: number;
+      offerId?: string;
       sessionFences?: readonly DanceFence[];
       probe?: Parameters<typeof projectPublishedSongDanceSelection>[0]["probe"];
     } = {},
@@ -620,6 +691,62 @@ export function createDancePrivateCatalogue(input: {
       typeof config.controller === "string" &&
       actor.wallet.toLowerCase() === config.controller.toLowerCase();
     insist(isController, "dance_song_selection_forbidden", 403);
+    let offerBinding:
+      | Parameters<typeof projectPublishedSongDanceSelection>[0]["offer"]
+      | undefined;
+    if (options.offerId !== undefined) {
+      danceId(options.offerId);
+      const pin = input.verdictSourcePin;
+      insist(pin !== undefined, "dance_verdict_publisher_required", 503);
+      const songKey = resources.songKeyForPost(postId);
+      const matches = (
+        await db
+          .prepare(
+            `SELECT * FROM reward_offers WHERE offer_id=? AND song_key=? AND state='open' AND cutoff_at>${DANCE_DB_NOW}`,
+          )
+          .bind(options.offerId, songKey)
+          .all<OfferRow & { program_id: string }>()
+      ).results;
+      insist(matches.length === 1, "dance_offer_changed", 409);
+      const row = matches[0]!;
+      const viewed = offerView(row);
+      insist(
+        hashJson(offerInput(viewed)) === row.input_hash &&
+          viewed.resultSources?.some(
+            (hash) => hash.toLowerCase() === pin.sourceHash.toLowerCase(),
+          ),
+        "dance_offer_changed",
+        409,
+      );
+      const domain = {
+        chainId: BigInt(pin.chainId),
+        verifier: pin.address.toLowerCase() as Address,
+        communityId: bytes32(pin.communityId),
+      };
+      offerBinding = {
+        offerProgramId: row.program_id,
+        offer: {
+          offerId: row.offer_id,
+          offerIdCommitment: danceOfferId(domain, row.offer_id),
+          inputHash: row.input_hash,
+          sourceHash: pin.sourceHash,
+          opensAtMs: row.opens_at,
+          cutoffAtMs: row.cutoff_at,
+        },
+      };
+      authorityFences.push({
+        sql: `EXISTS(SELECT 1 FROM reward_offers WHERE program_id=? AND offer_id=? AND state='open' AND input_hash=? AND song_key=? AND drawing_id=? AND opens_at=? AND cutoff_at=? AND cutoff_at>${DANCE_DB_NOW})`,
+        values: [
+          row.program_id,
+          row.offer_id,
+          row.input_hash,
+          row.song_key,
+          row.drawing_id,
+          row.opens_at,
+          row.cutoff_at,
+        ],
+      });
+    }
     await preparePrivateDanceState({
       db,
       config,
@@ -637,6 +764,7 @@ export function createDancePrivateCatalogue(input: {
       postId,
       startSample: options.startSample,
       durationSamples: options.durationSamples,
+      offer: offerBinding,
       extraFences: authorityFences,
       probe: options.probe,
     });

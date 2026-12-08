@@ -137,7 +137,9 @@ export async function dancePrivateCommunityApi(
       bodyObj = object(parsed);
       for (const key of Object.keys(bodyObj)) {
         insist(
-          key === "startSample" || key === "durationSamples",
+          key === "startSample" ||
+            key === "durationSamples" ||
+            key === "offerId",
           "invalid_fields",
           400,
         );
@@ -151,11 +153,13 @@ export async function dancePrivateCommunityApi(
       bodyObj.durationSamples === undefined
         ? undefined
         : integer(bodyObj.durationSamples, 1, Number.MAX_SAFE_INTEGER);
+    const offerId =
+      bodyObj.offerId === undefined ? undefined : danceId(bodyObj.offerId);
     await session.check();
     const selected = await catalogue.selectPublishedSong(
       session.actor,
       song[1]!,
-      { startSample, durationSamples, sessionFences: session.fences },
+      { startSample, durationSamples, offerId, sessionFences: session.fences },
     );
     return reply(selected.body, selected.fences);
   }

@@ -30,8 +30,17 @@ import {
 import {
   DANCE_SOURCE,
   type DanceCanonicalEvidence,
+  type DanceConsentReceipt,
   type DanceSourcePin,
 } from "../packages/dance/contracts.ts";
+import {
+  parseDanceCaptureV2,
+  type PrivateCaptureV2,
+} from "../packages/dance/capture-v2.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import type { PublicReadPorts } from "./community-public.ts";
+import { historicalDanceSong } from "./dance-reward-source.ts";
+import type { CategoricalRewardReader } from "./reward-sources.ts";
 import type { DanceLog } from "../packages/dance-chain/reader.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
@@ -57,7 +66,11 @@ import {
   wireCaptureFromPrivateV2,
   type DancePrivateVerdictPublisher,
 } from "./dance-verdict-publisher-wire.ts";
-import { verifyCanonicalDanceVerdictV2Log } from "./reward-dance-v2-reader.ts";
+import {
+  rewardDanceV2Reader,
+  verifyCanonicalDanceVerdictV2Log,
+  type RewardDanceV2Proofs,
+} from "./reward-dance-v2-reader.ts";
 
 const REVIEW_WINDOW_MS = 604_800_000;
 const LEARNER_PURPOSE_HASH = keccak256(stringToHex("dance-verdict"));
@@ -213,6 +226,130 @@ export function createCanonicalChainVerdictPublisherFromEnv(input: {
       return row?.post_id ?? null;
     },
   });
+}
+
+/** Production-safe D1 retained-capture proof adapter for canonical-chain
+ * DanceVerdictsV2 verdicts read by services/reward-dance-v2-reader.ts. Reads
+ * ONLY retained dance_captures, dance_consents, and dance_reviews rows (never
+ * current credentials, queue state, or video visibility choices). */
+export function retainedCanonicalPrivateV2Capture(input: {
+  db: D1Database;
+  source: DancePublicationSourceV2;
+  songPostIdForKey(songKey: string): Promise<Hex | null> | Hex | null;
+}): RewardDanceV2Proofs["retainedCapture"] {
+  const { db, source, songPostIdForKey } = input;
+  return async ({
+    sourceHash,
+    captureId,
+    captureHash,
+    identityEpoch,
+    groupId,
+    groupEpoch,
+    publicationGrantId,
+  }) => {
+    if (!same(sourceHash, source.sourceHash)) return null;
+    const row = await db
+      .prepare(
+        `SELECT c.account_id,c.capture_json,k.consent_json
+         FROM dance_captures c
+         JOIN dance_consents k ON k.capture_id=c.capture_id
+         JOIN dance_reviews r ON r.review_id=c.capture_id
+           AND r.community_id=c.community_id AND r.account_id=c.account_id
+         WHERE c.capture_id=? AND c.community_id=?`,
+      )
+      .bind(bytes32(captureId), source.domain.communityId)
+      .first<{
+        account_id: string;
+        capture_json: string;
+        consent_json: string;
+      }>();
+    if (!row) return null;
+    const rawCapture = JSON.parse(row.capture_json) as Record<string, unknown>;
+    const consent = JSON.parse(row.consent_json) as DanceConsentReceipt;
+    const parsed = parseDanceCaptureV2({ ...rawCapture, consent }, true);
+    if (
+      parsed.publication.kind !== "private" ||
+      parsed.canonical !== null ||
+      parsed.learner.accountId !== row.account_id ||
+      consent.accepted !== true ||
+      consent.accountId !== row.account_id ||
+      consent.captureId !== parsed.captureId ||
+      !same(consent.captureHash, parsed.captureHash)
+    )
+      return null;
+    const postId = await songPostIdForKey(parsed.songKey);
+    if (!postId) return null;
+    const baseCapture = wireCaptureFromPrivateV2({
+      source,
+      capture: parsed as PrivateCaptureV2,
+      songPostId: postId,
+      ...(publicationGrantId !== undefined ? { publicationGrantId } : {}),
+    });
+    const wireCapture = {
+      ...baseCapture,
+      ...(identityEpoch !== undefined ? { identityEpoch } : {}),
+      ...(groupId !== undefined ? { groupId } : {}),
+      ...(groupEpoch !== undefined ? { groupEpoch } : {}),
+      ...(publicationGrantId !== undefined ? { publicationGrantId } : {}),
+    };
+    if (!same(danceCaptureHash(source.domain, wireCapture), captureHash))
+      return null;
+    return {
+      accountId: row.account_id,
+      capture: wireCapture,
+    };
+  };
+}
+
+/** Creates a production-safe canonical DanceVerdictsV2 categorical reward
+ * reader bound to the packaged DANCE_PRIVATE_V2_SOURCE_JSON binding, retained
+ * D1 captures, and historical song authentication. */
+export function createCanonicalDanceV2RewardReaderFromEnv(input: {
+  sourceJson: string;
+  db: D1Database;
+  config: CommunityConfig;
+  reads: PublicReadPorts;
+}): {
+  source: DancePublicationSourceV2;
+  reader: CategoricalRewardReader;
+} {
+  const { source } = parseCanonicalDanceSourceV2(input.sourceJson);
+  insist(
+    source.domain.chainId === 6343n &&
+      same(source.domain.communityId, input.config.communityId) &&
+      same(source.pin.directory, input.config.directory) &&
+      same(source.pin.posts, input.reads.profile.address) &&
+      same(source.pin.postsRuntimeHash, input.reads.profile.runtimeCodeHash),
+    "dance_reward_source_unavailable",
+    503,
+  );
+  const reader = rewardDanceV2Reader({
+    source,
+    client: input.reads.client,
+    proofs: {
+      retainedCapture: retainedCanonicalPrivateV2Capture({
+        db: input.db,
+        source,
+        songPostIdForKey: async (songKey) => {
+          const row = await input.db
+            .prepare(
+              "SELECT post_id FROM dance_host_song_keys WHERE community_id=? AND song_key=?",
+            )
+            .bind(input.config.communityId, bytes32(songKey))
+            .first<{ post_id: Hex }>();
+          return row?.post_id ?? null;
+        },
+      }),
+      authenticateSong: historicalDanceSong({
+        client: input.reads.client,
+        posts: input.reads.profile,
+        transport: input.reads.transport,
+        history:
+          input.reads.configurationHistory ?? (async () => [input.config]),
+      }),
+    },
+  });
+  return { source, reader };
 }
 
 async function resolvePublicationGrantFromChain(input: {
