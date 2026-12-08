@@ -23,7 +23,7 @@ export async function chooseRelease(
   await expect(page.locator("#song-track-title")).toBeEditable();
   await page.locator("#song-track-title").fill(title);
   await page.locator("#song-lyrics").fill(lyrics);
-  await page.getByRole("button", { name: "Next", exact: true }).click();
+  // Song goes straight to Review: this one Next starts the upload.
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByRole("radio", { name: /^(General|18\+)$/ })).toHaveCount(0);
   await page.getByRole("button", { name: "Next", exact: true }).click();
