@@ -123,10 +123,10 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     }).toEqual({ generation: 1, busy: false });
 
     // After a refresh the retained request id recovers the same generation
-    // without any new probe or re-entry, and setup moves on.
+    // without any new probe or re-entry, and setup moves on to Speech.
     const probesBefore = f.filebase.calls.length;
     await page.reload();
-    await expect(heading("Connect your wallet")).toBeVisible();
+    await expect(heading("Connect speech")).toBeVisible();
     expect(f.filebase.calls.length).toBe(probesBefore);
     expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(1);
     const state = await f.state();
@@ -145,7 +145,7 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await loseSaveReply();
     const probesBeforeReplacement = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(heading("Connect your wallet")).toBeVisible();
+    await expect(heading("Connect speech")).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
     expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(probesBeforeReplacement + 1);
 

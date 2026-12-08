@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import { chmod, rm } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { dirname } from "node:path";
+import { privateDirectory } from "./backend-state.ts";
+import { communityTelegramSocket } from "./community-release-path.ts";
+
+const MAX_TELEGRAM_BODY_BYTES = 16 * 1024 * 1024;
+
+/** Host listener on the private community-telegram.sock Unix socket.
+ *
+ * Mediates Wizard-managed Telegram webhook secret verification and Bot API
+ * delivery without exposing bot tokens or webhook secrets into workerd. */
+export async function listenCommunityTelegram(
+  readbackKeyFile: string,
+  dispatch: (request: Request) => Promise<Response>,
+) {
+  const file = communityTelegramSocket(readbackKeyFile);
+  await privateDirectory(dirname(file));
+  assert(
+    Buffer.byteLength(file) < 108,
+    "community_telegram_socket_path_too_long",
+  );
+  await rm(file, { force: true });
+
+  const server = createServer(
+    { requestTimeout: 30_000, headersTimeout: 15_000 },
+    async (req, res) => {
+      try {
+        const method = req.method ?? "GET";
+        if (method !== "GET" && method !== "POST") {
+          res.writeHead(405, { "cache-control": "no-store" }).end();
+          return;
+        }
+        const parsed = new URL(req.url ?? "/", "https://telegram.internal");
+        const chunks: Buffer[] = [];
+        let size = 0;
+        if (method === "POST") {
+          for await (const part of req) {
+            size += part.length;
+            if (size > MAX_TELEGRAM_BODY_BYTES) {
+              res.writeHead(413, { "cache-control": "no-store" }).end();
+              return;
+            }
+            chunks.push(part);
+          }
+        }
+        const headers = new Headers();
+        for (const name of [
+          "content-type",
+          "accept",
+          "x-telegram-bot-api-secret-token",
+          "x-pirate-telegram-bot-id",
+          "x-pirate-telegram-generation",
+        ] as const) {
+          const val = req.headers[name];
+          if (typeof val === "string") headers.set(name, val);
+        }
+        const response = await dispatch(
+          new Request(
+            `https://telegram.internal${parsed.pathname}${parsed.search}`,
+            {
+              method,
+              headers,
+              ...(method === "POST" && chunks.length > 0
+                ? { body: Buffer.concat(chunks) }
+                : {}),
+            },
+          ),
+        );
+        const body = Buffer.from(await response.arrayBuffer());
+        res
+          .writeHead(response.status, Object.fromEntries(response.headers))
+          .end(body);
+      } catch {
+        res.writeHead(503, { "cache-control": "no-store" }).end();
+      }
+    },
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(file, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  try {
+    await chmod(file, 0o600);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+
+  return {
+    socketPath: file,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+      await rm(file, { force: true });
+    },
+  };
+}
+
+/** Sends a Fetch API Request over the host's private Unix Telegram socket. */
+export async function fetchCommunityTelegramSocket(
+  socketPath: string,
+  request: Request,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const body =
+    request.method === "POST"
+      ? Buffer.from(await request.arrayBuffer())
+      : Buffer.alloc(0);
+  const headers: Record<string, string> = {
+    host: "telegram.internal",
+  };
+  if (request.method === "POST") {
+    headers["content-length"] = String(body.byteLength);
+  }
+  for (const name of [
+    "content-type",
+    "accept",
+    "x-telegram-bot-api-secret-token",
+    "x-pirate-telegram-bot-id",
+    "x-pirate-telegram-generation",
+  ] as const) {
+    const val = request.headers.get(name);
+    if (val) headers[name] = val;
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+        headers,
+        timeout: 30_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const replyHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") replyHeaders.set(k, v);
+            else if (Array.isArray(v)) replyHeaders.set(k, v.join(", "));
+          }
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode ?? 502,
+              headers: replyHeaders,
+            }),
+          );
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy(new Error("community_telegram_socket_timeout"));
+    });
+    if (request.method === "POST" && body.byteLength > 0) {
+      req.end(body);
+    } else {
+      req.end();
+    }
+  });
+}

@@ -121,12 +121,11 @@ test("operator proves DNS control before enrollment, then saves storage with los
       return { generation: state.mediaStorage?.generation, busy: state.busy };
     }).toEqual({ generation: 1, busy: false });
     await page.reload();
-    await expect(heading("Connect your wallet")).toBeVisible();
-    // Filebase alone reached the wallet. Speech has no verified step here
-    // yet, so the step list must not offer it, let alone mark it done.
+    // Filebase alone does not reach the wallet: the required Speech step is
+    // next, and the step list shows all five steps with Speech current.
+    await expect(heading("Connect speech")).toBeVisible();
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Addresses$/, /^Storage$/, /^4Approve$/]);
-    await expect(steps.getByText("Speech", { exact: true })).toHaveCount(0);
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Addresses$/, /^Storage$/, /^4Speech$/, /^5Approve$/]);
     // The DNS proof survives the same refresh unchanged, read back on Addresses.
     await page.getByRole("button", { name: "Addresses", exact: true }).click();
     await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
