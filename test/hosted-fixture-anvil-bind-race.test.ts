@@ -286,10 +286,25 @@ test("concurrent startHostedAnvil startups bind distinct OS-assigned ports with 
     { chainId: 31337, initialTimestamp: 1800000003, lowFeeQuote: true },
     { chainId: 6343, initialTimestamp: Math.floor(Date.now() / 1000) - 27, lowFeeQuote: false },
   ];
-  const instances = await Promise.all(specs.map((spec) => startHostedAnvil(spec)));
+  const started: Array<Awaited<ReturnType<typeof startHostedAnvil>>> = [];
   t.after(async () => {
-    await Promise.all(instances.map((a) => a.stop()));
+    await Promise.allSettled(started.map((a) => a.stop()));
   });
+  const outcomes = await Promise.allSettled(
+    specs.map(async (spec) => {
+      const instance = await startHostedAnvil(spec);
+      started.push(instance);
+      return instance;
+    }),
+  );
+  const firstRejected = outcomes.find(
+    (outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
+  );
+  if (firstRejected) throw firstRejected.reason;
+  const instances = outcomes.map(
+    (outcome) =>
+      (outcome as PromiseFulfilledResult<Awaited<ReturnType<typeof startHostedAnvil>>>).value,
+  );
 
   const ports = new Set(instances.map((a) => a.port));
   assert.equal(ports.size, specs.length, "each concurrent Anvil child must own a distinct port");
@@ -313,12 +328,25 @@ test("concurrent hostedFixture startups succeed in parallel and preserve return 
     { lowFeeQuote: true },
     { chainId: 6343, lowFeeQuote: true },
   ];
-  const fixtures = await Promise.all(
-    configs.map((opts) => hostedFixture({ challengeSeconds: 20 }, opts)),
-  );
+  const started: Array<Awaited<ReturnType<typeof hostedFixture>>> = [];
   t.after(async () => {
-    await Promise.all(fixtures.map((f) => f.close()));
+    await Promise.allSettled(started.map((f) => f.close()));
   });
+  const outcomes = await Promise.allSettled(
+    configs.map(async (opts) => {
+      const fixture = await hostedFixture({ challengeSeconds: 20 }, opts);
+      started.push(fixture);
+      return fixture;
+    }),
+  );
+  const firstRejected = outcomes.find(
+    (outcome): outcome is PromiseRejectedResult => outcome.status === "rejected",
+  );
+  if (firstRejected) throw firstRejected.reason;
+  const fixtures = outcomes.map(
+    (outcome) =>
+      (outcome as PromiseFulfilledResult<Awaited<ReturnType<typeof hostedFixture>>>).value,
+  );
 
   const proxyUrls = new Set(fixtures.map((f) => f.proxyUrl));
   assert.equal(proxyUrls.size, configs.length, "each concurrent hostedFixture must expose a distinct proxyUrl");
