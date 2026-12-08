@@ -1,4 +1,4 @@
-import { onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -13,6 +13,8 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { mediaClient } from "./client.ts";
+import { LiveBroadcastFlow } from "./live-broadcast.tsx";
+import { browserLivePorts } from "./live-host-ports.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
 import { createCommunityVideoPorts } from "./community-video-ports.ts";
@@ -336,6 +338,14 @@ function CommunityHostView(
       />
     ),
   };
+  const [liveOpen, setLiveOpen] = createSignal(false);
+  const livePorts = () =>
+    browserLivePorts(() => {
+      owner.assert();
+      return owner.current.session.csrf;
+    });
+  // Only the community's designated host sees Live; the service enforces it.
+  const liveHost = () => r.active() && owner.current.session.liveHost === true;
   const close = (open: boolean) => {
     const current = lease.active();
     if (!open) {
@@ -381,6 +391,21 @@ function CommunityHostView(
       : undefined);
   return (
     <>
+      <Show
+        when={liveOpen()}
+        fallback={
+          <>
+            <Show when={liveHost()}>
+              <div class="mb-4 flex justify-end">
+                <Button
+                  onClick={() => setLiveOpen(true)}
+                  type="button"
+                  variant="outline"
+                >
+                  Live
+                </Button>
+              </div>
+            </Show>
       <CommunityPostComposer
         open={props.open}
         onOpenChange={close}
@@ -406,7 +431,15 @@ function CommunityHostView(
           if (current) props.onOpenChange(false);
         }}
       />
-      <Show when={showFallbackResume() || showStartAnother()}>
+          </>
+        }
+      >
+        <LiveBroadcastFlow
+          onClose={() => setLiveOpen(false)}
+          ports={livePorts()}
+        />
+      </Show>
+      <Show when={!liveOpen() && (showFallbackResume() || showStartAnother())}>
         <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
           <Show when={showFallbackResume()}>
             <Button

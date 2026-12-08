@@ -20,6 +20,7 @@ import {
   telegramSelectedPostCatalog,
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
+import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
@@ -126,6 +127,8 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -217,6 +220,8 @@ export interface DancePrivatePracticeRuntimeInputs {
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** The community's designated live host wallet; unset disables Live. */
+  LIVE_HOST_WALLET?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -257,6 +262,10 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   NATIVE_READBACK_KEY?: string;
   COMMUNITY_MIRRORS_JSON?: string;
   TELEGRAM_SIGNUP_FREE?: DurableObjectNamespace;
+  /** Private host Unix-socket proxy for Wizard-managed Telegram webhook
+   * verification and Bot API delivery without exposing tokens in Worker env. */
+  COMMUNITY_TELEGRAM_SERVICE?: Pick<Fetcher, "fetch">;
+  TELEGRAM_WIZARD_MANAGED?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_BOT_ID?: string;
@@ -719,7 +728,18 @@ function dependencies(
     },
   };
 }
-function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
+function headers(
+  env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
+    Pick<
+      CommunityEnv,
+      | "LIVE_HOST_WALLET"
+      | "LIVE_SWARM_NODE_URL"
+      | "LIVE_SWARM_GATEWAY_URL"
+      | "LIVE_SWARM_POSTAGE_BATCH_ID"
+      | "LIVE_SWARM_FEED_PRIVATE_KEY"
+      | "NATIVE_APPLICATION_ORIGINAL_JSON"
+    >,
+) {
   // The learner's Karaoke socket connects to the operator's origin.
   let operatorSocket = "";
   try {
@@ -731,6 +751,18 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
   } catch {
     /* An invalid origin leaves Karaoke without a socket, never the page. */
   }
+  let liveGateway = "";
+  try {
+    const liveConfig = inspectLiveConfiguration(env);
+    if (liveConfig.status === "configured") {
+      const origin = new URL(liveConfig.swarm.gatewayUrl);
+      if (origin.protocol === "https:" || origin.protocol === "http:") {
+        liveGateway = ` ${origin.origin}`;
+      }
+    }
+  } catch {
+    /* An invalid gateway URL leaves Live media off, never the page. */
+  }
   return new Headers({
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
@@ -738,7 +770,7 @@ function headers(env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN">) {
     "x-frame-options": "DENY",
     "permissions-policy":
       'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")',
-    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud${liveGateway}; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}${liveGateway}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
 const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";
@@ -1318,8 +1350,18 @@ async function communityFetchBusiness(
         "method_not_allowed",
         405,
       );
-      const asset = await env.ASSETS.fetch(request);
-      return applyStaticAssetHeaders(asset, url.pathname, security);
+      let assetRequest = request;
+      let assetPath = url.pathname;
+      const livePage = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(url.pathname);
+      if (livePage) {
+        const broadcast = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, livePage[1]!);
+        if (broadcast) {
+          assetRequest = new Request(url.origin + "/", request);
+          assetPath = "/";
+        }
+      }
+      const asset = await env.ASSETS.fetch(assetRequest);
+      return applyStaticAssetHeaders(asset, assetPath, security);
     }
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
@@ -1374,6 +1416,7 @@ async function communityFetchBusiness(
               () => "pending" as const,
             ),
         publisher: await sessionPublisher(session.account_id, session.wallet),
+        liveHost: isLiveHost(env, session.wallet),
       };
       return reply(view);
     }
@@ -1485,6 +1528,14 @@ async function communityFetchBusiness(
         throw error;
       }
     }
+    const live = await communityLiveApi(request, env, context, reply, async () => {
+      const config = await configuration(true);
+      const runtime =
+        ports.releaseRuntime?.(config) ??
+        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+      return { config, ports: runtime };
+    });
+    if (live) return live;
     const release = await communityReleaseApi(
       request,
       env,
@@ -1829,6 +1880,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId),
       };
       return reply(feed);
     }
@@ -2165,6 +2217,16 @@ async function communityFetchBusiness(
     );
   }
 }
+async function recoverLivePublications(env: CommunityEnv) {
+  const config = swarmConfiguration(env);
+  if (!config) return;
+  const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
+  try {
+    await transport.recover();
+  } finally {
+    transport.close();
+  }
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -2175,6 +2237,7 @@ export async function communityScheduled(
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
     await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
+    await recoverLivePublications(env);
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
     const privatePractice=communityPrivatePractice(env,deployment);
     if(privatePractice?.activities.study) {
@@ -2216,6 +2279,11 @@ export async function communityScheduled(
   }
   try {
     await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await recoverLivePublications(env);
   } catch (error) {
     failures.push(error);
   }
@@ -2427,19 +2495,201 @@ export default {
  * deployment binds TELEGRAM_SIGNUP_FREE. */
 export class TelegramSignupFreeStateImplementation {
   #composition?: Promise<ReturnType<typeof telegramSignupFreeMount>>;
+  #dynamicMount?: {
+    key: string;
+    internalSecret: string;
+    mount: Promise<ReturnType<typeof telegramSignupFreeMount>>;
+  };
   private readonly ctx: DurableObjectState;
   private readonly env: CommunityEnv;
   constructor(ctx: DurableObjectState, env: CommunityEnv) {
     this.ctx = ctx;
     this.env = env;
   }
+  private async composeWith(input: {
+    botId: string;
+    generation: number;
+    botToken: string;
+    webhookSecret: string;
+    apiTransport: typeof fetch;
+  }) {
+    const env = this.env,
+      ports = dependencies(env),
+      config = await ports.configuration(),
+      deployment = ports.deployment ?? deploymentProfile(env),
+      origin = deployment.origin,
+      botId = telegramId(input.botId),
+      registration = {
+        communityId: config.communityId,
+        botId,
+        generation: input.generation,
+        enabled: true,
+      },
+      publicReads = ports.publicReads ?? {
+        client: megaethReadClient(),
+        profile: publicPostsProfile(deployment),
+      },
+      selfFetch: typeof fetch = (reqInput, init) =>
+        communityFetch(new Request(reqInput, init), env, ports),
+      api = telegramApi(
+        {
+          botId,
+          botToken: input.botToken,
+          communityOrigin: origin,
+          scope: registration,
+          ...(env.TELEGRAM_API_ORIGIN
+            ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
+            : {}),
+          publicAudioTransport: selfFetch,
+        },
+        input.apiTransport,
+      ),
+      keyGeneration = "telegram-signup-free-v1",
+      now = ports.now ?? Date.now,
+      admission = new CommunitySpeechAdmission(
+        this.ctx.storage,
+        {
+          communityId: config.communityId,
+          keyGeneration,
+          dailyUnits: 61,
+          websiteStudyReservedUnits: 1,
+          telegramTrialUnits: 60,
+        },
+        now,
+      );
+    let catalog;
+    if (env.TELEGRAM_SELECTED_POST_JSON) {
+      const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
+        selection = selectedTelegramStudyPost(selected);
+      telegramCheck(
+        selection.communityId === config.communityId &&
+          selection.origin === origin,
+        "telegram_wrong_community",
+        503,
+      );
+      const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
+        ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
+        : undefined;
+      catalog = telegramSelectedPostCatalog({
+        selection: selected,
+        scope: registration,
+        readSite: selfFetch,
+        readIpfs: publicReads.transport,
+        referenceAudio: rawReference
+          ? verifiedTelegramReferenceAudio(
+              rawReference,
+              selection,
+              telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+            )
+          : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+      });
+    } else {
+      catalog = telegramPublishedCatalog({
+        db: env.DB,
+        config,
+        reads: publicReads,
+        origin,
+        now,
+        publicOffers: async () => ({ state: "unavailable" }),
+        nextDrawAt: async () => null,
+        songProgress: async () => {
+          throw new Error("linked_song_progress_unavailable");
+        },
+        referenceAudio: telegramReferenceAudioPort({
+          bucket: env.MEDIA,
+          origin,
+        }),
+      });
+    }
+    return telegramSignupFreeMount({
+      storage: this.ctx.storage,
+      registration,
+      origin,
+      webhookOrigin: origin,
+      webhookSecret: input.webhookSecret,
+      catalog,
+      speech: {
+        admission,
+        keyGeneration,
+        transcriber: env.COMMUNITY_SPEECH_SERVICE
+          ? makeStudySpeechServiceTranscriber(
+              env.COMMUNITY_SPEECH_SERVICE,
+              20_000,
+            )
+          : makeStudyTranscriber(
+              (env.ALIGNMENT_ELEVENLABS_API_KEY ?? "").replace(/\r?\n$/, ""),
+              fetch,
+              20_000,
+              env.TELEGRAM_SPEECH_ENDPOINT || undefined,
+            ),
+      },
+      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      files: api,
+      delivery: api,
+      now,
+    });
+  }
+  private composeDynamic(botId: string, generation: number) {
+    const service = this.env.COMMUNITY_TELEGRAM_SERVICE!;
+    const key = `${botId}:${generation}`;
+    if (this.#dynamicMount?.key === key) return this.#dynamicMount;
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const internalSecret = Array.from(bytes, (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+    const proxyTransport: typeof fetch = async (reqInput, init) => {
+      const req = new Request(reqInput, init);
+      const parsed = new URL(req.url);
+      const botMatch = /^\/bot[^/]+\/([A-Za-z][A-Za-z0-9_]{1,63})$/.exec(
+        parsed.pathname,
+      );
+      const fileMatch = /^\/file\/bot[^/]+\/(.+)$/.exec(parsed.pathname);
+      const headers = new Headers();
+      headers.set("x-pirate-telegram-bot-id", botId);
+      headers.set("x-pirate-telegram-generation", String(generation));
+      const ct = req.headers.get("content-type");
+      if (ct) headers.set("content-type", ct);
+      const accept = req.headers.get("accept");
+      if (accept) headers.set("accept", accept);
+      if (botMatch) {
+        return service.fetch(
+          new Request(`https://telegram.internal/v1/bot/${botMatch[1]}`, {
+            method: "POST",
+            headers,
+            body: await req.arrayBuffer(),
+          }),
+        );
+      }
+      if (fileMatch) {
+        return service.fetch(
+          new Request(`https://telegram.internal/v1/file/${fileMatch[1]}`, {
+            method: "GET",
+            headers,
+          }),
+        );
+      }
+      return Response.json({ ok: false, error_code: 404 }, { status: 404 });
+    };
+    const entry = {
+      key,
+      internalSecret,
+      mount: this.composeWith({
+        botId,
+        generation,
+        botToken: `${botId}:HostManagedTelegramProxy_0000000000`,
+        webhookSecret: internalSecret,
+        apiTransport: proxyTransport,
+      }).catch((error) => {
+        if (this.#dynamicMount?.key === key) this.#dynamicMount = undefined;
+        throw error;
+      }),
+    };
+    this.#dynamicMount = entry;
+    return entry;
+  }
   private compose() {
     return (this.#composition ??= (async () => {
       const env = this.env,
-        ports = dependencies(env),
-        config = await ports.configuration(),
-        deployment = ports.deployment ?? deploymentProfile(env),
-        origin = deployment.origin,
         botToken = (env.TELEGRAM_BOT_TOKEN ?? "").replace(/\r?\n$/, ""),
         webhookSecret = (env.TELEGRAM_WEBHOOK_SECRET ?? "").replace(/\r?\n$/, ""),
         rawBotId = env.TELEGRAM_BOT_ID ?? "",
@@ -2456,115 +2706,12 @@ export class TelegramSignupFreeStateImplementation {
         "telegram_signup_free_configuration_invalid",
         503,
       );
-      const botId = telegramId(rawBotId),
-        registration = {
-          communityId: config.communityId,
-          botId,
-          generation,
-          enabled: true,
-        },
-        publicReads = ports.publicReads ?? {
-          client: megaethReadClient(),
-          profile: publicPostsProfile(deployment),
-        },
-        selfFetch: typeof fetch = (input, init) =>
-          communityFetch(new Request(input, init), env, ports),
-        api = telegramApi(
-          {
-            botId,
-            botToken,
-            communityOrigin: origin,
-            scope: registration,
-            ...(env.TELEGRAM_API_ORIGIN
-              ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
-              : {}),
-            publicAudioTransport: selfFetch,
-          },
-          fetch,
-        ),
-        keyGeneration = "telegram-signup-free-v1",
-        now = ports.now ?? Date.now,
-        admission = new CommunitySpeechAdmission(
-          this.ctx.storage,
-          {
-            communityId: config.communityId,
-            keyGeneration,
-            dailyUnits: 61,
-            websiteStudyReservedUnits: 1,
-            telegramTrialUnits: 60,
-          },
-          now,
-        );
-      let catalog;
-      if (env.TELEGRAM_SELECTED_POST_JSON) {
-        const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
-          selection = selectedTelegramStudyPost(selected);
-        telegramCheck(
-          selection.communityId === config.communityId &&
-            selection.origin === origin,
-          "telegram_wrong_community",
-          503,
-        );
-        const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
-          ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
-          : undefined;
-        catalog = telegramSelectedPostCatalog({
-          selection: selected,
-          scope: registration,
-          readSite: selfFetch,
-          readIpfs: publicReads.transport,
-          referenceAudio: rawReference
-            ? verifiedTelegramReferenceAudio(
-                rawReference,
-                selection,
-                telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
-              )
-            : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
-        });
-      } else {
-        catalog = telegramPublishedCatalog({
-          db: env.DB,
-          config,
-          reads: publicReads,
-          origin,
-          now,
-          publicOffers: async () => ({ state: "unavailable" }),
-          nextDrawAt: async () => null,
-          songProgress: async () => {
-            throw new Error("linked_song_progress_unavailable");
-          },
-          referenceAudio: telegramReferenceAudioPort({
-            bucket: env.MEDIA,
-            origin,
-          }),
-        });
-      }
-      return telegramSignupFreeMount({
-        storage: this.ctx.storage,
-        registration,
-        origin,
-        webhookOrigin: origin,
+      return this.composeWith({
+        botId: rawBotId,
+        generation,
+        botToken,
         webhookSecret,
-        catalog,
-        speech: {
-          admission,
-          keyGeneration,
-          transcriber: env.COMMUNITY_SPEECH_SERVICE
-            ? makeStudySpeechServiceTranscriber(
-                env.COMMUNITY_SPEECH_SERVICE,
-                20_000,
-              )
-            : makeStudyTranscriber(
-                (env.ALIGNMENT_ELEVENLABS_API_KEY ?? "").replace(/\r?\n$/, ""),
-                fetch,
-                20_000,
-                env.TELEGRAM_SPEECH_ENDPOINT || undefined,
-              ),
-        },
-        trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
-        files: api,
-        delivery: api,
-        now,
+        apiTransport: fetch,
       });
     })().catch((error) => {
       this.#composition = undefined;
@@ -2573,6 +2720,45 @@ export class TelegramSignupFreeStateImplementation {
   }
   async fetch(request: Request) {
     try {
+      if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
+        const url = new URL(request.url);
+        if (url.pathname !== "/api/telegram/webhook" || url.search || url.hash) {
+          return new Response("not_found", { status: 404 });
+        }
+        const verify = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+          new Request("https://telegram.internal/v1/verify-webhook", {
+            method: "POST",
+            headers: {
+              "x-telegram-bot-api-secret-token":
+                request.headers.get("x-telegram-bot-api-secret-token") ?? "",
+            },
+          }),
+        );
+        if (!verify.ok) {
+          return new Response(await verify.text(), {
+            status: verify.status,
+            headers: {
+              "content-type":
+                verify.headers.get("content-type") ?? "application/json",
+              "cache-control": "no-store",
+            },
+          });
+        }
+        const active = (await verify.json()) as {
+          botId: string;
+          generation: number;
+        };
+        const entry = this.composeDynamic(active.botId, active.generation);
+        const mount = await entry.mount;
+        const headers = new Headers(request.headers);
+        headers.set("x-telegram-bot-api-secret-token", entry.internalSecret);
+        const verifiedRequest = new Request(request.url, {
+          method: request.method,
+          headers,
+          body: request.method === "POST" ? await request.arrayBuffer() : undefined,
+        });
+        return await mount.fetch(verifiedRequest);
+      }
       return await (await this.compose()).fetch(request);
     } catch (error) {
       if (error instanceof TelegramError)
@@ -2588,7 +2774,50 @@ export class TelegramSignupFreeStateImplementation {
       throw error;
     }
   }
+  private async rearmUnavailableAlarm() {
+    const schedule = telegramAlarmScheduler(this.ctx.storage);
+    await schedule(Date.now() + 1000);
+  }
   async alarm() {
+    if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
+      let active: Response;
+      try {
+        active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+          new Request("https://telegram.internal/v1/active", { method: "GET" }),
+        );
+      } catch (error) {
+        await this.rearmUnavailableAlarm();
+        throw error;
+      }
+      if (active.status === 404) return;
+      if (!active.ok) {
+        await this.rearmUnavailableAlarm();
+        throw new TelegramError("telegram_active_unavailable", 503);
+      }
+      let body: { botId?: unknown; generation?: unknown };
+      try {
+        body = (await active.json()) as {
+          botId?: unknown;
+          generation?: unknown;
+        };
+      } catch (error) {
+        await this.rearmUnavailableAlarm();
+        throw error;
+      }
+      if (
+        typeof body.botId !== "string" ||
+        body.botId.length === 0 ||
+        typeof body.generation !== "number" ||
+        !Number.isSafeInteger(body.generation) ||
+        body.generation <= 0
+      ) {
+        await this.rearmUnavailableAlarm();
+        throw new TelegramError("telegram_active_unavailable", 503);
+      }
+      const entry = this.composeDynamic(body.botId, body.generation);
+      await (await entry.mount).alarm();
+      return;
+    }
     await (await this.compose()).alarm();
   }
 }

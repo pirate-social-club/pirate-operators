@@ -16,6 +16,7 @@ export type Web2Action =
   | "resume-prepare"
   | "authorize"
   | "redeem"
+  | "registration-status"
   | "reconcile"
   | "topup"
   | "publishing-prepare"
@@ -26,12 +27,16 @@ export type Web2Action =
   | "install"
   | "installation-reselect"
   | "installation-status"
+  | "installation-observe"
   | "storage-save"
   | "storage-check"
   | "storage-reconcile"
   | "speech-save"
   | "speech-check"
   | "speech-reconcile"
+  | "telegram-connect"
+  | "telegram-check"
+  | "telegram-disconnect"
   | "dns-select"
   | "dns-check";
 const actions: readonly string[] = [
@@ -39,6 +44,7 @@ const actions: readonly string[] = [
   "resume-prepare",
   "authorize",
   "redeem",
+  "registration-status",
   "reconcile",
   "topup",
   "publishing-prepare",
@@ -49,12 +55,16 @@ const actions: readonly string[] = [
   "install",
   "installation-reselect",
   "installation-status",
+  "installation-observe",
   "storage-save",
   "storage-check",
   "storage-reconcile",
   "speech-save",
   "speech-check",
   "speech-reconcile",
+  "telegram-connect",
+  "telegram-check",
+  "telegram-disconnect",
   "dns-select",
   "dns-check",
 ];
@@ -139,10 +149,16 @@ export function createWeb2WizardClient(
       );
     }
     if (!response.ok)
-      throw Error(
-        record(value) && typeof value.error === "string"
-          ? value.error
-          : "The step is unavailable. Retain the original request.",
+      throw Object.assign(
+        Error(
+          record(value) && typeof value.error === "string"
+            ? value.error
+            : "The step is unavailable. Retain the original request.",
+        ),
+        {
+          status: response.status,
+          code: record(value) && typeof value.code === "string" ? value.code : undefined,
+        },
       );
     if (
       !record(value) ||

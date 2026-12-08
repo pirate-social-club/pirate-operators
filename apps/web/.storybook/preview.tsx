@@ -142,6 +142,7 @@ const preview: Preview = {
           "Community", ["Screens", "Flows", "Parts"],
           "Dance", ["Screens", "Flows", "Parts"],
           "Telegram", ["Screens", "Flows", "Parts"],
+          "Live", ["Screens", "Flows", "Parts"],
           "Foundations",
           ["Color", "Typography", "Spacing & Sizing", "Radius & Elevation", "Icons", "Motion"],
           "Components",

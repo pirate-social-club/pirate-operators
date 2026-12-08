@@ -3,7 +3,8 @@ import type { CommunitySpeechCredential } from "../../../deploy/linux/community-
 
 /** Wizard-facing orchestration of the community ElevenLabs speech key vault.
  * The vault is the durable record, so refresh and restart recovery read the
- * committed generations back exactly without ever exposing key bytes. */
+ * committed generations and their latest and last definitive observations back
+ * exactly without ever exposing key bytes. */
 export interface Web2SpeechCredentialView {
   state: "empty" | "saved";
   generation?: number;
@@ -11,6 +12,10 @@ export interface Web2SpeechCredentialView {
   checkedAt?: number;
   observation?: {
     outcome: "ok" | "declined" | "unavailable";
+    checkedAt: number;
+  };
+  definitiveObservation?: {
+    outcome: "ok" | "declined";
     checkedAt: number;
   };
 }
@@ -43,6 +48,7 @@ export function createWeb2SpeechSetup(input: {
       savedAt: status.savedAt,
       checkedAt: status.check.checkedAt,
       observation: structuredClone(status.observation),
+      definitiveObservation: structuredClone(status.definitiveObservation),
     };
   }
   return {

@@ -15,5 +15,17 @@ export default defineConfig({
     assetsDir: "app/assets",
     manifest: true,
     modulePreload: { polyfill: false },
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "output",
+              test: /node_modules[\\/]mediabunny[\\/]/,
+            },
+          ],
+        },
+      },
+    },
   },
 });

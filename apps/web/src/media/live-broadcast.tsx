@@ -1,0 +1,402 @@
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import {
+  Button,
+  FormNote,
+  IconArrowsClockwise,
+  IconMicrophone,
+  IconPlus,
+  IconX,
+  Input,
+  Type,
+} from "../design-system.ts";
+import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
+import type {
+  LiveBroadcastView,
+  LiveGoLiveResponse,
+  LiveSetupView,
+} from "../../../../packages/community/live.ts";
+import type { LiveCaptureSession } from "./live-capture.ts";
+
+export interface LivePreviewOptions {
+  readonly facingMode?: "user" | "environment";
+}
+export interface LiveBroadcastPorts {
+  readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
+  readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
+  readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
+  readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+  readonly startCapture: (input: {
+    stream: MediaStream;
+    upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+  }) => Promise<LiveCaptureSession>;
+  readonly copyAddress?: (address: string) => Promise<boolean>;
+}
+
+export interface LiveBroadcastFlowProps {
+  readonly ports: LiveBroadcastPorts;
+  readonly onClose: () => void;
+  readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
+  /** Recovered setup for the same owner/browser session. */
+  readonly initialSetup?: LiveSetupView;
+}
+
+function requestId() {
+  return `live-${crypto.randomUUID()}`;
+}
+
+/** Production host live surface: camera preview with a title, then Go live,
+ * live, and ended. Pirate pays for storage, so there is no payment step. A
+ * phone uses the composer convention: the camera is the flat full-screen
+ * surface and the controls float over it. Desktop uses the centered dialog. */
+export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
+  const phone = createPhoneLayout();
+  const [stream, setStream] = createSignal<MediaStream | null>(null);
+  const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
+  const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
+  const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
+  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
+  const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
+  const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
+  const [error, setError] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [flipping, setFlipping] = createSignal(false);
+  const [copied, setCopied] = createSignal(false);
+  const [micOn, setMicOn] = createSignal(true);
+  let video: HTMLVideoElement | undefined;
+  let disposed = false;
+  // One request id per flow, so a retried Go live reuses the same setup.
+  const setupRequestId = requestId();
+
+  void (async () => {
+    try {
+      const opened = await props.ports.openPreview({ facingMode: facingMode() });
+      if (disposed) {
+        opened?.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      setStream(opened);
+    } catch {
+      if (!disposed) setError("Camera or microphone access is off.");
+    }
+  })();
+  createEffect(stream, (current) => {
+    if (video) video.srcObject = current;
+  });
+  createEffect(
+    () => [stream(), micOn()] as const,
+    ([current, microphone]) => {
+      for (const track of current?.getAudioTracks() ?? []) track.enabled = microphone;
+    },
+  );
+  onCleanup(() => {
+    disposed = true;
+    stream()?.getTracks().forEach((track) => track.stop());
+  });
+
+  const phase = () => {
+    const current = broadcast();
+    if (current?.state === "live") return "broadcasting" as const;
+    if (current?.state === "ended") return "ended" as const;
+    return "preview" as const;
+  };
+  const postHref = (current: LiveBroadcastView) => current.postPath;
+  const close = () => {
+    if (broadcast()?.state === "live") {
+      void endLive();
+      return;
+    }
+    props.onClose();
+  };
+  const flipCamera = async () => {
+    if (flipping()) return;
+    setFlipping(true);
+    setError("");
+    const next = facingMode() === "user" ? "environment" : "user";
+    try {
+      stream()?.getTracks().forEach((track) => track.stop());
+      setStream(null);
+      const opened = await props.ports.openPreview({ facingMode: next });
+      if (!opened) throw new Error("No camera stream");
+      setStream(opened);
+      setFacingMode(next);
+    } catch {
+      setError("The other camera could not be opened.");
+    } finally {
+      setFlipping(false);
+    }
+  };
+  const goLive = async () => {
+    const currentStream = stream();
+    if (busy() || !title().trim()) return;
+    if (!currentStream) {
+      setError("Camera or microphone access is off.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const current = setup() ?? await props.ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+      setSetup(current);
+      const started = await props.ports.goLive(current.id);
+      let session: LiveCaptureSession;
+      try {
+        session = await props.ports.startCapture({
+          stream: currentStream,
+          upload: (path, body, metadata) => props.ports.uploadFile(started.broadcast.id, path, body, metadata),
+        });
+      } catch (captureError) {
+        await props.ports.endBroadcast(started.broadcast.id).catch(() => undefined);
+        throw captureError;
+      }
+      session.error.catch(() => {
+        if (!disposed) setError("The live upload stopped. End the live and try again.");
+      });
+      setCapture(session);
+      setBroadcast(started.broadcast);
+      setSetup(started.setup);
+      props.onGoLive?.(started.broadcast);
+    } catch {
+      setError("The live could not be started safely.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const endLive = async () => {
+    const current = broadcast();
+    if (!current || current.state !== "live" || busy()) return;
+    setBusy(true);
+    setError("");
+    let incomplete = false;
+    try {
+      const activeCapture = capture();
+      await activeCapture?.stop().catch(() => {
+        incomplete = true;
+      });
+      setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
+      const ended = await props.ports.endBroadcast(current.id);
+      stream()?.getTracks().forEach(track => track.stop());
+      setStream(null);
+      setBroadcast(ended);
+      setCapture(null);
+      if (incomplete) setError("The end of the recording may be incomplete.");
+    } catch {
+      setError("The live could not be ended safely.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setVideoElement = (element: HTMLVideoElement) => {
+    video = element;
+    element.srcObject = stream();
+  };
+  const closeButton = (light = false) => (
+    <Button
+      aria-label="Close live setup"
+      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      onClick={close}
+      type="button"
+      variant="ghost"
+    >
+      <IconX class="size-5" />
+    </Button>
+  );
+  const micButton = (light = false) => (
+    <Button
+      aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
+      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      onClick={() => setMicOn(!micOn())}
+      type="button"
+      variant="ghost"
+    >
+      <IconMicrophone class="size-5" />
+    </Button>
+  );
+  const flipButton = () => (
+    <Button
+      aria-label="Flip camera"
+      class="size-10 rounded-full p-0 text-white hover:bg-white/10"
+      disabled={flipping()}
+      onClick={() => void flipCamera()}
+      type="button"
+      variant="ghost"
+    >
+      <IconArrowsClockwise class="size-5" />
+    </Button>
+  );
+  const titleField = (light = false) => (
+    <label class={`grid gap-2 text-sm font-medium ${light ? "text-white" : "text-foreground"}`}>
+      <span>Title <span class="text-destructive">*</span></span>
+      <Input
+        aria-label="Live title"
+        aria-required="true"
+        class="h-12 rounded-xl border-border-soft bg-black/60 text-base"
+        maxlength={300}
+        onInput={(event) => setTitle(event.currentTarget.value)}
+        placeholder="Give your live a title"
+        value={title()}
+      />
+    </label>
+  );
+  const addCause = () => (
+    <Button
+      aria-label="Add a cause"
+      class="h-12 w-full rounded-xl border-border-soft disabled:opacity-100"
+      disabled
+      leadingIcon={<IconPlus class="size-4" />}
+      title="Cause support is not available in this local slice"
+      type="button"
+      variant="outline"
+    >
+      Add a cause
+    </Button>
+  );
+  const goLiveAction = (mobile: boolean) => (
+    <Button
+      class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
+      // Waits for the camera preview: with no payment step, a host can type a
+      // title before the camera has opened.
+      disabled={busy() || !title().trim() || !stream()}
+      loading={busy()}
+      onClick={() => void goLive()}
+      type="button"
+    >
+      Go live
+    </Button>
+  );
+  const copyPostLink = async (current: LiveBroadcastView) => {
+    const href = new URL(postHref(current), location.origin).href;
+    const copiedValue = props.ports.copyAddress
+      ? await props.ports.copyAddress(href)
+      : await navigator.clipboard.writeText(href).then(() => true, () => false);
+    setCopied(copiedValue);
+    if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
+  };
+  const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
+    <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
+      <div class="flex items-center gap-2">
+        <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
+        <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
+      </div>
+      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+        Signed-out viewers can watch at this post link while you are live.
+      </Type>
+      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm">
+        {postHref(current)}
+      </code>
+      <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
+        {copied() ? "Copied" : "Copy post link"}
+      </Button>
+      <Button
+        class="h-12 w-full rounded-xl"
+        disabled={busy()}
+        loading={busy()}
+        onClick={() => void endLive()}
+        type="button"
+      >
+        End live
+      </Button>
+    </section>
+  );
+  const endedControls = (current: LiveBroadcastView, mobile: boolean) => (
+    <section aria-label="Live ended" class="grid gap-3" data-live-ended data-capture-encoder-stopped-at-ms={encoderStoppedAtMs() === undefined ? undefined : String(encoderStoppedAtMs())}>
+      <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">Live ended</Type>
+      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+        The same post link now opens the replay while it remains available.
+      </Type>
+      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm underline" href={postHref(current)}>
+        {postHref(current)}
+      </a>
+      <Button class="h-12 w-full rounded-xl" onClick={props.onClose} type="button">
+        Done
+      </Button>
+    </section>
+  );
+  const broadcastControls = (mobile: boolean) => {
+    const current = broadcast();
+    if (!current) return null;
+    return current.state === "live"
+      ? broadcastingControls(current, mobile)
+      : endedControls(current, mobile);
+  };
+
+  const mobileSurface = () => (
+    <section
+      aria-label="Live"
+      class="live-broadcast-surface relative h-dvh w-full overflow-hidden bg-black text-white"
+      data-live-broadcast
+      data-live-phase={phase()}
+    >
+      <div class="absolute inset-0 bg-neutral-900" aria-hidden="true" />
+      <video autoplay class="absolute inset-0 h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+      <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
+      <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
+        <div class="justify-self-start self-start">{closeButton(true)}</div>
+        <div />
+        <div class="flex flex-col items-center gap-2 justify-self-end">
+          {flipButton()}
+          {micButton(true)}
+        </div>
+      </header>
+      <Show when={error()}>
+        {(message) => (
+          <div class="absolute inset-x-4 top-20 z-20">
+            <FormNote tone="warning">{message()}</FormNote>
+          </div>
+        )}
+      </Show>
+      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
+        <Show when={!broadcast()} fallback={broadcastControls(true)}>
+          {titleField(true)}
+          {addCause()}
+          {goLiveAction(true)}
+        </Show>
+      </div>
+    </section>
+  );
+
+  const desktopCamera = () => (
+    <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
+      <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+      <div class="absolute right-3 top-3">{micButton(true)}</div>
+    </div>
+  );
+  const desktopSurface = () => (
+    <section
+      aria-label="Live"
+      class="live-broadcast-surface mx-auto grid w-full max-w-[544px] gap-5 rounded-2xl border border-border-soft bg-card p-5 shadow-lg md:p-6"
+      data-live-broadcast
+      data-live-phase={phase()}
+    >
+      <header class="flex items-center gap-3">
+        {closeButton()}
+        <Type as="h2" variant="h2">Live</Type>
+      </header>
+      <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
+      <Show
+        when={!broadcast()}
+        fallback={
+          <div class="grid gap-5">
+            {desktopCamera()}
+            {broadcastControls(false)}
+          </div>
+        }
+      >
+        {desktopCamera()}
+        {titleField()}
+        {addCause()}
+        <div class="flex justify-end border-t border-border-soft pt-4">
+          {goLiveAction(false)}
+        </div>
+      </Show>
+    </section>
+  );
+
+  return (
+    <Show when={phone()} fallback={desktopSurface()}>
+      {mobileSurface()}
+    </Show>
+  );
+}

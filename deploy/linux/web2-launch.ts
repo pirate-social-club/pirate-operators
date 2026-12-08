@@ -2,7 +2,7 @@
 /** Installed Web2 process owner. No default profile, HNS adapter or shell. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { constants, readFileSync } from "node:fs";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { open, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,11 +27,14 @@ import {
   sameProcess,
   syncDirectory,
 } from "./backend-state.ts";
+import { communitySpeechSocket } from "./community-release-path.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
+  web2TelegramIsWizardManaged,
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
+import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
   authenticateWeb2InstallEnrollment,
@@ -327,6 +330,7 @@ export async function runWeb2Native(configPath: string) {
   for (const root of Object.values(graph.stateRoots))
     await privateDirectory(root);
   await verifyWeb2TelegramSecretCustody(graph);
+  await verifyWeb2LiveSecretCustody(graph);
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
@@ -373,7 +377,13 @@ export async function runWeb2Native(configPath: string) {
     const communitySpeech =
       graph.applicationBindings.some(
         (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-      ) || web2TelegramUsesSpeechService(graph);
+      ) ||
+      web2TelegramUsesSpeechService(graph) ||
+      (!graph.secretBindings.some(
+        (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
+      ) &&
+        existsSync(communitySpeechSocket(graph.readbackKeyFile)));
+    const communityTelegram = web2TelegramIsWizardManaged(graph);
     await writeExclusive(
       file,
       renderFullNativeConfig(
@@ -384,6 +394,7 @@ export async function runWeb2Native(configPath: string) {
         socket,
         true,
         communitySpeech,
+        communityTelegram,
         nativeUpgradeFile,
       ),
     );

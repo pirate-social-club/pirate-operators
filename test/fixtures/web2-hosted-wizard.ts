@@ -68,6 +68,10 @@ import {
   type Web2WizardView,
 } from "../../apps/community-wizard/server/web2-setup.ts";
 import { createWeb2DnsSetup } from "../../apps/community-wizard/server/web2-dns-setup.ts";
+import {
+  createWeb2TelegramSetup,
+  type Web2TelegramSetup,
+} from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { LinuxInputError } from "../../packages/community-setup/shared-linux-profile.ts";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -75,6 +79,10 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
+import {
+  createCommunitySpeechCredential,
+  type CommunitySpeechCredential,
+} from "../../deploy/linux/community-speech-credential.ts";
 import {
   startManagedKeyAgent,
   createManagedKeyClient,
@@ -104,6 +112,13 @@ export async function hostedWizardFixture(
     scriptedInstallation?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
+    /** False only to test fail-closed refusal when no speech vault is configured. */
+    speech?: boolean;
+    /** False where the test drives speech verification itself; defaults to
+     * matching preVerifyDns so enrollment tests start from the honest precondition. */
+    preVerifySpeech?: boolean;
+    /** False only to test hosts without Telegram setup configured. */
+    telegram?: boolean;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -158,6 +173,9 @@ export async function hostedWizardFixture(
   let origin = "",
     csrf = "",
     dropRedeem = false,
+    dropTopup = false,
+    redeemLostBeforeDelivery = 0,
+    redeemDeliveries = 0,
     dropPrepare = false,
     changePrepare = false;
   const origins: string[] = [];
@@ -365,6 +383,11 @@ export async function hostedWizardFixture(
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
       hostedCalls++;
+      if (request.url.endsWith("/redeem") && redeemLostBeforeDelivery > 0) {
+        redeemLostBeforeDelivery--;
+        throw Error("redeem lost before reaching the service");
+      }
+      if (request.url.endsWith("/redeem")) redeemDeliveries++;
       if (refuseHostedStatus && request.url.endsWith("/status"))
         return Response.json({error:"origin_not_admitted"}, {status:403});
       if (request.url.endsWith("/status") && nextStatusGate) {
@@ -381,6 +404,10 @@ export async function hostedWizardFixture(
       if (request.url.endsWith("/redeem") && dropRedeem) {
         dropRedeem = false;
         throw Error("real handler completed; acknowledgement lost");
+      }
+      if (request.url.endsWith("/initial-topup") && dropTopup) {
+        dropTopup = false;
+        throw Error("real funding completed; acknowledgement lost");
       }
       if (request.url.endsWith("/prepare") && dropPrepare && response.ok) {
         dropPrepare = false;
@@ -408,7 +435,7 @@ export async function hostedWizardFixture(
     // same construction the Linux bootstrap performs. The Filebase transport
     // is the one injected boundary; the test controls token acceptance.
     async function openFixtureMedia() {
-      for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "media-cohort", "dns-journal"])
+      for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "speech-vault", "media-cohort", "dns-journal"])
         await mkdir(join(directory, name), { mode: 0o700 });
       const mediaFrame = await processIdentity(process.pid);
       assert(mediaFrame);
@@ -426,6 +453,7 @@ export async function hostedWizardFixture(
         { mode: 0o600 },
       );
       await writeFile(join(directory, "media-keys", "master"), randomBytes(32), { mode: 0o600 });
+      await writeFile(join(directory, "media-keys", "speech-master"), randomBytes(32), { mode: 0o600 });
       const mediaAuthKey = randomBytes(32);
       const mediaAgent = await startManagedKeyAgent({
         socket: join(directory, "media-agent", "key.sock"),
@@ -438,6 +466,12 @@ export async function hostedWizardFixture(
             ref: "community-media",
             generation: 1,
             path: join(directory, "media-keys", "master"),
+            bytes: 32,
+          },
+          {
+            ref: "community-speech",
+            generation: 1,
+            path: join(directory, "media-keys", "speech-master"),
             bytes: 32,
           },
         ],
@@ -480,6 +514,108 @@ export async function hostedWizardFixture(
         pins["bafybeig" + String(i).padStart(40, "0")] = { Type: "recursive" };
       return new Response(JSON.stringify({ Keys: pins }), { status: 200 });
     };
+    const elevenlabs = {
+      accepted: new Set<string>(["sk_fixture_speech_preverified"]),
+      unavailable: false,
+      calls: [] as Array<{ method: string; path: string; apiKey: string | null }>,
+    };
+    const elevenlabsTransport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      const apiKey = request.headers.get("xi-api-key");
+      elevenlabs.calls.push({
+        method: request.method,
+        path: url.pathname + url.search,
+        apiKey,
+      });
+      if (elevenlabs.unavailable)
+        return new Response("unavailable", { status: 503 });
+      if (!apiKey || !elevenlabs.accepted.has(apiKey))
+        return new Response("refused", { status: 401 });
+      return new Response(JSON.stringify({ subscription: { tier: "starter" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const telegram = {
+      bots: new Map<string, { id: string; username: string }>(),
+      webhooks: new Map<string, string>(),
+      getMeUnavailable: false,
+      setWebhookUnavailable: false,
+      setWebhookFailOnce: false,
+      setWebhookApplyThenLoseOnce: false,
+      deleteWebhookUnavailable: false,
+      deleteWebhookFailOnce: false,
+      calls: [] as Array<{
+        method: string;
+        botId: string;
+        body: Record<string, unknown>;
+      }>,
+    };
+    const telegramTransport: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(url.pathname);
+      if (!match) return new Response("not found", { status: 404 });
+      const [, tokenValue, method] = match;
+      const body = init?.body
+        ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+        : {};
+      const botId = tokenValue!.split(":")[0] ?? "";
+      telegram.calls.push({ method: method!, botId, body });
+      const bot = telegram.bots.get(tokenValue!);
+      if (method === "getMe") {
+        if (telegram.getMeUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { id: Number(bot.id), is_bot: true, username: bot.username },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "setWebhook") {
+        if (telegram.setWebhookApplyThenLoseOnce) {
+          telegram.setWebhookApplyThenLoseOnce = false;
+          if (bot && typeof body.url === "string") {
+            telegram.webhooks.set(bot.id, body.url);
+          }
+          throw new Error("simulated lost reply after provider applied setWebhook");
+        }
+        if (telegram.setWebhookFailOnce) {
+          telegram.setWebhookFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.setWebhookUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        if (typeof body.url === "string") {
+          telegram.webhooks.set(bot.id, body.url);
+        }
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "deleteWebhook") {
+        if (telegram.deleteWebhookFailOnce) {
+          telegram.deleteWebhookFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.deleteWebhookUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        telegram.webhooks.delete(bot.id);
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("unknown method", { status: 404 });
+    };
     // The community identity the fixture proves through real DNS verification:
     // preparation derives name and origin from that proof, so these exist only
     // for assertions and for the pre-verified selection.
@@ -496,6 +632,9 @@ export async function hostedWizardFixture(
     // or public-HTTPS evidence. Those proofs belong to the installer and VM lane.
     let scriptedRetired = false, scriptedSuccessorDrift: "generation" | "digest" | "target" | null = null;
     let scriptedStatusUnavailable = false;
+    // Slow start: apply and this many later status reads report "starting".
+    // A lost apply reply: the host applies, then the reply never arrives.
+    let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false;
     let fixtureNow: number | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
       now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
@@ -560,14 +699,17 @@ export async function hostedWizardFixture(
         async apply(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          scriptedApplies++;
           if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
           running=true;
-          return {...selection,installationId:plan.installationId,state:"running" as const};
+          if(scriptedLoseApplyReply){scriptedLoseApplyReply=false;throw Error("scripted installation apply reply lost");}
+          return {...selection,installationId:plan.installationId,state:scriptedStartingReads>0?"starting" as const:"running" as const};
         },
         async status(selection:{planId:string;planDigest:string}) {
           if(!plan||selection.planId!==plan.planId||selection.planDigest!==plan.planDigest)throw Error("scripted installation selection changed");
           if (scriptedStatusUnavailable) return {...selection, installationId:plan.installationId, state:"unavailable" as const};
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
+          if(running&&scriptedStartingReads>0){scriptedStartingReads--;return {...selection,installationId:plan.installationId,state:"starting" as const};}
           return {...selection,installationId:plan.installationId,state:running?"running" as const:"prepared" as const};
         },
         ...(options.checkPublishingActivation
@@ -599,6 +741,8 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
+      speechCredential: undefined as CommunitySpeechCredential | undefined,
+      telegram: undefined as Web2TelegramSetup | undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
@@ -642,6 +786,7 @@ export async function hostedWizardFixture(
       await save();
     }
     let dnsVerified = false;
+    let speechVerified = false;
     const dnsAnswers = {
       txt: new Map<string, string[]>(),
       a: new Map<string, string[]>(),
@@ -705,6 +850,26 @@ export async function hostedWizardFixture(
           installationId: hostInstallationId,
           send: filebaseTransport,
         });
+        inputs.speechCredential?.dispose();
+        inputs.speechCredential =
+          options.speech === false
+            ? undefined
+            : await createCommunitySpeechCredential({
+                directory: join(directory, "speech-vault"),
+                lease: fixtureMedia.mediaLease,
+                channel: fixtureMedia.mediaChannel,
+                keyRef: "community-speech",
+                keyGeneration: 1,
+                installationId: hostInstallationId,
+                send: elevenlabsTransport,
+              });
+        inputs.telegram =
+          options.telegram === false
+            ? undefined
+            : await createWeb2TelegramSetup({
+                directory: join(directory, "telegram-bot"),
+                transport: telegramTransport,
+              });
         inputs.dns = await createWeb2DnsSetup({
           directory: join(directory, "dns-journal"),
           resolver: dnsResolver,
@@ -776,6 +941,41 @@ export async function hostedWizardFixture(
         if (checked.view.dns.control !== "verified")
           throw Error("fixture dns verification did not verify");
         dnsVerified = true;
+      }
+      const shouldPreVerifySpeech =
+        options.preVerifySpeech ?? options.preVerifyDns !== false;
+      if (
+        !options.productionEntry &&
+        options.speech !== false &&
+        shouldPreVerifySpeech &&
+        !speechVerified
+      ) {
+        const stateResponse = await fetch(origin + "/api/web2/state", {
+          headers: { cookie: sessionCookie },
+        });
+        const stateBody = (await stateResponse.json()) as { csrf: string };
+        const response = await fetch(origin + "/api/web2/speech-save", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            origin,
+            "x-wizard-token": stateBody.csrf,
+          },
+          body: JSON.stringify({
+            apiKey: "sk_fixture_speech_preverified",
+            requestId: "1".repeat(32),
+            baseGeneration: null,
+          }),
+        });
+        if (response.status !== 200)
+          throw Error("fixture speech-save failed: " + response.status);
+        const saved = (await response.json()) as {
+          view: { speechCredential?: { state?: string } };
+        };
+        if (saved.view.speechCredential?.state !== "saved")
+          throw Error("fixture speech verification did not save");
+        speechVerified = true;
       }
       await recordNative("running");
     };
@@ -907,6 +1107,11 @@ export async function hostedWizardFixture(
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
+      /** The next apply and the following `reads` status reads report starting. */
+      startSlowly:(reads:number)=>{scriptedStartingReads=reads;},
+      /** The next successful apply takes effect, then its reply is lost. */
+      loseNextApplyReply:()=>{scriptedLoseApplyReply=true;},
+      applies:()=>scriptedApplies,
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
       async advanceChainClock(timestamp: number) {
@@ -937,6 +1142,16 @@ export async function hostedWizardFixture(
       prepareResponse: () => post("prepare", prepareInput),
       dropRedeemReply: () => {
         dropRedeem = true;
+      },
+      /** The next `times` redeem requests are lost before reaching the service. */
+      loseRedeemBeforeDelivery: (times = 1) => {
+        redeemLostBeforeDelivery = times;
+      },
+      /** Redeem requests the hosted service actually received. */
+      redeemDeliveries: () => redeemDeliveries,
+      /** The funding service runs for real; its acknowledgement to the runner is lost. */
+      dropTopupReply: () => {
+        dropTopup = true;
       },
       dropPrepareReply: () => {
         dropPrepare = true;
@@ -1034,9 +1249,13 @@ export async function hostedWizardFixture(
         return artifactPath;
       },
       filebase,
+      elevenlabs,
+      telegram,
+      telegramDirectory: join(directory, "telegram-bot"),
       async close() {
         for (const release of statusReleases) release();
         inputs.mediaStorage?.dispose();
+        inputs.speechCredential?.dispose();
         const results = await Promise.allSettled([
           stopServer(),
           mf.dispose(),

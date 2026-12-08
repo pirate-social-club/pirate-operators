@@ -302,6 +302,7 @@ const web2Corrections: Record<string,string> = {
   web2_revision_changed: "Another tab or request advanced setup. Refresh the original runner before continuing.",
   web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
   hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
+  web2_registration_retry_required: "Registration was not confirmed. Check registration status, or retry the original registration.",
   pilot_notice_required: "Read and accept the selected pilot notice before preparation.",
   invalid_invite: "Use the complete 64-character invitation from the pilot service.",
   hosted_invitation_refused: "The service refused this invitation before preparation. You may correct it while keeping this community selection.",

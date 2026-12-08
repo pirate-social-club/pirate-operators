@@ -6,7 +6,7 @@ import { Miniflare } from "miniflare";
  * schema, applied only for a V4 community, as a release applies it only when
  * V4 is selected; a V3 community runs with none of its tables or columns.
  */
-export async function communityRuntime(options: { v4?: boolean } = {}) {
+export async function communityRuntime(options: { v4?: boolean; profiles?: boolean } = {}) {
   // Semantic D1/R2 qualification with the pinned local engine, not live
   // acceptance of the deployed November compatibility date.
   const runtime = new Miniflare({
@@ -36,6 +36,10 @@ export async function communityRuntime(options: { v4?: boolean } = {}) {
       await apply(db, name);
     const applyV4 = () => apply(db, "0013_learning_authorization.sql");
     if (options.v4) await applyV4();
+    if (options.profiles) await apply(db, "0019_community_profiles.sql");
+    await apply(db, "0025_live_swarm_publication.sql");
+    await apply(db, "0026_live_broadcast_admission.sql");
+    await apply(db, "0027_live_ingest_identity.sql");
     return { db, media, applyV4, dispose: () => runtime.dispose() };
   } catch (error) {
     await runtime.dispose();

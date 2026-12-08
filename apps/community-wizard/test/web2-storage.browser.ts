@@ -71,137 +71,91 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     });
 
     await page.goto(f.origin + "/?setup=linux-web2");
-    await expect(
-      page.getByRole("heading", { name: "Name your community" }),
-    ).toBeVisible();
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    await expect(heading("Name your community")).toBeVisible();
     // DNS verification comes first; storage appears once control is proven,
     // before enrollment preparation.
-    await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
+    await expect(page.getByLabel("Filebase key")).toHaveCount(0);
 
-    // The operator names the community as a browser draft, proves control of
-    // the community hostname, and reaches storage through the hub — all before
-    // any wallet connection or enrollment preparation.
     await page.getByLabel("Community name").fill(f.communityName);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await page.getByTestId("hub-web-address").getByRole("button", { name: "Set up" }).click();
-    const dnsSection = page.getByTestId("dns-section");
-    await dnsSection.getByLabel("Community web address", { exact: true }).fill(f.communityHostname);
-    await page.getByRole("button", { name: "Show DNS records", exact: true }).click();
-    const txtName = await page.getByLabel("TXT record name").inputValue();
-    const txtValue = await page.getByLabel("TXT value").inputValue();
-    f.dnsAnswers.txt.set(txtName, [txtValue]);
-    await page.getByRole("button", { name: "Check the TXT record", exact: true }).click();
-    await expect(page.getByTestId("dns-verified")).toBeVisible();
-    await page.getByRole("button", { name: "Back to addresses", exact: true }).click();
-    await page.getByRole("button", { name: "Continue setup", exact: true }).click();
+    await page.getByRole("button", { name: "Add domain", exact: true }).click();
+    await page.getByLabel("Domain").fill(f.communityHostname);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading("Connect your domain")).toBeVisible();
+    const challenge = (await f.state()).dns!.challenge!;
+    f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading("Addresses")).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
 
-    // The storage step is now visible. The token field is masked and empty.
-    await expect(
-      page.getByRole("heading", { name: "Connect media storage" }),
-    ).toBeVisible();
-    const field = page.getByLabel("Filebase IPFS RPC API token");
+    // The storage step: the key field is masked and empty.
+    await expect(heading("Connect storage")).toBeVisible();
+    const field = page.getByLabel("Filebase key");
     await expect(field).toHaveAttribute("type", "password");
+    await expect(field).toHaveValue("");
     f.filebase.accepted.set("token-alpha", 3);
 
-    // Drop the first save reply after the server has committed: the browser
-    // sees a network failure, never the outcome.
-    await page.route(
-      "**/api/web2/storage-save",
-      async (route) => {
-        const fetched = route.fetch();
-        void fetched.catch(() => {});
-        await fetched;
-        await route.abort("failed");
-      },
-      { times: 1 },
-    );
+    // Drop the first save reply after the server has committed, and the
+    // reconcile that follows it: the browser never sees the outcome.
+    const loseSaveReply = () =>
+      page.route(
+        "**/api/web2/storage-save",
+        async (route) => {
+          const fetched = route.fetch();
+          void fetched.catch(() => {});
+          await fetched;
+          await route.abort("failed");
+        },
+        { times: 1 },
+      );
+    await loseSaveReply();
+    await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
     await field.fill("token-alpha");
-    await page.getByRole("button", { name: "Check and save token", exact: true }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
 
-    // The interrupted step appears; the token field is gone, not retained.
-    await expect(
-      page.getByRole("heading", { name: "Save confirmation interrupted" }),
-    ).toBeVisible();
-    await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
-
-    // The interrupted screen appears while the original save is still running.
-    // Wait for the committed generation before testing a lost reply and reload.
+    // Setup stops; the token field is gone, not retained.
+    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(page.getByLabel("Filebase key")).toHaveCount(0);
     await expect.poll(async () => {
       const state = await f.state();
       return { generation: state.mediaStorage?.generation, busy: state.busy };
     }).toEqual({ generation: 1, busy: false });
-    await page.reload();
-    await expect(
-      page.getByRole("heading", { name: "Save confirmation interrupted" }),
-    ).toBeVisible();
 
-    // The operator checks the original save. The token was already committed;
-    // the same generation appears without any new probe or re-entry.
+    // After a refresh the retained request id recovers the same generation
+    // without any new probe or re-entry, and setup moves on to Speech.
     const probesBefore = f.filebase.calls.length;
-    await page.getByRole("button", { name: "Check saved token", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Token saved", exact: true }),
-    ).toBeVisible();
+    await page.reload();
+    await expect(heading("Connect speech")).toBeVisible();
     expect(f.filebase.calls.length).toBe(probesBefore);
-    expect(
-      f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length,
-    ).toBe(1);
+    expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(1);
     const state = await f.state();
     expect(state.mediaStorage?.state).toBe("saved");
     expect(state.mediaStorage?.generation).toBe(1);
     expect(state.mediaStorage?.pinCount).toBe(3);
+    expect((await page.content()).includes("token-alpha")).toBe(false);
 
-    // The token itself never appears in the page or in any further input.
-    const html = await page.content();
-    expect(html.includes("token-alpha")).toBe(false);
-
-    // A lost replacement reply offers recovery immediately — before any
-    // refresh — with the token input hidden, because the pending request
-    // outranks replacement mode.
-    await page.getByText("Replace or revoke this token", { exact: true }).click();
-    await page.getByRole("button", { name: "Replace token", exact: true }).click();
-    await page.getByLabel("Filebase IPFS RPC API token").fill("token-beta");
+    // A lost replacement reply is reconciled at once, before any refresh:
+    // the committed generation appears with no further probe.
+    const steps = page.getByRole("navigation", { name: "Setup steps" });
+    await steps.getByRole("button", { name: "Storage", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    await page.getByLabel("Filebase key").fill("token-beta");
     f.filebase.accepted.set("token-beta", 5);
-    await page.route(
-      "**/api/web2/storage-save",
-      async (route) => {
-        const fetched = route.fetch();
-        void fetched.catch(() => {});
-        await fetched;
-        await route.abort("failed");
-      },
-      { times: 1 },
-    );
+    await loseSaveReply();
     const probesBeforeReplacement = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
-    await page.getByRole("button", { name: "Check and save replacement", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "Check saved token", exact: true }),
-    ).toBeVisible();
-    await expect(page.getByLabel("Filebase IPFS RPC API token")).toHaveCount(0);
-    await expect.poll(async () => {
-      const state = await f.state();
-      return { generation: state.mediaStorage?.generation, busy: state.busy };
-    }).toEqual({ generation: 2, busy: false });
-    const replaceProbes = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
-    expect(replaceProbes).toBe(probesBeforeReplacement + 1);
-    // Reconciliation recovers the committed replacement generation and clears
-    // replacement mode: the saved step renders with no further probe.
-    await page.getByRole("button", { name: "Check saved token", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Token saved", exact: true }),
-    ).toBeVisible();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading("Connect speech")).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
-    expect(
-      f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length,
-    ).toBe(replaceProbes);
+    expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(probesBeforeReplacement + 1);
 
-    // A declined replacement says so honestly and writes nothing.
-    await page.getByText("Replace or revoke this token", { exact: true }).click();
-    await page.getByRole("button", { name: "Replace token", exact: true }).click();
-    await page.getByLabel("Filebase IPFS RPC API token").fill("token-refused");
-    await page.getByRole("button", { name: "Check and save replacement", exact: true }).click();
-    await expect(page.getByRole("alert").first()).toContainText("Filebase declined this token");
+    // A declined replacement says so and writes nothing.
+    await steps.getByRole("button", { name: "Storage", exact: true }).click();
+    await page.getByLabel("Filebase key").fill("token-refused");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
+    expect(await f.preparationCount()).toBe(0);
   } finally {
     process.chdir(previous);
     await f.close();
