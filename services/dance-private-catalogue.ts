@@ -638,9 +638,6 @@ export function createDancePrivateCatalogue(input: {
       audioSha256: s.audioSha256.slice(2),
       durationSamples: s.songDurationSamples,
       title: published.title,
-      ...(published.allowsDerivatives !== undefined
-        ? { allowsDerivatives: published.allowsDerivatives }
-        : {}),
     };
   }
   async function releaseSourceFences(c: PrivateCaptureV2): Promise<DanceFence[]> {
@@ -770,9 +767,6 @@ export function createDancePrivateCatalogue(input: {
       offer: offerBinding,
       extraFences: authorityFences,
       probe: options.probe,
-      // Only the current controller reaches this operation (checked above), so
-      // the designated reference exception to a No song setting is this one call.
-      actorIsCommunityOwner: isController,
     });
     const ctxRow = await db
       .prepare(

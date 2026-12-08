@@ -28,12 +28,14 @@ export async function processCommunityMedia(
   const outputKey = `${service.prefix(id)}rendition/${claim}.mp4`;
   try {
     const song = await service.usable(record);
-    if (record.purpose === "public-feed")
-      await service.requirePublicPosting(
-        { accountId: record.accountId },
-        song,
-        record.danceIntent,
+    if (record.purpose === "public-feed") {
+      requireMedia(
+        (await service.capability({ accountId: record.accountId }, song))
+          .allowed,
+        "media_public_posting_not_permitted",
+        403,
       );
+    }
     requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     requireMedia(record.sourceKey, "media_source_missing", 422);
     const source = await service.ports.bucket.get(record.sourceKey);
@@ -66,12 +68,14 @@ export async function processCommunityMedia(
       httpMetadata: { contentType: "video/mp4" },
     });
     await service.usable(record);
-    if (record.purpose === "public-feed")
-      await service.requirePublicPosting(
-        { accountId: record.accountId },
-        song,
-        record.danceIntent,
+    if (record.purpose === "public-feed") {
+      requireMedia(
+        (await service.capability({ accountId: record.accountId }, song))
+          .allowed,
+        "media_public_posting_not_permitted",
+        403,
       );
+    }
     requireMedia(
       service.ports.now() < record.leaseUntil!,
       "media_processing_lease_expired",

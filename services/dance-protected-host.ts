@@ -33,9 +33,6 @@ export function createCommunityMediaReferenceAccess(input: {
   db: D1Database;
   origin: string;
   song: CommunityMediaPorts["song"];
-  /** Designated Dance reference exception: a reference published by the current
-   * community owner stays usable when the song's public-video setting is No. */
-  designatedReferenceOwner?(accountId: string): Promise<boolean>;
   now?: () => number;
   leaseMs?: number;
 }): DanceReferenceAccess {
@@ -130,12 +127,6 @@ export function createCommunityMediaReferenceAccess(input: {
     );
 
     const canonicalSong = await input.song(record.songKey, record.songRevision);
-    insist(
-      canonicalSong.allowsDerivatives !== false ||
-        (await input.designatedReferenceOwner?.(record.accountId)) === true,
-      "media_song_derivatives_disallowed",
-      403,
-    );
     insist(
       canonicalSong.communityId === communityId &&
         canonicalSong.songKey === record.songKey &&

@@ -1,15 +1,16 @@
 // Offline packaged installed-community regression for the owner-confirmed Dance
-// song public-video policy. The installed community carries no release-baked
-// per-member posting grant; the song's Yes/No public-video setting, the dancer's
-// opt-in, the Pass verdict and ordinary membership decide everything.
+// public-video ruling. Every song is danceable and available for member videos,
+// including an already-published song whose signed terms say
+// allowsDerivatives:false. The installed community carries no release-baked
+// per-member posting grant; the dancer's opt-in, the owner's Pass verdict and
+// ordinary membership and publication checks decide everything.
 //
-//  - Setting No: the current owner selects and publishes the designated Dance
-//    reference; a member still records privately, gets an owner Pass and keeps a
-//    visible verdict, but has no public feed listing or playback.
-//  - Setting Yes + opt-in + Pass: ordinary members publish through the normal
-//    release path; the signed-out feed lists and plays the released rendition
-//    while the private original stays restricted.
-//  - Setting Yes + opt-out + Pass: the take stays private; the verdict shows.
+//  - Old song (allowsDerivatives:false) + opt-in + Pass: reference selection,
+//    capture and public member publication all succeed; the signed-out feed
+//    lists and plays the released rendition; the private original stays restricted.
+//  - Current song (allowsDerivatives:true) + opt-in + Pass: published; opt-out
+//    stays private with the Pass verdict visible; a pending or not-passed
+//    verdict stays private.
 //
 // Preserves the pre-settlement walkthrough in
 // test/linux-web2-dance-packaged-walkthrough.browser.ts untouched.
@@ -121,8 +122,11 @@ async function submitAndPassTakeViaApi(input: {
   clip: { bytes: Uint8Array; sha256: string };
   tag: string;
   showPubliclyIfPassed: boolean;
+  /** Owner verdict to record; "none" leaves the review pending. Default Pass. */
+  verdict?: "pass" | "not_passed" | "none";
 }): Promise<{ reviewId: string; mediaId: string; review: DanceReview }> {
   const { community, actor, clip, tag, showPubliclyIfPassed } = input;
+  const verdict = input.verdict ?? "pass";
   const authHeaders = {
     origin: community.origin,
     cookie: actor.cookieHeader,
@@ -277,8 +281,8 @@ async function submitAndPassTakeViaApi(input: {
   // Issue canonical Pass verdict as second signed-in operator. Attempt 1 records
   // intentAcceptedAtMs; if Anvil is behind it, sync Anvil ahead of wall clock
   // and retry with the same idempotent commandId until 200 DanceReceipt returns.
-  let verdictDone = false;
-  for (let attempt = 1; attempt <= 6; attempt++) {
+  let verdictDone = verdict === "none";
+  for (let attempt = 1; attempt <= 6 && !verdictDone; attempt++) {
     const verdictRes = await community.call(
       `/api/dance/reviews/${capture.captureId}/verdict`,
       {
@@ -293,7 +297,7 @@ async function submitAndPassTakeViaApi(input: {
         body: JSON.stringify({
           commandId: `verdict_${tag}`,
           revision: 1,
-          verdict: "pass",
+          verdict,
           consentVersion: community.reviewerConsentVersion,
         }),
       },
@@ -322,13 +326,6 @@ async function submitAndPassTakeViaApi(input: {
   return { reviewId: capture.captureId, mediaId: reserved.id, review };
 }
 
-const memberHeaders = (community: PackagedDanceCommunity, actor: SignedInSession) => ({
-  origin: community.origin,
-  cookie: actor.cookieHeader,
-  "x-csrf-token": actor.csrf,
-  "content-type": "application/json",
-});
-
 async function jsonOf<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
@@ -336,86 +333,15 @@ async function jsonOf<T>(res: Response): Promise<T> {
 async function capabilityFor(
   community: PackagedDanceCommunity,
   actor: SignedInSession,
-  danceIntent?: string,
 ) {
   const res = await community.call(
-    `/api/media/capability?songKey=${encodeURIComponent(community.songKey)}&songRevision=1${
-      danceIntent ? `&danceIntent=${danceIntent}` : ""
-    }`,
+    `/api/media/capability?songKey=${encodeURIComponent(community.songKey)}&songRevision=1`,
     { headers: { cookie: actor.cookieHeader } },
   );
   assert.equal(res.status, 200, await res.clone().text());
   return (
     await jsonOf<{ publicPosting: { allowed: boolean; reason: string } }>(res)
   ).publicPosting;
-}
-
-function publicReserve(
-  community: PackagedDanceCommunity,
-  actor: SignedInSession,
-  clip: { sha256: string; bytes: Uint8Array },
-  requestId: string,
-  danceIntent?: "none" | "new_choreography",
-) {
-  return community.call("/api/media", {
-    method: "POST",
-    headers: memberHeaders(community, actor),
-    body: JSON.stringify({
-      requestId,
-      songKey: community.songKey,
-      songRevision: 1,
-      recordingSha256: clip.sha256,
-      bytes: clip.bytes.byteLength,
-      startSample: 0,
-      durationSamples: 7 * 48_000,
-      purpose: "public-feed",
-      publicConsent: true,
-      ...(danceIntent ? { danceIntent } : {}),
-    }),
-  });
-}
-
-/** The owner publishes the designated Dance reference: a public new-choreography
- * video through the ordinary reserve, upload and processing path. */
-async function ownerPublishReference(
-  community: PackagedDanceCommunity,
-  clip: { sha256: string; bytes: Uint8Array },
-  requestId: string,
-) {
-  const reserved = await publicReserve(
-    community,
-    community.operator,
-    clip,
-    requestId,
-    "new_choreography",
-  );
-  assert.equal(reserved.status, 201, await reserved.clone().text());
-  const { id } = await jsonOf<{ id: string }>(reserved);
-  const uploaded = await community.call(`/api/media/${id}/upload`, {
-    method: "PUT",
-    headers: {
-      origin: community.origin,
-      cookie: community.operator.cookieHeader,
-      "x-csrf-token": community.operator.csrf,
-    },
-    body: Buffer.from(clip.bytes),
-  });
-  assert.equal(uploaded.status, 200, await uploaded.clone().text());
-  const deadline = Date.now() + 60_000;
-  let state = "";
-  while (Date.now() < deadline) {
-    const status = await community.call(`/api/media/${id}`, {
-      headers: { cookie: community.operator.cookieHeader },
-    });
-    assert.equal(status.status, 200, await status.clone().text());
-    const body = await jsonOf<{ state: string; error?: string }>(status);
-    state = body.state;
-    if (state === "ready") break;
-    assert.notEqual(state, "failed", `reference render failed: ${body.error}`);
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  assert.equal(state, "ready", "owner reference did not reach ready");
-  return id;
 }
 
 async function mediaFeedIds(community: PackagedDanceCommunity) {
@@ -426,32 +352,83 @@ async function mediaFeedIds(community: PackagedDanceCommunity) {
   );
 }
 
+function assertNoGrantBinding(community: PackagedDanceCommunity) {
+  assert.ok(
+    community.applicationBindingNames.includes("DANCE_PRIVATE_V2_POLICY_JSON"),
+  );
+  assert.deepEqual(
+    community.applicationBindingNames.filter((name) =>
+      name.includes("PUBLIC_VIDEO_POSTING"),
+    ),
+    [],
+    "the installed release must carry no per-member posting grant",
+  );
+}
+
+/** Signed-out playback of a released rendition matches the processor receipt
+ * for the private take it came from. */
+async function assertReleasedPlayback(
+  community: PackagedDanceCommunity,
+  releasedId: string,
+  privateMediaId: string,
+) {
+  const rangeRes = await community.call(`/api/media/${releasedId}/playback`, {
+    headers: { range: "bytes=0-15" },
+  });
+  assert.equal(rangeRes.status, 206);
+  const fullRes = await community.call(`/api/media/${releasedId}/playback`);
+  assert.equal(fullRes.status, 200);
+  const provenance = await verifyMediaPlaybackProvenance(
+    new Uint8Array(await fullRes.arrayBuffer()),
+    7,
+  );
+  const rendered = community
+    .renderedUploads()
+    .find((upload) => upload.mediaId === privateMediaId);
+  assert.ok(rendered, "expected the processor receipt for the private take");
+  assert.equal(provenance.sha256, rendered.renderedSha256);
+  assert.equal(provenance.videoCodec, "h264");
+  assert.equal(provenance.audioCodec, "aac");
+  assert.ok(provenance.audioProvenance.canonicalTone660HzRatio >= 0.9);
+  assert.ok(provenance.audioProvenance.fakeMic440HzRatio <= 0.02);
+  return provenance;
+}
+
+async function assertPrivateOriginalRestricted(
+  community: PackagedDanceCommunity,
+  privateMediaId: string,
+  otherMember: SignedInSession,
+) {
+  assert.equal(
+    (await community.call(`/api/media/${privateMediaId}/playback`)).status,
+    401,
+    "private original must be restricted signed out",
+  );
+  const other = await community.call(`/api/media/${privateMediaId}/playback`, {
+    headers: { cookie: otherMember.cookieHeader },
+  });
+  assert.ok(
+    [404, 410].includes(other.status),
+    `private original must be denied to another member, got ${other.status}`,
+  );
+}
+
 test(
-  "installed Web2 Dance with song setting No: owner selects and publishes the designated reference, a member stays private with a visible Pass verdict and no public listing",
+  "installed Web2 Dance with an old allowsDerivatives:false song: opted-in Pass is selected, captured and published publicly with no release-baked grant",
   { timeout: 480_000 },
   async () => {
-    const workTmp = await mkdtemp(join(tmpdir(), "pirate-song-policy-no-"));
+    const workTmp = await mkdtemp(join(tmpdir(), "pirate-song-policy-old-"));
+    // The published song's signed terms say allowsDerivatives:false. The owner's
+    // setup selection of this song as the Dance reference already succeeded in
+    // fixture start-up (POST /api/dance/songs/:postId returned 200).
     const community = await startPackagedDanceCommunity({
       songAllowsPublicVideos: false,
     });
     try {
-      const [memberClip, referenceClip] = await Promise.all([
-        createSyntheticSevenSecondMp4(workTmp, 1),
-        createSyntheticSevenSecondMp4(workTmp, 2),
-      ]);
+      const clip = await createSyntheticSevenSecondMp4(workTmp, 1);
+      const secondMember = await community.signInDisposableMember();
       assert.equal(community.songAllowsPublicVideos, false);
-
-      // The installed release bakes no per-member grant, yet public video is
-      // advertised because ordinary membership plus the song setting decide.
-      assert.ok(
-        community.applicationBindingNames.includes("DANCE_PRIVATE_V2_POLICY_JSON"),
-      );
-      assert.deepEqual(
-        community.applicationBindingNames.filter((name) =>
-          name.includes("PUBLIC_VIDEO_POSTING"),
-        ),
-        [],
-      );
+      assertNoGrantBinding(community);
       const caps = await jsonOf<{
         publicVideo?: boolean;
         dance?: { captureProfile?: string };
@@ -459,118 +436,48 @@ test(
       assert.equal(caps.publicVideo, true);
       assert.equal(caps.dance?.captureProfile, "private-v2");
 
-      // The owner selected the designated Dance song during setup although its
-      // setting is No. A member cannot, and the owner's repeat is idempotent.
+      // Reference selection: the old song is a Dance choice for members.
       const selection = await community.readSqliteRow<{ count: number }>(
         "SELECT count(*) AS count FROM dance_host_selections WHERE community_id=? AND song_key=?",
         [community.communityId, community.songKey],
       );
       assert.equal(selection?.count, 1);
-      const selectAs = (actor: SignedInSession) =>
-        community.call(`/api/dance/songs/${community.songPostId}`, {
-          method: "POST",
-          headers: {
-            ...memberHeaders(community, actor),
-            "x-dance-account": actor.accountId,
+      const catalogue = await jsonOf<{ choices: Array<{ songKey: string }> }>(
+        await community.call(
+          `/api/dance/catalogue?songKey=${encodeURIComponent(community.songKey)}`,
+          {
+            headers: {
+              cookie: community.member.cookieHeader,
+              "x-dance-account": community.member.accountId,
+            },
           },
-          body: JSON.stringify({ startSample: 0, durationSamples: 7 * 48_000 }),
-        });
-      const memberSelect = await selectAs(community.member);
-      assert.equal(memberSelect.status, 403);
-      assert.deepEqual(await memberSelect.json(), {
-        error: "dance_song_selection_forbidden",
-      });
-      assert.equal((await selectAs(community.operator)).status, 200);
-
-      // The exception is bounded: only the owner, only a new-choreography video.
-      const blocked = { allowed: false, reason: "derivative_video_blocked" };
-      assert.deepEqual(await capabilityFor(community, community.member), blocked);
-      assert.deepEqual(
-        await capabilityFor(community, community.member, "new_choreography"),
-        blocked,
+        ),
       );
-      assert.deepEqual(await capabilityFor(community, community.operator), blocked);
-      assert.deepEqual(
-        await capabilityFor(community, community.operator, "new_choreography"),
-        { allowed: true, reason: "designated_reference_owner" },
-      );
-      for (const [actor, intent, id] of [
-        [community.member, undefined, "no_member_ordinary_01"],
-        [community.member, "new_choreography", "no_member_reference_01"],
-        [community.operator, undefined, "no_owner_ordinary_01"],
-        [community.operator, "none", "no_owner_none_01"],
-      ] as const) {
-        const refused = await publicReserve(community, actor, memberClip, id, intent);
-        assert.equal(refused.status, 403);
-        assert.deepEqual(await refused.json(), { error: "derivative_video_blocked" });
-      }
-      const publicRows = async () =>
-        (
-          await community.readSqliteRow<{ count: number }>(
-            "SELECT count(*) AS count FROM community_media WHERE community_id=? AND purpose='public-feed'",
-            [community.communityId],
-          )
-        )?.count ?? 0;
-      assert.equal(await publicRows(), 0);
+      assert.ok(catalogue.choices.some((c) => c.songKey === community.songKey));
 
-      // Private practice, owner review and a Pass verdict still work under No,
-      // even when the dancer opted in to public release.
+      // Normal entry: ordinary members are admitted, with no grant, by membership.
+      const ordinary = { allowed: true, reason: "active_member" };
+      assert.deepEqual(await capabilityFor(community, community.member), ordinary);
+      assert.deepEqual(await capabilityFor(community, secondMember), ordinary);
+
+      // Capture and publication: opt-in plus owner Pass releases publicly.
       const take = await submitAndPassTakeViaApi({
         community,
         actor: community.member,
-        clip: memberClip,
-        tag: "no_member_take",
+        clip,
+        tag: "old_song_opt_in",
         showPubliclyIfPassed: true,
       });
-      assert.equal(take.review.canonical?.canonical, true);
       assert.equal(take.review.canonical?.verdict, "pass");
       assert.equal(take.review.canonical?.finality, "safe");
       assert.equal(take.review.publicationChoice?.showPubliclyIfPassed, true);
-      assert.equal(take.review.publicationChoice?.releaseState, "not_permitted");
-      assert.equal(
-        take.review.publicationChoice?.reason,
-        "derivative_video_blocked",
-      );
-      assert.equal(take.review.publicationChoice?.releasedMediaId, null);
-      assert.equal(await publicRows(), 0);
-      assert.deepEqual(await mediaFeedIds(community), []);
-      assert.equal(
-        (await community.call(`/api/media/${take.mediaId}/playback`)).status,
-        401,
-        "private original stays restricted signed out",
-      );
-
-      // The owner publishes the designated reference under No. It is the only
-      // public listing: the member's take never appears.
-      const referenceId = await ownerPublishReference(
-        community,
-        referenceClip,
-        "no_owner_reference_01",
-      );
-      const referenceSelections = await community.readSqliteRow<{ count: number }>(
-        "SELECT count(*) AS count FROM dance_host_selections WHERE community_id=? AND song_key=? AND reference_id<>''",
-        [community.communityId, community.songKey],
-      );
-      assert.equal(referenceSelections?.count, 1);
-      assert.deepEqual(await mediaFeedIds(community), [referenceId]);
-      assert.equal(
-        (await community.call(`/api/media/${referenceId}/playback`)).status,
-        200,
-      );
-      assert.equal(
-        (await community.call(`/api/media/${take.mediaId}/playback`)).status,
-        401,
-      );
-      const verdictAfter = await jsonOf<DanceReview>(
-        await community.call(`/api/dance/reviews/${take.reviewId}`, {
-          headers: {
-            cookie: community.member.cookieHeader,
-            "x-dance-account": community.member.accountId,
-          },
-        }),
-      );
-      assert.equal(verdictAfter.canonical?.verdict, "pass");
-      assert.equal(verdictAfter.publicationChoice?.releasedMediaId, null);
+      assert.equal(take.review.publicationChoice?.releaseState, "released");
+      const releasedId = take.review.publicationChoice?.releasedMediaId;
+      assert.ok(typeof releasedId === "string" && /^[a-f0-9-]{36}$/.test(releasedId));
+      assert.notEqual(releasedId, take.mediaId);
+      assert.deepEqual(await mediaFeedIds(community), [releasedId]);
+      await assertReleasedPlayback(community, releasedId, take.mediaId);
+      await assertPrivateOriginalRestricted(community, take.mediaId, secondMember);
     } finally {
       await community.close();
       await rm(workTmp, { recursive: true, force: true }).catch(() => {});
@@ -579,12 +486,12 @@ test(
 );
 
 test(
-  "installed Web2 Dance with song setting Yes: opted-in ordinary members publish with no release-baked grant, an opted-out take stays private with a visible Pass verdict",
-  { timeout: 600_000 },
+  "installed Web2 Dance with a current allowsDerivatives:true song: opt-in Pass publishes to the signed-out phone feed; opt-out, pending and not-passed takes stay private",
+  { timeout: 720_000 },
   async () => {
-    const evidenceDir = process.env.PIRATE_SONG_POLICY_EVIDENCE_DIR?.trim() || null;
+    const evidenceDir = process.env.PIRATE_PUBLIC_POSTING_EVIDENCE_DIR?.trim() || null;
     if (evidenceDir) await mkdir(evidenceDir, { recursive: true });
-    const workTmp = await mkdtemp(join(tmpdir(), "pirate-song-policy-yes-"));
+    const workTmp = await mkdtemp(join(tmpdir(), "pirate-song-policy-new-"));
     const pageErrors: string[] = [];
     const community = await startPackagedDanceCommunity({
       songAllowsPublicVideos: true,
@@ -592,92 +499,50 @@ test(
     let browser: BrowserLike | undefined;
     let context: ContextLike | undefined;
     try {
-      const [clipOn, clipOff, clipSecondOn] = await Promise.all([
-        createSyntheticSevenSecondMp4(workTmp, 3),
-        createSyntheticSevenSecondMp4(workTmp, 4),
-        createSyntheticSevenSecondMp4(workTmp, 5),
-      ]);
+      const [clipOn, clipOff, clipPending, clipFailed, clipSecondOn] =
+        await Promise.all([
+          createSyntheticSevenSecondMp4(workTmp, 2),
+          createSyntheticSevenSecondMp4(workTmp, 3),
+          createSyntheticSevenSecondMp4(workTmp, 4),
+          createSyntheticSevenSecondMp4(workTmp, 5),
+          createSyntheticSevenSecondMp4(workTmp, 6),
+        ]);
       assert.equal(community.songAllowsPublicVideos, true);
-      assert.deepEqual(
-        community.applicationBindingNames.filter((name) =>
-          name.includes("PUBLIC_VIDEO_POSTING"),
-        ),
-        [],
-        "the installed release must carry no per-member posting grant",
-      );
+      assertNoGrantBinding(community);
       const caps = await jsonOf<{ publicVideo?: boolean }>(
         await community.call("/api/capabilities"),
       );
       assert.equal(caps.publicVideo, true);
       assert.deepEqual(await mediaFeedIds(community), []);
-
       const secondMember = await community.signInDisposableMember();
       assert.notEqual(secondMember.accountId, community.member.accountId);
-      const ordinary = {
-        allowed: true,
-        reason: "song_allows_public_videos",
-      };
-      assert.deepEqual(await capabilityFor(community, community.member), ordinary);
-      assert.deepEqual(await capabilityFor(community, secondMember), ordinary);
 
-      // Yes + opt-in + Pass: the ordinary member's take is released publicly.
+      // Opt-in + owner Pass: released publicly.
       const onTake = await submitAndPassTakeViaApi({
         community,
         actor: community.member,
         clip: clipOn,
-        tag: "yes_opt_in",
+        tag: "new_song_opt_in",
         showPubliclyIfPassed: true,
       });
       assert.equal(onTake.review.canonical?.verdict, "pass");
-      assert.equal(onTake.review.canonical?.finality, "safe");
-      assert.equal(onTake.review.publicationChoice?.showPubliclyIfPassed, true);
       assert.equal(onTake.review.publicationChoice?.releaseState, "released");
       const releasedId = onTake.review.publicationChoice?.releasedMediaId;
       assert.ok(typeof releasedId === "string" && /^[a-f0-9-]{36}$/.test(releasedId));
-      assert.notEqual(releasedId, onTake.mediaId);
       assert.deepEqual(await mediaFeedIds(community), [releasedId]);
+      const provenance = await assertReleasedPlayback(
+        community,
+        releasedId,
+        onTake.mediaId,
+      );
+      await assertPrivateOriginalRestricted(community, onTake.mediaId, secondMember);
 
-      // Signed-out playback of the released canonical rendition.
-      const rangeRes = await community.call(`/api/media/${releasedId}/playback`, {
-        headers: { range: "bytes=0-15" },
-      });
-      assert.equal(rangeRes.status, 206);
-      const fullRes = await community.call(`/api/media/${releasedId}/playback`);
-      assert.equal(fullRes.status, 200);
-      const provenance = await verifyMediaPlaybackProvenance(
-        new Uint8Array(await fullRes.arrayBuffer()),
-        7,
-      );
-      const rendered = community
-        .renderedUploads()
-        .find((upload) => upload.mediaId === onTake.mediaId);
-      assert.ok(rendered, "expected the processor receipt for the private take");
-      assert.equal(provenance.sha256, rendered.renderedSha256);
-      assert.equal(provenance.videoCodec, "h264");
-      assert.equal(provenance.audioCodec, "aac");
-      assert.ok(provenance.audioProvenance.canonicalTone660HzRatio >= 0.9);
-      assert.ok(provenance.audioProvenance.fakeMic440HzRatio <= 0.02);
-
-      // The private original stays restricted: signed out and to another member.
-      assert.equal(
-        (await community.call(`/api/media/${onTake.mediaId}/playback`)).status,
-        401,
-      );
-      const otherMemberPrivate = await community.call(
-        `/api/media/${onTake.mediaId}/playback`,
-        { headers: { cookie: secondMember.cookieHeader } },
-      );
-      assert.ok(
-        [404, 410].includes(otherMemberPrivate.status),
-        `private original must be denied to another member, got ${otherMemberPrivate.status}`,
-      );
-
-      // Yes + opt-out + Pass: private, absent from feed and playback, verdict visible.
+      // Opt-out + owner Pass: private, absent from feed and playback, verdict visible.
       const offTake = await submitAndPassTakeViaApi({
         community,
         actor: secondMember,
         clip: clipOff,
-        tag: "yes_opt_out",
+        tag: "new_song_opt_out",
         showPubliclyIfPassed: false,
       });
       assert.equal(offTake.review.canonical?.verdict, "pass");
@@ -689,22 +554,58 @@ test(
         (await community.call(`/api/media/${offTake.mediaId}/playback`)).status,
         401,
       );
+
+      // Opt-in without a Pass (verdict still pending, then not passed): private.
+      const pendingTake = await submitAndPassTakeViaApi({
+        community,
+        actor: secondMember,
+        clip: clipPending,
+        tag: "new_song_pending",
+        showPubliclyIfPassed: true,
+        verdict: "none",
+      });
+      assert.ok(!pendingTake.review.canonical, "no canonical verdict is pending");
+      assert.equal(pendingTake.review.publicationChoice?.showPubliclyIfPassed, true);
+      assert.notEqual(pendingTake.review.publicationChoice?.releaseState, "released");
+      assert.equal(pendingTake.review.publicationChoice?.releasedMediaId, null);
+      assert.equal(
+        (await community.call(`/api/media/${pendingTake.mediaId}/playback`)).status,
+        401,
+      );
+      const failedTake = await submitAndPassTakeViaApi({
+        community,
+        actor: secondMember,
+        clip: clipFailed,
+        tag: "new_song_not_passed",
+        showPubliclyIfPassed: true,
+        verdict: "not_passed",
+      });
+      assert.equal(failedTake.review.canonical?.verdict, "not_passed");
+      assert.equal(failedTake.review.publicationChoice?.releaseState, "not_applicable");
+      assert.equal(failedTake.review.publicationChoice?.releasedMediaId, null);
+      assert.equal(
+        (await community.call(`/api/media/${failedTake.mediaId}/playback`)).status,
+        401,
+      );
       assert.deepEqual(await mediaFeedIds(community), [releasedId]);
 
-      // A second, distinct ordinary member also publishes with no grant of any kind.
+      // A second ordinary member also publishes with no grant of any kind.
       const secondOn = await submitAndPassTakeViaApi({
         community,
         actor: secondMember,
         clip: clipSecondOn,
-        tag: "yes_second_opt_in",
+        tag: "new_song_second_opt_in",
         showPubliclyIfPassed: true,
       });
       assert.equal(secondOn.review.publicationChoice?.releaseState, "released");
       const secondReleasedId = secondOn.review.publicationChoice?.releasedMediaId;
       assert.ok(typeof secondReleasedId === "string");
-      assert.deepEqual(new Set(await mediaFeedIds(community)), new Set([releasedId, secondReleasedId]));
+      assert.deepEqual(
+        new Set(await mediaFeedIds(community)),
+        new Set([releasedId, secondReleasedId]),
+      );
 
-      // Fresh signed-out phone-width home lists both released videos, nothing private.
+      // Fresh signed-out phone-width home lists the released videos, nothing private.
       browser = await chromium.launch({
         headless: true,
         proxy: { server: community.proxyUrl },
@@ -733,7 +634,15 @@ test(
             leakedPrivateIds: args.privateIds.filter((id) => html.includes(id)),
           };
         },
-        { privateIds: [onTake.mediaId, offTake.mediaId, secondOn.mediaId] },
+        {
+          privateIds: [
+            onTake.mediaId,
+            offTake.mediaId,
+            pendingTake.mediaId,
+            failedTake.mediaId,
+            secondOn.mediaId,
+          ],
+        },
       );
       assert.equal(dom.viewportWidth, 390);
       assert.deepEqual(dom.mediaPostIds, [releasedId, secondReleasedId].sort());
@@ -747,7 +656,10 @@ test(
         video.preload = "auto";
         video.load();
         await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("video_metadata_timeout")), 15_000);
+          const timer = setTimeout(
+            () => reject(new Error("video_metadata_timeout")),
+            15_000,
+          );
           const done = () => {
             if (video.readyState >= 2) {
               clearTimeout(timer);
@@ -780,16 +692,20 @@ test(
           timeout: 15_000,
         });
         await writeFile(
-          join(evidenceDir, "song-policy-yes-receipt.json"),
+          join(evidenceDir, "song-policy-current-song-receipt.json"),
           JSON.stringify(
             {
-              songAllowsPublicVideos: true,
               applicationBindingNames: community.applicationBindingNames,
               optIn: { reviewId: onTake.reviewId, releasedId, provenance },
               optOut: {
                 reviewId: offTake.reviewId,
                 releaseState: offTake.review.publicationChoice?.releaseState,
                 verdict: offTake.review.canonical?.verdict,
+              },
+              pending: { reviewId: pendingTake.reviewId },
+              notPassed: {
+                reviewId: failedTake.reviewId,
+                releaseState: failedTake.review.publicationChoice?.releaseState,
               },
               secondMemberReleasedId: secondReleasedId,
               signedOutHome: { ...dom, playback },

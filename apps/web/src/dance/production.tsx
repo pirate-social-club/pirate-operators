@@ -461,7 +461,6 @@ export function DanceProductionPage(props: {
         songKey?: string;
         songRevision?: number;
         durationSamples?: number;
-        allowsDerivatives?: boolean;
       };
       if (
         facts.version !== "pirate.community-video-song-facts/1" ||
@@ -470,8 +469,7 @@ export function DanceProductionPage(props: {
         facts.songKey !== key ||
         !Number.isSafeInteger(facts.songRevision) ||
         !Number.isSafeInteger(facts.durationSamples) ||
-        facts.durationSamples! < 6 * 48_000 ||
-        facts.allowsDerivatives === false
+        facts.durationSamples! < 6 * 48_000
       )
         return false;
       const capRes = await send(

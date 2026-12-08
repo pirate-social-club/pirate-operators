@@ -2,7 +2,7 @@
 // real HTTPS loopback server -> communityFetch + communityQueue -> verified
 // pirate.community-post/4 catalog songs -> phone Chromium composer -> real
 // local FFmpegMediaProcessor -> signed-out phone feed <video> playback ->
-// allowsDerivatives: false server/UI refusal -> preserved private-review
+// old allowsDerivatives: false song admission -> preserved private-review
 // participant capture & operator review -> /api/dance/catalogue check.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -367,7 +367,7 @@ async function pollUntil<T>(
 }
 
 test(
-  "phone-width Web2 reference video post, local FFmpeg render, signed-out feed playback, allowsDerivatives refusal, and private Dance isolation",
+  "phone-width Web2 reference video post, local FFmpeg render, signed-out feed playback, old allowsDerivatives:false song admission, and private Dance isolation",
   { timeout: 120_000 },
   async (t) => {
     const tempDir = await mkdtemp(join(tmpdir(), "pirate-web2-video-e2e-"));
@@ -1332,7 +1332,9 @@ test(
     await postVideoBtn.waitFor({ state: "visible" });
     await postVideoBtn.click();
 
-    // Case A: Select song with allowsDerivatives: false -> refused by server & phone UI.
+    // Case A: an already-published song whose signed terms say allowsDerivatives:
+    // false is available like any other song: the phone plan is ready and the
+    // server admits a direct reservation (withdrawn at once; nothing renders).
     await page
       .getByRole("button", { name: "Play Locked derivative song" })
       .click();
@@ -1341,24 +1343,21 @@ test(
       .click();
 
     await page
-      .locator('[data-song-plan="ineligible"]')
+      .locator('[data-song-plan="ready"]')
+      .waitFor({ state: "attached" });
+    await page
+      .getByRole("button", { name: "Next", exact: true })
       .waitFor({ state: "visible" });
-    const refusalAlertText = await page
-      .locator('[data-song-plan="ineligible"] [role="alert"]')
-      .textContent();
-    assert.equal(
-      refusalAlertText?.trim(),
-      "This song is closed to video posts.",
-    );
-    assert.equal(
-      await page.getByRole("button", { name: "Next", exact: true }).count(),
-      0,
-    );
+    assert.equal(await page.locator('[data-song-plan="ineligible"]').count(), 0);
 
-    const directBlockedReserve = await apiPost(
+    const oldSongDancerHeaders = {
+      cookie: dancerAuth.cookieHeader,
+      "x-csrf-token": dancerAuth.csrf,
+    };
+    const directOldSongReserve = await apiPost(
       "/api/media",
       {
-        requestId: "direct_blocked_derivative_001",
+        requestId: "direct_old_song_member_video_001",
         songKey: blockedPublished.songKey,
         songRevision: 1,
         recordingSha256: clipSha256,
@@ -1368,32 +1367,39 @@ test(
         purpose: "public-feed",
         publicConsent: true,
       },
-      {
-        cookie: dancerAuth.cookieHeader,
-        "x-csrf-token": dancerAuth.csrf,
-      },
+      oldSongDancerHeaders,
     );
-    assert.equal(directBlockedReserve.status, 403);
-    const directBlockedBody = (await directBlockedReserve.json()) as {
-      error: string;
-    };
-    assert.equal(directBlockedBody.error, "derivative_video_blocked");
-    const mediaRowsAfterRefusal = await runtime.db
-      .prepare("SELECT count(*) AS count FROM community_media")
-      .first<{ count: number }>();
-    assert.equal(mediaRowsAfterRefusal?.count, 0);
+    assert.equal(directOldSongReserve.status, 201);
+    const directOldSong = (await directOldSongReserve.json()) as { id: string };
+    const directOldSongWithdraw = await dispatchRequest(
+      new Request(`${origin}/api/media/${directOldSong.id}`, {
+        method: "DELETE",
+        headers: { ...oldSongDancerHeaders, origin },
+      }),
+    );
+    assert.equal(directOldSongWithdraw.status, 200);
     assert.equal(ffmpegRenderCount, 0);
 
     const screenshotRefused = join(
       evidenceDir,
-      "01-phone-derivatives-refused.png",
+      "01-phone-old-song-available.png",
     );
     await page.screenshot({ path: screenshotRefused });
 
     // Case B: Switch to song with allowsDerivatives: true, upload 6s clip on phone camera surface, post & render via FFmpeg.
+    // Re-enter the composer fresh to pick the next song.
+    await page.goto(`${origin}/#/`);
+    await page.reload();
     await page
-      .getByRole("button", { name: "Choose another song", exact: true })
-      .click();
+      .getByRole("heading", { name: "Local Dance Web2" })
+      .waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    const reenteredPostVideo = page.getByRole("button", {
+      name: "Post a video",
+      exact: true,
+    });
+    await reenteredPostVideo.waitFor({ state: "visible" });
+    await reenteredPostVideo.click();
     await page
       .getByRole("button", { name: "Play Permitted reference song" })
       .click();
@@ -1719,10 +1725,9 @@ test(
           postId: blockedPublished.post.postId,
           songKey: blockedPublished.songKey,
           allowsDerivatives: false,
-          uiRefusalAlert: refusalAlertText,
-          directReserveStatus: directBlockedReserve.status,
-          directReserveError: directBlockedBody.error,
-          mediaRowsCreated: mediaRowsAfterRefusal?.count ?? 0,
+          phonePlanReady: true,
+          directReserveStatus: directOldSongReserve.status,
+          directReserveWithdrawStatus: directOldSongWithdraw.status,
         },
         permitted: {
           postId: allowedPublished.post.postId,
@@ -1758,7 +1763,7 @@ test(
       pageErrors,
       cspViolations,
       screenshots: {
-        derivativesRefused: {
+        oldSongAvailable: {
           path: screenshotRefused,
           sha256: await digestFile(screenshotRefused),
         },

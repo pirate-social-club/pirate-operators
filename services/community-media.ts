@@ -63,39 +63,9 @@ export class CommunityMedia {
     );
     return song;
   }
-  /** A song whose public-video setting is No refuses every public video, with
-   * one bounded exception: the current community owner publishing the designated
-   * Dance reference (a new-choreography video). Under Yes, every active member
-   * is admitted through the ordinary port; opt-in and Pass gate release. */
-  async capability(
-    actor: MediaActor,
-    song: PublishedMediaSong,
-    danceIntent?: string,
-  ) {
+  async capability(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
-    if (song.allowsDerivatives === false) {
-      if (
-        danceIntent === "new_choreography" &&
-        (await this.ports.designatedReferenceOwner?.(actor))
-      )
-        return { allowed: true, reason: "designated_reference_owner" };
-      return { allowed: false, reason: "derivative_video_blocked" };
-    }
     return this.ports.publicPosting(actor, song);
-  }
-  async requirePublicPosting(
-    actor: MediaActor,
-    song: PublishedMediaSong,
-    danceIntent?: string,
-  ) {
-    const capability = await this.capability(actor, song, danceIntent);
-    requireMedia(
-      capability.allowed,
-      capability.reason === "derivative_video_blocked"
-        ? "derivative_video_blocked"
-        : "media_public_posting_not_permitted",
-      403,
-    );
   }
   async songFacts(
     actor: MediaActor,
@@ -129,7 +99,8 @@ export class CommunityMedia {
         ? NEW_CHOREOGRAPHY_CLIP_POLICY
         : SONG_CLIP_POLICY;
     const song = await this.songFacts(actor, postId);
-    await this.requirePublicPosting(actor, song, danceIntent);
+    const capability = await this.capability(actor, song);
+    requireMedia(capability.allowed, "media_public_posting_not_permitted", 403);
     let evaluated: MediaIntervalPreflightResult["interval"] = null;
     if (interval !== undefined && interval !== null) {
       requireMedia(typeof interval === "object", "invalid_interval", 400);
@@ -207,8 +178,13 @@ export class CommunityMedia {
         503,
       );
     validateIntent(intent, song, policy);
-    if (intent.purpose === "public-feed")
-      await this.requirePublicPosting(actor, song, intent.danceIntent);
+    if (intent.purpose === "public-feed") {
+      requireMedia(
+        (await this.capability(actor, song)).allowed,
+        "media_public_posting_not_permitted",
+        403,
+      );
+    }
     const fence =
       intent.purpose === "private-review"
         ? await this.ports.privateReservation?.(actor, intent, song)
@@ -342,8 +318,13 @@ export class CommunityMedia {
   async retry(id: string, actor: MediaActor) {
     const record = await this.owned(id, actor);
     const song = await this.usable(record);
-    if (record.purpose === "public-feed")
-      await this.requirePublicPosting(actor, song, record.danceIntent);
+    if (record.purpose === "public-feed") {
+      requireMedia(
+        (await this.capability(actor, song)).allowed,
+        "media_public_posting_not_permitted",
+        403,
+      );
+    }
     requireMedia(
       record.state === "failed" &&
         record.attempts < MAX_ATTEMPTS &&
@@ -433,13 +414,7 @@ export class CommunityMedia {
       );
     } else
       requireMedia(
-        (
-          await this.capability(
-            { accountId: record.accountId },
-            song,
-            record.danceIntent,
-          )
-        ).allowed,
+        (await this.capability({ accountId: record.accountId }, song)).allowed,
         "media_unavailable",
         410,
       );
@@ -478,13 +453,8 @@ export class CommunityMedia {
       try {
         const song = await this.usable(record);
         if (
-          !(
-            await this.capability(
-              { accountId: record.accountId },
-              song,
-              record.danceIntent,
-            )
-          ).allowed
+          !(await this.capability({ accountId: record.accountId }, song))
+            .allowed
         )
           continue;
         items.push({

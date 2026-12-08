@@ -368,9 +368,6 @@ export function createDanceSongResources(input: {
     );
     return {
       title: post.title,
-      ...(post.terms !== undefined
-        ? { allowsDerivatives: post.terms.allowsDerivatives }
-        : {}),
       fence: {
         sql: `(((EXISTS(SELECT 1 FROM public_post_revisions WHERE (((((community_id=?)
         AND (post_id=?))

@@ -1,4 +1,4 @@
-// Web2 schema/4 public reference video selection, allowsDerivatives refusal,
+// Web2 schema/4 public reference video selection, old allowsDerivatives:false song admission,
 // real local FFmpeg rendering, signed-out playback, preserved private-review
 // participant recordings/operator review, and Dance catalogue separation.
 import assert from "node:assert/strict";
@@ -184,7 +184,7 @@ function scriptedVerification(
 }
 
 test(
-  "Web2 public video FFmpeg render, signed-out playback, allowsDerivatives refusal, private-review preservation, and catalogue check",
+  "Web2 public video FFmpeg render, signed-out playback, old allowsDerivatives:false song admission, private-review preservation, and catalogue check",
   { timeout: 60000 },
   async (t) => {
     const runtime = await communityRuntime();
@@ -582,9 +582,6 @@ test(
         decision: { decision: decisionBody, signature },
         verification,
       }),
-      // The reviewer account stands in for the current community owner.
-      designatedReferenceOwner: async (actor) =>
-        actor.accountId === reviewerAccountId,
     });
 
     const caps = (await (await call("/api/capabilities")).json()) as {
@@ -593,19 +590,17 @@ test(
     };
     assert.equal(caps.publicVideo, true);
 
-    // 1. Server-side refusal for allowsDerivatives: false across capability, preflight, and reserve.
-    const blockedCap = (await (
+    // 1. Every song is available for member videos: an already-published song
+    // whose signed terms say allowsDerivatives:false is treated like any other.
+    const oldSongCap = (await (
       await call(
         `/api/media/capability?songKey=${encodeURIComponent(blockedSong.songKey)}&songRevision=1`,
         { headers: auth },
       )
     ).json()) as { publicPosting: { allowed: boolean; reason: string } };
-    assert.deepEqual(blockedCap.publicPosting, {
-      allowed: false,
-      reason: "derivative_video_blocked",
-    });
+    assert.equal(oldSongCap.publicPosting.allowed, true);
 
-    const blockedPreflight = await post(
+    const oldSongPreflight = await post(
       `/api/media/songs/${blockedPostId}/preflight`,
       {
         song_post_id: blockedPostId,
@@ -613,15 +608,16 @@ test(
       },
       auth,
     );
-    assert.equal(blockedPreflight.status, 403);
-    assert.deepEqual(await blockedPreflight.json(), {
-      error: "derivative_video_blocked",
-    });
+    assert.equal(oldSongPreflight.status, 200, await oldSongPreflight.clone().text());
+    assert.deepEqual(
+      ((await oldSongPreflight.json()) as { interval: unknown }).interval,
+      { accepted: true },
+    );
 
-    const blockedReserve = await post(
+    const oldSongReserve = await post(
       "/api/media",
       {
-        requestId: "blocked_derivative_001",
+        requestId: "old_song_member_video_001",
         songKey: blockedSong.songKey,
         songRevision: 1,
         recordingSha256: clipSha256,
@@ -633,83 +629,14 @@ test(
       },
       auth,
     );
-    assert.equal(blockedReserve.status, 403);
-    assert.deepEqual(await blockedReserve.json(), {
-      error: "derivative_video_blocked",
-    });
-    const rowsAfterBlocked = await runtime.db
-      .prepare("SELECT count(*) AS count FROM community_media")
-      .first<{ count: number }>();
-    assert.equal(rowsAfterBlocked?.count, 0);
-    assert.equal(ffmpegRenders, 0);
-
-    // 1b. Song setting No: the designated Dance reference exception admits only
-    // the current community owner, and only for a new-choreography video.
-    const blockedCapUrl = (intent?: string) =>
-      `/api/media/capability?songKey=${encodeURIComponent(blockedSong.songKey)}&songRevision=1${
-        intent ? `&danceIntent=${intent}` : ""
-      }`;
-    const capOf = async (headers: Record<string, string>, intent?: string) =>
-      ((await (await call(blockedCapUrl(intent), { headers })).json()) as {
-        publicPosting: { allowed: boolean; reason: string };
-      }).publicPosting;
-    assert.deepEqual(await capOf(reviewerAuth, "new_choreography"), {
-      allowed: true,
-      reason: "designated_reference_owner",
-    });
-    const stillBlocked = { allowed: false, reason: "derivative_video_blocked" };
-    assert.deepEqual(await capOf(reviewerAuth), stillBlocked);
-    assert.deepEqual(await capOf(reviewerAuth, "none"), stillBlocked);
-    assert.deepEqual(await capOf(auth, "new_choreography"), stillBlocked);
-    const reserveBlocked = (
-      headers: Record<string, string>,
-      requestId: string,
-      danceIntent?: string,
-    ) =>
-      post(
-        "/api/media",
-        {
-          requestId,
-          songKey: blockedSong.songKey,
-          songRevision: 1,
-          recordingSha256: clipSha256,
-          bytes: clipBytes.byteLength,
-          startSample: 0,
-          durationSamples: 6 * 48_000,
-          purpose: "public-feed",
-          publicConsent: true,
-          ...(danceIntent ? { danceIntent } : {}),
-        },
-        headers,
-      );
-    for (const refused of [
-      await reserveBlocked(auth, "member_choreo_refused_01", "new_choreography"),
-      await reserveBlocked(reviewerAuth, "owner_ordinary_refused_01"),
-      await reserveBlocked(reviewerAuth, "owner_none_refused_01", "none"),
-    ]) {
-      assert.equal(refused.status, 403);
-      assert.deepEqual(await refused.json(), {
-        error: "derivative_video_blocked",
-      });
-    }
-    assert.equal(
-      (await runtime.db
-        .prepare("SELECT count(*) AS count FROM community_media")
-        .first<{ count: number }>())?.count,
-      0,
-    );
-    const ownerReference = await reserveBlocked(
-      reviewerAuth,
-      "owner_choreo_reference_01",
-      "new_choreography",
-    );
-    assert.equal(ownerReference.status, 201, await ownerReference.clone().text());
-    const ownerReferenceItem = (await ownerReference.json()) as { id: string };
-    const withdrawn = await call(`/api/media/${ownerReferenceItem.id}`, {
+    assert.equal(oldSongReserve.status, 201, await oldSongReserve.clone().text());
+    const oldSongItem = (await oldSongReserve.json()) as { id: string };
+    const oldSongWithdrawn = await call(`/api/media/${oldSongItem.id}`, {
       method: "DELETE",
-      headers: { ...reviewerAuth, origin },
+      headers: { ...auth, origin },
     });
-    assert.equal(withdrawn.status, 200, await withdrawn.clone().text());
+    assert.equal(oldSongWithdrawn.status, 200, await oldSongWithdrawn.clone().text());
+    assert.equal(ffmpegRenders, 0);
 
     // 2. Permitted song preflight + public-feed reservation + upload + real FFmpeg queue render.
     const allowedPreflight = await post(

@@ -3,7 +3,6 @@ import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
-import { accountIsCommunityOwner } from "./community-owner-account.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { DanceSource3Bindings as Source3 } from "./dance-source3-bindings.ts";
@@ -41,11 +40,11 @@ import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 
-/** The song's Yes setting is the member-video authority; membership is checked
- * before this port runs, and opt-in plus Pass gate release. */
+/** Every song is available for member videos. Membership is checked before this
+ * port runs; the dancer's opt-in and the owner's Pass gate Dance release. */
 const ORDINARY_MEMBER_PUBLIC_POSTING = Object.freeze({
   allowed: true,
-  reason: "song_allows_public_videos",
+  reason: "active_member",
 });
 
 export type PrivateMediaJob = {
@@ -87,12 +86,9 @@ export class CommunityPrivateDance {
     reservation: NonNullable<CommunityMediaPorts["privateReservation"]>;
     preview(actor: MediaActor, media: MediaRecord): Promise<boolean>;
     /** Explicit public-video port override for harnesses. The installed private-v2
-     * runtime needs none: it admits every active member on a song whose
-     * public-video setting is Yes, with no per-member grant. Other runtimes stay
-     * undecided without an override. */
+     * runtime needs none: it admits every active member with no per-member
+     * grant. Other runtimes stay undecided without an override. */
     publicPosting?: CommunityMediaPorts["publicPosting"];
-    /** Current-owner check for the designated Dance reference exception. */
-    designatedReferenceOwner?: CommunityMediaPorts["designatedReferenceOwner"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
     now?: () => number;
@@ -147,7 +143,6 @@ export class CommunityPrivateDance {
         (input.privateV2
           ? async () => ORDINARY_MEMBER_PUBLIC_POSTING
           : async () => PUBLIC_POSTING_UNDECIDED),
-      designatedReferenceOwner: input.designatedReferenceOwner,
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
       onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),
@@ -373,7 +368,6 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
     publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
-    designatedReferenceOwner:actor=>accountIsCommunityOwner(input.db,capturedConfig,actor.accountId),
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
@@ -381,7 +375,6 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
         db:input.db,config:capturedConfig,reads:input.reads,
         currentConfiguration:input.currentConfiguration ?? (async ()=>structuredClone(capturedConfig)),
         mediaId:media.id,
-        designatedReferenceOwner:accountId=>accountIsCommunityOwner(input.db,capturedConfig,accountId),
       });
     },
     enqueue:input.enqueue,now:input.now});

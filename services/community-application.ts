@@ -207,7 +207,6 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
-import { accountIsCommunityOwner } from "./community-owner-account.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
@@ -522,8 +521,6 @@ function web2PrivateDanceV2Factory(
         db: env.DB,
         origin: captured.app.origin,
         song,
-        designatedReferenceOwner: (accountId) =>
-          accountIsCommunityOwner(env.DB, captured, accountId),
       }),
       renderer: selectedInputs.renderer,
       song,
@@ -1729,8 +1726,8 @@ async function communityFetchBusiness(
               503,
             );
           }
-          // The installed private-v2 runtime admits ordinary members on Yes songs
-          // with no release-baked per-member grant; other runtimes advertise
+          // The installed private-v2 runtime admits ordinary members with no
+          // release-baked per-member grant, whatever the song's remix terms; other runtimes advertise
           // public video only when their explicit posting port is composed.
           publicVideo = runtime.hasPublicPosting;
           const candidate = await runtime.danceCapability();
