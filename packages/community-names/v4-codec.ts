@@ -1,7 +1,8 @@
 // Independently owned V4 identity, DNS record codecs, and error types.
-// Provenance: adapted from pirate-social-club/pirate-registry commit
-// a5393f1c5ae89e0775cd4564e4d7f1340fb282c6 (packages/resolver/src/{shared-keys,encoding,delegation}.ts
-// and packages/sdk/src/shared-names-v4.ts); no workspace link back to pirate-registry.
+// Provenance: adapted from pirate-social-club/pirate-registry main 491fc951020cfc4d83d860e982bf73c50f9e0112
+// (commit 9c6a951c870ad1d8242ba810a8766a46f22ee767, tree f2ff1ca5b187d96695469652b423e828176c1953,
+// packages/resolver/src/{shared-keys,encoding,delegation}.ts and packages/sdk/src/shared-names-v4.ts);
+// no workspace link back to pirate-registry.
 import {
   bytesToHex,
   encodeAbiParameters,

@@ -439,6 +439,9 @@ export class HsdRpcClient {
         unparsedRecordTypes.push(rec.type ?? "UNKNOWN");
       }
     }
+    const treeCommitIntervalBlocks = chainInfo.chain === "main" ? 36 : 5;
+    const committedTreeHeight =
+      Math.floor(chainInfo.blocks / treeCommitIntervalBlocks) * treeCommitIntervalBlocks;
     return {
       provider: this.config.providerName ?? `hsd_json_rpc:${this.config.nodeUrl}`,
       network: chainInfo.chain,
@@ -461,6 +464,8 @@ export class HsdRpcClient {
       txtValues,
       dsRecords,
       unparsedRecordTypes,
+      committedTreeHeight,
+      treeCommitIntervalBlocks,
     };
   }
 }

@@ -1,0 +1,823 @@
+// Standalone runnable HTTP server entrypoint for the V4 `.pirate` name claim service.
+// Mounts `pirateNameClaimApi` (/api/pirate-names/{quote,suggest,claims,...}) + GET /healthz,
+// provides an atomic SQLite/D1 storage adapter with schema bootstrap for
+// `schema/pirate-name-claims-v4.sql`, explicit typed configuration validation,
+// HMAC bearer authentication, and graceful shutdown.
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import type { D1Database, D1PreparedStatement, D1Result } from "@cloudflare/workers-types";
+import {
+  getAddress,
+  type Address,
+  type Hex,
+  type TransactionSerializableEIP1559,
+  type TransactionSerializedEIP1559,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
+import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
+import {
+  isCanonicalSharedLabel,
+  parseEvmDelegation,
+  requireNonzeroAddress,
+  requireNonzeroBytes32,
+  requireUint64,
+  sharedNamespaceIdFor,
+} from "../packages/community-names/v4-codec.ts";
+import {
+  parseSharedRegistrySourceV4,
+  sharedRegistryV4Build,
+  sharedSourceSha256V4,
+  v4RegistryArtifact,
+  type SharedRegistrySourceV4,
+  type SharedV4SourceOptions,
+} from "../packages/community-names/v4-source.ts";
+import {
+  pirateNameClaimApi,
+  PirateClaimServiceError,
+  PirateNameClaimService,
+  type PirateClaimGasConfig,
+  type PirateClaimSubject,
+} from "./pirate-name-claim-service.ts";
+
+const MAX_REQUEST_BODY_BYTES = 16_384;
+const CLAIMS_SCHEMA_URL = new URL("../schema/pirate-name-claims-v4.sql", import.meta.url);
+
+export function loadClaimsSchemaStatements(): string[] {
+  const ddl = readFileSync(CLAIMS_SCHEMA_URL, "utf8");
+  return ddl
+    .split("-- @statement\n")
+    .slice(1)
+    .map((stmt) => stmt.trim())
+    .filter(Boolean);
+}
+
+/** Execute `schema/pirate-name-claims-v4.sql` idempotently against any D1Database. */
+export async function bootstrapClaimsSchema(db: D1Database): Promise<void> {
+  const statements = loadClaimsSchemaStatements();
+  await db.batch(statements.map((sql) => db.prepare(sql)));
+}
+
+function normalizeSqliteRow<T>(row: unknown): T | null {
+  if (!row || typeof row !== "object") return null;
+  // node:sqlite returns null-prototype rows; copy into a standard object to match Cloudflare D1.
+  return Object.assign({}, row) as T;
+}
+
+class SqliteD1PreparedStatement {
+  readonly #sqlite: DatabaseSync;
+  readonly #sql: string;
+  readonly #params: readonly SQLInputValue[];
+
+  constructor(sqlite: DatabaseSync, sql: string, params: readonly SQLInputValue[] = []) {
+    this.#sqlite = sqlite;
+    this.#sql = sql;
+    this.#params = params;
+  }
+
+  bind(...values: unknown[]): SqliteD1PreparedStatement {
+    return new SqliteD1PreparedStatement(this.#sqlite, this.#sql, values as SQLInputValue[]);
+  }
+
+  executeSync(): D1Result<Record<string, unknown>> {
+    const stmt = this.#sqlite.prepare(this.#sql);
+    const trimmed = this.#sql.trimStart().toUpperCase();
+    if (trimmed.startsWith("SELECT") || trimmed.startsWith("PRAGMA") || trimmed.startsWith("WITH")) {
+      const rows = stmt.all(...this.#params).map((r) => normalizeSqliteRow<Record<string, unknown>>(r)!);
+      return { success: true, results: rows, meta: {} as D1Result["meta"] };
+    }
+    const info = stmt.run(...this.#params);
+    return {
+      success: true,
+      results: [],
+      meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } as D1Result["meta"],
+    };
+  }
+
+  async first<T = unknown>(colName?: string): Promise<T | null> {
+    const stmt = this.#sqlite.prepare(this.#sql);
+    const row = normalizeSqliteRow<Record<string, unknown>>(stmt.get(...this.#params));
+    if (!row) return null;
+    if (colName !== undefined) return (row[colName] as T) ?? null;
+    return row as unknown as T;
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    const stmt = this.#sqlite.prepare(this.#sql);
+    const rows = stmt.all(...this.#params).map((r) => normalizeSqliteRow<T>(r)!);
+    return { success: true, results: rows, meta: {} as D1Result["meta"] };
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    return this.executeSync() as unknown as D1Result<T>;
+  }
+}
+
+/** Atomic SQLite adapter implementing the Cloudflare D1Database subset used by PirateNameClaimService. */
+export function openClaimsSqliteD1(sqlitePath: string): {
+  db: D1Database;
+  sqlite: DatabaseSync;
+  bootstrap: () => Promise<void>;
+  close: () => void;
+} {
+  if (typeof sqlitePath !== "string" || sqlitePath.trim().length === 0) {
+    throw new Error("invalid_config: sqlitePath must be a non-empty path or ':memory:'");
+  }
+  const trimmed = sqlitePath.trim();
+  if (trimmed !== ":memory:") {
+    mkdirSync(dirname(trimmed), { recursive: true });
+  }
+  const sqlite = new DatabaseSync(trimmed);
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  if (trimmed !== ":memory:") {
+    sqlite.exec("PRAGMA journal_mode = WAL;");
+    sqlite.exec("PRAGMA busy_timeout = 5000;");
+  }
+
+  const adapter = {
+    prepare(sql: string) {
+      return new SqliteD1PreparedStatement(sqlite, sql) as unknown as D1PreparedStatement;
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const results: D1Result<T>[] = [];
+        for (const stmt of statements) {
+          if (!(stmt instanceof SqliteD1PreparedStatement)) {
+            throw new Error("sqlite_d1_foreign_statement");
+          }
+          results.push(stmt.executeSync() as unknown as D1Result<T>);
+        }
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (error) {
+        try {
+          sqlite.exec("ROLLBACK");
+        } catch {}
+        throw error;
+      }
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+  } as unknown as D1Database;
+
+  let closed = false;
+  return {
+    db: adapter,
+    sqlite,
+    bootstrap: () => bootstrapClaimsSchema(adapter),
+    close: () => {
+      if (!closed) {
+        closed = true;
+        sqlite.close();
+      }
+    },
+  };
+}
+
+export interface ClaimAuthTokenPayload {
+  subjectId: string;
+  recipient: Address;
+  exp: number;
+}
+
+export function signClaimAuthToken(secret: string, payload: ClaimAuthTokenPayload): string {
+  if (typeof secret !== "string" || secret.length < 32) {
+    throw new Error("invalid_config: authSecret must be at least 32 characters");
+  }
+  const body = Buffer.from(JSON.stringify({
+    subjectId: payload.subjectId,
+    recipient: getAddress(payload.recipient),
+    exp: payload.exp,
+  })).toString("base64url");
+  const sig = createHmac("sha256", secret).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+export function createHmacBearerAuthenticator(
+  secret: string,
+  nowSec: () => number = () => Math.floor(Date.now() / 1000),
+): (request: Request) => Promise<PirateClaimSubject | null> {
+  if (typeof secret !== "string" || secret.length < 32) {
+    throw new Error("invalid_config: authSecret must be at least 32 characters");
+  }
+  return async (request: Request): Promise<PirateClaimSubject | null> => {
+    const header = request.headers.get("authorization");
+    if (header === null || header.trim() === "") return null;
+    const match = /^Bearer\s+([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(header.trim());
+    if (!match) {
+      throw new PirateClaimServiceError("unauthorized", 401, "malformed bearer token");
+    }
+    const [, body, providedSig] = match;
+    const expectedSig = createHmac("sha256", secret).update(body!).digest("base64url");
+    const a = Buffer.from(providedSig!, "utf8");
+    const b = Buffer.from(expectedSig, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token signature");
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(Buffer.from(body!, "base64url").toString("utf8")) as Record<string, unknown>;
+    } catch {
+      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token payload");
+    }
+    if (
+      typeof parsed.subjectId !== "string" ||
+      parsed.subjectId.length < 1 ||
+      parsed.subjectId.length > 128 ||
+      typeof parsed.exp !== "number" ||
+      !Number.isSafeInteger(parsed.exp) ||
+      parsed.exp <= nowSec()
+    ) {
+      throw new PirateClaimServiceError("unauthorized", 401, "expired or invalid bearer token");
+    }
+    let recipient: Address;
+    try {
+      recipient = requireNonzeroAddress(parsed.recipient, "unauthorized");
+    } catch {
+      throw new PirateClaimServiceError("unauthorized", 401, "invalid bearer token recipient");
+    }
+    return { subjectId: parsed.subjectId, recipient };
+  };
+}
+
+export interface HsdProofConfig {
+  nodeUrl: string;
+  apiKey?: string;
+  expectedNetwork: "main" | "regtest";
+  expectedGlueAddresses?: string[];
+  requireEvmDelegation?: boolean;
+  proofValiditySeconds?: number;
+}
+
+export interface PirateClaimServerConfig {
+  host: string;
+  port: number;
+  tld: string;
+  sqlitePath?: string;
+  rpcUrl: string;
+  source: SharedRegistrySourceV4;
+  expectedSourceSha256: string;
+  maxSourceAgeSeconds: number;
+  authorization: ScopeAuthorizationV4;
+  timing: SharedV4Timing;
+  gas: PirateClaimGasConfig;
+  grantSignerPrivateKey?: Hex;
+  submitterPrivateKey?: Hex;
+  authSecret?: string;
+  hsd?: HsdProofConfig;
+  suggestMaxAttempts: number;
+}
+
+function assertObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`invalid_config: ${label} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parseHttpUrl(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`invalid_config: ${label} must be a non-empty URL`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`invalid_config: ${label} is not a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`invalid_config: ${label} must use http or https`);
+  }
+  return value;
+}
+
+function parsePositiveBigInt(value: unknown, label: string, allowZero = false): bigint {
+  let out: bigint;
+  if (typeof value === "bigint") out = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value)) out = BigInt(value);
+  else if (typeof value === "string" && /^\d+$/.test(value.trim())) out = BigInt(value.trim());
+  else throw new Error(`invalid_config: ${label} must be a non-negative integer`);
+  if (allowZero ? out < 0n : out <= 0n) {
+    throw new Error(`invalid_config: ${label} must be ${allowZero ? ">= 0" : "> 0"}`);
+  }
+  return out;
+}
+
+function parsePrivateKeyHex(value: unknown, label: string): Hex {
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
+    throw new Error(`invalid_config: ${label} must be a 32-byte 0x-prefixed hex key`);
+  }
+  if (/^0x0{64}$/.test(value)) {
+    throw new Error(`invalid_config: ${label} must not be zero`);
+  }
+  return value as Hex;
+}
+
+export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
+  const obj = assertObject(raw, "config");
+  const host = typeof obj.host === "string" && obj.host.trim() ? obj.host.trim() : "127.0.0.1";
+  const rawPort = obj.port ?? 8787;
+  const port = typeof rawPort === "string" && /^\d+$/.test(rawPort) ? Number(rawPort) : Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("invalid_config: port must be an integer between 0 and 65535");
+  }
+  const tld = typeof obj.tld === "string" ? obj.tld.trim().toLowerCase() : "pirate";
+  if (!isCanonicalSharedLabel(tld, 1)) {
+    throw new Error(`invalid_config: invalid tld ${tld}`);
+  }
+  const sqlitePath = obj.sqlitePath === undefined ? undefined : String(obj.sqlitePath).trim();
+  if (sqlitePath !== undefined && sqlitePath.length === 0) {
+    throw new Error("invalid_config: sqlitePath cannot be empty");
+  }
+  const rpcUrl = parseHttpUrl(obj.rpcUrl, "rpcUrl");
+  const source = parseSharedRegistrySourceV4(obj.source);
+  const computedSourceSha = sharedSourceSha256V4(source);
+  const expectedSourceSha256 = String(obj.expectedSourceSha256 ?? "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expectedSourceSha256) || expectedSourceSha256 !== computedSourceSha) {
+    throw new Error("invalid_config: expectedSourceSha256 does not match parsed V4 source");
+  }
+  const maxSourceAgeSeconds = Number(obj.maxSourceAgeSeconds ?? 300);
+  if (!Number.isSafeInteger(maxSourceAgeSeconds) || maxSourceAgeSeconds < 1 || maxSourceAgeSeconds > 5400) {
+    throw new Error("invalid_config: maxSourceAgeSeconds must be an integer between 1 and 5400");
+  }
+
+  const rawAuth = assertObject(obj.authorization, "authorization");
+  const expectedNamespaceId = sharedNamespaceIdFor(tld);
+  requireNonzeroBytes32(rawAuth.namespaceId, "invalid_config");
+  requireNonzeroBytes32(rawAuth.communityId, "invalid_config");
+  requireNonzeroBytes32(rawAuth.installationId, "invalid_config");
+  requireNonzeroBytes32(rawAuth.namespaceAuthorizationHash, "invalid_config");
+  requireNonzeroBytes32(rawAuth.evidenceHash, "invalid_config");
+  const nsAuthRev = parsePositiveBigInt(rawAuth.namespaceAuthorizationRevision, "authorization.namespaceAuthorizationRevision");
+  requireUint64(nsAuthRev, true, "invalid_config");
+  if (rawAuth.namespaceId.toLowerCase() !== expectedNamespaceId.toLowerCase()) {
+    throw new Error("invalid_config: authorization.namespaceId does not match tld");
+  }
+  const authorization: ScopeAuthorizationV4 = {
+    namespaceId: rawAuth.namespaceId,
+    communityId: rawAuth.communityId,
+    installationId: rawAuth.installationId,
+    controller: requireNonzeroAddress(rawAuth.controller, "invalid_config"),
+    namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
+    namespaceAuthorizationRevision: nsAuthRev,
+    evidenceHash: rawAuth.evidenceHash,
+  };
+
+  const rawTiming = assertObject(obj.timing ?? { signingMarginSeconds: 30, inclusionMarginSeconds: 30 }, "timing");
+  const signingMarginSeconds = Number(rawTiming.signingMarginSeconds);
+  const inclusionMarginSeconds = Number(rawTiming.inclusionMarginSeconds);
+  if (
+    !Number.isSafeInteger(signingMarginSeconds) ||
+    signingMarginSeconds <= 0 ||
+    !Number.isSafeInteger(inclusionMarginSeconds) ||
+    inclusionMarginSeconds <= 0 ||
+    signingMarginSeconds + inclusionMarginSeconds > 900
+  ) {
+    throw new Error("invalid_config: timing margins must be positive integers summing to <= 900");
+  }
+
+  const rawGas = assertObject(obj.gas, "gas");
+  const gasLimit = parsePositiveBigInt(rawGas.gasLimit, "gas.gasLimit");
+  const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, "gas.maxFeePerGas");
+  const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, "gas.maxPriorityFeePerGas", true);
+  if (maxPriorityFeePerGas > maxFeePerGas) {
+    throw new Error("invalid_config: gas.maxPriorityFeePerGas exceeds gas.maxFeePerGas");
+  }
+  requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
+  const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, "gas.budgetLimitWei");
+  if (budgetLimitWei < gasLimit * maxFeePerGas) {
+    throw new Error("invalid_config: gas.budgetLimitWei is smaller than one transaction maxGasWei");
+  }
+
+  const grantSignerPrivateKey =
+    obj.grantSignerPrivateKey === undefined ? undefined : parsePrivateKeyHex(obj.grantSignerPrivateKey, "grantSignerPrivateKey");
+  const submitterPrivateKey =
+    obj.submitterPrivateKey === undefined ? undefined : parsePrivateKeyHex(obj.submitterPrivateKey, "submitterPrivateKey");
+  if (grantSignerPrivateKey && submitterPrivateKey) {
+    const grantAddr = privateKeyToAccount(grantSignerPrivateKey).address;
+    const subAddr = privateKeyToAccount(submitterPrivateKey).address;
+    if (getAddress(grantAddr) === getAddress(subAddr)) {
+      throw new Error("invalid_config: grantSignerPrivateKey and submitterPrivateKey must derive distinct addresses");
+    }
+  }
+
+  const authSecret = obj.authSecret === undefined ? undefined : String(obj.authSecret);
+  if (authSecret !== undefined && authSecret.length < 32) {
+    throw new Error("invalid_config: authSecret must be at least 32 characters");
+  }
+
+  let hsd: HsdProofConfig | undefined;
+  if (obj.hsd !== undefined) {
+    const rawHsd = assertObject(obj.hsd, "hsd");
+    const expectedNetwork = rawHsd.expectedNetwork;
+    if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
+      throw new Error("invalid_config: hsd.expectedNetwork must be 'main' or 'regtest'");
+    }
+    const proofValiditySeconds = Number(rawHsd.proofValiditySeconds ?? 3600);
+    if (!Number.isSafeInteger(proofValiditySeconds) || proofValiditySeconds < 60 || proofValiditySeconds > 86_400) {
+      throw new Error("invalid_config: hsd.proofValiditySeconds must be between 60 and 86400");
+    }
+    hsd = {
+      nodeUrl: parseHttpUrl(rawHsd.nodeUrl, "hsd.nodeUrl"),
+      ...(rawHsd.apiKey !== undefined ? { apiKey: String(rawHsd.apiKey) } : {}),
+      expectedNetwork,
+      ...(Array.isArray(rawHsd.expectedGlueAddresses)
+        ? { expectedGlueAddresses: rawHsd.expectedGlueAddresses.map((ip) => String(ip).trim()).filter(Boolean) }
+        : {}),
+      ...(rawHsd.requireEvmDelegation !== undefined ? { requireEvmDelegation: Boolean(rawHsd.requireEvmDelegation) } : {}),
+      proofValiditySeconds,
+    };
+  }
+
+  const suggestMaxAttempts = Number(obj.suggestMaxAttempts ?? 8);
+  if (!Number.isSafeInteger(suggestMaxAttempts) || suggestMaxAttempts < 1 || suggestMaxAttempts > 20) {
+    throw new Error("invalid_config: suggestMaxAttempts must be between 1 and 20");
+  }
+
+  return {
+    host,
+    port,
+    tld,
+    ...(sqlitePath !== undefined ? { sqlitePath } : {}),
+    rpcUrl,
+    source,
+    expectedSourceSha256,
+    maxSourceAgeSeconds,
+    authorization,
+    timing: { signingMarginSeconds, inclusionMarginSeconds },
+    gas: {
+      gasLimit,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+      budgetBucket: rawGas.budgetBucket,
+      budgetLimitWei,
+    },
+    ...(grantSignerPrivateKey ? { grantSignerPrivateKey } : {}),
+    ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
+    ...(authSecret !== undefined ? { authSecret } : {}),
+    ...(hsd ? { hsd } : {}),
+    suggestMaxAttempts,
+  };
+}
+
+export function createHsdScopeProofPort(
+  hsdConfig: HsdProofConfig,
+  authorization: ScopeAuthorizationV4,
+  nowSec: () => bigint = () => BigInt(Math.floor(Date.now() / 1000)),
+): V4ScopeProofPort {
+  const client = new HsdRpcClient({
+    nodeUrl: hsdConfig.nodeUrl,
+    ...(hsdConfig.apiKey ? { apiKey: hsdConfig.apiKey } : {}),
+    expectedNetwork: hsdConfig.expectedNetwork,
+  });
+  const validity = BigInt(hsdConfig.proofValiditySeconds ?? 3600);
+  return {
+    async verifyNamespace(ctx) {
+      const parent = await client.observeParent(ctx.tld);
+      if (!parent.synced || !parent.rootExists) {
+        throw new PirateClaimServiceError("authority_stale", 503, `HNS namespace ${ctx.tld} is not synced and closed`);
+      }
+      if (hsdConfig.requireEvmDelegation) {
+        const evm = parseEvmDelegation(parent.nsTargets);
+        if (getAddress(evm.registry) !== getAddress(ctx.source.registry) || evm.chainId !== BigInt(ctx.source.chainId)) {
+          throw new PirateClaimServiceError("authority_stale", 503, "HNS _evm delegation does not match V4 registry");
+        }
+      }
+      if (hsdConfig.expectedGlueAddresses && hsdConfig.expectedGlueAddresses.length > 0) {
+        const observedGlue = new Set([...parent.glue4.map((g) => g.address), ...(parent.glue6 ?? []).map((g) => g.address)]);
+        for (const expectedIp of hsdConfig.expectedGlueAddresses) {
+          if (!observedGlue.has(expectedIp)) {
+            throw new PirateClaimServiceError("authority_stale", 503, `expected HNS glue ${expectedIp} missing on ${ctx.tld}`);
+          }
+        }
+      }
+      return {
+        namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
+        validUntil: nowSec() + validity,
+        finish: async () => {},
+      };
+    },
+    async verifyScope() {
+      return {
+        evidenceHash: authorization.evidenceHash,
+        validUntil: nowSec() + validity,
+        finish: async () => {},
+      };
+    },
+  };
+}
+
+export interface StartClaimServerOptions {
+  config: PirateClaimServerConfig;
+  db?: D1Database;
+  proofs?: V4ScopeProofPort;
+  authenticate?: (request: Request) => Promise<PirateClaimSubject | null>;
+  signGrant?: (typedData: unknown) => Promise<Hex>;
+  submitterAddress?: Address;
+  signSubmitterTx?: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+  afterBroadcast?: (txHash: Hex) => Promise<void>;
+  suggestGenerateCandidate?: (attempt: number) => string;
+  nowMs?: () => number;
+}
+
+async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | undefined> {
+  if (req.method === "GET" || req.method === "HEAD") return undefined;
+  const contentLength = req.headers["content-length"];
+  if (contentLength && Number(contentLength) > maxBytes) {
+    throw new PirateClaimServiceError("payload_too_large", 413, `request body exceeds ${maxBytes} bytes`);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new PirateClaimServiceError("payload_too_large", 413, `request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+}
+
+async function writeWebResponse(res: ServerResponse, response: Response): Promise<void> {
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  res.writeHead(response.status, headers);
+  res.end(body);
+}
+
+export interface RunningClaimServer {
+  server: Server;
+  host: string;
+  port: number;
+  url: string;
+  service: PirateNameClaimService;
+  close: () => Promise<void>;
+}
+
+export async function startPirateNameClaimServer(options: StartClaimServerOptions): Promise<RunningClaimServer> {
+  const config = parseClaimServerConfig(options.config);
+  const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
+  const db = options.db ?? ownedSqlite!.db;
+  try {
+    await bootstrapClaimsSchema(db);
+    const proofs = options.proofs ?? (config.hsd ? createHsdScopeProofPort(config.hsd, config.authorization) : undefined);
+    if (!proofs) {
+      throw new Error("invalid_config: either hsd config or injected proofs port is required");
+    }
+    const authenticate =
+      options.authenticate ?? (config.authSecret ? createHmacBearerAuthenticator(config.authSecret) : undefined);
+    if (!authenticate) {
+      throw new Error("invalid_config: either authSecret or injected authenticate port is required");
+    }
+
+    const grantAccount = config.grantSignerPrivateKey ? privateKeyToAccount(config.grantSignerPrivateKey) : undefined;
+    const submitterAccount = config.submitterPrivateKey ? privateKeyToAccount(config.submitterPrivateKey) : undefined;
+    const signGrant =
+      options.signGrant ??
+      (grantAccount ? (typedData: unknown) => grantAccount.signTypedData(typedData as never) : undefined);
+    const submitterAddress = options.submitterAddress ?? submitterAccount?.address;
+    const signSubmitterTx =
+      options.signSubmitterTx ??
+      (submitterAccount
+        ? async (tx: TransactionSerializableEIP1559) =>
+            (await submitterAccount.signTransaction(tx)) as TransactionSerializedEIP1559
+        : undefined);
+    if (!signGrant || !submitterAddress || !signSubmitterTx) {
+      throw new Error("invalid_config: grant signer and submitter signing credentials or callbacks are required");
+    }
+
+    const sourceOptions =
+      options.sourceOptions ??
+      (async (): Promise<SharedV4SourceOptions> => ({
+        source: config.source,
+        expectedSourceSha256: config.expectedSourceSha256,
+        rpcUrl: config.rpcUrl,
+        maxAgeSeconds: config.maxSourceAgeSeconds,
+      }));
+
+    const service = new PirateNameClaimService({
+      db,
+      tld: config.tld,
+      authorization: config.authorization,
+      sourceOptions,
+      proofs,
+      timing: config.timing,
+      gas: config.gas,
+      signGrant,
+      submitterAddress,
+      signSubmitterTx,
+      ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+      suggest: {
+        maxAttempts: config.suggestMaxAttempts,
+        ...(options.suggestGenerateCandidate ? { generateCandidate: options.suggestGenerateCandidate } : {}),
+      },
+    });
+
+    const startedAtMs = Date.now();
+    let shuttingDown = false;
+    let inFlight = 0;
+    let drainResolve: (() => void) | null = null;
+
+    const server = createServer(async (req, res) => {
+      inFlight += 1;
+      try {
+        const hostHeader = req.headers.host ?? `${config.host}:${config.port}`;
+        const url = new URL(req.url ?? "/", `http://${hostHeader}`);
+        if (url.pathname === "/healthz") {
+          if (req.method !== "GET" && req.method !== "HEAD") {
+            await writeWebResponse(
+              res,
+              Response.json(
+                { error: "method_not_allowed" },
+                { status: 405, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+              ),
+            );
+            return;
+          }
+          const status = shuttingDown ? 503 : 200;
+          const body = {
+            ok: !shuttingDown,
+            schema: "pirate.v4-claim-server-health/1",
+            tld: config.tld,
+            chainId: config.source.chainId,
+            registry: config.source.registry,
+            sourceCommit: v4RegistryArtifact.provenance.commit,
+            abiSha256: sharedRegistryV4Build.abiSha256,
+            uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
+          };
+          await writeWebResponse(
+            res,
+            Response.json(body, {
+              status,
+              headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+            }),
+          );
+          return;
+        }
+        if (shuttingDown) {
+          await writeWebResponse(
+            res,
+            Response.json(
+              { error: "service_unavailable", message: "server is shutting down" },
+              { status: 503, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+            ),
+          );
+          return;
+        }
+        const bodyBuf = await readBoundedBody(req, MAX_REQUEST_BODY_BYTES);
+        const reqHeaders = new Headers();
+        for (const [key, value] of Object.entries(req.headers)) {
+          if (typeof value === "string") reqHeaders.set(key, value);
+          else if (Array.isArray(value)) reqHeaders.set(key, value.join(", "));
+        }
+        const webRequest = new Request(url.toString(), {
+          method: req.method ?? "GET",
+          headers: reqHeaders,
+          ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}),
+        });
+        const response = await pirateNameClaimApi(webRequest, { service, authenticate });
+        if (!response) {
+          await writeWebResponse(
+            res,
+            Response.json(
+              { error: "not_found" },
+              { status: 404, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+            ),
+          );
+          return;
+        }
+        await writeWebResponse(res, response);
+      } catch (error) {
+        const status = error instanceof PirateClaimServiceError ? error.status : 500;
+        const code = error instanceof PirateClaimServiceError ? error.code : "internal_error";
+        const message = error instanceof Error ? error.message : String(error);
+        if (!res.headersSent) {
+          await writeWebResponse(
+            res,
+            Response.json(
+              { error: code, message },
+              { status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+            ),
+          );
+        }
+      } finally {
+        inFlight -= 1;
+        if (shuttingDown && inFlight === 0 && drainResolve) {
+          drainResolve();
+          drainResolve = null;
+        }
+      }
+    });
+
+    server.requestTimeout = 30_000;
+    server.headersTimeout = 10_000;
+    server.keepAliveTimeout = 5_000;
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(config.port, config.host, () => {
+        server.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("claim_server_bind_failed");
+    }
+
+    let closePromise: Promise<void> | null = null;
+    const close = () => {
+      if (closePromise) return closePromise;
+      shuttingDown = true;
+      closePromise = (async () => {
+        server.closeIdleConnections();
+        const serverClosed = new Promise<void>((resolveClose, rejectClose) => {
+          server.close((err) => (err ? rejectClose(err) : resolveClose()));
+        });
+        if (inFlight > 0) {
+          await new Promise<void>((resolveDrain) => {
+            drainResolve = resolveDrain;
+          });
+        }
+        server.closeAllConnections();
+        await serverClosed;
+        ownedSqlite?.close();
+      })();
+      return closePromise;
+    };
+
+    return {
+      server,
+      host: address.address,
+      port: address.port,
+      url: `http://${address.address}:${address.port}`,
+      service,
+      close,
+    };
+  } catch (error) {
+    ownedSqlite?.close();
+    throw error;
+  }
+}
+
+async function runCli(): Promise<void> {
+  const { values } = parseArgs({
+    options: { config: { type: "string" } },
+  });
+  const configPath = values.config ?? process.env.PIRATE_CLAIM_CONFIG_PATH;
+  if (!configPath) {
+    throw new Error("usage: node services/pirate-name-claim-server.ts --config <path.json>");
+  }
+  const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+  const merged: Record<string, unknown> = {
+    ...raw,
+    ...(process.env.PIRATE_CLAIM_AUTH_SECRET ? { authSecret: process.env.PIRATE_CLAIM_AUTH_SECRET } : {}),
+    ...(process.env.PIRATE_CLAIM_GRANT_SIGNER_KEY ? { grantSignerPrivateKey: process.env.PIRATE_CLAIM_GRANT_SIGNER_KEY } : {}),
+    ...(process.env.PIRATE_CLAIM_SUBMITTER_KEY ? { submitterPrivateKey: process.env.PIRATE_CLAIM_SUBMITTER_KEY } : {}),
+  };
+  if (merged.hsd && typeof merged.hsd === "object" && !Array.isArray(merged.hsd) && process.env.PIRATE_CLAIM_HSD_API_KEY) {
+    merged.hsd = { ...(merged.hsd as Record<string, unknown>), apiKey: process.env.PIRATE_CLAIM_HSD_API_KEY };
+  }
+  const config = parseClaimServerConfig(merged);
+  const running = await startPirateNameClaimServer({ config });
+  process.stdout.write(
+    `${JSON.stringify({ event: "claim_server_started", url: running.url, tld: config.tld, chainId: config.source.chainId })}\n`,
+  );
+  const handleSignal = (signal: string) => {
+    void running.close().then(
+      () => {
+        process.stdout.write(`${JSON.stringify({ event: "claim_server_stopped", signal })}\n`);
+        process.exit(0);
+      },
+      (err: unknown) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      },
+    );
+  };
+  process.once("SIGINT", () => handleSignal("SIGINT"));
+  process.once("SIGTERM", () => handleSignal("SIGTERM"));
+}
+
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  runCli().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.stack : String(error));
+    process.exitCode = 1;
+  });
+}

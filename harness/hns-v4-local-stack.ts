@@ -1,4 +1,4 @@
-// Shared local Anvil + SharedNameRegistryV4 (a5393f1) + Miniflare D1 bootstrap
+// Shared local Anvil + SharedNameRegistryV4 (pirate-registry main 491fc951 / 9c6a951c) + Miniflare D1 bootstrap
 // for the HNS Assignment 2 integration test and mixed-delegation regtest harness.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -36,6 +36,34 @@ import {
 
 const TEST_MNEMONIC = "test test test test test test test test test test test junk";
 const ZERO_DIGEST = `0x${"0".repeat(64)}` as Hex;
+
+export const PINNED_V4_FINGERPRINTS = Object.freeze({
+  commit: "9c6a951c870ad1d8242ba810a8766a46f22ee767",
+  mergeCommit: "491fc951020cfc4d83d860e982bf73c50f9e0112",
+  tree: "f2ff1ca5b187d96695469652b423e828176c1953",
+  sourceSha256: "c5cd6b038d0b393f07590f91c887a6ff321def2c3cf05987739486a7cde2b11f",
+  abiSha256: "dd62dcee0d5089485871625befed3719ca69676784e1fa82692df2b4b489277f",
+  initCodeSha256: "5956e3efef1870897c143c638e868bf3b6d0dd5f00377d873ec7f35dab422f19",
+  runtimeTemplateSha256: "afe3a8c54b66723e7f0ff39df626ba960aca69ca20ea44952e30897f27fcdeb8",
+  initCodeBytes: 45348,
+  completeInitCodeBytes: 45444,
+  runtimeBytes: 43808,
+});
+
+export function assertPinnedV4ArtifactFingerprints(): void {
+  assert.equal(v4RegistryArtifact.provenance.commit, PINNED_V4_FINGERPRINTS.commit);
+  assert.equal(v4RegistryArtifact.provenance.mergeCommit, PINNED_V4_FINGERPRINTS.mergeCommit);
+  assert.equal(v4RegistryArtifact.provenance.tree, PINNED_V4_FINGERPRINTS.tree);
+  assert.equal(sharedRegistryV4Build.sourceSha256, PINNED_V4_FINGERPRINTS.sourceSha256);
+  assert.equal(sharedRegistryV4Build.abiSha256, PINNED_V4_FINGERPRINTS.abiSha256);
+  assert.equal(sharedRegistryV4Build.initCodeSha256, PINNED_V4_FINGERPRINTS.initCodeSha256);
+  assert.equal(sharedRegistryV4Build.runtimeTemplateSha256, PINNED_V4_FINGERPRINTS.runtimeTemplateSha256);
+  assert.equal(sharedRegistryV4Build.initCodeBytes, PINNED_V4_FINGERPRINTS.initCodeBytes);
+  assert.equal(sharedRegistryV4Build.completeInitCodeBytes, PINNED_V4_FINGERPRINTS.completeInitCodeBytes);
+  assert.equal(sharedRegistryV4Build.runtimeBytes, PINNED_V4_FINGERPRINTS.runtimeBytes);
+  assert.equal(sharedRegistryV4Sizes.runtimeBytes, PINNED_V4_FINGERPRINTS.runtimeBytes);
+  assert.equal(sharedRegistryV4Sizes.completeInitCodeBytes, PINNED_V4_FINGERPRINTS.completeInitCodeBytes);
+}
 
 export function findFreeTcpPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -171,7 +199,8 @@ export async function startLocalV4Stack() {
       };
     };
 
-    // Prove deployed bytecode matches reviewed a5393f1 fingerprints & immutables.
+    // Prove vendored artifact and deployed bytecode match reviewed pirate-registry main 491fc951 (9c6a951c) fingerprints & immutables.
+    assertPinnedV4ArtifactFingerprints();
     await verifySharedSourceV4(await sourceOptions());
 
     const writeReg = async (accountIndex: number, functionName: string, args: readonly unknown[]) => {
@@ -251,6 +280,25 @@ export async function startLocalV4Stack() {
       return { namespaceId: nsId, authHash, scopeAuth };
     };
 
+    const setNamespaceOperator = async (opts: {
+      namespaceId: Hex;
+      newOperator: Address;
+      newPayee: Address;
+      newAnnualRenewalPrice: bigint;
+      retireOperatorPolicy: boolean;
+      callerIndex?: number;
+    }) => {
+      const receipt = await writeReg(opts.callerIndex ?? 0, "setNamespaceOperator", [
+        opts.namespaceId,
+        opts.newOperator,
+        opts.newPayee,
+        opts.newAnnualRenewalPrice,
+        opts.retireOperatorPolicy,
+      ]);
+      await settle();
+      return receipt;
+    };
+
     return {
       rpcUrl,
       publicClient,
@@ -266,6 +314,7 @@ export async function startLocalV4Stack() {
       settle,
       writeReg,
       admitTld,
+      setNamespaceOperator,
       dispose,
     };
   } catch (error) {

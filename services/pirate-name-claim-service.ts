@@ -1,11 +1,11 @@
 // Standalone pirate-operators V4 grant-only free `label.pirate` claim service.
-// Uses the reviewed SharedNameRegistryV4 interface (pirate-registry a5393f1),
+// Uses the reviewed SharedNameRegistryV4 interface (pirate-registry main 491fc951 / 9c6a951c),
 // enforces strict 8+ canonical labels, separates grantSigner and submitter,
 // enforces atomic D1 gas-budget + active-slot CAS guards, validates signed
 // EIP-1559 transaction bytes before persistence and broadcast, resumes saved
 // original claims on explicit same-key retry within window, and allows explicit
 // re-claim only after confirmed expired-unconsumed or Released generation proof.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import {
   createPublicClient,
@@ -73,6 +73,18 @@ export interface PirateClaimServiceConfig {
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   nowMs?: () => number;
+  suggest?: {
+    maxAttempts?: number;
+    generateCandidate?: (attempt: number) => string;
+  };
+}
+
+export interface PirateClaimSuggestionView {
+  schema: "pirate.v4-name-suggestion/1";
+  tld: string;
+  label: string;
+  name: string;
+  quote: PirateClaimQuoteView;
 }
 
 export interface PirateClaimQuoteView {
@@ -198,6 +210,29 @@ interface NonceSupersedeProof {
   evidenceDigest: Hex;
 }
 
+const SUGGESTION_ADJECTIVES = Object.freeze([
+  "amber", "brisk", "calm", "clear", "cobalt", "coral", "crisp", "dawn",
+  "deep", "drift", "eager", "fair", "fresh", "golden", "grand", "harbor",
+  "keen", "lively", "lucky", "mellow", "misty", "noble", "north", "open",
+  "pacific", "plain", "quiet", "rapid", "redwood", "salty", "silver", "solar",
+  "steady", "sunny", "swift", "tidal", "true", "vivid", "warm", "west",
+]);
+
+const SUGGESTION_NOUNS = Object.freeze([
+  "anchor", "atoll", "beacon", "breeze", "canyon", "cape", "channel", "clipper",
+  "compass", "cove", "current", "deck", "dolphin", "dune", "fjord", "galleon",
+  "harbor", "horizon", "island", "kelp", "lagoon", "lantern", "mariner", "mast",
+  "meadow", "nautilus", "ocean", "otter", "pelican", "pier", "reef", "ridge",
+  "sailor", "shoal", "shore", "skiff", "sound", "star", "strait", "voyage",
+]);
+
+export function generateDefaultSuggestedLabel(): string {
+  const adjective = SUGGESTION_ADJECTIVES[randomInt(0, SUGGESTION_ADJECTIVES.length)]!;
+  const noun = SUGGESTION_NOUNS[randomInt(0, SUGGESTION_NOUNS.length)]!;
+  const digits = String(randomInt(1000, 10000));
+  return `${adjective}-${noun}-${digits}`;
+}
+
 function guardId(): string {
   return `g_${randomBytes(16).toString("hex")}`;
 }
@@ -297,6 +332,49 @@ export class PirateNameClaimService {
     } catch (error) {
       throw mapError(error);
     }
+  }
+
+  async suggestAvailableLabel(
+    recipient?: Address,
+    options?: { maxAttempts?: number; generateCandidate?: (attempt: number) => string },
+  ): Promise<PirateClaimSuggestionView> {
+    const rawMax = options?.maxAttempts ?? this.config.suggest?.maxAttempts ?? 8;
+    if (!Number.isSafeInteger(rawMax) || rawMax < 1 || rawMax > 20) {
+      throw new PirateClaimServiceError("invalid_suggest_config", 500, "suggest maxAttempts must be between 1 and 20");
+    }
+    const generate = options?.generateCandidate ?? this.config.suggest?.generateCandidate ?? generateDefaultSuggestedLabel;
+    const tried = new Set<string>();
+    for (let attempt = 0; attempt < rawMax; attempt++) {
+      const candidate = String(generate(attempt) ?? "").trim().toLowerCase();
+      if (!isCanonicalSharedLabel(candidate, 8) || tried.has(candidate)) {
+        continue;
+      }
+      tried.add(candidate);
+      const activeSlot = await this.#findActiveSlot(candidate);
+      if (activeSlot) continue;
+      const quote = await this.quoteLabel(candidate, recipient);
+      if (quote.eligible) {
+        return {
+          schema: "pirate.v4-name-suggestion/1",
+          tld: this.config.tld,
+          label: quote.label,
+          name: quote.name,
+          quote,
+        };
+      }
+      if (quote.reason === "budget_exhausted") {
+        throw new PirateClaimServiceError(
+          "suggestion_unavailable",
+          503,
+          "free name claim budget is exhausted; no label suggestion available",
+        );
+      }
+    }
+    throw new PirateClaimServiceError(
+      "suggestion_unavailable",
+      503,
+      `unable to find an available free .${this.config.tld} label within ${rawMax} attempt(s)`,
+    );
   }
 
   async #findByIdempotency(subjectId: string, idempotencyKey: string): Promise<StoredClaimRow | null> {
@@ -1084,7 +1162,12 @@ export interface PirateClaimHttpPorts {
 export async function pirateNameClaimApi(request: Request, ports: PirateClaimHttpPorts): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (path !== "/api/pirate-names/quote" && path !== "/api/pirate-names/claims" && !path.startsWith("/api/pirate-names/claims/")) {
+  if (
+    path !== "/api/pirate-names/quote" &&
+    path !== "/api/pirate-names/suggest" &&
+    path !== "/api/pirate-names/claims" &&
+    !path.startsWith("/api/pirate-names/claims/")
+  ) {
     return null;
   }
   const headers = new Headers({ "cache-control": "no-store", "x-content-type-options": "nosniff" });
@@ -1096,6 +1179,12 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       const subject = await ports.authenticate(request);
       const quote = await ports.service.quoteLabel(label, subject?.recipient);
       return reply(quote, 200);
+    }
+    if (path === "/api/pirate-names/suggest") {
+      if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+      const subject = await ports.authenticate(request);
+      const suggestion = await ports.service.suggestAvailableLabel(subject?.recipient);
+      return reply(suggestion, 200);
     }
     const subject = await ports.authenticate(request);
     if (!subject) return reply({ error: "unauthorized" }, 401);
