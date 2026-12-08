@@ -30,7 +30,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { networkInterfaces, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,7 @@ import {
   createSimulatedRewardExternals,
   type SimulatedRewardExternals,
 } from "./simulated-rewards-externals.ts";
+import { ensureRfc1918Peer } from "./rfc1918-peer.ts";
 
 const execFileAsync = promisify(execFile);
 const rootPath = (rel: string) =>
@@ -651,34 +652,6 @@ async function startOfflineOriginConnectProxy(
         ),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
       ]);
-    },
-  };
-}
-
-const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
-
-async function ensureRfc1918Peer(): Promise<{
-  peer: string;
-  cleanup: () => Promise<void>;
-}> {
-  const all = Object.values(networkInterfaces()).flatMap((list) => list ?? []);
-  const external = all.find(
-    (entry) =>
-      entry.family === "IPv4" && !entry.internal && RFC1918_RE.test(entry.address),
-  );
-  if (external) return { peer: external.address, cleanup: async () => {} };
-  const internal = all.find(
-    (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
-  );
-  if (internal) return { peer: internal.address, cleanup: async () => {} };
-  const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
-  await execFileAsync("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
-  return {
-    peer,
-    cleanup: async () => {
-      await execFileAsync("ip", ["addr", "del", `${peer}/32`, "dev", "lo"]).catch(
-        () => {},
-      );
     },
   };
 }
