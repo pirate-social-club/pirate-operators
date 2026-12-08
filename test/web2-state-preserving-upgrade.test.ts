@@ -1064,6 +1064,131 @@ async function runOperatorCli(
   }
 }
 
+/** Extract only a structured nonsecret error identifier from CLI stderr (never
+ * retaining paths, tokens, cookies, or raw payloads). */
+function extractNonSecretErrorId(stderr: string): string {
+  const snakeMatch = stderr.match(
+    /\b((?:web2|backend|install|production|invalid|key|managed|private|unadmitted|original|registration|record|signature|controller|successor|ambient|speech)_[a-z0-9_]{3,80})\b/,
+  );
+  if (snakeMatch?.[1]) return snakeMatch[1];
+  const errnoMatch = stderr.match(
+    /\b(ENOENT|EACCES|EPERM|ESRCH|EEXIST|ETIMEDOUT|ECONNREFUSED|EPIPE)\b/,
+  );
+  if (errnoMatch?.[1]) return errnoMatch[1];
+  const errNameMatch = stderr.match(
+    /\b(AssertionError|SyntaxError|TypeError|RangeError)\b/,
+  );
+  if (errNameMatch?.[1]) return errNameMatch[1];
+  return "unknown_cli_error";
+}
+
+/** Assert a fault-injected CLI run failed for the intended Docker command error,
+ * consumed its injected fault flag, and persisted the expected journal phase (or
+ * deliberate absence) before any downstream assertions that could mask an earlier
+ * refusal. */
+async function assertInjectedDockerFailureReached(input: {
+  label: string;
+  result: { exitCode: number; stdout: string; stderr: string };
+  docker: { readState: () => Promise<UpgradeDockerState> };
+  injectedField: "injectLostReply" | "injectRefusalNoEffect" | "injectStartFailure";
+  journalPath: string;
+  expectedJournalPhase: Web2UpgradeJournal["phase"] | null;
+}): Promise<Web2UpgradeJournal | undefined> {
+  const errorId = extractNonSecretErrorId(input.result.stderr);
+  assert.notEqual(
+    input.result.exitCode,
+    0,
+    `${input.label}: expected non-zero CLI exit`,
+  );
+  assert.equal(
+    errorId,
+    "backend_command_failed_or_custody_uncertain",
+    `${input.label}: expected injected docker command failure, got errorId=${errorId}`,
+  );
+  const postState = await input.docker.readState();
+  if (input.injectedField === "injectStartFailure") {
+    assert.equal(
+      postState.injectStartFailure,
+      false,
+      `${input.label}: injectStartFailure was not consumed before exit (errorId=${errorId})`,
+    );
+  } else {
+    assert.equal(
+      postState[input.injectedField],
+      null,
+      `${input.label}: ${input.injectedField} was not consumed before exit (errorId=${errorId})`,
+    );
+  }
+  if (input.expectedJournalPhase === null) {
+    await assert.rejects(
+      () => lstat(input.journalPath),
+      { code: "ENOENT" },
+      `${input.label}: expected journal absent (errorId=${errorId})`,
+    );
+    return undefined;
+  }
+  let journal: Web2UpgradeJournal;
+  try {
+    journal = await readPrivateJSON<Web2UpgradeJournal>(input.journalPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "READ_ERROR";
+    assert.fail(
+      `${input.label}: expected journal phase=${input.expectedJournalPhase}, but reading journal failed with ${code} (cli errorId=${errorId})`,
+    );
+  }
+  assert.equal(
+    journal.phase,
+    input.expectedJournalPhase,
+    `${input.label}: expected journal phase=${input.expectedJournalPhase}, got ${journal.phase} (cli errorId=${errorId})`,
+  );
+  return journal;
+}
+
+/** Assert a negative-control CLI run failed with the expected nonsecret refusal
+ * identifier and expected journal phase (or deliberate absence). */
+async function assertCliRefusal(input: {
+  label: string;
+  result: { exitCode: number; stdout: string; stderr: string };
+  expectedErrorId: string | RegExp;
+  journalPath: string;
+  expectedJournalPhase: Web2UpgradeJournal["phase"] | null;
+}): Promise<string> {
+  const errorId = extractNonSecretErrorId(input.result.stderr);
+  assert.notEqual(
+    input.result.exitCode,
+    0,
+    `${input.label}: expected non-zero CLI exit`,
+  );
+  if (typeof input.expectedErrorId === "string") {
+    assert.equal(
+      errorId,
+      input.expectedErrorId,
+      `${input.label}: expected errorId=${input.expectedErrorId}, got ${errorId}`,
+    );
+  } else {
+    assert.match(
+      errorId,
+      input.expectedErrorId,
+      `${input.label}: expected errorId matching ${input.expectedErrorId}, got ${errorId}`,
+    );
+  }
+  if (input.expectedJournalPhase === null) {
+    await assert.rejects(
+      () => lstat(input.journalPath),
+      { code: "ENOENT" },
+      `${input.label}: expected journal absent (errorId=${errorId})`,
+    );
+  } else {
+    const journal = await readPrivateJSON<Web2UpgradeJournal>(input.journalPath);
+    assert.equal(
+      journal.phase,
+      input.expectedJournalPhase,
+      `${input.label}: expected journal phase=${input.expectedJournalPhase}, got ${journal.phase} (errorId=${errorId})`,
+    );
+  }
+  return errorId;
+}
+
 async function createDisposableInstallationFixture(
   t: TestContext,
   options: { seedPost?: boolean; appendPrivateDance?: boolean } = {},
@@ -2661,10 +2786,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   await f.docker.writeState(st0);
 
   const lostStopRun = await runOperatorCli(f.cliConfigPath, "upgrade");
-  assert.notEqual(lostStopRun.exitCode, 0);
-  const journalAfterStop =
-    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
-  assert.equal(journalAfterStop.phase, "stopping");
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-lost-stop",
+    result: lostStopRun,
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "stopping",
+  });
   assert.equal((await f.docker.readState()).counts.stop, 1);
 
   // Inject a failed container start during rollback -> journal MUST stay on disk
@@ -2674,10 +2803,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   await f.docker.writeState(stFailRollback);
 
   const failedRollback = await runOperatorCli(f.cliConfigPath, "rollback");
-  assert.notEqual(failedRollback.exitCode, 0);
-  const journalAfterFailedRollback =
-    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
-  assert.equal(journalAfterFailedRollback.phase, "rolling_back");
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-rollback-start-failure",
+    result: failedRollback,
+    docker: f.docker,
+    injectedField: "injectStartFailure",
+    journalPath,
+    expectedJournalPhase: "rolling_back",
+  });
 
   const forwardDuringRollback = await runOperatorCli(
     f.cliConfigPath,
@@ -2696,10 +2829,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   await f.docker.writeState(stLostRollbackStart);
 
   const interruptedRollback = await runOperatorCli(f.cliConfigPath, "rollback");
-  assert.notEqual(interruptedRollback.exitCode, 0);
-  const journalAfterInterruptedRollback =
-    await readPrivateJSON<Web2UpgradeJournal>(journalPath);
-  assert.equal(journalAfterInterruptedRollback.phase, "rolling_back");
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-rollback-lost-start",
+    result: interruptedRollback,
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "rolling_back",
+  });
   const startsAfterInterruptedRollback = (await f.docker.readState()).counts
     .start;
 
@@ -2770,23 +2907,27 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const sCreateFail = await f.docker.readState();
   sCreateFail.injectRefusalNoEffect = "create";
   await f.docker.writeState(sCreateFail);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
-  assert.equal(
-    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
-    "creating",
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-create-refusal",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath,
+    expectedJournalPhase: "creating",
+  });
   assert.equal((await f.docker.readState()).containers.length, 0);
   // Now let create succeed with a lost reply so gen-2 exists in Status==="created" (never started!).
   const sCreateLostBeforeRollback = await f.docker.readState();
   sCreateLostBeforeRollback.injectLostReply = "create";
   await f.docker.writeState(sCreateLostBeforeRollback);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-create-lost-before-rollback",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "creating",
+  });
   assert.equal((await f.docker.readState()).containers.length, 1);
   assert.equal((await f.docker.readState()).containers[0]!.State.Status, "created");
   // Confirm Stage 4 already overwrote launch config to generation 2 and promoted
@@ -2835,10 +2976,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const sStop2 = await f.docker.readState();
   sStop2.injectLostReply = "stop";
   await f.docker.writeState(sStop2);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-stop2-lost-reply",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "stopping",
+  });
   assert.equal(
     (await f.docker.readState()).counts.stop,
     postRollbackCounts.stop + 1,
@@ -2847,14 +2992,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const sRm2 = await f.docker.readState();
   sRm2.injectLostReply = "rm";
   await f.docker.writeState(sRm2);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
-  assert.equal(
-    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
-    "retiring_prior",
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-rm2-lost-reply",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "retiring_prior",
+  });
   assert.equal(
     (await f.docker.readState()).counts.stop,
     postRollbackCounts.stop + 1,
@@ -2867,14 +3012,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const s3 = await f.docker.readState();
   s3.injectLostReply = "create";
   await f.docker.writeState(s3);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
-  assert.equal(
-    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
-    "creating",
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-create3-lost-reply",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "creating",
+  });
   assert.equal(
     (await f.docker.readState()).counts.rm,
     postRollbackCounts.rm + 1,
@@ -2887,14 +3032,14 @@ test("operator CLI reconciles interrupted upgrades, completion-tail file-write b
   const s4 = await f.docker.readState();
   s4.injectLostReply = "start";
   await f.docker.writeState(s4);
-  assert.notEqual(
-    (await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode,
-    0,
-  );
-  assert.equal(
-    (await readPrivateJSON<Web2UpgradeJournal>(journalPath)).phase,
-    "starting",
-  );
+  await assertInjectedDockerFailureReached({
+    label: "interrupted-start4-lost-reply",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "starting",
+  });
   assert.equal(
     (await f.docker.readState()).counts.create,
     postRollbackCounts.create + 1,
@@ -3117,8 +3262,15 @@ test("fail-closed negative controls: embedded keys, invalid authority/mirrors, s
     { controllerApproval: gen1Approval },
     reusedApprovalCfg,
   );
+  const negJournalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   const reusedRun = await runOperatorCli(reusedApprovalCfg, "upgrade");
-  assert.notEqual(reusedRun.exitCode, 0);
+  await assertCliRefusal({
+    label: "neg-reused-gen1-approval",
+    result: reusedRun,
+    expectedErrorId: "web2_installation_review_changed",
+    journalPath: negJournalPath,
+    expectedJournalPhase: null,
+  });
   assert.equal((await f.docker.readState()).counts.stop, baselineStops);
 
   // 3. Stranger controller signature refused with zero container stops.
@@ -3133,7 +3285,13 @@ test("fail-closed negative controls: embedded keys, invalid authority/mirrors, s
   const strangerCfg = join(f.root, "stranger-approval.json");
   await f.writeCliConfig({ controllerApproval: strangerApproval }, strangerCfg);
   const strangerRun = await runOperatorCli(strangerCfg, "upgrade");
-  assert.notEqual(strangerRun.exitCode, 0);
+  await assertCliRefusal({
+    label: "neg-stranger-approval",
+    result: strangerRun,
+    expectedErrorId: "controller_proof_invalid",
+    journalPath: negJournalPath,
+    expectedJournalPhase: null,
+  });
   assert.equal((await f.docker.readState()).counts.stop, baselineStops);
 
   // 4. Malformed COMMUNITY_MIRRORS_JSON refused with zero container stops.
@@ -3167,7 +3325,13 @@ test("fail-closed negative controls: embedded keys, invalid authority/mirrors, s
   missingImgState.availableImages = [f.gen1Bootstrap.body.imageId];
   await f.docker.writeState(missingImgState);
   const missingImgRun = await runOperatorCli(f.cliConfigPath, "upgrade");
-  assert.notEqual(missingImgRun.exitCode, 0);
+  await assertCliRefusal({
+    label: "neg-missing-successor-image",
+    result: missingImgRun,
+    expectedErrorId: "backend_command_failed_or_custody_uncertain",
+    journalPath: negJournalPath,
+    expectedJournalPhase: "staged",
+  });
   assert.equal((await f.docker.readState()).counts.stop, baselineStops);
   assert.equal((await f.docker.readState()).containers[0]?.State.Running, true);
 
@@ -5022,14 +5186,19 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   s4State.injectLostReply = "start";
   await f1.docker.writeState(s4State);
 
+  const journalPath = join(f1.dirs.plan, "web2-upgrade-journal.json");
   const lostStart = await runOperatorCli(f1.cliConfigPath, "upgrade");
-  assert.notEqual(lostStart.exitCode, 0);
+  const journalBefore = (await assertInjectedDockerFailureReached({
+    label: "s4-partA-lost-start",
+    result: lostStart,
+    docker: f1.docker,
+    injectedField: "injectLostReply",
+    journalPath,
+    expectedJournalPhase: "starting",
+  }))!;
 
   // Rewrite journal from "starting" back to "created", stop gen-2 after D1 init, and remove
   // its initialize receipt to model the exact S4 state (external start while journal says "created").
-  const journalPath = join(f1.dirs.plan, "web2-upgrade-journal.json");
-  const journalBefore = await readPrivateJSON<Web2UpgradeJournal>(journalPath);
-  assert.equal(journalBefore.phase, "starting");
   const s4Journal: Web2UpgradeJournal = { ...journalBefore, phase: "created" };
   await writeFile(journalPath, JSON.stringify(s4Journal) + "\n", { mode: 0o600 });
 
@@ -5222,11 +5391,17 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   const f2St = await f2.docker.readState();
   f2St.injectRefusalNoEffect = "start";
   await f2.docker.writeState(f2St);
-  assert.notEqual((await runOperatorCli(f2.cliConfigPath, "upgrade")).exitCode, 0);
+  const f2JournalPath = join(f2.dirs.plan, "web2-upgrade-journal.json");
+  const f2Journal = (await assertInjectedDockerFailureReached({
+    label: "s4-partD-f2-start-refusal",
+    result: await runOperatorCli(f2.cliConfigPath, "upgrade"),
+    docker: f2.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: f2JournalPath,
+    expectedJournalPhase: "starting",
+  }))!;
 
   // Set journal to rolling_back with rollbackEffectsApplied=false (crash/race before any rollback effect).
-  const f2JournalPath = join(f2.dirs.plan, "web2-upgrade-journal.json");
-  const f2Journal = await readPrivateJSON<Web2UpgradeJournal>(f2JournalPath);
   await writeFile(
     f2JournalPath,
     JSON.stringify({
@@ -5252,10 +5427,15 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   const f3St = await f3.docker.readState();
   f3St.injectRefusalNoEffect = "start";
   await f3.docker.writeState(f3St);
-  assert.notEqual((await runOperatorCli(f3.cliConfigPath, "upgrade")).exitCode, 0);
-
   const f3JournalPath = join(f3.dirs.plan, "web2-upgrade-journal.json");
-  const f3Journal = await readPrivateJSON<Web2UpgradeJournal>(f3JournalPath);
+  const f3Journal = (await assertInjectedDockerFailureReached({
+    label: "s4-partD-f3-start-refusal",
+    result: await runOperatorCli(f3.cliConfigPath, "upgrade"),
+    docker: f3.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: f3JournalPath,
+    expectedJournalPhase: "starting",
+  }))!;
   await writeFile(
     f3JournalPath,
     JSON.stringify({
@@ -5310,9 +5490,15 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   const f5St = await f5.docker.readState();
   f5St.injectLostReply = "create";
   await f5.docker.writeState(f5St);
-  assert.notEqual((await runOperatorCli(f5.cliConfigPath, "upgrade")).exitCode, 0);
   const f5JournalPath = join(f5.dirs.plan, "web2-upgrade-journal.json");
-  assert.equal((await readPrivateJSON<Web2UpgradeJournal>(f5JournalPath)).phase, "creating");
+  await assertInjectedDockerFailureReached({
+    label: "s4-partF-f5-lost-create",
+    result: await runOperatorCli(f5.cliConfigPath, "upgrade"),
+    docker: f5.docker,
+    injectedField: "injectLostReply",
+    journalPath: f5JournalPath,
+    expectedJournalPhase: "creating",
+  });
   const f5Gen2Id = (await f5.docker.readState()).containers[0]!.Id;
   await execFileAsync(f5.docker.docker, ["container", "start", f5Gen2Id]);
   await waitForUpstreamReady(f5.upstreamPort, f5.upstreamCa, f5.upstreamServerName, f5.originHost, 60_000);
@@ -5382,7 +5568,14 @@ async function setupRaceFixture(t: TestContext) {
   const st = await f.docker.readState();
   st.injectRefusalNoEffect = "start";
   await f.docker.writeState(st);
-  assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+  await assertInjectedDockerFailureReached({
+    label: "setupRaceFixture-start-refusal",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: join(f.dirs.plan, "web2-upgrade-journal.json"),
+    expectedJournalPhase: "starting",
+  });
   return f;
 }
 
@@ -5677,7 +5870,14 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
   const stPause = await f.docker.readState();
   stPause.injectRefusalNoEffect = "start";
   await f.docker.writeState(stPause);
-  assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+  await assertInjectedDockerFailureReached({
+    label: "control-service-pause-before-start",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: join(f.dirs.plan, "web2-upgrade-journal.json"),
+    expectedJournalPhase: "starting",
+  });
 
   const startsWhileInProgress = (await f.docker.readState()).counts.start;
   await assert.rejects(
@@ -5929,8 +6129,15 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
 
   // Private custody negative controls MUST fail closed BEFORE stopping gen-1!
   const stopsBeforeNeg = (await f.docker.readState()).counts.stop;
+  const bootJournalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   await chmod(serviceConfigPath, 0o644);
-  assert.notEqual((await runOperatorCli(bootUpgradeCfgPath, "upgrade")).exitCode, 0);
+  await assertCliRefusal({
+    label: "boot-entry-world-readable-refusal",
+    result: await runOperatorCli(bootUpgradeCfgPath, "upgrade"),
+    expectedErrorId: "backend_private_file_required",
+    journalPath: bootJournalPath,
+    expectedJournalPhase: null,
+  });
   assert.equal((await f.docker.readState()).counts.stop, stopsBeforeNeg);
   await chmod(serviceConfigPath, 0o600);
 
@@ -5960,7 +6167,14 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   const pauseSt = await f.docker.readState();
   pauseSt.injectRefusalNoEffect = "create";
   await f.docker.writeState(pauseSt);
-  assert.notEqual((await runOperatorCli(bootUpgradeCfgPath, "upgrade")).exitCode, 0);
+  await assertInjectedDockerFailureReached({
+    label: "boot-entry-pause-at-creating",
+    result: await runOperatorCli(bootUpgradeCfgPath, "upgrade"),
+    docker: f.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: bootJournalPath,
+    expectedJournalPhase: "creating",
+  });
   assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen1Release);
   // Rollback leaves gen-1 boot entry untouched and gen-1 running!
   const rbBeforePromote = await runOperatorCli(bootUpgradeCfgPath, "rollback");
@@ -6082,8 +6296,14 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   const stEF = await fEmptyFail.docker.readState();
   stEF.injectRefusalNoEffect = "start";
   await fEmptyFail.docker.writeState(stEF);
-  assert.notEqual((await runOperatorCli(fEmptyCfg, "upgrade")).exitCode, 0);
-  const efJournal = await readPrivateJSON<Web2UpgradeJournal>(join(fEmptyFail.dirs.plan, "web2-upgrade-journal.json"));
+  const efJournal = (await assertInjectedDockerFailureReached({
+    label: "baseline-empty-feed-pause-before-start",
+    result: await runOperatorCli(fEmptyCfg, "upgrade"),
+    docker: fEmptyFail.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: join(fEmptyFail.dirs.plan, "web2-upgrade-journal.json"),
+    expectedJournalPhase: "starting",
+  }))!;
   assert.equal(efJournal.predecessorBaseline?.emptyFeed, false);
   assert.equal(efJournal.predecessorBaseline?.samplePost?.postId, fEmptyFail.postId);
 
@@ -6120,7 +6340,14 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   const stMut = await fMut.docker.readState();
   stMut.injectRefusalNoEffect = "start";
   await fMut.docker.writeState(stMut);
-  assert.notEqual((await runOperatorCli(fMutCfg, "upgrade")).exitCode, 0);
+  await assertInjectedDockerFailureReached({
+    label: "baseline-mut-pause-before-start",
+    result: await runOperatorCli(fMutCfg, "upgrade"),
+    docker: fMut.docker,
+    injectedField: "injectRefusalNoEffect",
+    journalPath: join(fMut.dirs.plan, "web2-upgrade-journal.json"),
+    expectedJournalPhase: "starting",
+  });
 
   // Helper to publish a second legitimate post on-chain and insert it into D1.
   const secondPostId = hashText("upgrade-fixture-second-legit-post-4") as Hex;
@@ -8445,13 +8672,20 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
     canonical({ ...signedManagedInputs, signature: "AA==" }) + "\n",
     { mode: 0o600 },
   );
+  const speechJournalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   const tamperedOuterRes = await runOperatorCli(
     await makeSpeechCfg("upgrade-speech-tampered-outer-managed.json", {
       serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 },
     }),
     "upgrade",
   );
-  assert.notEqual(tamperedOuterRes.exitCode, 0);
+  await assertCliRefusal({
+    label: "speech-tampered-outer-managed-inputs",
+    result: tamperedOuterRes,
+    expectedErrorId: "record_signature_encoding",
+    journalPath: speechJournalPath,
+    expectedJournalPhase: null,
+  });
   assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
 
   const tamperedInnerInputs = signRecord(
@@ -8469,7 +8703,13 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
     }),
     "upgrade",
   );
-  assert.notEqual(tamperedInnerRes.exitCode, 0);
+  await assertCliRefusal({
+    label: "speech-tampered-inner-managed-inputs",
+    result: tamperedInnerRes,
+    expectedErrorId: "record_signature_encoding",
+    journalPath: speechJournalPath,
+    expectedJournalPhase: null,
+  });
   assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
 
   // 2b. Present JSON null or false in managedInputsFile MUST fail closed pre-stop (0 stops)!
@@ -8484,7 +8724,13 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
       }),
       "upgrade",
     );
-    assert.notEqual(badLiteralRes.exitCode, 0, `expected refusal for managed-inputs=${label}`);
+    await assertCliRefusal({
+      label: `speech-managed-inputs-${label}`,
+      result: badLiteralRes,
+      expectedErrorId: "record_issuer_mismatch",
+      journalPath: speechJournalPath,
+      expectedJournalPhase: null,
+    });
     assert.equal((await f.docker.readState()).counts.stop, stopsBefore);
   }
 
