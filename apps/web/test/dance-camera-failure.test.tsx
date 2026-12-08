@@ -129,10 +129,12 @@ test.each([
     disposers.push(render(() => <DanceStory mode={mode} />, host));
     await pressed(host, "Open Dance 1 · 8.013 s");
     await pressed(host, "Do this dance");
-    await pressed(host, "Accept and continue");
     await vi.waitFor(() => expect(host.textContent).toContain(shown), {
       timeout: 5000,
     });
+    expect(host.querySelector('[aria-label="Captured Dance terms"]')).toBeNull();
+    expect(host.textContent).not.toContain("Before you record");
+    expect(host.textContent).not.toContain("Accept and continue");
     expect(host.textContent).not.toContain("browser text");
     if (mode !== "permission")
       expect(host.textContent).not.toContain("access is off");

@@ -63,8 +63,13 @@ async function frame(root: HTMLElement) {
   (await button(root, "Open Dance 1 · 8.013 s")).click();
   if (await assertDesktopNoPosting(root)) return false;
   (await button(root, "Do this dance")).click();
-  (await button(root, "Accept and continue")).click();
   await button(root, "Record");
+  if (
+    root.querySelector('[aria-label="Captured Dance terms"]') ||
+    root.textContent?.includes("Before you record") ||
+    root.textContent?.includes("Accept and continue")
+  )
+    throw new globalThis.Error("Captured Dance terms prompt appeared before camera");
   if (root.textContent?.includes("opening cue"))
     throw new globalThis.Error("No-pose source must not invent a cue");
   return true;

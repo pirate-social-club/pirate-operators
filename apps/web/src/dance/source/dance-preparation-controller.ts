@@ -44,7 +44,6 @@ export type DancePreparationView =
       readonly kind: "objectives";
       readonly session: null;
       readonly context: DanceObjectivesContext;
-      readonly consentRequested?: true;
     }
   | {
       readonly kind: "capture_ready";
@@ -195,12 +194,11 @@ export function createDancePreparationController(
               context: null,
             };
         }
-        // Reservation is made only by the deliberate source Accept gesture.
+        // Entering the recorder from "Do this dance" reserves the capture directly.
         return {
           kind: "objectives",
           session: null,
           context: { consent: options.consent },
-          ...(capture ? { consentRequested: true as const } : {}),
         };
       });
     },
@@ -394,7 +392,6 @@ export function createDancePreparationController(
           kind: "objectives",
           session: null,
           context: { consent: options.consent },
-          consentRequested: true,
         };
       });
     },

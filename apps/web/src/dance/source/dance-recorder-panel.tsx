@@ -25,7 +25,6 @@ import {
 } from "./dance-recorder-machine.ts";
 import { OriginalVideoCaptureSurface } from "./video-original-audio-surface.tsx";
 import { VideoCaptureError } from "./platform/capture-failure.ts";
-import { DanceFundedObjectives } from "./dance-funded-objectives.tsx";
 import { DanceReviewPage } from "./dance-review-page.tsx";
 
 export function DanceRecorderPanel(props: {
@@ -172,12 +171,6 @@ export function DanceRecorderPanel(props: {
         : value?.session;
   };
   const review = () => (state()?.matches("review") ? session() : undefined);
-  const objectives = () => {
-    const value = view();
-    return matches("objectives") && value?.kind === "objectives"
-      ? value.context
-      : undefined;
-  };
   const processing = () => state()?.matches("processing") ?? false;
   const finished = () => {
     const value = view();
@@ -222,7 +215,8 @@ export function DanceRecorderPanel(props: {
       return "This browser can’t record this dance. Try another browser.";
     if (
       error instanceof Error &&
-      error.message === "dance_recorder_funded_unavailable"
+      (error.message === "dance_recorder_funded_unavailable" ||
+        error.message === "dance_terms_admission_held")
     )
       return "Recording isn’t available for this dance right now.";
     return "Your recording was interrupted. Resume to continue with the saved recording, if one exists.";
@@ -327,91 +321,75 @@ export function DanceRecorderPanel(props: {
                         />
                       )}
                     </Show>
+                    <p role="status" aria-live="polite">
+                      {postingAllowed() ? status() : "Recording is available on mobile."}
+                    </p>
                     <Show
-                      when={objectives()}
-                      keyed
-                      fallback={
-                        <>
-                          <p role="status" aria-live="polite">
-                            {postingAllowed() ? status() : "Recording is available on mobile."}
-                          </p>
-                          <Show
-                            when={
-                              processing() &&
-                              !state()?.matches({
-                                processing: "interrupted",
-                              }) &&
-                              !state()?.matches({ processing: "resting" })
-                            }
-                          >
-                            <Spinner label="Preparing recording" />
-                          </Show>
-                          <Show when={matches("recovery")}>
-                            <Show
-                              when={
-                                view()?.kind === "recovery" ||
-                                view()?.kind === "upload_recovery"
-                              }
-                              fallback={
-                                <Show
-                                  when={finished()}
-                                  fallback={
-                                    <Show when={!missingOriginal()}>
-                                      <Button
-                                        disabled={!postingAllowed()}
-                                        onClick={() =>
-                                          dancePostingAllowed() && journey?.send({ type: "RETRY" })
-                                        }
-                                      >
-                                        Resume recording
-                                      </Button>
-                                    </Show>
-                                  }
-                                >
-                                  <p>This recording session has finished.</p>
-                                  <Button
-                                    disabled={!postingAllowed()}
-                                    onClick={() =>
-                                      dancePostingAllowed() && journey?.send({ type: "NEW_ATTEMPT" })
-                                    }
-                                  >
-                                    Record again
-                                  </Button>
-                                </Show>
-                              }
-                            >
-                              <p>Your saved recording is ready to upload.</p>
-                              <Button
-                                onClick={() =>
-                                  journey?.send({ type: "RESUME" })
-                                }
-                              >
-                                Resume upload
-                              </Button>
-                            </Show>
-                          </Show>
-                          <Show
-                            when={state()?.matches({
-                              processing: "interrupted",
-                            })}
-                          >
-                            <Button
-                              variant="secondary"
-                              onClick={() => journey?.send({ type: "RETRY" })}
-                            >
-                              Retry connection
-                            </Button>
-                          </Show>
-                        </>
+                      when={
+                        processing() &&
+                        !state()?.matches({
+                          processing: "interrupted",
+                        }) &&
+                        !state()?.matches({ processing: "resting" })
                       }
                     >
-                      {(context) => (
-                        <DanceFundedObjectives
-                          context={context}
-                          disabled={!postingAllowed()}
-                          onAccept={() => { if (dancePostingAllowed()) journey?.send({ type: "ACCEPT" }); }}
-                        />
-                      )}
+                      <Spinner label="Preparing recording" />
+                    </Show>
+                    <Show when={matches("recovery")}>
+                      <Show
+                        when={
+                          view()?.kind === "recovery" ||
+                          view()?.kind === "upload_recovery"
+                        }
+                        fallback={
+                          <Show
+                            when={finished()}
+                            fallback={
+                              <Show when={!missingOriginal()}>
+                                <Button
+                                  disabled={!postingAllowed()}
+                                  onClick={() =>
+                                    dancePostingAllowed() && journey?.send({ type: "RETRY" })
+                                  }
+                                >
+                                  Resume recording
+                                </Button>
+                              </Show>
+                            }
+                          >
+                            <p>This recording session has finished.</p>
+                            <Button
+                              disabled={!postingAllowed()}
+                              onClick={() =>
+                                dancePostingAllowed() && journey?.send({ type: "NEW_ATTEMPT" })
+                              }
+                            >
+                              Record again
+                            </Button>
+                          </Show>
+                        }
+                      >
+                        <p>Your saved recording is ready to upload.</p>
+                        <Button
+                          onClick={() =>
+                            journey?.send({ type: "RESUME" })
+                          }
+                        >
+                          Resume upload
+                        </Button>
+                      </Show>
+                    </Show>
+                    <Show
+                      when={state()?.matches({
+                        processing: "interrupted",
+                      })}
+                    >
+                      <Button
+                        variant="secondary"
+                        onClick={() => journey?.send({ type: "RETRY" })}
+                      >
+                        Retry connection
+                      </Button>
                     </Show>
                   </div>
                 }
