@@ -892,18 +892,22 @@ test("mobile community, library, post and composer use the accepted route chrome
     await expect(songHeading).toBeInViewport();
     const songHeadingBox = await songHeading.boundingBox();
     expect(songHeadingBox!.y).toBeGreaterThanOrEqual(64);
-    // When author is unknown, Post options sits in the mobile header row beside Back rather than an orphan row above the song card.
-    const postOptions = detail.locator("header").getByRole("button", {
+    // An author without a public label reads as "User" plus six characters
+    // (catalogAuthorId; pinned literal from shell/fallback-name.ts), and Post
+    // options sits on that author row above the song card, not in the header.
+    const authorName = detail.getByText("User N3EXAQ", { exact: true });
+    await expect(authorName).toBeVisible();
+    await expect(
+      detail.locator("header").getByRole("button", { name: "Post options", exact: true }),
+    ).toHaveCount(0);
+    const postOptions = detail.locator("[data-community-post]").getByRole("button", {
       name: "Post options",
       exact: true,
     });
     await expect(postOptions).toBeVisible();
     const optionsBox = await postOptions.boundingBox();
-    const backBox = await detail
-      .locator("header")
-      .getByRole("button", { name: "Back", exact: true })
-      .boundingBox();
-    expect(Math.abs(optionsBox!.y - backBox!.y)).toBeLessThanOrEqual(8);
+    const authorBox = await authorName.boundingBox();
+    expect(Math.abs(optionsBox!.y + optionsBox!.height / 2 - (authorBox!.y + authorBox!.height / 2))).toBeLessThanOrEqual(8);
     expect(optionsBox!.y + optionsBox!.height).toBeLessThanOrEqual(
       songHeadingBox!.y,
     );
