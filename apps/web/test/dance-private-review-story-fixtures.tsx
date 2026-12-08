@@ -78,7 +78,7 @@ function privatePorts(
 }
 
 /** Review of an uploaded private v2 take, before submission: the dancer's
- * "Show publicly if it passes" choice is offered (phone widths only). */
+ * "Post if it passes" choice is offered (phone widths only). */
 export function PrivateDanceReviewStory() {
   // Any settled review supplies the same real private v2 capture.
   const settled = privateV2SettledReview(outcomes.passed_private);

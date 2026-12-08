@@ -671,19 +671,12 @@ export function DanceReviewPage(props: {
           <Show when={ready()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
-                <span class="flex flex-col">
-                  <span>Show publicly if it passes</span>
-                  <span class="text-xs text-muted-foreground">
-                    {showPubliclyIfPassed()
-                      ? "If your recording passes, it can also be posted publicly. Controls video only."
-                      : "This recording will not be posted publicly. Your reviewer still watches privately."}
-                  </span>
-                </span>
+                <span>Post if it passes</span>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={showPubliclyIfPassed() ? "true" : "false"}
-                  aria-label="Show publicly if it passes"
+                  aria-label="Post if it passes"
                   data-dance-video-switch
                   disabled={writeBlocked()}
                   onClick={() => setShowPubliclyIfPassed((v) => !v)}
@@ -720,19 +713,12 @@ export function DanceReviewPage(props: {
                   Boolean(pendingReview().receipt.showPubliclyIfPassed);
                 return (
                   <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
-                    <span class="flex flex-col">
-                      <span>Show publicly if it passes</span>
-                      <span class="text-xs text-muted-foreground">
-                        {currentChoice()
-                          ? "If your recording passes, it can also be posted publicly. Controls video only."
-                          : "This recording will not be posted publicly. Your reviewer still watches privately."}
-                      </span>
-                    </span>
+                    <span>Post if it passes</span>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={currentChoice() ? "true" : "false"}
-                      aria-label="Show publicly if it passes"
+                      aria-label="Post if it passes"
                       data-dance-pending-video-switch
                       disabled={writeBlocked()}
                       onClick={() => void act("visibility", !currentChoice())}
