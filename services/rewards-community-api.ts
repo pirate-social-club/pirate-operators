@@ -290,7 +290,10 @@ export async function rewardsCommunityApi(
           closureOfferIds.add(row.offer_id);
         }
       }
+      const hasClosureSource = Boolean(ports.sources?.closure);
       const hasClosureClock = Boolean(ports.closureConfirmedCutoffTimestamp);
+      const splitClosureReadiness =
+        hasClosureClock || (closureOfferIds.size > 0 && !hasClosureSource);
       const readClock = async (
         reader: (() => Promise<number>) | undefined,
       ): Promise<number | null> => {
@@ -309,9 +312,10 @@ export async function rewardsCommunityApi(
         (offer) =>
           offer.state === "open" &&
           offer.cutoff_at <= checkedAt &&
-          (!hasClosureClock || !closureOfferIds.has(offer.offer_id)),
+          (!splitClosureReadiness || !closureOfferIds.has(offer.offer_id)),
       );
       const needsClosureClock =
+        hasClosureSource &&
         hasClosureClock &&
         offers.results.some(
           (offer) =>
@@ -328,7 +332,7 @@ export async function rewardsCommunityApi(
             ? readClock(ports.closureConfirmedCutoffTimestamp)
             : Promise.resolve(null),
         ]);
-      const closeReadiness = hasClosureClock
+      const closeReadiness = splitClosureReadiness
         ? {
             schema: "pirate.reward-close-readiness/1" as const,
             checkedAt,
@@ -345,7 +349,7 @@ export async function rewardsCommunityApi(
                   closureOfferIds.has(offer.offerId),
                 ),
                 checkedAt,
-                closureConfirmedTimestamp,
+                hasClosureSource ? closureConfirmedTimestamp : null,
               ).offers,
             },
           }

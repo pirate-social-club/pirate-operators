@@ -1570,6 +1570,65 @@ test(
         true,
       );
 
+      // Retained-state check: reading the same DB on a Karaoke-only configuration
+      // (no Dance closure reader) must report unavailable for the closureVersion=1
+      // offer (matching 503 reward_closure_unavailable on close) while keeping
+      // Karaoke-only and legacy offers ready on wall time.
+      const karaokeOnlyPorts = {
+        ...ports,
+        rewards: {
+          ...ports.rewards,
+          sources: undefined,
+        },
+      };
+      const callKaraokeOnly = (path: string, init: RequestInit = {}) =>
+        communityFetch(new Request(`${origin}${path}`, init), env, karaokeOnlyPorts);
+      const retainedOverviewRes = await callKaraokeOnly("/api/operator/rewards", {
+        headers: { cookie: operator.cookie },
+      });
+      assert.equal(retainedOverviewRes.status, 200);
+      const retainedOverview = (await retainedOverviewRes.json()) as {
+        offers: Array<{ offerId: string; cutoffAt: number; state: string }>;
+        closeReadiness: RewardCloseReadinessV1;
+      };
+      assert.equal(
+        retainedOverview.closeReadiness.offers.offer_dance_and_karaoke_01?.state,
+        "unavailable",
+      );
+      assert.equal(
+        closeAvailability(
+          retainedOverview.offers.find(
+            (o) => o.offerId === "offer_dance_and_karaoke_01",
+          )!,
+          retainedOverview.closeReadiness,
+          now,
+        ).ready,
+        false,
+      );
+      assert.equal(
+        retainedOverview.closeReadiness.offers.offer_karaoke_only_02?.state,
+        "ready",
+      );
+      assert.equal(
+        retainedOverview.closeReadiness.offers.offer_legacy_karaoke_03?.state,
+        "ready",
+      );
+      const retainedCloseRes = await callKaraokeOnly(
+        "/api/operator/rewards/offers/offer_dance_and_karaoke_01/close",
+        {
+          method: "POST",
+          headers: {
+            cookie: operator.cookie,
+            origin,
+            "content-type": "application/json",
+            "x-csrf-token": operator.csrf,
+          },
+          body: "{}",
+        },
+      );
+      assert.equal(retainedCloseRes.status, 503);
+      assert.match(await retainedCloseRes.text(), /reward_closure_unavailable/);
+
       // 3. Verify actual close matches readiness BEFORE canonical chain cutoff is sealed:
       // - Dance+Karaoke offer fails closed with 409 reward_cutoff_not_confirmed.
       // - Karaoke-only and legacy offers close cleanly on wall time (ONLY userBoth and userSingerOnly qualify!).
