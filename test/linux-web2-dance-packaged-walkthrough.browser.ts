@@ -1056,6 +1056,13 @@ test(
       .locator(`a[href*="#song-${community.songPostId}"]`)
       .first();
     await feedSongLinkAfter.waitFor({ state: "visible", timeout: 20_000 });
+    // The public video section mounts after the capability and feed reads settle.
+    await memberPage
+      .locator('[data-public-video-feed="ready"]')
+      .waitFor({ state: "visible", timeout: 25_000 });
+    await memberPage
+      .locator(`[data-media-post="${releasedMediaId}"]`)
+      .waitFor({ state: "visible", timeout: 15_000 });
     const feedState = await memberPage.evaluate(
       (args: { mediaId: string; releasedId: string; songPostId: string }) => {
         const publicVideoSection = document.querySelector("[data-public-video-feed]");
