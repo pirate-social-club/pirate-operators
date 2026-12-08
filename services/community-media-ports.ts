@@ -22,11 +22,18 @@ export interface CommunityMediaPorts {
   song(key: string, revision: number): Promise<PublishedMediaSong>;
   /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
   songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
-  /** Must deny unless an explicit owner-selected policy admits this account. */
+  /** Ordinary public-video authority for a member on a song whose public-video
+   * setting is Yes. A song whose setting is No is refused before this port is
+   * consulted. There is no per-member grant: the installed Dance runtime admits
+   * every active member here and leaves opt-in and Pass to the release path. */
   publicPosting(
     actor: MediaActor,
     song: PublishedMediaSong,
   ): Promise<MediaCapability>;
+  /** True only for the current community owner. It lets that owner publish the
+   * designated Dance reference (a public new-choreography video) even when the
+   * song's public-video setting is No, and nothing else. */
+  designatedReferenceOwner?(actor: MediaActor): Promise<boolean>;
   reviewAuthority(actor: MediaActor, media: MediaRecord): Promise<boolean>;
   /** The mounted private flow requires a current, exact capture admission witness. */
   privateReservation?(

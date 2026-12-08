@@ -103,7 +103,19 @@ export async function communityMediaApi(
         "media_wrong_community",
         403,
       );
-      const publicPosting = await service.capability(actor, song);
+      const intentParam = url.searchParams.get("danceIntent");
+      requireMedia(
+        intentParam === null ||
+          intentParam === "none" ||
+          intentParam === "new_choreography",
+        "invalid_media_dance_intent",
+        400,
+      );
+      const publicPosting = await service.capability(
+        actor,
+        song,
+        intentParam ?? undefined,
+      );
       return Response.json(
         {
           version: MEDIA_VERSION,

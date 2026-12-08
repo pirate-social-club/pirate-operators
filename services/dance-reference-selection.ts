@@ -57,6 +57,10 @@ export interface ProjectReadyMediaRoutineInput {
   mediaId: string;
   extraFences?: readonly DanceFence[];
   probe?: typeof probeDanceSongAudio;
+  /** Designated Dance reference exception: when the song's public-video setting
+   * is No, the routine is still projected if its uploader is the current
+   * community owner. Absent, a No song is refused. */
+  designatedReferenceOwner?(accountId: string): Promise<boolean>;
 }
 
 export interface ProjectedMediaRoutineSelection {
@@ -205,7 +209,8 @@ export async function projectReadyMediaRoutineSelection(
     409,
   );
   insist(
-    post.terms?.allowsDerivatives !== false,
+    post.terms?.allowsDerivatives !== false ||
+      (await input.designatedReferenceOwner?.(media.accountId)) === true,
     "media_song_derivatives_disallowed",
     403,
   );
@@ -528,6 +533,10 @@ export interface ProjectPublishedSongDanceSelectionInput {
    * D1 batch (probe/song-key write and final selection commit). */
   extraFences?: readonly DanceFence[];
   probe?: typeof probeDanceSongAudio;
+  /** Designated Dance reference exception: the caller has verified the actor is
+   * the current community owner, who may select the song even when its
+   * public-video setting is No. Absent or false, a No song is refused. */
+  actorIsCommunityOwner?: boolean;
 }
 
 export interface ProjectedPublishedSongDanceSelection {
@@ -612,7 +621,8 @@ export async function projectPublishedSongDanceSelection(
   insist(matches.length === 1, "dance_song_not_found", 404);
   const post = matches[0]!.post;
   insist(
-    post.terms?.allowsDerivatives !== false,
+    post.terms?.allowsDerivatives !== false ||
+      input.actorIsCommunityOwner === true,
     "media_song_derivatives_disallowed",
     403,
   );

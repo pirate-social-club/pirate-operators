@@ -3,6 +3,7 @@ import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import { projectReadyMediaRoutineSelection } from "./dance-reference-selection.ts";
+import { accountIsCommunityOwner } from "./community-owner-account.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { DanceSource3Bindings as Source3 } from "./dance-source3-bindings.ts";
@@ -39,6 +40,13 @@ import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
 import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
+
+/** The song's Yes setting is the member-video authority; membership is checked
+ * before this port runs, and opt-in plus Pass gate release. */
+const ORDINARY_MEMBER_PUBLIC_POSTING = Object.freeze({
+  allowed: true,
+  reason: "song_allows_public_videos",
+});
 
 export type PrivateMediaJob = {
   kind: "community-media/1";
@@ -78,8 +86,13 @@ export class CommunityPrivateDance {
     songByPostId?: CommunityMediaPorts["songByPostId"];
     reservation: NonNullable<CommunityMediaPorts["privateReservation"]>;
     preview(actor: MediaActor, media: MediaRecord): Promise<boolean>;
-    /** Protected Root-composed public-video selection; absent input stays undecided. */
+    /** Explicit public-video port override for harnesses. The installed private-v2
+     * runtime needs none: it admits every active member on a song whose
+     * public-video setting is Yes, with no per-member grant. Other runtimes stay
+     * undecided without an override. */
     publicPosting?: CommunityMediaPorts["publicPosting"];
+    /** Current-owner check for the designated Dance reference exception. */
+    designatedReferenceOwner?: CommunityMediaPorts["designatedReferenceOwner"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
     now?: () => number;
@@ -102,7 +115,8 @@ export class CommunityPrivateDance {
     this.catalogue = input.catalogue;
     this.source3 = input.source3;
     this.current = input.current;
-    this.hasPublicPosting = input.publicPosting !== undefined;
+    this.hasPublicPosting =
+      input.publicPosting !== undefined || input.privateV2 !== undefined;
     this.now = input.now;
     this.verdictPublisher = input.verdictPublisher;
     const store = new DanceStore(input.db);
@@ -128,7 +142,12 @@ export class CommunityPrivateDance {
         );
         return fence;
       },
-      publicPosting: input.publicPosting ?? (async () => PUBLIC_POSTING_UNDECIDED),
+      publicPosting:
+        input.publicPosting ??
+        (input.privateV2
+          ? async () => ORDINARY_MEMBER_PUBLIC_POSTING
+          : async () => PUBLIC_POSTING_UNDECIDED),
+      designatedReferenceOwner: input.designatedReferenceOwner,
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
       onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),
@@ -354,6 +373,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
     publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
+    designatedReferenceOwner:actor=>accountIsCommunityOwner(input.db,capturedConfig,actor.accountId),
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
@@ -361,6 +381,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
         db:input.db,config:capturedConfig,reads:input.reads,
         currentConfiguration:input.currentConfiguration ?? (async ()=>structuredClone(capturedConfig)),
         mediaId:media.id,
+        designatedReferenceOwner:accountId=>accountIsCommunityOwner(input.db,capturedConfig,accountId),
       });
     },
     enqueue:input.enqueue,now:input.now});

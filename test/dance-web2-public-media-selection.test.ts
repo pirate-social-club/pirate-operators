@@ -582,6 +582,9 @@ test(
         decision: { decision: decisionBody, signature },
         verification,
       }),
+      // The reviewer account stands in for the current community owner.
+      designatedReferenceOwner: async (actor) =>
+        actor.accountId === reviewerAccountId,
     });
 
     const caps = (await (await call("/api/capabilities")).json()) as {
@@ -639,6 +642,74 @@ test(
       .first<{ count: number }>();
     assert.equal(rowsAfterBlocked?.count, 0);
     assert.equal(ffmpegRenders, 0);
+
+    // 1b. Song setting No: the designated Dance reference exception admits only
+    // the current community owner, and only for a new-choreography video.
+    const blockedCapUrl = (intent?: string) =>
+      `/api/media/capability?songKey=${encodeURIComponent(blockedSong.songKey)}&songRevision=1${
+        intent ? `&danceIntent=${intent}` : ""
+      }`;
+    const capOf = async (headers: Record<string, string>, intent?: string) =>
+      ((await (await call(blockedCapUrl(intent), { headers })).json()) as {
+        publicPosting: { allowed: boolean; reason: string };
+      }).publicPosting;
+    assert.deepEqual(await capOf(reviewerAuth, "new_choreography"), {
+      allowed: true,
+      reason: "designated_reference_owner",
+    });
+    const stillBlocked = { allowed: false, reason: "derivative_video_blocked" };
+    assert.deepEqual(await capOf(reviewerAuth), stillBlocked);
+    assert.deepEqual(await capOf(reviewerAuth, "none"), stillBlocked);
+    assert.deepEqual(await capOf(auth, "new_choreography"), stillBlocked);
+    const reserveBlocked = (
+      headers: Record<string, string>,
+      requestId: string,
+      danceIntent?: string,
+    ) =>
+      post(
+        "/api/media",
+        {
+          requestId,
+          songKey: blockedSong.songKey,
+          songRevision: 1,
+          recordingSha256: clipSha256,
+          bytes: clipBytes.byteLength,
+          startSample: 0,
+          durationSamples: 6 * 48_000,
+          purpose: "public-feed",
+          publicConsent: true,
+          ...(danceIntent ? { danceIntent } : {}),
+        },
+        headers,
+      );
+    for (const refused of [
+      await reserveBlocked(auth, "member_choreo_refused_01", "new_choreography"),
+      await reserveBlocked(reviewerAuth, "owner_ordinary_refused_01"),
+      await reserveBlocked(reviewerAuth, "owner_none_refused_01", "none"),
+    ]) {
+      assert.equal(refused.status, 403);
+      assert.deepEqual(await refused.json(), {
+        error: "derivative_video_blocked",
+      });
+    }
+    assert.equal(
+      (await runtime.db
+        .prepare("SELECT count(*) AS count FROM community_media")
+        .first<{ count: number }>())?.count,
+      0,
+    );
+    const ownerReference = await reserveBlocked(
+      reviewerAuth,
+      "owner_choreo_reference_01",
+      "new_choreography",
+    );
+    assert.equal(ownerReference.status, 201, await ownerReference.clone().text());
+    const ownerReferenceItem = (await ownerReference.json()) as { id: string };
+    const withdrawn = await call(`/api/media/${ownerReferenceItem.id}`, {
+      method: "DELETE",
+      headers: { ...reviewerAuth, origin },
+    });
+    assert.equal(withdrawn.status, 200, await withdrawn.clone().text());
 
     // 2. Permitted song preflight + public-feed reservation + upload + real FFmpeg queue render.
     const allowedPreflight = await post(
@@ -1012,7 +1083,7 @@ test(
 );
 
 test(
-  "installed Web2 private-v2 bindings wire controller-signed CommunityMediaPostingDecision into resolveWeb2PrivateDanceV2Inputs and /api/capabilities",
+  "installed Web2 private-v2 release carries no per-member posting grant and /api/capabilities advertises public video for ordinary members",
   { timeout: 60000 },
   async (t) => {
     const f = await walletAuthorityFixture();
@@ -1043,8 +1114,6 @@ test(
       );
     }
 
-    const controllerAccount = privateKeyToAccount(`0x${"4".padStart(64, "0")}`);
-    const foreignSigner = privateKeyToAccount(`0x${"6".padStart(64, "0")}`);
     const c = f.config;
     const d: Web2CommunityDeploymentProfile = {
       schema: "pirate.community-deployment/2",
@@ -1142,42 +1211,10 @@ test(
     };
 
     const nowSec = f.now();
-    const buildDecision = async (overrides: {
-      signer?: typeof controllerAccount;
-      communityId?: Hex;
-      origin?: string;
-      accountId?: string;
-      wallet?: `0x${string}`;
-      validFrom?: number;
-      expiresAt?: number;
-    } = {}) => {
-      const decisionBody = {
-        schema: "pirate.community-media-posting-decision/1" as const,
-        purpose: COMMUNITY_PUBLIC_VIDEO_PURPOSE,
-        communityId: overrides.communityId ?? c.communityId,
-        origin: overrides.origin ?? c.app.origin,
-        accountId: overrides.accountId ?? "member_acct_01",
-        wallet: overrides.wallet ?? (learner.address.toLowerCase() as `0x${string}`),
-        validFrom: overrides.validFrom ?? nowSec - 60,
-        expiresAt: overrides.expiresAt ?? nowSec + 3600,
-      };
-      const typed = communityMediaPostingDecisionTypedData(
-        decisionBody,
-        {
-          ...c,
-          communityId: decisionBody.communityId,
-          app: { ...c.app, origin: decisionBody.origin },
-        },
-      );
-      const sig = await (overrides.signer ?? controllerAccount).signTypedData(typed);
-      return { decision: decisionBody, signature: sig };
-    };
 
-    const validDecision = await buildDecision();
-
-    // Release binding producer emits DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON
-    // only when explicitly selected and refuses wrong community/origin scope.
-    const unpermittedRelease = buildWeb2PrivatePracticeReleaseBindings({
+    // The release binding producer has no per-member grant: it never emits
+    // DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON for any selection.
+    const release = buildWeb2PrivatePracticeReleaseBindings({
       deployment: d,
       dance: {
         policy: dancePolicy,
@@ -1187,52 +1224,18 @@ test(
       },
     });
     assert.equal(
-      unpermittedRelease.applicationBindings.some(
-        (b) => b.name === "DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON",
+      release.applicationBindings.some((b) =>
+        b.name.includes("PUBLIC_VIDEO_POSTING"),
       ),
       false,
     );
 
-    const permittedRelease = buildWeb2PrivatePracticeReleaseBindings({
-      deployment: d,
-      dance: {
-        policy: dancePolicy,
-        source: danceSource,
-        rendererService: "dance-renderer",
-        publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
-        publicVideoPosting: validDecision,
-      },
-    });
-    const postingBinding = permittedRelease.applicationBindings.find(
-      (b) => b.name === "DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON",
-    );
-    assert.ok(postingBinding?.text);
-    assert.deepEqual(JSON.parse(postingBinding.text), validDecision);
-
-    const wrongOriginDecision = await buildDecision({
-      origin: "https://other-community.fixture",
-    });
-    assert.throws(
-      () =>
-        buildWeb2PrivatePracticeReleaseBindings({
-          deployment: d,
-          dance: {
-            policy: dancePolicy,
-            source: danceSource,
-            rendererService: "dance-renderer",
-            publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
-            publicVideoPosting: wrongOriginDecision,
-          },
-        }),
-      /web2_dance_public_video_posting_scope_mismatch/,
-    );
-
     const bindingMap = new Map(
-      unpermittedRelease.applicationBindings
+      release.applicationBindings
         .filter((b) => b.text !== undefined)
         .map((b) => [b.name, b.text!]),
     );
-    const makeEnv = (postingJson?: string) =>
+    const makeEnv = (staleGrantJson?: string) =>
       ({
         DB: runtime.db,
         MEDIA: runtime.media,
@@ -1252,8 +1255,8 @@ test(
         DANCE_PRIVATE_V2_RENDERER: {
           fetch: async () => new Response("unused", { status: 500 }),
         },
-        ...(postingJson !== undefined
-          ? { DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON: postingJson }
+        ...(staleGrantJson !== undefined
+          ? { DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON: staleGrantJson }
           : {}),
       }) as unknown as CommunityEnv;
 
@@ -1276,10 +1279,10 @@ test(
       creatorHealth: async () => false,
       now: () => nowSec * 1000,
     };
-    const fetchCaps = async (postingJson?: string) => {
+    const fetchCaps = async (staleGrantJson?: string) => {
       const res = await communityFetch(
         new Request(`${c.app.origin}/api/capabilities`),
-        makeEnv(postingJson),
+        makeEnv(staleGrantJson),
         installedPorts,
       );
       assert.equal(res.status, 200, await res.clone().text());
@@ -1289,31 +1292,17 @@ test(
       };
     };
 
-    // 1. Negative control: absent DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON leaves publicVideo omitted.
-    const unpermittedCaps = await fetchCaps(undefined);
-    assert.equal(unpermittedCaps.publicVideo, undefined);
+    // Ordinary installed membership advertises public video with no grant.
+    const caps = await fetchCaps(undefined);
+    assert.equal(caps.publicVideo, true);
 
-    // 2. Valid controller-signed decision verifies on Anvil and advertises publicVideo: true.
-    const permittedCaps = await fetchCaps(postingBinding.text);
-    assert.equal(permittedCaps.publicVideo, true);
-
-    // 3. Wrong-signer decision fails closed on /api/capabilities.
-    const wrongSignerDecision = await buildDecision({ signer: foreignSigner });
-    const wrongSignerCaps = await fetchCaps(JSON.stringify(wrongSignerDecision));
-    assert.equal(wrongSignerCaps.publicVideo, undefined);
-
-    // 4. Expired decision fails closed on /api/capabilities.
-    const expiredDecision = await buildDecision({
-      validFrom: nowSec - 3600,
-      expiresAt: nowSec - 1,
-    });
-    const expiredCaps = await fetchCaps(JSON.stringify(expiredDecision));
-    assert.equal(expiredCaps.publicVideo, undefined);
-
-    // 5. Wrong-origin and malformed JSON bindings fail closed in resolveWeb2PrivateDanceV2Inputs.
-    const wrongOriginCaps = await fetchCaps(JSON.stringify(wrongOriginDecision));
-    assert.equal(wrongOriginCaps.publicVideo, undefined);
-    const malformedCaps = await fetchCaps("{not-json");
-    assert.equal(malformedCaps.publicVideo, undefined);
+    // A leftover grant binding from an older release neither enables nor
+    // restricts anything: the capability is identical for any value.
+    assert.equal((await fetchCaps("{not-json")).publicVideo, true);
+    assert.equal(
+      (await fetchCaps(JSON.stringify({ decision: {}, signature: "0x" })))
+        .publicVideo,
+      true,
+    );
   },
 );
