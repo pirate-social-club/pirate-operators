@@ -30,7 +30,7 @@ async function fixture() {
     accepted: true as const,
     version: "private-done-fixture/2",
     termsHash: template.termsHash,
-    publicityPolicyHash: f.pin.publicityPolicyHash,
+    publicityPolicyHash: f.publicityPolicyHash,
   };
   const commands = simulatedCommandStorage(),
     journal = commands.journal(),

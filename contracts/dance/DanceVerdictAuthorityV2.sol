@@ -5,12 +5,17 @@ import {ICommunityDirectoryV1 as Directory} from "../interfaces/community/ICommu
 import {ICommunityPostsV1 as Posts} from "../interfaces/community/ICommunityPostsV1.sol";
 import {DanceVerdictWireV2 as Wire} from "./DanceVerdictWireV2.sol";
 
-import {
-    ICommunityPublicationConsentV1 as ConsentRegistry
-} from "../interfaces/community/ICommunityPublicationConsentV1.sol";
+interface ILearningRecordsV5 {
+    function VERSION() external pure returns (uint8);
+    function communityId() external view returns (bytes32);
+    function directory() external view returns (address);
+    function directoryRuntimeHash() external view returns (bytes32);
+}
 
 /// @dev Resource epochs fence commands at their execution position. Only an
 /// exact caller-scoped replay bypasses current guards and returns its first receipt.
+/// Construction verifies static pins only so deployment can precede Directory
+/// revision 2; admission is enforced on every state-changing call and on sourceHash().
 abstract contract DanceVerdictAuthorityV2 {
     uint64 internal constant MAX_SAFE_MS = 9_007_199_254_740_991;
     uint8 public constant VERSION = 2;
@@ -19,12 +24,10 @@ abstract contract DanceVerdictAuthorityV2 {
         bytes32 communityId;
         address directory;
         bytes32 directoryRuntimeHash;
-        address consentRegistry;
-        bytes32 consentRegistryRuntimeHash;
+        address learningRecords;
+        bytes32 learningRecordsRuntimeHash;
         address posts;
         bytes32 postsRuntimeHash;
-        bytes32 learnerConsentPolicyHash;
-        bytes32 reviewerConsentPolicyHash;
     }
 
     struct OwnerContext {
@@ -88,21 +91,12 @@ abstract contract DanceVerdictAuthorityV2 {
     bytes32 public immutable communityId;
     Directory public immutable directory;
     bytes32 public immutable directoryRuntimeHash;
-    ConsentRegistry public immutable consentRegistry;
-    bytes32 public immutable consentRegistryRuntimeHash;
+    ILearningRecordsV5 public immutable learningRecords;
+    bytes32 public immutable learningRecordsRuntimeHash;
     Posts public immutable posts;
     bytes32 public immutable postsRuntimeHash;
-    bytes32 public immutable learnerConsentPolicyHash;
-    bytes32 public immutable reviewerConsentPolicyHash;
     bytes32 public constant EXECUTION_RULE = keccak256("directory-current-publisher/1");
     uint64 public immutable deploymentBlock;
-    bytes32 public immutable publicityPolicyHash;
-    bytes32 public immutable rulesSha256;
-    bytes32 public immutable termsSha256;
-    bytes32 public immutable rubricSha256;
-    bytes32 public immutable mediaPolicySha256;
-    bytes32 public immutable consentDisclosureSha256;
-    bytes32 public immutable privacySha256;
 
     OwnerContext public ownerContext;
     uint64 public rulesEpoch;
@@ -122,61 +116,66 @@ abstract contract DanceVerdictAuthorityV2 {
         uint64 committedAtSeconds
     );
 
-    constructor(Deployment memory p, Wire.Policy memory docs) {
+    constructor(Deployment memory p) {
         if (
-            (block.chainid != 6343 && block.chainid != 31337) || p.communityId == 0 || p.learnerConsentPolicyHash == 0
-                || p.reviewerConsentPolicyHash == 0 || block.number > type(uint64).max
+            (block.chainid != 6343 && block.chainid != 31337) || p.communityId == 0 || block.number > type(uint64).max
                 || !_hasCode(p.directory, p.directoryRuntimeHash)
-                || !_hasCode(p.consentRegistry, p.consentRegistryRuntimeHash) || !_hasCode(p.posts, p.postsRuntimeHash)
+                || !_hasCode(p.learningRecords, p.learningRecordsRuntimeHash) || !_hasCode(p.posts, p.postsRuntimeHash)
         ) revert InvalidSource();
+        ILearningRecordsV5 lr = ILearningRecordsV5(p.learningRecords);
         if (
-            docs.rulesSha256 == 0 || docs.termsSha256 == 0 || docs.rubricSha256 == 0 || docs.mediaPolicySha256 == 0
-                || docs.consentDisclosureSha256 == 0 || docs.privacySha256 == 0
-        ) revert InvalidRules();
+            lr.VERSION() != 5 || lr.communityId() != p.communityId || lr.directory() != p.directory
+                || lr.directoryRuntimeHash() != p.directoryRuntimeHash || Posts(p.posts).directory() != p.directory
+        ) revert InvalidSource();
         communityId = p.communityId;
         directory = Directory(p.directory);
         directoryRuntimeHash = p.directoryRuntimeHash;
-        consentRegistry = ConsentRegistry(p.consentRegistry);
-        consentRegistryRuntimeHash = p.consentRegistryRuntimeHash;
+        learningRecords = lr;
+        learningRecordsRuntimeHash = p.learningRecordsRuntimeHash;
         posts = Posts(p.posts);
         postsRuntimeHash = p.postsRuntimeHash;
-        learnerConsentPolicyHash = p.learnerConsentPolicyHash;
-        reviewerConsentPolicyHash = p.reviewerConsentPolicyHash;
         deploymentBlock = uint64(block.number);
-        publicityPolicyHash = Wire.policyHash(docs);
-        rulesSha256 = docs.rulesSha256;
-        termsSha256 = docs.termsSha256;
-        rubricSha256 = docs.rubricSha256;
-        mediaPolicySha256 = docs.mediaPolicySha256;
-        consentDisclosureSha256 = docs.consentDisclosureSha256;
-        privacySha256 = docs.privacySha256;
-        _admittedCommunity();
     }
 
-    function _hasCode(address target, bytes32 expected) private view returns (bool) {
-        return target.code.length > 0 && target.codehash == expected;
+    function _hasCode(address target, bytes32 expected) internal view returns (bool) {
+        return target.code.length > 0 && expected != 0 && target.codehash == expected;
     }
 
     function _domain() internal view returns (Wire.Domain memory) {
         return Wire.Domain(block.chainid, address(this), communityId);
     }
 
+    function isAdmitted() public view virtual returns (bool) {
+        if (
+            !_hasCode(address(directory), directoryRuntimeHash)
+                || !_hasCode(address(learningRecords), learningRecordsRuntimeHash)
+                || !_hasCode(address(posts), postsRuntimeHash)
+        ) return false;
+        try directory.getCommunity(communityId) returns (Directory.Community memory c) {
+            if (
+                c.configurationRevision == 0 || c.configuration.controller == address(0)
+                    || c.configuration.publisher == address(0)
+                    || c.configuration.learningRecords != address(learningRecords)
+            ) return false;
+        } catch {
+            return false;
+        }
+        return learningRecords.VERSION() == 5 && learningRecords.communityId() == communityId
+            && learningRecords.directory() == address(directory)
+            && learningRecords.directoryRuntimeHash() == directoryRuntimeHash
+            && posts.directory() == address(directory);
+    }
+
     function sourceHash() public view returns (bytes32) {
+        _admittedCommunity();
         Wire.SourcePin memory p;
         p.directory = address(directory);
         p.directoryRuntimeHash = directoryRuntimeHash;
-        p.consentRegistry = address(consentRegistry);
-        p.consentRegistryRuntimeHash = consentRegistryRuntimeHash;
+        p.learningRecords = address(learningRecords);
+        p.learningRecordsRuntimeHash = learningRecordsRuntimeHash;
         p.posts = address(posts);
         p.postsRuntimeHash = postsRuntimeHash;
         p.executionRule = EXECUTION_RULE;
-        p.learnerConsentPolicyHash = learnerConsentPolicyHash;
-        p.reviewerConsentPolicyHash = reviewerConsentPolicyHash;
-        p.publicityPolicyHash = publicityPolicyHash;
-        p.rulesSha256 = rulesSha256;
-        p.termsSha256 = termsSha256;
-        p.rubricSha256 = rubricSha256;
-        p.mediaPolicySha256 = mediaPolicySha256;
         p.deploymentBlock = deploymentBlock;
         p.runtimeCodeHash = address(this).codehash;
         return Wire.sourceHash(_domain(), p);
@@ -189,17 +188,23 @@ abstract contract DanceVerdictAuthorityV2 {
 
     function _directoryCommunity() internal view returns (Directory.Community memory c) {
         if (!_hasCode(address(directory), directoryRuntimeHash)) revert InvalidSource();
-        c = directory.getCommunity(communityId);
+        try directory.getCommunity(communityId) returns (Directory.Community memory found) {
+            c = found;
+        } catch {
+            revert InvalidSource();
+        }
         if (c.configurationRevision == 0 || c.configuration.controller == address(0)) revert InvalidSource();
     }
 
-    function _admittedCommunity() private view returns (Directory.Community memory c) {
+    function _admittedCommunity() internal view virtual returns (Directory.Community memory c) {
         c = _directoryCommunity();
         if (
-            c.configuration.publisher == address(0) || c.configuration.learningRecords != address(consentRegistry)
-                || !_hasCode(address(consentRegistry), consentRegistryRuntimeHash)
-                || !_hasCode(address(posts), postsRuntimeHash) || consentRegistry.consentVersion() != 1
-                || consentRegistry.communityId() != communityId || posts.directory() != address(directory)
+            c.configuration.publisher == address(0) || c.configuration.learningRecords != address(learningRecords)
+                || !_hasCode(address(learningRecords), learningRecordsRuntimeHash)
+                || !_hasCode(address(posts), postsRuntimeHash) || learningRecords.VERSION() != 5
+                || learningRecords.communityId() != communityId || learningRecords.directory() != address(directory)
+                || learningRecords.directoryRuntimeHash() != directoryRuntimeHash
+                || posts.directory() != address(directory)
         ) revert InvalidSource();
     }
 
@@ -255,8 +260,7 @@ abstract contract DanceVerdictAuthorityV2 {
             p.expectedOwnerEpoch != ownerContext.epoch || p.expectedConfigurationRevision != c.configurationRevision
                 || p.expectedController != c.configuration.controller
                 || p.expectedPublisher != c.configuration.publisher
-                || p.expectedConsentRegistry != address(consentRegistry) || p.policyHash != publicityPolicyHash
-                || p.ownerWallet == address(0)
+                || p.expectedLearningRecords != address(learningRecords) || p.ownerWallet == address(0)
         ) revert StaleContext();
         if (
             p.validFromSeconds == 0 || p.validFromSeconds >= p.expiresAtSeconds || p.expiresAtSeconds <= _seconds()
@@ -400,7 +404,7 @@ abstract contract DanceVerdictAuthorityV2 {
     {
         Receipt memory prior = _existing(id, hash, Wire.Operation.InvalidateRules, abi.encode(p));
         if (prior.operation != Wire.Operation.Unknown) return prior;
-        Directory.Community memory c = _directoryCommunity();
+        Directory.Community memory c = _admittedCommunity();
         if (p.expectedConfigurationRevision != c.configurationRevision) revert StaleContext();
         if (msg.sender == c.configuration.controller) {
             if (p.expectedOwnerEpoch != 0 && p.expectedOwnerEpoch != ownerContext.epoch) revert StaleContext();
@@ -410,6 +414,6 @@ abstract contract DanceVerdictAuthorityV2 {
         }
         if (p.expectedRulesEpoch != 0 || rulesEpoch != 0) revert InvalidRules();
         rulesEpoch = 1;
-        return _remember(id, hash, Wire.Operation.InvalidateRules, publicityPolicyHash, 1);
+        return _remember(id, hash, Wire.Operation.InvalidateRules, communityId, 1);
     }
 }

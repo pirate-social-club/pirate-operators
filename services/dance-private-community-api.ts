@@ -13,7 +13,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { parseCaptureRequestV2 } from "../packages/dance/capture-v2.ts";
-import { decodeDanceDecision } from "../packages/dance/commands.ts";
+import { decodePrivateDanceDecision } from "../packages/dance/commands.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { danceId } from "../packages/dance/validation.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -276,7 +276,7 @@ export async function dancePrivateCommunityApi(
     }
     insist(request.method === "POST", "method_not_allowed", 405);
     insist(options.verdictPublisher, "dance_v2_verdict_unavailable", 503);
-    const decoded = decodeDanceDecision(await jsonBody(request));
+    const decoded = decodePrivateDanceDecision(await jsonBody(request));
     return reply(
       await reviewService().decide(
         decoded.commandId,
