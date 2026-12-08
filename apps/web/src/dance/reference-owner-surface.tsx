@@ -186,7 +186,9 @@ export function DanceOwnerReviewSurface<T extends OwnerQueueItem = AnyDanceRevie
                     By choosing Pass, you confirm you inspected this recording and
                     accept the performance of the selected dance.
                   </p>
-                  <p>{props.reviewDisclosure}</p>
+                  <Show when={props.reviewDisclosure}>
+                    <p>{props.reviewDisclosure}</p>
+                  </Show>
                   <div class="flex flex-wrap gap-3">
                     <Button
                       disabled={props.loading}

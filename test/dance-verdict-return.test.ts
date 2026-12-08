@@ -688,11 +688,6 @@ async function setupFixture(
     communityId,
     directory: activeConfig.directory as Address,
     posts: activeConfig.postsContract as Address,
-    rulesSha256: hashText(policy.rulesDocument),
-    termsSha256: policy.consent.termsHash as Hex,
-    rubricSha256: hashText(policy.rubricText),
-    mediaPolicySha256: hashText(policy.mediaPolicyDocument),
-    publicityPolicyHash: policy.consent.publicityPolicyHash as Hex,
     deploymentBlock: 10n,
   });
 
@@ -1253,7 +1248,7 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
   });
   f.advanceMs(20 * 3_600_000);
 
-  // Operator queue & detail are strictly blind; private playback succeeds for public-off.
+  // Operator queue & detail are strictly blind and omit in-flow reviewDisclosure; private playback succeeds for public-off.
   const queueRes = await f.apiCall("/api/dance/queue", { user: f.operator });
   assert.equal(queueRes.status, 200);
   const queueRaw = await queueRes.text();
@@ -1262,11 +1257,10 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     queueRaw,
     [f.dancerA.wallet, f.dancerB.wallet, f.dancerC.wallet, f.dancerD.wallet],
     [f.dancerA.accountId, f.dancerB.accountId, f.dancerC.accountId, f.dancerD.accountId],
-    f.expectedDisclosure,
   );
   const queue = JSON.parse(queueRaw) as DanceOperatorQueue;
   assert.equal(queue.items.length, 4);
-  assert.deepEqual(queue.reviewDisclosure, f.expectedDisclosure);
+  assert.equal(queue.reviewDisclosure, undefined);
   const queueItemA = queue.items.find((x) => x.reviewId === takeA.capture.captureId);
   assert.ok(queueItemA);
   assert.equal(queueItemA.reviewDeadlineMs, takeA.sealedAtMs + REVIEW_WINDOW_MS);
@@ -1281,11 +1275,10 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     detailRaw,
     [f.dancerA.wallet],
     [f.dancerA.accountId],
-    f.expectedDisclosure,
   );
   const detail = JSON.parse(detailRaw) as DanceOperatorReview;
   assert.equal(detail.revision, 1);
-  assert.deepEqual(detail.reviewDisclosure, f.expectedDisclosure);
+  assert.equal(detail.reviewDisclosure, undefined);
 
   const playRes = await f.apiCall(`/api/media/${takeA.mediaId}/playback`, {
     user: f.operator,
@@ -1317,7 +1310,7 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
   assert.equal(passAReceipt.reviewId, takeA.capture.captureId);
   assert.equal(passAReceipt.revision, 2);
 
-  // Audit evidence binds the operator's versioned disclosure distinct from learner capture consent.
+  // Audit evidence records the operator verdict under community Terms with no in-flow reviewerDisclosure.
   const intentRowA = await f.db
     .prepare("SELECT preimage_json FROM dance_decision_intents WHERE review_id=?")
     .bind(takeA.capture.captureId)
@@ -1329,16 +1322,8 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     reviewerDisclosure?: { version: string; termsHash: string; publicityPolicyHash: string; acceptedAtMs: number };
   };
   assert.equal(intentPreimageA.reviewer.consentVersion, f.reviewerConsentVersion);
-  assert.notEqual(
-    intentPreimageA.reviewer.consentVersion,
-    intentPreimageA.capture.consent.version,
-  );
   assert.equal(intentPreimageA.reviewer.consentAccepted, true);
-  assert.equal(intentPreimageA.reviewerDisclosure?.version, f.reviewerConsentVersion);
-  assert.equal(
-    intentPreimageA.reviewerDisclosure?.publicityPolicyHash,
-    intentPreimageA.reviewer.publicityPolicyHash,
-  );
+  assert.equal(intentPreimageA.reviewerDisclosure, undefined);
 
   // Exact retry recovers identical receipt without duplicating verdict or feed entry.
   const retryARes = await f.apiCall(`/api/dance/reviews/${takeA.capture.captureId}/verdict`, {
@@ -1908,43 +1893,14 @@ test("operator disclosure consentVersion binding: missing, stale, and review_pen
   const f = await setupFixture(t, { withPublisher: true, withOffer: true });
   const take = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: false });
 
-  // 1. Missing consentVersion rejected at HTTP command boundary (400), zero intent/outbox/receipt.
-  const missingRes = await f.apiCall(`/api/dance/reviews/${take.capture.captureId}/verdict`, {
+  // 1. Unexpected body fields still reject at the HTTP command boundary (400), zero intent/outbox/receipt.
+  const extraFieldRes = await f.apiCall(`/api/dance/reviews/${take.capture.captureId}/verdict`, {
     method: "POST",
     user: f.operator,
     contentType: "application/json",
-    body: JSON.stringify({ commandId: "cmd-missing-consent", revision: 1, verdict: "pass" }),
+    body: JSON.stringify({ commandId: "cmd-extra-field", revision: 1, verdict: "pass", extra: true }),
   });
-  assert.equal(missingRes.status, 400);
-
-  // 2. Stale / wrong consentVersion rejected with 403 dance_reviewer_consent_required, zero intent.
-  const staleRes = await f.apiCall(`/api/dance/reviews/${take.capture.captureId}/verdict`, {
-    method: "POST",
-    user: f.operator,
-    contentType: "application/json",
-    body: JSON.stringify({
-      commandId: "cmd-stale-consent",
-      revision: 1,
-      verdict: "pass",
-      consentVersion: "stale-operator-disclosure-v1",
-    }),
-  });
-  assert.equal(staleRes.status, 403);
-  assert.equal(((await staleRes.json()) as { error: string }).error, "dance_reviewer_consent_required");
-
-  // 3. Learner consent version is NOT accepted as operator disclosure version.
-  const learnerVersionRes = await f.apiCall(`/api/dance/reviews/${take.capture.captureId}/verdict`, {
-    method: "POST",
-    user: f.operator,
-    contentType: "application/json",
-    body: JSON.stringify({
-      commandId: "cmd-learner-consent-version",
-      revision: 1,
-      verdict: "pass",
-      consentVersion: take.capture.consent!.version,
-    }),
-  });
-  assert.equal(learnerVersionRes.status, 403);
+  assert.equal(extraFieldRes.status, 400);
 
   const intentCount = await f.db
     .prepare("SELECT count(*) AS n FROM dance_decision_intents WHERE review_id=?")
@@ -1955,51 +1911,41 @@ test("operator disclosure consentVersion binding: missing, stale, and review_pen
     .bind(take.capture.captureId)
     .first<{ n: number }>();
   const receiptCount = await f.db
-    .prepare("SELECT count(*) AS n FROM dance_receipts WHERE command_id IN ('cmd-missing-consent','cmd-stale-consent','cmd-learner-consent-version')")
+    .prepare("SELECT count(*) AS n FROM dance_receipts WHERE command_id='cmd-extra-field'")
     .first<{ n: number }>();
-  assert.equal(intentCount?.n, 0, "rejected disclosure must produce zero decision intents");
-  assert.equal(outboxCount?.n, 0, "rejected disclosure must produce zero outbox rows");
-  assert.equal(receiptCount?.n, 0, "rejected disclosure must produce zero receipts");
+  assert.equal(intentCount?.n, 0, "rejected command must produce zero decision intents");
+  assert.equal(outboxCount?.n, 0, "rejected command must produce zero outbox rows");
+  assert.equal(receiptCount?.n, 0, "rejected command must produce zero receipts");
 
-  // 4. review_pending operator disclosure blocks verdicts and omits reviewDisclosure on queue/detail.
-  const pending = await setupFixture(t, {
+  // 2. Omitting consentVersion succeeds without any in-flow reviewer disclosure.
+  const noDisclosure = await setupFixture(t, {
     withPublisher: true,
     withOffer: false,
-    reviewerConsentAdmission: "review_pending",
+    reviewerConsentAdmission: "none",
   });
-  const pendingTake = await pending.recordAndSubmit(pending.dancerA, {
+  const noDisclosureTake = await noDisclosure.recordAndSubmit(noDisclosure.dancerA, {
     showPubliclyIfPassed: false,
   });
-  const pendingQueue = (await (
-    await pending.apiCall("/api/dance/queue", { user: pending.operator })
+  const noDisclosureQueue = (await (
+    await noDisclosure.apiCall("/api/dance/queue", { user: noDisclosure.operator })
   ).json()) as DanceOperatorQueue;
-  assert.equal(pendingQueue.reviewDisclosure, undefined);
-  assert.equal(pendingQueue.items[0]?.reviewDisclosure, undefined);
+  assert.equal(noDisclosureQueue.reviewDisclosure, undefined);
+  assert.equal(noDisclosureQueue.items[0]?.reviewDisclosure, undefined);
 
-  const pendingVerdictRes = await pending.apiCall(
-    `/api/dance/reviews/${pendingTake.capture.captureId}/verdict`,
+  const verdictNoConsentRes = await noDisclosure.apiCall(
+    `/api/dance/reviews/${noDisclosureTake.capture.captureId}/verdict`,
     {
       method: "POST",
-      user: pending.operator,
+      user: noDisclosure.operator,
       contentType: "application/json",
       body: JSON.stringify({
-        commandId: "cmd-pending-disclosure",
+        commandId: "cmd-no-inflow-disclosure",
         revision: 1,
         verdict: "pass",
-        consentVersion: pending.reviewerConsentVersion,
       }),
     },
   );
-  assert.equal(pendingVerdictRes.status, 403);
-  assert.equal(
-    ((await pendingVerdictRes.json()) as { error: string }).error,
-    "dance_reviewer_consent_required",
-  );
-  const pendingIntents = await pending.db
-    .prepare("SELECT count(*) AS n FROM dance_decision_intents WHERE review_id=?")
-    .bind(pendingTake.capture.captureId)
-    .first<{ n: number }>();
-  assert.equal(pendingIntents?.n, 0, "review_pending disclosure must produce zero intents");
+  assert.equal(verdictNoConsentRes.status, 200);
 });
 
 test("reconcileVideoRelease resilience: transient errors stay resumable, crash/interruption cleans staged R2 objects, changed eligibility or source hold during copy blocks commit, and concurrent replay produces one public Post", async (t) => {

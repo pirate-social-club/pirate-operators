@@ -43,14 +43,10 @@ import { danceShapes } from "../packages/dance-chain/v2/wire-shapes.ts";
 import {
   danceAccountCommitment,
   danceCaptureHash,
-  danceConsentHash,
   danceMediaBinding,
   danceMediaId,
-  danceOfferId,
   danceRecordingBinding,
   danceRecordingReplay,
-  danceReviewerConsent,
-  danceSingletonId,
   danceSourceHash,
   danceSubmissionHash,
   danceSubmissionId,
@@ -81,14 +77,6 @@ const verdictDataParams = verdictEvent.inputs.filter(
   (item) => !item.indexed,
 ) as readonly AbiParameter[];
 
-function localGrantId(kind: "learner" | "reviewer", seed: string): Hex {
-  return hashJson({
-    schema: "pirate.dance-local-simulated-grant/1",
-    kind,
-    seed,
-  });
-}
-
 /** Deterministic mapping from a D1-retained PrivateCaptureV2 to the canonical
  * V2 wire capture tuple. Deliberately omits showPubliclyIfPassed so private-
  * video and public-video passes are identical to rewardDanceV2Reader. */
@@ -97,10 +85,7 @@ export function wireCaptureFromPrivateV2(input: {
   capture: PrivateCaptureV2;
   songPostId: Hex;
 }): WireDanceCapture {
-  return baseWireCaptureFromPrivateV2({
-    ...input,
-    publicationGrantId: localGrantId("learner", input.capture.captureId),
-  });
+  return baseWireCaptureFromPrivateV2(input);
 }
 
 /** Real D1 retained-capture proof adapter for services/reward-dance-v2-reader.ts.
@@ -163,12 +148,7 @@ export function createLocalDancePublicationSourceV2(input: {
   communityId: Hex;
   directory: Address;
   posts: Address;
-  rulesSha256: Hex;
-  termsSha256: Hex;
-  rubricSha256: Hex;
-  mediaPolicySha256: Hex;
-  publicityPolicyHash: Hex;
-  reviewerConsentPolicyHash?: Hex;
+  learningRecords?: Address;
   deploymentBlock?: bigint;
 }): {
   source: DancePublicationSourceV2;
@@ -179,8 +159,9 @@ export function createLocalDancePublicationSourceV2(input: {
   const codeHash = keccak256(runtimeCode);
   const verifier =
     "0x000000000000000000000000000000000000d202" as Address;
-  const consentRegistry =
-    "0x000000000000000000000000000000000000c202" as Address;
+  const learningRecords =
+    input.learningRecords ??
+    ("0x000000000000000000000000000000000000c202" as Address);
   const capturePolicy =
     "0x000000000000000000000000000000000000a202" as Address;
   const deploymentBlock = input.deploymentBlock ?? 10n;
@@ -192,19 +173,11 @@ export function createLocalDancePublicationSourceV2(input: {
   const pin = {
     directory: input.directory,
     directoryRuntimeHash: codeHash,
-    consentRegistry,
-    consentRegistryRuntimeHash: codeHash,
+    learningRecords,
+    learningRecordsRuntimeHash: codeHash,
     posts: input.posts,
     postsRuntimeHash: codeHash,
     executionRule: keccak256(stringToHex("directory-current-publisher/1")),
-    learnerConsentPolicyHash: input.publicityPolicyHash,
-    reviewerConsentPolicyHash:
-      input.reviewerConsentPolicyHash ?? input.publicityPolicyHash,
-    publicityPolicyHash: input.publicityPolicyHash,
-    rulesSha256: input.rulesSha256,
-    termsSha256: input.termsSha256,
-    rubricSha256: input.rubricSha256,
-    mediaPolicySha256: input.mediaPolicySha256,
     deploymentBlock,
     runtimeCodeHash: codeHash,
   };
@@ -224,7 +197,7 @@ export function createLocalDancePublicationSourceV2(input: {
     fromBlock: deploymentBlock.toString(),
     communityId: domain.communityId,
     publisher: input.directory,
-    policyHash: input.publicityPolicyHash,
+    policyHash: sourceHash,
     sourceHash,
   };
   return { source, sourcePin, runtimeCode };
@@ -325,7 +298,7 @@ export function createLocalSimulatedVerdictPublisher(input: {
     [
       domain.verifier,
       source.pin.directory,
-      source.pin.consentRegistry,
+      source.pin.learningRecords,
       source.pin.posts,
       source.capturePolicy,
     ].map((addr) => [addr.toLowerCase(), runtimeCode]),
@@ -418,6 +391,12 @@ export function createLocalSimulatedVerdictPublisher(input: {
               functionName: "VERSION",
               result: 2,
             });
+          if (decoded.functionName === "isAdmitted")
+            return encodeFunctionResult({
+              abi: danceVerdictsAbi,
+              functionName: "isAdmitted",
+              result: true,
+            });
           if (decoded.functionName === "sourceHash")
             return encodeFunctionResult({
               abi: danceVerdictsAbi,
@@ -493,7 +472,6 @@ export function createLocalSimulatedVerdictPublisher(input: {
         BigInt(review.receipt.mediaRevision),
         recordingSha,
       );
-      const consent = review.capture.consent!;
       const wireSubmission: WireDanceSubmission = {
         submissionId: danceSubmissionId(
           domain,
@@ -501,13 +479,6 @@ export function createLocalSimulatedVerdictPublisher(input: {
           wireCapture.captureId,
         ),
         captureHash,
-        consentHash: danceConsentHash(domain, {
-          accepted: true,
-          acceptedAtMs: BigInt(consent.acceptedAtMs),
-          captureHash,
-          termsSha256: consent.termsHash as Hex,
-          publicityPolicyHash: consent.publicityPolicyHash as Hex,
-        }),
         mediaBindingHash,
         mediaIdCommitment: mediaIdCommit,
         mediaGeneration: BigInt(review.receipt.mediaRevision),
@@ -538,33 +509,11 @@ export function createLocalSimulatedVerdictPublisher(input: {
         completedMs >= wireCapture.offer.opensAtMs &&
         completedMs < wireCapture.offer.cutoffAtMs;
       const reviewer = intent.preimage.reviewer;
-      insist(
-        reviewer.consentAccepted === true &&
-          typeof reviewer.consentVersion === "string" &&
-          /^[a-zA-Z0-9_:-]{1,128}$/.test(reviewer.consentVersion) &&
-          same(reviewer.publicityPolicyHash, source.pin.reviewerConsentPolicyHash) &&
-          (!intent.preimage.reviewerDisclosure ||
-            (intent.preimage.reviewerDisclosure.version ===
-              reviewer.consentVersion &&
-              same(
-                intent.preimage.reviewerDisclosure.publicityPolicyHash,
-                source.pin.reviewerConsentPolicyHash,
-              ))),
-        "dance_reviewer_consent_invalid",
-        409,
-      );
       const reviewerWallet = reviewer.wallet.toLowerCase() as Address;
       const reviewerAccountCommitment = danceAccountCommitment(
         domain,
         reviewer.accountId,
         reviewerWallet,
-      );
-      const reviewerConsentHash = danceReviewerConsent(
-        domain,
-        reviewerAccountCommitment,
-        reviewerWallet,
-        source.pin.reviewerConsentPolicyHash,
-        BigInt(intent.preimage.intentAcceptedAtMs),
       );
       const commandIdHash = hashJson({
         schema: "pirate.dance-v2-command-id/1",
@@ -575,8 +524,6 @@ export function createLocalSimulatedVerdictPublisher(input: {
         commandId: intent.commandId,
         submissionHash,
         verdict,
-        reviewerConsentVersion: reviewer.consentVersion,
-        reviewerConsentHash,
       });
       const wireVerdict = {
         commandHash,
@@ -609,8 +556,6 @@ export function createLocalSimulatedVerdictPublisher(input: {
         wireCapture.accountCommitment,
         source.sourceHash,
         wireVerdict,
-        wireCapture.publicationGrantId,
-        localGrantId("reviewer", intent.commandId),
         BigInt(review.capture.expected.configurationRevision),
       ]);
       const log: SimLog = {

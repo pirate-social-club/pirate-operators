@@ -28,7 +28,7 @@ function fixture() {
         accepted: true as const,
         version: "private-fixture/2",
         termsHash: c.termsHash,
-        publicityPolicyHash: f.pin.publicityPolicyHash,
+        publicityPolicyHash: f.publicityPolicyHash,
         receiptId: "original-capture-command",
         accountId: c.learner.accountId,
         captureId: c.captureId,

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.30;
 
-/// @notice V2 static preimages; adapted from retained V1, with separate publication grants.
+/// @notice V2 static preimages; publishes categorical Dance verdicts under the
+/// community publisher key with no per-member grants and no document hashes.
 /// `referenceSelection` represents the wire field `reference`; the name is not encoded.
 library DanceVerdictWireV2 {
     bytes32 internal constant ACCOUNT = keccak256("pirate.dance-account/2");
@@ -9,7 +10,6 @@ library DanceVerdictWireV2 {
     bytes32 internal constant CAPTURE = keccak256("pirate.dance-capture/2");
     bytes32 internal constant SUBMISSION_ID = keccak256("pirate.dance-submission-id/2");
     bytes32 internal constant SUBMISSION = keccak256("pirate.dance-submission/2");
-    bytes32 internal constant CONSENT = keccak256("pirate.dance-consent/2");
     bytes32 internal constant SOURCE = keccak256("pirate.dance-verdict-source/2");
     bytes32 internal constant COMMAND = keccak256("pirate.dance-command/2");
     bytes32 internal constant RECORDING_REPLAY = keccak256("pirate.dance-recording-replay/2");
@@ -17,8 +17,6 @@ library DanceVerdictWireV2 {
     bytes32 internal constant MEDIA_BINDING = keccak256("pirate.dance-media-binding/2");
     bytes32 internal constant RECORDING_BINDING = keccak256("pirate.dance-recording-binding/2");
     bytes32 internal constant OFFER_ID = keccak256("pirate.dance-offer-id/2");
-    bytes32 internal constant POLICY = keccak256("pirate.dance-policy/2");
-    bytes32 internal constant REVIEWER_CONSENT = keccak256("pirate.dance-reviewer-consent/2");
 
     enum Operation {
         Unknown,
@@ -71,29 +69,15 @@ library DanceVerdictWireV2 {
         uint64 identityEpoch;
         bytes32 groupId;
         uint64 groupEpoch;
-        bytes32 publicationGrantId;
         uint64 reservedAtMs;
         Song song;
-        bytes32 rulesSha256;
-        bytes32 termsSha256;
-        bytes32 rubricSha256;
-        bytes32 mediaPolicySha256;
         Reference referenceSelection;
         Offer offer;
-    }
-
-    struct Consent {
-        bool accepted;
-        uint64 acceptedAtMs;
-        bytes32 captureHash;
-        bytes32 termsSha256;
-        bytes32 publicityPolicyHash;
     }
 
     struct Submission {
         bytes32 submissionId;
         bytes32 captureHash;
-        bytes32 consentHash;
         bytes32 mediaBindingHash;
         bytes32 mediaIdCommitment;
         uint64 mediaGeneration;
@@ -109,7 +93,6 @@ library DanceVerdictWireV2 {
         uint8 verdict;
         bytes32 reviewerAccountCommitment;
         address reviewerWallet;
-        bytes32 reviewerPublicationGrantId;
         uint64 reviewerIdentityEpoch;
         bytes32 reviewerGroupId;
         uint64 reviewerGroupEpoch;
@@ -119,7 +102,6 @@ library DanceVerdictWireV2 {
         uint64 intentAcceptedAtMs;
         uint64 expectedConfigurationRevision;
         uint64 expectedRulesEpoch;
-        bytes32 reviewerConsentHash;
     }
 
     struct ConfigureOwner {
@@ -127,11 +109,10 @@ library DanceVerdictWireV2 {
         uint64 expectedConfigurationRevision;
         address expectedController;
         address expectedPublisher;
-        address expectedConsentRegistry;
+        address expectedLearningRecords;
         address ownerWallet;
         uint64 validFromSeconds;
         uint64 expiresAtSeconds;
-        bytes32 policyHash;
     }
 
     struct GrantReviewer {
@@ -190,7 +171,6 @@ library DanceVerdictWireV2 {
         uint64 expectedRulesEpoch;
         uint64 expectedMediaEpoch;
         Capture capture;
-        Consent consent;
         Submission submission;
         bytes32 recordingSha256;
     }
@@ -218,30 +198,14 @@ library DanceVerdictWireV2 {
         bytes32 communityId;
     }
 
-    struct Policy {
-        bytes32 rulesSha256;
-        bytes32 termsSha256;
-        bytes32 rubricSha256;
-        bytes32 mediaPolicySha256;
-        bytes32 consentDisclosureSha256;
-        bytes32 privacySha256;
-    }
-
     struct SourcePin {
         address directory;
         bytes32 directoryRuntimeHash;
-        address consentRegistry;
-        bytes32 consentRegistryRuntimeHash;
+        address learningRecords;
+        bytes32 learningRecordsRuntimeHash;
         address posts;
         bytes32 postsRuntimeHash;
         bytes32 executionRule;
-        bytes32 learnerConsentPolicyHash;
-        bytes32 reviewerConsentPolicyHash;
-        bytes32 publicityPolicyHash;
-        bytes32 rulesSha256;
-        bytes32 termsSha256;
-        bytes32 rubricSha256;
-        bytes32 mediaPolicySha256;
         uint64 deploymentBlock;
         bytes32 runtimeCodeHash;
     }
@@ -250,16 +214,8 @@ library DanceVerdictWireV2 {
         return keccak256(bytes.concat(abi.encode(CAPTURE, d.chainId, d.verifier, d.communityId), payload));
     }
 
-    function consentHashAbi(Domain memory d, bytes memory payload) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(abi.encode(CONSENT, d.chainId, d.verifier, d.communityId), payload));
-    }
-
     function submissionHashAbi(Domain memory d, bytes memory payload) internal pure returns (bytes32) {
         return keccak256(bytes.concat(abi.encode(SUBMISSION, d.chainId, d.verifier, d.communityId), payload));
-    }
-
-    function policyHash(Policy memory p) internal pure returns (bytes32) {
-        return keccak256(abi.encode(POLICY, p));
     }
 
     function sourceHash(Domain memory d, SourcePin memory p) internal pure returns (bytes32) {
@@ -268,10 +224,6 @@ library DanceVerdictWireV2 {
 
     function captureHash(Domain memory d, Capture memory p) internal pure returns (bytes32) {
         return keccak256(abi.encode(CAPTURE, d.chainId, d.verifier, d.communityId, p));
-    }
-
-    function consentHash(Domain memory d, Consent memory p) internal pure returns (bytes32) {
-        return keccak256(abi.encode(CONSENT, d.chainId, d.verifier, d.communityId, p));
     }
 
     function submissionHash(Domain memory d, Submission memory p) internal pure returns (bytes32) {
@@ -311,25 +263,6 @@ library DanceVerdictWireV2 {
     {
         return keccak256(
             abi.encode(RECORDING_BINDING, d.chainId, d.verifier, d.communityId, recordingSha256, mediaBinding)
-        );
-    }
-
-    function reviewerConsentHash(Domain memory d, Decision memory p, bytes32 publicityPolicyHash)
-        internal
-        pure
-        returns (bytes32)
-    {
-        return keccak256(
-            abi.encode(
-                REVIEWER_CONSENT,
-                d.chainId,
-                d.verifier,
-                d.communityId,
-                p.reviewerAccountCommitment,
-                p.reviewerWallet,
-                publicityPolicyHash,
-                p.intentAcceptedAtMs
-            )
         );
     }
 

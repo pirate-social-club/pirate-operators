@@ -28,7 +28,7 @@ retaining historical source do not change that boundary.
 | CommunityListingAuthorityV1  | pirate-operators | Retained V1 listing authority; not the V3 role configuration.                                                                                             |
 | OperatorPayments             | pirate-operators | Community deposits and signed payments for operator work.                                                                                                 |
 | LearningResultsV4            | pirate-operators | Retained origin-bound result/consent implementation; not selected for the new first-song profile.                                                         |
-| LearningResultsV5            | pirate-operators | Separate publication-consent result foundation; merged source, inactive pending application and policy gates.                                             |
+| LearningResultsV5            | pirate-operators | Per-community publisher-committed learning results (Study and Karaoke) without per-member grants or on-chain document hashes; admitted at configuration revision 2+. |
 
 SharedNameRegistryV3 is feature-branch source, not an accepted deployed source.
 At exact source56d63ad, release solc and separate Solar tests, generated ABI byte
@@ -53,15 +53,13 @@ reviewed cutover; this inventory does not switch them.
 | -------------------- | --------------------- | ------------------------------------------------------------------------------------ |
 | DanceVerdictsV1      | Retained Dance source | Categorical Dance verdict lifecycle for one community.                               |
 | DanceCapturePolicyV1 | Retained Dance source | Stateless capture-policy validation pinned by the verdict contract.                  |
-| DanceVerdictsV2      | Inactive foundation   | Separate-consent categorical verdict lifecycle; application and policy gates remain. |
-| DanceCapturePolicyV2 | Inactive foundation   | V2 capture-policy validation pinned by the verdict contract.                         |
+| DanceVerdictsV2      | Web2 Dance source     | Categorical Dance verdict lifecycle published by the community publisher without per-member grants or on-chain document hashes; admitted at configuration revision 2+. |
+| DanceCapturePolicyV2 | Web2 Dance source     | Stateless V2 capture-policy validation pinned by `DanceVerdictsV2`.                                                                                                    |
 | RewardPool           | Separate experiment   | One drawing with signed registration, payout and recovery.                           |
 
 The [retained Dance source contract](dance-verdicts-v1.md) describes the V1 pair.
-The [separate publication-consent specification](publication-consent-v1.md)
-defines the inactive V5/V2 foundation. Neither source presence nor successful CI
-establishes deployed Dance acceptance. RewardPool is not a required naming or
-learning deployment.
+Neither source presence nor successful CI establishes deployed Dance acceptance.
+RewardPool is not a required naming or learning deployment.
 
 ## Historical implementations
 
@@ -93,11 +91,11 @@ contract name into these older scripts.
 
 This inventory lists 18 concrete application definitions. The earlier count of
 15 predates LearningResultsV5, DanceVerdictsV2 and DanceCapturePolicyV2; the earlier
-count of 13 omitted the V1 Dance pair. PublicationConsentV1 and
-DanceVerdictAuthorityV2 are abstract bases, DanceVerdictWireV2 is a library, and
-the consent/capture interfaces add no concrete contract to this count. The two
-testnet helpers and test mocks remain separate. These are listed source
-definitions, not deployed addresses or an activation count.
+count of 13 omitted the V1 Dance pair. DanceVerdictAuthorityV2 is an abstract
+base, DanceVerdictWireV2 is a library, and the capture interfaces add no concrete
+contract to this count (PublicationConsentV1 and ICommunityPublicationConsentV1
+were removed). The two testnet helpers and test mocks remain separate. These are
+listed source definitions, not deployed addresses or an activation count.
 
 ## Retirement boundary
 

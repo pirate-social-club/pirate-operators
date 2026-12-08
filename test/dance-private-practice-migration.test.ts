@@ -788,11 +788,6 @@ test(
         communityId: f.config.communityId as `0x${string}`,
         directory: f.config.directory as `0x${string}`,
         posts: f.config.postsContract as `0x${string}`,
-        rulesSha256: hashText(f.policy.rulesDocument) as `0x${string}`,
-        termsSha256: f.policy.consent.termsHash as `0x${string}`,
-        rubricSha256: hashText(f.policy.rubricText) as `0x${string}`,
-        mediaPolicySha256: hashText(f.policy.mediaPolicyDocument) as `0x${string}`,
-        publicityPolicyHash: f.policy.consent.publicityPolicyHash as `0x${string}`,
       });
       const simulatedPublisher = createLocalSimulatedVerdictPublisher({
         source: v2Source.source,

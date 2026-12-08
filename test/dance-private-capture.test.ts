@@ -30,7 +30,7 @@ const policy = {
   accepted: true,
   version: "private-media-fixture-v2",
   termsHash: template.termsHash,
-  publicityPolicyHash: shape.pin.publicityPolicyHash,
+  publicityPolicyHash: shape.publicityPolicyHash,
 };
 // Public offline test keys. Never fund these fixture identities.
 const signer = privateKeyToAccount(`0x${"33".repeat(32)}`);
@@ -373,10 +373,10 @@ test("publication-bound requests fail explicitly without a private downgrade or 
         publicationCommandId: word(99),
       },
     });
-    assert.equal(response.status, 503);
+    assert.equal(response.status, 400);
     assert.match(
       await response.text(),
-      /dance_publication_capture_unavailable/,
+      /invalid_fields|dance_v2_publication_invalid/,
     );
     assert.equal((await f.stats()).selections, 0);
     assert.equal(await f.count("dance_captures"), 0);

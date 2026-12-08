@@ -230,9 +230,9 @@ export async function runWeb2Native(configPath: string) {
       const danceContract = danceSourceText
         ? (
             JSON.parse(danceSourceText) as {
-              pin?: { consentRegistry?: string };
+              pin?: { learningRecords?: string };
             }
-          ).pin?.consentRegistry
+          ).pin?.learningRecords
         : undefined;
       if (studyContract && danceContract) {
         assert(

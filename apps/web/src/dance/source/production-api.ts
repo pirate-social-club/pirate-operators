@@ -288,21 +288,27 @@ export function createProductionDanceApi(input: {
       id: string,
       revision: number,
       verdict: DanceVerdict,
-      consentVersion: string,
+      consentVersion: string | undefined,
       signal: AbortSignal,
       commandId: string = crypto.randomUUID(),
     ): Promise<DanceReceipt> {
       if (
         !/^[a-zA-Z0-9_:-]{1,128}$/.test(id) ||
-        typeof consentVersion !== "string" ||
-        !/^[a-zA-Z0-9_:-]{1,128}$/.test(consentVersion)
+        (consentVersion !== undefined &&
+          (typeof consentVersion !== "string" ||
+            !/^[a-zA-Z0-9_:-]{1,128}$/.test(consentVersion)))
       )
         throw Error("dance_review_target_mismatch");
       const owner = input.owner.currentOwner();
       if (!owner) throw new DanceClientError("dance_account_changed");
       const receipt = await post<DanceReceipt>(
         "reviews/" + encodeURIComponent(id) + "/verdict",
-        { commandId, revision, verdict, consentVersion },
+        {
+          commandId,
+          revision,
+          verdict,
+          ...(consentVersion !== undefined ? { consentVersion } : {}),
+        },
         signal,
       );
       assertBlindReceipt(receipt, id, commandId);

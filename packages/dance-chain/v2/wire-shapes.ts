@@ -33,7 +33,7 @@ export const dancePayloads = {
         "type": "address"
       },
       {
-        "name": "expectedConsentRegistry",
+        "name": "expectedLearningRecords",
         "type": "address"
       },
       {
@@ -47,10 +47,6 @@ export const dancePayloads = {
       {
         "name": "expiresAtSeconds",
         "type": "uint64"
-      },
-      {
-        "name": "policyHash",
-        "type": "bytes32"
       }
     ]
   },
@@ -273,10 +269,6 @@ export const dancePayloads = {
             "type": "uint64"
           },
           {
-            "name": "publicationGrantId",
-            "type": "bytes32"
-          },
-          {
             "name": "reservedAtMs",
             "type": "uint64"
           },
@@ -313,22 +305,6 @@ export const dancePayloads = {
                 "type": "bytes32"
               }
             ]
-          },
-          {
-            "name": "rulesSha256",
-            "type": "bytes32"
-          },
-          {
-            "name": "termsSha256",
-            "type": "bytes32"
-          },
-          {
-            "name": "rubricSha256",
-            "type": "bytes32"
-          },
-          {
-            "name": "mediaPolicySha256",
-            "type": "bytes32"
           },
           {
             "name": "referenceSelection",
@@ -401,32 +377,6 @@ export const dancePayloads = {
         ]
       },
       {
-        "name": "consent",
-        "type": "tuple",
-        "components": [
-          {
-            "name": "accepted",
-            "type": "bool"
-          },
-          {
-            "name": "acceptedAtMs",
-            "type": "uint64"
-          },
-          {
-            "name": "captureHash",
-            "type": "bytes32"
-          },
-          {
-            "name": "termsSha256",
-            "type": "bytes32"
-          },
-          {
-            "name": "publicityPolicyHash",
-            "type": "bytes32"
-          }
-        ]
-      },
-      {
         "name": "submission",
         "type": "tuple",
         "components": [
@@ -436,10 +386,6 @@ export const dancePayloads = {
           },
           {
             "name": "captureHash",
-            "type": "bytes32"
-          },
-          {
-            "name": "consentHash",
             "type": "bytes32"
           },
           {
@@ -507,10 +453,6 @@ export const dancePayloads = {
             "type": "address"
           },
           {
-            "name": "reviewerPublicationGrantId",
-            "type": "bytes32"
-          },
-          {
             "name": "reviewerIdentityEpoch",
             "type": "uint64"
           },
@@ -545,10 +487,6 @@ export const dancePayloads = {
           {
             "name": "expectedRulesEpoch",
             "type": "uint64"
-          },
-          {
-            "name": "reviewerConsentHash",
-            "type": "bytes32"
           }
         ]
       }
@@ -625,10 +563,6 @@ export const danceShapes = {
         "type": "uint64"
       },
       {
-        "name": "publicationGrantId",
-        "type": "bytes32"
-      },
-      {
         "name": "reservedAtMs",
         "type": "uint64"
       },
@@ -665,22 +599,6 @@ export const danceShapes = {
             "type": "bytes32"
           }
         ]
-      },
-      {
-        "name": "rulesSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "termsSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "rubricSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "mediaPolicySha256",
-        "type": "bytes32"
       },
       {
         "name": "referenceSelection",
@@ -752,32 +670,6 @@ export const danceShapes = {
       }
     ]
   },
-  "consent": {
-    "name": "consent",
-    "type": "tuple",
-    "components": [
-      {
-        "name": "accepted",
-        "type": "bool"
-      },
-      {
-        "name": "acceptedAtMs",
-        "type": "uint64"
-      },
-      {
-        "name": "captureHash",
-        "type": "bytes32"
-      },
-      {
-        "name": "termsSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "publicityPolicyHash",
-        "type": "bytes32"
-      }
-    ]
-  },
   "submission": {
     "name": "submission",
     "type": "tuple",
@@ -788,10 +680,6 @@ export const danceShapes = {
       },
       {
         "name": "captureHash",
-        "type": "bytes32"
-      },
-      {
-        "name": "consentHash",
         "type": "bytes32"
       },
       {
@@ -849,10 +737,6 @@ export const danceShapes = {
         "type": "address"
       },
       {
-        "name": "reviewerPublicationGrantId",
-        "type": "bytes32"
-      },
-      {
         "name": "reviewerIdentityEpoch",
         "type": "uint64"
       },
@@ -887,40 +771,6 @@ export const danceShapes = {
       {
         "name": "expectedRulesEpoch",
         "type": "uint64"
-      },
-      {
-        "name": "reviewerConsentHash",
-        "type": "bytes32"
-      }
-    ]
-  },
-  "policy": {
-    "name": "policy",
-    "type": "tuple",
-    "components": [
-      {
-        "name": "rulesSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "termsSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "rubricSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "mediaPolicySha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "consentDisclosureSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "privacySha256",
-        "type": "bytes32"
       }
     ]
   },
@@ -937,11 +787,11 @@ export const danceShapes = {
         "type": "bytes32"
       },
       {
-        "name": "consentRegistry",
+        "name": "learningRecords",
         "type": "address"
       },
       {
-        "name": "consentRegistryRuntimeHash",
+        "name": "learningRecordsRuntimeHash",
         "type": "bytes32"
       },
       {
@@ -954,34 +804,6 @@ export const danceShapes = {
       },
       {
         "name": "executionRule",
-        "type": "bytes32"
-      },
-      {
-        "name": "learnerConsentPolicyHash",
-        "type": "bytes32"
-      },
-      {
-        "name": "reviewerConsentPolicyHash",
-        "type": "bytes32"
-      },
-      {
-        "name": "publicityPolicyHash",
-        "type": "bytes32"
-      },
-      {
-        "name": "rulesSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "termsSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "rubricSha256",
-        "type": "bytes32"
-      },
-      {
-        "name": "mediaPolicySha256",
         "type": "bytes32"
       },
       {

@@ -161,7 +161,7 @@ export async function privatePracticeFixture() {
             accepted: true,
             version: "dance-consent-fixture/2",
             termsHash: legacy.termsHash,
-            publicityPolicyHash: shape.pin.publicityPolicyHash,
+            publicityPolicyHash: shape.publicityPolicyHash,
             receiptId: "consent_fixture_01",
             accountId: legacy.learner.accountId,
             captureId: legacy.captureId,
