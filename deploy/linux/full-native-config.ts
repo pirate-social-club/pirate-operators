@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
-export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean}
+import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
+export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
   applicationBindings:NativeBinding[];
@@ -18,8 +18,9 @@ export interface NativeGraph {
 }
 const q=JSON.stringify;
 const binding=(v:NativeBinding)=>{
-  assert(/^[A-Z][A-Z0-9_]*$/.test(v.name) && [v.service,v.text,v.file,v.durable,v.d1].filter(x=>x!==undefined && x!==false).length===1,"native_binding_invalid");
+  assert(/^[A-Z][A-Z0-9_]*$/.test(v.name) && [v.service,v.text,v.file,v.durable,v.d1,v.r2].filter(x=>x!==undefined && x!==false).length===1,"native_binding_invalid");
   if(v.d1===true)return `(name=${q(v.name)},wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")]))`;
+  if(v.r2===true)return `(name=${q(v.name)},r2Bucket="media-entry")`;
   if(v.service!==undefined)return `(name=${q(v.name)},service=${q(v.service)})`;
   if(v.file!==undefined){assert(v.file.startsWith("/"));return `(name=${q(v.name)},text=embed ${q(v.file)})`;}
   if(v.durable!==undefined)return `(name=${q(v.name)},durableObjectNamespace=(serviceName=${q(v.durable.service)},className=${q(v.durable.className)}))`;
@@ -27,7 +28,7 @@ const binding=(v:NativeBinding)=>{
 };
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false) {
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");
@@ -92,12 +93,15 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     worker("deny","deny.worker.mjs",""),
   ];
   assert(communitySpeech || !g.actors.some(a=>a.bindings.some(b=>b.service==="community-speech")),"community_speech_service_required");
+  assert(communityDanceRenderer || !g.actors.some(a=>a.bindings.some(b=>b.service==="community-dance-renderer")),"community_dance_renderer_service_required");
+  assert(Boolean(fixture) || !g.actors.some(a=>a.bindings.some(b=>b.name==="RENDERER_UPSTREAM_URL")),"dance_renderer_upstream_url_fixture_only");
   for(const actor of g.actors){
     assert(/^[a-z][a-z0-9-]*$/.test(actor.service));
     const store="actor-"+actor.service;assert(g.stateRoots[actor.role]?.startsWith("/"));
     if(actor.namespaces.length)services.push(disk(store,g.stateRoots[actor.role]!));
+    const actorOutbound = actor.bindings.some(b=>b.service==="community-dance-renderer") && !actor.bindings.some(b=>b.name==="RENDERER_UPSTREAM_URL") ? "deny" : "egress";
     services.push(worker(actor.service,actor.module,actor.bindings.map(binding).join(","),
-      actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,"egress"));
+      actor.namespaces.map(x=>ns(actor.service,x.className,x.key)).join(","),actor.namespaces.length?store:undefined,actorOutbound));
   }
   if (telegramEnabled) {
     assert(g.stateRoots.telegram!.startsWith("/"), "native_durable_root_required");
@@ -106,9 +110,10 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
   if (communitySpeech) services.push('(name="community-speech",external=(address='+q("unix:"+communitySpeechSocket(g.readbackKeyFile))+',http=()))');
   if (communityTelegram) services.push('(name="community-telegram",external=(address='+q("unix:"+communityTelegramSocket(g.readbackKeyFile))+',http=()))');
-  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
+  if (communityDanceRenderer) services.push('(name="community-dance-renderer",external=(address='+q("unix:"+communityDanceRendererSocket(g.readbackKeyFile))+',http=()))');
+  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
     "NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY",...(telegramEnabled?["TELEGRAM_SIGNUP_FREE"]:[])].includes(x.name)));
-  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
+  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
   if(nativeOriginalFile)assert(nativeOriginalFile.startsWith("/"));
   services.push(worker("application","application.mjs",
     '(name="DB",wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")])),'

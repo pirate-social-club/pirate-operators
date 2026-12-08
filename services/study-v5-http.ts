@@ -46,6 +46,7 @@ export async function studyV5PrivateHttp(
             ports.env.SPEECH_ADMISSION_CONFIG ?? null,
             ports.env.KARAOKE_OPERATOR_ADDRESS ?? null,
             ports.env.KARAOKE_PAYMENT_CHAIN_ID ?? null,
+            ports.env.KARAOKE_SIGNATURE_CHAIN_ID ?? null,
             ports.env.STUDY_GRADER_ACTIVATION ?? null,
           ],
     );

@@ -11,6 +11,8 @@ import {canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedR
 import {canonicalProfile} from "./profile-canonical.ts";
 import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
 import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
+import {web2PrivatePracticeActivationBody} from "../../packages/community/web2-private-practice-activation.ts";
+import type {Web2RuntimeBindingPolicy} from "./web2-runtime-binding.ts";
 
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
@@ -32,7 +34,7 @@ async function exchange(socket:Socket, request?:unknown):Promise<any> {
     if(request!==undefined)socket.once("connect",()=>socket.write(JSON.stringify(request)+"\n"));
   });
 }
-export type Web2SigningPurpose="full-release"|"application-release"|"host-admission"|"install-plan"|"publishing-activation";
+export type Web2SigningPurpose="full-release"|"application-release"|"host-admission"|"install-plan"|"publishing-activation"|"private-practice-activation";
 export interface Web2ReleaseSigningAdmission {
   purpose:"full-release"|"application-release";generation:number;
   /** Owner-admitted signed bootstrap record whose artifact inventory is
@@ -54,7 +56,14 @@ export interface Web2ActivationSigningAdmission {
    * derived from that authenticated record rather than mutable caller scope. */
   installPlanFile:string;
 }
-export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission;
+export interface Web2PrivatePracticeActivationSigningAdmission {
+  purpose:"private-practice-activation";generation:number;
+  /** Fixed owner-admitted signed install-plan original. */
+  installPlanFile:string;
+  /** Optional signed Web2RuntimeBindingPolicy file pinning privatePracticeTemplate. */
+  bindingPolicyFile?:string;
+}
+export type Web2SigningAdmission=Web2ReleaseSigningAdmission|Web2HostAdmissionSigningAdmission|Web2InstallPlanSigningAdmission|Web2ActivationSigningAdmission|Web2PrivatePracticeActivationSigningAdmission;
 const handoffName=(kind:"intent"|"signed"|"transaction",digest:string)=>{
   assert(/^[a-f0-9]{64}$/.test(digest),"web2_signing_handoff_digest_invalid");
   return `web2-${kind}-${digest}.json`;
@@ -187,9 +196,11 @@ export async function startManagedKeyAgent(input:{
           const {currentAdmissionFile,boundRuntimeFile}=admission.registeredPlan;
           assert(currentAdmissionFile.startsWith("/") && boundRuntimeFile.startsWith("/"),"web2_record_admission_invalid");
         }
-      } else {
-        if(admission.purpose!=="publishing-activation")assert.fail("web2_record_admission_invalid");
+      } else if(admission.purpose==="publishing-activation"){
         assert(admission.installPlanFile.startsWith("/"),"web2_record_admission_invalid");
+      } else {
+        if(admission.purpose!=="private-practice-activation")assert.fail("web2_record_admission_invalid");
+        assert(admission.installPlanFile.startsWith("/")&&(!admission.bindingPolicyFile||admission.bindingPolicyFile.startsWith("/")),"web2_record_admission_invalid");
       }
     }
   }
@@ -254,8 +265,8 @@ export async function startManagedKeyAgent(input:{
             body.releaseArtifactDigest===admission.releaseArtifactDigest && body.releaseSourceDigest===admission.releaseSourceDigest &&
             body.targetDigest===admission.targetDigest,"web2_record_signing_denied");
           await verifyWeb2PlanForSigning(body,admission,input.trust,web2.directory);
-        } else {
-          if(envelope.purpose!=="publishing-activation" || admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
+        } else if(envelope.purpose==="publishing-activation") {
+          if(admission.purpose!=="publishing-activation")assert.fail("web2_record_signing_denied");
           assert(body.schema==="pirate.web2-publishing-activation/1","web2_record_signing_denied");
           exactKeys(body,["schema","installationId","generation","planId","draftDigest","attachmentDigest","attachment",
             ...(Object.hasOwn(body,"managedProfileHash")?["managedProfileHash"]:[]),
@@ -263,6 +274,19 @@ export async function startManagedKeyAgent(input:{
           const planRecord=await readPrivateJSON<SignedRecord<any>>(admission.installPlanFile,16*1024**2),
             plan=verifyRecord(planRecord,input.trust);
           web2PublishingActivationBody(body as Parameters<typeof web2PublishingActivationBody>[0],plan);
+        } else {
+          if(envelope.purpose!=="private-practice-activation" || admission.purpose!=="private-practice-activation")assert.fail("web2_record_signing_denied");
+          assert(body.schema==="pirate.web2-private-practice-activation/1","web2_record_signing_denied");
+          const planRecord=await readPrivateJSON<SignedRecord<any>>(admission.installPlanFile,16*1024**2),
+            plan=verifyRecord(planRecord,input.trust);
+          let expectedTemplate:Web2RuntimeBindingPolicy["privatePracticeTemplate"];
+          if(admission.bindingPolicyFile){
+            const policyRecord=await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(admission.bindingPolicyFile,16*1024**2),
+              policy=verifyRecord(policyRecord,input.trust);
+            assert(policy.schema==="pirate.web2-runtime-binding-policy/1"&&policy.installationId===input.installationId&&policy.privatePracticeTemplate,"web2_record_signing_denied");
+            expectedTemplate=policy.privatePracticeTemplate;
+          }
+          web2PrivatePracticeActivationBody(body,plan,expectedTemplate);
         }
       }
       const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();

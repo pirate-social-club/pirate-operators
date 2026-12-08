@@ -13,6 +13,7 @@ import {
   type PrivatePracticeProfile,
 } from "../../services/community-private-practice-profile.ts";
 import type { RewardsProfile } from "../../packages/rewards/contracts.ts";
+import { MEGAPOT_DEFAULT_RPC_URL } from "../../packages/rewards/megapot.ts";
 import {
   rewardAmount,
   rewardProfile,
@@ -25,6 +26,13 @@ export interface SpeechAdmissionPolicy {
   telegramTrialUnits: number;
 }
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
+import {
+  assertPublicHttpsRewardsUrl,
+  web2StudyRewardSourceHash,
+} from "../../services/web2-song-rewards.ts";
+
+export const PRODUCTION_VERY_BRIDGE_ORIGIN = "https://bridge.very.org";
+export const PRODUCTION_VERY_VERIFIER_ORIGIN = "https://verify.very.org";
 import {
   renderFullNativeConfig,
   type NativeBinding,
@@ -137,9 +145,13 @@ export interface Web2PrivatePracticeDanceSelection {
 
 export interface Web2PrivatePracticeRewardsSelection {
   profile: RewardsProfile;
-  simulatedPrizeUsdcAtomic: string;
-  simulatedVeryBridgeUrl: string;
-  simulatedVeryVerifierUrl: string;
+  /** Required for mode: "simulated"; refused for mode: "live-testnet". */
+  simulatedPrizeUsdcAtomic?: string;
+  simulatedVeryBridgeUrl?: string;
+  simulatedVeryVerifierUrl?: string;
+  /** Optional Base mainnet (8453) HTTPS RPC URL for mode: "live-testnet"
+   * (defaults to https://mainnet.base.org); refused for mode: "simulated". */
+  megapotRpcUrl?: string;
 }
 
 export interface Web2PrivatePracticeReleaseInput {
@@ -248,6 +260,7 @@ export interface Web2PrivatePracticeReleaseBindings {
   applicationBindings: NativeBinding[];
   secretBindings: Array<{ name: string; path: string }>;
   communitySpeech: boolean;
+  communityDanceRenderer: boolean;
 }
 
 const SERVICE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -579,7 +592,11 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     if (dance.rendererUpstreamUrl !== undefined) {
       const upstream = new URL(dance.rendererUpstreamUrl);
       assert(
-        upstream.protocol === "https:" || upstream.protocol === "http:",
+        (upstream.protocol === "https:" || upstream.protocol === "http:") &&
+          (upstream.hostname === "127.0.0.1" ||
+            upstream.hostname === "localhost" ||
+            upstream.hostname.endsWith(".example") ||
+            upstream.hostname.endsWith(".test")),
         "web2_dance_renderer_upstream_invalid",
       );
     }
@@ -623,64 +640,142 @@ export function buildWeb2PrivatePracticeReleaseBindings(
           { name: "RENDERER_UPSTREAM_URL", text: dance.rendererUpstreamUrl },
         ],
       });
-      requiredRoles.push(rendererRole);
-      if (dance.rendererStateRoot) {
-        stateRoots[rendererRole] = dance.rendererStateRoot;
-      }
+    } else {
+      actors.push({
+        service: dance.rendererService,
+        module: rendererModule,
+        role: rendererRole,
+        namespaces: [],
+        bindings: [
+          { name: "DB", d1: true },
+          { name: "MEDIA", r2: true },
+          { name: "COMMUNITY_ID", text: communityId },
+          {
+            name: "COMMUNITY_DANCE_RENDERER_SERVICE",
+            service: "community-dance-renderer",
+          },
+        ],
+      });
+    }
+    requiredRoles.push(rendererRole);
+    if (dance.rendererStateRoot) {
+      stateRoots[rendererRole] = dance.rendererStateRoot;
     }
   }
 
   let rewardsProfileHash: string | null = null;
   if (rewards) {
     const validatedRewards = rewardProfile(JSON.stringify(rewards.profile));
-    insist(
-      validatedRewards.mode === "simulated",
-      "web2_simulated_rewards_required",
-      409,
-    );
-    const simulatedPrize = rewardAmount(
-      rewards.simulatedPrizeUsdcAtomic,
-    ).toString();
     rewardsProfileHash = hashJson(validatedRewards);
-    applicationBindings.push(
-      {
-        name: "REWARDS_PROFILE_JSON",
-        text: JSON.stringify(validatedRewards),
-      },
-      {
-        name: "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC",
-        text: simulatedPrize,
-      },
-    );
-    assert(
-      typeof rewards.simulatedVeryBridgeUrl === "string" &&
-        typeof rewards.simulatedVeryVerifierUrl === "string",
-      "web2_simulated_very_endpoints_invalid",
-    );
-    for (const raw of [
-      rewards.simulatedVeryBridgeUrl,
-      rewards.simulatedVeryVerifierUrl,
-    ]) {
-      const parsed = new URL(raw);
+    if (validatedRewards.mode === "simulated") {
+      insist(
+        rewards.megapotRpcUrl === undefined,
+        "web2_simulated_rewards_megapot_rpc_refused",
+        409,
+      );
+      const simulatedPrize = rewardAmount(
+        rewards.simulatedPrizeUsdcAtomic,
+      ).toString();
+      applicationBindings.push(
+        {
+          name: "REWARDS_PROFILE_JSON",
+          text: JSON.stringify(validatedRewards),
+        },
+        {
+          name: "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC",
+          text: simulatedPrize,
+        },
+      );
       assert(
-        parsed.protocol === "https:" &&
-          (parsed.hostname === "127.0.0.1" ||
-            parsed.hostname === "localhost" ||
-            parsed.hostname.endsWith(".example") ||
-            parsed.hostname.endsWith(".test")),
+        typeof rewards.simulatedVeryBridgeUrl === "string" &&
+          typeof rewards.simulatedVeryVerifierUrl === "string",
         "web2_simulated_very_endpoints_invalid",
       );
+      for (const raw of [
+        rewards.simulatedVeryBridgeUrl,
+        rewards.simulatedVeryVerifierUrl,
+      ]) {
+        const parsed = new URL(raw);
+        assert(
+          parsed.protocol === "https:" &&
+            (parsed.hostname === "127.0.0.1" ||
+              parsed.hostname === "localhost" ||
+              parsed.hostname.endsWith(".example") ||
+              parsed.hostname.endsWith(".test")),
+          "web2_simulated_very_endpoints_invalid",
+        );
+      }
+      applicationBindings.push(
+        {
+          name: "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
+          text: rewards.simulatedVeryBridgeUrl,
+        },
+        {
+          name: "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
+          text: rewards.simulatedVeryVerifierUrl,
+        },
+      );
+    } else {
+      insist(
+        validatedRewards.mode === "live-testnet",
+        "web2_rewards_mode_unsupported",
+        409,
+      );
+      insist(
+        validatedRewards.rehearsal === undefined &&
+          validatedRewards.rehearsalHistory === undefined,
+        "web2_live_rewards_rehearsal_refused",
+        409,
+      );
+      insist(
+        rewards.simulatedPrizeUsdcAtomic === undefined &&
+          rewards.simulatedVeryBridgeUrl === undefined &&
+          rewards.simulatedVeryVerifierUrl === undefined,
+        "web2_live_rewards_simulated_input_refused",
+        409,
+      );
+      assertPublicHttpsRewardsUrl(
+        validatedRewards.rpcUrl,
+        "web2_live_rewards_rpc_invalid",
+        409,
+      );
+      const megapotRpcUrl = rewards.megapotRpcUrl ?? MEGAPOT_DEFAULT_RPC_URL;
+      assertPublicHttpsRewardsUrl(
+        megapotRpcUrl,
+        "web2_live_rewards_megapot_rpc_invalid",
+        409,
+      );
+      applicationBindings.push(
+        {
+          name: "REWARDS_PROFILE_JSON",
+          text: JSON.stringify(validatedRewards),
+        },
+        {
+          name: "WEB2_REWARDS_MEGAPOT_RPC_URL",
+          text: megapotRpcUrl,
+        },
+      );
     }
-    applicationBindings.push(
-      {
-        name: "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
-        text: rewards.simulatedVeryBridgeUrl,
-      },
-      {
-        name: "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
-        text: rewards.simulatedVeryVerifierUrl,
-      },
-    );
+    if (studySelected && learning && studyProfileHash) {
+      const studyRewardSourceHash = web2StudyRewardSourceHash({
+        communityId,
+        profileHash: studyProfileHash,
+        operatorAddress: learning.karaokeOperator.address,
+        signatureChainId: learning.karaokeOperator.signatureChainId,
+      });
+      insist(
+        (!karaokeSelected ||
+          studyRewardSourceHash !== validatedRewards.resultSourceHash) &&
+          (!dance ||
+            studyRewardSourceHash !== dance.source.sourceHash.toLowerCase()),
+        "web2_reward_result_source_overlap",
+        409,
+      );
+      applicationBindings.push({
+        name: "WEB2_REWARDS_STUDY_SOURCE_HASH",
+        text: studyRewardSourceHash,
+      });
+    }
   }
 
   const rawProfile = {
@@ -772,6 +867,7 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     applicationBindings,
     secretBindings,
     communitySpeech: studySelected || karaokeSelected,
+    communityDanceRenderer: danceSelected && !dance?.rendererUpstreamUrl,
   };
 }
 
@@ -800,6 +896,69 @@ export function applyWeb2PrivatePracticeToGraph(
       !existingActors.has(actor.service),
       `duplicate_actor_service:${actor.service}`,
     );
+  }
+  const rewardsProfileBinding = produced.applicationBindings.find(
+    (b) => b.name === "REWARDS_PROFILE_JSON" && typeof b.text === "string",
+  );
+  if (rewardsProfileBinding?.text) {
+    const validatedRewards = rewardProfile(rewardsProfileBinding.text);
+    if (validatedRewards.mode === "live-testnet") {
+      insist(
+        validatedRewards.rehearsal === undefined &&
+          validatedRewards.rehearsalHistory === undefined,
+        "web2_live_rewards_rehearsal_refused",
+        409,
+      );
+      assert(
+        graph.fixtureTransport === undefined,
+        "web2_live_rewards_fixture_transport_refused",
+      );
+      const rewardRpc = assertPublicHttpsRewardsUrl(
+        validatedRewards.rpcUrl,
+        "web2_live_rewards_rpc_invalid",
+        409,
+      );
+      const megapotBinding = produced.applicationBindings.find(
+        (b) =>
+          b.name === "WEB2_REWARDS_MEGAPOT_RPC_URL" &&
+          typeof b.text === "string",
+      );
+      const megapotRpc = assertPublicHttpsRewardsUrl(
+        megapotBinding?.text ?? MEGAPOT_DEFAULT_RPC_URL,
+        "web2_live_rewards_megapot_rpc_invalid",
+        409,
+      );
+      const allAppBindings = [
+        ...graph.applicationBindings,
+        ...produced.applicationBindings,
+      ];
+      assert(
+        !allAppBindings.some(
+          (b) =>
+            b.name === "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC" ||
+            b.name === "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL" ||
+            b.name === "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
+        ),
+        "web2_live_rewards_simulated_input_refused",
+      );
+      assert(
+        !allAppBindings.some((b) => b.name === "REWARDS_RESULT_SOURCE_JSON"),
+        "web2_live_rewards_result_source_refused",
+      );
+      assert(
+        graph.allowedOrigins.includes(PRODUCTION_VERY_BRIDGE_ORIGIN) &&
+          graph.allowedOrigins.includes(PRODUCTION_VERY_VERIFIER_ORIGIN),
+        "web2_live_rewards_very_origin_not_allowed",
+      );
+      assert(
+        graph.allowedOrigins.includes(rewardRpc.origin),
+        "web2_live_rewards_rpc_origin_not_allowed",
+      );
+      assert(
+        graph.allowedOrigins.includes(megapotRpc.origin),
+        "web2_live_rewards_megapot_origin_not_allowed",
+      );
+    }
   }
   const mergedRoles = [...graph.requiredRoles];
   for (const role of produced.requiredRoles) {
@@ -834,6 +993,8 @@ export function applyWeb2PrivatePracticeToGraph(
     merged.socket,
     options?.communityPins ?? true,
     produced.communitySpeech,
+    false,
+    produced.communityDanceRenderer,
   );
   return { graph: merged, renderedConfig };
 }

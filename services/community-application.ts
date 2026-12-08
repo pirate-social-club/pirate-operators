@@ -1,4 +1,9 @@
 import {
+  isRetryableMediaRenderError,
+  MediaError,
+  mediaRetryDelaySeconds,
+} from "../packages/community-media/validation.ts";
+import {
   makeStudySpeechServiceTranscriber,
   makeStudyTranscriber,
   StudySpeechError,
@@ -98,7 +103,18 @@ import {
   requirePrivateRewards,
   requirePrivateStudy,
 } from "./community-private-practice.ts";
-import { web2SimulatedSongRewardSources } from "./web2-song-rewards.ts";
+import {
+  assertPublicHttpsRewardsUrl,
+  repairScheduledStudyRewardResults,
+  web2LiveTestnetSongRewardSources,
+  web2SimulatedSongRewardSources,
+  web2StudyRewardSourceHash,
+} from "./web2-song-rewards.ts";
+import { MEGAPOT_DEFAULT_RPC_URL } from "../packages/rewards/megapot.ts";
+import {
+  fetchPrivateStudyV5Result,
+  type StudyOperatorPorts,
+} from "./study-operator-client.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
@@ -252,6 +268,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC?: string;
   WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL?: string;
   WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL?: string;
+  WEB2_REWARDS_MEGAPOT_RPC_URL?: string;
+  WEB2_REWARDS_STUDY_SOURCE_HASH?: string;
   REWARDS_RESULT_SOURCE_JSON?: string;
   /** Result sources appended after the original, in order; absent before V4. */
   REWARDS_RESULT_SUCCESSORS_JSON?: string;
@@ -271,6 +289,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
+  WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
@@ -322,7 +341,10 @@ export interface CommunityDependencies {
   pirateNamesProxy?: PirateNamesProxyConfig;
   alignmentTransport?: ProviderTransport;
   now?: () => number;
-  rewards?: Omit<RewardsApiPorts, "db" | "profile" | "now">;
+  rewards?: Partial<Omit<RewardsApiPorts, "db" | "profile" | "now">> & {
+    megapotFetch?: typeof fetch;
+    veryFetch?: typeof fetch;
+  };
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
   privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
@@ -1117,9 +1139,54 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
-      const web2DanceRewardReader =
+      if (web2 && profile.mode === "simulated") {
+        insist(
+          env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
+          "web2_simulated_rewards_megapot_rpc_refused",
+          503,
+        );
+      }
+      const web2LiveMegapotRpcUrl =
+        web2 && profile.mode === "live-testnet"
+          ? (() => {
+              insist(
+                profile.rehearsal === undefined &&
+                  profile.rehearsalHistory === undefined,
+                "web2_live_rewards_rehearsal_refused",
+                503,
+              );
+              insist(
+                env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
+                  env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
+                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
+                "web2_live_rewards_simulated_input_refused",
+                503,
+              );
+              insist(
+                env.REWARDS_RESULT_SOURCE_JSON === undefined,
+                "web2_live_rewards_result_source_refused",
+                503,
+              );
+              assertPublicHttpsRewardsUrl(
+                profile.rpcUrl,
+                "web2_live_rewards_rpc_invalid",
+                503,
+              );
+              const rpcUrl =
+                env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
+              assertPublicHttpsRewardsUrl(
+                rpcUrl,
+                "web2_live_rewards_megapot_rpc_invalid",
+                503,
+              );
+              return rpcUrl;
+            })()
+          : undefined;
+      const web2RewardsMode =
         web2 &&
-        profile.mode === "simulated" &&
+        (profile.mode === "simulated" || profile.mode === "live-testnet");
+      const web2DanceRewardReader =
+        web2RewardsMode &&
         privatePractice?.activities.dance?.kind === "private-v2" &&
         env.DANCE_PRIVATE_V2_SOURCE_JSON
           ? createCanonicalDanceV2RewardReaderFromEnv({
@@ -1132,12 +1199,88 @@ async function communityFetchBusiness(
       const hasWeb2KaraokeRewards = Boolean(
         privatePractice?.activities.karaoke && env.KARAOKE_OPERATOR_ADDRESS,
       );
-      const web2SimulatedSources =
-        web2 &&
-        profile.mode === "simulated" &&
-        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
-        (hasWeb2KaraokeRewards || web2DanceRewardReader !== undefined)
-          ? web2SimulatedSongRewardSources({
+      const web2StudyRewardConfig =
+        web2RewardsMode &&
+        privatePractice?.activities.study?.kind === "private-v5" &&
+        env.STUDY_RUNTIME === "private-v5" &&
+        env.STUDY_PRIVATE_V5_PROFILE &&
+        env.KARAOKE_OPERATOR_ADDRESS
+          ? (() => {
+              const studyProfile = privateStudyV5Profile(
+                env,
+                config.communityId,
+              );
+              const profileHash = digest(studyProfile) as Hex;
+              insist(
+                profileHash === privatePractice.activities.study.profileHash,
+                "study_private_v5_runtime_required",
+                503,
+              );
+              const operatorAddress =
+                env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+              const signatureChainId = Number(
+                env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                  env.KARAOKE_PAYMENT_CHAIN_ID ??
+                  config.chainId,
+              );
+              const sourceHash = web2StudyRewardSourceHash({
+                communityId: config.communityId,
+                profileHash,
+                operatorAddress,
+                signatureChainId,
+              });
+              if (env.WEB2_REWARDS_STUDY_SOURCE_HASH !== undefined) {
+                insist(
+                  bytes32(env.WEB2_REWARDS_STUDY_SOURCE_HASH).toLowerCase() ===
+                    sourceHash.toLowerCase(),
+                  "study_reward_source_changed",
+                  503,
+                );
+              }
+              const operatorPorts: StudyOperatorPorts | undefined =
+                env.KARAOKE_OPERATOR && env.KARAOKE_SIGNER_PRIVATE_KEY
+                  ? {
+                      binding: env.KARAOKE_OPERATOR,
+                      issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+                      now: ports.now ?? Date.now,
+                      authority: {
+                        chainId: studyProfile.chainId,
+                        communityId: studyProfile.communityId,
+                        contract: studyProfile.contract,
+                        operator: operatorAddress,
+                      },
+                    }
+                  : undefined;
+              return {
+                sourceHash,
+                profileHash,
+                operatorAddress,
+                signatureChainId,
+                ...(operatorPorts
+                  ? {
+                      fetchResult: (lessonId: string) =>
+                        fetchPrivateStudyV5Result(
+                          operatorPorts,
+                          lessonId,
+                          async () => {},
+                        ),
+                    }
+                  : {}),
+              };
+            })()
+          : undefined;
+      if (
+        web2RewardsMode &&
+        web2StudyRewardConfig === undefined &&
+        env.WEB2_REWARDS_STUDY_SOURCE_HASH !== undefined
+      ) {
+        insist(false, "study_reward_source_changed", 503);
+      }
+      const web2RewardBaseInput =
+        hasWeb2KaraokeRewards ||
+        web2StudyRewardConfig !== undefined ||
+        web2DanceRewardReader !== undefined
+          ? {
               db: env.DB,
               config,
               profile,
@@ -1152,6 +1295,7 @@ async function communityFetchBusiness(
                     ),
                   }
                 : {}),
+              ...(web2StudyRewardConfig ? { study: web2StudyRewardConfig } : {}),
               ...(web2DanceRewardReader
                 ? {
                     dance: {
@@ -1161,12 +1305,35 @@ async function communityFetchBusiness(
                     },
                   }
                 : {}),
+            }
+          : undefined;
+      const web2SimulatedSources =
+        web2 &&
+        profile.mode === "simulated" &&
+        env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC !== undefined &&
+        web2RewardBaseInput !== undefined
+          ? web2SimulatedSongRewardSources({
+              ...web2RewardBaseInput,
               prizeUsdcAtomic: env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC,
+            })
+          : undefined;
+      const web2LiveTestnetSources =
+        web2 &&
+        profile.mode === "live-testnet" &&
+        env.REWARDS_RESULT_SOURCE_JSON === undefined &&
+        web2RewardBaseInput !== undefined
+          ? web2LiveTestnetSongRewardSources({
+              ...web2RewardBaseInput,
+              megapotRpcUrl: web2LiveMegapotRpcUrl,
+              ...(ports.rewards?.megapotFetch
+                ? { megapotFetch: ports.rewards.megapotFetch }
+                : {}),
             })
           : undefined;
       const sources =
         ports.rewards?.sources ??
         web2SimulatedSources ??
+        web2LiveTestnetSources ??
         (profile.mode === "live-testnet" && env.REWARDS_RESULT_SOURCE_JSON
           ? liveRewardSources({
               db: env.DB,
@@ -1229,7 +1396,7 @@ async function communityFetchBusiness(
                   insist(false, "web2_simulated_very_endpoints_required", 503);
                 },
               }
-          : rewardVeryProvider(fetch));
+          : rewardVeryProvider(ports.rewards?.veryFetch ?? fetch));
       const readChainCutoffTimestamp = () =>
         confirmedRewardTimestamp(
           {
@@ -1319,6 +1486,11 @@ async function communityFetchBusiness(
       } catch {
         /* A private job is never public readiness evidence. */
       }
+      const danceOwnerContextExpiresAt =
+        env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT &&
+        /^[1-9][0-9]{0,15}$/.test(env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT)
+          ? Number(env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT)
+          : undefined;
       return reply({
         schema: "pirate.community-application/1",
         planId: env.PLAN_ID,
@@ -1327,6 +1499,10 @@ async function communityFetchBusiness(
         firstSong: publicReady ? "ready" : "not_ready",
         signIn: "available",
         creatorConnection: (await creatorHealth) ? "available" : "unavailable",
+        ...(danceOwnerContextExpiresAt !== undefined &&
+        Number.isSafeInteger(danceOwnerContextExpiresAt)
+          ? { danceOwnerContextExpiresAt }
+          : {}),
       });
     }
     if (
@@ -2257,6 +2433,63 @@ export async function communityScheduled(
       await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
         client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
       },now:ports.now});
+      if (
+        privatePractice.activities.study.kind === "private-v5" &&
+        env.STUDY_RUNTIME === "private-v5" &&
+        env.STUDY_PRIVATE_V5_PROFILE &&
+        env.KARAOKE_OPERATOR &&
+        env.KARAOKE_OPERATOR_ADDRESS &&
+        env.KARAOKE_SIGNER_PRIVATE_KEY
+      ) {
+        try {
+          const studyProfile = privateStudyV5Profile(env, config.communityId);
+          const profileHash = digest(studyProfile) as Hex;
+          if (profileHash === privatePractice.activities.study.profileHash) {
+            const operatorAddress =
+              env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+            const signatureChainId = Number(
+              env.KARAOKE_SIGNATURE_CHAIN_ID ??
+                env.KARAOKE_PAYMENT_CHAIN_ID ??
+                config.chainId,
+            );
+            const operatorPorts: StudyOperatorPorts = {
+              binding: env.KARAOKE_OPERATOR,
+              issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+              now: ports.now ?? Date.now,
+              authority: {
+                chainId: studyProfile.chainId,
+                communityId: studyProfile.communityId,
+                contract: studyProfile.contract,
+                operator: operatorAddress,
+              },
+            };
+            await repairScheduledStudyRewardResults({
+              db: env.DB,
+              config,
+              profileHash,
+              operatorAddress,
+              signatureChainId,
+              now: ports.now,
+              fetchResult: (lessonId) =>
+                fetchPrivateStudyV5Result(
+                  operatorPorts,
+                  lessonId,
+                  async () => {},
+                ),
+            });
+          }
+        } catch (error) {
+          console.warn(
+            JSON.stringify({
+              event: "study_reward_result_repair_tick_failed",
+              code:
+                error instanceof Error && error.message
+                  ? error.message
+                  : "study_reward_repair_unavailable",
+            }),
+          );
+        }
+      }
     }
     if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
       insist(ports.privateDance,"dance_private_v2_runtime_required",503);
@@ -2485,8 +2718,13 @@ export async function communityQueue(
         await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
       }
       message.ack();
-    } catch {
-      message.retry({ delaySeconds: 60 });
+    } catch (error) {
+      const delaySeconds =
+        error instanceof MediaError &&
+        isRetryableMediaRenderError(error.code)
+          ? mediaRetryDelaySeconds(error.code, message.attempts)
+          : 60;
+      message.retry({ delaySeconds });
     }
   }
 }

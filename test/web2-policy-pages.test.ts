@@ -40,10 +40,15 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
 
   for (const text of [termsText, privacyText]) {
     assert.equal(/\bpirate\b/i.test(text), false);
+    assert.equal(/\bwallet\b/i.test(text), false);
     assert.match(text, /Dance/);
     assert.match(text, /Study/);
     assert.match(text, /Karaoke/);
   }
+  assert.match(termsText, /Signing in does not authorize any payment/);
+  assert.match(termsText, /Study and Karaoke results stay with the community/);
+  assert.match(privacyText, /Dance verdicts are public and permanent on chain/);
+  assert.equal(/may be corrected or marked invalid/i.test(termsText), false);
   assert.match(termsText, /testnet/i);
   assert.match(privacyText, /ElevenLabs/);
   assert.match(privacyText, /thirty days/i);

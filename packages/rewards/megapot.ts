@@ -1,4 +1,5 @@
-// Wire facts independently checked against the exact Base Sepolia Sourcify ABI on November7.
+// Wire facts independently checked against the exact Base mainnet Sourcify ABI
+// (8453/0x3bAe643002069dBCbcd62B1A4eb4C4A397d042a2).
 // Runtime/source pins: docs/deferred/megapot-fork.md. No signer or financial execution is provided.
 import {
   createPublicClient,
@@ -13,11 +14,42 @@ import {
 import { hashJson, insist } from "../community/common.ts";
 import type { RewardOfferInput, RewardsProfile } from "./contracts.ts";
 
-const jackpot = "0x465da3c859f193a3807386387bee941b2a4c3279" as const;
-const nft = "0x45084829ac63f9dc6a3d4981a46fa896f9180ecd" as const;
-const token = "0x036cbd53842c5426634e7929541ec2318f3dcf7e" as const;
-const codeHash =
-  "0x8d3104deb8a3fb663c67f8d4a2da43a15aaf5ad8b0e1d303ceed09f582dd4bc9";
+export const MEGAPOT_CHAIN_ID = 8453 as const;
+export const MEGAPOT_DEFAULT_RPC_URL = "https://mainnet.base.org";
+export const MEGAPOT_JACKPOT =
+  "0x3bae643002069dbcbcd62b1a4eb4c4a397d042a2" as const;
+export const MEGAPOT_TICKET_NFT =
+  "0x48ffe35abb9f4780a4f1775c2ce1c46185b366e4" as const;
+export const MEGAPOT_USDC =
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" as const;
+export const MEGAPOT_JACKPOT_CODE_HASH =
+  "0x597f3a8e9360fbfc2e623243507ee9e8a66609003078ffc33d9013cb0607002d" as const;
+
+const jackpot = MEGAPOT_JACKPOT;
+const nft = MEGAPOT_TICKET_NFT;
+const token = MEGAPOT_USDC;
+const codeHash = MEGAPOT_JACKPOT_CODE_HASH;
+
+export interface MegapotClientOptions {
+  rpcUrl?: string;
+  fetchFn?: typeof fetch;
+}
+
+export interface MegapotDeploymentSnapshot {
+  chainId: typeof MEGAPOT_CHAIN_ID;
+  rpcOrigin: string;
+  safeBlockNumber: string;
+  safeBlockHash: Hex;
+  safeBlockTimestamp: string;
+  jackpot: typeof MEGAPOT_JACKPOT;
+  ticketNft: typeof MEGAPOT_TICKET_NFT;
+  usdc: typeof MEGAPOT_USDC;
+  codeHash: typeof MEGAPOT_JACKPOT_CODE_HASH;
+  currentDrawingId: string;
+  drawingTime: string;
+  ticketPrice: string;
+  jackpotLock: boolean;
+}
 const abi = parseAbi([
   "function currentDrawingId() view returns (uint256)",
   "function usdc() view returns (address)",
@@ -33,18 +65,46 @@ const nftAbi = parseAbi([
   "function ownerOf(uint256) view returns (address)",
   "event Transfer(address indexed from,address indexed to,uint256 indexed tokenId)",
 ]);
-const clientFor = () =>
-  createPublicClient({
-    transport: http("https://sepolia.base.org", {
-      retryCount: 0,
-      timeout: 15000,
-      // workerd rejects "error". viem refuses the unfollowed 3xx as not ok.
-      fetchOptions: { credentials: "omit", redirect: "manual" },
+function rpcUrlFor(options?: MegapotClientOptions): {
+  url: string;
+  origin: string;
+} {
+  const raw = options?.rpcUrl ?? MEGAPOT_DEFAULT_RPC_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    insist(false, "invalid_megapot_rpc", 503);
+  }
+  insist(
+    parsed!.protocol === "https:" && !parsed!.username && !parsed!.password,
+    "invalid_megapot_rpc",
+    503,
+  );
+  return { url: raw, origin: parsed!.origin };
+}
+const clientFor = (options?: MegapotClientOptions) => {
+  const { url, origin } = rpcUrlFor(options);
+  return {
+    origin,
+    client: createPublicClient({
+      transport: http(url, {
+        retryCount: 0,
+        timeout: 15000,
+        ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+        // workerd rejects "error". viem refuses the unfollowed 3xx as not ok.
+        fetchOptions: { credentials: "omit", redirect: "manual" },
+      }),
     }),
-  });
-async function checked() {
-  const client = clientFor();
-  insist((await client.getChainId()) === 84532, "wrong_megapot_chain", 503);
+  };
+};
+async function checked(options?: MegapotClientOptions) {
+  const { client, origin } = clientFor(options);
+  insist(
+    (await client.getChainId()) === MEGAPOT_CHAIN_ID,
+    "wrong_megapot_chain",
+    503,
+  );
   const head = await client.getBlock({ blockTag: "safe" });
   const [code, wiredToken, wiredNft] = await Promise.all([
     client.getCode({ address: jackpot, blockNumber: head.number }),
@@ -69,10 +129,44 @@ async function checked() {
     "megapot_deployment_changed",
     503,
   );
-  return { client, head };
+  return { client, head, rpcOrigin: origin };
 }
-async function receiptAt(hash: string) {
-  const { client, head } = await checked(),
+/** Read-only verification of the pinned Base mainnet (8453) Megapot Jackpot deployment. */
+export async function checkMegapotDeployment(
+  options?: MegapotClientOptions,
+): Promise<MegapotDeploymentSnapshot> {
+  const { client, head, rpcOrigin } = await checked(options);
+  const currentDrawingId = await client.readContract({
+    address: jackpot,
+    abi,
+    functionName: "currentDrawingId",
+    blockNumber: head.number,
+  });
+  const state = await client.readContract({
+    address: jackpot,
+    abi,
+    functionName: "getDrawingState",
+    args: [currentDrawingId],
+    blockNumber: head.number,
+  });
+  return {
+    chainId: MEGAPOT_CHAIN_ID,
+    rpcOrigin,
+    safeBlockNumber: head.number.toString(),
+    safeBlockHash: head.hash,
+    safeBlockTimestamp: head.timestamp.toString(),
+    jackpot,
+    ticketNft: nft,
+    usdc: token,
+    codeHash,
+    currentDrawingId: currentDrawingId.toString(),
+    drawingTime: state.drawingTime.toString(),
+    ticketPrice: state.ticketPrice.toString(),
+    jackpotLock: state.jackpotLock,
+  };
+}
+async function receiptAt(hash: string, options?: MegapotClientOptions) {
+  const { client, head } = await checked(options),
     receipt = await client.getTransactionReceipt({ hash: hash as Hex });
   insist(
     receipt.status === "success" && receipt.blockNumber <= head.number,
@@ -90,8 +184,12 @@ async function receiptAt(hash: string) {
 export async function megapotPurchase(
   offer: RewardOfferInput,
   profile: RewardsProfile,
+  options?: MegapotClientOptions,
 ) {
-  const { client, head, receipt } = await receiptAt(offer.purchaseHash);
+  const { client, head, receipt } = await receiptAt(
+    offer.purchaseHash,
+    options,
+  );
   const [current, state] = await Promise.all([
     client.readContract({
       address: jackpot,
@@ -164,7 +262,7 @@ export async function megapotPurchase(
   );
   return {
     receiptHash: hashJson({
-      chainId: 84532,
+      chainId: MEGAPOT_CHAIN_ID,
       transactionHash: offer.purchaseHash,
       blockHash: receipt.blockHash,
       tickets: [...found].sort(),
@@ -176,8 +274,9 @@ export async function megapotWinnings(
   offer: RewardOfferInput,
   profile: RewardsProfile,
   claimHash?: string,
+  options?: MegapotClientOptions,
 ) {
-  const { client, head } = await checked();
+  const { client, head } = await checked(options);
   const [current, state] = await Promise.all([
     client.readContract({
       address: jackpot,
@@ -251,7 +350,7 @@ export async function megapotWinnings(
       }),
     };
   }
-  const { receipt } = await receiptAt(claimHash),
+  const { receipt } = await receiptAt(claimHash, options),
     tx = await client.getTransaction({ hash: claimHash as Hex });
   insist(
     tx.from.toLowerCase() === profile.ticketWallet &&
@@ -362,7 +461,7 @@ export async function megapotWinnings(
     blockHash: receipt.blockHash,
     blockNumber: receipt.blockNumber.toString(),
     receiptHash: hashJson({
-      chainId: 84532,
+      chainId: MEGAPOT_CHAIN_ID,
       hash: claimHash,
       blockHash: receipt.blockHash,
       ticketIds: expected,

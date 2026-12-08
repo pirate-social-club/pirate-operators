@@ -77,7 +77,7 @@ test("reward chain, Very and Megapot transports reach their fixed endpoints in w
     assert.deepEqual(calls, [
       "https://carrot.megaeth.com/rpc",
       "https://verify.very.org/api/v1/verify",
-      "https://sepolia.base.org/",
+      "https://mainnet.base.org/",
     ]);
     redirect = true;
     for (const name of ["chain", "very", "megapot"]) {

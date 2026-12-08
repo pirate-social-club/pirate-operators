@@ -6,7 +6,13 @@
 // unconfirmed registration) the wait stays a single title and line. Nothing
 // here carries a time: no journal field or hosted operation records one.
 
-export type WaitKind = "preparing" | "installing" | "registering" | "activating" | "resuming";
+export type WaitKind =
+  | "preparing"
+  | "installing"
+  | "registering"
+  | "activating"
+  | "activating-activities"
+  | "resuming";
 
 export interface ProgressFacts {
   /** The last host observation the runner recorded. */
