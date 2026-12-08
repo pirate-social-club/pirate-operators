@@ -272,9 +272,14 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
   const sqlitePath = join(tmpDir, "claims-v4.sqlite");
   const issuerA = generateKeyPairSync("ed25519");
   const issuerAPubPem = issuerA.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const issuerAPrivPem = issuerA.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const issuerB = generateKeyPairSync("ed25519");
   const issuerBPubPem = issuerB.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const issuerBPrivPem = issuerB.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const rogueIssuer = generateKeyPairSync("ed25519");
+  const roguePrivPem = rogueIssuer.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const nonEdKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const nonEdPubPem = nonEdKey.publicKey.export({ type: "spki", format: "pem" }).toString();
   const audience = "pirate-name-claim-service:pirate";
   const otherCommunityId = keccak256(stringToHex("other-community-scope"));
   const testMnemonic = "test test test test test test test test test test test junk";
@@ -363,6 +368,14 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
       /publicKeyPem/,
     );
     assert.throws(
+      () =>
+        parseClaimServerConfig({
+          ...baseConfig,
+          auth: { ...authConfig, issuers: [{ ...authConfig.issuers[0]!, publicKeyPem: nonEdPubPem }] },
+        }),
+      /Ed25519 public key/,
+    );
+    assert.throws(
       () => parseClaimServerConfig({ ...baseConfig, port: 70_000 }),
       /port/,
     );
@@ -379,14 +392,14 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
       communityId?: Hex;
       lifetimeSec?: number;
       iatOffsetSec?: number;
-      key?: typeof issuerA.privateKey;
+      keyPem?: string;
       keyId?: string;
     }) => {
       const now = Math.floor(Date.now() / 1000);
       const iat = now + (opts.iatOffsetSec ?? 0);
       const exp = iat + (opts.lifetimeSec ?? 120);
       return signEd25519ClaimAuthToken(
-        opts.key ?? issuerA.privateKey,
+        opts.keyPem ?? issuerAPrivPem,
         {
           iss: opts.issuer ?? "community-alpha",
           aud: opts.aud ?? audience,
@@ -420,26 +433,26 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
       assert.equal(health.abiSha256, PINNED_V4_FINGERPRINTS.abiSha256);
       assert.equal((await fetch(`${server1.url}/healthz`, { method: "POST" })).status, 405);
 
-      const tokenA = mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address });
+      const tokenA = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address });
 
       // 2. GET /api/pirate-names/suggest requires valid Ed25519 bearer auth (prevents anonymous RPC amplification).
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`)).status, 401);
       // Reject wrong audience, cross-community issuer, over-lifetime (>300s), expired, and rogue-key tokens!
-      const wrongAud = mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, aud: "wrong-aud" });
+      const wrongAud = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, aud: "wrong-aud" });
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${wrongAud}` } })).status, 401);
-      const crossCommunity = mintToken({
+      const crossCommunity = await mintToken({
         subjectId: "member-a",
         recipient: stack.accounts.memberA.address,
         issuer: "community-beta",
         communityId: pirate.scopeAuth.communityId,
-        key: issuerB.privateKey,
+        keyPem: issuerBPrivPem,
       });
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${crossCommunity}` } })).status, 401);
-      const overLifetime = mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, lifetimeSec: 600 });
+      const overLifetime = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, lifetimeSec: 600 });
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${overLifetime}` } })).status, 401);
-      const expiredTok = mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, iatOffsetSec: -200, lifetimeSec: 60 });
+      const expiredTok = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, iatOffsetSec: -200, lifetimeSec: 60 });
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${expiredTok}` } })).status, 401);
-      const rogueTok = mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, key: rogueIssuer.privateKey });
+      const rogueTok = await mintToken({ subjectId: "member-a", recipient: stack.accounts.memberA.address, keyPem: roguePrivPem });
       assert.equal((await fetch(`${server1.url}/api/pirate-names/suggest`, { headers: { authorization: `Bearer ${rogueTok}` } })).status, 401);
 
       // Valid Ed25519 token gets a canonical 8-63 char available suggestion.
@@ -482,7 +495,7 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
 
       // 4. One handle per person (Blocker 2):
       //    (a) Same subjectId with a new idempotencyKey and DIFFERENT recipient MUST fail 409 already_claimed!
-      const tokenASecondAddr = mintToken({ subjectId: "member-a", recipient: addrC });
+      const tokenASecondAddr = await mintToken({ subjectId: "member-a", recipient: addrC });
       const secondForSameSubject = await fetch(`${server1.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenASecondAddr}` },
@@ -492,7 +505,7 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
       assert.equal(((await secondForSameSubject.json()) as Record<string, unknown>).error, "already_claimed");
 
       //    (b) Different subjectId with the SAME recipient MUST ALSO fail 409 already_claimed!
-      const tokenOtherSubjSameRecip = mintToken({ subjectId: "member-impostor", recipient: stack.accounts.memberA.address });
+      const tokenOtherSubjSameRecip = await mintToken({ subjectId: "member-impostor", recipient: stack.accounts.memberA.address });
       const secondForSameRecip = await fetch(`${server1.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenOtherSubjSameRecip}` },
@@ -503,7 +516,7 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
 
       //    (c) Concurrent race: two simultaneous POSTs with DIFFERENT idempotencyKeys and labels for the SAME subject
       //        must atomically admit strictly ONE claim and reject the loser with 409 already_claimed (zero leaked slot/budget)!
-      const tokenRaceSubj = mintToken({ subjectId: "member-race-subj", recipient: addrC });
+      const tokenRaceSubj = await mintToken({ subjectId: "member-race-subj", recipient: addrC });
       const [raceS1, raceS2] = await Promise.all([
         fetch(`${server1.url}/api/pirate-names/claims`, {
           method: "POST",
@@ -521,8 +534,8 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
 
       //    (d) Concurrent race: two simultaneous POSTs with DIFFERENT subjects for the SAME recipient
       //        must atomically admit strictly ONE claim and reject the loser with 409 already_claimed!
-      const tokenRaceRecip1 = mintToken({ subjectId: "member-race-r1", recipient: addrD });
-      const tokenRaceRecip2 = mintToken({ subjectId: "member-race-r2", recipient: addrD });
+      const tokenRaceRecip1 = await mintToken({ subjectId: "member-race-r1", recipient: addrD });
+      const tokenRaceRecip2 = await mintToken({ subjectId: "member-race-r2", recipient: addrD });
       const [raceR1, raceR2] = await Promise.all([
         fetch(`${server1.url}/api/pirate-names/claims`, {
           method: "POST",
@@ -586,7 +599,7 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
         // Expired-unconsumed recovery: if an account's first attempt fails and expires past deadline,
         // the SAME subject + recipient can reclaim once, and then is permanently capped at one settled handle!
         failNextGrant = true;
-        const tokenRecover = mintToken({ subjectId: "member-recover", recipient: addrE });
+        const tokenRecover = await mintToken({ subjectId: "member-recover", recipient: addrE });
         const failedFirst = await fetch(`${server2.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecover}` },
@@ -614,7 +627,7 @@ test("Claim HTTP server enforces Ed25519 per-community auth, authenticated /sugg
         assert.equal(((await recovered.json()) as PirateClaimView).state, "consumed");
 
         // Once settled, a third attempt by that subject fails 409 already_claimed.
-        const tokenRecoverOtherAddr = mintToken({ subjectId: "member-recover", recipient: addrF });
+        const tokenRecoverOtherAddr = await mintToken({ subjectId: "member-recover", recipient: addrF });
         const blockedAfterSettle = await fetch(`${server2.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${tokenRecoverOtherAddr}` },

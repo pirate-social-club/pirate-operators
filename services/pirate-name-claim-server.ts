@@ -39,7 +39,7 @@ import {
 import {
   ClaimAuthError,
   createEd25519TokenVerifier,
-  parseEd25519PublicKey,
+  parseEd25519PublicKeyDer,
   signEd25519ClaimAuthToken,
   type ClaimAuthConfig,
   type ClaimAuthTokenPayload,
@@ -206,7 +206,7 @@ export function createEd25519BearerAuthenticator(
   const verify = createEd25519TokenVerifier(auth, expectedCommunityId, nowSec);
   return async (request: Request): Promise<PirateClaimSubject | null> => {
     try {
-      return verify(request.headers.get("authorization"));
+      return await verify(request.headers.get("authorization"));
     } catch (error) {
       if (error instanceof ClaimAuthError) {
         throw new PirateClaimServiceError("unauthorized", 401, error.message);
@@ -406,7 +406,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       }
       requireNonzeroBytes32(entry.communityId, "invalid_config");
       const publicKeyPem = typeof entry.publicKeyPem === "string" ? entry.publicKeyPem : "";
-      parseEd25519PublicKey(publicKeyPem, `auth.issuers[${idx}].publicKeyPem`);
+      parseEd25519PublicKeyDer(publicKeyPem, `auth.issuers[${idx}].publicKeyPem`);
       const dedupKey = `${issuer}\0${keyId}`;
       if (seenIssuers.has(dedupKey)) {
         throw new Error(`invalid_config: duplicate issuer/keyId (${issuer}/${keyId})`);

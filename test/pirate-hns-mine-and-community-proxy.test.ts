@@ -8,12 +8,16 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { build } from "esbuild";
+import { Miniflare } from "miniflare";
 import { getAddress, keccak256, stringToHex, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import { isCanonicalSharedLabel } from "../packages/community-names/v4-codec.ts";
@@ -50,6 +54,7 @@ test("GET /api/pirate-names/mine tracks claim lifecycle, enforces fail-closed ac
   const sqlitePath = join(tmpDir, "claims-mine.sqlite");
   const issuerA = generateKeyPairSync("ed25519");
   const issuerAPubPem = issuerA.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const issuerAPrivPem = issuerA.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const audience = "pirate-name-claim-service:pirate";
   const testMnemonic = "test test test test test test test test test test test junk";
   const walletA = mnemonicToAccount(testMnemonic, { addressIndex: 11 }).address;
@@ -128,7 +133,7 @@ test("GET /api/pirate-names/mine tracks claim lifecycle, enforces fail-closed ac
     const mint = (subjectId: string, recipient: Address) => {
       const iat = Math.floor(Date.now() / 1000);
       return signEd25519ClaimAuthToken(
-        issuerA.privateKey,
+        issuerAPrivPem,
         {
           iss: "community-alpha",
           aud: audience,
@@ -145,8 +150,8 @@ test("GET /api/pirate-names/mine tracks claim lifecycle, enforces fail-closed ac
     try {
       // 1. /mine requires authentication (401) and rejects non-GET (405).
       assert.equal((await fetch(`${server.url}/api/pirate-names/mine`)).status, 401);
-      const tokenA = mint("acct-a", walletA);
-      const tokenB = mint("acct-b", walletB);
+      const tokenA = await mint("acct-a", walletA);
+      const tokenB = await mint("acct-b", walletB);
       assert.equal(
         (await fetch(`${server.url}/api/pirate-names/mine`, { method: "POST", headers: { authorization: `Bearer ${tokenA}` } })).status,
         405,
@@ -201,7 +206,7 @@ test("GET /api/pirate-names/mine tracks claim lifecycle, enforces fail-closed ac
       })).json()) as PirateNameMineView;
       assert.equal(mineExpired.claim?.state, "expired-unconsumed");
 
-      const otherSubjectSameWallet = mint("acct-other-device", walletA);
+      const otherSubjectSameWallet = await mint("acct-other-device", walletA);
       const mineOtherAfterExpired = (await (await fetch(`${server.url}/api/pirate-names/mine`, {
         headers: { authorization: `Bearer ${otherSubjectSameWallet}` },
       })).json()) as PirateNameMineView;
@@ -241,7 +246,7 @@ test("GET /api/pirate-names/mine tracks claim lifecycle, enforces fail-closed ac
       })).json()) as PirateClaimView;
       assert.equal(settledB.state, "consumed");
 
-      const conflictedToken = mint("acct-a", walletB);
+      const conflictedToken = await mint("acct-a", walletB);
       const conflictRes = await fetch(`${server.url}/api/pirate-names/mine`, {
         headers: { authorization: `Bearer ${conflictedToken}` },
       });
@@ -579,6 +584,294 @@ test("Community server optional /api/pirate-names proxy stays 404 when unconfigu
     }
   } finally {
     await runtime.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
+    await stack.dispose();
+  }
+});
+
+test("Compiled community Worker boots cleanly in workerd, mints WebCrypto Ed25519 bearer tokens inside workerd, and Node claim server verifies and settles them", { timeout: 90_000 }, async () => {
+  const stack = await startLocalV4Stack();
+  const tmpDir = makeTempDir("pirate-workerd-proxy-");
+  const sqlitePath = join(tmpDir, "claims-workerd.sqlite");
+  const browserUser = privateKeyToAccount(`0x${"44".repeat(32)}`);
+  const audience = "pirate-name-claim-service:pirate";
+  const communityId = firstSong.directoryProfile.communityId;
+  const workerKey = generateKeyPairSync("ed25519");
+  const workerPubPem = workerKey.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const workerPrivPem = workerKey.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+  // Compile the real Cloudflare Worker bundle exactly as `test/community-worker.test.ts` does.
+  const bundle = await build({
+    entryPoints: ["services/community-application.ts"],
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    target: "es2024",
+    external: ["node:*"],
+    minify: true,
+    logLevel: "silent",
+  });
+  const workerScript = bundle.outputFiles[0]!.text;
+  assert.ok(!workerScript.includes("pirate-name-claims-v4.sql"), "compiled Worker must not pull Node claim server schema URL");
+  assert.ok(!workerScript.includes("node:sqlite"), "compiled Worker must not pull node:sqlite");
+  assert.ok(!workerScript.includes("node:http"), "compiled Worker must not pull node:http");
+
+  const applyWorkerMigrations = async (db: Awaited<ReturnType<Miniflare["getD1Database"]>>) => {
+    for (const name of [
+      "0001_setup.sql",
+      "0002_first_song.sql",
+      "0003_publication_journal.sql",
+      "0004_creator_connection.sql",
+    ]) {
+      const sql = await readFile(`apps/community-wizard/infra/migrations/${name}`, "utf8");
+      await db.batch(
+        sql
+          .replace(/--[^\n]*/g, "")
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => db.prepare(s)),
+      );
+    }
+  };
+
+  let unconfiguredMf: Miniflare | undefined;
+  let configuredMf: Miniflare | undefined;
+  let claimServer: Awaited<ReturnType<typeof startPirateNameClaimServer>> | undefined;
+  try {
+    // 1. Unconfigured compiled Worker boots cleanly in workerd and returns 404 on /api/pirate-names/*.
+    unconfiguredMf = new Miniflare({
+      modules: true,
+      script: workerScript,
+      compatibilityDate: "2026-08-06",
+      compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
+      d1Databases: ["DB"],
+      bindings: {
+        PLAN_ID: firstSong.planId,
+        APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
+        CREATOR_PROFILE_HASH: `0x${"b".repeat(64)}`,
+      },
+    });
+    await applyWorkerMigrations(await unconfiguredMf.getD1Database("DB"));
+    const uncfgMine = await unconfiguredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/mine`);
+    assert.equal(uncfgMine.status, 404);
+    const uncfgClaims = await unconfiguredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/claims`, {
+      method: "POST",
+      headers: { origin: firstSong.origin, "content-type": "application/json" },
+      body: JSON.stringify({ idempotencyKey: "uncfg-key-00001", label: "uncfglabel1" }),
+    });
+    assert.equal(uncfgClaims.status, 404);
+
+    // 2. Start live Node claim server trusting ONLY `compiled-worker-community` / `wk1`.
+    const pirate = await stack.admitTld({
+      tld: "pirate",
+      authTag: "pirate-workerd-epoch-1",
+      scopeTag: "pirate-workerd-scope-1",
+      communityId,
+    });
+    const proofs: V4ScopeProofPort = {
+      async verifyNamespace() {
+        return { namespaceAuthorizationHash: pirate.authHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
+      },
+      async verifyScope() {
+        return { evidenceHash: pirate.scopeAuth.evidenceHash, validUntil: (await stack.currentNow()) + 3600n, finish: async () => {} };
+      },
+    };
+    claimServer = await startPirateNameClaimServer({
+      config: {
+        host: "127.0.0.1",
+        port: 0,
+        tld: "pirate",
+        sqlitePath,
+        rpcUrl: stack.rpcUrl,
+        source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        maxSourceAgeSeconds: 300,
+        authorization: pirate.scopeAuth,
+        timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+        gas: {
+          gasLimit: 500_000n,
+          maxFeePerGas: 2_000_000_000n,
+          maxPriorityFeePerGas: 1_000_000_000n,
+          budgetBucket: keccak256(stringToHex("workerd-proxy-budget")),
+          budgetLimitWei: 10_000_000_000_000_000n,
+        },
+        auth: {
+          audience,
+          maxTokenLifetimeSeconds: 300,
+          clockSkewSeconds: 30,
+          issuers: [
+            {
+              issuer: "compiled-worker-community",
+              communityId,
+              publicKeyPem: workerPubPem,
+              keyId: "wk1",
+            },
+          ],
+        },
+        suggestMaxAttempts: 6,
+      },
+      proofs,
+      sourceOptions: stack.sourceOptions,
+      signGrant: (typedData) => stack.accounts.grantSigner.signTypedData(typedData as never),
+      submitterAddress: stack.accounts.submitter.address,
+      signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+      afterBroadcast: async () => { await stack.settle(); },
+    });
+
+    // 3. Boot compiled Worker in workerd WITH proxy configured and forward outboundService -> live Node claim server.
+    const capturedTokens: string[] = [];
+    let injectRedirect = false;
+    const upstreamBase = "https://claim-service.invalid";
+    configuredMf = new Miniflare({
+      modules: true,
+      script: workerScript,
+      compatibilityDate: "2026-08-06",
+      compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
+      d1Databases: ["DB"],
+      bindings: {
+        PLAN_ID: firstSong.planId,
+        APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
+        CREATOR_PROFILE_HASH: `0x${"b".repeat(64)}`,
+        PIRATE_NAMES_PROXY_CONFIG_JSON: JSON.stringify({
+          claimServiceBaseUrl: upstreamBase,
+          issuer: "compiled-worker-community",
+          audience,
+          communityId,
+          keyId: "wk1",
+          tokenLifetimeSeconds: 60,
+        }),
+        PIRATE_NAMES_PROXY_SIGNING_KEY_PEM: workerPrivPem,
+      },
+      outboundService: async (request: {
+        url: string;
+        method: string;
+        headers: { get(name: string): string | null };
+        text(): Promise<string>;
+      }) => {
+        const reqUrl = new URL(request.url);
+        assert.equal(reqUrl.origin, upstreamBase, `unexpected outbound request to ${request.url}`);
+        const authHeader = request.headers.get("authorization") ?? "";
+        assert.match(authHeader, /^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+        capturedTokens.push(authHeader.slice("Bearer ".length));
+        if (injectRedirect) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://attacker.invalid/steal-token" },
+          });
+        }
+        const forwardHeaders: Record<string, string> = {
+          accept: request.headers.get("accept") ?? "application/json",
+          authorization: authHeader,
+        };
+        const ct = request.headers.get("content-type");
+        if (ct) forwardHeaders["content-type"] = ct;
+        const body = request.method === "POST" ? await request.text() : undefined;
+        const upstreamRes = await fetch(`${claimServer!.url}${reqUrl.pathname}${reqUrl.search}`, {
+          method: request.method,
+          headers: forwardHeaders,
+          ...(body !== undefined ? { body } : {}),
+        });
+        const respHeaders = new Headers();
+        const respCt = upstreamRes.headers.get("content-type");
+        if (respCt) respHeaders.set("content-type", respCt);
+        const retryAfter = upstreamRes.headers.get("retry-after");
+        if (retryAfter) respHeaders.set("retry-after", retryAfter);
+        return new Response(await upstreamRes.text(), {
+          status: upstreamRes.status,
+          headers: respHeaders,
+        });
+      },
+    });
+
+    const db = await configuredMf.getD1Database("DB");
+    await applyWorkerMigrations(db);
+
+    // Seed a real SIWE session in the Worker's D1 database.
+    const authCtx = { communityId, origin: firstSong.origin };
+    const challenge = await loginChallenge(db as never, authCtx, browserUser.address);
+    const sig = await browserUser.signMessage({ message: challenge.message });
+    const verified = await loginVerify(db as never, authCtx, challenge.id, sig, verifyLoginOffline);
+    const cookiePair = verified.cookie.split(";")[0]!;
+    const csrf = verified.csrf;
+
+    // Signed-out request rejected 401 before minting any token.
+    const signedOutRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/mine`);
+    assert.equal(signedOutRes.status, 401);
+    assert.equal(capturedTokens.length, 0);
+
+    // Signed-in GET /mine mints Ed25519 token inside workerd -> Node claim server verifies it -> 200 claim: null.
+    const mineBeforeRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/mine`, {
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(mineBeforeRes.status, 200);
+    assert.deepEqual(await mineBeforeRes.json(), {
+      schema: "pirate.v4-name-mine/1",
+      tld: "pirate",
+      claim: null,
+    });
+
+    // Signed-in GET /suggest mints Ed25519 token inside workerd -> Node claim server verifies -> 200 valid label.
+    const suggestRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/suggest`, {
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(suggestRes.status, 200);
+    const suggestion = (await suggestRes.json()) as PirateClaimSuggestionView;
+    assert.ok(isCanonicalSharedLabel(suggestion.label, 8));
+
+    // Signed-in POST /claims with Origin + CSRF mints Ed25519 token inside workerd -> Node claim server settles on-chain!
+    const claimRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/claims`, {
+      method: "POST",
+      headers: {
+        origin: firstSong.origin,
+        cookie: cookiePair,
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "workerd-claim-00001", label: suggestion.label }),
+    });
+    assert.equal(claimRes.status, 200);
+    const settled = (await claimRes.json()) as PirateClaimView;
+    assert.equal(settled.state, "consumed");
+    assert.equal(settled.label, suggestion.label);
+    assert.equal(settled.recipient, getAddress(browserUser.address));
+    assert.ok(settled.receipt);
+
+    // Signed-in GET /mine now returns the settled claim verified across workerd -> Node claim server!
+    const mineAfterRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/mine`, {
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(mineAfterRes.status, 200);
+    assert.deepEqual(await mineAfterRes.json(), {
+      schema: "pirate.v4-name-mine/1",
+      tld: "pirate",
+      claim: settled,
+    });
+
+    // Confirm every call minted a fresh WebCrypto Ed25519 token inside workerd with expected header & claims.
+    assert.equal(capturedTokens.length, 4);
+    const [headerB64, payloadB64] = capturedTokens[0]!.split(".");
+    const decodedHeader = JSON.parse(Buffer.from(headerB64!, "base64url").toString("utf8")) as Record<string, unknown>;
+    const decodedPayload = JSON.parse(Buffer.from(payloadB64!, "base64url").toString("utf8")) as Record<string, unknown>;
+    assert.deepEqual(decodedHeader, { alg: "EdDSA", typ: "pirate-claim-auth+jwt", kid: "wk1" });
+    assert.equal(decodedPayload.iss, "compiled-worker-community");
+    assert.equal(decodedPayload.aud, audience);
+    assert.equal(decodedPayload.communityId, communityId.toLowerCase());
+    assert.equal(decodedPayload.recipient, getAddress(browserUser.address));
+
+    // Confirm workerd refuses a 302 redirect from upstream (fail-closed 503, never follows to attacker origin).
+    injectRedirect = true;
+    const redirectRes = await configuredMf.dispatchFetch(`${firstSong.origin}/api/pirate-names/mine`, {
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(redirectRes.status, 503);
+    assert.equal(((await redirectRes.json()) as Record<string, unknown>).error, "claim_service_unavailable");
+    assert.equal(capturedTokens.length, 5);
+  } finally {
+    if (configuredMf) await configuredMf.dispose();
+    if (unconfiguredMf) await unconfiguredMf.dispose();
+    if (claimServer) await claimServer.close();
     rmSync(tmpDir, { recursive: true, force: true });
     await stack.dispose();
   }

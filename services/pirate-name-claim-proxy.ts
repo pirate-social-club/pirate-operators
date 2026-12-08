@@ -2,16 +2,19 @@
 // Disabled/unmounted (404) unless explicitly configured. Authenticates browser
 // requests via the community's signed-in session cookie (plus Origin + X-CSRF-Token
 // on POST /api/pirate-names/claims), derives subjectId and recipient strictly from
-// the verified server-side session, mints a short-lived Ed25519 bearer token
-// carrying (iss, aud, communityId, kid, subjectId, recipient), and forwards to the
-// standalone V4 claim service.
-import type { KeyObject } from "node:crypto";
+// the verified server-side session, mints a short-lived WebCrypto Ed25519 bearer
+// token carrying (iss, aud, communityId, kid, subjectId, recipient), and forwards
+// to the standalone V4 claim service.
 import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Hex } from "viem";
 import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody } from "../packages/community/common.ts";
 import { requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
-import { parseEd25519PrivateKey, signEd25519ClaimAuthToken } from "./pirate-name-claim-auth.ts";
+import {
+  importEd25519PrivateKey,
+  parseEd25519PrivateKeyDer,
+  signEd25519ClaimAuthToken,
+} from "./pirate-name-claim-auth.ts";
 
 export interface PirateNamesProxyConfig {
   claimServiceBaseUrl: string;
@@ -19,7 +22,7 @@ export interface PirateNamesProxyConfig {
   audience: string;
   communityId: Hex;
   keyId?: string;
-  signingKeyPem: string | KeyObject;
+  signingKeyPem: string | CryptoKey;
   tokenLifetimeSeconds?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -31,7 +34,7 @@ export interface ParsedPirateNamesProxyConfig {
   audience: string;
   communityId: Hex;
   keyId: string;
-  signingKey: KeyObject;
+  getSigningKey: () => Promise<CryptoKey>;
   tokenLifetimeSeconds: number;
   timeoutMs: number;
   fetch: typeof fetch;
@@ -53,12 +56,26 @@ function parseHttpBaseUrl(value: unknown, label: string): string {
   return value.replace(/\/+$/, "");
 }
 
-function parseProxySigningKey(input: string | KeyObject): KeyObject {
-  try {
-    return parseEd25519PrivateKey(input, "signingKeyPem");
-  } catch (error) {
-    throw new Error(`invalid_proxy_config: ${error instanceof Error ? error.message : String(error)}`);
+function createSigningKeyLoader(input: string | CryptoKey): () => Promise<CryptoKey> {
+  if (typeof input === "string") {
+    try {
+      parseEd25519PrivateKeyDer(input, "signingKeyPem");
+    } catch (error) {
+      throw new Error(`invalid_proxy_config: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else {
+    const algName = (input.algorithm as { name?: string } | undefined)?.name;
+    if (input.type !== "private" || algName?.toUpperCase() !== "ED25519") {
+      throw new Error("invalid_proxy_config: signingKeyPem must be an Ed25519 private key");
+    }
   }
+  let cached: Promise<CryptoKey> | undefined;
+  return () => {
+    if (!cached) {
+      cached = importEd25519PrivateKey(input, "signingKeyPem");
+    }
+    return cached;
+  };
 }
 
 export function parsePirateNamesProxyConfig(
@@ -85,7 +102,7 @@ export function parsePirateNamesProxyConfig(
   if (expectedCommunityId && raw.communityId.toLowerCase() !== expectedCommunityId.toLowerCase()) {
     throw new Error("invalid_proxy_config: communityId does not match community application identity");
   }
-  const signingKey = parseProxySigningKey(raw.signingKeyPem);
+  const getSigningKey = createSigningKeyLoader(raw.signingKeyPem);
   const tokenLifetimeSeconds = Number(raw.tokenLifetimeSeconds ?? 60);
   if (!Number.isSafeInteger(tokenLifetimeSeconds) || tokenLifetimeSeconds < 1 || tokenLifetimeSeconds > 300) {
     throw new Error("invalid_proxy_config: tokenLifetimeSeconds must be between 1 and 300");
@@ -100,10 +117,10 @@ export function parsePirateNamesProxyConfig(
     audience,
     communityId: raw.communityId,
     keyId,
-    signingKey,
+    getSigningKey,
     tokenLifetimeSeconds,
     timeoutMs,
-    fetch: raw.fetch ?? globalThis.fetch,
+    fetch: raw.fetch ?? ((input, init) => globalThis.fetch(input, init)),
   };
 }
 
@@ -153,7 +170,7 @@ export interface PirateNamesProxyPorts {
 function isParsedConfig(
   cfg: PirateNamesProxyConfig | ParsedPirateNamesProxyConfig,
 ): cfg is ParsedPirateNamesProxyConfig {
-  return "signingKey" in cfg;
+  return "getSigningKey" in cfg;
 }
 
 /** Same-origin community-server proxy for `/api/pirate-names/{mine,suggest,quote,claims,claims/:requestId}`. */
@@ -239,9 +256,16 @@ export async function pirateNamesCommunityProxyApi(
       });
     }
 
+    let signingKey: CryptoKey;
+    try {
+      signingKey = await config.getSigningKey();
+    } catch {
+      return reply({ error: "pirate_names_proxy_misconfigured", message: "claim proxy signing key could not be imported" }, 503);
+    }
+
     const iat = Math.floor(now / 1000);
-    const token = signEd25519ClaimAuthToken(
-      config.signingKey,
+    const token = await signEd25519ClaimAuthToken(
+      signingKey,
       {
         iss: config.issuer,
         aud: config.audience,
@@ -259,7 +283,9 @@ export async function pirateNamesCommunityProxyApi(
     try {
       upstreamRes = await config.fetch(upstreamUrl, {
         method,
-        redirect: "error",
+        // Cloudflare workerd only permits "follow" or "manual" (rejecting "error");
+        // use "manual" and fail closed on any 3xx response so bearer tokens are never redirected.
+        redirect: "manual",
         signal: AbortSignal.timeout(config.timeoutMs),
         headers: {
           accept: "application/json",
@@ -270,6 +296,10 @@ export async function pirateNamesCommunityProxyApi(
       });
     } catch {
       return reply({ error: "claim_service_unavailable", message: "claim service is temporarily unavailable" }, 503);
+    }
+
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      return reply({ error: "claim_service_unavailable", message: "claim service redirected unexpectedly" }, 503);
     }
 
     let parsedBody: unknown;
