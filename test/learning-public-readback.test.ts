@@ -1068,7 +1068,6 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
         source: danceSource,
         rendererService: "dance-renderer",
         rendererStateRoot: "/var/lib/pirate/dance-renderer",
-        rendererUpstreamUrl: "https://renderer.test/render",
         publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
       },
     });
@@ -1169,6 +1168,15 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
       ),
     );
     assert.ok(rendererActor.bindings.some((b) => b.name === "DB" && b.d1 === true));
+    assert.ok(rendererActor.bindings.some((b) => b.name === "MEDIA" && b.r2 === true));
+    assert.ok(
+      rendererActor.bindings.some(
+        (b) =>
+          b.name === "COMMUNITY_DANCE_RENDERER_SERVICE" &&
+          b.service === "community-dance-renderer",
+      ),
+    );
+    assert.equal(produced.communityDanceRenderer, true);
     assert.equal(mergedGraph.stateRoots["karaoke-operator"], "/var/lib/pirate/operator");
     for (const expected of [
       "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
@@ -1181,11 +1189,12 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
       "KARAOKE_SIGNER_PRIVATE_KEY",
       "COMMUNITY_SPEECH_SERVICE",
       "community-speech.sock",
+      "COMMUNITY_DANCE_RENDERER_SERVICE",
+      "community-dance-renderer.sock",
       "operator.mjs",
       "dance-renderer.mjs",
       "SpeechBudget",
       "ServiceState",
-      "RENDERER_UPSTREAM_URL",
       "/run/pirate/secrets/operator-signer.key",
     ]) {
       assert.ok(
@@ -1193,6 +1202,31 @@ test("Linux Web2 release producer emits combined activity + Dance V2 bindings an
         `rendered workerd config missing ${expected}`,
       );
     }
+    assert.equal(
+      renderedConfig.includes("RENDERER_UPSTREAM_URL"),
+      false,
+      "live Dance graph must not bind RENDERER_UPSTREAM_URL",
+    );
+    assert.ok(
+      /name="dance-renderer"[\s\S]*?globalOutbound="deny"/.test(renderedConfig),
+      "live dance-renderer actor must run with globalOutbound=\"deny\"",
+    );
+    // Live graphs without fixtureTransport must refuse RENDERER_UPSTREAM_URL.
+    const fixtureOnlyDance = buildWeb2PrivatePracticeReleaseBindings({
+      deployment,
+      dance: {
+        policy: dancePolicy as never,
+        source: danceSource,
+        rendererService: "dance-renderer",
+        rendererStateRoot: "/var/lib/pirate/dance-renderer",
+        rendererUpstreamUrl: "https://renderer.test/render",
+        publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
+      },
+    });
+    assert.throws(
+      () => applyWeb2PrivatePracticeToGraph(baseGraph, fixtureOnlyDance),
+      /dance_renderer_upstream_url_fixture_only/,
+    );
     assert.equal(
       (renderedConfig.match(/COMMUNITY_SPEECH_SERVICE/g) ?? []).length,
       2,

@@ -28,6 +28,16 @@ import {
   syncDirectory,
 } from "./backend-state.ts";
 import { communitySpeechSocket } from "./community-release-path.ts";
+import {
+  PINNED_FFMPEG_MAJOR,
+  PINNED_FFMPEG_MINOR,
+  REQUIRED_FFMPEG_ENCODERS,
+  type PinnedFfmpegObservation,
+} from "./community-dance-renderer-service.ts";
+import {
+  fetchCommunityDanceRendererSocket,
+  verifyCommunityDanceRendererSocket,
+} from "./community-dance-renderer-socket.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
@@ -287,6 +297,49 @@ export async function runWeb2Native(configPath: string) {
     deployment.directoryProfile.communityId,
     deployment.origin,
   );
+  const communityDanceRenderer = graph.actors.some((actor) =>
+    actor.bindings.some((b) => b.service === "community-dance-renderer"),
+  );
+  if (communityDanceRenderer) {
+    const rendererSocket = await verifyCommunityDanceRendererSocket(
+      graph.readbackKeyFile,
+    );
+    const healthRes = await fetchCommunityDanceRendererSocket(
+      rendererSocket,
+      new Request("https://community-dance-renderer.internal/health", {
+        method: "GET",
+      }),
+      5_000,
+    );
+    assert(healthRes.ok, "community_dance_renderer_unhealthy");
+    const health = (await healthRes.json()) as {
+      ok?: boolean;
+      ffmpeg?: PinnedFfmpegObservation;
+    };
+    assert(
+      health.ok === true &&
+        health.ffmpeg &&
+        health.ffmpeg.major === PINNED_FFMPEG_MAJOR &&
+        health.ffmpeg.minor === PINNED_FFMPEG_MINOR &&
+        typeof health.ffmpeg.ffmpegVersion === "string" &&
+        health.ffmpeg.ffmpegVersion === health.ffmpeg.ffprobeVersion &&
+        Array.isArray(health.ffmpeg.encoders) &&
+        REQUIRED_FFMPEG_ENCODERS.every((enc) =>
+          health.ffmpeg!.encoders.includes(enc),
+        ),
+      "community_dance_renderer_ffmpeg_unpinned",
+    );
+    process.stderr.write(
+      JSON.stringify({
+        event: "web2-launch-dance-renderer-verified",
+        socketPath: rendererSocket,
+        ffmpegVersion: health.ffmpeg.ffmpegVersion,
+        ffprobeVersion: health.ffmpeg.ffprobeVersion,
+        encoders: health.ffmpeg.encoders,
+        at: Date.now(),
+      }) + "\n",
+    );
+  }
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
@@ -346,6 +399,7 @@ export async function runWeb2Native(configPath: string) {
         true,
         communitySpeech,
         communityTelegram,
+        communityDanceRenderer,
       ),
     );
     await syncDirectory(scratch);
