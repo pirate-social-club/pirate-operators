@@ -34,6 +34,10 @@ import {
   web2TelegramPolicyIsWizardManaged,
 } from "./web2-telegram-release.ts";
 import { validateWeb2LivePolicy } from "./web2-live-release.ts";
+import {
+  assertDurablePirateNamesSigningKeyStorage,
+  validateWeb2PirateNamesPolicy,
+} from "./web2-pirate-names-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
@@ -163,6 +167,14 @@ export async function createProductionWeb2BootstrapInputs(
   }
   if (bindingPolicy.live) {
     validateWeb2LivePolicy(bindingPolicy.live);
+  }
+  if (bindingPolicy.pirateNames) {
+    validateWeb2PirateNamesPolicy(bindingPolicy.pirateNames, bindingPolicy.origin);
+    if (bindingPolicy.pirateNames.enabled) {
+      await assertDurablePirateNamesSigningKeyStorage(
+        bindingPolicy.pirateNames.signingKeyFile,
+      );
+    }
   }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
