@@ -11,6 +11,14 @@ import { promisify } from "node:util";
 import { hashTypedData, recoverTypedDataAddress, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
+import {
+  buildWeb2PrivatePracticeReleaseBindings,
+  type CanonicalDanceSourceV2Json,
+} from "../deploy/linux/web2-private-practice-release.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
+import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import type { PublishedMediaSong } from "../packages/community-media/contracts.ts";
@@ -1000,5 +1008,312 @@ test(
         "code" in error &&
         error.code === "media_posting_decision_safe_view_unavailable",
     );
+  },
+);
+
+test(
+  "installed Web2 private-v2 bindings wire controller-signed CommunityMediaPostingDecision into resolveWeb2PrivateDanceV2Inputs and /api/capabilities",
+  { timeout: 60000 },
+  async (t) => {
+    const f = await walletAuthorityFixture();
+    const runtime = await communityRuntime();
+    t.after(async () => {
+      await runtime.dispose();
+      await f.close();
+    });
+    for (const migration of [
+      "0015_community_media.sql",
+      "0016_dance.sql",
+      "0017_dance_canonical_controls.sql",
+      "0022_dance_private_practice.sql",
+      "0023_dance_private_verdict_release.sql",
+    ]) {
+      const sql = await readFile(
+        new URL(`../apps/community-wizard/infra/migrations/${migration}`, import.meta.url),
+        "utf8",
+      );
+      await runtime.db.batch(
+        sql
+          .replace(/--[^\n]*/g, "")
+          .trim()
+          .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => runtime.db.prepare(s)),
+      );
+    }
+
+    const controllerAccount = privateKeyToAccount(`0x${"4".padStart(64, "0")}`);
+    const foreignSigner = privateKeyToAccount(`0x${"6".padStart(64, "0")}`);
+    const c = f.config;
+    const d: Web2CommunityDeploymentProfile = {
+      schema: "pirate.community-deployment/2",
+      origin: c.app.origin,
+      name: c.app.label,
+      planId: "0x" + "a".repeat(64),
+      postingPeriod: "fixture",
+      rpcUrl: "https://rpc.fixture",
+      ipfsGateways: [],
+      managedOrigin: "https://managed.fixture",
+      directoryProfile: {
+        schema: "pirate.web2-directory/3",
+        chainId: 6343,
+        directory: c.directory,
+        directoryCodeHash: hex(41),
+        directoryAbiSha256: hex(42),
+        sourceCommit: "1".repeat(40),
+        deploymentBlock: "1",
+        communityId: c.communityId,
+        communityKey: c.communityKey,
+        installationId: c.installationId,
+      },
+      posts: {
+        address: c.postsContract,
+        runtimeCodeHash: hex(43),
+        deploymentBlock: "1",
+      },
+      freshness: { maxSafeBlockAgeSeconds: "300" },
+    } as Web2CommunityDeploymentProfile;
+
+    const learnerConsentText = "Dance learner consent fixture";
+    const reviewerConsentText = "Dance reviewer consent fixture";
+    const mediaPolicyDocument = canonical(DANCE_PRIVATE_MEDIA_POLICY);
+    const dancePolicy: DancePrivatePolicyV2 = {
+      version: "pirate.dance-private-policy/2",
+      configurationRevision: c.configurationRevision,
+      rulesEpoch: 1,
+      mediaEpoch: 1,
+      captureTtlMs: 300_000,
+      consent: {
+        version: "dance-consent-v2",
+        termsHash: hashText(learnerConsentText),
+        publicityPolicyHash: hashText("publicity"),
+        text: learnerConsentText,
+        admission: "admitted",
+      },
+      reviewerConsent: {
+        version: "reviewer-consent-v2",
+        termsHash: hashText(reviewerConsentText),
+        publicityPolicyHash: hashText("publicity"),
+        text: reviewerConsentText,
+        admission: "admitted",
+      },
+      rulesDocument: "Dance rules",
+      rubricText: "Dance rubric",
+      mediaPolicyDocument,
+    };
+    const dancePin = {
+      directory: c.directory as `0x${string}`,
+      directoryRuntimeHash: hashText("dir") as Hex,
+      consentRegistry: c.learningRecords as `0x${string}`,
+      consentRegistryRuntimeHash: hashText("learning") as Hex,
+      posts: c.postsContract as `0x${string}`,
+      postsRuntimeHash: hashText("posts") as Hex,
+      executionRule: hashText("rule") as Hex,
+      learnerConsentPolicyHash: hashText("learner-policy") as Hex,
+      reviewerConsentPolicyHash: hashText("reviewer-policy") as Hex,
+      publicityPolicyHash: hashText("publicity") as Hex,
+      rulesSha256: hashText("Dance rules") as Hex,
+      termsSha256: hashText("terms") as Hex,
+      rubricSha256: hashText("Dance rubric") as Hex,
+      mediaPolicySha256: hashText(mediaPolicyDocument) as Hex,
+      deploymentBlock: 1n,
+      runtimeCodeHash: hashText("dance-code") as Hex,
+    };
+    const danceDomain = {
+      chainId: 6343n,
+      verifier: address(77),
+      communityId: c.communityId,
+    };
+    const danceSource: CanonicalDanceSourceV2Json = {
+      schema: "pirate.dance-canonical-source/2",
+      domain: {
+        chainId: "6343",
+        verifier: address(77),
+        communityId: c.communityId,
+      },
+      pin: {
+        ...dancePin,
+        deploymentBlock: "1",
+      },
+      sourceHash: danceSourceHash(danceDomain, dancePin),
+      capturePolicy: address(78),
+      capturePolicyRuntimeHash: hashText("capture-policy-code") as Hex,
+    };
+
+    const nowSec = f.now();
+    const buildDecision = async (overrides: {
+      signer?: typeof controllerAccount;
+      communityId?: Hex;
+      origin?: string;
+      accountId?: string;
+      wallet?: `0x${string}`;
+      validFrom?: number;
+      expiresAt?: number;
+    } = {}) => {
+      const decisionBody = {
+        schema: "pirate.community-media-posting-decision/1" as const,
+        purpose: COMMUNITY_PUBLIC_VIDEO_PURPOSE,
+        communityId: overrides.communityId ?? c.communityId,
+        origin: overrides.origin ?? c.app.origin,
+        accountId: overrides.accountId ?? "member_acct_01",
+        wallet: overrides.wallet ?? (learner.address.toLowerCase() as `0x${string}`),
+        validFrom: overrides.validFrom ?? nowSec - 60,
+        expiresAt: overrides.expiresAt ?? nowSec + 3600,
+      };
+      const typed = communityMediaPostingDecisionTypedData(
+        decisionBody,
+        {
+          ...c,
+          communityId: decisionBody.communityId,
+          app: { ...c.app, origin: decisionBody.origin },
+        },
+      );
+      const sig = await (overrides.signer ?? controllerAccount).signTypedData(typed);
+      return { decision: decisionBody, signature: sig };
+    };
+
+    const validDecision = await buildDecision();
+
+    // Release binding producer emits DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON
+    // only when explicitly selected and refuses wrong community/origin scope.
+    const unpermittedRelease = buildWeb2PrivatePracticeReleaseBindings({
+      deployment: d,
+      dance: {
+        policy: dancePolicy,
+        source: danceSource,
+        rendererService: "dance-renderer",
+        publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
+      },
+    });
+    assert.equal(
+      unpermittedRelease.applicationBindings.some(
+        (b) => b.name === "DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON",
+      ),
+      false,
+    );
+
+    const permittedRelease = buildWeb2PrivatePracticeReleaseBindings({
+      deployment: d,
+      dance: {
+        policy: dancePolicy,
+        source: danceSource,
+        rendererService: "dance-renderer",
+        publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
+        publicVideoPosting: validDecision,
+      },
+    });
+    const postingBinding = permittedRelease.applicationBindings.find(
+      (b) => b.name === "DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON",
+    );
+    assert.ok(postingBinding?.text);
+    assert.deepEqual(JSON.parse(postingBinding.text), validDecision);
+
+    const wrongOriginDecision = await buildDecision({
+      origin: "https://other-community.fixture",
+    });
+    assert.throws(
+      () =>
+        buildWeb2PrivatePracticeReleaseBindings({
+          deployment: d,
+          dance: {
+            policy: dancePolicy,
+            source: danceSource,
+            rendererService: "dance-renderer",
+            publisherKeyFile: "/run/pirate/secrets/dance-publisher.key",
+            publicVideoPosting: wrongOriginDecision,
+          },
+        }),
+      /web2_dance_public_video_posting_scope_mismatch/,
+    );
+
+    const bindingMap = new Map(
+      unpermittedRelease.applicationBindings
+        .filter((b) => b.text !== undefined)
+        .map((b) => [b.name, b.text!]),
+    );
+    const makeEnv = (postingJson?: string) =>
+      ({
+        DB: runtime.db,
+        MEDIA: runtime.media,
+        JOBS: { send: async () => {} },
+        ASSETS: { fetch: async () => new Response("fixture") },
+        COMMUNITY_NAME: c.app.label,
+        PLAN_ID: d.planId,
+        APPLICATION_PROFILE_HASH: hex(44),
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+        DANCE_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(d),
+        COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: bindingMap.get(
+          "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+        ),
+        DANCE_PRIVATE_V2_POLICY_JSON: bindingMap.get("DANCE_PRIVATE_V2_POLICY_JSON"),
+        DANCE_PRIVATE_V2_SOURCE_JSON: bindingMap.get("DANCE_PRIVATE_V2_SOURCE_JSON"),
+        DANCE_PRIVATE_V2_RENDERER: {
+          fetch: async () => new Response("unused", { status: 500 }),
+        },
+        ...(postingJson !== undefined
+          ? { DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON: postingJson }
+          : {}),
+      }) as unknown as CommunityEnv;
+
+    // Deliberately omit ports.privateDance and env.DANCE_PRIVATE_V2_INPUTS so
+    // communityFetch exercises both normal installed entries:
+    // resolveWeb2PrivateDanceV2Inputs and the /api/capabilities branch.
+    const installedPorts: CommunityDependencies = {
+      deployment: d,
+      configuration: async () => c,
+      freshConfiguration: async () => c,
+      publicReads: {
+        client: f.client,
+        profile: {
+          address: c.postsContract,
+          runtimeCodeHash: hex(43),
+          deploymentBlock: 1n,
+        },
+      },
+      verifyLogin: verifyLoginOffline,
+      creatorHealth: async () => false,
+      now: () => nowSec * 1000,
+    };
+    const fetchCaps = async (postingJson?: string) => {
+      const res = await communityFetch(
+        new Request(`${c.app.origin}/api/capabilities`),
+        makeEnv(postingJson),
+        installedPorts,
+      );
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json()) as {
+        publicVideo?: boolean;
+        dance?: { captureProfile?: string };
+      };
+    };
+
+    // 1. Negative control: absent DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON leaves publicVideo omitted.
+    const unpermittedCaps = await fetchCaps(undefined);
+    assert.equal(unpermittedCaps.publicVideo, undefined);
+
+    // 2. Valid controller-signed decision verifies on Anvil and advertises publicVideo: true.
+    const permittedCaps = await fetchCaps(postingBinding.text);
+    assert.equal(permittedCaps.publicVideo, true);
+
+    // 3. Wrong-signer decision fails closed on /api/capabilities.
+    const wrongSignerDecision = await buildDecision({ signer: foreignSigner });
+    const wrongSignerCaps = await fetchCaps(JSON.stringify(wrongSignerDecision));
+    assert.equal(wrongSignerCaps.publicVideo, undefined);
+
+    // 4. Expired decision fails closed on /api/capabilities.
+    const expiredDecision = await buildDecision({
+      validFrom: nowSec - 3600,
+      expiresAt: nowSec - 1,
+    });
+    const expiredCaps = await fetchCaps(JSON.stringify(expiredDecision));
+    assert.equal(expiredCaps.publicVideo, undefined);
+
+    // 5. Wrong-origin and malformed JSON bindings fail closed in resolveWeb2PrivateDanceV2Inputs.
+    const wrongOriginCaps = await fetchCaps(JSON.stringify(wrongOriginDecision));
+    assert.equal(wrongOriginCaps.publicVideo, undefined);
+    const malformedCaps = await fetchCaps("{not-json");
+    assert.equal(malformedCaps.publicVideo, undefined);
   },
 );

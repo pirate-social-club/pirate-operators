@@ -204,7 +204,14 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
-import { selectedCommunityMediaPosting } from "./community-media-posting.ts";
+import {
+  selectedCommunityMediaPosting,
+  verifyCommunityMediaPostingDecision,
+} from "./community-media-posting.ts";
+import {
+  communityMediaPostingDecisionRecord,
+  type SignedCommunityMediaPostingDecision,
+} from "../packages/community-media/posting-decision.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
@@ -261,6 +268,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DANCE_PRIVATE_V2_POLICY_JSON?: string;
   DANCE_PRIVATE_V2_SOURCE_JSON?: string;
   DANCE_PRIVATE_V2_RENDERER?: Pick<Fetcher, "fetch">;
+  DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON?: string;
   DANCE_PUBLISHER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
@@ -416,6 +424,26 @@ function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
         env.DANCE_PRIVATE_V2_RENDERER),
   );
 }
+function parseWeb2PublicVideoPostingEnv(
+  raw: string,
+  communityId: string,
+  origin: string,
+): SignedCommunityMediaPostingDecision {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    insist(false, "dance_private_v2_public_video_posting_invalid", 503);
+  }
+  const record = communityMediaPostingDecisionRecord(parsed);
+  insist(
+    record.decision.communityId === communityId &&
+      record.decision.origin === origin,
+    "media_posting_decision_scope_mismatch",
+    409,
+  );
+  return record;
+}
 function resolveWeb2PrivateDanceV2Inputs(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
@@ -450,9 +478,18 @@ function resolveWeb2PrivateDanceV2Inputs(
     db: env.DB,
     communityId,
   });
+  const publicVideoPosting =
+    env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON !== undefined
+      ? parseWeb2PublicVideoPostingEnv(
+          env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON,
+          communityId,
+          deployment.origin,
+        )
+      : undefined;
   return {
     policy,
     renderer: env.DANCE_PRIVATE_V2_RENDERER,
+    ...(publicVideoPosting !== undefined ? { publicVideoPosting } : {}),
     verdictPublisher,
   };
 }
@@ -462,6 +499,7 @@ function web2PrivateDanceV2Factory(
   privatePractice: ReturnType<typeof communityPrivatePractice>,
   publicReads: PublicReadPorts,
   freshConfig: () => Promise<CommunityConfig>,
+  now?: () => number,
 ) {
   return async (config: CommunityConfig) => {
     const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
@@ -536,7 +574,7 @@ function web2PrivateDanceV2Factory(
                   await current();
                   return structuredClone(captured);
                 },
-                now: () => Math.floor(Date.now() / 1000),
+                now: () => Math.floor((now ? now() : Date.now()) / 1000),
                 maxSafeBlockAgeSeconds: BigInt(
                   isWeb2Deployment(deployment)
                     ? deployment.freshness.maxSafeBlockAgeSeconds
@@ -550,6 +588,7 @@ function web2PrivateDanceV2Factory(
       enqueue: async (job) => {
         await env.JOBS.send(job);
       },
+      now,
     });
   };
 }
@@ -836,7 +875,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance))});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
@@ -867,12 +906,13 @@ async function communityFetchBusiness(
   request: Request,
   env: CommunityEnv,
   ports?: CommunityDependencies,
+  callerProvidedDance?: boolean,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
   const privatePractice=communityPrivatePractice(env,deployment);
   const timing = new RequestTiming();
-  const hasProvidedDance = !!ports?.privateDance;
+  const hasProvidedDance = callerProvidedDance ?? !!ports?.privateDance;
   ports ??= dependencies(env, timing);
   if (
     !ports.privateDance &&
@@ -893,6 +933,7 @@ async function communityFetchBusiness(
         privatePractice,
         resolvedReads,
         freshAuthority(ports, deployment),
+        ports.now,
       ),
     };
   }
@@ -1702,6 +1743,38 @@ async function communityFetchBusiness(
             env.DANCE_PRIVATE_V2_INPUTS?.publicVideoPosting !== undefined
           ) {
             publicVideo = runtime.hasPublicPosting;
+          } else if (
+            env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON !== undefined &&
+            runtime.hasPublicPosting
+          ) {
+            try {
+              const postingDecision = parseWeb2PublicVideoPostingEnv(
+                env.DANCE_PRIVATE_V2_PUBLIC_VIDEO_POSTING_JSON,
+                config.communityId,
+                deployment.origin,
+              );
+              const readClient =
+                ports.publicReads?.client ??
+                megaethReadClient(undefined, deployment.rpcUrl);
+              await verifyCommunityMediaPostingDecision(
+                postingDecision,
+                config,
+                {
+                  client: readClient,
+                  currentConfiguration: freshAuthority(ports, deployment),
+                  now: () =>
+                    Math.floor((ports.now ? ports.now() : Date.now()) / 1000),
+                  maxSafeBlockAgeSeconds: BigInt(
+                    isWeb2Deployment(deployment)
+                      ? deployment.freshness.maxSafeBlockAgeSeconds
+                      : 3600,
+                  ),
+                },
+              );
+              publicVideo = true;
+            } catch {
+              /* Fail closed when the installed public-video posting decision does not verify. */
+            }
           }
           const candidate = await runtime.danceCapability();
           if (candidate) danceCapability = candidate;
@@ -2352,6 +2425,7 @@ export async function communityQueue(
         queuePractice,
         resolvedReads,
         freshAuthority(ports, deployment),
+        ports.now,
       ),
     };
   }
