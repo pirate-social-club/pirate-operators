@@ -9,6 +9,13 @@ WORK_DIR=""
 log() { printf '[ci-deps] %s\n' "$*"; }
 die() { printf '[ci-deps] ERROR: %s\n' "$*" >&2; exit 1; }
 
+ensure_work_dir() {
+  if [[ -z "$WORK_DIR" ]]; then
+    WORK_DIR="$(mktemp -d)"
+    chmod 0755 "$WORK_DIR"
+  fi
+}
+
 cleanup() {
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR" 2>/dev/null || sudo rm -rf "$WORK_DIR" 2>/dev/null || true
@@ -112,7 +119,7 @@ resolve_playwright_version() {
   if [[ ! -f "$pkg_json" ]]; then
     die "playwright-core package.json not found at ${pkg_json}"
   fi
-  node -p "require(process.argv[1]).version" "$pkg_json"
+  node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "$pkg_json"
 }
 
 emit_output() {
@@ -178,15 +185,39 @@ verify_ffmpeg_version() {
   fi
 }
 
-# Install local .deb files strictly by file path (never by package name),
-# so runners without /var/lib/apt/lists install completely offline.
+# Install local .deb files strictly by file path with empty apt sources/lists
+# so apt-get never contacts remote repositories and never requires /var/lib/apt/lists.
 install_debs_offline() {
+  ensure_work_dir
+  local offline_dir="${WORK_DIR}/offline"
+  mkdir -p "${offline_dir}/lists/partial" "${offline_dir}/empty.list.d"
+  : > "${offline_dir}/empty.list"
   run_with_timeout 180 sudo DEBIAN_FRONTEND=noninteractive apt-get \
+    -o "Dir::Etc::sourcelist=${offline_dir}/empty.list" \
+    -o "Dir::Etc::sourceparts=${offline_dir}/empty.list.d" \
+    -o "Dir::State::lists=${offline_dir}/lists" \
     -o APT::Sandbox::User=root \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
-    install -y --no-download --no-install-recommends \
+    install -y --no-install-recommends \
     "$@"
+}
+
+write_fallback_sources() {
+  local mirror="$1"
+  local sec_mirror="$2"
+  local list_file="$3"
+  local keyring="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+  local signed=""
+  if [[ -r "$keyring" ]]; then
+    signed="[signed-by=${keyring}] "
+  fi
+  cat > "$list_file" <<EOF
+deb ${signed}${mirror} noble main restricted universe multiverse
+deb ${signed}${mirror} noble-updates main restricted universe multiverse
+deb ${signed}${mirror} noble-backports main restricted universe multiverse
+deb ${signed}${sec_mirror} noble-security main restricted universe multiverse
+EOF
 }
 
 cmd_apt() {
@@ -194,8 +225,8 @@ cmd_apt() {
   local app_dir=""
   local cache_dir=""
   local max_attempts=3
-  local update_timeout=45
-  local download_timeout=90
+  local update_timeout=35
+  local download_timeout=75
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -252,14 +283,17 @@ cmd_apt() {
     log "cache miss for ${profile}: downloading .deb files with bounded retries"
   fi
 
-  WORK_DIR="$(mktemp -d)"
+  ensure_work_dir
   local download_dir="${WORK_DIR}/archives"
-  mkdir -p "${download_dir}/partial"
-  chmod 0755 "$WORK_DIR" "$download_dir"
+  local fb_lists_dir="${WORK_DIR}/fb-lists"
+  local fb_parts_dir="${WORK_DIR}/fb-empty.list.d"
+  local fb_list_file="${WORK_DIR}/fallback.list"
+  mkdir -p "${download_dir}/partial" "${fb_lists_dir}/partial" "$fb_parts_dir"
+  chmod 0755 "$download_dir" "$fb_lists_dir" "$fb_parts_dir"
   if id -u _apt >/dev/null 2>&1; then
-    sudo chown _apt:root "${download_dir}/partial"
+    sudo chown _apt:root "${download_dir}/partial" "${fb_lists_dir}/partial"
   else
-    chmod 0777 "${download_dir}/partial"
+    chmod 0777 "${download_dir}/partial" "${fb_lists_dir}/partial"
   fi
 
   local apt_opts=(
@@ -270,25 +304,41 @@ cmd_apt() {
     -o Acquire::ForceIPv4=true
   )
 
-  local downloaded=0
-  local attempt rc sleep_s
+  local downloaded=0 attempt rc sleep_s
+  local fb_opts=(
+    -o "Dir::Etc::sourcelist=${fb_list_file}"
+    -o "Dir::Etc::sourceparts=${fb_parts_dir}"
+    -o "Dir::State::lists=${fb_lists_dir}"
+  )
   for attempt in $(seq 1 "$max_attempts"); do
-    log "apt download attempt ${attempt}/${max_attempts} for ${profile}"
-    sudo rm -f "${download_dir}/lock"
-    sudo find "${download_dir}/partial" -mindepth 1 -delete
-    if run_with_timeout "$update_timeout" sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" update; then
-      if run_with_timeout "$download_timeout" sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" \
+    local source_opts=() source_label="default-runner-mirror"
+    if [[ "$attempt" -eq 2 ]]; then
+      write_fallback_sources "http://azure.archive.ubuntu.com/ubuntu" "http://azure.archive.ubuntu.com/ubuntu" "$fb_list_file"
+      source_opts=("${fb_opts[@]}")
+      source_label="azure.archive.ubuntu.com"
+    elif [[ "$attempt" -ge 3 ]]; then
+      write_fallback_sources "http://archive.ubuntu.com/ubuntu" "http://security.ubuntu.com/ubuntu" "$fb_list_file"
+      source_opts=("${fb_opts[@]}")
+      source_label="archive.ubuntu.com"
+    fi
+
+    log "apt download attempt ${attempt}/${max_attempts} for ${profile} (source=${source_label})"
+    sudo rm -f "${download_dir}/lock" "${fb_lists_dir}/lock"
+    sudo find "${fb_lists_dir}" -maxdepth 1 -type f -delete
+    sudo find "${download_dir}/partial" "${fb_lists_dir}/partial" -mindepth 1 -delete
+    if run_with_timeout "$update_timeout" sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" "${source_opts[@]}" update; then
+      if run_with_timeout "$download_timeout" sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" "${source_opts[@]}" \
         -o "Dir::Cache::archives=${download_dir}" \
         install -y --download-only --no-install-recommends "${packages[@]}"; then
         downloaded=1
         break
       else
         rc=$?
-        log "apt-get install --download-only failed on attempt ${attempt}/${max_attempts} (exit ${rc})"
+        log "apt-get install --download-only failed on attempt ${attempt}/${max_attempts} (source=${source_label}, exit ${rc})"
       fi
     else
       rc=$?
-      log "apt-get update failed on attempt ${attempt}/${max_attempts} (exit ${rc})"
+      log "apt-get update failed on attempt ${attempt}/${max_attempts} (source=${source_label}, exit ${rc})"
     fi
 
     if [[ "$attempt" -lt "$max_attempts" ]]; then
@@ -298,47 +348,32 @@ cmd_apt() {
     fi
   done
 
-  if [[ "$downloaded" -ne 1 ]]; then
-    die "apt download for ${profile} failed after ${max_attempts} attempts"
-  fi
+  [[ "$downloaded" -eq 1 ]] || die "apt download for ${profile} failed after ${max_attempts} attempts"
 
   rm -rf "$cache_dir"
   mkdir -p "$cache_dir"
   shopt -s nullglob
   local downloaded_debs=("${download_dir}"/*.deb)
-  shopt -u nullglob
   if [[ "${#downloaded_debs[@]}" -gt 0 ]]; then
     cp "${downloaded_debs[@]}" "${cache_dir}/"
     chmod 0644 "${cache_dir}"/*.deb
   fi
-  log "staged ${#downloaded_debs[@]} .deb files into ${cache_dir}"
-
-  shopt -s nullglob
   local staged_debs=("${cache_dir}"/*.deb)
   shopt -u nullglob
+  log "staged ${#staged_debs[@]} .deb files into ${cache_dir}"
   if [[ "${#staged_debs[@]}" -gt 0 ]]; then
     install_debs_offline "${staged_debs[@]}"
   fi
-
-  if ! packages_all_installed "${packages[@]}"; then
-    die "post-install verification failed for ${profile}"
-  fi
+  packages_all_installed "${packages[@]}" || die "post-install verification failed for ${profile}"
 
   printf 'profile=%s\npkg_hash=%s\n' "$profile" "$pkg_hash" > "$marker"
   log "apt: downloaded and installed ${#staged_debs[@]} debs (${profile})"
   emit_output "cache_ready" "true"
-
-  if [[ "$profile" == "ffmpeg" ]]; then
-    verify_ffmpeg_version
-  fi
+  [[ "$profile" != "ffmpeg" ]] || verify_ffmpeg_version
 }
 
 cmd_playwright_browser() {
-  local app_dir=""
-  local browser="chromium"
-  local max_attempts=3
-  local attempt_timeout=90
-
+  local app_dir="" browser="chromium" max_attempts=3 attempt_timeout=90
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --app-dir) app_dir="${2:-}"; shift 2 ;;
@@ -348,11 +383,8 @@ cmd_playwright_browser() {
     esac
   done
   [[ -n "$app_dir" ]] || die "playwright-browser requires --app-dir"
-
   local pw_bin="${app_dir}/node_modules/.bin/playwright"
-  if [[ ! -x "$pw_bin" ]]; then
-    die "playwright CLI not found at ${pw_bin}"
-  fi
+  [[ -x "$pw_bin" ]] || die "playwright CLI not found at ${pw_bin}"
 
   local attempt rc sleep_s
   for attempt in $(seq 1 "$max_attempts"); do
@@ -365,14 +397,12 @@ cmd_playwright_browser() {
       rc=$?
       log "playwright install ${browser} failed on attempt ${attempt}/${max_attempts} (exit ${rc})"
     fi
-
     if [[ "$attempt" -lt "$max_attempts" ]]; then
       sleep_s=$((attempt * 5))
       log "retrying after ${sleep_s}s"
       sleep "$sleep_s"
     fi
   done
-
   die "playwright install ${browser} failed after ${max_attempts} attempts"
 }
 
