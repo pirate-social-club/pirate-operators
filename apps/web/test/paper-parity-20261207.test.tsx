@@ -905,6 +905,75 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
     expect(pill.querySelector(".text-success")).not.toBeNull();
   });
 
+  test("DanceSongPage displays a Reward pill only on routine tiles carrying an attached offerId", async () => {
+    const f = simulatedSource();
+    const rewardedRef = { id: `0x${"11".repeat(32)}`, revision: 1 };
+    const memberRef = { id: `0x${"22".repeat(32)}`, revision: 1 };
+    const host = mount(() => (
+      <DanceSongPage
+        communityId={danceScope.communityId}
+        songKey={danceScope.songKey}
+        account={{
+          current: () => danceScope,
+          load: async () => danceScope,
+          subscribe: () => () => {},
+        }}
+        catalogue={{
+          options: async () => ({
+            choices: [
+              {
+                ...danceScope,
+                reference: rewardedRef,
+                offerId: "offer_owner_routine_01",
+                title: "Harbor Lights",
+                durationMs: 7000,
+                playback: "ready",
+                recordingAllowed: true,
+              },
+              {
+                ...danceScope,
+                reference: memberRef,
+                offerId: null,
+                title: "Harbor Lights",
+                durationMs: 7000,
+                playback: "ready",
+                recordingAllowed: true,
+              },
+            ],
+            consent,
+            owner: false,
+            cursor: null,
+          }),
+          latest: async () => null,
+        }}
+        playback={f.ports.playback}
+        source={(selected, terms, current) => ({
+          ...f.ports,
+          scope: selected,
+          consent: terms,
+          currentScope: current,
+          nowMs: Date.now,
+        })}
+        onBack={() => {}}
+        onSignIn={() => {}}
+      />
+    ));
+
+    await vi.waitFor(() => {
+      expect(
+        host.querySelector('button[aria-label^="Open Dance 1"]'),
+      ).not.toBeNull();
+    });
+    const ownerTile = host.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Open Dance 1"]',
+    )!;
+    const memberTile = host.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Open Dance 2"]',
+    )!;
+    expect(ownerTile.querySelector("[data-dance-offer-pill]")?.textContent?.trim()).toBe("Reward");
+    expect(memberTile.querySelector("[data-dance-offer-pill]")).toBeNull();
+  });
+
   test("DanceReviewPage displays sent date without songLabel, supports private-v2 default-on toggle, and resolves songLabel from scoped catalogue", async () => {
     const f = simulatedSource();
     Object.assign(f.c, captureFixture(Date.now()));

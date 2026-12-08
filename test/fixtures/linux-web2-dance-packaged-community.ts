@@ -2012,6 +2012,9 @@ export async function startPackagedDanceCommunity(options: {
   /** The published song's public-video setting (its `allowsDerivatives`
    * terms). Defaults to Yes, the walkthrough's long-standing song. */
   songAllowsPublicVideos?: boolean;
+  /** Non-browser root integration tests can use minimal placeholder web assets
+   * so they run in root CI shards without building apps/web/dist/live. */
+  useMinimalWebAssets?: boolean;
   recordHttpSetupStep?: (step: {
     step: string;
     detail: string;
@@ -2030,14 +2033,25 @@ export async function startPackagedDanceCommunity(options: {
   };
 
   try {
-    const webAssetsDir = await realpath(rootPath("apps/web/dist/live"));
-    await stat(join(webAssetsDir, "index.html"));
-
     const workDir = await mkdtemp(join(tmpdir(), "pw2d-"));
     cleanups.push(async () => {
       await restoreWritableDir(workDir);
       await rm(workDir, { recursive: true, force: true });
     });
+
+    let webAssetsDir: string;
+    if (options.useMinimalWebAssets) {
+      webAssetsDir = join(workDir, "web-assets");
+      await mkdir(webAssetsDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(webAssetsDir, "index.html"),
+        "<!doctype html><html><body>Web2 Launch Community</body></html>\n",
+      );
+      webAssetsDir = await realpath(webAssetsDir);
+    } else {
+      webAssetsDir = await realpath(rootPath("apps/web/dist/live"));
+      await stat(join(webAssetsDir, "index.html"));
+    }
 
     const anvil = await startLocalAnvil();
     cleanups.push(() => anvil.stop());

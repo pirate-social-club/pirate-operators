@@ -31,16 +31,21 @@ import {
 import type { OfferRow } from "../packages/rewards/store.ts";
 import { offerInput, offerView } from "../packages/rewards/offers.ts";
 import { hashJson } from "../packages/community/common.ts";
+import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
 import { preparePrivateDanceState } from "./dance-private-practice-state.ts";
-import { projectPublishedSongDanceSelection } from "./dance-reference-selection.ts";
+import {
+  projectPublishedSongDanceSelection,
+  projectReadyMediaRoutineSelection,
+} from "./dance-reference-selection.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
 import type {
   DanceReferenceAccess,
   DanceSelectedSong,
 } from "./dance-selected-catalogue.ts";
+import type { DancePrivateVerdictPublisher } from "./dance-verdict-publisher-wire.ts";
 
 export interface DancePrivatePolicyV2 {
   version: "pirate.dance-private-policy/2";
@@ -91,6 +96,7 @@ export function createDancePrivateCatalogue(input: {
     actor: DancePrivateActor,
   ) => Promise<{ allowed: boolean; fences: readonly DanceFence[] }>;
   verdictSourcePin?: DanceSourcePin;
+  ensureReference?: DancePrivateVerdictPublisher["ensureReference"];
   now?: () => number;
 }) {
   const { db } = input,
@@ -665,6 +671,7 @@ export function createDancePrivateCatalogue(input: {
       startSample?: number;
       durationSamples?: number;
       offerId?: string;
+      referenceId?: string;
       sessionFences?: readonly DanceFence[];
       probe?: Parameters<typeof projectPublishedSongDanceSelection>[0]["probe"];
     } = {},
@@ -686,10 +693,13 @@ export function createDancePrivateCatalogue(input: {
       }
     };
     await checkCurrent();
+    const controllerWallet =
+      "controller" in config && typeof config.controller === "string"
+        ? config.controller
+        : null;
     const isController =
-      "controller" in config &&
-      typeof config.controller === "string" &&
-      actor.wallet.toLowerCase() === config.controller.toLowerCase();
+      controllerWallet !== null &&
+      actor.wallet.toLowerCase() === controllerWallet.toLowerCase();
     insist(isController, "dance_song_selection_forbidden", 403);
     let offerBinding:
       | Parameters<typeof projectPublishedSongDanceSelection>[0]["offer"]
@@ -747,27 +757,146 @@ export function createDancePrivateCatalogue(input: {
         ],
       });
     }
-    await preparePrivateDanceState({
-      db,
-      config,
-      policy,
-      policyHash,
-      extraFences: authorityFences,
-      current: checkCurrent,
-    });
-    const projected = await projectPublishedSongDanceSelection({
-      db,
-      config,
-      reads: input.reads,
-      currentConfiguration:
-        input.currentConfiguration ?? (async () => structuredClone(config)),
-      postId,
-      startSample: options.startSample,
-      durationSamples: options.durationSamples,
-      offer: offerBinding,
-      extraFences: authorityFences,
-      probe: options.probe,
-    });
+    let projected: {
+      revision: number;
+      songKey: Hex;
+      selected: DanceSelectedSong;
+    };
+    if (options.referenceId !== undefined) {
+      insist(
+        options.startSample === undefined &&
+          options.durationSamples === undefined,
+        "invalid_fields",
+        400,
+      );
+      const referenceId = bytes32(options.referenceId);
+      const songKey = resources.songKeyForPost(postId);
+      const baseSelection = await resources.selected(songKey, referenceId, null);
+      insist(
+        baseSelection.song.reference &&
+          baseSelection.song.reference.id === referenceId,
+        "dance_reference_unavailable",
+        404,
+      );
+      const resourceId = baseSelection.song.reference.resourceId;
+      const mediaRow = await db
+        .prepare(
+          `SELECT account_id,state,purpose,expires_at,body FROM community_media
+           WHERE id=? AND community_id=?`,
+        )
+        .bind(resourceId, community)
+        .first<{
+          account_id: string;
+          state: string;
+          purpose: string;
+          expires_at: number;
+          body: string;
+        }>();
+      insist(mediaRow, "dance_reference_unavailable", 404);
+      const media = JSON.parse(mediaRow.body) as MediaRecord;
+      insist(
+        mediaRow.purpose === "public-feed" &&
+          media.purpose === "public-feed" &&
+          media.accountId === mediaRow.account_id &&
+          media.publicConsent === true &&
+          media.danceIntent === "new_choreography" &&
+          media.submissionId === undefined &&
+          media.songKey === songKey,
+        "dance_reference_purpose_invalid",
+        403,
+      );
+      insist(
+        mediaRow.state === "ready" &&
+          media.state === "ready" &&
+          !!media.rendition &&
+          mediaRow.expires_at > (await clockNow()),
+        "dance_reference_media_not_ready",
+        409,
+      );
+      if (offerBinding) {
+        const ownerRoutine = await db
+          .prepare(
+            `SELECT a.created_at account_created,b.binding_id,b.created_at binding_created,b.subject
+             FROM community_accounts a
+             JOIN credential_bindings b ON b.account_id=a.account_id
+             WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343 AND LOWER(b.subject)=LOWER(?)`,
+          )
+          .bind(mediaRow.account_id, controllerWallet!)
+          .first<{
+            account_created: number;
+            binding_id: string;
+            binding_created: number;
+            subject: string;
+          }>();
+        insist(ownerRoutine, "dance_routine_offer_owner_only", 403);
+        authorityFences.push({
+          sql: `EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND account_id=? AND state='ready' AND purpose='public-feed')
+            AND EXISTS(SELECT 1 FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
+              WHERE a.account_id=? AND a.created_at=? AND b.binding_id=? AND b.created_at=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?)`,
+          values: [
+            resourceId,
+            community,
+            mediaRow.account_id,
+            mediaRow.account_id,
+            ownerRoutine.account_created,
+            ownerRoutine.binding_id,
+            ownerRoutine.binding_created,
+            ownerRoutine.subject,
+          ],
+        });
+      }
+      await preparePrivateDanceState({
+        db,
+        config,
+        policy,
+        policyHash,
+        extraFences: authorityFences,
+        current: checkCurrent,
+      });
+      projected = await projectReadyMediaRoutineSelection({
+        db,
+        config,
+        reads: input.reads,
+        currentConfiguration:
+          input.currentConfiguration ?? (async () => structuredClone(config)),
+        mediaId: resourceId,
+        offer: offerBinding,
+        extraFences: authorityFences,
+        probe: options.probe,
+      });
+      if (input.ensureReference && projected.selected.reference) {
+        await input.ensureReference({
+          referenceId: projected.selected.reference.id,
+          revision: projected.selected.reference.revision,
+          epoch: projected.selected.reference.epoch,
+          segmentLayoutSha256:
+            projected.selected.reference.segmentLayoutSha256 as Hex,
+          configurationRevision: config.configurationRevision,
+        });
+      }
+    } else {
+      await preparePrivateDanceState({
+        db,
+        config,
+        policy,
+        policyHash,
+        extraFences: authorityFences,
+        current: checkCurrent,
+      });
+      projected = await projectPublishedSongDanceSelection({
+        db,
+        config,
+        reads: input.reads,
+        currentConfiguration:
+          input.currentConfiguration ?? (async () => structuredClone(config)),
+        postId,
+        startSample: options.startSample,
+        durationSamples: options.durationSamples,
+        offer: offerBinding,
+        extraFences: authorityFences,
+        probe: options.probe,
+      });
+    }
     const ctxRow = await db
       .prepare(
         "SELECT revision FROM dance_host_context WHERE community_id=?",

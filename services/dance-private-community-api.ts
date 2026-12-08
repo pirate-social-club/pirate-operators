@@ -3,6 +3,7 @@
  * cannot fall through to a V4 authorization or V1 contract. */
 import type { AuthContext } from "../packages/community/accounts.ts";
 import {
+  bytes32,
   CommunityError,
   exact,
   insist,
@@ -139,7 +140,8 @@ export async function dancePrivateCommunityApi(
         insist(
           key === "startSample" ||
             key === "durationSamples" ||
-            key === "offerId",
+            key === "offerId" ||
+            key === "referenceId",
           "invalid_fields",
           400,
         );
@@ -155,11 +157,21 @@ export async function dancePrivateCommunityApi(
         : integer(bodyObj.durationSamples, 1, Number.MAX_SAFE_INTEGER);
     const offerId =
       bodyObj.offerId === undefined ? undefined : danceId(bodyObj.offerId);
+    const referenceId =
+      bodyObj.referenceId === undefined
+        ? undefined
+        : bytes32(bodyObj.referenceId);
     await session.check();
     const selected = await catalogue.selectPublishedSong(
       session.actor,
       song[1]!,
-      { startSample, durationSamples, offerId, sessionFences: session.fences },
+      {
+        startSample,
+        durationSamples,
+        offerId,
+        referenceId,
+        sessionFences: session.fences,
+      },
     );
     return reply(selected.body, selected.fences);
   }

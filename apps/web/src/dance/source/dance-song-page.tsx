@@ -357,6 +357,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
             (c) =>
               c.reference?.id === item.reference?.id &&
               c.reference?.revision === item.reference?.revision &&
+              c.offerId === item.offerId &&
               c.songRevision === item.songRevision,
           )
         )
@@ -501,6 +502,14 @@ export function DanceSongPage(props: DanceSongPageProps) {
                             alt=""
                             loading="lazy"
                           />
+                        </Show>
+                        <Show when={target.offerId}>
+                          <span
+                            data-dance-offer-pill
+                            class="absolute left-2 top-2 rounded-full bg-black/75 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-sm"
+                          >
+                            Reward
+                          </span>
                         </Show>
                         <span class="absolute inset-x-0 bottom-0 bg-black/70 p-2 text-sm text-white">
                           Dance {index() + 1} · {target.durationMs / 1000} s
