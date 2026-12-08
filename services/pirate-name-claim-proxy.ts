@@ -5,13 +5,13 @@
 // the verified server-side session, mints a short-lived Ed25519 bearer token
 // carrying (iss, aud, communityId, kid, subjectId, recipient), and forwards to the
 // standalone V4 claim service.
-import { createPrivateKey, type KeyObject } from "node:crypto";
+import type { KeyObject } from "node:crypto";
 import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Hex } from "viem";
 import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody } from "../packages/community/common.ts";
 import { requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
-import { signEd25519ClaimAuthToken } from "./pirate-name-claim-server.ts";
+import { parseEd25519PrivateKey, signEd25519ClaimAuthToken } from "./pirate-name-claim-auth.ts";
 
 export interface PirateNamesProxyConfig {
   claimServiceBaseUrl: string;
@@ -53,17 +53,12 @@ function parseHttpBaseUrl(value: unknown, label: string): string {
   return value.replace(/\/+$/, "");
 }
 
-function parseEd25519PrivateKey(input: string | KeyObject): KeyObject {
-  let key: KeyObject;
+function parseProxySigningKey(input: string | KeyObject): KeyObject {
   try {
-    key = typeof input === "string" ? createPrivateKey(input) : input;
-  } catch {
-    throw new Error("invalid_proxy_config: signingKeyPem is not a valid private key");
+    return parseEd25519PrivateKey(input, "signingKeyPem");
+  } catch (error) {
+    throw new Error(`invalid_proxy_config: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (key.type !== "private" || key.asymmetricKeyType !== "ed25519") {
-    throw new Error("invalid_proxy_config: signingKeyPem must be an Ed25519 private key");
-  }
-  return key;
 }
 
 export function parsePirateNamesProxyConfig(
@@ -90,7 +85,7 @@ export function parsePirateNamesProxyConfig(
   if (expectedCommunityId && raw.communityId.toLowerCase() !== expectedCommunityId.toLowerCase()) {
     throw new Error("invalid_proxy_config: communityId does not match community application identity");
   }
-  const signingKey = parseEd25519PrivateKey(raw.signingKeyPem);
+  const signingKey = parseProxySigningKey(raw.signingKeyPem);
   const tokenLifetimeSeconds = Number(raw.tokenLifetimeSeconds ?? 60);
   if (!Number.isSafeInteger(tokenLifetimeSeconds) || tokenLifetimeSeconds < 1 || tokenLifetimeSeconds > 300) {
     throw new Error("invalid_proxy_config: tokenLifetimeSeconds must be between 1 and 300");
