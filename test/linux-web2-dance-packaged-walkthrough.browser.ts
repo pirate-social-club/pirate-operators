@@ -394,6 +394,8 @@ test(
     console.error("[walkthrough-ui] Record clicked; watching recorder state...");
     const recordDeadline = Date.now() + 60_000;
     let lastStateLog = "";
+    let checkpointBeforeMine: string | null = null;
+    let minedBlockNumber: bigint | null = null;
     while (Date.now() < recordDeadline) {
       const snap = await memberPage.evaluate(() => {
         const root = document.querySelector("[data-dance-recorder]");
@@ -412,6 +414,34 @@ test(
       if (sig !== lastStateLog) {
         lastStateLog = sig;
         console.error(`[walkthrough-recorder] ${JSON.stringify(snap)}`);
+      }
+      // Advance Anvil with empty block(s) mid-capture so verifiedPostsHead
+      // moves strictly to/past D1 chain_scan_state.next_block, proving
+      // POST /api/media refreshes the lagging index cursor instead of 503.
+      if (minedBlockNumber === null && snap.state === "capturing" && !snap.statusText) {
+        const before = await community.readSqliteRow<{ next_block: string }>(
+          "SELECT next_block FROM chain_scan_state WHERE chain_id=6343 LIMIT 1",
+          [],
+        );
+        assert.ok(before, "expected persisted chain_scan_state cursor before mining");
+        checkpointBeforeMine = before.next_block;
+        const firstMined = await community.syncAnvilClockAheadOf(Date.now(), 0);
+        const mined =
+          firstMined.blockNumber - 1n >= BigInt(checkpointBeforeMine)
+            ? firstMined
+            : await community.syncAnvilClockAheadOf(Date.now(), 0);
+        minedBlockNumber = mined.blockNumber;
+        assert.ok(
+          minedBlockNumber - 1n >= BigInt(checkpointBeforeMine),
+          `expected verifiedPostsHead (${minedBlockNumber - 1n}) >= checkpoint next_block (${checkpointBeforeMine})`,
+        );
+        console.error(
+          `[walkthrough-moving-head] ${JSON.stringify({
+            checkpointBeforeMine,
+            minedBlockNumber: minedBlockNumber.toString(),
+            state: snap.state,
+          })}`,
+        );
       }
       if (snap.state === "review") break;
       if (snap.state === "recovery" || snap.alertText) {
@@ -442,6 +472,31 @@ test(
     await publicSwitch.waitFor({ state: "visible", timeout: 10_000 });
     const switchCheckedBeforeSubmit = await publicSwitch.getAttribute("aria-checked");
     assert.equal(switchCheckedBeforeSubmit, "true");
+
+    assert.ok(minedBlockNumber !== null, "expected empty block advance during capture");
+    const memberMediaPosts = apiEvents.filter(
+      (e) => e.actor === "member" && e.method === "POST" && e.path === "/api/media",
+    );
+    assert.equal(memberMediaPosts.length, 1);
+    assert.equal(
+      memberMediaPosts[0]!.status,
+      201,
+      `POST /api/media must return 201 after moving-head index refresh, got ${JSON.stringify(memberMediaPosts)}`,
+    );
+    assert.equal(
+      apiEvents.some((e) => e.actor === "member" && e.status === 503),
+      false,
+      `unexpected 503 during moving-head capture: ${JSON.stringify(apiEvents)}`,
+    );
+    const checkpointAfterUpload = await community.readSqliteRow<{ next_block: string }>(
+      "SELECT next_block FROM chain_scan_state WHERE chain_id=6343 LIMIT 1",
+      [],
+    );
+    assert.ok(
+      checkpointAfterUpload &&
+        BigInt(checkpointAfterUpload.next_block) > minedBlockNumber - 1n,
+      `expected chain_scan_state.next_block (${checkpointAfterUpload?.next_block}) > verified head (${minedBlockNumber - 1n})`,
+    );
 
     const uploads = community.renderedUploads();
     assert.equal(uploads.length, 1, "expected packaged dance-renderer to process the browser-recorded MP4");
@@ -505,7 +560,15 @@ test(
         showPubliclyIfPassedChecked: switchCheckedBeforeSubmit,
         submitButtonVisible: true,
       },
-      verifiedFacts: { ...uploadReceipt },
+      verifiedFacts: {
+        ...uploadReceipt,
+        movingHeadRefresh: {
+          checkpointBeforeMine,
+          minedBlockNumber: minedBlockNumber.toString(),
+          checkpointAfterUpload: checkpointAfterUpload.next_block,
+          mediaPostStatus: memberMediaPosts[0]!.status,
+        },
+      },
     });
 
     // -------------------------------------------------------------------------
