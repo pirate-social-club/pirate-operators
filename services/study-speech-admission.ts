@@ -1,6 +1,9 @@
 import { check, digest } from "../packages/protocol/index.ts";
 
 export const SPEECH_ADMISSION_SCHEMA = "pirate.speech-admission/1" as const;
+/** Default key generation used by standalone Telegram-only installs that do not
+ * bind the shared per-community SPEECH_BUDGET Durable Object. */
+export const TELEGRAM_LOCAL_SPEECH_KEY_GENERATION = "telegram-signup-free-v1" as const;
 export const speechChannels = [
   "website-study",
   "website-karaoke",
@@ -43,6 +46,176 @@ export const speechAdmissionObjectName = (
   scope: Pick<SpeechAdmissionPolicy, "communityId" | "keyGeneration">,
 ) => `speech-admission-v1:${scope.communityId}:${scope.keyGeneration}`;
 
+const SPEECH_ADMISSION_POLICY_KEYS = [
+  "communityId",
+  "keyGeneration",
+  "dailyUnits",
+  "websiteStudyReservedUnits",
+  "telegramTrialUnits",
+] as const;
+
+export function parseSpeechAdmissionPolicy(
+  raw: string | unknown,
+): SpeechAdmissionPolicy {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      check(false, "speech_admission_policy_invalid");
+    }
+  }
+  check(
+    value !== null && typeof value === "object" && !Array.isArray(value),
+    "speech_admission_policy_invalid",
+  );
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  check(
+    keys.length === SPEECH_ADMISSION_POLICY_KEYS.length &&
+      SPEECH_ADMISSION_POLICY_KEYS.every((key) => Object.hasOwn(record, key)),
+    "speech_admission_policy_invalid",
+  );
+  const policy = record as unknown as SpeechAdmissionPolicy;
+  check(
+    typeof policy.communityId === "string" &&
+      /^0x[0-9a-f]{64}$/.test(policy.communityId) &&
+      typeof policy.keyGeneration === "string" &&
+      /^[a-zA-Z0-9_-]{1,64}$/.test(policy.keyGeneration),
+    "speech_admission_scope_invalid",
+  );
+  check(
+    [
+      policy.dailyUnits,
+      policy.websiteStudyReservedUnits,
+      policy.telegramTrialUnits,
+    ].every(Number.isSafeInteger) &&
+      policy.dailyUnits > 0 &&
+      policy.websiteStudyReservedUnits > 0 &&
+      policy.websiteStudyReservedUnits <= policy.dailyUnits &&
+      policy.telegramTrialUnits >= 0 &&
+      policy.telegramTrialUnits <=
+        policy.dailyUnits - policy.websiteStudyReservedUnits,
+    "speech_admission_policy_invalid",
+  );
+  return {
+    communityId: policy.communityId,
+    keyGeneration: policy.keyGeneration,
+    dailyUnits: policy.dailyUnits,
+    websiteStudyReservedUnits: policy.websiteStudyReservedUnits,
+    telegramTrialUnits: policy.telegramTrialUnits,
+  };
+}
+
+/** Read-and-resolve-only view over a pre-existing local `speech_reservations`
+ * table in a Telegram DO when an install upgrades onto the shared SPEECH_BUDGET
+ * Durable Object. Never creates tables and never permits new reservations or
+ * dispatches on the retired local ledger. */
+export function openExistingLocalSpeechAdmission(
+  storage: AdmissionStorage,
+  communityId: string,
+  keyGeneration: string = TELEGRAM_LOCAL_SPEECH_KEY_GENERATION,
+) {
+  const exists =
+    storage.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='speech_reservations'",
+      )
+      .toArray().length > 0;
+  if (!exists) return undefined;
+  const readRaw = (id: string) => {
+    const row = storage.sql
+      .exec<{ value: string }>(
+        "SELECT value FROM speech_reservations WHERE request_id=?",
+        id,
+      )
+      .toArray()[0];
+    return row ? (JSON.parse(row.value) as SpeechReservation) : null;
+  };
+  return {
+    keyGeneration,
+    get(requestId: string) {
+      // Return null exclusively when no row exists; mismatched communityId or
+      // keyGeneration rows stay visible so callers classify them as mismatch
+      // instead of definitive absence.
+      return readRaw(requestId);
+    },
+    resolve(
+      requestId: string,
+      state: "succeeded" | "refused" | "unknown",
+      evidenceDigest: string,
+    ) {
+      check(
+        /^0x[0-9a-f]{64}$/.test(evidenceDigest),
+        "speech_resolution_evidence_required",
+      );
+      return storage.transactionSync(() => {
+        const row = readRaw(requestId);
+        check(row, "speech_reservation_not_found");
+        check(
+          row.communityId === communityId &&
+            row.keyGeneration === keyGeneration,
+          "speech_admission_wrong_scope",
+        );
+        if (row.state === state) {
+          check(
+            row.evidenceDigest === evidenceDigest,
+            "speech_resolution_changed",
+          );
+          return row;
+        }
+        check(
+          row.state === "dispatched" ||
+            row.state === "unknown" ||
+            (row.state === "reserved" && state === "refused"),
+          "speech_resolution_conflict",
+        );
+        const updated: SpeechReservation = { ...row, state, evidenceDigest };
+        storage.sql.exec(
+          "INSERT INTO speech_reservations VALUES(?,?,?,?,?,?,?) ON CONFLICT(request_id) DO UPDATE SET state=excluded.state,value=excluded.value",
+          updated.requestId,
+          updated.day,
+          updated.channel,
+          updated.units,
+          updated.state,
+          updated.expiresAt,
+          JSON.stringify(updated),
+        );
+        return updated;
+      });
+    },
+  };
+}
+
+/** Exact reviewed standalone Telegram local-ledger widening pairs only.
+ * Shared SPEECH_BUDGET ledgers disable legacy widening completely so cap/key
+ * changes always require a new reviewed keyGeneration. */
+function allowedLegacyPredecessors(policy: SpeechAdmissionPolicy): string[] {
+  const cap1 = {
+    dailyUnits: 1,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 0,
+  };
+  const cap6 = {
+    dailyUnits: 6,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 5,
+  };
+  const cap61 = {
+    dailyUnits: 61,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 60,
+  };
+  const next = digest(policy);
+  if (next === digest({ ...policy, ...cap6 })) {
+    return [digest({ ...policy, ...cap1 })];
+  }
+  if (next === digest({ ...policy, ...cap61 })) {
+    return [digest({ ...policy, ...cap1 }), digest({ ...policy, ...cap6 })];
+  }
+  return [];
+}
+
 /** Trusted binding API, never a learner-controlled HTTP endpoint. All money
  * and key-generation changes remain the community operator's responsibility. */
 export class CommunitySpeechAdmission {
@@ -53,29 +226,12 @@ export class CommunitySpeechAdmission {
     storage: AdmissionStorage,
     policy: SpeechAdmissionPolicy,
     now = Date.now,
+    options: { allowLegacyWidening?: boolean } = {},
   ) {
     this.storage = storage;
-    this.policy = policy;
+    this.policy = parseSpeechAdmissionPolicy(policy);
     this.now = now;
-    check(
-      /^0x[0-9a-f]{64}$/.test(policy.communityId) &&
-        /^[a-zA-Z0-9_-]{1,64}$/.test(policy.keyGeneration),
-      "speech_admission_scope_invalid",
-    );
-    check(
-      [
-        policy.dailyUnits,
-        policy.websiteStudyReservedUnits,
-        policy.telegramTrialUnits,
-      ].every(Number.isSafeInteger) &&
-        policy.dailyUnits > 0 &&
-        policy.websiteStudyReservedUnits > 0 &&
-        policy.websiteStudyReservedUnits <= policy.dailyUnits &&
-        policy.telegramTrialUnits >= 0 &&
-        policy.telegramTrialUnits <=
-          policy.dailyUnits - policy.websiteStudyReservedUnits,
-      "speech_admission_policy_invalid",
-    );
+    const allowLegacyWidening = options.allowLegacyWidening ?? true;
     storage.transactionSync(() => {
       storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS speech_admission_scope (id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL)",
@@ -91,15 +247,24 @@ export class CommunitySpeechAdmission {
           policy: string;
         }>("SELECT policy FROM speech_admission_scope WHERE id=1")
         .toArray()[0];
-      // A cap/key change is a new reviewed generation, never a mid-day reset.
-      // Each widening names its exact reviewed predecessors; reservation rows
-      // carry over either way, so usage already charged today stays charged.
-      const nextPolicy = digest(policy);
+      // Same-ledger policy mutations on SPEECH_BUDGET are rejected; only exact
+      // reviewed Telegram-local widening transitions are allowed when legacy
+      // widening is enabled, and reservation rows carry over on that ledger.
+      // Changing keyGeneration (or cutting over from the retired standalone
+      // local ledger to SPEECH_BUDGET) binds a separate DO ledger without
+      // importing prior-ledger charges: previously charged local guest units
+      // (at most 60 on telegram-signup-free-v1) or prior-generation units are
+      // excluded from the new ledger's UTC-day count. Preserve the current
+      // shared keyGeneration where possible; for a strict daily cap, cut over
+      // at a UTC day boundary with old work drained and no new old-ledger use
+      // that day (or verify no current-day charges), and on an actual signed
+      // generation change drain outstanding shared jobs and account for
+      // prior-generation spend. Idling after spending does not restore headroom.
+      const nextPolicy = digest(this.policy);
       if (old && old.policy !== nextPolicy) {
-        const predecessors: string[] = [
-          { dailyUnits: 1, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 },
-          { dailyUnits: 6, websiteStudyReservedUnits: 1, telegramTrialUnits: 5 },
-        ].map((caps) => digest({ ...policy, ...caps }));
+        const predecessors = allowLegacyWidening
+          ? allowedLegacyPredecessors(this.policy)
+          : [];
         check(
           predecessors.includes(old.policy),
           "speech_admission_policy_changed",

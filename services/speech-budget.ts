@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { check } from "../packages/protocol/index.ts";
 import {
   CommunitySpeechAdmission,
-  type SpeechAdmissionPolicy,
+  parseSpeechAdmissionPolicy,
   type SpeechReservationInput,
 } from "./study-speech-admission.ts";
 
@@ -16,7 +16,9 @@ export class SpeechBudget extends DurableObject<{
     check(this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_unconfigured");
     return (this.admissionService ??= new CommunitySpeechAdmission(
       this.ctx.storage,
-      JSON.parse(this.env.SPEECH_ADMISSION_CONFIG) as SpeechAdmissionPolicy,
+      parseSpeechAdmissionPolicy(this.env.SPEECH_ADMISSION_CONFIG),
+      Date.now,
+      { allowLegacyWidening: false },
     ));
   }
   async reserve(input: SpeechReservationInput) {
