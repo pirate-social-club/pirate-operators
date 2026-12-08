@@ -1064,22 +1064,119 @@ async function runOperatorCli(
   }
 }
 
-/** Extract only a structured nonsecret error identifier from CLI stderr (never
- * retaining paths, tokens, cookies, or raw payloads). */
+const SUPPORTED_NODE_ERRNOS: ReadonlySet<string> = new Set([
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "ESRCH",
+  "EEXIST",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "EPIPE",
+]);
+
+const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
+  "backend_command_failed_or_custody_uncertain",
+  "backend_live_child_identity_unproved",
+  "backend_private_file_required",
+  "backend_private_directory_required",
+  "backend_path_not_canonical",
+  "backend_file_not_canonical",
+  "backend_file_changed",
+  "backend_custody_changed",
+  "backend_custody_file_changed",
+  "backend_process_lifetime_changed_during_observation",
+  "record_issuer_mismatch",
+  "record_signature_encoding",
+  "record_signature_invalid",
+  "managed_installed_binding_changed",
+  "production_issuer_private_key_refused",
+  "production_wrong_application_chain",
+  "web2_installation_review_changed",
+  "controller_proof_invalid",
+  "install_authority_expired_during_read",
+  "install_safe_view_unavailable",
+  "install_current_authority_changed",
+  "install_directory_unavailable",
+  "install_posts_source_changed",
+  "install_chain_reorganized",
+  "original_install_registration_not_safe",
+  "original_install_transaction_unavailable",
+  "original_install_transaction_mismatch",
+  "unadmitted_install_deployment",
+  "web2_service_control_lock_not_reclaimable",
+  "web2_service_control_owner_still_active",
+  "web2_service_control_reclaim_mutex_failed",
+  "web2_upgrade_policy_expired",
+  "web2_upgrade_host_changed",
+  "web2_upgrade_journal_conflict",
+  "web2_upgrade_rollback_in_progress",
+  "web2_upgrade_rollback_past_start_boundary",
+  "web2_upgrade_rollback_successor_already_started",
+  "web2_upgrade_service_boot_entry_mismatch",
+  "web2_upgrade_service_speech_required",
+  "web2_upgrade_service_speech_key_ref_reused",
+  "web2_upgrade_managed_inputs_unavailable",
+  "web2_upgrade_successor_bootstrap_module_mismatch",
+  "web2_upgrade_legacy_17key_successor_boot_unsupported",
+  "web2_upgrade_target_durable_mount_changed",
+  "web2_upgrade_baseline_capture_failed",
+  "web2_upgrade_baseline_client_unavailable",
+  "web2_upgrade_baseline_community_unavailable",
+  "web2_upgrade_baseline_feed_unavailable",
+  "web2_upgrade_baseline_proof_unavailable",
+  "web2_upgrade_baseline_audio_unavailable",
+  "web2_upgrade_embedded_session_secret_refused",
+  "web2_upgrade_cli_args_invalid",
+  "web2_upgrade_cli_configuration_invalid",
+  "web2_upgrade_cli_installation_mismatch",
+  "successor_daemon_config_digest_mismatch",
+  "invalid_community_mirrors",
+  "key_channel_timeout",
+  "key_channel_incomplete",
+  "key_agent_changed",
+  "key_agent_authentication_failed",
+  "key_ref_denied",
+]);
+
+/** Extract only a known-safe nonsecret error identifier or supported Node errno
+ * from the actual exception header or structured `code:` property in CLI stderr.
+ * Ignores source snippets, file paths, stack frames, and unrecognized tokens. */
 function extractNonSecretErrorId(stderr: string): string {
-  const snakeMatch = stderr.match(
-    /\b((?:web2|backend|install|production|invalid|key|managed|private|unadmitted|original|registration|record|signature|controller|successor|ambient|speech)_[a-z0-9_]{3,80})\b/,
-  );
-  if (snakeMatch?.[1]) return snakeMatch[1];
-  const errnoMatch = stderr.match(
-    /\b(ENOENT|EACCES|EPERM|ESRCH|EEXIST|ETIMEDOUT|ECONNREFUSED|EPIPE)\b/,
-  );
-  if (errnoMatch?.[1]) return errnoMatch[1];
-  const errNameMatch = stderr.match(
-    /\b(AssertionError|SyntaxError|TypeError|RangeError)\b/,
-  );
-  if (errNameMatch?.[1]) return errNameMatch[1];
-  return "unknown_cli_error";
+  const lines = stderr.split(/\r?\n/);
+  let headerSafeId: string | undefined;
+  let structuredSafeId: string | undefined;
+  for (const rawLine of lines) {
+    const propCode = rawLine.match(/^\s{2}code:\s+'([A-Za-z0-9_]+)',?$/);
+    if (propCode?.[1]) {
+      const code = propCode[1];
+      if (SUPPORTED_NODE_ERRNOS.has(code)) return code;
+      if (structuredSafeId === undefined && KNOWN_SAFE_CLI_ERROR_IDS.has(code)) {
+        structuredSafeId = code;
+      }
+      continue;
+    }
+    if (/^\s/.test(rawLine)) continue;
+    const errnoHeader = rawLine.match(
+      /^(?:[A-Z][A-Za-z0-9]*Error):\s+([A-Z]{2,16}):\s/,
+    );
+    if (errnoHeader?.[1] && SUPPORTED_NODE_ERRNOS.has(errnoHeader[1])) {
+      return errnoHeader[1];
+    }
+    const header = rawLine.match(
+      /^(?:AssertionError|CommunityError|Error)(?:\s+\[([A-Za-z0-9_]+)\])?:\s+([a-z0-9_]+)\s*$/,
+    );
+    if (header) {
+      const bracketCode = header[1];
+      const messageToken = header[2]!;
+      if (bracketCode && KNOWN_SAFE_CLI_ERROR_IDS.has(bracketCode)) {
+        headerSafeId ??= bracketCode;
+      } else if (KNOWN_SAFE_CLI_ERROR_IDS.has(messageToken)) {
+        headerSafeId ??= messageToken;
+      }
+    }
+  }
+  return headerSafeId ?? structuredSafeId ?? "unknown_cli_error";
 }
 
 /** Assert a fault-injected CLI run failed for the intended Docker command error,
@@ -9207,4 +9304,76 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
     await speechAgentLease.release().catch(() => {});
     for (const d of extraFrozenReleaseDirs) await restoreWritable(d);
   }
+});
+
+test("extractNonSecretErrorId parses exception headers and supported errno without echoing misleading filenames or stack frames", async (t) => {
+  const probeDir = await mkdtemp(join(tmpdir(), "pirate-web2-errid-probe-"));
+  await chmod(probeDir, 0o700);
+  t.after(() => rm(probeDir, { recursive: true, force: true }));
+
+  // 1. Live operator CLI probes against three deliberately absent filenames in status mode:
+  //    all must report ENOENT and never echo or misidentify a filename as a refusal ID.
+  for (const filename of [
+    "missing.json",
+    "private_example_identifier.json",
+    "backend_command_failed_or_custody_uncertain.json",
+  ]) {
+    const res = await runOperatorCli(join(probeDir, filename), "status");
+    assert.notEqual(res.exitCode, 0, `expected ENOENT exit for ${filename}`);
+    assert.equal(
+      extractNonSecretErrorId(res.stderr),
+      "ENOENT",
+      `misleading filename ${filename} must parse strictly as ENOENT`,
+    );
+  }
+
+  // 2. Real assertion and structured domain error headers retain only their known-safe IDs.
+  const realAssertionStderr = [
+    "/repo/deploy/linux/backend-command.ts:147",
+    '    assert(!facts.custodyUncertain, "backend_command_failed_or_custody_uncertain");',
+    "    ^",
+    "",
+    "AssertionError [ERR_ASSERTION]: backend_command_failed_or_custody_uncertain",
+    "    at runCommand (file:///repo/deploy/linux/backend-command.ts:147:5)",
+    "  generatedMessage: false,",
+    "  code: 'ERR_ASSERTION',",
+  ].join("\n");
+  assert.equal(
+    extractNonSecretErrorId(realAssertionStderr),
+    "backend_command_failed_or_custody_uncertain",
+  );
+
+  const realDomainStderr = [
+    "Error [web2_installation_review_changed]: web2_installation_review_changed",
+    "    at checkRegisteredInstallApproval (file:///repo/deploy/linux/web2-installation-reselection.ts:55:3)",
+    "  code: 'web2_installation_review_changed',",
+    "  status: 409,",
+  ].join("\n");
+  assert.equal(
+    extractNonSecretErrorId(realDomainStderr),
+    "web2_installation_review_changed",
+  );
+
+  // 3. Source snippets, paths, stack frames, and unrecognized tokens return the fixed fallback.
+  const sourceSnippetOnly = [
+    "/repo/deploy/linux/backend-command.ts:147",
+    '    assert(cond, "backend_command_failed_or_custody_uncertain");',
+    "    ^",
+    "",
+    "Error: unexpected crash reading /tmp/backend_command_failed_or_custody_uncertain.json",
+    "    at backend_command_failed_or_custody_uncertain (file:///tmp/private_example_identifier.ts:1:1)",
+  ].join("\n");
+  assert.equal(extractNonSecretErrorId(sourceSnippetOnly), "unknown_cli_error");
+
+  const unknownIdentifierHeader = [
+    "AssertionError [ERR_ASSERTION]: private_example_identifier",
+    "    at check (file:///tmp/test.ts:1:1)",
+    "  code: 'ERR_ASSERTION',",
+  ].join("\n");
+  assert.equal(
+    extractNonSecretErrorId(unknownIdentifierHeader),
+    "unknown_cli_error",
+  );
+
+  assert.equal(extractNonSecretErrorId(""), "unknown_cli_error");
 });
