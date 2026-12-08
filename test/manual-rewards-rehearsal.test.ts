@@ -260,7 +260,7 @@ test("generic offer paths freeze rehearsal refs/mode and allocate once; real and
         "SELECT source_ticket_id FROM reward_tickets ORDER BY source_ticket_id",
       )
       .all<{ source_ticket_id: string }>();
-    assert.equal(tickets.results[0].source_ticket_id, "84532:1");
+    assert.equal(tickets.results[0].source_ticket_id, "8453:1");
     assert.ok(
       tickets.results[1].source_ticket_id.startsWith(
         `simulated:${p.programId}:`,

@@ -16,6 +16,7 @@ import {
   verifyRewardClosure,
   type RewardClosureSnapshot,
 } from "./closure.ts";
+import { MEGAPOT_CHAIN_ID } from "./megapot.ts";
 import { RewardStore, type OfferRow } from "./store.ts";
 import {
   rewardAddress,
@@ -304,7 +305,7 @@ export class RewardOffers {
               "INSERT INTO reward_tickets(source_ticket_id,program_id,offer_id) VALUES(?,?,?)",
               evidence.mode === "simulated"
                 ? `simulated:${this.store.program}:${id}`
-                : `84532:${id}`,
+                : `${MEGAPOT_CHAIN_ID}:${id}`,
               this.store.program,
               input.offerId,
             ),
