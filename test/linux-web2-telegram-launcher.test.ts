@@ -17,7 +17,8 @@ import { createServer as createHttpServer, request as httpRequest } from "node:h
 import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { createServer as createNetServer } from "node:net";
-import { networkInterfaces, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -268,36 +269,6 @@ async function restoreWritableDir(dir: string) {
   } catch {
     // Best-effort cleanup for sealed release trees.
   }
-}
-
-const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
-
-async function ensureRfc1918Peer(): Promise<{
-  peer: string;
-  cleanup: () => Promise<void>;
-}> {
-  const all = Object.values(networkInterfaces()).flatMap((list) => list ?? []);
-  const external = all.find(
-    (entry) =>
-      entry.family === "IPv4" &&
-      !entry.internal &&
-      RFC1918_RE.test(entry.address),
-  );
-  if (external) return { peer: external.address, cleanup: async () => {} };
-  const internal = all.find(
-    (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
-  );
-  if (internal) return { peer: internal.address, cleanup: async () => {} };
-  const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
-  await execFileAsync("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
-  return {
-    peer,
-    cleanup: async () => {
-      await execFileAsync("ip", ["addr", "del", `${peer}/32`, "dev", "lo"]).catch(
-        () => {},
-      );
-    },
-  };
 }
 
 test("opt-in Telegram Web2 policy enforces closed fields, secret custody, disabled opt-out, and speech service mode", async (t) => {

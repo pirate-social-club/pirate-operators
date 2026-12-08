@@ -1,3 +1,4 @@
+import type { Hex } from "viem";
 import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
@@ -363,7 +364,11 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   allowLocalSimulatedVerdictPublisher?:boolean;
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
-  const catalogue=createDancePrivateCatalogue({...input,config:capturedConfig,verdictSourcePin:input.verdictPublisher?.source});
+  const ensureReference = input.verdictPublisher?.ensureReference
+    ? (ref: Parameters<NonNullable<DancePrivateVerdictPublisher["ensureReference"]>>[0]) =>
+        input.verdictPublisher!.ensureReference!(ref)
+    : undefined;
+  const catalogue=createDancePrivateCatalogue({...input,config:capturedConfig,verdictSourcePin:input.verdictPublisher?.source,ensureReference});
   const source3=new Source3({db:input.db,communityId:capturedConfig.communityId,privateV2:{current:(actor,capture)=>catalogue.mediaAccess(actor,capture)}});
   return new CommunityPrivateDance({db:input.db,bucket:input.bucket,communityId:capturedConfig.communityId,renderer:input.renderer,
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
@@ -373,11 +378,20 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();
-      await projectReadyMediaRoutineSelection({
+      const projected=await projectReadyMediaRoutineSelection({
         db:input.db,config:capturedConfig,reads:input.reads,
         currentConfiguration:input.currentConfiguration ?? (async ()=>structuredClone(capturedConfig)),
         mediaId:media.id,
       });
+      if (input.verdictPublisher?.ensureReference && projected.selected.reference) {
+        await input.verdictPublisher.ensureReference({
+          referenceId: projected.selected.reference.id,
+          revision: projected.selected.reference.revision,
+          epoch: projected.selected.reference.epoch,
+          segmentLayoutSha256: projected.selected.reference.segmentLayoutSha256 as Hex,
+          configurationRevision: capturedConfig.configurationRevision,
+        });
+      }
     },
     enqueue:input.enqueue,now:input.now});
 }

@@ -27,7 +27,8 @@ import { createServer as createNetServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { networkInterfaces, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -582,37 +583,6 @@ async function callHttpsListener(
     if (body) req.end(body);
     else req.end();
   });
-}
-
-const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
-
-async function ensureRfc1918Peer(): Promise<{
-  peer: string;
-  cleanup: () => Promise<void>;
-}> {
-  const all = Object.values(networkInterfaces()).flatMap((list) => list ?? []);
-  const external = all.find(
-    (entry) => entry.family === "IPv4" && !entry.internal && RFC1918_RE.test(entry.address),
-  );
-  if (external) return { peer: external.address, cleanup: async () => {} };
-  const internal = all.find(
-    (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
-  );
-  if (internal) return { peer: internal.address, cleanup: async () => {} };
-  // Inside CI's isolated `unshare --net` namespace only `lo` exists; attach a
-  // disposable RFC1918 alias on `lo` and remove it on cleanup so workerd's
-  // explicit private fixture peer invariant stays intact.
-  const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
-  const runIp = promisify(execFile);
-  await runIp("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
-  return {
-    peer,
-    cleanup: async () => {
-      await runIp("ip", ["addr", "del", `${peer}/32`, "dev", "lo"]).catch(
-        () => {},
-      );
-    },
-  };
 }
 
 async function pickFreePort(): Promise<number> {

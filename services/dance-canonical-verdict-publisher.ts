@@ -64,7 +64,10 @@ import {
 import type { DancePublicationSourceV2 } from "./dance-publication-source.ts";
 import {
   wireCaptureFromPrivateV2,
+  wireDanceReferenceId,
   type DancePrivateVerdictPublisher,
+  type DanceReferenceRegistrationInput,
+  type DanceReferenceRegistrationReceipt,
 } from "./dance-verdict-publisher-wire.ts";
 import {
   rewardDanceV2Reader,
@@ -530,11 +533,180 @@ export function createCanonicalChainVerdictPublisher(
     };
   }
 
+  async function ensureReferenceOnChain(params: {
+    wireReferenceId: Hex;
+    revision: bigint;
+    epoch: bigint;
+    segmentLayoutSha256: Hex;
+    ownerEpoch: bigint;
+    configRevision: bigint;
+  }): Promise<DanceReferenceRegistrationReceipt> {
+    const {
+      wireReferenceId,
+      revision,
+      epoch,
+      segmentLayoutSha256,
+      ownerEpoch,
+      configRevision,
+    } = params;
+    insist(
+      revision > 0n &&
+        epoch > 0n &&
+        BigInt(wireReferenceId) !== 0n &&
+        BigInt(segmentLayoutSha256) !== 0n,
+      "dance_canonical_reference_invalid",
+      409,
+    );
+    const readCurrent = () =>
+      client.readContract({
+        address: verifier,
+        abi: danceVerdictsAbi,
+        functionName: "references",
+        args: [wireReferenceId],
+      });
+    const [curEpoch, curRevision, curLayout, curActive] = await readCurrent();
+    if (
+      curActive &&
+      curEpoch === epoch &&
+      curRevision === revision &&
+      same(curLayout, segmentLayoutSha256)
+    ) {
+      return {
+        wireReferenceId,
+        epoch: curEpoch,
+        revision: curRevision,
+        segmentLayoutSha256: curLayout,
+        active: curActive,
+        transactionHash: null,
+      };
+    }
+    insist(
+      curEpoch + 1n === epoch && revision > curRevision,
+      "dance_canonical_reference_mismatch",
+      409,
+    );
+    const commandId = hashJson({
+      schema: "pirate.dance-v2-set-reference/1",
+      referenceId: wireReferenceId.toLowerCase(),
+      expectedReferenceEpoch: curEpoch.toString(),
+      revision: revision.toString(),
+      segmentLayoutSha256: segmentLayoutSha256.toLowerCase(),
+      active: true,
+    });
+    const cmd = danceCommand(
+      domain,
+      "setReference",
+      publisherAccount.address,
+      commandId,
+      {
+        expectedOwnerEpoch: ownerEpoch,
+        expectedConfigurationRevision: configRevision,
+        referenceId: wireReferenceId,
+        expectedReferenceEpoch: curEpoch,
+        revision,
+        segmentLayoutSha256,
+        active: true,
+      },
+    );
+    let transactionHash: Hex | null = null;
+    try {
+      const receipt = await sendCommand(cmd.data);
+      transactionHash = receipt.transactionHash;
+    } catch (error) {
+      const [afterEpoch, afterRevision, afterLayout, afterActive] =
+        await readCurrent();
+      if (
+        afterActive &&
+        afterEpoch === epoch &&
+        afterRevision === revision &&
+        same(afterLayout, segmentLayoutSha256)
+      ) {
+        return {
+          wireReferenceId,
+          epoch: afterEpoch,
+          revision: afterRevision,
+          segmentLayoutSha256: afterLayout,
+          active: afterActive,
+          transactionHash: null,
+        };
+      }
+      throw error;
+    }
+    const [savedEpoch, savedRevision, savedLayout, savedActive] =
+      await readCurrent();
+    insist(
+      savedActive &&
+        savedEpoch === epoch &&
+        savedRevision === revision &&
+        same(savedLayout, segmentLayoutSha256),
+      "dance_canonical_reference_unregistered",
+      503,
+    );
+    return {
+      wireReferenceId,
+      epoch: savedEpoch,
+      revision: savedRevision,
+      segmentLayoutSha256: savedLayout,
+      active: savedActive,
+      transactionHash,
+    };
+  }
+
   return {
     mode: "canonical-chain/1",
     source: sourcePin,
     publicationSource: source,
     client,
+    async ensureReference(
+      refInput: DanceReferenceRegistrationInput,
+    ): Promise<DanceReferenceRegistrationReceipt> {
+      insist(
+        Number.isSafeInteger(refInput.revision) &&
+          refInput.revision >= 1 &&
+          Number.isSafeInteger(refInput.epoch) &&
+          refInput.epoch >= 1 &&
+          Number.isSafeInteger(refInput.configurationRevision) &&
+          refInput.configurationRevision >= 1,
+        "dance_canonical_reference_invalid",
+        409,
+      );
+      const wireReferenceId = wireDanceReferenceId(
+        bytes32(refInput.referenceId),
+      );
+      const segmentLayoutSha256 = bytes32(refInput.segmentLayoutSha256);
+      const [ownerCtx, onChainSourceHash] = await Promise.all([
+        client.readContract({
+          address: verifier,
+          abi: danceVerdictsAbi,
+          functionName: "ownerContext",
+        }),
+        client.readContract({
+          address: verifier,
+          abi: danceVerdictsAbi,
+          functionName: "sourceHash",
+        }),
+      ]);
+      insist(
+        same(onChainSourceHash, source.sourceHash),
+        "dance_canonical_source_hash_mismatch",
+        503,
+      );
+      const [ownerEpoch, ownerConfigRevision] = ownerCtx;
+      insist(ownerEpoch > 0n, "dance_canonical_owner_unconfigured", 503);
+      insist(
+        ownerConfigRevision === BigInt(refInput.configurationRevision),
+        "dance_canonical_configuration_mismatch",
+        409,
+      );
+      return ensureReferenceOnChain({
+        wireReferenceId,
+        revision: BigInt(refInput.revision),
+        epoch: BigInt(refInput.epoch),
+        segmentLayoutSha256,
+        ownerEpoch,
+        configRevision: BigInt(refInput.configurationRevision),
+      });
+    },
     async publish({ review, intent, verdict }) {
       const postId = await songPostIdForKey(review.capture.songKey);
       insist(postId, "dance_song_post_not_found", 503);
@@ -846,6 +1018,17 @@ export function createCanonicalChainVerdictPublisher(
           args: [wireSubmission.submissionId],
         });
         if (existingMedia[0] === 0n) {
+          if (wireCapture.referenceSelection.present) {
+            await ensureReferenceOnChain({
+              wireReferenceId: wireCapture.referenceSelection.id,
+              revision: wireCapture.referenceSelection.revision,
+              epoch: wireCapture.referenceSelection.epoch,
+              segmentLayoutSha256:
+                wireCapture.referenceSelection.segmentLayoutSha256,
+              ownerEpoch,
+              configRevision,
+            });
+          }
           const registerCommandId = hashJson({
             schema: "pirate.dance-v2-register-submission/1",
             reviewId: review.reviewId,

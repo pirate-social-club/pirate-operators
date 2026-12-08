@@ -13,7 +13,8 @@ import {
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
-import { networkInterfaces, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -1870,43 +1871,6 @@ test(
     const voiceBlobs = new Map<string, Uint8Array<ArrayBuffer>>();
     const hostedUrl = new URL(hosted.proxyUrl);
 
-    const RFC1918_RE = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/;
-    const ensureRfc1918Peer = async (): Promise<{
-      peer: string;
-      cleanup: () => Promise<void>;
-    }> => {
-      const all = Object.values(networkInterfaces()).flatMap(
-        (list) => list ?? [],
-      );
-      const external = all.find(
-        (entry) =>
-          entry.family === "IPv4" &&
-          !entry.internal &&
-          RFC1918_RE.test(entry.address),
-      );
-      if (external) return { peer: external.address, cleanup: async () => {} };
-      const internal = all.find(
-        (entry) => entry.family === "IPv4" && RFC1918_RE.test(entry.address),
-      );
-      if (internal) return { peer: internal.address, cleanup: async () => {} };
-      // Inside CI's isolated `unshare --net` namespace only `lo` exists; attach a
-      // disposable RFC1918 alias on `lo` and remove it on cleanup so workerd's
-      // explicit private fixture peer invariant stays intact.
-      const peer = `10.254.${1 + (process.pid % 250)}.${1 + (randomBytes(1)[0]! % 250)}`;
-      await execFileAsync("ip", ["addr", "add", `${peer}/32`, "dev", "lo"]);
-      return {
-        peer,
-        cleanup: async () => {
-          await execFileAsync("ip", [
-            "addr",
-            "del",
-            `${peer}/32`,
-            "dev",
-            "lo",
-          ]).catch(() => {});
-        },
-      };
-    };
     const { peer: fixturePeer, cleanup: cleanupFixturePeer } =
       await ensureRfc1918Peer();
     let fixturePeerCleaned = false;

@@ -2074,6 +2074,15 @@ test(
         },
         policy,
         verdictSourcePin: v2Bundle.sourcePin,
+        referenceAccess: async ({ resourceId }) => ({
+          url: `https://media.example.test/r/${encodeURIComponent(resourceId)}`,
+          renewAt: Date.now() + 300_000,
+          expiresAt: Date.now() + 600_000,
+          fence: {
+            sql: "EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND state='ready')",
+            values: [resourceId, communityId],
+          },
+        }),
       });
 
       const controllerActor = {
@@ -2230,12 +2239,13 @@ test(
           .run();
       }
 
-      // 4. list() returns ordinary Dance + active offer only, ignoring all 22 ended offers and the future offer.
+      // 4. list() returns active offer first and ordinary Dance next, ignoring all 22 ended offers and the future offer.
       const listedActive = await catalogue.list(memberActor, songKey, null);
       assert.deepEqual(
         listedActive.page.choices.map((c) => c.offerId),
-        [null, "offer_active_01"],
+        ["offer_active_01", null],
       );
+      assert.equal(listedActive.page.cursor, null);
 
       // Direct select() on future, settled, or past-cutoff open offers must still fail closed.
       const baseTarget = {
@@ -2286,7 +2296,7 @@ test(
       const listedEmpty = await catalogue.list(memberActor, songKey, null);
       assert.deepEqual(listedEmpty.page.choices, []);
 
-      // 7. More than 20 simultaneously active offers still enforce dance_private_catalogue_limit (503).
+      // 7. More than 20 simultaneously active offers paginate cleanly instead of refusing with 503.
       for (let i = 0; i < 21; i++) {
         const offerId = `offer_live_${String(i).padStart(2, "0")}`;
         await insertOffer({
@@ -2303,12 +2313,207 @@ test(
           probe,
         });
       }
+      const offerPage1 = await catalogue.list(memberActor, songKey, null);
+      assert.equal(offerPage1.page.choices.length, 20);
+      assert.ok(offerPage1.page.cursor !== null);
+      const offerPage2 = await catalogue.list(
+        memberActor,
+        songKey,
+        offerPage1.page.cursor,
+      );
+      assert.equal(offerPage2.page.choices.length, 1);
+      assert.equal(offerPage2.page.cursor, null);
+      assert.deepEqual(
+        [...offerPage1.page.choices, ...offerPage2.page.choices].map((c) => c.offerId),
+        Array.from({ length: 21 }, (_, i) => `offer_live_${String(i).padStart(2, "0")}`),
+      );
       await assert.rejects(
-        catalogue.list(memberActor, songKey, null),
-        /dance_private_catalogue_limit/,
+        catalogue.list(memberActor, songKey, "not-valid-json"),
+        /dance_invalid_cursor/,
+      );
+      await assert.rejects(
+        catalogue.list(
+          memberActor,
+          songKey,
+          JSON.stringify({
+            ...JSON.parse(offerPage1.page.cursor!),
+            songKey: hashText("different-song"),
+          }),
+        ),
+        /dance_invalid_cursor/,
       );
 
-      // 8. An orphaned offer selection with no matching reward_offers row fails closed (409 dance_offer_changed).
+      // 8. More than 20 routines on one song never fails with 503: open offers come first
+      // (keeping the owner's rewarded routine on page 1), then controller routines, then
+      // remaining routines newest first, with cursor pagination reaching every choice.
+      await db
+        .prepare("DELETE FROM dance_host_selections WHERE community_id=? AND song_key=?")
+        .bind(communityId, songKey)
+        .run();
+      await db
+        .prepare("DELETE FROM reward_offers WHERE program_id=? AND song_key=?")
+        .bind(programId, songKey)
+        .run();
+      await catalogue.selectPublishedSong(controllerActor, postId, {
+        startSample: 0,
+        durationSamples: 7 * 48_000,
+        probe,
+      });
+
+      const insertRoutineSelection = async (spec: {
+        mediaId: string;
+        accountId: string;
+        readyAt: number;
+        offer?: DanceSelectedSong["offer"];
+        offerProgramId?: string;
+      }) => {
+        const referenceId = hashText(`ref-${spec.mediaId}`);
+        const mediaBody = JSON.stringify({
+          id: spec.mediaId,
+          communityId,
+          accountId: spec.accountId,
+          state: "ready",
+          purpose: "public-feed",
+          readyAt: spec.readyAt,
+          publicConsent: true,
+          danceIntent: "new_choreography",
+          songKey,
+          rendition: { sha256: hashText(`rendition-${spec.mediaId}`), durationMs: 7000 },
+        });
+        await db
+          .prepare(
+            `INSERT OR REPLACE INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+             VALUES(?,?,?,?,1,'ready','public-feed',?,?,?)`,
+          )
+          .bind(
+            spec.mediaId,
+            communityId,
+            spec.accountId,
+            `req-${spec.mediaId}`,
+            nowMs + 86_400_000,
+            spec.readyAt,
+            mediaBody,
+          )
+          .run();
+        const sel: DanceSelectedSong = {
+          ...structuredClone(ordinaryRes.body.selected),
+          reference: {
+            id: referenceId,
+            revision: 1,
+            epoch: 1,
+            resourceId: spec.mediaId,
+            segmentId: hashText(`seg-${spec.mediaId}`),
+            segmentLayoutSha256: hashText(`layout-${spec.mediaId}`),
+          },
+          offerProgramId: spec.offer ? (spec.offerProgramId ?? programId) : null,
+          offer: spec.offer ?? null,
+        };
+        await db
+          .prepare(
+            "INSERT INTO dance_host_selections(community_id,song_key,reference_id,offer_id,revision,body_json) VALUES(?,?,?,?,1,?)",
+          )
+          .bind(
+            communityId,
+            songKey,
+            referenceId,
+            spec.offer?.offerId ?? "",
+            canonical(sel),
+          )
+          .run();
+        return referenceId;
+      };
+
+      // Owner's rewarded routine is the oldest routine on the song, plus an older unrewarded owner routine.
+      const ownerRewardedRef = await insertRoutineSelection({
+        mediaId: "media-owner-rewarded",
+        accountId: controllerActor.accountId,
+        readyAt: nowMs - 100_000,
+      });
+      const ownerOfferSpec = await insertOffer({
+        offerId: "offer_owner_routine_01",
+        drawingId: "501",
+        opensAt: nowMs - 60_000,
+        cutoffAt: nowMs + 600_000,
+        state: "open",
+      });
+      await insertRoutineSelection({
+        mediaId: "media-owner-rewarded",
+        accountId: controllerActor.accountId,
+        readyAt: nowMs - 100_000,
+        offerProgramId: programId,
+        offer: {
+          offerId: "offer_owner_routine_01",
+          offerIdCommitment: danceOfferId(v2Bundle.source.domain, "offer_owner_routine_01"),
+          inputHash: ownerOfferSpec.inputHash,
+          sourceHash: v2Bundle.source.sourceHash,
+          opensAtMs: nowMs - 60_000,
+          cutoffAtMs: nowMs + 600_000,
+        },
+      });
+      const ownerPlainRef = await insertRoutineSelection({
+        mediaId: "media-owner-plain",
+        accountId: controllerActor.accountId,
+        readyAt: nowMs - 90_000,
+      });
+
+      // 23 newer member routines (25 total routines + song-only = 26 visible choices).
+      const memberRefs: Hex[] = [];
+      for (let i = 0; i < 23; i++) {
+        const refId = await insertRoutineSelection({
+          mediaId: `media-member-${String(i).padStart(2, "0")}`,
+          accountId: memberActor.accountId,
+          readyAt: nowMs - 80_000 + i * 1_000,
+        });
+        memberRefs.push(refId);
+      }
+
+      const routinePage1 = await catalogue.list(memberActor, songKey, null);
+      assert.equal(routinePage1.page.choices.length, 20);
+      assert.ok(routinePage1.page.cursor !== null);
+      assert.equal(routinePage1.page.choices[0]!.reference?.id, ownerRewardedRef);
+      assert.equal(routinePage1.page.choices[0]!.offerId, "offer_owner_routine_01");
+      assert.equal(routinePage1.page.choices[1]!.reference?.id, ownerPlainRef);
+      assert.equal(routinePage1.page.choices[1]!.offerId, null);
+      assert.deepEqual(
+        routinePage1.page.choices.slice(2).map((c) => c.reference?.id),
+        [...memberRefs].reverse().slice(0, 18),
+      );
+
+      const routinePage2 = await catalogue.list(
+        memberActor,
+        songKey,
+        routinePage1.page.cursor,
+      );
+      assert.equal(routinePage2.page.cursor, null);
+      assert.equal(routinePage2.page.choices.length, 6);
+      assert.deepEqual(
+        routinePage2.page.choices.slice(0, 5).map((c) => c.reference?.id),
+        [...memberRefs].reverse().slice(18),
+      );
+      assert.equal(routinePage2.page.choices[5]!.reference, null);
+      assert.equal(routinePage2.page.choices[5]!.offerId, null);
+
+      // Owner's rewarded routine appears exactly once (no duplicate unrewarded row while offer is open).
+      const allOpenChoices = [...routinePage1.page.choices, ...routinePage2.page.choices];
+      assert.equal(
+        allOpenChoices.filter((c) => c.reference?.id === ownerRewardedRef).length,
+        1,
+      );
+
+      // Once the owner's offer settles, both owner routines remain at the top (controller tier, newest first).
+      await db
+        .prepare("UPDATE reward_offers SET state='settled' WHERE program_id=? AND offer_id=?")
+        .bind(programId, "offer_owner_routine_01")
+        .run();
+      const postSettlePage1 = await catalogue.list(memberActor, songKey, null);
+      assert.equal(postSettlePage1.page.choices.length, 20);
+      assert.ok(postSettlePage1.page.cursor !== null);
+      assert.equal(postSettlePage1.page.choices[0]!.reference?.id, ownerPlainRef);
+      assert.equal(postSettlePage1.page.choices[0]!.offerId, null);
+      assert.equal(postSettlePage1.page.choices[1]!.reference?.id, ownerRewardedRef);
+      assert.equal(postSettlePage1.page.choices[1]!.offerId, null);
+
+      // 9. An orphaned offer selection with no matching reward_offers row fails closed (409 dance_offer_changed).
       await db
         .prepare("DELETE FROM dance_host_selections WHERE community_id=? AND song_key=?")
         .bind(communityId, songKey)
