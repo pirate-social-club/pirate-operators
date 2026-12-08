@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer as createNetServer } from "node:net";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -55,7 +55,7 @@ import {
   TEN_YEAR_OWNER_WINDOW_SECONDS,
 } from "../packages/community/web2-private-practice-activation.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
-import { danceCommand } from "../packages/dance-chain/v2/wire.ts";
+import { danceCommand, danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
 import {
   UNREGISTERED_OWNER_POLICY_HASH,
@@ -63,6 +63,7 @@ import {
 } from "../packages/community/owner-policy.ts";
 import {
   enrollmentTypedData,
+  policyDocument,
   policyHash,
   type HostedPolicy,
 } from "../packages/community/hosted-enrollment.ts";
@@ -77,7 +78,20 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
-import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+  type Web2PrivatePracticePolicySelection,
+} from "../deploy/linux/web2-private-practice-release.ts";
+import { openInstalledCommunityDanceRenderer } from "../deploy/linux/community-dance-renderer-bootstrap.ts";
+import {
+  PINNED_FFMPEG_MAJOR,
+  PINNED_FFMPEG_MINOR,
+  REQUIRED_FFMPEG_ENCODERS,
+} from "../deploy/linux/community-dance-renderer-service.ts";
+import { fetchCommunityDanceRendererSocket } from "../deploy/linux/community-dance-renderer-socket.ts";
+import { communityDanceRendererSocket } from "../deploy/linux/community-release-path.ts";
+import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
@@ -1517,16 +1531,29 @@ if (cmd[0] === "info") {
       },
       dance: {
         policy: {
-          schema: "pirate.dance-private-policy/2",
-          communityId,
+          version: "pirate.dance-private-policy/2",
           configurationRevision: 2,
-          reviewWindowMs: 604_800_000,
-          mediaPolicy: DANCE_PRIVATE_MEDIA_POLICY,
-        } as unknown as NonNullable<Web2PrivatePracticePolicySelection["dance"]>["policy"],
-        source: {
-          schema: "pirate.dance-canonical-source/2",
-          domain: { chainId: "6343", verifier: danceAddr, communityId },
-          pin: {
+          rulesEpoch: 0,
+          mediaEpoch: 0,
+          captureTtlMs: 600_000,
+          consent: {
+            version: "private-review-v2",
+            termsHash: hashText("Private practice and review terms."),
+            publicityPolicyHash: hashText("unit-publicity/2"),
+            text: "Private practice and review terms.",
+            admission: "admitted",
+          },
+          rulesDocument: "private-rules-v2",
+          rubricText: "Stay on rhythm for the 7-second interval.",
+          mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+        },
+        source: (() => {
+          const domain = {
+            chainId: 6343n,
+            verifier: danceAddr,
+            communityId,
+          };
+          const pin = {
             directory,
             directoryRuntimeHash: dirCodeHash,
             learningRecords: learningAddr,
@@ -1536,13 +1563,21 @@ if (cmd[0] === "info") {
             executionRule: keccak256(
               stringToHex("directory-current-publisher/1"),
             ),
-            deploymentBlock: "10",
+            deploymentBlock: 10n,
             runtimeCodeHash: hashText("dv-runtime"),
-          },
-          sourceHash: hashText("source-hash"),
-          capturePolicy: captureAddr,
-          capturePolicyRuntimeHash: hashText("cp-runtime"),
-        },
+          };
+          return {
+            schema: "pirate.dance-canonical-source/2" as const,
+            domain: { chainId: "6343", verifier: danceAddr, communityId },
+            pin: {
+              ...pin,
+              deploymentBlock: "10",
+            },
+            sourceHash: danceSourceHash(domain, pin),
+            capturePolicy: captureAddr,
+            capturePolicyRuntimeHash: hashText("cp-runtime"),
+          };
+        })(),
         rendererService: "dance-renderer",
         rendererStateRoot: join(stateBase, "dance-renderer"),
         publisherKeyFile: join(stateBase, "dance-pub.key"),
@@ -1708,6 +1743,207 @@ if (cmd[0] === "info") {
       /key_channel_incomplete|web2_record_signing_denied/,
     );
     keyClient.dispose();
+
+    // 4. privatePracticeTemplate.dance aligns community-dance-renderer bootstrap,
+    //    production bootstrap inputs, and zero-fixtureTransport renderFullNativeConfig.
+    const rendererStateDir = join(work, "renderer-bootstrap-state");
+    await mkdir(rendererStateDir, { recursive: true, mode: 0o700 });
+
+    // Without privatePractice.dance or privatePracticeTemplate.dance, bootstrap refuses.
+    await assert.rejects(
+      () =>
+        openInstalledCommunityDanceRenderer(rendererStateDir, {
+          policy: signRecord(policyA, trust, pkcs8),
+          trust,
+          lease: lease!,
+        }),
+      /community_dance_renderer_policy_required/,
+    );
+
+    // With only privatePracticeTemplate.dance (and no privatePractice), bootstrap
+    // supervises the real host community-dance-renderer socket and verifies FFmpeg 6.1.
+    const templateRenderer = await openInstalledCommunityDanceRenderer(
+      rendererStateDir,
+      {
+        policy: signedPolicyB,
+        trust,
+        lease: lease!,
+      },
+      { ipfsGateways: draft.deployment.ipfsGateways },
+    );
+    try {
+      const expectedSocket = communityDanceRendererSocket(
+        policyB.graph.readbackKeyFile,
+      );
+      assert.equal(templateRenderer.socketPath, expectedSocket);
+      const sockStat = await lstat(expectedSocket);
+      assert.equal(sockStat.isSocket(), true);
+      assert.equal(sockStat.mode & 0o777, 0o600);
+      const healthRes = await fetchCommunityDanceRendererSocket(
+        expectedSocket,
+        new Request("https://community-dance-renderer.internal/health", {
+          method: "GET",
+        }),
+        5_000,
+      );
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as {
+        ok?: boolean;
+        ffmpeg?: {
+          major: number;
+          minor: number;
+          ffmpegVersion: string;
+          ffprobeVersion: string;
+          encoders: string[];
+        };
+      };
+      assert.equal(health.ok, true);
+      assert.equal(health.ffmpeg?.major, PINNED_FFMPEG_MAJOR);
+      assert.equal(health.ffmpeg?.minor, PINNED_FFMPEG_MINOR);
+      assert.equal(health.ffmpeg?.ffmpegVersion, health.ffmpeg?.ffprobeVersion);
+      for (const enc of REQUIRED_FFMPEG_ENCODERS) {
+        assert.ok(health.ffmpeg?.encoders.includes(enc));
+      }
+    } finally {
+      await templateRenderer.close();
+    }
+
+    // Zero-fixtureTransport rev-2 overlay emits egress-policy.worker.mjs,
+    // community-dance-renderer.sock, globalOutbound="deny" on dance-renderer,
+    // and zero RENDERER_UPSTREAM_URL / fixture-peer.
+    assert.equal(graphB.fixtureTransport, undefined);
+    const producedRev2 = buildWeb2PrivatePracticeFromPolicy(
+      draft.deployment,
+      graphB.durableScope,
+      template,
+    );
+    assert.equal(producedRev2.communityDanceRenderer, true);
+    const rev2Rendered = applyWeb2PrivatePracticeToGraph(
+      graphB,
+      producedRev2,
+    ).renderedConfig;
+    assert.ok(rev2Rendered.includes("egress-policy.worker.mjs"));
+    assert.ok(rev2Rendered.includes("community-dance-renderer.sock"));
+    assert.ok(rev2Rendered.includes("COMMUNITY_DANCE_RENDERER_SERVICE"));
+    assert.match(rev2Rendered, /name="dance-renderer"[\s\S]*?globalOutbound="deny"/);
+    assert.equal(rev2Rendered.includes("web2-fixture-egress"), false);
+    assert.equal(rev2Rendered.includes("fixture-peer"), false);
+    assert.equal(rev2Rendered.includes("RENDERER_UPSTREAM_URL"), false);
+
+    // Production bootstrap enables communityDanceRenderer for privatePracticeTemplate.dance
+    // and refuses rendererUpstreamUrl on privatePracticeTemplate.dance.
+    const prodControlDir = join(work, "prod-control");
+    const prodWizardDir = join(work, "prod-wizard");
+    await mkdir(prodControlDir, { recursive: true, mode: 0o700 });
+    await mkdir(prodWizardDir, { recursive: true, mode: 0o700 });
+    const prodAuthKeyFile = join(work, "prod-auth.key");
+    await writeFile(prodAuthKeyFile, authKey, { mode: 0o600 });
+    const prodHostedPolicy: HostedPolicy = {
+      schema: "pirate.hosted-enrollment-policy/1",
+      pilotId: "activation-unit-prod",
+      serviceOrigin: "https://hosted.example",
+      deployment: {
+        schema: "pirate.web2-directory/3",
+        chainId: CHAIN_ID,
+        directory,
+        directoryCodeHash: dirCodeHash,
+        directoryAbiSha256: directoryV3Build.abiSha256,
+        sourceCommit: "a".repeat(40),
+        deploymentBlock: 1n,
+      },
+      registrar: registrarAccount.address.toLowerCase() as Address,
+      funder: adminAccount.address.toLowerCase() as Address,
+      registrarRevision: "1",
+      noticeSha256: hashText("activation unit bootstrap check"),
+      inviteMaxSeconds: 3600,
+      challengeSeconds: 1800,
+      maxSafeBlockAgeSeconds: 600,
+      broadcastRetrySeconds: 10,
+      maxBroadcastAttempts: 3,
+      registrationGas: "3000000",
+      topupGas: "50000",
+      maxFeePerGas: "1000000",
+      maxPriorityFeePerGas: "1",
+      extraFeeCeiling: "0",
+      extraFeeField: "none",
+      globalCeiling: "1000000000000000000",
+      communityCeiling: "100000000000000000",
+      recipientCeiling: "100000000000000000",
+      controllerInitialWei: "0",
+      publisherInitialWei: "0",
+    };
+    const policyWithCustody: Web2RuntimeBindingPolicy = {
+      ...policyB,
+      publisherCustody: {
+        keyReference: "community-publisher",
+        generation: 1,
+        publisher: publisherAccount.address.toLowerCase() as Address,
+      },
+    };
+    const prodConfigBase = {
+      schema: "pirate.production-web2-bootstrap/1" as const,
+      installationId: hostInstallationId,
+      controlDirectory: prodControlDir,
+      bootstrap: signedBootstrap,
+      trust,
+      keyAuthenticationFile: prodAuthKeyFile,
+      keyAgent: { socket: agentSock, web2SigningDirectory: handoffDir },
+      managedInputsFile: join(work, "unused-managed-inputs.json"),
+      managedInputsTrust: trust,
+      rpcTransportUrl: draft.deployment.rpcUrl,
+      signingOrigin: "https://signing.example",
+      wizardDirectory: prodWizardDir,
+      media: { keyRef: "community-media", keyGeneration: 1 },
+      speech: { keyRef: "community-speech", keyGeneration: 1 },
+      dns: { serverIpv4: "203.0.113.10" },
+      canonicalIngress: { port: 443, caFile: join(work, "unused-ca.pem") },
+      wizard: {
+        notice: "activation unit bootstrap check",
+        deployment: draft.deployment,
+        configuration: configRev1,
+        policy: policyDocument(prodHostedPolicy),
+      },
+    };
+    const badUpstreamPolicy: Web2RuntimeBindingPolicy = {
+      ...policyWithCustody,
+      privatePracticeTemplate: {
+        ...template,
+        dance: {
+          ...template.dance!,
+          rendererUpstreamUrl: "https://renderer.test/render",
+        },
+      },
+    };
+    const badProdConfigPath = join(work, "prod-bad-upstream.json");
+    await writeFile(
+      badProdConfigPath,
+      JSON.stringify({
+        ...prodConfigBase,
+        bindingPolicy: signRecord(badUpstreamPolicy, trust, pkcs8),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => createProductionWeb2BootstrapInputs(badProdConfigPath),
+      /web2_dance_renderer_upstream_url_forbidden_in_production/,
+    );
+    const okProdConfigPath = join(work, "prod-template-renderer.json");
+    await writeFile(
+      okProdConfigPath,
+      JSON.stringify({
+        ...prodConfigBase,
+        bindingPolicy: signRecord(policyWithCustody, trust, pkcs8),
+      }),
+      { mode: 0o600 },
+    );
+    const prodInputs = await createProductionWeb2BootstrapInputs(okProdConfigPath);
+    try {
+      assert.deepEqual(prodInputs.communityDanceRenderer, {
+        ipfsGateways: draft.deployment.ipfsGateways,
+      });
+    } finally {
+      await prodInputs.closeControl();
+    }
   } finally {
     await keyAgent?.close();
     if (sockSrv) {

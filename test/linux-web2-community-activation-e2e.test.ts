@@ -27,6 +27,7 @@ import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -92,6 +93,17 @@ import {
   openInstalledCommunitySpeech,
 } from "../deploy/linux/community-speech-bootstrap.ts";
 import {
+  openInstalledCommunityDanceRenderer,
+  type SupervisedDanceRenderer,
+} from "../deploy/linux/community-dance-renderer-bootstrap.ts";
+import {
+  PINNED_FFMPEG_MAJOR,
+  PINNED_FFMPEG_MINOR,
+  REQUIRED_FFMPEG_ENCODERS,
+} from "../deploy/linux/community-dance-renderer-service.ts";
+import { fetchCommunityDanceRendererSocket } from "../deploy/linux/community-dance-renderer-socket.ts";
+import { communityDanceRendererSocket } from "../deploy/linux/community-release-path.ts";
+import {
   web2PrivatePracticeMigrations,
   type Web2PrivatePracticePolicySelection,
 } from "../deploy/linux/web2-private-practice-release.ts";
@@ -147,6 +159,7 @@ import {
   web2PublishingActivationBodyFor,
 } from "../packages/community/web2-publishing-activation.ts";
 import { sha256 as mediaSha256 } from "../packages/community-media/validation.ts";
+import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import { digest } from "../packages/protocol/index.ts";
@@ -787,7 +800,6 @@ async function startLocalExternalFixtures(options: {
   issuedSpeechTokens: Set<string>;
   karaokeStreams: SimulatedStream[];
   getManagedHealth: () => Record<string, unknown>;
-  onRendererHit?: () => void;
   onSpeechWsHit?: () => void;
 }) {
   const wss = new WebSocketServer({ noServer: true });
@@ -825,8 +837,13 @@ async function startLocalExternalFixtures(options: {
         return;
       }
 
-      if (reqUrl.pathname.startsWith("/fixture/ipfs")) {
-        const subPath = reqUrl.pathname.slice("/fixture/ipfs".length);
+      if (
+        reqUrl.pathname.startsWith("/fixture/ipfs") ||
+        reqUrl.pathname.startsWith("/ipfs/")
+      ) {
+        const subPath = reqUrl.pathname.startsWith("/fixture/ipfs")
+          ? reqUrl.pathname.slice("/fixture/ipfs".length)
+          : reqUrl.pathname;
         const cid = subPath.replace(/^\/ipfs\//, "");
         const doc = options.ipfsDocs.get(cid);
         if (!doc) {
@@ -854,31 +871,6 @@ async function startLocalExternalFixtures(options: {
           return;
         }
         res.writeHead(404).end("not_found");
-        return;
-      }
-
-      if (reqUrl.pathname.startsWith("/fixture/renderer")) {
-        options.onRendererHit?.();
-        const ctxRaw = req.headers["x-media-render-context"];
-        const ctx = JSON.parse(
-          typeof ctxRaw === "string" ? ctxRaw : "{}",
-        ) as { durationSamples?: number };
-        const rendered = new Uint8Array(body);
-        const facts = {
-          sha256: await mediaSha256(rendered),
-          bytes: rendered.byteLength,
-          durationMs: (ctx.durationSamples ?? 48_000) / 48,
-          width: 320,
-          height: 240,
-          videoCodec: "h264",
-          audioCodec: "aac",
-        };
-        res.writeHead(200, {
-          "content-type": "video/mp4",
-          "x-media-facts": JSON.stringify(facts),
-          "content-length": String(rendered.byteLength),
-        });
-        res.end(Buffer.from(rendered));
         return;
       }
 
@@ -956,10 +948,6 @@ async function startLocalExternalFixtures(options: {
       {
         origin: "https://speech.test",
         upstream: `http://${options.peer}:${port}/fixture/speech`,
-      },
-      {
-        origin: "https://renderer.test",
-        upstream: `http://${options.peer}:${port}/fixture/renderer`,
       },
     ],
     close: async () => {
@@ -1541,14 +1529,67 @@ test(
       const releasePkcs8 = releasePriv.export({ format: "der", type: "pkcs8" });
       await writeFile(releaseIssuerKeyFile, releasePkcs8, { mode: 0o600 });
 
-      // Prepare song audio/lyrics and compact alignment fixtures up front so
-      // ElevenLabs simulator knows exact lyrics for Study and Karaoke.
-      const frames48k = 5000;
-      const audioBytes = new Uint8Array(frames48k * 384);
-      for (let frame = 0; frame < frames48k; frame++) {
-        audioBytes.set([0xff, 0xfb, 0x94, 0x00], frame * 384);
-      }
-      const audioDurationMs = frames48k * 24;
+      // Generate real 30s 48kHz stereo MP3 song audio and 7s libx264 MP4 Dance
+      // capture via FFmpeg so both readMp3Probe and real host community-dance-renderer
+      // FFmpeg 6.1 transcoding execute end-to-end with zero simulated renderer.
+      const mediaFixtureDir = join(sandbox, "media-fixtures");
+      await mkdir(mediaFixtureDir, { recursive: true, mode: 0o700 });
+      const songMp3Path = join(mediaFixtureDir, "song-30s-48k.mp3");
+      const danceMp4Path = join(mediaFixtureDir, "capture-7s.mp4");
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:sample_rate=48000:duration=30",
+          "-ac",
+          "2",
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "128k",
+          "-write_xing",
+          "0",
+          "-id3v2_version",
+          "0",
+          songMp3Path,
+        ],
+        { timeout: 30_000, maxBuffer: 256 * 1024 },
+      );
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=0x1e6091:s=320x240:r=30:d=7",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-movflags",
+          "+faststart",
+          danceMp4Path,
+        ],
+        { timeout: 30_000, maxBuffer: 256 * 1024 },
+      );
+      const audioBytes = new Uint8Array(await readFile(songMp3Path));
+      const danceVideoBytes = new Uint8Array(await readFile(danceMp4Path));
+      const audioProbe = await readMp3Probe(
+        new Response(audioBytes).body!,
+        audioBytes.byteLength + 1024,
+        AbortSignal.timeout(5_000),
+      );
+      const audioDurationMs = audioProbe.durationMs;
       const songPostId = hashText("web2-activation-e2e-song-1");
       const lyricsManifest = {
         ...firstSongFixture.lyrics,
@@ -1588,7 +1629,6 @@ test(
 
       const ipfsDocs = new Map<string, Uint8Array>();
       const issuedSpeechTokens = new Set<string>();
-      let rendererHits = 0;
       let speechWsHits = 0;
       let speechProxyHits = 0;
       const managedProfileHash = hashText("activation-e2e-managed-profile/1");
@@ -1618,9 +1658,6 @@ test(
               }
             : { configured: false },
         }),
-        onRendererHit: () => {
-          rendererHits++;
-        },
         onSpeechWsHit: () => {
           speechWsHits++;
         },
@@ -1929,7 +1966,6 @@ test(
           source: deployedDanceSource,
           rendererService: "dance-renderer",
           rendererStateRoot: join(stateBase, "dance-renderer"),
-          rendererUpstreamUrl: "https://renderer.test/render",
           publisherKeyFile: dancePublisherKeyFile,
         },
       };
@@ -2123,7 +2159,6 @@ test(
             "https://ipfs.test",
             "https://managed.local.test",
             "https://speech.test",
-            "https://renderer.test",
           ],
           secretBindings: [
             {
@@ -2287,6 +2322,57 @@ test(
         await speechHost.close();
         speechHost.vault.dispose();
       });
+
+      const localIpfsGateway = `http://${fixturePeer}:${externalFixtures.port}`;
+      let danceRenderer: SupervisedDanceRenderer | undefined =
+        await openInstalledCommunityDanceRenderer(
+          wizardStateDir,
+          {
+            policy: signedBindingPolicy,
+            trust: releaseTrust,
+            lease,
+          },
+          {
+            ipfsGateways: [localIpfsGateway],
+            renderTimeoutMs: 60_000,
+          },
+        );
+      cleanups.push(async () => {
+        await danceRenderer?.close();
+      });
+      const expectedRendererSocket = communityDanceRendererSocket(readbackKeyFile);
+      assert.equal(danceRenderer.socketPath, expectedRendererSocket);
+      const initialRendererSockStat = await lstat(expectedRendererSocket);
+      assert.equal(initialRendererSockStat.isSocket(), true);
+      assert.equal(initialRendererSockStat.mode & 0o777, 0o600);
+      const initialRendererHealth = (await (
+        await fetchCommunityDanceRendererSocket(
+          expectedRendererSocket,
+          new Request("https://community-dance-renderer.internal/health", {
+            method: "GET",
+          }),
+          5_000,
+        )
+      ).json()) as {
+        ok: boolean;
+        ffmpeg: {
+          major: number;
+          minor: number;
+          ffmpegVersion: string;
+          ffprobeVersion: string;
+          encoders: string[];
+        };
+        totalCompleted: number;
+      };
+      assert.equal(initialRendererHealth.ok, true);
+      assert.equal(initialRendererHealth.ffmpeg.major, PINNED_FFMPEG_MAJOR);
+      assert.equal(initialRendererHealth.ffmpeg.minor, PINNED_FFMPEG_MINOR);
+      for (const enc of REQUIRED_FFMPEG_ENCODERS) {
+        assert.ok(initialRendererHealth.ffmpeg.encoders.includes(enc));
+      }
+      console.log(
+        `[activation-e2e] socket-ready pid=${danceRenderer.childPid()} socket=${expectedRendererSocket} mode=0600 ffmpeg=${initialRendererHealth.ffmpeg.ffmpegVersion} encoders=${initialRendererHealth.ffmpeg.encoders.join(",")}`,
+      );
 
       // 6. Wire Wizard + hosted enrollment transport (real CommunityDirectoryV3
       //    rev-1 registration) + runtime binder + local installation + publishing
@@ -3118,24 +3204,28 @@ test(
       );
       assert.equal(appliedReceipt.restartElapsedMs, restartElapsedMs);
 
-      // (b) Launcher readback serve-readback.json under privateRuntimeDirectory
+      // (b) Launcher readback serve-readback.json AND rev-2 serve.capnp +
+      //     real full-launch.mjs FFmpeg verification under privateRuntimeDirectory
       const readbackFiles = await findServeReadbackFiles(
         privateRuntimeDirectory,
       );
-      const rev2Readback = (
-        await Promise.all(
-          readbackFiles.map(async (f) =>
-            JSON.parse(await readFile(f, "utf8")) as {
-              privatePracticeActivation?: {
-                configurationRevision: number;
-                danceOwnerContextExpiresAtSeconds: number;
-              };
-            },
-          ),
-        )
-      ).find((r) => r.privatePracticeActivation !== undefined);
+      const readbackEntries = await Promise.all(
+        readbackFiles.map(async (f) => ({
+          file: f,
+          body: JSON.parse(await readFile(f, "utf8")) as {
+            privatePracticeActivation?: {
+              configurationRevision: number;
+              danceOwnerContextExpiresAtSeconds: number;
+            };
+          },
+        })),
+      );
+      const rev2ReadbackEntry = readbackEntries.find(
+        (r) => r.body.privatePracticeActivation !== undefined,
+      );
+      const rev2Readback = rev2ReadbackEntry?.body;
       assert.ok(
-        rev2Readback?.privatePracticeActivation,
+        rev2ReadbackEntry && rev2Readback?.privatePracticeActivation,
         "serve-readback.json must record privatePracticeActivation",
       );
       assert.equal(
@@ -3147,8 +3237,56 @@ test(
           .danceOwnerContextExpiresAtSeconds,
         expectedExpiresAtSeconds,
       );
+      const rev2ServeCapnp = await readFile(
+        join(dirname(rev2ReadbackEntry.file), "serve.capnp"),
+        "utf8",
+      );
+      assert.ok(
+        rev2ServeCapnp.includes("community-dance-renderer.sock"),
+        "rev-2 serve.capnp must bind community-dance-renderer.sock",
+      );
+      assert.ok(
+        rev2ServeCapnp.includes("COMMUNITY_DANCE_RENDERER_SERVICE"),
+        "rev-2 serve.capnp must bind COMMUNITY_DANCE_RENDERER_SERVICE",
+      );
+      assert.match(
+        rev2ServeCapnp,
+        /name="dance-renderer"[\s\S]*?globalOutbound="deny"/,
+        "rev-2 dance-renderer worker must run with globalOutbound=deny",
+      );
+      assert.equal(
+        rev2ServeCapnp.includes("RENDERER_UPSTREAM_URL"),
+        false,
+        "rev-2 serve.capnp must not contain RENDERER_UPSTREAM_URL",
+      );
+      const rev2LaunchLog = await readFile(dockerHarness.childLogPath, "utf8");
+      const rev2VerifiedMatches = rev2LaunchLog
+        .split("\n")
+        .filter((line) =>
+          line.includes('"event":"web2-launch-dance-renderer-verified"'),
+        );
+      assert.ok(
+        rev2VerifiedMatches.length >= 1,
+        `rev-2 full-launch.mjs must log web2-launch-dance-renderer-verified:\n${rev2LaunchLog}`,
+      );
+      const rev2VerifiedEvent = JSON.parse(rev2VerifiedMatches.at(-1)!) as {
+        socketPath: string;
+        ffmpegVersion: string;
+        ffprobeVersion: string;
+        encoders: string[];
+      };
+      assert.equal(rev2VerifiedEvent.socketPath, expectedRendererSocket);
+      assert.match(rev2VerifiedEvent.ffmpegVersion, /^6\.1\./);
+      assert.equal(
+        rev2VerifiedEvent.ffmpegVersion,
+        rev2VerifiedEvent.ffprobeVersion,
+      );
+      for (const enc of REQUIRED_FFMPEG_ENCODERS) {
+        assert.ok(rev2VerifiedEvent.encoders.includes(enc));
+      }
 
-      // (c) Live /health readback AND live rev-2 /api/capabilities
+      // (c) Live /health readback (community app + host dance-renderer FFmpeg 6.1)
+      //     AND live rev-2 /api/capabilities
       const rev2HealthRes = await callIngress("/health");
       assert.equal(rev2HealthRes.status, 200);
       const rev2Health = (await rev2HealthRes.json()) as {
@@ -3161,6 +3299,31 @@ test(
       assert.equal(
         rev2Health.danceOwnerContextExpiresAt,
         expectedExpiresAtSeconds,
+      );
+      const rev2RendererHealth = (await (
+        await fetchCommunityDanceRendererSocket(
+          expectedRendererSocket,
+          new Request("https://community-dance-renderer.internal/health", {
+            method: "GET",
+          }),
+          5_000,
+        )
+      ).json()) as {
+        ok: boolean;
+        ffmpeg: {
+          major: number;
+          minor: number;
+          ffmpegVersion: string;
+          ffprobeVersion: string;
+          encoders: string[];
+        };
+        totalCompleted: number;
+      };
+      assert.equal(rev2RendererHealth.ok, true);
+      assert.equal(rev2RendererHealth.ffmpeg.major, PINNED_FFMPEG_MAJOR);
+      assert.equal(rev2RendererHealth.ffmpeg.minor, PINNED_FFMPEG_MINOR);
+      console.log(
+        `[activation-e2e] health-readback-rev2 app=${JSON.stringify(rev2Health)} rendererHealth=${JSON.stringify({ ok: rev2RendererHealth.ok, ffmpeg: rev2RendererHealth.ffmpeg, totalCompleted: rev2RendererHealth.totalCompleted })}`,
       );
 
       const rev2CapsRes = await callIngress("/api/capabilities");
@@ -3826,7 +3989,7 @@ test(
       assert.equal(capCreateRes.status, 200, await capCreateRes.clone().text());
       const danceCapture = (await capCreateRes.json()) as PrivateCaptureV2;
 
-      const videoBytes = new Uint8Array(2048).fill(0x42);
+      const videoBytes = danceVideoBytes;
       const videoSha = await mediaSha256(videoBytes);
       const mediaCreateRes = await callIngress("/api/media", {
         method: "POST",
@@ -3868,9 +4031,21 @@ test(
         await mediaUploadRes.clone().text(),
       );
 
-      // Wait for dance-renderer actor queue to finish rendering the uploaded take.
-      const mediaDeadline = Date.now() + 20_000;
-      let mediaReady = false;
+      // Wait for dance-renderer actor queue -> community-dance-renderer.sock ->
+      // real host FFmpeg 6.1 to finish rendering the uploaded 7s Dance take.
+      const mediaDeadline = Date.now() + 45_000;
+      interface RenderedMediaBody {
+        rendition?: {
+          sha256: string;
+          bytes: number;
+          durationMs: number;
+          width: number;
+          height: number;
+          videoCodec: string;
+          audioCodec: string;
+        };
+      }
+      let renderedRecord: RenderedMediaBody | null = null;
       while (Date.now() < mediaDeadline) {
         const row = await readSqliteRow<{ state: string; body: string }>(
           databaseRoot,
@@ -3878,7 +4053,7 @@ test(
           [expectedCommunityId, mediaCreated.id],
         );
         if (row?.state === "ready") {
-          mediaReady = true;
+          renderedRecord = JSON.parse(row.body) as RenderedMediaBody;
           break;
         }
         if (row?.state === "failed") {
@@ -3886,8 +4061,37 @@ test(
         }
         await new Promise((r) => setTimeout(r, 150));
       }
-      assert.ok(mediaReady, "Dance media render timed out");
-      assert.ok(rendererHits >= 1, "dance-renderer actor must run");
+      assert.ok(renderedRecord?.rendition, "Dance media render timed out");
+      assert.ok(renderedRecord.rendition.bytes > 0);
+      assert.match(renderedRecord.rendition.sha256, /^[0-9a-f]{64}$/);
+      assert.equal(renderedRecord.rendition.videoCodec, "h264");
+      assert.equal(renderedRecord.rendition.audioCodec, "aac");
+      assert.ok(
+        renderedRecord.rendition.durationMs >= 6500 &&
+          renderedRecord.rendition.durationMs <= 7500,
+        `unexpected rendered durationMs: ${renderedRecord.rendition.durationMs}`,
+      );
+      const rendererHealthAfterTake = (await (
+        await fetchCommunityDanceRendererSocket(
+          expectedRendererSocket,
+          new Request("https://community-dance-renderer.internal/health", {
+            method: "GET",
+          }),
+          5_000,
+        )
+      ).json()) as {
+        ok: boolean;
+        totalCompleted: number;
+        ffmpeg: { ffmpegVersion: string };
+      };
+      assert.equal(rendererHealthAfterTake.ok, true);
+      assert.ok(
+        rendererHealthAfterTake.totalCompleted >= 1,
+        `real community-dance-renderer socket must complete render, got ${JSON.stringify(rendererHealthAfterTake)}`,
+      );
+      console.log(
+        `[activation-e2e] render-complete mediaId=${mediaCreated.id} bytes=${renderedRecord.rendition.bytes} sha256=${renderedRecord.rendition.sha256} durationMs=${renderedRecord.rendition.durationMs} codecs=${renderedRecord.rendition.videoCodec}+${renderedRecord.rendition.audioCodec} totalCompleted=${rendererHealthAfterTake.totalCompleted} ffmpeg=${rendererHealthAfterTake.ffmpeg.ffmpegVersion}`,
+      );
 
       const submitDanceRes = await callIngress("/api/dance/reviews", {
         method: "POST",
@@ -4047,6 +4251,232 @@ test(
         "Pass verdict must appear on /api/public/dance/verdicts",
       );
       assert.ok(speechProxyHits >= 3);
+
+      // 14. Full host-service restart at revision 2: stop both the rev-2
+      //     container and the host community-dance-renderer supervisor, verify
+      //     the socket disappears, restart both using the exact same
+      //     privatePracticeTemplate.dance host policy, and confirm the socket,
+      //     pinned FFmpeg 6.1 /health, app /health, and live rendering all
+      //     come back cleanly at revision 2.
+      const pidBeforeHostRestart = danceRenderer.childPid();
+      assert.ok(pidBeforeHostRestart && pidBeforeHostRestart > 0);
+      const verifiedBeforeHostRestart = (
+        await readFile(dockerHarness.childLogPath, "utf8")
+      )
+        .split("\n")
+        .filter((line) =>
+          line.includes('"event":"web2-launch-dance-renderer-verified"'),
+        ).length;
+
+      await execFileAsync(dockerHarness.docker, [
+        "container",
+        "stop",
+        "--time",
+        "30",
+        "ignored",
+      ]);
+      await danceRenderer.close();
+      danceRenderer = undefined;
+      await assert.rejects(
+        () => lstat(expectedRendererSocket),
+        (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+      );
+
+      danceRenderer = await openInstalledCommunityDanceRenderer(
+        wizardStateDir,
+        {
+          policy: signedBindingPolicy,
+          trust: releaseTrust,
+          lease,
+        },
+        {
+          ipfsGateways: [localIpfsGateway],
+          renderTimeoutMs: 60_000,
+        },
+      );
+      const pidAfterHostRestart = danceRenderer.childPid();
+      assert.ok(
+        pidAfterHostRestart && pidAfterHostRestart !== pidBeforeHostRestart,
+        "restarted host dance-renderer must spawn a fresh supervisor child",
+      );
+      const restartedSockStat = await lstat(expectedRendererSocket);
+      assert.equal(restartedSockStat.isSocket(), true);
+      assert.equal(restartedSockStat.mode & 0o777, 0o600);
+
+      await execFileAsync(dockerHarness.docker, [
+        "container",
+        "start",
+        "ignored",
+      ]);
+      const hostRestartDeadline = Date.now() + 30_000;
+      let hostRestartReady = false;
+      while (Date.now() < hostRestartDeadline) {
+        try {
+          const probe = await callIngress("/health");
+          if (probe.status === 200) {
+            hostRestartReady = true;
+            break;
+          }
+        } catch {
+          // Listener starting.
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(
+        hostRestartReady,
+        "rev-2 container must become healthy after full host-service restart",
+      );
+
+      const verifiedAfterHostRestart = (
+        await readFile(dockerHarness.childLogPath, "utf8")
+      )
+        .split("\n")
+        .filter((line) =>
+          line.includes('"event":"web2-launch-dance-renderer-verified"'),
+        ).length;
+      assert.ok(
+        verifiedAfterHostRestart > verifiedBeforeHostRestart,
+        `expected a fresh web2-launch-dance-renderer-verified entry after host-service restart (${verifiedBeforeHostRestart} -> ${verifiedAfterHostRestart})`,
+      );
+
+      const postRestartAppHealth = (await (
+        await callIngress("/health")
+      ).json()) as {
+        schema: string;
+        infrastructure: string;
+        danceOwnerContextExpiresAt?: number;
+      };
+      assert.equal(
+        postRestartAppHealth.schema,
+        "pirate.community-application/1",
+      );
+      assert.equal(
+        postRestartAppHealth.danceOwnerContextExpiresAt,
+        expectedExpiresAtSeconds,
+      );
+      const postRestartCaps = (await (
+        await callIngress("/api/capabilities")
+      ).json()) as {
+        study: boolean;
+        studyRuntime?: string;
+        learningServiceMode?: string;
+        dance?: { version: string };
+      };
+      assert.equal(postRestartCaps.study, true);
+      assert.equal(postRestartCaps.studyRuntime, "private-v5");
+      assert.equal(postRestartCaps.learningServiceMode, "internal");
+      assert.equal(postRestartCaps.dance?.version, "pirate.dance-capability/2");
+
+      // Render a second Dance take after the host-service restart to confirm
+      // the restored community-dance-renderer socket renders end-to-end at rev 2.
+      const cap2CreateRes = await callIngress("/api/dance/captures", {
+        method: "POST",
+        headers: {
+          ...danceHeaders(learner),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          version: "pirate.dance-capture-request/2",
+          commandId: "cmd-act-dance-cap-2",
+          target: {
+            communityId: choice.communityId,
+            songKey: choice.songKey,
+            songRevision: choice.songRevision,
+            audioSha256: choice.audioSha256,
+            reference: choice.reference,
+            offerId: choice.offerId,
+          },
+          publication: { kind: "private" },
+          consent: {
+            accepted: true,
+            version: cat.consent.version,
+            termsHash: cat.consent.termsHash,
+            publicityPolicyHash: cat.consent.publicityPolicyHash,
+          },
+        }),
+      });
+      assert.equal(cap2CreateRes.status, 200, await cap2CreateRes.clone().text());
+      const danceCapture2 = (await cap2CreateRes.json()) as PrivateCaptureV2;
+      const media2CreateRes = await callIngress("/api/media", {
+        method: "POST",
+        headers: {
+          ...danceHeaders(learner),
+          "content-type": "application/json",
+          "x-dance-capture-id": danceCapture2.captureId,
+          "x-dance-capture-hash": danceCapture2.captureHash,
+        },
+        body: JSON.stringify({
+          requestId: "req-act-dance-media-2",
+          purpose: "private-review",
+          publicConsent: false,
+          songKey,
+          songRevision: 1,
+          recordingSha256: videoSha,
+          bytes: videoBytes.byteLength,
+          startSample: danceCapture2.startSample,
+          durationSamples: danceCapture2.durationSamples,
+        }),
+      });
+      assert.equal(
+        media2CreateRes.status,
+        201,
+        await media2CreateRes.clone().text(),
+      );
+      const media2Created = (await media2CreateRes.json()) as { id: string };
+      const media2UploadRes = await callIngress(
+        `/api/media/${media2Created.id}/upload`,
+        {
+          method: "PUT",
+          headers: danceHeaders(learner),
+          body: videoBytes,
+        },
+      );
+      assert.equal(
+        media2UploadRes.status,
+        200,
+        await media2UploadRes.clone().text(),
+      );
+      const media2Deadline = Date.now() + 45_000;
+      let media2Ready = false;
+      while (Date.now() < media2Deadline) {
+        const row = await readSqliteRow<{ state: string; body: string }>(
+          databaseRoot,
+          "SELECT state, body FROM community_media WHERE community_id=? AND id=?",
+          [expectedCommunityId, media2Created.id],
+        );
+        if (row?.state === "ready") {
+          media2Ready = true;
+          break;
+        }
+        if (row?.state === "failed") {
+          throw new Error(`post-restart media render failed: ${row.body}`);
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(
+        media2Ready,
+        "Dance media render timed out after host-service restart",
+      );
+      const postRestartRendererHealth = (await (
+        await fetchCommunityDanceRendererSocket(
+          expectedRendererSocket,
+          new Request("https://community-dance-renderer.internal/health", {
+            method: "GET",
+          }),
+          5_000,
+        )
+      ).json()) as {
+        ok: boolean;
+        totalCompleted: number;
+        ffmpeg: { major: number; minor: number; ffmpegVersion: string };
+      };
+      assert.equal(postRestartRendererHealth.ok, true);
+      assert.equal(postRestartRendererHealth.ffmpeg.major, PINNED_FFMPEG_MAJOR);
+      assert.equal(postRestartRendererHealth.ffmpeg.minor, PINNED_FFMPEG_MINOR);
+      assert.ok(postRestartRendererHealth.totalCompleted >= 1);
+      console.log(
+        `[activation-e2e] host-service-restart-rev2 pid=${pidBeforeHostRestart}->${pidAfterHostRestart} verifiedEvents=${verifiedBeforeHostRestart}->${verifiedAfterHostRestart} totalCompleted=${postRestartRendererHealth.totalCompleted} ffmpeg=${postRestartRendererHealth.ffmpeg.ffmpegVersion}`,
+      );
     } finally {
       for (const cleanup of cleanups.reverse()) {
         await cleanup().catch(() => {});
