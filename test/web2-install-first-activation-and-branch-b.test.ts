@@ -4677,7 +4677,7 @@ test(
     assert.equal(gen2Policy.privatePracticeTemplate, undefined);
     assert(gen2Policy.privatePractice !== undefined);
     let pendingSidecarReceiptLookups = 0;
-    let pendingDanceOwnerContextLookups = 0;
+    let pendingActivationContractReads = 0;
     const observedGen2Chain: Web2ChainAuthority = {
       ...ctx.chain,
       client: {
@@ -4685,18 +4685,25 @@ test(
         getTransactionReceipt: async (args) => {
           if (
             args.hash.toLowerCase() ===
-            retainedSidecar.transactionHash.toLowerCase()
+              retainedSidecar.transactionHash.toLowerCase() &&
+            new Error().stack?.includes(
+              "readConfirmedPendingPrivatePracticeActivation",
+            )
           ) {
             pendingSidecarReceiptLookups++;
           }
           return ctx.chain.client.getTransactionReceipt(args);
         },
         readContract: async (args) => {
+          const target = args.address?.toLowerCase();
           if (
-            args.address?.toLowerCase() === ctx.danceVerdicts.toLowerCase() &&
-            args.functionName === "ownerContext"
+            (target === ctx.danceVerdicts.toLowerCase() &&
+              (args.functionName === "ownerContext" ||
+                args.functionName === "isAdmitted")) ||
+            (target === ctx.learningResults.toLowerCase() &&
+              args.functionName === "isAdmitted")
           ) {
-            pendingDanceOwnerContextLookups++;
+            pendingActivationContractReads++;
           }
           return ctx.chain.client.readContract(args);
         },
@@ -5235,9 +5242,9 @@ test(
         `${phase}: static gen-2 policy must not invoke pending-activation receipt verification`,
       );
       assert.equal(
-        pendingDanceOwnerContextLookups,
+        pendingActivationContractReads,
         0,
-        `${phase}: static gen-2 policy must not invoke pending-activation Dance ownerContext read`,
+        `${phase}: static gen-2 policy must not invoke pending-activation LearningResultsV5/DanceVerdictsV2 contract reads`,
       );
 
       // 1. Exact retained Approval 4 tx hash and receipt + ConfigurationPublished event.
