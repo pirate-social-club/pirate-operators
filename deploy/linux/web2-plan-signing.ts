@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { keccak256, zeroAddress, type Address, type Hex } from "viem";
-import { exact, object } from "../../packages/community/common.ts";
+import { canonical, exact, object } from "../../packages/community/common.ts";
 import { parseEnrollment, wei } from "../../packages/community/hosted-enrollment.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
@@ -96,6 +96,39 @@ const PRIVATE_PRACTICE_ACTOR_MODULES = new Set<string>([
   WEB2_DANCE_RENDERER_ACTOR_MODULE.output,
 ]);
 
+const PRIVATE_PRACTICE_JSON_TEXT_BINDINGS = new Set([
+  "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+  "STUDY_PRIVATE_V5_PROFILE",
+  "SPEECH_ADMISSION_CONFIG",
+  "DANCE_PRIVATE_V2_POLICY_JSON",
+  "DANCE_PRIVATE_V2_SOURCE_JSON",
+  "REWARDS_PROFILE_JSON",
+]);
+
+function normalizedPrivatePracticeBinding(
+  entry: FullRelease["graph"]["applicationBindings"][number],
+) {
+  if (
+    PRIVATE_PRACTICE_JSON_TEXT_BINDINGS.has(entry.name) &&
+    typeof entry.text === "string"
+  ) {
+    return {
+      ...entry,
+      text: canonical(JSON.parse(entry.text)),
+    };
+  }
+  return entry;
+}
+
+function normalizedPrivatePracticeActor(
+  actor: FullRelease["graph"]["actors"][number],
+) {
+  return {
+    ...actor,
+    bindings: actor.bindings.map(normalizedPrivatePracticeBinding),
+  };
+}
+
 function assertFullReleasePrivatePracticeMatches(
   fullRelease: FullRelease,
   draft: LinuxWeb2Draft,
@@ -131,7 +164,11 @@ function assertFullReleasePrivatePracticeMatches(
   assert(actualAppByName.size === expected.applicationBindings.length);
   for (const entry of expected.applicationBindings) {
     const actual = actualAppByName.get(entry.name);
-    assert(actual && canonicalDigest(actual) === canonicalDigest(entry));
+    assert(
+      actual &&
+        canonicalDigest(normalizedPrivatePracticeBinding(actual)) ===
+          canonicalDigest(normalizedPrivatePracticeBinding(entry)),
+    );
   }
   const actualSecretsByName = new Map<string, (typeof actualSecrets)[number]>();
   for (const entry of actualSecrets) {
@@ -162,7 +199,11 @@ function assertFullReleasePrivatePracticeMatches(
   assert(actualActorsByService.size === expected.actors.length);
   for (const actor of expected.actors) {
     const actual = actualActorsByService.get(actor.service);
-    assert(actual && canonicalDigest(actual) === canonicalDigest(actor));
+    assert(
+      actual &&
+        canonicalDigest(normalizedPrivatePracticeActor(actual)) ===
+          canonicalDigest(normalizedPrivatePracticeActor(actor)),
+    );
   }
   for (const role of expected.requiredRoles) {
     assert(fullRelease.graph.requiredRoles.includes(role));
