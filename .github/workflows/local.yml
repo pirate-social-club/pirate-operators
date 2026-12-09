@@ -86,9 +86,10 @@ jobs:
       - name: Run assigned root integration shard without external networking
         env:
           TEST_SHARD: ${{ matrix.shard }}/4
+          TEST_CONCURRENCY: "3"
         run: |
           mkdir -p .local
-          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TEST_CONCURRENCY,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             # Native filesystem tests need fresh private scratch, including /run.
