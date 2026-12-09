@@ -118,6 +118,7 @@ import { web2PrivatePracticeActivationBody } from "../packages/community/web2-pr
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { MAX_MEDIA_BYTES } from "../packages/community-media/validation.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
@@ -133,7 +134,15 @@ import {
   validateOwnerGrant,
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
+import {
+  communityFetch,
+  type CommunityEnv,
+} from "../services/community-application.ts";
+import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
+import { preparePrivateDanceState } from "../services/dance-private-practice-state.ts";
 import managedPublishingWorker from "../services/managed-publishing-worker.ts";
+import { communityRuntime } from "./community-runtime.ts";
+import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
 const execute = promisify(execFile);
 const wizardRequire = createRequire(
@@ -1083,7 +1092,7 @@ const server = createServer({ key, cert }, (req, res) => {
   }
   const forward = httpsRequest({
     hostname: "127.0.0.1", port: ${opts.upstreamPort}, servername: "upstream.test", ca,
-    method: req.method, path: req.url, headers: { host: ${JSON.stringify(opts.expectedHost)} }, timeout: 4000,
+    method: req.method, path: req.url, headers: { host: ${JSON.stringify(opts.expectedHost)} }, timeout: 15000,
   }, (up) => { res.writeHead(up.statusCode ?? 502, up.headers); up.pipe(res); });
   forward.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end("upstream error"); });
   req.pipe(forward);
@@ -3146,8 +3155,11 @@ test(
       SERVICE_PROFILE_HASH: managedServiceProfileHash,
       MODERATION_SIGNER_PRIVATE_KEY: moderatorKey,
     });
-    const callManagedWorker = (request: Request) =>
-      managedPublishingWorker.fetch(request as never, managedEnv() as never);
+    let managedHealthHits = 0;
+    const callManagedWorker = (request: Request) => {
+      if (new URL(request.url).pathname === "/health") managedHealthHits++;
+      return managedPublishingWorker.fetch(request as never, managedEnv() as never);
+    };
 
     // Provision Window 1 while live and attach it via the REAL managed Worker /v1/managed-publishing/prepare + attach!
     await provisionManagedPublishingInputs(
@@ -3301,7 +3313,20 @@ test(
           readiness: join(stateBase, "ready"),
         },
         socket: join(runtimeBase, "control.sock"),
-        applicationBindings: [],
+        applicationBindings: [
+          {
+            name: "APPLICATION_PROFILE_HASH",
+            text: hashText("branch-b-app-profile/1"),
+          },
+          {
+            name: "MANAGED_PROFILE_HASH",
+            text: managedServiceProfileHash,
+          },
+          {
+            name: "RECOGNITION_PROFILE_JSON",
+            text: JSON.stringify(ctx.configRev1.policies.recognition),
+          },
+        ],
         actors: [],
         requiredRoles: [
           "application",
@@ -3596,47 +3621,125 @@ test(
     };
     const installedManagedRecord = signRecord(installedManagedBody, trust, pkcs8);
 
-    // --- Local HTTPS upstream server querying REAL managedPublishingWorker /health (NO stub!) ---
+    // --- Local HTTPS upstream server running REAL communityFetch (services/community-application.ts)
+    //     composed with the signed generation-2 FullRelease bindings + communityRuntime fixture
+    //     + REAL managedPublishingWorker /health (NO stubbed /api/capabilities!) ---
+    const appRuntime = await communityRuntime({ v4: true });
+    t.after(() => appRuntime.dispose());
+    for (const migration of [
+      "0011_manual_rewards.sql",
+      "0012_owner_budget_windows.sql",
+      "0015_community_media.sql",
+      "0016_dance.sql",
+      "0017_dance_canonical_controls.sql",
+      "0022_dance_private_practice.sql",
+      "0023_dance_private_verdict_release.sql",
+    ]) {
+      await applySqlFile(
+        appRuntime.db,
+        join("apps/community-wizard/infra/migrations", migration),
+      );
+    }
+    const speechBudget = speechRepairFixture({
+      communityId: ctx.communityId,
+      ...ppPolicy.learning!.speechAdmission,
+    });
+    t.after(() => speechBudget.close());
+    const buildGen2CommunityEnv = async (): Promise<CommunityEnv> => {
+      const bound = await readPrivateJSON<{
+        schema: string;
+        release: SignedRecord<FullRelease>;
+      }>(join(bindGen2Dir, "web2-bound-runtime.json"));
+      const fullRelease = verifyRecord(bound.release, trust);
+      assert(
+        fullRelease.graph.directoryRuntimeBinding,
+        "gen-2 bound runtime must include directoryRuntimeBinding",
+      );
+      const textBindings: Record<string, string> = {};
+      const serviceBindings = new Set<string>();
+      const durableBindings = new Set<string>();
+      for (const b of fullRelease.graph.applicationBindings) {
+        if (b.text !== undefined) textBindings[b.name] = b.text;
+        if (b.service !== undefined) serviceBindings.add(b.name);
+        if (b.durable !== undefined) durableBindings.add(b.name);
+      }
+      const secretNames = new Set(
+        fullRelease.graph.secretBindings.map((s) => s.name),
+      );
+      return {
+        ...textBindings,
+        DB: appRuntime.db,
+        MEDIA: appRuntime.media,
+        JOBS: { send: async () => {} },
+        ASSETS: { fetch: async () => new Response("fixture", { status: 404 }) },
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON:
+          fullRelease.graph.directoryRuntimeBinding,
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: publisherKey,
+        ...(secretNames.has("KARAOKE_SIGNER_PRIVATE_KEY")
+          ? { KARAOKE_SIGNER_PRIVATE_KEY: publisherKey }
+          : {}),
+        ...(secretNames.has("DANCE_PUBLISHER_PRIVATE_KEY")
+          ? { DANCE_PUBLISHER_PRIVATE_KEY: publisherKey }
+          : {}),
+        ...(durableBindings.has("SPEECH_BUDGET")
+          ? { SPEECH_BUDGET: speechBudget.env.SPEECH_BUDGET }
+          : {}),
+        ...(serviceBindings.has("KARAOKE_OPERATOR")
+          ? {
+              KARAOKE_OPERATOR: {
+                fetch: async () => new Response("unused", { status: 500 }),
+              },
+            }
+          : {}),
+        ...(serviceBindings.has("DANCE_PRIVATE_V2_RENDERER")
+          ? {
+              DANCE_PRIVATE_V2_RENDERER: {
+                fetch: async () => new Response("unused", { status: 500 }),
+              },
+            }
+          : {}),
+        MANAGED_RELEASE_SERVICE: {
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            callManagedWorker(
+              input instanceof Request ? input : new Request(input, init),
+            ),
+        },
+        COMMUNITY_PIN_SERVICE: {
+          fetch: async () => new Response("unused", { status: 503 }),
+        },
+        CATALOG_ACCOUNT_FENCE: async () => {
+          throw new Error("unexpected_catalog_account_fence_during_readback");
+        },
+      } as unknown as CommunityEnv;
+    };
     const grant2Digest = ownerGrantDigest(grant2);
     const grant1Digest = ownerGrantDigest(grant1);
     const upstreamServer = createHttpsServer(
       { key: upstreamCert.key, cert: upstreamCert.cert },
       async (req, res) => {
-        const url = new URL(req.url ?? "/", origin);
-        if (
-          url.pathname === "/api/public/community" ||
-          url.pathname === "/api/community"
-        ) {
+        try {
+          const env = await buildGen2CommunityEnv();
+          const response = await communityFetch(
+            new Request(`${origin}${req.url ?? "/"}`, {
+              method: req.method ?? "GET",
+            }),
+            env,
+          );
+          const body = Buffer.from(await response.arrayBuffer());
+          const outHeaders: Record<string, string> = {};
+          response.headers.forEach((value, key) => {
+            outHeaders[key] = value;
+          });
+          res.writeHead(response.status, outHeaders).end(body);
+        } catch (error) {
           res
-            .writeHead(200, { "content-type": "application/json" })
-            .end(JSON.stringify({ communityId: ctx.communityId }));
-          return;
+            .writeHead(500, { "content-type": "text/plain" })
+            .end(
+              error instanceof Error
+                ? (error.stack ?? error.message)
+                : String(error),
+            );
         }
-        if (url.pathname === "/api/capabilities") {
-          const h = await callManagedWorker(
-            new Request(`${managedOrigin}/health`, {
-              headers: {
-                "x-pirate-community": ctx.communityId,
-                "x-pirate-owner-grant": grant2Digest,
-                "x-pirate-pin-custody": "community",
-              },
-            }),
-          );
-          const pubOk = h.status === 200;
-          res.writeHead(200, { "content-type": "application/json" }).end(
-            JSON.stringify({
-              schema: "pirate.community-capabilities/1",
-              upload: pubOk,
-              publication: pubOk,
-              study: true,
-              karaoke: true,
-              dance: true,
-              rewards: false,
-            }),
-          );
-          return;
-        }
-        res.writeHead(404).end("not found");
       },
     );
     startUpstream = async () => {
@@ -3945,49 +4048,88 @@ test(
     };
 
     const countChainEvents = async () => {
-      const [boundLogs, configLogs, danceCmdLogs, controllerNonce] =
-        await Promise.all([
-          ctx.client.getLogs({
-            address: ctx.directory,
-            event: directoryV3Abi.find(
-              (e) => e.type === "event" && e.name === "CommunityBound",
-            )!,
-            args: { communityId: ctx.communityId },
-            fromBlock: 0n,
-            toBlock: "latest",
-          }),
-          ctx.client.getLogs({
-            address: ctx.directory,
-            event: directoryV3Abi.find(
-              (e) => e.type === "event" && e.name === "ConfigurationPublished",
-            )!,
-            args: { communityId: ctx.communityId },
-            fromBlock: 0n,
-            toBlock: "latest",
-          }),
-          ctx.client.getLogs({
-            address: ctx.danceVerdicts,
-            event: danceVerdictsAbi.find(
-              (e) => e.type === "event" && e.name === "CommandAppliedV2",
-            )!,
-            fromBlock: 0n,
-            toBlock: "latest",
-          }),
-          ctx.client.getTransactionCount({
-            address: controllerAccount.address,
-          }),
-        ]);
+      const [
+        boundLogs,
+        configLogs,
+        danceCmdLogs,
+        controllerNonce,
+        registrarNonce,
+        publisherNonce,
+        adminNonce,
+        moderatorNonce,
+        recognitionSignerNonce,
+        latestBlockNumber,
+      ] = await Promise.all([
+        ctx.client.getLogs({
+          address: ctx.directory,
+          event: directoryV3Abi.find(
+            (e) => e.type === "event" && e.name === "CommunityBound",
+          )!,
+          args: { communityId: ctx.communityId },
+          fromBlock: 0n,
+          toBlock: "latest",
+        }),
+        ctx.client.getLogs({
+          address: ctx.directory,
+          event: directoryV3Abi.find(
+            (e) => e.type === "event" && e.name === "ConfigurationPublished",
+          )!,
+          args: { communityId: ctx.communityId },
+          fromBlock: 0n,
+          toBlock: "latest",
+        }),
+        ctx.client.getLogs({
+          address: ctx.danceVerdicts,
+          event: danceVerdictsAbi.find(
+            (e) => e.type === "event" && e.name === "CommandAppliedV2",
+          )!,
+          fromBlock: 0n,
+          toBlock: "latest",
+        }),
+        ctx.client.getTransactionCount({
+          address: controllerAccount.address,
+        }),
+        ctx.client.getTransactionCount({
+          address: registrarAccount.address,
+        }),
+        ctx.client.getTransactionCount({
+          address: publisherAccount.address,
+        }),
+        ctx.client.getTransactionCount({
+          address: adminAccount.address,
+        }),
+        ctx.client.getTransactionCount({
+          address: moderatorAccount.address,
+        }),
+        ctx.client.getTransactionCount({
+          address: recognitionSignerAccount.address,
+        }),
+        ctx.client.getBlockNumber(),
+      ]);
+      let totalBlockTransactions = 0;
+      for (let b = 0n; b <= latestBlockNumber; b++) {
+        const block = await ctx.client.getBlock({ blockNumber: b });
+        totalBlockTransactions += block.transactions.length;
+      }
       return {
         boundCount: boundLogs.length,
         configCount: configLogs.length,
         danceCmdCount: danceCmdLogs.length,
         controllerNonce,
+        registrarNonce,
+        publisherNonce,
+        adminNonce,
+        moderatorNonce,
+        recognitionSignerNonce,
+        totalBlockTransactions,
       };
     };
     const chainBefore = await countChainEvents();
     assert.equal(chainBefore.boundCount, 1);
     assert.equal(chainBefore.configCount, 2);
     assert.equal(chainBefore.danceCmdCount, 1);
+    assert(chainBefore.registrarNonce >= 1);
+    assert(chainBefore.controllerNonce >= 2);
 
     let stack = await startGen2Stack("run1");
     t.after(() => stack.close());
@@ -4097,6 +4239,60 @@ test(
     );
     assert.equal(installRes.json.view.observation.state, "running");
     assert.equal(installRes.json.view.activation, null);
+
+    const fetchCapabilitiesThroughIngress = async () => {
+      const capsRes = await new Promise<{ status: number; body: string }>(
+        (resolve, reject) => {
+          const req = httpsRequest(
+            {
+              hostname: "127.0.0.1",
+              port: httpsPort,
+              servername: "branch-b.web2.example",
+              ca: ingressCert.cert,
+              path: "/api/capabilities",
+              headers: { host: "branch-b.web2.example" },
+            },
+            (res) => {
+              let data = "";
+              res.setEncoding("utf8");
+              res.on("data", (c) => (data += c));
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, body: data }),
+              );
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        },
+      );
+      assert.equal(
+        capsRes.status,
+        200,
+        `GET /api/capabilities failed (${capsRes.status}): ${capsRes.body}`,
+      );
+      return JSON.parse(capsRes.body) as Record<string, unknown>;
+    };
+
+    // Before authorized Dance host preparation, real /api/capabilities must not
+    // fabricate dance_host_context.
+    const preDanceCaps = await fetchCapabilitiesThroughIngress();
+    assert.equal(preDanceCaps.dance, undefined);
+
+    // Prepare private-v2 Dance host state using the exact gen-2 bound policy JSON
+    // (reusing the real production preparePrivateDanceState helper).
+    const gen2EnvForDance = await buildGen2CommunityEnv();
+    assert(gen2EnvForDance.DANCE_PRIVATE_V2_POLICY_JSON);
+    const gen2DancePolicy = JSON.parse(
+      gen2EnvForDance.DANCE_PRIVATE_V2_POLICY_JSON,
+    ) as DancePrivatePolicyV2;
+    const preparedDance = await preparePrivateDanceState({
+      db: appRuntime.db,
+      config: expectedRev2Config,
+      policy: gen2DancePolicy,
+      policyHash: hashJson(gen2DancePolicy),
+      current: () => {},
+    });
+    assert.equal(preparedDance.revision, 1);
 
     // --- Gate (b) & Gate (c) verification helper (run BOTH before AND after cold restart!) ---
     const verifyGateBAndRealManagedHealth = async (phase: string) => {
@@ -4232,38 +4428,38 @@ test(
         "managed_selection_changed",
       );
 
-      // 5. Real /api/capabilities through local HTTPS ingress (backed by REAL managed /health!).
-      const capsRes = await new Promise<{ status: number; body: string }>(
-        (resolve, reject) => {
-          const req = httpsRequest(
-            {
-              hostname: "127.0.0.1",
-              port: httpsPort,
-              servername: "branch-b.web2.example",
-              ca: ingressCert.cert,
-              path: "/api/capabilities",
-              headers: { host: "branch-b.web2.example" },
-            },
-            (res) => {
-              let data = "";
-              res.setEncoding("utf8");
-              res.on("data", (c) => (data += c));
-              res.on("end", () =>
-                resolve({ status: res.statusCode ?? 0, body: data }),
-              );
-            },
-          );
-          req.on("error", reject);
-          req.end();
-        },
+      // 5. Real /api/capabilities from services/community-application.ts through local HTTPS ingress
+      //    (composed with gen-2 bound runtime + real managed Worker /health!).
+      const healthHitsBeforeCaps = managedHealthHits;
+      const caps = await fetchCapabilitiesThroughIngress();
+      assert(
+        managedHealthHits > healthHitsBeforeCaps,
+        `${phase}: /api/capabilities must call real managed Worker /health`,
       );
-      assert.equal(capsRes.status, 200);
-      const caps = JSON.parse(capsRes.body) as Record<string, unknown>;
+      assert.equal(caps.schema, "pirate.community-capabilities/1");
+      assert.equal(caps.signIn, true);
+      assert.equal(caps.membership, false);
       assert.equal(caps.upload, true);
       assert.equal(caps.publication, true);
       assert.equal(caps.study, true);
-      assert.equal(caps.karaoke, true);
-      assert.equal(caps.dance, true);
+      assert.equal(caps.studyRuntime, "private-v5");
+      assert.equal(caps.learningServiceMode, "internal");
+      assert.equal(
+        Object.hasOwn(caps, "karaoke"),
+        false,
+        `${phase}: /api/capabilities must omit karaoke key`,
+      );
+      assert.deepEqual(caps.dance, {
+        version: "pirate.dance-capability/2",
+        communityId: ctx.communityId,
+        captureProfile: "private-v2",
+        media: {
+          version: "pirate.community-media/1",
+          purpose: "private-review",
+          policyVersion: "pirate.dance-private/1",
+          maximumBytes: MAX_MEDIA_BYTES,
+        },
+      });
     };
 
     // Gate (b) check BEFORE cold restart:

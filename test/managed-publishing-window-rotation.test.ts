@@ -129,6 +129,23 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
 
     const before = await snapshotAll();
 
+    const assertForeignKeysClean = async (label: string) => {
+      const fk = await db
+        .prepare("PRAGMA foreign_keys")
+        .first<{ foreign_keys: number }>();
+      assert.equal(
+        fk?.foreign_keys,
+        1,
+        `PRAGMA foreign_keys must be ON after ${label}`,
+      );
+      const fkCheck = await db.prepare("PRAGMA foreign_key_check").all();
+      assert.deepEqual(
+        fkCheck.results,
+        [],
+        `PRAGMA foreign_key_check must return zero rows after ${label}`,
+      );
+    };
+
     // Run 1: apply the in-place migration on the populated launch1 schema.
     const migrationSql = await readFile(
       "packages/release/schema/managed-publishing-admission-window-rotation.sql",
@@ -136,6 +153,7 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
     );
     const migrationStatements = await splitSql(migrationSql);
     await db.batch(migrationStatements.map((s) => db.prepare(s)));
+    await assertForeignKeysClean("migration run 1");
 
     const afterRun1 = await snapshotAll();
     for (const table of tables) {
@@ -158,6 +176,7 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
 
     // Run 2: idempotency on the already-migrated single-window database.
     await db.batch(migrationStatements.map((s) => db.prepare(s)));
+    await assertForeignKeysClean("migration run 2");
     const afterRun2 = await snapshotAll();
     for (const table of tables) {
       assert.equal(
@@ -210,6 +229,7 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
 
     // Run 3: idempotency when multiple rotated windows already exist for one original_id.
     await db.batch(migrationStatements.map((s) => db.prepare(s)));
+    await assertForeignKeysClean("migration run 3");
     const afterRun3 = await snapshotAll();
     for (const table of tables) {
       assert.equal(

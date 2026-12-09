@@ -303,6 +303,52 @@ import { managedPublishingConfiguration, type ManagedPublishingConfiguration } f
 import { trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
 import type { SignedRecord, TrustAnchor } from "../deploy/linux/installed-records.ts";
 
+export const MANAGED_WEB2_WORKER_ENTRIES = [
+  { kind: "publishing", entry: "services/managed-publishing-worker.ts" },
+  { kind: "recognition", entry: "services/shared-recognition-worker.ts" },
+] as const;
+
+export type ManagedWeb2WorkerKind =
+  (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["kind"];
+
+export async function buildManagedWeb2WorkerBundle(
+  entry: (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["entry"],
+) {
+  return build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    target: "es2024",
+    external: ["node:*"],
+    minify: true,
+    metafile: true,
+    logLevel: "silent",
+    legalComments: "none",
+  });
+}
+
+export async function buildManagedWeb2DeliveryModules(
+  publishing: unknown,
+  recognition: unknown,
+) {
+  const bundles = await Promise.all(
+    MANAGED_WEB2_WORKER_ENTRIES.map(({ entry }) =>
+      buildManagedWeb2WorkerBundle(entry),
+    ),
+  );
+  const deliveryModules = bundles.map((bundle, index) =>
+    preparedDeliveryModule(
+      bundle.outputFiles![0]!.text,
+      MANAGED_WEB2_WORKER_ENTRIES[index]!.kind,
+      publishing,
+      recognition,
+    ),
+  );
+  return { bundles, deliveryModules };
+}
+
 /** Separate fresh-service selection. The deployed historical plan above is never
  * rewritten. Migration names are supplied by integration after ordinal review. */
 export async function managedWeb2ServicesPackage(input: {
@@ -322,11 +368,10 @@ export async function managedWeb2ServicesPackage(input: {
   insist(!migrations.includes(selected.admissionMigrationName), "managed_migration_name_conflict");
   insist(recognition.communities.every(r => publishing.registrations.some(p => hashJson(p) === hashJson(r))),
     "managed_recognition_admission_changed");
-  const bundles = await Promise.all(["services/managed-publishing-worker.ts", "services/shared-recognition-worker.ts"].map(entry => build({
-    entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm", target: "es2024",
-    external: ["node:*"], minify: true, metafile: true, logLevel: "silent", legalComments: "none",
-  })));
-  const deliveryModules = bundles.map((bundle,index)=>preparedDeliveryModule(bundle.outputFiles![0]!.text,index===0?'publishing':'recognition',publishing,selected.recognition));
+  const { bundles, deliveryModules } = await buildManagedWeb2DeliveryModules(
+    publishing,
+    selected.recognition,
+  );
   const deliveredBytes = deliveryModules.map(item=>new TextEncoder().encode(item.text));
   const helper = selected.operatorSigning ? await pinnedOperatorSigningAssets(selected.operatorSigning) : null;
   const sources = [...new Set([
