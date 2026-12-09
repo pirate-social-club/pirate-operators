@@ -261,6 +261,7 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
     ).bind(r.admissionReference).first<{ record_json: string; state: string }>();
     let insertedChanges = 0;
     if (!existingRef) {
+      insist(!c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
       const priorRows = await db.withSession("first-primary").prepare(
         "SELECT admission_reference,record_json,state FROM managed_publishing_registrations WHERE original_id=?",
       ).bind(r.scope.enrollmentId).all<{ admission_reference: string; record_json: string; state: string }>();
@@ -279,6 +280,7 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
           priorActive = row.admission_reference;
         }
       }
+      const priorCount = priorRows.results.length;
       const recordJson = canonical(record);
       const statements = [
         ...(priorActive ? [
@@ -286,6 +288,11 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
             `UPDATE managed_publishing_registrations SET state='superseded'
              WHERE admission_reference=? AND original_id=? AND state='active'
                AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE admission_reference=?)
+               AND NOT EXISTS(
+                 SELECT 1 FROM managed_publishing_registrations
+                 WHERE original_id=? AND state IN ('provisioning','revoked')
+               )
+               AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
                AND NOT EXISTS(
                  SELECT 1 FROM owner_budget_windows
                  WHERE scope=?
@@ -295,6 +302,9 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
             priorActive,
             r.scope.enrollmentId,
             r.admissionReference,
+            r.scope.enrollmentId,
+            r.scope.enrollmentId,
+            priorCount,
             key.scope,
             r.grant.validFrom,
             r.grant.validFrom,
@@ -302,25 +312,67 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
             limits,
           ),
         ] : []),
-        db.prepare(
-          `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
-           SELECT ?,?,?,'provisioning' FROM (SELECT 1)
-           WHERE NOT EXISTS(
-             SELECT 1 FROM owner_budget_windows
-             WHERE scope=?
-               AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
-           )
-           ON CONFLICT DO NOTHING`,
-        ).bind(
-          r.admissionReference,
-          r.scope.enrollmentId,
-          recordJson,
-          key.scope,
-          r.grant.validFrom,
-          r.grant.validFrom,
-          r.grant.expiresAt,
-          limits,
-        ),
+        priorActive
+          ? db.prepare(
+              `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
+               SELECT ?,?,?,'provisioning' FROM (SELECT 1)
+               WHERE EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE admission_reference=? AND original_id=? AND state='superseded'
+                 )
+                 AND NOT EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE original_id=? AND state IN ('provisioning','active','revoked')
+                 )
+                 AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+                 AND NOT EXISTS(
+                   SELECT 1 FROM owner_budget_windows
+                   WHERE scope=?
+                     AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+                 )
+               ON CONFLICT DO NOTHING`,
+            ).bind(
+              r.admissionReference,
+              r.scope.enrollmentId,
+              recordJson,
+              priorActive,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              priorCount,
+              key.scope,
+              r.grant.validFrom,
+              r.grant.validFrom,
+              r.grant.expiresAt,
+              limits,
+            )
+          : db.prepare(
+              `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
+               SELECT ?,?,?,'provisioning' FROM (SELECT 1)
+               WHERE NOT EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE original_id=? AND state IN ('provisioning','active','revoked')
+                 )
+                 AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+                 AND NOT EXISTS(
+                   SELECT 1 FROM owner_budget_windows
+                   WHERE scope=?
+                     AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+                 )
+               ON CONFLICT DO NOTHING`,
+            ).bind(
+              r.admissionReference,
+              r.scope.enrollmentId,
+              recordJson,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              priorCount,
+              key.scope,
+              r.grant.validFrom,
+              r.grant.validFrom,
+              r.grant.expiresAt,
+              limits,
+            ),
         // Atomically claim or advance the owner budget window and all five
         // ceilings in the same plain D1 batch as the registration transition so
         // no committed interruption point can leave a provisioning row without
@@ -332,6 +384,10 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
              SELECT 1 FROM managed_publishing_registrations
              WHERE admission_reference=? AND record_json=? AND state='provisioning'
            )
+             AND NOT EXISTS(
+               SELECT 1 FROM managed_publishing_registrations
+               WHERE original_id=? AND state='revoked'
+             )
            ON CONFLICT(scope) DO UPDATE SET
              valid_from=excluded.valid_from,
              expires_at=excluded.expires_at,
@@ -344,6 +400,7 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
           limits,
           r.admissionReference,
           recordJson,
+          r.scope.enrollmentId,
         ),
         ...assets.map((asset) =>
           db.prepare(
@@ -353,6 +410,10 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
                SELECT 1 FROM managed_publishing_registrations
                WHERE admission_reference=? AND record_json=? AND state='provisioning'
              )
+               AND NOT EXISTS(
+                 SELECT 1 FROM managed_publishing_registrations
+                 WHERE original_id=? AND state='revoked'
+               )
                AND EXISTS(
                  SELECT 1 FROM owner_budget_windows
                  WHERE scope=? AND valid_from=? AND expires_at=? AND limits_sha256=?
@@ -365,6 +426,7 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
             ownerBudgetCeiling(r.grant, asset),
             r.admissionReference,
             recordJson,
+            r.scope.enrollmentId,
             key.scope,
             r.grant.validFrom,
             r.grant.expiresAt,
@@ -393,8 +455,11 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
     // Same window claims always retain every original ceiling and counter.
     await claimOwnerWindow(db, r.grant, now);
     requireOwnerGrantTime(r.grant, Math.max(now, Math.floor(Date.now() / 1000)));
-    await db.prepare("UPDATE managed_publishing_registrations SET state='active' WHERE admission_reference=? AND state='provisioning'")
-      .bind(r.admissionReference).run();
+    await db.prepare(
+      `UPDATE managed_publishing_registrations SET state='active'
+       WHERE admission_reference=? AND original_id=? AND state='provisioning'
+         AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE original_id=? AND state='revoked')`,
+    ).bind(r.admissionReference, r.scope.enrollmentId, r.scope.enrollmentId).run();
     await journal.registration(r);
   }
   return { origin: c.origin, admitted: c.registrations.map(r => r.body.admissionReference), journal: c.journal };

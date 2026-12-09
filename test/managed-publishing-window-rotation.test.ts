@@ -29,6 +29,7 @@ import {
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
 import {
+  ManagedPublishingJournal,
   provisionManagedPublishingInputs,
   revokeManagedPublishingAdmission,
   selectionFor,
@@ -724,6 +725,421 @@ test(
         ).results,
         regsBeforeRevokedRotate,
       );
+    } finally {
+      await mf.dispose();
+      await f.close();
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "delta F1/F2: concurrent revocation before batch and disabled successor preflight leave registrations and ledger unchanged",
+  { timeout: 120_000 },
+  async () => {
+    const f = await managedServicesFixture();
+    const work = await mkdtemp(join(tmpdir(), "pirate-delta-f1-f2-"));
+    const mf = new Miniflare({
+      modules: true,
+      script:
+        "export default { fetch() { return new Response(null, { status: 404 }); } };",
+      compatibilityDate: "2026-08-06",
+      d1Databases: ["DB_DISABLED", "DB_REVOKED_ACTIVE", "DB_REVOKED_DISABLED", "DB_DISABLED_ACTIVE"],
+    });
+    const snapshotLedger = async (db: D1Database) => ({
+      registrations: (
+        await db
+          .prepare(
+            "SELECT rowid, * FROM managed_publishing_registrations ORDER BY rowid",
+          )
+          .all()
+      ).results,
+      admissions: (
+        await db
+          .prepare(
+            "SELECT rowid, * FROM managed_publishing_admissions ORDER BY rowid",
+          )
+          .all()
+      ).results,
+      windows: (
+        await db
+          .prepare("SELECT * FROM owner_budget_windows ORDER BY scope")
+          .all()
+      ).results,
+      budgets: (
+        await db
+          .prepare(
+            "SELECT * FROM spending_budgets ORDER BY scope, period, asset",
+          )
+          .all()
+      ).results,
+      reservations: (
+        await db
+          .prepare("SELECT rowid, * FROM spending_reservations ORDER BY rowid")
+          .all()
+      ).results,
+    });
+    try {
+      const inputs = f.packageInputs();
+      const deps = await ownedManagedPackageDependencies();
+      const pkg = await managedWeb2ServicesPackage(
+        {
+          prefix: "pirate-delta-f1-f2",
+          planId: hashText("delta-f1-f2-test-plan"),
+          publishing: inputs.publishing,
+          recognition: inputs.recognition,
+          trust: inputs.trust,
+          admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+          admissionWindowRotationMigrationName:
+            LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+          recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+        },
+        deps,
+      );
+      const pkgCwd = await writeManagedWeb2ServicesPackage(
+        join(work, "pkg"),
+        pkg,
+      );
+      const migrationsDir = join(pkgCwd, "migrations");
+
+      const r1 = f.registration;
+      const validFrom2 = r1.grant.expiresAt;
+      const expiresAt2 = validFrom2 + 1800;
+      const makeSuccessor = (suffix: string) => {
+        const next = structuredClone(r1);
+        next.admissionReference = `${r1.admissionReference}:${suffix}`;
+        next.grant = validateOwnerGrant({
+          ...next.grant,
+          validFrom: validFrom2,
+          expiresAt: expiresAt2,
+          sha256: ownerGrantDigest({
+            ...next.grant,
+            validFrom: validFrom2,
+            expiresAt: expiresAt2,
+          }),
+        });
+        return next;
+      };
+      const linux = await f.linuxInputs();
+      const w2Now = validFrom2 + 1;
+
+      // Finding 2: a disabled incoming admission reference must be refused with
+      // 403 managed_admission_revoked before any rotation writes, leaving all
+      // registration and ledger tables byte-for-byte unchanged and allowing a
+      // corrected successor reference to rotate cleanly afterwards.
+      const dbDisabled = await mf.getD1Database("DB_DISABLED");
+      await runAlchemyD1Migrations(dbDisabled, migrationsDir);
+      await provisionManagedPublishingInputs(
+        dbDisabled,
+        inputs.publishing,
+        inputs.trust,
+      );
+      await new ManagedPublishingJournal(dbDisabled, inputs.publishing).prepare(r1);
+      await reserveOwnerBudget(
+        dbDisabled,
+        r1.grant,
+        "songs",
+        "owner-song:delta-f2-w1",
+        hashText("delta-f2-w1-song"),
+        "1",
+      );
+      await settleOwnerBudget(
+        dbDisabled,
+        r1.grant,
+        "songs",
+        "owner-song:delta-f2-w1",
+        "1",
+      );
+      const disabledBefore = await snapshotLedger(dbDisabled);
+      const r2Disabled = makeSuccessor("delta-f2-disabled");
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            dbDisabled,
+            {
+              ...inputs.publishing,
+              registrations: [linux.provisionSigner(r2Disabled)],
+              disabledAdmissionReferences: [r2Disabled.admissionReference],
+            },
+            inputs.trust,
+            w2Now,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          (err as { code?: string; status?: number }).code ===
+            "managed_admission_revoked" &&
+          (err as { code?: string; status?: number }).status === 403,
+      );
+      assert.equal(
+        canonical(await snapshotLedger(dbDisabled)),
+        canonical(disabledBefore),
+        "refused disabled successor must leave registrations and ledger byte-for-byte unchanged",
+      );
+      const r2Clean = makeSuccessor("delta-f2-corrected");
+      await provisionManagedPublishingInputs(
+        dbDisabled,
+        {
+          ...inputs.publishing,
+          registrations: [linux.provisionSigner(r2Clean)],
+          disabledAdmissionReferences: [r2Disabled.admissionReference],
+        },
+        inputs.trust,
+        w2Now,
+      );
+      const regsAfterCorrected = (
+        await dbDisabled
+          .prepare(
+            "SELECT admission_reference, state FROM managed_publishing_registrations ORDER BY rowid",
+          )
+          .all<{ admission_reference: string; state: string }>()
+      ).results;
+      assert.deepEqual(regsAfterCorrected, [
+        { admission_reference: r1.admissionReference, state: "superseded" },
+        { admission_reference: r2Clean.admissionReference, state: "active" },
+      ]);
+
+      // Finding 1a: revocation of the active predecessor committed between the
+      // pre-batch read and db.batch() must prevent supersession, successor
+      // insertion, budget window advancement, and ceiling creation.
+      const dbRevokedActive = await mf.getD1Database("DB_REVOKED_ACTIVE");
+      await runAlchemyD1Migrations(dbRevokedActive, migrationsDir);
+      await provisionManagedPublishingInputs(
+        dbRevokedActive,
+        inputs.publishing,
+        inputs.trust,
+      );
+      await reserveOwnerBudget(
+        dbRevokedActive,
+        r1.grant,
+        "songs",
+        "owner-song:delta-f1a-w1",
+        hashText("delta-f1a-w1-song"),
+        "1",
+      );
+      await settleOwnerBudget(
+        dbRevokedActive,
+        r1.grant,
+        "songs",
+        "owner-song:delta-f1a-w1",
+        "1",
+      );
+      const f1aBefore = await snapshotLedger(dbRevokedActive);
+      const r2F1a = makeSuccessor("delta-f1a-raced");
+      const w2KeyF1a = ownerBudgetKey(r2F1a.grant, "songs");
+      let f1aInjected = 0;
+      const racedActiveDb = new Proxy(dbRevokedActive, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              if (f1aInjected === 0) {
+                f1aInjected++;
+                await revokeManagedPublishingAdmission(
+                  target,
+                  r1.admissionReference,
+                  "revoked",
+                );
+              }
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            racedActiveDb,
+            {
+              ...inputs.publishing,
+              registrations: [linux.provisionSigner(r2F1a)],
+            },
+            inputs.trust,
+            w2Now,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          (err as { code?: string; status?: number }).code ===
+            "managed_original_conflict" &&
+          (err as { code?: string; status?: number }).status === 409,
+      );
+      assert.equal(f1aInjected, 1);
+      const f1aAfter = await snapshotLedger(dbRevokedActive);
+      assert.deepEqual(
+        f1aAfter.registrations.map((row) => ({
+          admission_reference: (row as { admission_reference: string })
+            .admission_reference,
+          state: (row as { state: string }).state,
+        })),
+        [{ admission_reference: r1.admissionReference, state: "revoked" }],
+      );
+      assert.equal(canonical(f1aAfter.windows), canonical(f1aBefore.windows));
+      assert.equal(canonical(f1aAfter.budgets), canonical(f1aBefore.budgets));
+      assert.equal(
+        canonical(f1aAfter.reservations),
+        canonical(f1aBefore.reservations),
+      );
+      assert.equal(
+        (
+          await dbRevokedActive
+            .prepare(
+              "SELECT asset FROM spending_budgets WHERE scope=? AND period=?",
+            )
+            .bind(w2KeyF1a.scope, w2KeyF1a.period)
+            .all()
+        ).results.length,
+        0,
+      );
+      assert.deepEqual(
+        (await dbRevokedActive.prepare("PRAGMA foreign_key_check").all())
+          .results,
+        [],
+      );
+
+      // Finding 1b: revocation of a disabled predecessor (priorActive === undefined)
+      // committed between the read and db.batch() must also refuse insertion and
+      // leave the successor and its budget window absent.
+      const dbRevokedDisabled = await mf.getD1Database("DB_REVOKED_DISABLED");
+      await runAlchemyD1Migrations(dbRevokedDisabled, migrationsDir);
+      await provisionManagedPublishingInputs(
+        dbRevokedDisabled,
+        inputs.publishing,
+        inputs.trust,
+      );
+      await revokeManagedPublishingAdmission(
+        dbRevokedDisabled,
+        r1.admissionReference,
+        "disabled",
+      );
+      const f1bBefore = await snapshotLedger(dbRevokedDisabled);
+      const r2F1b = makeSuccessor("delta-f1b-raced");
+      const w2KeyF1b = ownerBudgetKey(r2F1b.grant, "songs");
+      let f1bInjected = 0;
+      const racedDisabledDb = new Proxy(dbRevokedDisabled, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              if (f1bInjected === 0) {
+                f1bInjected++;
+                await revokeManagedPublishingAdmission(
+                  target,
+                  r1.admissionReference,
+                  "revoked",
+                );
+              }
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            racedDisabledDb,
+            {
+              ...inputs.publishing,
+              registrations: [linux.provisionSigner(r2F1b)],
+            },
+            inputs.trust,
+            w2Now,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          (err as { code?: string; status?: number }).code ===
+            "managed_original_conflict" &&
+          (err as { code?: string; status?: number }).status === 409,
+      );
+      assert.equal(f1bInjected, 1);
+      const f1bAfter = await snapshotLedger(dbRevokedDisabled);
+      assert.deepEqual(
+        f1bAfter.registrations.map((row) => ({
+          admission_reference: (row as { admission_reference: string })
+            .admission_reference,
+          state: (row as { state: string }).state,
+        })),
+        [{ admission_reference: r1.admissionReference, state: "revoked" }],
+      );
+      assert.equal(canonical(f1bAfter.windows), canonical(f1bBefore.windows));
+      assert.equal(canonical(f1bAfter.budgets), canonical(f1bBefore.budgets));
+      assert.equal(
+        (
+          await dbRevokedDisabled
+            .prepare(
+              "SELECT asset FROM spending_budgets WHERE scope=? AND period=?",
+            )
+            .bind(w2KeyF1b.scope, w2KeyF1b.period)
+            .all()
+        ).results.length,
+        0,
+      );
+
+      // Finding 1c: when replacing an active predecessor, disabling it between
+      // the read and db.batch() prevents the expected active -> superseded
+      // transition, so insertion and ledger writes must not occur.
+      const dbDisabledActive = await mf.getD1Database("DB_DISABLED_ACTIVE");
+      await runAlchemyD1Migrations(dbDisabledActive, migrationsDir);
+      await provisionManagedPublishingInputs(
+        dbDisabledActive,
+        inputs.publishing,
+        inputs.trust,
+      );
+      const f1cBefore = await snapshotLedger(dbDisabledActive);
+      const r2F1c = makeSuccessor("delta-f1c-raced");
+      let f1cInjected = 0;
+      const racedDisableActiveDb = new Proxy(dbDisabledActive, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              if (f1cInjected === 0) {
+                f1cInjected++;
+                await revokeManagedPublishingAdmission(
+                  target,
+                  r1.admissionReference,
+                  "disabled",
+                );
+              }
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            racedDisableActiveDb,
+            {
+              ...inputs.publishing,
+              registrations: [linux.provisionSigner(r2F1c)],
+            },
+            inputs.trust,
+            w2Now,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          (err as { code?: string; status?: number }).code ===
+            "managed_original_conflict" &&
+          (err as { code?: string; status?: number }).status === 409,
+      );
+      assert.equal(f1cInjected, 1);
+      const f1cAfter = await snapshotLedger(dbDisabledActive);
+      assert.deepEqual(
+        f1cAfter.registrations.map((row) => ({
+          admission_reference: (row as { admission_reference: string })
+            .admission_reference,
+          state: (row as { state: string }).state,
+        })),
+        [{ admission_reference: r1.admissionReference, state: "disabled" }],
+      );
+      assert.equal(canonical(f1cAfter.windows), canonical(f1cBefore.windows));
+      assert.equal(canonical(f1cAfter.budgets), canonical(f1cBefore.budgets));
     } finally {
       await mf.dispose();
       await f.close();
