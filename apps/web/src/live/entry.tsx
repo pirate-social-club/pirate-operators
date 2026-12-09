@@ -59,6 +59,7 @@ import { createPirateNamesHttp } from "../shell/pirate-names.ts";
 import {
   canGetHandle, createHandleStep, emptyHandleStep, needsHandle, type HandleStepState,
 } from "../shell/handle-step.ts";
+import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-name.ts";
 import type {
   ShellFeatureContext,
   ShellIntegrations,
@@ -751,6 +752,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     joinIntent++;
     membership.clear();
     profileIntegration.controller()?.clear();
+    handleDisplayNameSync.reset();
     savedKaraokeHistory.clear();
     offersRequest++;
     setRewardOffers(null);
@@ -1413,7 +1415,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     authLost: () => {
       joinIntent++; sessionRead++;
       invalidateDance(); composerRuntime.invalidate(); actionOwner.clear();
-      profileIntegration.controller()?.clear(); savedKaraokeHistory.clear();
+      profileIntegration.controller()?.clear(); handleDisplayNameSync.reset(); savedKaraokeHistory.clear();
       setHistoryGeneration(value => value + 1);
       setSession(null); setStatus("Sign in again to check your membership.");
     },
@@ -1502,6 +1504,34 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   onCleanup(() => handleStep.dispose());
 
+  const [authorProfileRefresh, setAuthorProfileRefresh] = createSignal(0);
+  const handleDisplayNameSync = createHandleDisplayNameSync({
+    onSynced: () => setAuthorProfileRefresh((value) => value + 1),
+  });
+  createEffect(
+    () => ({
+      communityId: boot()?.communityId ?? "",
+      identity:
+        !settling() && session()
+          ? {
+              authorId: session()!.authorId,
+              csrf: session()!.csrf,
+              scopeKey: session()!.csrf,
+            }
+          : null,
+      handleOwner: handleOwner(),
+      handle: handleState(),
+      profile: profileIntegration.state(),
+    }),
+    (input) => {
+      void handleDisplayNameSync.sync({
+        ...input,
+        controller: profileIntegration.controller(),
+      });
+    },
+  );
+  onCleanup(() => handleDisplayNameSync.reset());
+
   const profileSignIn = async () => {
     await run(signIn);
     if (!session()) throw new Error("Sign in was not completed.");
@@ -1517,6 +1547,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     composerRuntime.invalidate();
     joinIntent++; membership.clear();
     profileIntegration.controller()?.clear();
+    handleDisplayNameSync.reset();
     savedKaraokeHistory.clear();
     try {
       toast.clear();
@@ -1827,7 +1858,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           view={view()}
           hash={fragment()}
           communityId={boot()?.communityId ?? ""}
-          authorityKey={session()?.csrf ?? "anonymous"}
+          authorityKey={
+            authorProfileRefresh() > 0
+              ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
+              : (session()?.csrf ?? "anonymous")
+          }
           authorIds={feed()?.posts.map((song) => song.manifest.authorId) ?? []}
           navigate={(href) =>
             location.assign(

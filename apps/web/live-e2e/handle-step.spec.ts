@@ -2,7 +2,10 @@
 // answered in the claim service's exact shapes. No claim service, signing or
 // chain call runs; the backend route and session proxy are a separate lane.
 import { test, expect } from "@playwright/test";
-import { origin, serveCommunity as serve } from "./community-fixture.ts";
+import { chooseRelease } from "./community-controls.ts";
+import { origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
+import { fallbackUserName } from "../src/shell/fallback-name.ts";
+import { fixtureClaim } from "../test/pirate-names-fixtures.ts";
 
 test("first sign-in offers a prefilled handle once; the first post requires one and then continues", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -63,4 +66,146 @@ test("when the handle service fails, the post goes through without one", async (
   await required.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+});
+
+test("claiming a .pirate handle and publishing a song credits the feed card to the claimed handle", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state = await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    pirateNames: true,
+    ownerDisplayName: null,
+    loseMasterAck: false,
+  });
+  await page.goto(origin + "/#/");
+
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(offer).toBeVisible();
+  await expect(offer.getByText("Available.")).toBeVisible();
+  await offer.getByRole("button", { name: "Get handle" }).click();
+  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
+  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  await ready.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Claim settlement writes displayName once through the existing owner profile mutation.
+  await expect.poll(() => state.profileMutations.length).toBe(1);
+  expect(state.profileMutations[0]).toMatchObject({
+    expectedRevision: 0,
+    displayName: "quiet-harbor-4821.pirate",
+    bio: null,
+    avatarRef: null,
+    coverRef: null,
+  });
+
+  // Publish the first song and confirm the feed card carries the claimed handle, not the fallback label.
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  const composer = page.getByRole("main", { name: "Create a post", exact: true });
+  await expect(composer).toBeVisible();
+  await chooseRelease(page, "Morning Harbor Song", "morning.mp3", "A morning lyric line");
+  await expect(composer.getByRole("button", { name: "Post", exact: true })).toBeEnabled();
+  await composer.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
+  state.phase("published");
+  await expect(page.getByRole("link", { name: "View song", exact: true })).toBeVisible({ timeout: 15_000 });
+
+  await page.goto(origin + "/#/");
+  const feedCard = page.locator("article[data-community-post]").filter({ hasText: "Morning Harbor Song" });
+  await expect(feedCard).toBeVisible();
+  await expect(feedCard).toContainText("quiet-harbor-4821.pirate");
+  await expect(feedCard).not.toContainText(fallbackUserName(ownerAuthorId));
+
+  // A reload is idempotent: zero extra profile mutations.
+  await page.reload();
+  await expect(page.locator("article[data-community-post]").filter({ hasText: "Morning Harbor Song" })).toContainText("quiet-harbor-4821.pirate");
+  expect(state.profileMutations).toHaveLength(1);
+});
+
+test("a later sign-in with an already-consumed .pirate claim backfills an empty displayName on the feed card", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state = await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    pirateNames: true,
+    ownerDisplayName: null,
+    initialHandleClaim: fixtureClaim("tide-pool-1234", "consumed"),
+    initialOwnerSong: true,
+  });
+  await page.goto(origin + "/#/");
+
+  await expect.poll(() => state.profileMutations.length).toBe(1);
+  expect(state.profileMutations[0]?.displayName).toBe("tide-pool-1234.pirate");
+
+  const feedCard = page.locator("article").filter({ hasText: "Earlier owner song" });
+  await expect(feedCard).toBeVisible();
+  await expect(feedCard).toContainText("tide-pool-1234.pirate");
+  await expect(feedCard).not.toContainText(fallbackUserName(ownerAuthorId));
+
+  await page.reload();
+  await expect(page.locator("article").filter({ hasText: "Earlier owner song" })).toContainText("tide-pool-1234.pirate");
+  expect(state.profileMutations).toHaveLength(1);
+});
+
+test("a pre-existing profile displayName is kept when a .pirate handle is claimed", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state = await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    pirateNames: true,
+    ownerDisplayName: "Custom Artist",
+    initialOwnerSong: true,
+  });
+  await page.goto(origin + "/#/");
+
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(offer).toBeVisible();
+  await expect(offer.getByText("Available.")).toBeVisible();
+  await offer.getByRole("button", { name: "Get handle" }).click();
+  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
+  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  await ready.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  const feedCard = page.locator("article").filter({ hasText: "Earlier owner song" });
+  await expect(feedCard).toBeVisible();
+  await expect(feedCard).toContainText("Custom Artist");
+  await expect(feedCard).not.toContainText("quiet-harbor-4821.pirate");
+  expect(state.profileMutations).toHaveLength(0);
+
+  // Reloading with the consumed claim still preserves the pre-existing displayName.
+  await page.reload();
+  await expect(page.locator("article").filter({ hasText: "Earlier owner song" })).toContainText("Custom Artist");
+  expect(state.profileMutations).toHaveLength(0);
+});
+
+test("a song posted before the claim sync initially shows the fallback label and fixes itself to the claimed handle after sync", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state = await serve(page, true, false, true, "strict-origin", {
+    membership: false,
+    pirateNames: true,
+    ownerDisplayName: null,
+    initialOwnerSong: true,
+  });
+  await page.goto(origin + "/#/");
+
+  // Before the claim completes, the earlier song shows the fallback label ("User XXXXXX").
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(offer).toBeVisible();
+  const feedCard = page.locator("article").filter({ hasText: "Earlier owner song" });
+  await expect(feedCard).toContainText(fallbackUserName(ownerAuthorId));
+  expect(state.profileMutations).toHaveLength(0);
+
+  // Claim the handle; the pre-existing song fixes itself to the handle without a reload.
+  await expect(offer.getByText("Available.")).toBeVisible();
+  await offer.getByRole("button", { name: "Get handle" }).click();
+  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
+  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  await ready.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await expect.poll(() => state.profileMutations.length).toBe(1);
+  await expect(feedCard).toContainText("quiet-harbor-4821.pirate");
+  await expect(feedCard).not.toContainText(fallbackUserName(ownerAuthorId));
+
+  // Reload confirms persistence and idempotency.
+  await page.reload();
+  await expect(page.locator("article").filter({ hasText: "Earlier owner song" })).toContainText("quiet-harbor-4821.pirate");
+  expect(state.profileMutations).toHaveLength(1);
 });

@@ -155,13 +155,52 @@ export async function serveCommunity(
     liveHost?: boolean;
     /** Mounts /api/pirate-names/* with the claim service's response shapes. */
     pirateNames?: boolean;
+    /** Initial owner profile displayName; defaults to "Fixture member". Pass null for a fresh account. */
+    ownerDisplayName?: string | null;
+    /** Pre-existing .pirate claim returned by GET /api/pirate-names/mine (e.g., later sign-in). */
+    initialHandleClaim?: PirateNameClaimView | null;
+    /** Whether the first audio PUT resets once (default true to test upload resume). */
+    loseMasterAck?: boolean;
+    /** Pre-seed a published song authored by ownerAuthorId on the public feed. */
+    initialOwnerSong?: boolean;
   } = {},
 ) {
   const liveStore = options.liveStore ?? createLiveFixtureStore();
   const accountId = randomUUID(),
     releases: Release[] = [],
     byKey = new Map<string, Release>();
-  let handleClaim: PirateNameClaimView | null = null;
+  let handleClaim: PirateNameClaimView | null =
+    options.initialHandleClaim ?? null;
+  const initialOwnerDisplayName =
+    options.ownerDisplayName === undefined
+      ? "Fixture member"
+      : options.ownerDisplayName;
+  let ownerProfileState = {
+    schema: "pirate.community-profile/1" as const,
+    communityId,
+    authorId: ownerAuthorId,
+    revision: initialOwnerDisplayName === null ? 0 : 1,
+    displayName: initialOwnerDisplayName,
+    bio: null as string | null,
+    avatarRef: null as string | null,
+    coverRef: null as string | null,
+  };
+  const profileReceipts = new Map<
+    string,
+    {
+      schema: "pirate.community-profile-mutation/1";
+      mutationId: string;
+      profile: typeof ownerProfileState;
+    }
+  >();
+  const profileMutations: Array<{
+    mutationId: string;
+    expectedRevision: number;
+    displayName: string | null;
+    bio: string | null;
+    avatarRef: string | null;
+    coverRef: string | null;
+  }> = [];
   const events: { path: string; method: string }[] = [],
     reservationRequests: { key: string; rawBody: string; digest: string }[] =
       [];
@@ -177,9 +216,24 @@ export async function serveCommunity(
   };
   let feedDown = !!options.feedOutage,
     exposePublished = true,
-    loseMasterAck = true;
+    loseMasterAck = options.loseMasterAck ?? true;
   const catalogBytes = wav();
   const current = () => releases.at(-1);
+  const ownerSeedPostId = "0x" + "7".repeat(64);
+  const ownerSeedSong: PublicSongView = {
+    manifest: {
+      schema: "pirate.community-post/3",
+      postId: ownerSeedPostId,
+      authorId: ownerAuthorId,
+      title: "Earlier owner song",
+      language: "en",
+      rating: "general",
+    },
+    audioUrl: `/api/public/posts/${ownerSeedPostId}/audio`,
+    postUrl: `/#song-${ownerSeedPostId}`,
+    transactionHash: "0x" + "6".repeat(64),
+    lyricsText: "An earlier lyric line",
+  };
   const catalog: PublicSongView = {
     manifest: {
       schema: "pirate.community-post/3",
@@ -234,19 +288,23 @@ export async function serveCommunity(
             .filter((row) => row.phase === "published" && row.sealed)
             .map(publicRelease)
         : []),
+      ...(options.initialOwnerSong ? [ownerSeedSong] : []),
       ...(options.songs ? [catalog] : []),
     ],
   });
-  const profile = (authorId: string) => ({
-    schema: "pirate.community-profile/1",
-    communityId,
-    authorId,
-    revision: 1,
-    displayName: authorId === ownerAuthorId ? "Fixture member" : null,
-    bio: null,
-    avatarRef: null,
-    coverRef: null,
-  });
+  const profile = (authorId: string) =>
+    authorId === ownerAuthorId
+      ? { ...ownerProfileState }
+      : {
+          schema: "pirate.community-profile/1",
+          communityId,
+          authorId,
+          revision: 1,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+        };
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (url.origin === origin)
@@ -329,12 +387,54 @@ export async function serveCommunity(
       if (!authenticated) return json({ error: "session_required" }, 401);
       if (options.profile === "unavailable")
         return json({ error: "fixture_profile_unavailable" }, 503);
+      if (method === "PUT") {
+        csrf();
+        const body = request.postDataJSON() as {
+          mutationId: string;
+          expectedRevision: number;
+          displayName: string | null;
+          bio: string | null;
+          avatarRef: string | null;
+          coverRef: string | null;
+        };
+        profileMutations.push(body);
+        const existing = profileReceipts.get(body.mutationId);
+        if (existing) return json(existing);
+        if (body.expectedRevision !== ownerProfileState.revision) {
+          return json({ error: "profile_revision_conflict" }, 409);
+        }
+        ownerProfileState = {
+          ...ownerProfileState,
+          revision: ownerProfileState.revision + 1,
+          displayName: body.displayName,
+          bio: body.bio,
+          avatarRef: body.avatarRef,
+          coverRef: body.coverRef,
+        };
+        const receipt = {
+          schema: "pirate.community-profile-mutation/1" as const,
+          mutationId: body.mutationId,
+          profile: { ...ownerProfileState },
+        };
+        profileReceipts.set(body.mutationId, receipt);
+        return json(receipt);
+      }
       return json({
         schema: "pirate.community-profile-owner/1",
         communityId,
         accountId,
         profile: profile(ownerAuthorId),
         capabilities: { metadata: true, handles: false, publicMedia: false },
+      });
+    }
+    const profileReceipt =
+      /^\/api\/profile\/owner\/mutations\/([0-9a-f-]{36})$/.exec(path);
+    if (profileReceipt) {
+      if (!authenticated) return json({ error: "session_required" }, 401);
+      expect(method).toBe("GET");
+      return json({
+        schema: "pirate.community-profile-receipt-read/1",
+        receipt: profileReceipts.get(profileReceipt[1]!) ?? null,
       });
     }
     if (path === "/api/public/authors") {
@@ -733,6 +833,7 @@ export async function serveCommunity(
   return {
     accountId,
     events,
+    profileMutations,
     reservationRequests,
     creatorCalls: () => counts.creator,
     reservations: () => releases.length,
