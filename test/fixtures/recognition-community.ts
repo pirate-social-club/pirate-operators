@@ -136,12 +136,13 @@ export async function catalogCommunityFixture(
     communityRuntime(),
     releaseFixture(1001, false, 3600, false),
   ]);
-  if (communityResult.status === "rejected" || managedResult.status === "rejected") {
-    if (communityResult.status === "fulfilled") await communityResult.value.dispose();
+  if (communityResult.status === "rejected") {
     if (managedResult.status === "fulfilled") await managedResult.value.dispose();
-    throw communityResult.status === "rejected"
-      ? communityResult.reason
-      : managedResult.reason;
+    throw communityResult.reason;
+  }
+  if (managedResult.status === "rejected") {
+    await communityResult.value.dispose();
+    throw managedResult.reason;
   }
   const community = communityResult.value;
   const managed = managedResult.value;
