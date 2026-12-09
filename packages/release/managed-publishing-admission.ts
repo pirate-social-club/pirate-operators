@@ -1,7 +1,7 @@
 /** Managed service admission. Grant/selection/observation types belong to their
  * existing owners; an issuer signature authenticates provisioning, not a hash. */
 import { timingSafeEqual } from "node:crypto";
-import { keccak256, type Hex } from "viem";
+import { keccak256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { canonical, bytes32, exact, hashJson, hashText, insist, integer, object, text } from "../community/common.ts";
 import { address, httpsOrigin } from "../community/manifest-core.ts";
@@ -34,6 +34,7 @@ export interface ManagedPublishingConfiguration {
   journal: { epoch: Hex; restoreAnchorSha256: Hex };
   registrations: SignedRecord<ManagedPublishingRegistration>[];
   disabledAdmissionReferences: string[];
+  privatePracticeTargets?: Record<Hex, Address>;
 }
 
 const publicFixtureKeys: readonly Hex[] = Object.freeze([
@@ -118,12 +119,31 @@ export function selectionFor(r: ManagedPublishingRegistration): ConfiguredGrantS
     admissionReference: r.admissionReference };
   return { ...structuredClone(body), selectionDigest: hashJson(body) };
 }
+export function managedPrivatePracticeTarget(config: ManagedPublishingConfiguration, communityId: Hex): Address | undefined {
+  if (!config.privatePracticeTargets || !Object.hasOwn(config.privatePracticeTargets, communityId)) return undefined;
+  return managedAddress(config.privatePracticeTargets[communityId]);
+}
 export function managedPublishingConfiguration(input: ManagedPublishingConfiguration, trust: TrustAnchor) {
-  const c = structuredClone(input); exact(object(c), ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences"]);
+  const c = structuredClone(input);
+  const fields = Object.hasOwn(c, "privatePracticeTargets")
+    ? ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences", "privatePracticeTargets"]
+    : ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences"];
+  exact(object(c), fields);
   exact(object(c.journal), ["epoch", "restoreAnchorSha256"]);
   insist(c.schema === "pirate.managed-publishing-service/1" && Array.isArray(c.registrations) && c.registrations.length >= 0 &&
     c.registrations.length <= 100 && Array.isArray(c.disabledAdmissionReferences) && c.disabledAdmissionReferences.length <= 100,
     "managed_service_configuration_unavailable", 503);
+  if (Object.hasOwn(c, "privatePracticeTargets")) {
+    const rawTargets = object(c.privatePracticeTargets), entries = Object.entries(rawTargets);
+    insist(entries.length <= 100, "managed_service_configuration_unavailable", 503);
+    const normalizedTargets: Record<Hex, Address> = {};
+    for (const [communityId, target] of entries) {
+      const id = managedDigest(communityId), addr = managedAddress(target);
+      insist(id === communityId && addr === target, "managed_service_configuration_unavailable", 503);
+      normalizedTargets[id] = addr;
+    }
+    insist(canonical(normalizedTargets) === canonical(rawTargets), "managed_service_configuration_unavailable", 503);
+  }
   httpsOrigin(c.origin); managedDigest(c.journal.epoch); managedDigest(c.journal.restoreAnchorSha256);
   const registrations = c.registrations.map(r => authenticatedManagedRegistration(r, trust));
   insist(registrations.every(r => r.serviceOrigin === c.origin) &&
@@ -166,12 +186,13 @@ export class ManagedPublishingJournal {
     return this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE selection_digest=?").bind(digest).first<AdmissionRow>();
   }
   async retainedSelection(r: ManagedPublishingRegistration) {
-    const row = await this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE original_id=?")
-      .bind(r.scope.enrollmentId).first<AdmissionRow>();
+    const row = await this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE admission_reference=?")
+      .bind(r.admissionReference).first<AdmissionRow>();
     if (!row) return null;
     const expected = selectionFor(r);
     insist(row.selection_digest === expected.selectionDigest && row.admission_reference === r.admissionReference &&
-      row.registration_json === canonical(r) && row.selection_json === canonical(expected), "managed_original_conflict", 409);
+      row.original_id === r.scope.enrollmentId && row.registration_json === canonical(r) && row.selection_json === canonical(expected),
+      "managed_original_conflict", 409);
     return configuredGrantSelection(JSON.parse(row.selection_json), r.scope);
   }
   async prepare(r: ManagedPublishingRegistration) {
@@ -180,7 +201,8 @@ export class ManagedPublishingJournal {
       VALUES(?,?,?,?,?,'prepared') ON CONFLICT DO NOTHING`).bind(r.scope.enrollmentId, r.admissionReference, selection.selectionDigest,
       canonical(selection), canonical(r)).run();
     const row = await this.row(selection.selectionDigest);
-    insist(row?.original_id === r.scope.enrollmentId && row.registration_json === canonical(r) && row.selection_json === canonical(selection),
+    insist(row?.original_id === r.scope.enrollmentId && row.admission_reference === r.admissionReference &&
+      row.registration_json === canonical(r) && row.selection_json === canonical(selection),
       "managed_original_conflict", 409);
     return selection;
   }
@@ -222,29 +244,222 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
   for (const record of c.registrations) {
     const r = authenticatedManagedRegistration(record, trust);
     requireOwnerGrantTime(r.grant, now);
-    const inserted = await db.prepare(`INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,'provisioning') ON CONFLICT DO NOTHING`)
-      .bind(r.admissionReference, r.scope.enrollmentId, canonical(record)).run();
+    const key = ownerBudgetKey(r.grant, "songs"),
+      limits = ownerLimitsDigest(r.grant),
+      assets: readonly OwnerBudgetAsset[] = [
+        "songs",
+        "pin_adds",
+        "pin_bytes",
+        "recognition_requests",
+        "post_fee_wei",
+      ];
+    for (const value of [key.scope, key.period]) {
+      insist(/^[A-Za-z0-9:_./-]{1,160}$/.test(value), "invalid_budget_scope");
+    }
+    const existingRef = await db.withSession("first-primary").prepare(
+      "SELECT record_json,state FROM managed_publishing_registrations WHERE admission_reference=?",
+    ).bind(r.admissionReference).first<{ record_json: string; state: string }>();
+    let insertedChanges = 0;
+    if (!existingRef) {
+      insist(!c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
+      const priorRows = await db.withSession("first-primary").prepare(
+        "SELECT admission_reference,record_json,state FROM managed_publishing_registrations WHERE original_id=?",
+      ).bind(r.scope.enrollmentId).all<{ admission_reference: string; record_json: string; state: string }>();
+      let priorActive: string | undefined;
+      for (const row of priorRows.results) {
+        const prior = authenticatedManagedRegistration(JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>, trust);
+        insist(prior.admissionReference !== r.admissionReference && prior.serviceOrigin === r.serviceOrigin &&
+          canonical(prior.scope) === canonical(r.scope) && prior.configurationSha256 === r.configurationSha256 &&
+          canonical(prior.registrationOriginal) === canonical(r.registrationOriginal),
+          "managed_original_conflict", 409);
+        insist(prior.grant.expiresAt <= r.grant.validFrom, "owner_budget_window_overlap", 409);
+        insist(row.state !== "provisioning" && row.state !== "revoked", "managed_original_conflict", 409);
+        if (row.state === "active") {
+          insist(priorActive === undefined && (prior.grant.expiresAt <= now || c.disabledAdmissionReferences.includes(prior.admissionReference)),
+            "managed_original_conflict", 409);
+          priorActive = row.admission_reference;
+        }
+      }
+      const priorCount = priorRows.results.length;
+      const recordJson = canonical(record);
+      const statements = [
+        ...(priorActive ? [
+          db.prepare(
+            `UPDATE managed_publishing_registrations SET state='superseded'
+             WHERE admission_reference=? AND original_id=? AND state='active'
+               AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE admission_reference=?)
+               AND NOT EXISTS(
+                 SELECT 1 FROM managed_publishing_registrations
+                 WHERE original_id=? AND state IN ('provisioning','revoked')
+               )
+               AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+               AND NOT EXISTS(
+                 SELECT 1 FROM owner_budget_windows
+                 WHERE scope=?
+                   AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+               )`,
+          ).bind(
+            priorActive,
+            r.scope.enrollmentId,
+            r.admissionReference,
+            r.scope.enrollmentId,
+            r.scope.enrollmentId,
+            priorCount,
+            key.scope,
+            r.grant.validFrom,
+            r.grant.validFrom,
+            r.grant.expiresAt,
+            limits,
+          ),
+        ] : []),
+        priorActive
+          ? db.prepare(
+              `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
+               SELECT ?,?,?,'provisioning' FROM (SELECT 1)
+               WHERE EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE admission_reference=? AND original_id=? AND state='superseded'
+                 )
+                 AND NOT EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE original_id=? AND state IN ('provisioning','active','revoked')
+                 )
+                 AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+                 AND NOT EXISTS(
+                   SELECT 1 FROM owner_budget_windows
+                   WHERE scope=?
+                     AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+                 )
+               ON CONFLICT DO NOTHING`,
+            ).bind(
+              r.admissionReference,
+              r.scope.enrollmentId,
+              recordJson,
+              priorActive,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              priorCount,
+              key.scope,
+              r.grant.validFrom,
+              r.grant.validFrom,
+              r.grant.expiresAt,
+              limits,
+            )
+          : db.prepare(
+              `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
+               SELECT ?,?,?,'provisioning' FROM (SELECT 1)
+               WHERE NOT EXISTS(
+                   SELECT 1 FROM managed_publishing_registrations
+                   WHERE original_id=? AND state IN ('provisioning','active','revoked')
+                 )
+                 AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+                 AND NOT EXISTS(
+                   SELECT 1 FROM owner_budget_windows
+                   WHERE scope=?
+                     AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+                 )
+               ON CONFLICT DO NOTHING`,
+            ).bind(
+              r.admissionReference,
+              r.scope.enrollmentId,
+              recordJson,
+              r.scope.enrollmentId,
+              r.scope.enrollmentId,
+              priorCount,
+              key.scope,
+              r.grant.validFrom,
+              r.grant.validFrom,
+              r.grant.expiresAt,
+              limits,
+            ),
+        // Atomically claim or advance the owner budget window and all five
+        // ceilings in the same plain D1 batch as the registration transition so
+        // no committed interruption point can leave a provisioning row without
+        // its window and ceilings, while preserving all prior counters.
+        db.prepare(
+          `INSERT INTO owner_budget_windows(scope,valid_from,expires_at,limits_sha256)
+           SELECT ?,?,?,? FROM (SELECT 1)
+           WHERE EXISTS(
+             SELECT 1 FROM managed_publishing_registrations
+             WHERE admission_reference=? AND record_json=? AND state='provisioning'
+           )
+             AND NOT EXISTS(
+               SELECT 1 FROM managed_publishing_registrations
+               WHERE original_id=? AND state='revoked'
+             )
+           ON CONFLICT(scope) DO UPDATE SET
+             valid_from=excluded.valid_from,
+             expires_at=excluded.expires_at,
+             limits_sha256=excluded.limits_sha256
+           WHERE owner_budget_windows.expires_at <= excluded.valid_from`,
+        ).bind(
+          key.scope,
+          r.grant.validFrom,
+          r.grant.expiresAt,
+          limits,
+          r.admissionReference,
+          recordJson,
+          r.scope.enrollmentId,
+        ),
+        ...assets.map((asset) =>
+          db.prepare(
+            `INSERT INTO spending_budgets(scope,period,asset,ceiling)
+             SELECT ?,?,?,? FROM (SELECT 1)
+             WHERE EXISTS(
+               SELECT 1 FROM managed_publishing_registrations
+               WHERE admission_reference=? AND record_json=? AND state='provisioning'
+             )
+               AND NOT EXISTS(
+                 SELECT 1 FROM managed_publishing_registrations
+                 WHERE original_id=? AND state='revoked'
+               )
+               AND EXISTS(
+                 SELECT 1 FROM owner_budget_windows
+                 WHERE scope=? AND valid_from=? AND expires_at=? AND limits_sha256=?
+               )
+             ON CONFLICT DO NOTHING`,
+          ).bind(
+            key.scope,
+            key.period,
+            asset,
+            ownerBudgetCeiling(r.grant, asset),
+            r.admissionReference,
+            recordJson,
+            r.scope.enrollmentId,
+            key.scope,
+            r.grant.validFrom,
+            r.grant.expiresAt,
+            limits,
+          ),
+        ),
+      ];
+      const results = await db.batch(statements);
+      insertedChanges = results[priorActive ? 1 : 0]!.meta.changes;
+    }
     await journal.registration(r, false);
     const state = await db.withSession("first-primary").prepare("SELECT state FROM managed_publishing_registrations WHERE admission_reference=?")
       .bind(r.admissionReference).first<{ state: string }>();
     insist(state && ["provisioning", "active"].includes(state.state) && !c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
-    if (inserted.meta.changes !== 1) {
+    if (insertedChanges !== 1) {
       // A retry may confirm an already acquired window, but cannot reconstruct
       // missing counters after an interrupted/unknown provisioning attempt.
-      const key = ownerBudgetKey(r.grant, "songs"), assets: readonly OwnerBudgetAsset[] = ["songs", "pin_adds", "pin_bytes", "recognition_requests", "post_fee_wei"],
-        window = await db.withSession("first-primary").prepare("SELECT valid_from,expires_at,limits_sha256 FROM owner_budget_windows WHERE scope=?")
+      const window = await db.withSession("first-primary").prepare("SELECT valid_from,expires_at,limits_sha256 FROM owner_budget_windows WHERE scope=?")
           .bind(key.scope).first<{ valid_from: number; expires_at: number; limits_sha256: string }>(),
         budgets = await db.withSession("first-primary").prepare("SELECT asset,ceiling FROM spending_budgets WHERE scope=? AND period=?")
           .bind(key.scope, key.period).all<{ asset: string; ceiling: string }>();
-      insist(window?.valid_from === r.grant.validFrom && window.expires_at === r.grant.expiresAt && window.limits_sha256 === ownerLimitsDigest(r.grant) &&
+      insist(window?.valid_from === r.grant.validFrom && window.expires_at === r.grant.expiresAt && window.limits_sha256 === limits &&
         budgets.results.length === assets.length && assets.every(asset => budgets.results.some(row => row.asset === asset && row.ceiling === ownerBudgetCeiling(r.grant, asset))),
         "managed_provisioning_unknown", 503);
     }
     // Same window claims always retain every original ceiling and counter.
     await claimOwnerWindow(db, r.grant, now);
     requireOwnerGrantTime(r.grant, Math.max(now, Math.floor(Date.now() / 1000)));
-    await db.prepare("UPDATE managed_publishing_registrations SET state='active' WHERE admission_reference=? AND state='provisioning'")
-      .bind(r.admissionReference).run();
+    await db.prepare(
+      `UPDATE managed_publishing_registrations SET state='active'
+       WHERE admission_reference=? AND original_id=? AND state='provisioning'
+         AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE original_id=? AND state='revoked')`,
+    ).bind(r.admissionReference, r.scope.enrollmentId, r.scope.enrollmentId).run();
     await journal.registration(r);
   }
   return { origin: c.origin, admitted: c.registrations.map(r => r.body.admissionReference), journal: c.journal };

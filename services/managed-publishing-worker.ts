@@ -94,7 +94,7 @@ async function admittedEnv(env: ManagedPublishingEnv, r: ManagedPublishingRegist
     chain: { client, ownerVerification: { client, currentConfiguration: current, now: () => Math.floor(Date.now() / 1000),
       maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
       posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } });
-  return { ...env, MANAGED_ADMISSION_GATE: gate, CATALOG_RELEASE_INPUTS: { canonical: async () => canonical, recognition: async () => ({ ready: canonical.ready }) },
+  return { ...env, MANAGED_ADMISSION_GATE: gate, MANAGED_CURRENT_CONFIGURATION: current, CATALOG_RELEASE_INPUTS: { canonical: async () => canonical, recognition: async () => ({ ready: canonical.ready }) },
     // The shared handler owns the gate at the actual ADD boundary; status GETs
     // remain authenticated original reads, with no blanket live-window refusal.
     PIN_TRANSPORT: env.PIN_TRANSPORT,
@@ -140,10 +140,14 @@ export default {
       }
       insist(url.pathname.startsWith("/v1/owner-releases/"), "fresh_catalog_release_path_required", 403);
       const body = await jsonBody(request.clone(), 256 * 1024), communityId = bytes32(object(body.authorization).communityId),
-        r = await service.forCommunity(communityId, "read");
+        rawJobId = body.body && typeof body.body === "object" && !Array.isArray(body.body) &&
+          (body.body as Record<string, unknown>).context && typeof (body.body as Record<string, unknown>).context === "object" &&
+          !Array.isArray((body.body as Record<string, unknown>).context)
+          ? ((body.body as Record<string, unknown>).context as Record<string, unknown>).jobId : undefined,
+        r = await service.forCommunity(communityId, "read", typeof rawJobId === "string" ? rawJobId : undefined);
       // Only the shared lazy supplier/dispatch boundary can distinguish a new
       // purchase from authenticated replay. Do not pre-empt that decision here.
-      const response = await managedModeration.fetch(request, await admittedEnv(env, r, () => service.identity(r), service.gate(r)));
+      const response = await managedModeration.fetch(request, await admittedEnv(env, r, () => service.configuration(r), service.gate(r)));
       await service.identity(r);
       return response;
     } catch (error) {
@@ -163,7 +167,7 @@ export default {
           .bind(bytes32(message.body.admissionId)).first<{ community_id: string }>();
         insist(row, "managed_original_unavailable", 503);
         const r = await service.forCommunity(row.community_id);
-        await managedModeration.queue({ ...batch, messages: [message] }, await admittedEnv(env, r, () => service.identity(r), service.gate(r)));
+        await managedModeration.queue({ ...batch, messages: [message] }, await admittedEnv(env, r, () => service.configuration(r), service.gate(r)));
       } catch { message.retry({ delaySeconds: 60 }); }
     }
   },

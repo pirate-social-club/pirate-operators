@@ -1,4 +1,14 @@
 import { ownedManagedPackageDependencies } from "./managed-package-dependencies.ts";
+import {
+  LAUNCH1_ADMISSION_MIGRATION_NAME,
+  LAUNCH1_RECOGNITION_MIGRATION_NAME,
+  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+  runAlchemyD1Migrations,
+} from "./alchemy-d1-migrations.ts";
+import {
+  managedWeb2ServicesPackage,
+  writeManagedWeb2ServicesPackage,
+} from "../../harness/managed-package.ts";
 // New integration composition; reuses existing local chain/HTTP/D1 helpers.
 // Public test keys are disposable-chain-only. SOURCE ONLY / ALL UNRUN.
 // Provider shape / MP3 construction adapted from recognition-reservation-fixture.ts
@@ -16,14 +26,14 @@ import { createRequire } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare";
-import { sha256, type Hex } from "viem";
+import { sha256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { CommunityError, canonical, hashJson, hashText } from "../../packages/community/common.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import { web2SongChain, web2Owner, web2Controller, web2Publisher } from "./web2-first-song-chain.ts";
 import { canonicalHttpFixture } from "./canonical-http.ts";
 import { ownerGrantDigest, ownerBudgetKey, ownerWindowCondition, validateOwnerGrant, type OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
-import { authenticatedManagedRegistration, managedDigest, provisionManagedPublishingInputs, revokeManagedPublishingAdmission,
+import { authenticatedManagedRegistration, managedDigest, provisionManagedPublishingInputs, revokeManagedPublishingAdmission, selectionFor,
   type ManagedPublishingRegistration, type ManagedPublishingConfiguration } from "../../packages/release/managed-publishing-admission.ts";
 import { provisionSharedRecognitionInputs, type SharedRecognitionConfiguration } from "../../services/shared-recognition-configuration.ts";
 import { readPrivateJSON, signRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
@@ -42,6 +52,9 @@ import { reserveBudget, type ReservationCondition } from "../../packages/communi
 import { configuredPublishingAdmission } from "../../services/managed-publishing-admission.ts";
 import { signServiceRequest } from "../../packages/moderation/pairing.ts";
 import { readPinnedManagedCommunity } from "../../services/shared-recognition-configuration.ts";
+import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
+import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
+import { preparePin } from "../../packages/community/ipfs.ts";
 import { catalogPhaseTransitionStatements } from "../../packages/community/catalog-phase-transition.ts";
 import { reserveOwnerSubmission, sealSubmission } from "../../packages/community/submissions.ts";
 import { uploadAudio } from "../../packages/community/uploads.ts";
@@ -89,12 +102,264 @@ async function schema(db: D1Database, path: string) {
   const statements: string[] = parser.splitSqliteStatements(await readFile(path, "utf8"));
   await db.batch(statements.map(statement => db.prepare(statement)));
 }
-async function bundle(entry: string) {
-  const result = await build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm",
-    target: "es2024", external: ["node:*"], logLevel: "silent" });
-  return result.outputFiles[0]!.text;
+let cachedPackageMigrations:
+  | Promise<{ migrationsDir: string; recognitionMigrationsDir: string }>
+  | undefined;
+async function packageMigrationDirectories(inputs: {
+  publishing: ManagedPublishingConfiguration;
+  recognition: SignedRecord<SharedRecognitionConfiguration>;
+  trust: TrustAnchor;
+}) {
+  if (!cachedPackageMigrations) {
+    cachedPackageMigrations = (async () => {
+      const dir = await mkdtemp(join(tmpdir(), "pirate-managed-fixture-pkg-"));
+      process.once("exit", () => {
+        try {
+          const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      });
+      const deps = await ownedManagedPackageDependencies();
+      const pkg = await managedWeb2ServicesPackage(
+        {
+          prefix: "pirate-managed-fixture-pkg",
+          planId: hashText("managed-fixture-package-migrations-plan"),
+          publishing: inputs.publishing,
+          recognition: inputs.recognition,
+          trust: inputs.trust,
+          admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+          admissionWindowRotationMigrationName:
+            LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+          recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+        },
+        deps,
+      );
+      const cwd = await writeManagedWeb2ServicesPackage(dir, pkg);
+      return {
+        migrationsDir: join(cwd, "migrations"),
+        recognitionMigrationsDir: join(cwd, "recognition-migrations"),
+      };
+    })();
+  }
+  return await cachedPackageMigrations;
 }
-export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean } = {}) {
+const cachedBundles = new Map<string, Promise<string>>();
+async function bundle(entry: string) {
+  let pending = cachedBundles.get(entry);
+  if (!pending) {
+    pending = build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      platform: "browser",
+      format: "esm",
+      target: "es2024",
+      external: ["node:*"],
+      logLevel: "silent",
+    }).then((result) => result.outputFiles[0]!.text);
+    cachedBundles.set(entry, pending);
+  }
+  return await pending;
+}
+
+type ProxyRunner = <T>(work: () => Promise<T>) => Promise<T>;
+
+function createProxyQueue(): ProxyRunner {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = tail.then(work, work);
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+interface SerializedStatement {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+}
+
+function serializeD1Database(
+  getRaw: () => D1Database,
+  run: ProxyRunner,
+): D1Database {
+  const makeStatement = (
+    sql: string,
+    params: readonly unknown[],
+    sessionConstraint?: string,
+  ): D1PreparedStatement => {
+    const buildStatement = (): D1PreparedStatement => {
+      const target =
+        sessionConstraint !== undefined
+          ? getRaw().withSession(sessionConstraint)
+          : getRaw();
+      const stmt = target.prepare(sql);
+      return params.length > 0 ? stmt.bind(...params) : stmt;
+    };
+    return {
+      sql,
+      params,
+      bind(...values: unknown[]) {
+        return makeStatement(sql, values, sessionConstraint);
+      },
+      first<T = Record<string, unknown>>(colName?: string) {
+        return run(() =>
+          colName !== undefined
+            ? buildStatement().first<T>(colName)
+            : buildStatement().first<T>(),
+        ) as Promise<T | null>;
+      },
+      run<T = Record<string, unknown>>() {
+        return run(() => buildStatement().run<T>());
+      },
+      all<T = Record<string, unknown>>() {
+        return run(() => buildStatement().all<T>());
+      },
+      raw<T = unknown[]>(options?: { columnNames?: boolean }) {
+        return run(
+          () =>
+            (options !== undefined
+              ? buildStatement().raw(options as never)
+              : buildStatement().raw()) as Promise<T[]>,
+        );
+      },
+    } as unknown as D1PreparedStatement;
+  };
+  const makeSession = (constraint?: string): D1DatabaseSession =>
+    ({
+      prepare(sql: string) {
+        return makeStatement(sql, [], constraint);
+      },
+      batch<T = unknown>(statements: D1PreparedStatement[]) {
+        return run(() => {
+          const target = getRaw().withSession(constraint);
+          return target.batch<T>(
+            statements.map((entry) => {
+              const s = entry as unknown as SerializedStatement;
+              const stmt = target.prepare(s.sql);
+              return s.params.length > 0 ? stmt.bind(...s.params) : stmt;
+            }),
+          );
+        });
+      },
+      getBookmark() {
+        return null;
+      },
+    }) as D1DatabaseSession;
+  return {
+    prepare(sql: string) {
+      return makeStatement(sql, []);
+    },
+    batch<T = unknown>(statements: D1PreparedStatement[]) {
+      return run(() => {
+        const target = getRaw();
+        return target.batch<T>(
+          statements.map((entry) => {
+            const s = entry as unknown as SerializedStatement;
+            const stmt = target.prepare(s.sql);
+            return s.params.length > 0 ? stmt.bind(...s.params) : stmt;
+          }),
+        );
+      });
+    },
+    exec(sql: string) {
+      return run(() => getRaw().exec(sql));
+    },
+    dump() {
+      return run(() => getRaw().dump());
+    },
+    withSession(constraint?: string) {
+      return makeSession(constraint);
+    },
+  } as D1Database;
+}
+
+function cloneR2Meta(obj: R2Object): R2Object {
+  const customMetadata = obj.customMetadata
+    ? { ...obj.customMetadata }
+    : undefined;
+  const httpMetadata = obj.httpMetadata ? { ...obj.httpMetadata } : undefined;
+  return {
+    key: obj.key,
+    version: obj.version,
+    size: obj.size,
+    etag: obj.etag,
+    httpEtag: obj.httpEtag,
+    uploaded: obj.uploaded,
+    ...(customMetadata ? { customMetadata } : {}),
+    ...(httpMetadata ? { httpMetadata } : {}),
+  } as R2Object;
+}
+
+function serializeR2Bucket(raw: R2Bucket, run: ProxyRunner): R2Bucket {
+  return {
+    head(key: string) {
+      return run(async () => {
+        const obj = await raw.head(key);
+        return obj ? cloneR2Meta(obj) : null;
+      });
+    },
+    get(key: string, options?: R2GetOptions) {
+      return run(async () => {
+        const obj =
+          options !== undefined
+            ? await raw.get(key, options)
+            : await raw.get(key);
+        if (!obj) return null;
+        const meta = cloneR2Meta(obj);
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        return {
+          ...meta,
+          bodyUsed: false,
+          get body() {
+            return new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes.slice());
+                controller.close();
+              },
+            });
+          },
+          arrayBuffer: async () => bytes.slice().buffer,
+          bytes: async () => bytes.slice(),
+          text: async () => new TextDecoder().decode(bytes),
+          json: async <T>() => JSON.parse(new TextDecoder().decode(bytes)) as T,
+          blob: async () => new Blob([bytes]),
+        } as R2ObjectBody;
+      });
+    },
+    put(
+      key: string,
+      value: Parameters<R2Bucket["put"]>[1],
+      options?: R2PutOptions,
+    ) {
+      return run(async () => {
+        const obj =
+          options !== undefined
+            ? await raw.put(key, value, options)
+            : await raw.put(key, value);
+        return obj ? cloneR2Meta(obj) : null;
+      });
+    },
+    delete(keys: string | string[]) {
+      return run(() => raw.delete(keys));
+    },
+    list(options?: R2ListOptions) {
+      return run(async () => {
+        const res =
+          options !== undefined ? await raw.list(options) : await raw.list();
+        return {
+          objects: res.objects.map(cloneR2Meta),
+          truncated: res.truncated,
+          delimitedPrefixes: [...res.delimitedPrefixes],
+          ...(res.truncated ? { cursor: res.cursor } : {}),
+        } as R2Objects;
+      });
+    },
+  } as unknown as R2Bucket;
+}
+export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean; confirmPins?: boolean } = {}) {
   const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
   const journalCandidateEvidence: { field: string; suffix: string; installationRows: number }[] = [];
   const cleanups: Array<() => Promise<void>> = []; let closed = false;
@@ -116,6 +381,15 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       signer: signer.address.toLowerCase(), providerBindingSha256: hashJson(binding) },
     profile: RecognitionProfile = { ...profileBody, sha256: hashJson(profileBody) };
   const chain = await web2SongChain(profile, { evidenceDirectory: join(evidenceRoot, runId, "chain") }); cleanups.push(() => chain.close());
+  const managedCode = await bundle("services/managed-publishing-worker.ts"), recognitionCode = await bundle("services/shared-recognition-worker.ts");
+  const community = await communityRuntime(); cleanups.push(() => community.dispose());
+  const runCommunityProxy = createProxyQueue();
+  const communityDb = serializeD1Database(() => community.db, runCommunityProxy);
+  const communityMedia = serializeR2Bucket(community.media, runCommunityProxy);
+  for (const name of ["0011_manual_rewards.sql", "0012_owner_budget_windows.sql"])
+    await schema(communityDb, "apps/community-wizard/infra/migrations/" + name);
+  await communityDb.batch(catalogPhaseTransitionStatements(communityDb, await readFile("packages/community/catalog-phase-rebuild.sql", "utf8")));
+  await schema(communityDb, "packages/community/catalog-obligation.sql");
   const pair = generateKeyPairSync("ed25519"),
     privateIssuer = pair.privateKey.export({ format: "der", type: "pkcs8" }),
     trust: TrustAnchor = { keyId: "fixture-pirate-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
@@ -145,7 +419,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
     recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
       quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
-  const managedCode = await bundle("services/managed-publishing-worker.ts"), recognitionCode = await bundle("services/shared-recognition-worker.ts");
   const managedBindings = { MANAGED_PUBLISHING_PROFILE: "managed-web2", MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(options.deferredOriginal ? { ...publishing, registrations: [] } : publishing),
     SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust), SERVICE_ORIGIN: registration.serviceOrigin, SERVICE_PROFILE_HASH: hashText("managed fixture profile"),
     SERVICE_BUDGET_PERIOD: "managed-fixture", SERVICE_REQUEST_CAP: "8", ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
@@ -154,11 +427,11 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const recognitionBindings = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing), RECOGNITION_CONFIGURATION_JSON: canonical(sign(recognition)), SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
     RECOGNITION_SIGNER_PRIVATE_KEY: signerKey, ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
     ACRCLOUD_ACCESS_SECRET: credentials.accessSecret, ACRCLOUD_CATALOG_TOKEN: "explicit-outside-provider-fixture-token" };
-  const community = await communityRuntime(); cleanups.push(() => community.dispose());
   let providerRequests = 0, uploads = 0, identifies = 0, deletes = 0, lostUpload = false, lostIdentify = false, providerOutage = false, consume = true, pinAdds = 0;
   let canonicalActionHook: { action: string; run(): Promise<unknown> } | undefined;
   const files = new Map<string, { id: number; bucket_id: number; title: string; acr_id: string; state: number; user_defined: unknown }>();
-  let canonicalPorts: CatalogPublicationPorts | undefined, afterRead: (() => Promise<unknown>) | undefined;
+  const pinnedObjects = new Map<string, Uint8Array>();
+  let buildCanonicalPorts: (() => Promise<CatalogPublicationPorts>) | undefined, afterRead: (() => Promise<unknown>) | undefined;
   const outsideResponse = async (request: { url: string; method: string; headers: Iterable<[string, string]>; arrayBuffer(): Promise<ArrayBuffer> }) => {
     const url = new URL(request.url);
     if (url.origin === new URL(chain.deployment.rpcUrl).origin) {
@@ -173,7 +446,27 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       if (canonicalActionHook && canonicalActionHook.action === wire.payload?.action) { const hook = canonicalActionHook; canonicalActionHook = undefined; await hook.run(); }
       return response;
     }
-    if (url.pathname === "/api/v0/add") { pinAdds++; return new Response(null, { status: 503 }); }
+    if (url.pathname === "/api/v0/add") {
+      pinAdds++;
+      if (!options.confirmPins) return new Response(null, { status: 503 });
+      const form = await new Request(request.url, { method: "POST", headers: Object.fromEntries(request.headers), body: await request.arrayBuffer() }).formData();
+      const file = form.get("file");
+      assert(file && typeof file !== "string", "pin_upload_file_missing");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const intent = await preparePin(bytes, file.type === "application/json" ? "application/json" : "audio/mpeg");
+      const cid = intent.uri.slice(7);
+      pinnedObjects.set(cid, bytes);
+      return Response.json({ Name: "content", Hash: cid, Size: String(bytes.byteLength) });
+    }
+    if (options.confirmPins && url.pathname === "/api/v0/pin/ls") {
+      const arg = url.searchParams.get("arg");
+      if (arg && pinnedObjects.has(arg)) return Response.json({ Keys: { [arg]: { Type: "recursive" } } });
+      return Response.json({ Keys: {} });
+    }
+    if (options.confirmPins && url.pathname.startsWith("/ipfs/")) {
+      const cid = url.pathname.slice("/ipfs/".length), bytes = pinnedObjects.get(cid);
+      if (bytes) return new Response(new Uint8Array(bytes), { status: 200 });
+    }
     // Only outside ACRCloud transport is simulated. All provider adapters,
     // signatures, canonical HTTP and durable journals are the actual owners.
     providerRequests++;
@@ -215,10 +508,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     retention: "Owned actual managed/recognition D1 files retained in private inherited TMPDIR; no keys or credentials copied" }), { mode: 0o600 });
   const optionsForRuntime = () => ({ d1Persist: join(runtimeState, "d1"), workers: [{ name: "managed", ...managedOptions() }, { name: "recognition", ...recognitionOptions() }] });
   const runtime = new Miniflare(optionsForRuntime());
+  const runRuntimeProxy = createProxyQueue();
   async function updateRuntime() {
-    await runtime.setOptions(optionsForRuntime());
-    // Miniflare poisons old stubs on restart; reopen the same durable DBs.
-    db = await runtime.getD1Database("DB", "managed"); recognitionDb = await runtime.getD1Database("DB", "recognition");
+    await runRuntimeProxy(async () => {
+      await runtime.setOptions(optionsForRuntime());
+      // Miniflare poisons old stubs on restart; reopen the same durable DBs.
+      rawDb = await runtime.getD1Database("DB", "managed");
+      rawRecognitionDb = await runtime.getD1Database("DB", "recognition");
+    });
   }
   cleanups.push(() => runtime.dispose());
   const recognitionFetch = async (url: string, init: RequestInit) =>
@@ -228,7 +525,9 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     lease: Awaited<ReturnType<typeof acquireOperation>> | undefined,
     installed: SignedRecord<InstalledWeb2ManagedServiceInputs> | undefined, lost: string | undefined,
     redirect = false, attachCalls = 0, crossed = 0, root: string | undefined;
-  let db = await runtime.getD1Database("DB", "managed"), recognitionDb = await runtime.getD1Database("DB", "recognition");
+  let rawDb = await runtime.getD1Database("DB", "managed"), rawRecognitionDb = await runtime.getD1Database("DB", "recognition");
+  const db = serializeD1Database(() => rawDb, runRuntimeProxy),
+    recognitionDb = serializeD1Database(() => rawRecognitionDb, runRuntimeProxy);
   const rows = async () => (await db.prepare("SELECT * FROM managed_publishing_admissions ORDER BY original_id").all()).results;
   const budgets = async () => (await db.prepare("SELECT * FROM spending_budgets ORDER BY scope,period,asset").all()).results;
   function recognitionRecoveryWakes() {
@@ -247,21 +546,20 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   }
   let http: Awaited<ReturnType<typeof canonicalHttpFixture>> | undefined;
   try {
-    for (const name of ["0001_managed.sql", "0002_release_operations.sql", "0003_owner_curated.sql", "0004_owner_budget_windows.sql"])
-      await schema(db, "apps/managed-moderation/migrations/" + name);
-    await schema(db, "packages/release/schema/managed-publishing-admission.sql");
-    await schema(recognitionDb, "packages/recognition/schema.sql");
+    const pkgDirs = await packageMigrationDirectories({
+      publishing,
+      recognition: sign(recognition),
+      trust,
+    });
+    await runAlchemyD1Migrations(db, pkgDirs.migrationsDir);
+    await runAlchemyD1Migrations(recognitionDb, pkgDirs.recognitionMigrationsDir);
     if (!options.deferredOriginal) await provisionManagedPublishingInputs(db, publishing, trust);
     await provisionSharedRecognitionInputs(recognitionDb, sign(recognition), trust);
-    for (const name of ["0011_manual_rewards.sql", "0012_owner_budget_windows.sql"])
-      await schema(community.db, "apps/community-wizard/infra/migrations/" + name);
-    await community.db.batch(catalogPhaseTransitionStatements(community.db, await readFile("packages/community/catalog-phase-rebuild.sql", "utf8")));
-    await schema(community.db, "packages/community/catalog-obligation.sql");
     http = await canonicalHttpFixture(new Map([
       [registration.serviceOrigin, async (request: Request) => nodeResponse(await runtime.dispatchFetch(request.url, await workerRequestInit(request)))],
       [registration.scope.origin, async (request: Request) => {
-        assert(canonicalPorts);
-        try { return await communityCanonicalFetch(request, canonicalPorts); }
+        assert(buildCanonicalPorts);
+        try { return await communityCanonicalFetch(request, await buildCanonicalPorts()); }
         catch { return Response.json({ error: "canonical_source_unavailable" }, { status: 403 }); }
       }],
       [profile.origin, async (request: Request) => recognitionFetch(request.url, {
@@ -293,7 +591,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       registrationGas: "3000000", topupGas: "50000", maxFeePerGas: "2000000000", maxPriorityFeePerGas: "1000000", extraFeeCeiling: "0", extraFeeField: "none",
       globalCeiling: "1000000000000000000", communityCeiling: "500000000000000000", recipientCeiling: "200000000000000000",
       controllerInitialWei: "10000000000000000", publisherInitialWei: "10000000000000000" };
-    const current = () => readPinnedManagedCommunity(registration),
+    const current = async () => {
+        const read = await readWeb2Community(chain.client, chain.profile, {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(chain.deployment.freshness.maxSafeBlockAgeSeconds),
+        }, communityIpfsTransport(chain.deployment));
+        assert.equal(read.eligibility.status, "available");
+        return read.config;
+      },
       ownerVerification = { client: chain.client, currentConfiguration: current, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(chain.deployment.freshness.maxSafeBlockAgeSeconds) },
       authorizationBody: OwnerAuthorization = { schema: options.typedOwnerAuthorization ? "pirate.owner-publishing-authorization/2" : "pirate.owner-publishing-authorization/1", communityId: grant.communityId,
@@ -304,27 +609,32 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       authorization = (await validateOwnerAuthorization(signedOwner, chain.current(), ownerVerification)).authorization,
       attachmentBody = { schema: "pirate.web2-publishing-attachment/1" as const, selection, authorization: signedOwner,
         custodyBindingDigest: registration.custody.custodyBindingDigest },
-      attachment = { ...attachmentBody, digest: hashJson(attachmentBody) },
-      ports = ownerSongRuntime({ DB: community.db, MEDIA: community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
-        MANAGED_PROFILE_HASH: managedBindings.SERVICE_PROFILE_HASH, OWNER_GRANT_JSON: canonical(grant), OWNER_AUTHORIZATION_JSON: canonical(signedOwner),
-        ...(options.typedOwnerAuthorization ? { WEB2_PUBLISHING_ATTACHMENT_JSON: canonical(attachment), WEB2_PUBLISHING_ATTACHMENT_SHA256: attachment.digest,
-          WEB2_PUBLISHING_SELECTION_SHA256: selection.selectionDigest, OWNER_GRANT_ADMISSION_REFERENCE: selection.admissionReference } : {}),
+      attachment = { ...attachmentBody, digest: hashJson(attachmentBody) };
+    let activeGrant = grant, activeSignedOwner = signedOwner, activeAuthorization = authorization, activeAttachment = attachment;
+    const ownerPorts = (config: ReturnType<typeof chain.current>) => ownerSongRuntime({ DB: communityDb, MEDIA: communityMedia, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+        MANAGED_PROFILE_HASH: managedBindings.SERVICE_PROFILE_HASH, OWNER_GRANT_JSON: canonical(activeGrant), OWNER_AUTHORIZATION_JSON: canonical(activeSignedOwner),
+        ...(options.typedOwnerAuthorization ? { WEB2_PUBLISHING_ATTACHMENT_JSON: canonical(activeAttachment), WEB2_PUBLISHING_ATTACHMENT_SHA256: activeAttachment.digest,
+          WEB2_PUBLISHING_SELECTION_SHA256: activeAttachment.selection.selectionDigest, OWNER_GRANT_ADMISSION_REFERENCE: activeAttachment.selection.admissionReference } : {}),
         RECOGNITION_PROFILE_JSON: canonical(profile), CATALOG_TRANSPORT: request => http!.transport(request),
         CATALOG_ACCOUNT_FENCE: async (account, wallet, author) => {
-          const row = await community.db.prepare(`SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
+          const row = await communityDb.prepare(`SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
             WHERE a.account_id=? AND a.author_id=? AND b.subject=? AND b.network=6343`).bind(account, author, wallet).first();
           assert(row, "actual account binding changed");
-        } }, chain.current(), current, async () => {
+        } }, config, current, async () => {
           const response = await runtime.dispatchFetch(registration.serviceOrigin + "/health", { headers: {
-            "x-pirate-community": grant.communityId, "x-pirate-owner-grant": grant.sha256 } });
+            "x-pirate-community": activeGrant.communityId, "x-pirate-owner-grant": activeGrant.sha256 } });
           const body = await response.json() as { ownerRelease?: { configured: boolean } };
           return response.ok && body.ownerRelease?.configured === true;
         }, chain.deployment);
-    assert(ports.catalog); canonicalPorts = ports.catalog;
+    buildCanonicalPorts = async () => {
+      const livePorts = ownerPorts(await current());
+      assert(livePorts.catalog);
+      return livePorts.catalog;
+    };
     const client = () => reservationClient({ profile, publisher: web2Publisher, transport: request => http!.transport(request),
-      current: async intent => assert.deepEqual((await readCanonicalIntent(canonicalPorts!, intent.jobId)).intent, intent),
+      current: async intent => assert.deepEqual((await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).intent, intent),
       beforeSend: async intent => {
-        const job = await community.db.prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?")
+        const job = await communityDb.prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?")
           .bind(intent.jobId, Date.now()).first(); assert(job, "actual publication lease lost");
       } });
     let generation = 1;
@@ -344,6 +654,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         managedBindings.SERVICE_PROFILE_HASH = hash;
         await updateRuntime();
       },
+      async setPrivatePracticeTargets(targets?: Record<Hex, Address>) {
+        const currentConfig = JSON.parse(managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON) as ManagedPublishingConfiguration;
+        const { privatePracticeTargets: _dropped, ...base } = currentConfig;
+        const next: ManagedPublishingConfiguration = targets === undefined ? base : { ...base, privatePracticeTargets: targets };
+        managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = canonical(next);
+        recognitionBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON;
+        await updateRuntime();
+      },
       async activeRegistry(state: "disabled" | "removed") {
         managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = canonical({ ...publishing,
           registrations: state === "removed" ? [] : publishing.registrations,
@@ -354,8 +672,57 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         const r = structuredClone(registration); r.scope.enrollmentId = hashText(randomUUID()); r.admissionReference += ":" + randomUUID(); change(r);
         return provisionManagedPublishingInputs(db, { ...publishing, registrations: [sign(r)] }, trust);
       },
-      admissionGate: () => configuredPublishingAdmission({ DB: db, MANAGED_PUBLISHING_CONFIGURATION_JSON: managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON,
-        SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust) }).gate(registration),
+      admissionGate: (target: ManagedPublishingRegistration = registration) => configuredPublishingAdmission({ DB: db, MANAGED_PUBLISHING_CONFIGURATION_JSON: managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON,
+        SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust) }).gate(target),
+      async provisionRotatedWindow(opts: { validFrom?: number; expiresAt?: number; admissionReference?: string; mutate?: (r: ManagedPublishingRegistration) => void; deployWorkers?: boolean; now?: number } = {}) {
+        const currentConfig = JSON.parse(managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON) as ManagedPublishingConfiguration;
+        const r2 = structuredClone(registration);
+        r2.admissionReference = opts.admissionReference ?? `${registration.admissionReference}:rot-${randomUUID()}`;
+        const validFrom = opts.validFrom ?? registration.grant.expiresAt;
+        const expiresAt = opts.expiresAt ?? (validFrom + 1800);
+        r2.grant = validateOwnerGrant({ ...r2.grant, validFrom, expiresAt, sha256: ownerGrantDigest({ ...r2.grant, validFrom, expiresAt }) });
+        opts.mutate?.(r2);
+        const signed2 = sign(r2);
+        const nextPublishing: ManagedPublishingConfiguration = { ...currentConfig, registrations: [signed2] };
+        await provisionManagedPublishingInputs(db, nextPublishing, trust, opts.now);
+        const sel2 = selectionFor(r2);
+        if (opts.deployWorkers !== false) {
+          managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = canonical(nextPublishing);
+          recognitionBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON;
+          recognitionBindings.RECOGNITION_CONFIGURATION_JSON = canonical(sign({ ...recognition, communities: [signed2] }));
+          await updateRuntime();
+        }
+        const req2 = async (action: string, body: unknown, headers: Record<string, string> = {}) => {
+          const response = await transport(new Request(r2.serviceOrigin + "/v1/managed-publishing/" + action, {
+            method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + credential,
+              "x-pirate-installation": installationId, "x-pirate-admission": r2.admissionReference, ...headers }, body: canonical(body),
+          }));
+          return new AdmissionResponse(response.body, { status: response.status, statusText: response.statusText, headers: response.headers });
+        };
+        return {
+          registration: r2, signed: signed2, selection: sel2,
+          prepare: (scope: Record<string, unknown> = {}, headers?: Record<string, string>) => req2("prepare", { scope: { ...r2.scope, ...scope } }, headers),
+          attach: () => req2("attach", { selectionDigest: sel2.selectionDigest }),
+          reconcile: () => req2("reconcile", { selectionDigest: sel2.selectionDigest }),
+          health: () => runtime.dispatchFetch(r2.serviceOrigin + "/health", { headers: {
+            "x-pirate-community": r2.scope.communityId, "x-pirate-owner-grant": r2.grant.sha256 } }),
+          async activateHostWindow() {
+            const nextAuthBody: OwnerAuthorization = { schema: options.typedOwnerAuthorization ? "pirate.owner-publishing-authorization/2" : "pirate.owner-publishing-authorization/1",
+              communityId: r2.grant.communityId, ownerWallet: r2.grant.ownerWallet, policy: r2.grant.policy,
+              validFrom: r2.grant.validFrom, expiresAt: r2.grant.expiresAt };
+            const nextSignedOwner = { authorization: nextAuthBody, signature: options.typedOwnerAuthorization
+              ? await web2Controller.signTypedData(ownerAuthorizationTypedData(nextAuthBody, chain.current()))
+              : await web2Controller.signMessage({ message: { raw: hashJson(nextAuthBody) } }) };
+            const nextAuthorization = (await validateOwnerAuthorization(nextSignedOwner, await current(), ownerVerification)).authorization;
+            const nextAttachmentBody = { schema: "pirate.web2-publishing-attachment/1" as const, selection: sel2, authorization: nextSignedOwner,
+              custodyBindingDigest: r2.custody.custodyBindingDigest };
+            activeGrant = r2.grant;
+            activeSignedOwner = nextSignedOwner;
+            activeAuthorization = nextAuthorization;
+            activeAttachment = { ...nextAttachmentBody, digest: hashJson(nextAttachmentBody) };
+          },
+        };
+      },
       async reserveWithGateCondition(original: { operationId: string; requestHash: Hex; asset: "pin_adds"; requested: string }, condition: ReservationCondition) {
         const owner = ownerWindowCondition(grant);
         // Tests the adapter predicate against actual existing D1 transaction
@@ -365,15 +732,23 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       },
       async reservationCount(id: string) { return (await db.prepare("SELECT count(*) AS n FROM spending_reservations WHERE reservation_id=?").bind(id).first<{ n: number }>())!.n; },
       async pinAudioOriginal(intent: AcceptedIntent) {
-        const context = (await readCanonicalIntent(canonicalPorts!, intent.jobId)).input.context,
+        const context = (await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).input.context,
           issuedAt = Math.floor(Date.now() / 1000), signed = await signServiceRequest(web2Publisher, { action: "release_pin", communityId: chain.profile.communityId,
-            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: 1,
+            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: chain.current().configurationRevision,
             nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120 }, { context, role: "audio" });
         return http!.transport(new Request(registration.serviceOrigin + "/v1/owner-releases/pin", { method: "POST",
           headers: { "content-type": "application/json" }, body: canonical(signed) }));
       },
+      async pinAudioStatus(intent: AcceptedIntent) {
+        const context = (await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).input.context,
+          issuedAt = Math.floor(Date.now() / 1000), signed = await signServiceRequest(web2Publisher, { action: "release_pin_status", communityId: chain.profile.communityId,
+            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: chain.current().configurationRevision,
+            nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120 }, { context, role: "audio" });
+        return http!.transport(new Request(registration.serviceOrigin + "/v1/owner-releases/pin/status", { method: "POST",
+          headers: { "content-type": "application/json" }, body: canonical(signed) }));
+      },
       async waitForDatabaseExpiry() {
-        const deadline = Date.now() + 60000;
+        const deadline = Date.now() + 180_000;
         for (;;) {
           const row = await db.prepare("SELECT unixepoch() AS now").first<{ now: number }>();
           assert(row); if (row.now >= grant.expiresAt) return;
@@ -497,28 +872,38 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         for (let attempt = 0; attempt < 200 && identifies === 0; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
         assert(identifies > 0, "actual provider transport was never reached");
       },
-      async acceptCanonicalIntent() {
-        const session: AccountSession = { account_id: randomUUID(), author_id: hashText("retained integration author"), binding_id: randomUUID(),
-          wallet: address(web2Owner.address.toLowerCase()), session_hash: hashText("retained integration session"), csrf_token: "fixture-csrf", expires_at: Date.now() + 600000 };
-        await community.db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(session.account_id, session.author_id, Date.now()).run();
-        await community.db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
-        const submissionProfile = { execution: publicationExecutionProfile(ports), chainId: 6343, communityId: managedDigest(grant.communityId),
-          postsContract: address(grant.destination.postsContract), configurationRevision: 1, publisher: address(grant.destination.publisher),
-          moderationSigner: chain.current().policies.moderationSigner, recognition: profile, communityOrigin: grant.communityOrigin },
+      async acceptCanonicalIntent(variant = 0) {
+        const authorId = hashText("retained integration author"), wallet = address(web2Owner.address.toLowerCase());
+        const existingAccount = await communityDb.prepare("SELECT account_id FROM community_accounts WHERE author_id=?").bind(authorId).first<{ account_id: string }>();
+        const existingBinding = existingAccount
+          ? await communityDb.prepare("SELECT binding_id FROM credential_bindings WHERE account_id=? AND subject=? AND network=6343").bind(existingAccount.account_id, wallet).first<{ binding_id: string }>()
+          : null;
+        const session: AccountSession = { account_id: existingAccount?.account_id ?? randomUUID(), author_id: authorId, binding_id: existingBinding?.binding_id ?? randomUUID(),
+          wallet, session_hash: hashText("retained integration session"), csrf_token: "fixture-csrf", expires_at: Date.now() + 600000 };
+        if (!existingAccount) await communityDb.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(session.account_id, session.author_id, Date.now()).run();
+        if (!existingBinding) await communityDb.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
+        const livePorts = ownerPorts(await current());
+        assert(livePorts.catalog);
+        const submissionProfile = { execution: publicationExecutionProfile(livePorts), chainId: 6343, communityId: managedDigest(activeGrant.communityId),
+          postsContract: address(activeGrant.destination.postsContract), configurationRevision: chain.current().configurationRevision, publisher: address(activeGrant.destination.publisher),
+          moderationSigner: chain.current().policies.moderationSigner, recognition: profile, communityOrigin: activeGrant.communityOrigin },
           audio = new Uint8Array(1600 * 417);
-        for (let frame = 0; frame < 1600; frame++) audio.set([0xff, 0xfb, 0x90, 0], frame * 417);
-        const reserved = await reserveOwnerSubmission(community.db, session, submissionProfile, authorization, { title: "Managed service original",
-          language: "en", lyrics: "Sail away", original: true, acceptedPolicy: grant.policy.version, rating: "general",
-          audioSha256: sha256(audio), audioBytes: audio.length, terms: { revision: 1, allowsDerivatives: false } }, randomUUID()),
-          upload = () => new Request(grant.communityOrigin + "/upload", { method: "PUT", headers: { "content-type": "audio/mpeg" }, body: audio });
-        await uploadAudio(community.db, community.media, session.account_id, reserved.submission_id, upload());
-        for (const slot of stemSlots) {
-          await reserveStem(community.db, session.account_id, reserved.submission_id, slot, { sha256: sha256(audio), byteLength: audio.length });
-          await uploadStem(community.db, community.media, session.account_id, reserved.submission_id, slot, upload());
+        for (let frame = 0; frame < 1600; frame++) {
+          audio.set([0xff, 0xfb, 0x90, 0], frame * 417);
+          if (variant > 0) audio[frame * 417 + 4] = variant & 0xff;
         }
-        const sealed = await sealSubmission(community.db, community.media, session, submissionProfile, reserved.submission_id, Date.now(), authorization);
-        await leaseJob(community.db, sealed.jobId, Date.now());
-        return (await readCanonicalIntent(canonicalPorts!, sealed.jobId)).intent;
+        const reserved = await reserveOwnerSubmission(communityDb, session, submissionProfile, activeAuthorization, { title: variant > 0 ? `Managed service original ${variant}` : "Managed service original",
+          language: "en", lyrics: variant > 0 ? `Sail away ${variant}` : "Sail away", original: true, acceptedPolicy: activeGrant.policy.version, rating: "general",
+          audioSha256: sha256(audio), audioBytes: audio.length, terms: { revision: 1, allowsDerivatives: false } }, randomUUID()),
+          upload = () => new Request(activeGrant.communityOrigin + "/upload", { method: "PUT", headers: { "content-type": "audio/mpeg" }, body: audio });
+        await uploadAudio(communityDb, communityMedia, session.account_id, reserved.submission_id, upload());
+        for (const slot of stemSlots) {
+          await reserveStem(communityDb, session.account_id, reserved.submission_id, slot, { sha256: sha256(audio), byteLength: audio.length });
+          await uploadStem(communityDb, communityMedia, session.account_id, reserved.submission_id, slot, upload());
+        }
+        const sealed = await sealSubmission(communityDb, communityMedia, session, submissionProfile, reserved.submission_id, Date.now(), activeAuthorization);
+        await leaseJob(communityDb, sealed.jobId, Date.now());
+        return (await readCanonicalIntent(livePorts.catalog, sealed.jobId)).intent;
       },
       reservationOriginal: (intent: AcceptedIntent) => recognitionDb.prepare("SELECT reservation_id,intent_json FROM shared_recognition_reservations WHERE reservation_id=?")
         .bind(reservationId(intent)).first<{ reservation_id: string; intent_json: string }>(),

@@ -13,6 +13,7 @@ import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/communit
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody, web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PrivatePracticeRevisionBinding } from "./web2-private-practice-release.ts";
+import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
@@ -307,7 +308,7 @@ export async function createProductionWeb2BootstrapInputs(
         throw error;
       }
     };
-    const resolvePrivatePracticeRevision = async () => {
+    const resolvePrivatePracticeRevision = async (draftForPending?: LinuxWeb2Draft) => {
       if (bindingPolicy.privatePractice) {
         return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
       }
@@ -316,28 +317,45 @@ export async function createProductionWeb2BootstrapInputs(
       try {
         raw = await readPrivateText(privatePracticeActivationFile);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-        throw error;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") raw = "";
+        else throw error;
       }
-      if (!raw.length) return undefined;
+      if (!raw.length) {
+        const candidateDraft = draftForPending ?? (await readOriginalPlan())?.draft;
+        if (!candidateDraft) return undefined;
+        const pending = await readConfirmedPendingPrivatePracticeActivation({
+          wizardDirectory: cfg.wizardDirectory,
+          privatePracticeActivationFile,
+          privatePracticeTemplate: bindingPolicy.privatePracticeTemplate,
+          draft: linuxWeb2DraftFrom(candidateDraft),
+          chain,
+        });
+        return pending?.revisionBinding;
+      }
       const plan = await readOriginalPlan();
-      assert(plan, "web2_private_practice_activation_plan_missing");
-      const verified = web2PrivatePracticeActivationBody(
-        verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, cfg.trust),
-        plan,
-        bindingPolicy.privatePracticeTemplate,
-      );
+      insist(plan, "web2_private_practice_activation_plan_missing", 409);
+      let verified: ReturnType<typeof web2PrivatePracticeActivationBody>;
+      try {
+        verified = web2PrivatePracticeActivationBody(
+          verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, cfg.trust),
+          plan,
+          bindingPolicy.privatePracticeTemplate,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError) throw error;
+        throw new CommunityError("web2_private_practice_activation_changed", 409);
+      }
       return web2PrivatePracticeRevisionBinding(verified.privatePractice);
     };
+    const draftIdentity = (draft: LinuxWeb2Draft) => ({
+      ...draft, enrollment: { ...draft.enrollment, operations: [] },
+    });
+    const consumedRegistrationHash = (draft: LinuxWeb2Draft) => draft.enrollment.operations.find(op =>
+      op.kind === "registration" && op.state === "consumed" && op.receipt !== null)?.transactionHash;
     function assertSameRegistration(retained: LinuxWeb2Draft, current: LinuxWeb2Draft) {
-      const identity = (draft: LinuxWeb2Draft) => ({
-        ...draft, enrollment: { ...draft.enrollment, operations: [] },
-      });
-      const original = (draft: LinuxWeb2Draft) => draft.enrollment.operations.find(op =>
-        op.kind === "registration" && op.state === "consumed" && op.receipt !== null)?.transactionHash;
-      assert.equal(canonical(identity(retained)), canonical(identity(current)), "web2_post_receipt_draft_changed");
-      const transactionHash = original(retained);
-      assert(transactionHash && transactionHash === original(current), "web2_post_receipt_draft_changed");
+      insist(canonical(draftIdentity(retained)) === canonical(draftIdentity(current)), "web2_post_receipt_draft_changed", 409);
+      const transactionHash = consumedRegistrationHash(retained);
+      insist(transactionHash && transactionHash === consumedRegistrationHash(current), "web2_post_receipt_draft_changed", 409);
     }
     interface AttachmentCallScope {
       draftCanonical?: string;
@@ -348,7 +366,7 @@ export async function createProductionWeb2BootstrapInputs(
       }>;
     }
     const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
-    async function consumedOriginalUncached(value?: LinuxWeb2Draft) {
+    async function consumedOriginalUncached(value?: LinuxWeb2Draft, options?: { expectTemplateRevision?: boolean }) {
       const plan = await readOriginalPlan();
       let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
       try {
@@ -374,7 +392,7 @@ export async function createProductionWeb2BootstrapInputs(
             canonicalDigest(plan) === summary.planDigest &&
             summary.installationId === cfg.installationId &&
             plan.generation === summary.binding.generation;
-        assert(plan.schema === "pirate.linux-web2-install-plan/1" && matchesSelection &&
+        insist(plan.schema === "pirate.linux-web2-install-plan/1" && matchesSelection &&
           plan.planId === "web2-" + wizard.enrollment.enrollmentId.slice(2) &&
           plan.installationId === cfg.installationId &&
           plan.durableScope === bindingPolicy.graph.durableScope &&
@@ -385,13 +403,17 @@ export async function createProductionWeb2BootstrapInputs(
           plan.registrationAuthority.registrar === chain.registrar &&
           plan.registrationAuthority.registrarRevision === String(chain.registrarRevision) &&
           plan.registrationAuthority.maxSafeBlockAgeSeconds === String(chain.maxSafeBlockAgeSeconds),
-          "web2_original_installation_changed");
+          "web2_original_installation_changed", 409);
       }
       let draft: LinuxWeb2Draft;
       if (plan) {
         insist(wizard.installDraft, "web2_publishing_registration_required", 409);
-        assert.equal(canonical(wizard.installDraft), canonical(linuxWeb2DraftFrom(plan.draft)), "web2_post_receipt_draft_changed");
-        draft = linuxWeb2DraftFrom({ ...wizard.installDraft, enrollment: wizard.enrollment });
+        const planDraft = linuxWeb2DraftFrom(plan.draft);
+        const installDraft = linuxWeb2DraftFrom(wizard.installDraft);
+        insist(canonical(installDraft) === canonical(planDraft), "web2_post_receipt_draft_changed", 409);
+        draft = linuxWeb2DraftFrom({ ...installDraft, enrollment: wizard.enrollment });
+        if (consumedRegistrationHash(planDraft)) assertSameRegistration(planDraft, draft);
+        else insist(canonical(draftIdentity(planDraft)) === canonical(draftIdentity(draft)), "web2_post_receipt_draft_changed", 409);
         if (value) assertSameRegistration(linuxWeb2DraftFrom(value), draft);
       } else {
         // An already-registered Wizard can attach before installation creates
@@ -403,28 +425,31 @@ export async function createProductionWeb2BootstrapInputs(
         if (wizard.installDraft) assertSameRegistration(linuxWeb2DraftFrom(wizard.installDraft), draft);
       }
       if (policyCustody) {
-        assert(draft.origin === bindingPolicy.origin && draft.configuration.publisher === custodyBinding.publisher,
-          "web2_original_installation_changed");
+        insist(draft.origin === bindingPolicy.origin && draft.configuration.publisher === custodyBinding.publisher,
+          "web2_original_installation_changed", 409);
       }
       insist(draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed"),
         "web2_publishing_registration_required", 409);
-      const activePpRev = await resolvePrivatePracticeRevision();
+      const activePpRev = (await resolvePrivatePracticeRevision(draft)) ??
+        (options?.expectTemplateRevision && bindingPolicy.privatePracticeTemplate
+          ? web2PrivatePracticeRevisionBinding(bindingPolicy.privatePracticeTemplate)
+          : undefined);
       const authority = await authenticateWeb2InstallEnrollment(
         activePpRev ? { ...chain, privatePracticeRevision: activePpRev } : chain,
         draft,
       );
-      assert(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required");
+      insist(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required", 409);
       return { plan, draft, transactionHash: authority.transactionHash };
     }
-    async function consumedOriginal(value?: LinuxWeb2Draft) {
+    async function consumedOriginal(value?: LinuxWeb2Draft, options?: { expectTemplateRevision?: boolean }) {
       const scope = attachmentCallScope.getStore();
-      if (!scope) return consumedOriginalUncached(value);
+      if (!scope || options?.expectTemplateRevision) return consumedOriginalUncached(value, options);
       if (scope.consumed) {
         const result = await scope.consumed;
         if (value) assertSameRegistration(linuxWeb2DraftFrom(value), result.draft);
         return result;
       }
-      const pending = consumedOriginalUncached(value);
+      const pending = consumedOriginalUncached(value, options);
       scope.consumed = pending;
       try {
         const result = await pending;
@@ -508,9 +533,8 @@ export async function createProductionWeb2BootstrapInputs(
         "web2_private_practice_template_unavailable",
         409,
       );
-      const plan = await readOriginalPlan();
+      const { plan } = await consumedOriginal(draft, { expectTemplateRevision: true });
       insist(plan, "web2_publishing_registration_required", 409);
-      assertSameRegistration(linuxWeb2DraftFrom(plan.draft), draft);
       const body = web2PrivatePracticeActivationBodyFor({
         plan,
         configurationRevision: activationInput.configurationRevision,
@@ -531,14 +555,20 @@ export async function createProductionWeb2BootstrapInputs(
       }
       const current = await readCurrent();
       if (current.length > 0) {
-        const retained = web2PrivatePracticeActivationBody(
-          verifyRecord(
-            JSON.parse(current) as SignedRecord<unknown>,
-            cfg.trust,
-          ),
-          plan,
-          bindingPolicy.privatePracticeTemplate,
-        );
+        let retained: ReturnType<typeof web2PrivatePracticeActivationBody>;
+        try {
+          retained = web2PrivatePracticeActivationBody(
+            verifyRecord(
+              JSON.parse(current) as SignedRecord<unknown>,
+              cfg.trust,
+            ),
+            plan,
+            bindingPolicy.privatePracticeTemplate,
+          );
+        } catch (error) {
+          if (error instanceof CommunityError) throw error;
+          throw new CommunityError("web2_private_practice_activation_changed", 409);
+        }
         insist(
           canonical(retained) === canonical(body),
           "web2_private_practice_activation_changed",

@@ -789,8 +789,7 @@ export function Web2Wizard() {
           { every: OBSERVE_MS, budget: INSTALL_STARTUP_BUDGET_MS, unsettled: "Your community is not running on this server." },
         ],
       };
-    // Install only before any registration attempt.
-    if (!installRunning() && !registration && !v.registrationRetryRequired) {
+    const installStage = (): Stage => {
       if (!v.installPlan)
         return { page: "wait", kind: "preparing", auto: ["install-prepare", () => send("installation-prepare")] };
       const install = async () => {
@@ -836,7 +835,9 @@ export function Web2Wizard() {
       }
       if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
       return { page: "approve", kind: "install", approve: install };
-    }
+    };
+    // Install before any registration attempt.
+    if (!installRunning() && !registration && !v.registrationRetryRequired) return installStage();
     // Chain operations, by state. A dispatched one settles by observation
     // (read-only reconcile on a timer). An unsent one (planned or signed) or
     // a missing one needs its mutation, which the service resumes per
@@ -919,6 +920,7 @@ export function Web2Wizard() {
       return { page: "wait", kind: "activating", auto: [action, () => send(action)] };
     }
     if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
+    if (!installRunning()) return installStage();
     const activation = v.activation;
     if (activation && !activation.live) {
       if (!activation.prepared || !activation.batch || !activation.requestDigest) {
