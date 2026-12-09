@@ -76,6 +76,10 @@ import {
 } from "../deploy/linux/web2-runtime-binding.ts";
 import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
 import {
+  managedWeb2ServicesPackage,
+  writeManagedWeb2ServicesPackage,
+} from "../harness/managed-package.ts";
+import {
   CANONICAL_CREATE2_FACTORY,
   CANONICAL_CREATE2_FACTORY_RUNTIME,
   deployCommunityActivation,
@@ -141,6 +145,16 @@ import {
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { preparePrivateDanceState } from "../services/dance-private-practice-state.ts";
 import managedPublishingWorker from "../services/managed-publishing-worker.ts";
+import type { SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
+import {
+  applyLaunch1BaseMigrationsThroughAlchemy,
+  LAUNCH1_ADMISSION_0005_SHA256,
+  LAUNCH1_ADMISSION_MIGRATION_NAME,
+  LAUNCH1_RECOGNITION_MIGRATION_NAME,
+  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+  runAlchemyD1Migrations,
+} from "./fixtures/alchemy-d1-migrations.ts";
+import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
@@ -624,12 +638,23 @@ async function deployChainAndCommunity(
   const learningResults = activation.learningRecords.address.toLowerCase() as Address;
   const danceVerdicts = activation.danceVerdicts.address.toLowerCase() as Address;
 
+  const recognitionNamespace = hashText("branch-b-recognition-namespace");
+  const recognitionBinding = {
+    schema: "pirate.managed-recognition-binding/1" as const,
+    namespace: recognitionNamespace,
+    catalogOrigin: "https://api-v2.acrcloud.com",
+    bucketId: "123",
+    projectId: "branch-b-fixture-project",
+    identifyHost: "identify-eu-west-1.acrcloud.com",
+    accessKeySha256: hashJson({ accessKey: "branch-b-fixture-key" }),
+    associationEvidenceSha256: hashText("branch-b-provider-association"),
+  };
   const recognitionBody = {
     schema: "pirate.recognition-profile/1" as const,
-    namespace: hashText("branch-b-recognition-namespace"),
+    namespace: recognitionNamespace,
     origin: "https://recognition.web2.example",
     signer: recognitionSignerAccount.address.toLowerCase() as Address,
-    providerBindingSha256: hashText("branch-b-provider-binding"),
+    providerBindingSha256: hashJson(recognitionBinding),
   };
   const configRev1 = {
     schema: "pirate.community-config/4" as const,
@@ -905,6 +930,7 @@ async function deployChainAndCommunity(
     danceVerdicts,
     activation,
     configRev1,
+    recognitionBinding,
     rev1Pin,
     directoryProfile,
     regPlan,
@@ -3026,20 +3052,6 @@ test(
     });
     t.after(() => mf.dispose());
     const managedDb = await mf.getD1Database("DB");
-    for (const name of (
-      await readdir("apps/managed-moderation/migrations")
-    ).sort()) {
-      if (name.endsWith(".sql")) {
-        await applySqlFile(
-          managedDb,
-          join("apps/managed-moderation/migrations", name),
-        );
-      }
-    }
-    await applySqlFile(
-      managedDb,
-      "packages/release/schema/managed-publishing-admission.sql",
-    );
 
     const managedServiceProfileHash = hashText("branch-b-managed-profile");
     const journalEpoch = hashText("branch-b-journal-epoch");
@@ -3098,8 +3110,9 @@ test(
       };
       return validateOwnerGrant({ ...base, sha256: hashJson(base) });
     };
+    const managedPkgDeps = await ownedManagedPackageDependencies();
     const grant1NowSec = Math.floor(Date.now() / 1000);
-    const grant1ExpiresAt = grant1NowSec + 5;
+    const grant1ExpiresAt = grant1NowSec + 15;
     const grant1 = makeGrant(grant1NowSec - 600, grant1ExpiresAt);
     const reg1Body: ManagedPublishingRegistration = {
       schema: "pirate.managed-publishing-registration/1",
@@ -3161,12 +3174,61 @@ test(
       return managedPublishingWorker.fetch(request as never, managedEnv() as never);
     };
 
+    const buildBranchBManagedPackage = async (label: string) => {
+      const recognitionCfg: SharedRecognitionConfiguration = {
+        schema: "pirate.shared-recognition-service/1",
+        profile: ctx.configRev1.policies.recognition,
+        binding: ctx.recognitionBinding,
+        journal: {
+          epoch: journalEpoch,
+          restoreAnchorSha256: journalRestoreAnchor,
+        },
+        quotas: { service: 16, community: 8 },
+        communities: activeRegistrations,
+      };
+      const built = await managedWeb2ServicesPackage(
+        {
+          prefix: "pirate-branch-b-managed",
+          planId: hashText(`branch-b-managed-package:${label}`),
+          publishing: currentManagedConfig(),
+          recognition: signRecord(
+            recognitionCfg,
+            managedIssuer.trust,
+            managedIssuer.pkcs8,
+          ),
+          trust: managedIssuer.trust,
+          admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+          admissionWindowRotationMigrationName:
+            LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+          recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+        },
+        managedPkgDeps,
+      );
+      const cwd = await writeManagedWeb2ServicesPackage(
+        join(work, `managed-pkg-${label}`),
+        built,
+      );
+      return join(cwd, "migrations");
+    };
+
+    // Seed Window 1 managed D1 with exact launch1 0001..0005 history taken from
+    // the package output and applied through Alchemy's real migration engine.
+    const window1PkgMigrationsDir = await buildBranchBManagedPackage("window1");
+    const seededLaunch1 = await applyLaunch1BaseMigrationsThroughAlchemy(
+      managedDb,
+      window1PkgMigrationsDir,
+    );
+    assert.equal(
+      seededLaunch1.hashes[LAUNCH1_ADMISSION_MIGRATION_NAME],
+      LAUNCH1_ADMISSION_0005_SHA256,
+    );
+
     // Provision Window 1 while live and attach it via the REAL managed Worker /v1/managed-publishing/prepare + attach!
     await provisionManagedPublishingInputs(
       managedDb,
       currentManagedConfig(),
       managedIssuer.trust,
-      nowSec,
+      Math.floor(Date.now() / 1000),
     );
     const authReg1 = authenticatedManagedRegistration(
       signedReg1,
@@ -3583,11 +3645,8 @@ test(
     const postExpiryNowSec = Math.floor(Date.now() / 1000);
     assert(postExpiryNowSec >= grant1.expiresAt);
 
-    // --- Branch B Step 1: Migrate real managed D1 in-place, rotate to Window 2, pin rev-2 target ---
-    await applySqlFile(
-      managedDb,
-      "packages/release/schema/managed-publishing-admission-window-rotation.sql",
-    );
+    // --- Branch B Step 1: Migrate real managed D1 in-place via Alchemy using the
+    //     Window-2 managed package's own migrations directory, rotate to Window 2, pin rev-2 target ---
     const grant2 = makeGrant(grant1.expiresAt, postExpiryNowSec + 3600); // Strictly non-overlapping: grant1.expiresAt <= grant2.validFrom!
     const reg2Body: ManagedPublishingRegistration = {
       ...reg1Body,
@@ -3603,6 +3662,23 @@ test(
     managedPrivatePracticeTargets = {
       [ctx.communityId]: ctx.learningResults,
     };
+    const window2PkgMigrationsDir = await buildBranchBManagedPackage("window2");
+    const upgradedManagedDb = await runAlchemyD1Migrations(
+      managedDb,
+      window2PkgMigrationsDir,
+    );
+    assert.equal(
+      upgradedManagedDb.hashes[LAUNCH1_ADMISSION_MIGRATION_NAME],
+      LAUNCH1_ADMISSION_0005_SHA256,
+    );
+    const fkAfterUpgrade = await managedDb
+      .prepare("PRAGMA foreign_keys")
+      .first<{ foreign_keys: number }>();
+    assert.equal(fkAfterUpgrade?.foreign_keys, 1);
+    assert.deepEqual(
+      (await managedDb.prepare("PRAGMA foreign_key_check").all()).results,
+      [],
+    );
     await provisionManagedPublishingInputs(
       managedDb,
       currentManagedConfig(),

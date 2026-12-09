@@ -1,11 +1,26 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { Miniflare } from "miniflare";
+import {
+  managedWeb2ServicesPackage,
+  writeManagedWeb2ServicesPackage,
+} from "../harness/managed-package.ts";
+import {
+  applyLaunch1BaseMigrationsThroughAlchemy,
+  applySqliteFileWithAlchemySplitter,
+  LAUNCH1_ADMISSION_0005_SHA256,
+  LAUNCH1_ADMISSION_MIGRATION_NAME,
+  LAUNCH1_RECOGNITION_MIGRATION_NAME,
+  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+  runAlchemyD1Migrations,
+  snapshotSqliteSchema,
+} from "./fixtures/alchemy-d1-migrations.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
-import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
 import {
   ownerGrantDigest,
   reserveOwnerBudget,
@@ -19,62 +34,54 @@ import {
 } from "../packages/release/managed-publishing-admission.ts";
 import { configuredPublishingAdmission } from "../services/managed-publishing-admission.ts";
 
-const wizardRequire = createRequire(
-  new URL("../apps/community-wizard/package.json", import.meta.url),
-);
-
-async function splitSql(sql: string): Promise<string[]> {
-  const owned = createRequire(
-    wizardRequire.resolve("@alchemy.run/cloudflare/D1/Database"),
-  );
-  const parser = await import(
-    pathToFileURL(owned.resolve("@alchemy.run/sql/SqlFile")).href
-  );
-  return parser.splitSqliteStatements(sql);
-}
-
-const LEGACY_LAUNCH1_ADMISSION_SCHEMA = `
-CREATE TABLE managed_publishing_installation (
- origin TEXT PRIMARY KEY, epoch TEXT NOT NULL, restore_anchor_sha256 TEXT NOT NULL
-);
-CREATE TABLE managed_publishing_registrations (
- admission_reference TEXT PRIMARY KEY, original_id TEXT NOT NULL UNIQUE,
- record_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('provisioning','active','revoked','disabled'))
-);
-CREATE TABLE managed_publishing_admissions (
- original_id TEXT PRIMARY KEY,
- admission_reference TEXT NOT NULL UNIQUE REFERENCES managed_publishing_registrations(admission_reference),
- selection_digest TEXT NOT NULL UNIQUE, selection_json TEXT NOT NULL, registration_json TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('prepared','attaching','attached')), attached_at INTEGER,
- CHECK((state='attached' AND attached_at IS NOT NULL) OR (state!='attached' AND attached_at IS NULL))
-);
-`;
-
-test("in-place D1 window-rotation migration is idempotent and preserves every launch1 row byte-for-byte", async () => {
-  const f = await managedServicesFixture({ grantSeconds: 30 });
+test("in-place D1 window-rotation migration from package output is idempotent, matches fresh D1 schema, and preserves every launch1 row byte-for-byte", async () => {
+  const f = await managedServicesFixture();
+  const work = await mkdtemp(join(tmpdir(), "pirate-rotation-pkg-"));
   const mf = new Miniflare({
     modules: true,
     script: "export default { fetch() { return new Response(null, { status: 404 }); } };",
     compatibilityDate: "2026-08-06",
-    d1Databases: ["DB"],
+    d1Databases: ["DB", "FRESH"],
   });
   try {
     const db = await mf.getD1Database("DB");
-    for (const name of [
-      "0001_managed.sql",
-      "0002_release_operations.sql",
-      "0003_owner_curated.sql",
-      "0004_owner_budget_windows.sql",
-    ]) {
-      const statements = await splitSql(
-        await readFile("apps/managed-moderation/migrations/" + name, "utf8"),
-      );
-      await db.batch(statements.map((s) => db.prepare(s)));
-    }
-    const legacyStatements = await splitSql(LEGACY_LAUNCH1_ADMISSION_SCHEMA);
-    await db.batch(legacyStatements.map((s) => db.prepare(s)));
+    const freshDb = await mf.getD1Database("FRESH");
+    const pkgInputs = f.packageInputs();
+    const builtPkg = await managedWeb2ServicesPackage(
+      {
+        prefix: "pirate-rotation-test-pkg",
+        planId: hashText("managed-publishing-window-rotation-test-plan"),
+        publishing: pkgInputs.publishing,
+        recognition: pkgInputs.recognition,
+        trust: pkgInputs.trust,
+        admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+        admissionWindowRotationMigrationName:
+          LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+        recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+      },
+      await ownedManagedPackageDependencies(),
+    );
+    const pkgCwd = await writeManagedWeb2ServicesPackage(
+      join(work, "pkg"),
+      builtPkg,
+    );
+    const packageMigrationsDir = join(pkgCwd, "migrations");
+    const rotationMigrationFile = join(
+      packageMigrationsDir,
+      LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+    );
 
-    const pkg = f.packageInputs();
+    // Seed DB with launch1's exact 0001..0005 history through Alchemy's engine.
+    const launch1Seed = await applyLaunch1BaseMigrationsThroughAlchemy(
+      db,
+      packageMigrationsDir,
+    );
+    assert.equal(
+      launch1Seed.hashes[LAUNCH1_ADMISSION_MIGRATION_NAME],
+      LAUNCH1_ADMISSION_0005_SHA256,
+    );
+
+    const pkg = pkgInputs;
     const r1 = f.registration;
     const sel1 = selectionFor(r1);
     const attachedAt = Math.floor(Date.now() / 1000);
@@ -146,13 +153,13 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
       );
     };
 
-    // Run 1: apply the in-place migration on the populated launch1 schema.
-    const migrationSql = await readFile(
-      "packages/release/schema/managed-publishing-admission-window-rotation.sql",
-      "utf8",
+    // Run 1: apply the written package's migrations directory through Alchemy's
+    // real engine on the populated launch1 D1 (skips 0001..0005, runs 0006).
+    const applied = await runAlchemyD1Migrations(db, packageMigrationsDir);
+    assert.equal(
+      applied.hashes[LAUNCH1_ADMISSION_MIGRATION_NAME],
+      LAUNCH1_ADMISSION_0005_SHA256,
     );
-    const migrationStatements = await splitSql(migrationSql);
-    await db.batch(migrationStatements.map((s) => db.prepare(s)));
     await assertForeignKeysClean("migration run 1");
 
     const afterRun1 = await snapshotAll();
@@ -164,6 +171,13 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
       );
     }
 
+    // Fresh D1 migrated from scratch with the same package reaches identical schema.
+    await runAlchemyD1Migrations(freshDb, packageMigrationsDir);
+    assert.deepEqual(
+      await snapshotSqliteSchema(freshDb),
+      await snapshotSqliteSchema(db),
+    );
+
     // Foreign keys and partial unique index are enforced post-migration.
     await assert.rejects(
       db
@@ -174,8 +188,9 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
         .run(),
     );
 
-    // Run 2: idempotency on the already-migrated single-window database.
-    await db.batch(migrationStatements.map((s) => db.prepare(s)));
+    // Run 2: idempotency on the already-migrated single-window database using
+    // the package's emitted 0006 file.
+    await applySqliteFileWithAlchemySplitter(db, rotationMigrationFile);
     await assertForeignKeysClean("migration run 2");
     const afterRun2 = await snapshotAll();
     for (const table of tables) {
@@ -228,7 +243,7 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
     ]);
 
     // Run 3: idempotency when multiple rotated windows already exist for one original_id.
-    await db.batch(migrationStatements.map((s) => db.prepare(s)));
+    await applySqliteFileWithAlchemySplitter(db, rotationMigrationFile);
     await assertForeignKeysClean("migration run 3");
     const afterRun3 = await snapshotAll();
     for (const table of tables) {
@@ -241,6 +256,7 @@ test("in-place D1 window-rotation migration is idempotent and preserves every la
   } finally {
     await mf.dispose();
     await f.close();
+    await rm(work, { recursive: true, force: true });
   }
 });
 

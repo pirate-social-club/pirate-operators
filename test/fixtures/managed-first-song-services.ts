@@ -1,4 +1,14 @@
 import { ownedManagedPackageDependencies } from "./managed-package-dependencies.ts";
+import {
+  LAUNCH1_ADMISSION_MIGRATION_NAME,
+  LAUNCH1_RECOGNITION_MIGRATION_NAME,
+  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+  runAlchemyD1Migrations,
+} from "./alchemy-d1-migrations.ts";
+import {
+  managedWeb2ServicesPackage,
+  writeManagedWeb2ServicesPackage,
+} from "../../harness/managed-package.ts";
 // New integration composition; reuses existing local chain/HTTP/D1 helpers.
 // Public test keys are disposable-chain-only. SOURCE ONLY / ALL UNRUN.
 // Provider shape / MP3 construction adapted from recognition-reservation-fixture.ts
@@ -91,6 +101,47 @@ async function schema(db: D1Database, path: string) {
   const parser = await import(pathToFileURL(owned.resolve("@alchemy.run/sql/SqlFile")).href);
   const statements: string[] = parser.splitSqliteStatements(await readFile(path, "utf8"));
   await db.batch(statements.map(statement => db.prepare(statement)));
+}
+let cachedPackageMigrations:
+  | Promise<{ migrationsDir: string; recognitionMigrationsDir: string }>
+  | undefined;
+async function packageMigrationDirectories(inputs: {
+  publishing: ManagedPublishingConfiguration;
+  recognition: SignedRecord<SharedRecognitionConfiguration>;
+  trust: TrustAnchor;
+}) {
+  if (!cachedPackageMigrations) {
+    cachedPackageMigrations = (async () => {
+      const dir = await mkdtemp(join(tmpdir(), "pirate-managed-fixture-pkg-"));
+      process.once("exit", () => {
+        try {
+          const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      });
+      const deps = await ownedManagedPackageDependencies();
+      const pkg = await managedWeb2ServicesPackage(
+        {
+          prefix: "pirate-managed-fixture-pkg",
+          planId: hashText("managed-fixture-package-migrations-plan"),
+          publishing: inputs.publishing,
+          recognition: inputs.recognition,
+          trust: inputs.trust,
+          admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+          admissionWindowRotationMigrationName:
+            LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+          recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+        },
+        deps,
+      );
+      const cwd = await writeManagedWeb2ServicesPackage(dir, pkg);
+      return {
+        migrationsDir: join(cwd, "migrations"),
+        recognitionMigrationsDir: join(cwd, "recognition-migrations"),
+      };
+    })();
+  }
+  return await cachedPackageMigrations;
 }
 async function bundle(entry: string) {
   const result = await build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm",
@@ -271,10 +322,13 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   }
   let http: Awaited<ReturnType<typeof canonicalHttpFixture>> | undefined;
   try {
-    for (const name of ["0001_managed.sql", "0002_release_operations.sql", "0003_owner_curated.sql", "0004_owner_budget_windows.sql"])
-      await schema(db, "apps/managed-moderation/migrations/" + name);
-    await schema(db, "packages/release/schema/managed-publishing-admission.sql");
-    await schema(recognitionDb, "packages/recognition/schema.sql");
+    const pkgDirs = await packageMigrationDirectories({
+      publishing,
+      recognition: sign(recognition),
+      trust,
+    });
+    await runAlchemyD1Migrations(db, pkgDirs.migrationsDir);
+    await runAlchemyD1Migrations(recognitionDb, pkgDirs.recognitionMigrationsDir);
     if (!options.deferredOriginal) await provisionManagedPublishingInputs(db, publishing, trust);
     await provisionSharedRecognitionInputs(recognitionDb, sign(recognition), trust);
     for (const name of ["0011_manual_rewards.sql", "0012_owner_budget_windows.sql"])

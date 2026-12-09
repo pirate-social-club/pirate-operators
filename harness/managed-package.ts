@@ -354,7 +354,7 @@ export async function buildManagedWeb2DeliveryModules(
 export async function managedWeb2ServicesPackage(input: {
   prefix: string; planId: Hex; operatorSigning?: OperatorSigningBuildInputs; publishing: ManagedPublishingConfiguration;
   recognition: SignedRecord<SharedRecognitionConfiguration>; trust: TrustAnchor;
-  admissionMigrationName: string; recognitionMigrationName: string;
+  admissionMigrationName: string; admissionWindowRotationMigrationName: string; recognitionMigrationName: string;
 }, dependencies?: ManagedPackageDependencyInput) {
   const selected = structuredClone(input), identity = managedFreshStackIdentity({ prefix: input.prefix, planId: input.planId,
     packageProfile: "managed-web2", state: { store: "pirate-encrypted-local", stack: input.prefix } });
@@ -362,10 +362,27 @@ export async function managedWeb2ServicesPackage(input: {
   const publishing = managedPublishingConfiguration(selected.publishing, selected.trust),
     recognition = trustedRecognitionConfiguration(selected.recognition, selected.trust);
 
-  for (const name of [selected.admissionMigrationName, selected.recognitionMigrationName])
+  for (const name of [
+    selected.admissionMigrationName,
+    selected.admissionWindowRotationMigrationName,
+    selected.recognitionMigrationName,
+  ])
     insist(/^[0-9]{4}_[a-z0-9_-]+\.sql(?![\s\S])/.test(name), "reviewed_schema_migration_name_required");
   const migrations = managedMigrations(true);
-  insist(!migrations.includes(selected.admissionMigrationName), "managed_migration_name_conflict");
+  insist(
+    !migrations.includes(selected.admissionMigrationName) &&
+      !migrations.includes(selected.admissionWindowRotationMigrationName) &&
+      selected.admissionWindowRotationMigrationName !== selected.admissionMigrationName,
+    "managed_migration_name_conflict",
+  );
+  const migrationOrdinal = (name: string) => Number.parseInt(name.slice(0, 4), 10);
+  const maxBaseOrdinal = Math.max(...migrations.map(migrationOrdinal));
+  insist(
+    migrationOrdinal(selected.admissionMigrationName) > maxBaseOrdinal &&
+      migrationOrdinal(selected.admissionWindowRotationMigrationName) >
+        migrationOrdinal(selected.admissionMigrationName),
+    "managed_migration_order_invalid",
+  );
   insist(recognition.communities.every(r => publishing.registrations.some(p => hashJson(p) === hashJson(r))),
     "managed_recognition_admission_changed");
   const { bundles, deliveryModules } = await buildManagedWeb2DeliveryModules(
@@ -377,7 +394,9 @@ export async function managedWeb2ServicesPackage(input: {
   const sources = [...new Set([
     ...(await ownedModuleGraph("harness/managed-package.ts")),
     ...bundles.flatMap(b => Object.keys(b.metafile!.inputs).filter(p => !p.includes("node_modules/"))),
-    "packages/release/schema/managed-publishing-admission.sql", "packages/recognition/schema.sql",
+    "packages/release/schema/managed-publishing-admission.sql",
+    "packages/release/schema/managed-publishing-admission-window-rotation.sql",
+    "packages/recognition/schema.sql",
     "apps/managed-moderation/alchemy.run.ts", "apps/managed-moderation/encrypted-state.ts", "apps/managed-moderation/protected-data.ts",
     "apps/managed-moderation/package.json", "apps/managed-moderation/package-lock.json", "package.json", "package-lock.json",
     ...migrations.map(name => "apps/managed-moderation/migrations/" + name),
@@ -387,7 +406,9 @@ export async function managedWeb2ServicesPackage(input: {
   const profile = { schema: "pirate.managed-web2-services-package/1", packageProfile: "managed-web2" as const, prefix: selected.prefix, identity,
     operatorSigning: helper?.closure ?? null, operatorSigningSources: helper?.sourceHashes ?? {},
     publishing, recognition: selected.recognition, trust: selected.trust,
-    admissionMigrationName: selected.admissionMigrationName, recognitionMigrationName: selected.recognitionMigrationName,
+    admissionMigrationName: selected.admissionMigrationName,
+    admissionWindowRotationMigrationName: selected.admissionWindowRotationMigrationName,
+    recognitionMigrationName: selected.recognitionMigrationName,
     migrations, sourceHashes, dependencies: { manifest: sourceHashes["apps/managed-moderation/package.json"],
       lock: sourceHashes["apps/managed-moderation/package-lock.json"], verifier: dependencyInput.provenance.kind, selection: dependencyInput.provenance },
     configurationDelivery:{schema:"pirate.embedded-managed-configuration/1",publishing:deliveryModules[0]!.digest,recognition:deliveryModules[1]!.digest},
@@ -403,13 +424,17 @@ export async function writeManagedWeb2ServicesPackage(directory: string, pkg: Aw
   dependencies?: Parameters<typeof writeManagedPackage>[3]) {
   insist(hashJson(pkg.profile) === pkg.profileHash && pkg.profile.packageProfile === "managed-web2" &&
     hashText(new TextDecoder("utf-8", { fatal: true }).decode(pkg.bytes)) === pkg.profile.bundles[0]!.sha256 &&
-    hashText(new TextDecoder("utf-8", { fatal: true }).decode(pkg.recognitionBytes)) === pkg.profile.bundles[1]!.sha256, "managed_web2_package_changed");
+    hashText(new TextDecoder("utf-8", { fatal: true }).decode(pkg.recognitionBytes)) === pkg.profile.bundles[1]!.sha256 &&
+    hashText(await readFile("packages/release/schema/managed-publishing-admission.sql", "utf8")) === pkg.profile.sourceHashes["packages/release/schema/managed-publishing-admission.sql"] &&
+    hashText(await readFile("packages/release/schema/managed-publishing-admission-window-rotation.sql", "utf8")) === pkg.profile.sourceHashes["packages/release/schema/managed-publishing-admission-window-rotation.sql"] &&
+    hashText(await readFile("packages/recognition/schema.sql", "utf8")) === pkg.profile.sourceHashes["packages/recognition/schema.sql"], "managed_web2_package_changed");
   managedFreshStackIdentity(pkg.profile.identity);
   await newManagedPackageDirectory(directory);
   const cwd = await writeManagedPackage(directory, pkg.bytes, pkg.profile.migrations, await freshWriterDependencies(pkg.dependencyInput, dependencies));
   await privateDirectory(join(cwd, "recognition-migrations"));
   await writeFile(join(cwd, "worker/recognition.mjs"), pkg.recognitionBytes, { mode: 0o600 });
   await copyFile("packages/release/schema/managed-publishing-admission.sql", join(cwd, "migrations", pkg.profile.admissionMigrationName));
+  await copyFile("packages/release/schema/managed-publishing-admission-window-rotation.sql", join(cwd, "migrations", pkg.profile.admissionWindowRotationMigrationName));
   await copyFile("packages/recognition/schema.sql", join(cwd, "recognition-migrations", pkg.profile.recognitionMigrationName));
   if (pkg.profile.operatorSigning) await writeSigningAssets(cwd, pkg.profile.operatorSigning, pkg.signingAssets);
   await writeFile(join(cwd, "managed-web2-package.json"), canonical(pkg.profile), { mode: 0o600 });
