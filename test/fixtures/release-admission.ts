@@ -80,20 +80,17 @@ function loadManagedMigration(): Promise<string[]> {
 export async function releaseAdmissionFixture(
   acrCode = 1001,
   responseLost = false,
-  storage?: { db: D1Database; bucket: Awaited<ReturnType<Miniflare["getR2Bucket"]>> },
 ) {
-  const mf = storage
-    ? null
-    : new Miniflare({
-        modules: true,
-        script: "export default {fetch(){return new Response('fixture')}}",
-        compatibilityDate: "2026-08-06",
-        d1Databases: ["DB"],
-        r2Buckets: ["MEDIA"],
-      });
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default {fetch(){return new Response('fixture')}}",
+    compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"],
+  });
   try {
-    const db = storage ? storage.db : await mf!.getD1Database("DB"),
-      bucket = storage ? storage.bucket : await mf!.getR2Bucket("MEDIA");
+    const db = await mf.getD1Database("DB"),
+      bucket = await mf.getR2Bucket("MEDIA");
     // Bridge Miniflare's RPC type mapping into the small storage contract.
     // Every operation still executes against its actual workerd R2 binding.
     const media = {
@@ -313,12 +310,10 @@ export async function releaseAdmissionFixture(
           controller: address("7"),
         };
       },
-      dispose: async () => {
-        if (mf) await mf.dispose();
-      },
+      dispose: () => mf.dispose(),
     };
   } catch (error) {
-    if (mf) await mf.dispose();
+    await mf.dispose();
     throw error;
   }
 }

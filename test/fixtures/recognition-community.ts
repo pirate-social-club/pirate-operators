@@ -88,7 +88,6 @@ export async function catalogCommunityFixture(
     community: identity,
     ownerWallet,
     publisherAccount = baselinePublisher,
-    storage,
     now: clientNow,
   }: {
     grantSeconds?: number;
@@ -102,11 +101,6 @@ export async function catalogCommunityFixture(
     /** The owner wallet; defaults to the fixture's session wallet. */
     ownerWallet?: string;
     publisherAccount?: typeof baselinePublisher;
-    /** Optional caller-owned isolated D1/R2 bindings from a shared Miniflare. */
-    storage?: {
-      community: { db: D1Database; media: R2Bucket };
-      managed: Parameters<typeof releaseFixture>[4];
-    };
     /** Optional clock in milliseconds for reservation client verification. */
     now?: () => number;
   } = {},
@@ -138,10 +132,19 @@ export async function catalogCommunityFixture(
       },
     },
   });
-  const community = await communityRuntime(
-    storage ? { storage: storage.community } : {},
-  );
-  const managed = await releaseFixture(1001, false, 3600, false, storage?.managed);
+  const [communityResult, managedResult] = await Promise.allSettled([
+    communityRuntime(),
+    releaseFixture(1001, false, 3600, false),
+  ]);
+  if (communityResult.status === "rejected" || managedResult.status === "rejected") {
+    if (communityResult.status === "fulfilled") await communityResult.value.dispose();
+    if (managedResult.status === "fulfilled") await managedResult.value.dispose();
+    throw communityResult.status === "rejected"
+      ? communityResult.reason
+      : managedResult.reason;
+  }
+  const community = communityResult.value;
+  const managed = managedResult.value;
   try {
     const parseSimple = (sql: string) =>
       sql

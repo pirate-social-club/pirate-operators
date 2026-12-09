@@ -49,15 +49,10 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     modules: true,
     script: "export default {fetch(){throw Error('unused')}}",
     compatibilityDate: "2026-08-06",
-    d1Databases: hasSecond ? ["DB", "A_COM", "A_MGD", "B_COM", "B_MGD"] : ["DB", "A_COM", "A_MGD"],
-    r2Buckets: hasSecond ? ["A_COM_R2", "A_MGD_R2", "B_COM_R2", "B_MGD_R2"] : ["A_COM_R2", "A_MGD_R2"],
+    d1Databases: ["DB"],
   });
   const schemaStatements = await loadRecognitionSchema();
   const db = await mf.getD1Database("DB");
-  const aComDb = await mf.getD1Database("A_COM");
-  const aMgdDb = await mf.getD1Database("A_MGD");
-  const aComR2 = await mf.getR2Bucket("A_COM_R2");
-  const aMgdR2 = await mf.getR2Bucket("A_MGD_R2");
   await runRetainedBatch(
     db,
     schemaStatements.map((v) => db.prepare(v)),
@@ -89,17 +84,9 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   const a = await catalogCommunityFixture(profile, transport, {}, {
     ownerWallet: recognitionOwner.address,
     now: options.clientNow,
-    storage: {
-      community: { db: aComDb, media: aComR2 as unknown as R2Bucket },
-      managed: { db: aMgdDb, bucket: aMgdR2 },
-    },
   });
   const communityFixtures = [a];
   if (hasSecond) {
-    const bComDb = await mf.getD1Database("B_COM");
-    const bMgdDb = await mf.getD1Database("B_MGD");
-    const bComR2 = await mf.getR2Bucket("B_COM_R2");
-    const bMgdR2 = await mf.getR2Bucket("B_MGD_R2");
     const registry = address(`0x${"8".repeat(40)}`);
     const b = await catalogCommunityFixture(profile, transport, {}, {
       ownerWallet: (options.secondCreator ?? recognitionOwner).address,
@@ -111,10 +98,6 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
         origin: "https://second-community.example",
       },
       now: options.clientNow,
-      storage: {
-        community: { db: bComDb, media: bComR2 as unknown as R2Bucket },
-        managed: { db: bMgdDb, bucket: bMgdR2 },
-      },
     });
     communityFixtures.push(b);
   }

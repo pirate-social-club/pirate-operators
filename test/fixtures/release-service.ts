@@ -51,9 +51,8 @@ export async function releaseFixture(
   responseLost = false,
   lifetime = 3600,
   preAdmit = true,
-  storage?: Parameters<typeof releaseAdmissionFixture>[2],
 ) {
-  const f = await releaseAdmissionFixture(acrCode, responseLost, storage);
+  const f = await releaseAdmissionFixture(acrCode, responseLost);
   try {
     const statements = await loadReleaseSchemas();
     await runRetainedBatch(

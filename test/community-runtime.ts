@@ -62,33 +62,22 @@ const LIVE_MIGRATIONS = [
  * V4 is selected; a V3 community runs with none of its tables or columns.
  */
 export async function communityRuntime(
-  options: {
-    v4?: boolean;
-    profiles?: boolean;
-    /** Optional caller-owned isolated D1/R2 bindings (e.g. a shared Miniflare). */
-    storage?: { db: D1Database; media: R2Bucket };
-  } = {},
+  options: { v4?: boolean; profiles?: boolean } = {},
 ) {
   // Semantic D1/R2 qualification with the pinned local engine, not live
   // acceptance of the deployed November compatibility date.
-  const runtime = options.storage
-    ? null
-    : new Miniflare({
-        modules: true,
-        script: "export default {fetch(){return new Response('fixture')}}",
-        compatibilityDate: "2026-08-06",
-        d1Databases: ["DB"],
-        r2Buckets: ["MEDIA"],
-      });
+  const runtime = new Miniflare({
+    modules: true,
+    script: "export default {fetch(){return new Response('fixture')}}",
+    compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"],
+  });
   try {
-    const db = options.storage
-        ? options.storage.db
-        : await runtime!.getD1Database("DB"),
+    const db = await runtime.getD1Database("DB"),
       // Miniflare's RPC proxy types erase native Date internals. The runtime
       // object exposes the real R2 API exercised below, not a storage mock.
-      media = options.storage
-        ? options.storage.media
-        : ((await runtime!.getR2Bucket("MEDIA")) as unknown as R2Bucket);
+      media = (await runtime.getR2Bucket("MEDIA")) as unknown as R2Bucket;
     const names: string[] = [...BASE_MIGRATIONS];
     if (options.v4) names.push("0013_learning_authorization.sql");
     if (options.profiles) names.push("0019_community_profiles.sql");
@@ -103,12 +92,10 @@ export async function communityRuntime(
       db,
       media,
       applyV4,
-      dispose: async () => {
-        if (runtime) await runtime.dispose();
-      },
+      dispose: () => runtime.dispose(),
     };
   } catch (error) {
-    if (runtime) await runtime.dispose();
+    await runtime.dispose();
     throw error;
   }
 }
