@@ -22,6 +22,7 @@ import { managedServicesFixture } from "./fixtures/managed-first-song-services.t
 import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { canonical, hashText } from "../packages/community/common.ts";
 import {
+  ownerBudgetKey,
   ownerGrantDigest,
   reserveOwnerBudget,
   settleOwnerBudget,
@@ -29,6 +30,7 @@ import {
 } from "../packages/release/owner-grant.ts";
 import {
   provisionManagedPublishingInputs,
+  revokeManagedPublishingAdmission,
   selectionFor,
   type ManagedPublishingConfiguration,
 } from "../packages/release/managed-publishing-admission.ts";
@@ -450,3 +452,282 @@ test(
     await f.close();
   }
 });
+
+test(
+  "F7: atomic single-batch grant rotation recovers from a lost provisioning reply on retry while preserving prior counters and refusing missing ceilings",
+  { timeout: 120_000 },
+  async () => {
+    const f = await managedServicesFixture();
+    const work = await mkdtemp(join(tmpdir(), "pirate-f7-lost-reply-"));
+    const mf = new Miniflare({
+      modules: true,
+      script:
+        "export default { fetch() { return new Response(null, { status: 404 }); } };",
+      compatibilityDate: "2026-08-06",
+      d1Databases: ["DB"],
+    });
+    try {
+      const inputs = f.packageInputs();
+      const deps = await ownedManagedPackageDependencies();
+      const pkg = await managedWeb2ServicesPackage(
+        {
+          prefix: "pirate-f7-lost-reply",
+          planId: hashText("f7-lost-reply-test-plan"),
+          publishing: inputs.publishing,
+          recognition: inputs.recognition,
+          trust: inputs.trust,
+          admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+          admissionWindowRotationMigrationName:
+            LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+          recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+        },
+        deps,
+      );
+      const pkgCwd = await writeManagedWeb2ServicesPackage(
+        join(work, "pkg"),
+        pkg,
+      );
+      const db = await mf.getD1Database("DB");
+      await runAlchemyD1Migrations(db, join(pkgCwd, "migrations"));
+
+      // Provision Window 1 and record real spending counters in Window 1.
+      const r1 = f.registration;
+      await provisionManagedPublishingInputs(
+        db,
+        inputs.publishing,
+        inputs.trust,
+      );
+      await reserveOwnerBudget(
+        db,
+        r1.grant,
+        "songs",
+        "owner-song:f7-window-1-job",
+        hashText("f7-window-1-song"),
+        "1",
+      );
+      await settleOwnerBudget(
+        db,
+        r1.grant,
+        "songs",
+        "owner-song:f7-window-1-job",
+        "1",
+      );
+      const w1Key = ownerBudgetKey(r1.grant, "songs");
+      const w1BudgetsBefore = (
+        await db
+          .prepare(
+            "SELECT * FROM spending_budgets WHERE scope=? AND period=? ORDER BY asset",
+          )
+          .bind(w1Key.scope, w1Key.period)
+          .all()
+      ).results;
+      const w1ReservationsBefore = (
+        await db
+          .prepare("SELECT * FROM spending_reservations ORDER BY rowid")
+          .all()
+      ).results;
+
+      // Prepare strictly non-overlapping Window 2 successor.
+      const r2 = structuredClone(r1);
+      r2.admissionReference = `${r1.admissionReference}:f7-window-2`;
+      const validFrom2 = r1.grant.expiresAt;
+      const expiresAt2 = validFrom2 + 1800;
+      r2.grant = validateOwnerGrant({
+        ...r2.grant,
+        validFrom: validFrom2,
+        expiresAt: expiresAt2,
+        sha256: ownerGrantDigest({
+          ...r2.grant,
+          validFrom: validFrom2,
+          expiresAt: expiresAt2,
+        }),
+      });
+      const linux = await f.linuxInputs();
+      const window2Config = {
+        ...inputs.publishing,
+        registrations: [linux.provisionSigner(r2)],
+      };
+      const w2Now = validFrom2 + 1;
+
+      // Simulate a lost D1 reply right after the single provisioning batch commits
+      // on the database, before state transitions from 'provisioning' to 'active'.
+      let lostBatchCount = 0;
+      const lostReplyDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              await target.batch(statements);
+              lostBatchCount++;
+              throw new Error("simulated_lost_d1_provisioning_reply");
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            lostReplyDb,
+            window2Config,
+            inputs.trust,
+            w2Now,
+          ),
+        /simulated_lost_d1_provisioning_reply/,
+      );
+      assert.equal(lostBatchCount, 1);
+
+      // Even before retry, the single atomic batch already superseded Window 1,
+      // inserted Window 2 as 'provisioning', advanced owner_budget_windows, and
+      // claimed all 5 Window 2 ceilings while preserving Window 1 counters.
+      const regsMidFlight = (
+        await db
+          .prepare(
+            "SELECT admission_reference, state FROM managed_publishing_registrations ORDER BY rowid",
+          )
+          .all<{ admission_reference: string; state: string }>()
+      ).results;
+      assert.deepEqual(regsMidFlight, [
+        { admission_reference: r1.admissionReference, state: "superseded" },
+        { admission_reference: r2.admissionReference, state: "provisioning" },
+      ]);
+      const w2Key = ownerBudgetKey(r2.grant, "songs");
+      const windowMidFlight = await db
+        .prepare(
+          "SELECT valid_from, expires_at FROM owner_budget_windows WHERE scope=?",
+        )
+        .bind(w2Key.scope)
+        .first<{ valid_from: number; expires_at: number }>();
+      assert.deepEqual(windowMidFlight, {
+        valid_from: validFrom2,
+        expires_at: expiresAt2,
+      });
+      assert.equal(
+        (
+          await db
+            .prepare(
+              "SELECT asset FROM spending_budgets WHERE scope=? AND period=?",
+            )
+            .bind(w2Key.scope, w2Key.period)
+            .all()
+        ).results.length,
+        5,
+      );
+
+      // Retry against the exact same database completes cleanly and promotes
+      // Window 2 to 'active' without resetting any Window 1 counter.
+      await provisionManagedPublishingInputs(
+        db,
+        window2Config,
+        inputs.trust,
+        w2Now,
+      );
+      const regsAfterRetry = (
+        await db
+          .prepare(
+            "SELECT admission_reference, state FROM managed_publishing_registrations ORDER BY rowid",
+          )
+          .all<{ admission_reference: string; state: string }>()
+      ).results;
+      assert.deepEqual(regsAfterRetry, [
+        { admission_reference: r1.admissionReference, state: "superseded" },
+        { admission_reference: r2.admissionReference, state: "active" },
+      ]);
+      const w1BudgetsAfter = (
+        await db
+          .prepare(
+            "SELECT * FROM spending_budgets WHERE scope=? AND period=? ORDER BY asset",
+          )
+          .bind(w1Key.scope, w1Key.period)
+          .all()
+      ).results;
+      const w1ReservationsAfter = (
+        await db
+          .prepare("SELECT * FROM spending_reservations ORDER BY rowid")
+          .all()
+      ).results;
+      assert.deepEqual(w1BudgetsAfter, w1BudgetsBefore);
+      assert.deepEqual(w1ReservationsAfter, w1ReservationsBefore);
+
+      // Negative guard: if established ceilings are genuinely missing on retry,
+      // provisioning must still refuse with managed_provisioning_unknown (503).
+      await db
+        .prepare(
+          "DELETE FROM spending_budgets WHERE scope=? AND period=? AND asset='songs'",
+        )
+        .bind(w2Key.scope, w2Key.period)
+        .run();
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            db,
+            window2Config,
+            inputs.trust,
+            w2Now,
+          ),
+        /managed_provisioning_unknown/,
+      );
+
+      // Negative guard (t4v R2 P2): rotating past an explicitly 'revoked' prior
+      // registration for the same original must be refused with 409 managed_original_conflict.
+      await revokeManagedPublishingAdmission(
+        db,
+        r2.admissionReference,
+        "revoked",
+      );
+      const r3 = structuredClone(r2);
+      r3.admissionReference = `${r1.admissionReference}:f7-window-3-after-revoked`;
+      const validFrom3 = expiresAt2;
+      const expiresAt3 = validFrom3 + 1800;
+      r3.grant = validateOwnerGrant({
+        ...r3.grant,
+        validFrom: validFrom3,
+        expiresAt: expiresAt3,
+        sha256: ownerGrantDigest({
+          ...r3.grant,
+          validFrom: validFrom3,
+          expiresAt: expiresAt3,
+        }),
+      });
+      const regsBeforeRevokedRotate = (
+        await db
+          .prepare(
+            "SELECT admission_reference, state FROM managed_publishing_registrations ORDER BY rowid",
+          )
+          .all()
+      ).results;
+      await assert.rejects(
+        () =>
+          provisionManagedPublishingInputs(
+            db,
+            {
+              ...inputs.publishing,
+              registrations: [linux.provisionSigner(r3)],
+            },
+            inputs.trust,
+            validFrom3 + 1,
+          ),
+        (err: unknown) =>
+          typeof err === "object" &&
+          err !== null &&
+          (err as { code?: string; status?: number }).code ===
+            "managed_original_conflict" &&
+          (err as { code?: string; status?: number }).status === 409,
+      );
+      assert.deepEqual(
+        (
+          await db
+            .prepare(
+              "SELECT admission_reference, state FROM managed_publishing_registrations ORDER BY rowid",
+            )
+            .all()
+        ).results,
+        regsBeforeRevokedRotate,
+      );
+    } finally {
+      await mf.dispose();
+      await f.close();
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+);

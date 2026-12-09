@@ -3249,11 +3249,236 @@ test(
       ),
     );
 
-    // 13. F1 negative: when policy omits dance (configurationRevision undefined),
-    //     only revision 2 is permitted; revision 3 must be refused.
+    // Helper to exercise verifyWeb2PlanForSigning through a real key-agent Unix socket.
+    let extraAgentSeq = 0;
+    const signThroughKeyAgent = async (
+      admission: Extract<Web2SigningAdmission, { purpose: "install-plan" }>,
+      planBody: unknown,
+    ) => {
+      const idx = ++extraAgentSeq;
+      const subHandoff = join(work, `handoff-extra-${idx}`);
+      const subSock = join(agentDir, `agent-extra-${idx}.sock`);
+      await mkdir(subHandoff, { recursive: true, mode: 0o700 });
+      const subAgent = await startManagedKeyAgent({
+        socket: subSock,
+        directory: agentDir,
+        installationId: hostInstallationId,
+        authenticationKey: authKey,
+        lease,
+        keys: [],
+        signingKeyFile,
+        trust,
+        permittedProfileDigests: new Set(),
+        web2Signing: {
+          directory: subHandoff,
+          admissions: [admission],
+        },
+        capturedRoots: [],
+      });
+      const subClient = await createManagedKeyClient({
+        socket: subSock,
+        installationId: hostInstallationId,
+        authenticationKey: authKey,
+        lease,
+        web2SigningDirectory: subHandoff,
+      });
+      try {
+        return (await subClient.signWeb2Record({
+          purpose: "install-plan",
+          body: planBody,
+          generation: admission.generation,
+        })) as SignedRecord<Web2InstallPlan>;
+      } finally {
+        subClient.dispose();
+        await subAgent.close();
+      }
+    };
+
+    // F1 negative (at real agent socket): static rev-2 policy must refuse BOTH
+    // stale rev-1 registered evidence AND rev-1 pre-registration authorization.
+    const staleRev1EvidencePlan: Web2InstallPlan = {
+      ...validRev2Plan,
+      enrollment: {
+        ...validRev2Plan.enrollment,
+        configurationRevision: 1,
+        configurationSha256: canonicalDigest(ctx.configRev1),
+      },
+    };
+    await assert.rejects(
+      () =>
+        keyClient.signWeb2Record({
+          purpose: "install-plan",
+          body: staleRev1EvidencePlan,
+          generation: 2,
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+    const rev1AuthPlan = {
+      ...validRev2Plan,
+      draft: ctx.draftInstallFirst,
+      enrollment: {
+        schema: "pirate.linux-web2-installation-authorization/1" as const,
+        enrollmentId: ctx.enrollmentId,
+        controller: ctx.configRev1.controller,
+        enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
+        expiresAt: String(ctx.enrollmentRecord.expiresAt),
+        safeBlock: String(safeBlock.number),
+        safeBlockHash: safeBlock.hash.toLowerCase() as Hex,
+        observedAt: String(Math.floor(Date.now() / 1000)),
+        configurationRevision: 1,
+        configurationSha256: canonicalDigest(ctx.configRev1),
+      },
+    };
+    await assert.rejects(
+      () =>
+        keyClient.signWeb2Record({
+          purpose: "install-plan",
+          body: rev1AuthPlan,
+          generation: 2,
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // F1 positive preservation (at real agent socket): a policy with
+    // privatePracticeTemplate (or song-only) still authorizes rev-1
+    // pre-registration authorization and rev-1 registered evidence.
+    const { privatePractice: _dropStaticPp, ...baseSongOnlyPolicyBody } =
+      policyBody;
+    const templatePolicyBody: Web2RuntimeBindingPolicy = {
+      ...baseSongOnlyPolicyBody,
+      preassignedCommunityKey: ctx.communityKey,
+      privatePracticeTemplate: ppPolicy,
+    };
+    const signedTemplatePolicy = signRecord(templatePolicyBody, trust, pkcs8);
+    const templatePolicyFile = join(work, "template-policy.json");
+    await writeFile(
+      templatePolicyFile,
+      canonical(signedTemplatePolicy) + "\n",
+      { mode: 0o600 },
+    );
+    const templateBoundPath = join(work, "template-rev1-bound.json");
+    const strippedTemplateRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.filter(
+          (b) =>
+            b.name !== "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON" &&
+            b.name !== "STUDY_RUNTIME" &&
+            b.name !== "STUDY_PRIVATE_V5_PROFILE" &&
+            b.name !== "SPEECH_ADMISSION_CONFIG" &&
+            b.name !== "SPEECH_BUDGET" &&
+            !b.name.startsWith("KARAOKE_") &&
+            !b.name.startsWith("QUOTE_VALID_") &&
+            !b.name.startsWith("DANCE_PRIVATE_V2_"),
+        ),
+        secretBindings: fullBody.graph.secretBindings.filter(
+          (s) =>
+            s.name !== "KARAOKE_SIGNER_PRIVATE_KEY" &&
+            s.name !== "DANCE_PUBLISHER_PRIVATE_KEY",
+        ),
+        actors: fullBody.graph.actors.filter(
+          (a) =>
+            a.module !== "operator.mjs" && a.module !== "dance-renderer.mjs",
+        ),
+      },
+    };
+    await writeFile(
+      templateBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: { policyDigest: canonicalDigest(signedTemplatePolicy) },
+        release: signRecord(strippedTemplateRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(strippedTemplateRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    const templateAdmission: Extract<
+      Web2SigningAdmission,
+      { purpose: "install-plan" }
+    > = {
+      ...planAdmission,
+      registeredPlan: {
+        ...planAdmission.registeredPlan!,
+        boundRuntimeFile: templateBoundPath,
+        bindingPolicyFile: templatePolicyFile,
+      },
+    };
+    const signedRev1Auth = await signThroughKeyAgent(
+      templateAdmission,
+      rev1AuthPlan,
+    );
+    assert.equal(
+      canonical(verifyRecord(signedRev1Auth, trust)),
+      canonical(rev1AuthPlan),
+    );
+    const signedRev1Reg = await signThroughKeyAgent(
+      templateAdmission,
+      staleRev1EvidencePlan,
+    );
+    assert.equal(
+      canonical(verifyRecord(signedRev1Reg, trust)),
+      canonical(staleRev1EvidencePlan),
+    );
+
+    // 13. F2 negative (at real agent socket): a static learning-only policy that
+    //     omits BOTH preassignedCommunityKey AND dance has no offline community pin
+    //     and must be refused; pinning preassignedCommunityKey authorizes rev 2
+    //     (and still refuses rev 3).
     const { dance: _droppedDance, ...studyOnlyPp } = ppPolicy;
-    const signedStudyOnlyPolicy = signRecord(
+    const unpinnedStudyOnlyPolicy = signRecord(
       { ...policyBody, privatePractice: studyOnlyPp },
+      trust,
+      pkcs8,
+    );
+    const unpinnedStudyOnlyPolicyFile = join(
+      work,
+      "unpinned-study-only-policy.json",
+    );
+    await writeFile(
+      unpinnedStudyOnlyPolicyFile,
+      canonical(unpinnedStudyOnlyPolicy) + "\n",
+      { mode: 0o600 },
+    );
+    const unpinnedStudyOnlyBoundPath = join(
+      work,
+      "unpinned-study-only-bound.json",
+    );
+    await writeFile(
+      unpinnedStudyOnlyBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: { policyDigest: canonicalDigest(unpinnedStudyOnlyPolicy) },
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        signThroughKeyAgent(
+          {
+            ...planAdmission,
+            registeredPlan: {
+              ...planAdmission.registeredPlan!,
+              boundRuntimeFile: unpinnedStudyOnlyBoundPath,
+              bindingPolicyFile: unpinnedStudyOnlyPolicyFile,
+            },
+          },
+          validRev2Plan,
+        ),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    const signedStudyOnlyPolicy = signRecord(
+      {
+        ...policyBody,
+        preassignedCommunityKey: ctx.communityKey,
+        privatePractice: studyOnlyPp,
+      },
       trust,
       pkcs8,
     );
@@ -3273,7 +3498,10 @@ test(
       }),
       { mode: 0o600 },
     );
-    const studyOnlyAdmission = {
+    const studyOnlyAdmission: Extract<
+      Web2SigningAdmission,
+      { purpose: "install-plan" }
+    > = {
       ...planAdmission,
       registeredPlan: {
         ...planAdmission.registeredPlan!,
@@ -3281,15 +3509,17 @@ test(
         bindingPolicyFile: studyOnlyPolicyFile,
       },
     };
-    await verifyWeb2PlanForSigning(
-      validRev2Plan as unknown as Record<string, unknown>,
+    const signedStudyOnlyRev2 = await signThroughKeyAgent(
       studyOnlyAdmission,
-      trust,
-      handoffDir,
+      validRev2Plan,
     );
-    await assert.rejects(() =>
-      verifyWeb2PlanForSigning(
-        {
+    assert.equal(
+      canonical(verifyRecord(signedStudyOnlyRev2, trust)),
+      canonical(validRev2Plan),
+    );
+    await assert.rejects(
+      () =>
+        signThroughKeyAgent(studyOnlyAdmission, {
           ...validRev2Plan,
           enrollment: {
             ...validRev2Plan.enrollment,
@@ -3299,11 +3529,161 @@ test(
               configurationRevision: 3,
             }),
           },
-        } as unknown as Record<string, unknown>,
-        studyOnlyAdmission,
-        trust,
-        handoffDir,
-      ),
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // 14. F2 negative (at real agent socket): policy origin differing from draft
+    //     origin must be refused.
+    const wrongOriginPolicy = signRecord(
+      { ...policyBody, origin: "https://other-origin.web2.example" },
+      trust,
+      pkcs8,
+    );
+    const wrongOriginPolicyFile = join(work, "wrong-origin-policy.json");
+    await writeFile(
+      wrongOriginPolicyFile,
+      canonical(wrongOriginPolicy) + "\n",
+      { mode: 0o600 },
+    );
+    const wrongOriginBoundPath = join(work, "wrong-origin-bound.json");
+    await writeFile(
+      wrongOriginBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: { policyDigest: canonicalDigest(wrongOriginPolicy) },
+        release: boundObj.release,
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        signThroughKeyAgent(
+          {
+            ...planAdmission,
+            registeredPlan: {
+              ...planAdmission.registeredPlan!,
+              boundRuntimeFile: wrongOriginBoundPath,
+              bindingPolicyFile: wrongOriginPolicyFile,
+            },
+          },
+          validRev2Plan,
+        ),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // 15. F12 negative (at real agent socket): validly signed bound.release with
+    //     identical communityId, learningContract, and configurationRevision but
+    //     a different Dance verifier or Dance policy must be refused.
+    const wrongDanceVerifierRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.map((b) => {
+          if (b.name === "DANCE_PRIVATE_V2_SOURCE_JSON" && b.text) {
+            const parsed = JSON.parse(b.text) as {
+              domain: Record<string, unknown>;
+              [k: string]: unknown;
+            };
+            return {
+              ...b,
+              text: JSON.stringify({
+                ...parsed,
+                domain: {
+                  ...parsed.domain,
+                  verifier: "0x000000000000000000000000000000000000d00d",
+                },
+              }),
+            };
+          }
+          return b;
+        }),
+      },
+    };
+    const wrongDanceVerifierBoundPath = join(
+      work,
+      "wrong-dance-verifier-bound.json",
+    );
+    await writeFile(
+      wrongDanceVerifierBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        release: signRecord(wrongDanceVerifierRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(wrongDanceVerifierRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        signThroughKeyAgent(
+          {
+            ...planAdmission,
+            registeredPlan: {
+              ...planAdmission.registeredPlan!,
+              boundRuntimeFile: wrongDanceVerifierBoundPath,
+            },
+          },
+          validRev2Plan,
+        ),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    const wrongDancePolicyRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.map((b) => {
+          if (b.name === "DANCE_PRIVATE_V2_POLICY_JSON" && b.text) {
+            const parsed = JSON.parse(b.text) as Record<string, unknown>;
+            return {
+              ...b,
+              text: JSON.stringify({
+                ...parsed,
+                epoch: Number(parsed.epoch ?? 1) + 1,
+              }),
+            };
+          }
+          return b;
+        }),
+      },
+    };
+    const wrongDancePolicyBoundPath = join(
+      work,
+      "wrong-dance-policy-bound.json",
+    );
+    await writeFile(
+      wrongDancePolicyBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        release: signRecord(wrongDancePolicyRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(wrongDancePolicyRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () =>
+        signThroughKeyAgent(
+          {
+            ...planAdmission,
+            registeredPlan: {
+              ...planAdmission.registeredPlan!,
+              boundRuntimeFile: wrongDancePolicyBoundPath,
+            },
+          },
+          validRev2Plan,
+        ),
+      /web2_record_signing_denied|key_channel_incomplete/,
     );
   },
 );
@@ -4292,6 +4672,37 @@ test(
     await writeFile(credKeyFile, credBytes, { mode: 0o600 });
     const authKey = randomBytes(32);
 
+    const retainedSidecarPath = join(wizardDir, "web2-activation-sidecar.json");
+    const retainedSidecarBytes = await readFile(retainedSidecarPath, "utf8");
+    assert.equal(gen2Policy.privatePracticeTemplate, undefined);
+    assert(gen2Policy.privatePractice !== undefined);
+    let pendingSidecarReceiptLookups = 0;
+    let pendingDanceOwnerContextLookups = 0;
+    const observedGen2Chain: Web2ChainAuthority = {
+      ...ctx.chain,
+      client: {
+        ...ctx.chain.client,
+        getTransactionReceipt: async (args) => {
+          if (
+            args.hash.toLowerCase() ===
+            retainedSidecar.transactionHash.toLowerCase()
+          ) {
+            pendingSidecarReceiptLookups++;
+          }
+          return ctx.chain.client.getTransactionReceipt(args);
+        },
+        readContract: async (args) => {
+          if (
+            args.address?.toLowerCase() === ctx.danceVerdicts.toLowerCase() &&
+            args.functionName === "ownerContext"
+          ) {
+            pendingDanceOwnerContextLookups++;
+          }
+          return ctx.chain.client.readContract(args);
+        },
+      },
+    };
+
     const startGen2Stack = async (opSuffix: string) => {
       const localCleanups: Array<() => Promise<void> | void> = [];
       try {
@@ -4403,7 +4814,7 @@ test(
             trust,
             policy: signedGen2Policy,
             lease,
-            chain: ctx.chain,
+            chain: observedGen2Chain,
             now: Date.now,
             publishing: {
               directory: wizardDir,
@@ -4801,6 +5212,32 @@ test(
         chainNow,
         chainBefore,
         `${phase}: zero new registration or activation sends allowed`,
+      );
+
+      // 0. Static Branch B skips pending-activation code even with
+      //    web2-activation-sidecar.json retained on disk in wizardDir.
+      assert.equal(
+        await readFile(retainedSidecarPath, "utf8"),
+        retainedSidecarBytes,
+        `${phase}: retained web2-activation-sidecar.json must stay intact in state`,
+      );
+      await assert.rejects(
+        () =>
+          readFile(
+            join(bindGen2Dir, "web2-private-practice-activation.json"),
+            "utf8",
+          ),
+        { code: "ENOENT" },
+      );
+      assert.equal(
+        pendingSidecarReceiptLookups,
+        0,
+        `${phase}: static gen-2 policy must not invoke pending-activation receipt verification`,
+      );
+      assert.equal(
+        pendingDanceOwnerContextLookups,
+        0,
+        `${phase}: static gen-2 policy must not invoke pending-activation Dance ownerContext read`,
       );
 
       // 1. Exact retained Approval 4 tx hash and receipt + ConfigurationPublished event.

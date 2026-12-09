@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { keccak256, zeroAddress, type Address, type Hex } from "viem";
-import { exact, hashJson, object } from "../../packages/community/common.ts";
+import { exact, object } from "../../packages/community/common.ts";
 import { parseEnrollment, wei } from "../../packages/community/hosted-enrollment.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
@@ -19,7 +19,6 @@ import {
   web2ApplicationReleaseBody,
   type Web2NativeOriginal,
 } from "../../packages/community/web2-native-business-binding.ts";
-import { readPrivatePracticeProfile } from "../../services/community-private-practice-profile.ts";
 import {
   canonicalDigest,
   readPrivateJSON,
@@ -29,13 +28,15 @@ import {
 } from "./installed-records.ts";
 import type { FullRelease } from "./installed-release.ts";
 import {
+  buildWeb2PrivatePracticeFromPolicy,
+  WEB2_DANCE_RENDERER_ACTOR_MODULE,
+  WEB2_OPERATOR_ACTOR_MODULE,
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
 import {
   readWeb2HostAdmission,
   type Web2InstallPlan,
-  type Web2PrivatePracticeRevisionBinding,
 } from "./web2-profile-authority.ts";
 import type { Web2InstallPlanSigningAdmission } from "./managed-key-channel.ts";
 
@@ -46,84 +47,129 @@ export interface RegisteredPlanPolicy {
   bindingPolicyFile?: string;
 }
 
-function privatePracticeRevisionFromRelease(
-  release: FullRelease,
+interface BindingPolicyDocument {
+  schema?: string;
+  installationId?: string;
+  generation?: number;
+  hostFingerprint?: string;
+  origin?: string;
+  preassignedCommunityKey?: Hex;
+  privatePractice?: Web2PrivatePracticePolicySelection;
+  privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
+}
+
+const PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES = new Set([
+  "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+  "STUDY_RUNTIME",
+  "STUDY_PRIVATE_V5_PROFILE",
+  "SPEECH_ADMISSION_CONFIG",
+  "SPEECH_BUDGET",
+  "KARAOKE_SERVICE_MODE",
+  "KARAOKE_OPERATOR",
+  "KARAOKE_OPERATOR_ADDRESS",
+  "KARAOKE_OPERATOR_ORIGIN",
+  "KARAOKE_COMMUNITY_ADDRESS",
+  "KARAOKE_PAYMENT_CHAIN_ID",
+  "KARAOKE_SIGNATURE_CHAIN_ID",
+  "KARAOKE_PAYMENT_ASSET",
+  "KARAOKE_RPC_URL",
+  "QUOTE_VALID_FROM",
+  "QUOTE_VALID_UNTIL",
+  "DANCE_PRIVATE_V2_POLICY_JSON",
+  "DANCE_PRIVATE_V2_SOURCE_JSON",
+  "DANCE_PRIVATE_V2_RENDERER",
+  "REWARDS_PROFILE_JSON",
+  "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC",
+  "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
+  "WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL",
+  "WEB2_REWARDS_MEGAPOT_RPC_URL",
+  "WEB2_REWARDS_STUDY_SOURCE_HASH",
+]);
+
+const PRIVATE_PRACTICE_SECRET_BINDING_NAMES = new Set([
+  "KARAOKE_SIGNER_PRIVATE_KEY",
+  "DANCE_PUBLISHER_PRIVATE_KEY",
+]);
+
+const PRIVATE_PRACTICE_ACTOR_MODULES = new Set<string>([
+  WEB2_OPERATOR_ACTOR_MODULE.output,
+  WEB2_DANCE_RENDERER_ACTOR_MODULE.output,
+]);
+
+function assertFullReleasePrivatePracticeMatches(
+  fullRelease: FullRelease,
   draft: LinuxWeb2Draft,
-): (Web2PrivatePracticeRevisionBinding & { communityId: Hex }) | undefined {
-  const bindings = release.graph.applicationBindings;
-  const profileText = bindings.find(
-    (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-  )?.text;
-  if (profileText === undefined) return undefined;
-  const expectedCommunityId = draft.enrollment.communityId.toLowerCase() as Hex;
-  assert(
-    draft.deployment.directoryProfile.communityId.toLowerCase() ===
-      expectedCommunityId,
+  durableScope: string,
+  selected: Web2PrivatePracticePolicySelection | undefined,
+) {
+  const actualApp = fullRelease.graph.applicationBindings.filter((entry) =>
+    PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES.has(entry.name),
   );
-  const profile = readPrivatePracticeProfile(profileText, {
-    communityId: expectedCommunityId,
-    installationId: draft.deployment.directoryProfile.installationId,
-    deploymentDigest: hashJson(draft.deployment),
-  });
-  assert(profile);
-  const studyText = bindings.find(
-    (entry) => entry.name === "STUDY_PRIVATE_V5_PROFILE",
-  )?.text;
-  const danceSourceText = bindings.find(
-    (entry) => entry.name === "DANCE_PRIVATE_V2_SOURCE_JSON",
-  )?.text;
-  const dancePolicyText = bindings.find(
-    (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
-  )?.text;
-  if (profile.activities.study || profile.activities.karaoke) {
-    assert(studyText !== undefined);
-  }
-  if (profile.activities.dance) {
-    assert(danceSourceText !== undefined && dancePolicyText !== undefined);
-  }
-  let studyContract: string | undefined;
-  if (studyText !== undefined) {
-    const study = object(JSON.parse(studyText));
+  const actualSecrets = fullRelease.graph.secretBindings.filter((entry) =>
+    PRIVATE_PRACTICE_SECRET_BINDING_NAMES.has(entry.name),
+  );
+  if (!selected) {
+    assert(actualApp.length === 0);
+    assert(actualSecrets.length === 0);
     assert(
-      typeof study.communityId === "string" &&
-        study.communityId.toLowerCase() === expectedCommunityId,
+      !fullRelease.graph.actors.some((actor) =>
+        PRIVATE_PRACTICE_ACTOR_MODULES.has(actor.module),
+      ),
     );
-    assert(typeof study.contract === "string");
-    studyContract = study.contract;
+    return;
   }
-  let danceContract: string | undefined;
-  if (danceSourceText !== undefined) {
-    const danceSource = object(JSON.parse(danceSourceText));
-    const domain = object(danceSource.domain);
-    const pin = object(danceSource.pin);
-    assert(
-      typeof domain.communityId === "string" &&
-        domain.communityId.toLowerCase() === expectedCommunityId,
-    );
-    assert(typeof pin.learningRecords === "string");
-    danceContract = pin.learningRecords;
+  const expected = buildWeb2PrivatePracticeFromPolicy(
+    draft.deployment,
+    durableScope,
+    selected,
+  );
+  const actualAppByName = new Map<string, (typeof actualApp)[number]>();
+  for (const entry of actualApp) {
+    assert(!actualAppByName.has(entry.name));
+    actualAppByName.set(entry.name, entry);
   }
-  if (studyContract && danceContract) {
-    assert(studyContract.toLowerCase() === danceContract.toLowerCase());
+  assert(actualAppByName.size === expected.applicationBindings.length);
+  for (const entry of expected.applicationBindings) {
+    const actual = actualAppByName.get(entry.name);
+    assert(actual && canonicalDigest(actual) === canonicalDigest(entry));
   }
-  const learningContract = (studyContract ?? danceContract)?.toLowerCase();
-  assert(learningContract);
-  const normalizedLearning = address(learningContract);
-  let configurationRevision: number | undefined;
-  if (dancePolicyText !== undefined) {
-    const dancePolicy = object(JSON.parse(dancePolicyText));
-    assert(
-      typeof dancePolicy.configurationRevision === "number" &&
-        Number.isSafeInteger(dancePolicy.configurationRevision) &&
-        dancePolicy.configurationRevision >= 2,
-    );
-    configurationRevision = dancePolicy.configurationRevision;
+  const actualSecretsByName = new Map<string, (typeof actualSecrets)[number]>();
+  for (const entry of actualSecrets) {
+    assert(!actualSecretsByName.has(entry.name));
+    actualSecretsByName.set(entry.name, entry);
   }
-  return {
-    communityId: expectedCommunityId,
-    learningContract: normalizedLearning,
-    ...(configurationRevision !== undefined ? { configurationRevision } : {}),
-  };
+  assert(actualSecretsByName.size === expected.secretBindings.length);
+  for (const entry of expected.secretBindings) {
+    const actual = actualSecretsByName.get(entry.name);
+    assert(actual && canonicalDigest(actual) === canonicalDigest(entry));
+  }
+  const expectedActorServices = new Set(
+    expected.actors.map((actor) => actor.service),
+  );
+  const actualActors = fullRelease.graph.actors.filter(
+    (actor) =>
+      expectedActorServices.has(actor.service) ||
+      PRIVATE_PRACTICE_ACTOR_MODULES.has(actor.module),
+  );
+  const actualActorsByService = new Map<
+    string,
+    (typeof actualActors)[number]
+  >();
+  for (const actor of actualActors) {
+    assert(!actualActorsByService.has(actor.service));
+    actualActorsByService.set(actor.service, actor);
+  }
+  assert(actualActorsByService.size === expected.actors.length);
+  for (const actor of expected.actors) {
+    const actual = actualActorsByService.get(actor.service);
+    assert(actual && canonicalDigest(actual) === canonicalDigest(actor));
+  }
+  for (const role of expected.requiredRoles) {
+    assert(fullRelease.graph.requiredRoles.includes(role));
+  }
+  for (const [role, root] of Object.entries(expected.stateRoots)) {
+    assert(fullRelease.graph.stateRoots[role] === root);
+  }
 }
 
 function registrationReceipt(draft: LinuxWeb2Draft) {
@@ -183,7 +229,31 @@ export async function verifyWeb2PlanForSigning(
   const document = draft.authorization && parseEnrollment(draft.authorization.enrollment);
   if (document) assert(document.plan.commitment === expected.commitment);
   const { op, receipt } = registrationReceipt(draft);
+  const signedPolicy = policy?.bindingPolicyFile
+    ? await readPrivateJSON<SignedRecord<BindingPolicyDocument>>(
+        policy.bindingPolicyFile,
+        16 * 1024 ** 2,
+      )
+    : undefined;
+  const policyBody = signedPolicy
+    ? verifyRecord(signedPolicy, trust)
+    : undefined;
+  if (policyBody) {
+    assert(
+      policyBody.schema === "pirate.web2-runtime-binding-policy/1" &&
+        policyBody.installationId === body.installationId &&
+        policyBody.generation === admission.generation &&
+        policyBody.hostFingerprint === admission.hostFingerprint &&
+        typeof policyBody.origin === "string" &&
+        policyBody.origin === draft.origin &&
+        policyBody.origin === config.app.origin &&
+        policyBody.origin === draft.deployment.origin,
+    );
+    assert(!(policyBody.privatePractice && policyBody.privatePracticeTemplate));
+  }
+  const staticPrivatePractice = policyBody?.privatePractice;
   if (evidence.schema === "pirate.linux-web2-installation-authorization/1") {
+    assert(!staticPrivatePractice);
     exact(evidence, [...commonEvidence, "enrollmentId", "controller", "enrollmentSha256", "expiresAt"]);
     assert(
       evidence.configurationSha256 === canonicalDigest(config) &&
@@ -231,8 +301,30 @@ export async function verifyWeb2PlanForSigning(
       canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)) === canonicalDigest(draft.deployment) &&
       release.publishingAttachmentDigest === body.publishingAttachmentDigest,
   );
-  if (evidence.configurationRevision === config.configurationRevision) {
+  if (signedPolicy) {
+    assert(
+      typeof bound.intent?.policyDigest === "string" &&
+        canonicalDigest(signedPolicy) === bound.intent.policyDigest,
+    );
+  }
+  if (
+    !staticPrivatePractice &&
+    evidence.configurationRevision === config.configurationRevision
+  ) {
     assert(evidence.configurationSha256 === canonicalDigest(config));
+    if (policyBody && bound.release) {
+      const fullRelease = verifyRecord(bound.release, trust);
+      assert(
+        canonicalDigest(web2ApplicationReleaseBody(fullRelease)) ===
+          canonicalDigest(release),
+      );
+      assertFullReleasePrivatePracticeMatches(
+        fullRelease,
+        draft,
+        admission.durableScope,
+        undefined,
+      );
+    }
   } else {
     assert(
       config.configurationRevision === 1 &&
@@ -241,47 +333,36 @@ export async function verifyWeb2PlanForSigning(
         Number.isSafeInteger(evidence.configurationRevision) &&
         evidence.configurationRevision >= 2,
     );
-    assert(policy.bindingPolicyFile);
-    const signedPolicy = await readPrivateJSON<
-      SignedRecord<{
-        schema?: string;
-        installationId?: string;
-        generation?: number;
-        hostFingerprint?: string;
-        preassignedCommunityKey?: Hex;
-        privatePractice?: Web2PrivatePracticePolicySelection;
-        privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
-      }>
-    >(policy.bindingPolicyFile, 16 * 1024 ** 2);
-    assert(
-      typeof bound.intent?.policyDigest === "string" &&
-        canonicalDigest(signedPolicy) === bound.intent.policyDigest,
-    );
-    const policyBody = verifyRecord(signedPolicy, trust);
-    assert(
-      policyBody.schema === "pirate.web2-runtime-binding-policy/1" &&
-        policyBody.installationId === body.installationId &&
-        policyBody.generation === admission.generation &&
-        policyBody.hostFingerprint === admission.hostFingerprint,
-    );
+    assert(signedPolicy && policyBody);
     const selected =
       policyBody.privatePractice ?? policyBody.privatePracticeTemplate;
     assert(selected);
     const ppRev = web2PrivatePracticeRevisionBinding(selected);
     const expectedCommunityId = draft.enrollment.communityId.toLowerCase() as Hex;
-    if (policyBody.preassignedCommunityKey !== undefined) {
-      assert(
-        directoryInstanceId(
-          draft.enrollment.profile.chainId,
-          sharedBytes32(policyBody.preassignedCommunityKey),
-        ).toLowerCase() === expectedCommunityId,
-      );
+    assert(
+      draft.deployment.directoryProfile.communityId.toLowerCase() ===
+        expectedCommunityId,
+    );
+    const preassignedCommunityId =
+      policyBody.preassignedCommunityKey !== undefined
+        ? (directoryInstanceId(
+            draft.enrollment.profile.chainId,
+            sharedBytes32(policyBody.preassignedCommunityKey),
+          ).toLowerCase() as Hex)
+        : undefined;
+    const danceCommunityId = selected.dance
+      ? (sharedBytes32(
+          selected.dance.source.domain.communityId,
+        ).toLowerCase() as Hex)
+      : undefined;
+    assert(
+      preassignedCommunityId !== undefined || danceCommunityId !== undefined,
+    );
+    if (preassignedCommunityId !== undefined) {
+      assert(preassignedCommunityId === expectedCommunityId);
     }
-    if (selected.dance) {
-      assert(
-        selected.dance.source.domain.communityId.toLowerCase() ===
-          expectedCommunityId,
-      );
+    if (danceCommunityId !== undefined) {
+      assert(danceCommunityId === expectedCommunityId);
     }
     if (bound.release) {
       const fullRelease = verifyRecord(bound.release, trust);
@@ -289,16 +370,11 @@ export async function verifyWeb2PlanForSigning(
         canonicalDigest(web2ApplicationReleaseBody(fullRelease)) ===
           canonicalDigest(release),
       );
-      const releasePpRev = privatePracticeRevisionFromRelease(
+      assertFullReleasePrivatePracticeMatches(
         fullRelease,
         draft,
-      );
-      assert(
-        releasePpRev &&
-          releasePpRev.communityId === expectedCommunityId &&
-          releasePpRev.learningContract.toLowerCase() ===
-            ppRev.learningContract.toLowerCase() &&
-          releasePpRev.configurationRevision === ppRev.configurationRevision,
+        admission.durableScope,
+        selected,
       );
     }
     assert(evidence.configurationRevision === (ppRev.configurationRevision ?? 2));

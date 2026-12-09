@@ -244,6 +244,18 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
   for (const record of c.registrations) {
     const r = authenticatedManagedRegistration(record, trust);
     requireOwnerGrantTime(r.grant, now);
+    const key = ownerBudgetKey(r.grant, "songs"),
+      limits = ownerLimitsDigest(r.grant),
+      assets: readonly OwnerBudgetAsset[] = [
+        "songs",
+        "pin_adds",
+        "pin_bytes",
+        "recognition_requests",
+        "post_fee_wei",
+      ];
+    for (const value of [key.scope, key.period]) {
+      insist(/^[A-Za-z0-9:_./-]{1,160}$/.test(value), "invalid_budget_scope");
+    }
     const existingRef = await db.withSession("first-primary").prepare(
       "SELECT record_json,state FROM managed_publishing_registrations WHERE admission_reference=?",
     ).bind(r.admissionReference).first<{ record_json: string; state: string }>();
@@ -260,23 +272,108 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
           canonical(prior.registrationOriginal) === canonical(r.registrationOriginal),
           "managed_original_conflict", 409);
         insist(prior.grant.expiresAt <= r.grant.validFrom, "owner_budget_window_overlap", 409);
-        insist(row.state !== "provisioning", "managed_original_conflict", 409);
+        insist(row.state !== "provisioning" && row.state !== "revoked", "managed_original_conflict", 409);
         if (row.state === "active") {
           insist(priorActive === undefined && (prior.grant.expiresAt <= now || c.disabledAdmissionReferences.includes(prior.admissionReference)),
             "managed_original_conflict", 409);
           priorActive = row.admission_reference;
         }
       }
+      const recordJson = canonical(record);
       const statements = [
         ...(priorActive ? [
-          db.prepare("UPDATE managed_publishing_registrations SET state='superseded' WHERE admission_reference=? AND original_id=? AND state='active'")
-            .bind(priorActive, r.scope.enrollmentId),
+          db.prepare(
+            `UPDATE managed_publishing_registrations SET state='superseded'
+             WHERE admission_reference=? AND original_id=? AND state='active'
+               AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE admission_reference=?)
+               AND NOT EXISTS(
+                 SELECT 1 FROM owner_budget_windows
+                 WHERE scope=?
+                   AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+               )`,
+          ).bind(
+            priorActive,
+            r.scope.enrollmentId,
+            r.admissionReference,
+            key.scope,
+            r.grant.validFrom,
+            r.grant.validFrom,
+            r.grant.expiresAt,
+            limits,
+          ),
         ] : []),
-        db.prepare("INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,'provisioning') ON CONFLICT DO NOTHING")
-          .bind(r.admissionReference, r.scope.enrollmentId, canonical(record)),
+        db.prepare(
+          `INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state)
+           SELECT ?,?,?,'provisioning' FROM (SELECT 1)
+           WHERE NOT EXISTS(
+             SELECT 1 FROM owner_budget_windows
+             WHERE scope=?
+               AND NOT (expires_at <= ? OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+           )
+           ON CONFLICT DO NOTHING`,
+        ).bind(
+          r.admissionReference,
+          r.scope.enrollmentId,
+          recordJson,
+          key.scope,
+          r.grant.validFrom,
+          r.grant.validFrom,
+          r.grant.expiresAt,
+          limits,
+        ),
+        // Atomically claim or advance the owner budget window and all five
+        // ceilings in the same plain D1 batch as the registration transition so
+        // no committed interruption point can leave a provisioning row without
+        // its window and ceilings, while preserving all prior counters.
+        db.prepare(
+          `INSERT INTO owner_budget_windows(scope,valid_from,expires_at,limits_sha256)
+           SELECT ?,?,?,? FROM (SELECT 1)
+           WHERE EXISTS(
+             SELECT 1 FROM managed_publishing_registrations
+             WHERE admission_reference=? AND record_json=? AND state='provisioning'
+           )
+           ON CONFLICT(scope) DO UPDATE SET
+             valid_from=excluded.valid_from,
+             expires_at=excluded.expires_at,
+             limits_sha256=excluded.limits_sha256
+           WHERE owner_budget_windows.expires_at <= excluded.valid_from`,
+        ).bind(
+          key.scope,
+          r.grant.validFrom,
+          r.grant.expiresAt,
+          limits,
+          r.admissionReference,
+          recordJson,
+        ),
+        ...assets.map((asset) =>
+          db.prepare(
+            `INSERT INTO spending_budgets(scope,period,asset,ceiling)
+             SELECT ?,?,?,? FROM (SELECT 1)
+             WHERE EXISTS(
+               SELECT 1 FROM managed_publishing_registrations
+               WHERE admission_reference=? AND record_json=? AND state='provisioning'
+             )
+               AND EXISTS(
+                 SELECT 1 FROM owner_budget_windows
+                 WHERE scope=? AND valid_from=? AND expires_at=? AND limits_sha256=?
+               )
+             ON CONFLICT DO NOTHING`,
+          ).bind(
+            key.scope,
+            key.period,
+            asset,
+            ownerBudgetCeiling(r.grant, asset),
+            r.admissionReference,
+            recordJson,
+            key.scope,
+            r.grant.validFrom,
+            r.grant.expiresAt,
+            limits,
+          ),
+        ),
       ];
       const results = await db.batch(statements);
-      insertedChanges = results.at(-1)!.meta.changes;
+      insertedChanges = results[priorActive ? 1 : 0]!.meta.changes;
     }
     await journal.registration(r, false);
     const state = await db.withSession("first-primary").prepare("SELECT state FROM managed_publishing_registrations WHERE admission_reference=?")
@@ -285,12 +382,11 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
     if (insertedChanges !== 1) {
       // A retry may confirm an already acquired window, but cannot reconstruct
       // missing counters after an interrupted/unknown provisioning attempt.
-      const key = ownerBudgetKey(r.grant, "songs"), assets: readonly OwnerBudgetAsset[] = ["songs", "pin_adds", "pin_bytes", "recognition_requests", "post_fee_wei"],
-        window = await db.withSession("first-primary").prepare("SELECT valid_from,expires_at,limits_sha256 FROM owner_budget_windows WHERE scope=?")
+      const window = await db.withSession("first-primary").prepare("SELECT valid_from,expires_at,limits_sha256 FROM owner_budget_windows WHERE scope=?")
           .bind(key.scope).first<{ valid_from: number; expires_at: number; limits_sha256: string }>(),
         budgets = await db.withSession("first-primary").prepare("SELECT asset,ceiling FROM spending_budgets WHERE scope=? AND period=?")
           .bind(key.scope, key.period).all<{ asset: string; ceiling: string }>();
-      insist(window?.valid_from === r.grant.validFrom && window.expires_at === r.grant.expiresAt && window.limits_sha256 === ownerLimitsDigest(r.grant) &&
+      insist(window?.valid_from === r.grant.validFrom && window.expires_at === r.grant.expiresAt && window.limits_sha256 === limits &&
         budgets.results.length === assets.length && assets.every(asset => budgets.results.some(row => row.asset === asset && row.ceiling === ownerBudgetCeiling(r.grant, asset))),
         "managed_provisioning_unknown", 503);
     }

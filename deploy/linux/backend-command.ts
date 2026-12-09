@@ -114,7 +114,7 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
       if (!/^[0-9]+$/.test(id)) continue;
       let text: string;
       try { text = await readFile("/proc/" + id + "/stat", "utf8"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+      catch (error) { if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) continue; throw error; }
       const fields = text.slice(text.lastIndexOf(")") + 2).split(/\s+/);
       if (Number(fields[3]) === (owned?.hostSession??child.pid)) descendants.push(Number(id));
     }
