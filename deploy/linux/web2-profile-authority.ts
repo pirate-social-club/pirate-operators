@@ -8,6 +8,7 @@ import {
 } from "viem";
 import {
   canonical,
+  CommunityError,
   exact,
   insist,
   object,
@@ -226,7 +227,12 @@ export async function authenticateWeb2Enrollment(
     "registration_not_confirmed",
   );
   const expectedHash = original.transactionHash;
-  const tx = await authority.client.getTransaction({ hash: expectedHash });
+  let tx: Awaited<ReturnType<typeof authority.client.getTransaction>>;
+  try {
+    tx = await authority.client.getTransaction({ hash: expectedHash });
+  } catch {
+    throw new CommunityError("original_install_transaction_unavailable", 503);
+  }
   insist(
     tx.type === "eip1559" &&
       tx.hash === expectedHash &&

@@ -12,6 +12,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 /** One-time host binding AFTER the Wizard retains its genuine enrollment.
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -62,6 +63,7 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import {
   applyWeb2TelegramToGraph,
   assertNoDirectTelegramGraphBindings,
@@ -275,7 +277,14 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     dirname(policy.currentAdmissionFile),
     "web2-private-practice-activation.json",
   );
-  const resolvePrivatePracticeRevision = async () => {
+  const pendingActivationScope = new AsyncLocalStorage<{
+    draft: LinuxWeb2Draft;
+    allowPendingActivation: boolean;
+  }>();
+  const resolvePrivatePracticeRevision = async (
+    draft?: LinuxWeb2Draft,
+    allowPendingActivation = false,
+  ) => {
     if (policy.privatePractice) {
       return web2PrivatePracticeRevisionBinding(policy.privatePractice);
     }
@@ -284,10 +293,23 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     try {
       raw = await readPrivateText(privatePracticeActivationFile);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") raw = "";
+      else throw error;
     }
-    if (!raw.length) return undefined;
+    if (!raw.length) {
+      const scoped = pendingActivationScope.getStore();
+      const targetDraft = draft ?? scoped?.draft;
+      const allowPending = allowPendingActivation || Boolean(scoped?.allowPendingActivation);
+      if (!allowPending || !targetDraft) return undefined;
+      const pending = await readConfirmedPendingPrivatePracticeActivation({
+        wizardDirectory,
+        privatePracticeActivationFile,
+        privatePracticeTemplate: policy.privatePracticeTemplate,
+        draft: targetDraft,
+        chain,
+      });
+      return pending?.revisionBinding;
+    }
     const planRecord = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"),
     );
@@ -452,6 +474,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   async function authenticate(
     draft: LinuxWeb2Draft,
     expectTemplateRevision = false,
+    allowPendingActivation = false,
   ) {
     live();
     await lease.assertHeld();
@@ -469,7 +492,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       );
     }
     const activePpRev =
-      (await resolvePrivatePracticeRevision()) ??
+      (await resolvePrivatePracticeRevision(draft, allowPendingActivation)) ??
       (expectTemplateRevision && policy.privatePracticeTemplate
         ? web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate)
         : undefined);
@@ -647,6 +670,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     bound: BoundRuntime,
     reselection?: LinuxWeb2Reselection | null,
     expectTemplateRevision = false,
+    allowPendingActivation = false,
   ): Promise<Web2InstallationHostInputs> {
     assert(bound.schema === "pirate.web2-bound-runtime/1");
     const draft = validateIntent(bound.intent);
@@ -664,10 +688,14 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       ) === canonicalDigest(web2ApplicationReleaseBody(bound.intent.release)),
       "application_release_identity_changed",
     );
-    await authenticate(draft, expectTemplateRevision);
+    await authenticate(draft, expectTemplateRevision, allowPendingActivation);
     if (bound.intent.publishingAttachment) {
       assert(publishing,"web2_publishing_authority_unavailable");
-      assert(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
+      const currentAttachment = await pendingActivationScope.run(
+        { draft, allowPendingActivation },
+        () => publishing.attachment(draft),
+      );
+      assert(canonical(currentAttachment) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
     }
     await retainWeb2Record(
       policy.bindingDirectory,
@@ -726,6 +754,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       currentAdmissionFile: policy.currentAdmissionFile,
       minimumGeneration: policy.generation,
       planDirectory: policy.bindingDirectory,
+      wizardDirectory,
       hostFingerprint: policy.hostFingerprint,
       nativeRuntimeDirectory: policy.nativeRuntimeDirectory,
       ...(policy.privatePracticeTemplate
@@ -766,13 +795,17 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
       assert(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
         "web2_original_installation_changed");
-      await authenticateReselection(chain, draft, commitment);
+      const activePpRev = await resolvePrivatePracticeRevision(draft, true);
+      const effectiveChain = activePpRev
+        ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
+        : chain;
+      await authenticateReselection(effectiveChain, draft, commitment);
       await checkCutover(prior);
       return successorFor(draft);
     },
     async retained(
       reselection?: LinuxWeb2Reselection | null,
-      options?: { expectTemplateRevision?: boolean },
+      options?: { expectTemplateRevision?: boolean; allowPendingActivation?: boolean },
     ) {
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
       if (bound) checkSuccessor(bound.intent.draft, reselection);
@@ -781,6 +814,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
             bound,
             reselection,
             Boolean(options?.expectTemplateRevision),
+            Boolean(options?.allowPendingActivation),
           )
         : null;
     },

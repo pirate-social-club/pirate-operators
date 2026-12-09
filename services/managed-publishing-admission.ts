@@ -1,7 +1,7 @@
 import { bytes32, canonical, hashJson, CommunityError, exact, insist, jsonBody, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
-import { claimOwnerWindow, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPublishingConfiguration,
+import { claimOwnerWindow, ownerBudgetKey, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
+import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPrivatePracticeTarget, managedPublishingConfiguration,
   ManagedPublishingJournal, managedDigest, selectionFor, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "./shared-recognition-configuration.ts";
 import type { ManagedEnv } from "./managed-moderation.ts";
@@ -40,10 +40,16 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
     insist(hashJson(plan.config) === r.configurationSha256, "managed_original_conflict", 409);
     await journal.registration(r, false); unchanged(); return plan.config;
   }
+  async function configuration(r: ManagedPublishingRegistration) {
+    await identity(r);
+    const c = await readPinnedManagedCommunity(r, {
+      expectedLearningRecords: managedPrivatePracticeTarget(config, r.scope.communityId),
+    });
+    await journal.registration(r, false); unchanged(); return c;
+  }
   async function current(r: ManagedPublishingRegistration) {
     insist(canonical(registration(r.admissionReference)) === canonical(r), "managed_original_conflict", 409);
-    await identity(r);
-    const c = await readPinnedManagedCommunity(r);
+    const c = await configuration(r);
     await journal.registration(r); requireOwnerGrantTime(r.grant); unchanged(); return c;
   }
   // W1 owns ManagedEnv.MANAGED_ADMISSION_GATE and its final shared definition.
@@ -81,17 +87,54 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
       },
     };
   }
-  return { config, journal, registration, identity, current, gate,
-    async forCommunity(communityId: string, mode: "read" | "effect" = "effect") {
-      const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
+  return { config, journal, registration, identity, configuration, current, gate,
+    async forCommunity(communityId: string, mode: "read" | "effect" = "effect", jobId?: string) {
+      if (mode === "effect") {
+        const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
+          JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
+          WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND r.state='active' AND a.state='attached' LIMIT 101`)
+          .bind(communityId).all<{ record_json: string }>();
+        insist(rows.results.length === 1, "managed_attachment_unavailable", 403);
+        const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(rows.results[0]!.record_json), r = authenticatedManagedRegistration(signed, trust);
+        await current(r);
+        insist((await journal.observation(r, selectionFor(r).selectionDigest)).state === "attached", "managed_attachment_unavailable", 503);
+        return r;
+      }
+      const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json,r.state FROM managed_publishing_registrations r
         JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
         WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND a.state='attached' LIMIT 101`)
-        .bind(communityId).all<{ record_json: string }>();
-      insist(rows.results.length === 1, "managed_attachment_unavailable", 403);
-      const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(rows.results[0]!.record_json), r = authenticatedManagedRegistration(signed, trust);
-      await (mode === "read" ? identity(r) : current(r));
-      insist((await journal.observation(r, selectionFor(r).selectionDigest)).state === "attached", "managed_attachment_unavailable", 503);
-      return r;
+        .bind(communityId).all<{ record_json: string; state: string }>();
+      insist(rows.results.length >= 1, "managed_attachment_unavailable", 403);
+      const candidates = rows.results.map(row => ({
+        state: row.state,
+        registration: authenticatedManagedRegistration(JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>, trust),
+      }));
+      let selected: ManagedPublishingRegistration | undefined;
+      if (typeof jobId === "string" && jobId.length > 0 && jobId.length <= 128) {
+        const reserved = await env.DB.withSession("first-primary").prepare(
+          "SELECT scope,period FROM spending_reservations WHERE reservation_id=? AND asset='songs' LIMIT 2",
+        ).bind(`owner-song:${jobId}`).all<{ scope: string; period: string }>();
+        if (reserved.results.length > 0) {
+          insist(reserved.results.length === 1, "managed_original_conflict", 409);
+          const { scope, period } = reserved.results[0]!;
+          const matched = candidates.filter(({ registration }) => {
+            const key = ownerBudgetKey(registration.grant, "songs");
+            return key.scope === scope && key.period === period;
+          });
+          insist(matched.length === 1, "managed_attachment_unavailable", 403);
+          selected = matched[0]!.registration;
+        }
+      }
+      if (!selected) {
+        const active = candidates.filter(row => row.state === "active");
+        insist(active.length <= 1, "managed_attachment_unavailable", 403);
+        const picked = active.length === 1 ? active[0] : (candidates.length === 1 ? candidates[0] : undefined);
+        insist(picked, "managed_attachment_unavailable", 403);
+        selected = picked.registration;
+      }
+      await identity(selected);
+      insist((await journal.observation(selected, selectionFor(selected).selectionDigest)).state === "attached", "managed_attachment_unavailable", 503);
+      return selected;
     },
     async fetch(request: Request): Promise<Response> {
       try {

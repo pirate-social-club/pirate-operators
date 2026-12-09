@@ -37,6 +37,7 @@ import { acrEndpoint } from "../packages/moderation/acrcloud.ts";
 import { adoptCuratedAdmission } from "../packages/moderation/adopt-curated.ts";
 
 import type { CatalogOwnerReleaseInputs } from "../packages/release/catalog-owner-release.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 const unavailableAdmissionGate:ManagedAdmissionGate={
@@ -46,6 +47,8 @@ const unavailableAdmissionGate:ManagedAdmissionGate={
 export interface ManagedEnv {
   /** Authenticated private NEW-effect composition; never parsed from requests. */
   MANAGED_ADMISSION_GATE?: ManagedAdmissionGate;
+  /** Authenticated private verified current configuration; never parsed from requests. */
+  MANAGED_CURRENT_CONFIGURATION?: () => Promise<CommunityConfig>;
   /** Trusted service composition for the external pinning provider. */
   PIN_TRANSPORT?: IpfsTransport;
   CATALOG_RELEASE_INPUTS?: CatalogOwnerReleaseInputs;
@@ -182,6 +185,7 @@ function configuration(env: ManagedEnv): ManagedService {
           directory.communityKey === pairing.communityKey && directory.installationId === pairing.installationId &&
           deployment.origin === pairing.communityOrigin && deployment.managedOrigin === serviceOrigin,
           "unpaired_directory_profile", 503);
+        if (env.MANAGED_CURRENT_CONFIGURATION) return env.MANAGED_CURRENT_CONFIGURATION();
         const web2Client = createPublicClient({chain, transport: http(deployment.rpcUrl,
           {retryCount: 0, timeout: 15000, fetchOptions: {redirect: "manual"}})});
         const read = await readWeb2Community(web2Client, directory,

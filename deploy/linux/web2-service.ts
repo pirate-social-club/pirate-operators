@@ -2,6 +2,7 @@
 /** Explicit persistent host-service entrypoint. Closing the paired setup is
  * separate from stopping this service. No detach, systemd mutation or adoption. */
 import assert from "node:assert/strict";
+import { insist } from "../../packages/community/common.ts";
 import { pathToFileURL } from "node:url";
 import { realpath } from "node:fs/promises";
 import { relative, isAbsolute, join } from "node:path";
@@ -145,7 +146,16 @@ export async function createWeb2BootstrapInstallation(
   const port: LinuxWeb2Installation = {
     checkRegisteredApproval: (selection, commitment) =>
       exclusive(async () => {
-        assert(installation?.checkRegisteredApproval && await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.checkRegisteredApproval,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         await installation.checkRegisteredApproval(selection, commitment);
       }),
     checkReselection: (draft, prior, commitment) =>
@@ -162,14 +172,26 @@ export async function createWeb2BootstrapInstallation(
       }),
     apply: (selection) =>
       exclusive(async () => {
-        assert(installation, "original_web2_runtime_unavailable");
-        assert(await binder.retained(),"original_web2_runtime_unavailable");
+        insist(installation, "original_web2_runtime_unavailable", 503);
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.apply(selection);
       }),
     checkPublishingActivation: (selection) =>
       exclusive(async () => {
-        assert(installation?.checkPublishingActivation, "original_web2_runtime_unavailable");
-        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.checkPublishingActivation,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.checkPublishingActivation(selection);
       }),
     activatePublishing: (selection, activationDigest) => {
@@ -177,8 +199,16 @@ export async function createWeb2BootstrapInstallation(
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
       const run = exclusive(async () => {
-        assert(installation?.activatePublishing, "original_web2_runtime_unavailable");
-        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.activatePublishing,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.activatePublishing(selection, activationDigest);
       }).finally(() => {
         if (inFlightActivation?.key === key) inFlightActivation = undefined;
@@ -188,13 +218,15 @@ export async function createWeb2BootstrapInstallation(
     },
     checkPrivatePracticeActivation: (selection) =>
       exclusive(async () => {
-        assert(
+        insist(
           installation?.checkPrivatePracticeActivation,
           "original_web2_runtime_unavailable",
+          503,
         );
-        assert(
+        insist(
           await binder.retained(undefined, { expectTemplateRevision: true }),
           "original_web2_runtime_unavailable",
+          503,
         );
         return installation.checkPrivatePracticeActivation(selection);
       }),
@@ -206,11 +238,16 @@ export async function createWeb2BootstrapInstallation(
       )
         return inFlightPrivatePracticeActivation.promise;
       const run = exclusive(async () => {
-        assert(
+        insist(
           installation?.activatePrivatePractice,
           "original_web2_runtime_unavailable",
+          503,
         );
-        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          await binder.retained(undefined, { allowPendingActivation: true }),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.activatePrivatePractice(selection, activationDigest);
       }).finally(() => {
         if (inFlightPrivatePracticeActivation?.key === key)
@@ -221,8 +258,12 @@ export async function createWeb2BootstrapInstallation(
     },
     status: (selection) =>
       exclusive(async () => {
-        assert(installation, "original_web2_runtime_unavailable");
-        assert(await binder.retained(),"original_web2_runtime_unavailable");
+        insist(installation, "original_web2_runtime_unavailable", 503);
+        insist(
+          await binder.retained(undefined, { allowPendingActivation: true }),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.status(selection);
       }),
     async close() {
@@ -235,7 +276,7 @@ export async function createWeb2BootstrapInstallation(
     port,
     resumeOriginal: () => resumeWithWeb2Journal(wizardDirectory, recoveryPolicy, async (journal) => {
       const fence = journal?.installationReselection;
-      const host = await binder.retained(fence);
+      const host = await binder.retained(fence, !fence ? { allowPendingActivation: true } : undefined);
       if (host) {
         installation = await createWeb2Installation(host, signal);
         if (fence) {

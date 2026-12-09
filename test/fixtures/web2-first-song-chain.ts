@@ -438,6 +438,66 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       unavailable: (value: boolean) => {
         unavailable = value;
       },
+      async deployLearningResultsV5(communityIdOverride?: Hex): Promise<Address> {
+        const lrArtifact = await artifact("LearningResultsV5");
+        const deployed = await deploy(lrArtifact, [
+          directory.address,
+          profile.directoryCodeHash,
+          communityIdOverride ?? profile.communityId,
+        ]);
+        await rpc("anvil_mine", ["0x40", "0x0"]);
+        return deployed.address;
+      },
+      async publishRevision(mutate: (current: typeof config) => typeof config) {
+        config = validateWeb2Configuration(
+          mutate(structuredClone(config)),
+          profile,
+        );
+        const bytes = new TextEncoder().encode(canonical(config)),
+          reference = await preparePin(bytes, "application/json");
+        contents.set(reference.uri.slice(7), bytes);
+        await write("configure", [
+          config.communityId,
+          BigInt(config.configurationRevision - 1),
+          {
+            controller: config.controller,
+            publisher: config.publisher,
+            operatorPayments: config.operatorPayments,
+            learningRecords: config.learningRecords,
+            sha256Digest: reference.sha256,
+            uri: reference.uri,
+          },
+        ]);
+        await rpc("anvil_mine", ["0x40", "0x0"]);
+        return config;
+      },
+      async publishPrivatePracticeRevision(learningRecords: Address) {
+        config = validateWeb2Configuration(
+          {
+            ...structuredClone(config),
+            configurationRevision: config.configurationRevision + 1,
+            learningRecords,
+          },
+          profile,
+        );
+        const bytes = new TextEncoder().encode(canonical(config)),
+          reference = await preparePin(bytes, "application/json");
+        contents.set(reference.uri.slice(7), bytes);
+        await write("configure", [
+          config.communityId,
+          BigInt(config.configurationRevision - 1),
+          {
+            controller: config.controller,
+            publisher: config.publisher,
+            operatorPayments: config.operatorPayments,
+            learningRecords: config.learningRecords,
+            sha256Digest: reference.sha256,
+            uri: reference.uri,
+          },
+        ]);
+        await rpc("anvil_mine", ["0x40", "0x0"]);
+        return config;
+      },
       async nextRevision() {
         config = validateWeb2Configuration(
           {
