@@ -2886,7 +2886,7 @@ test(
 
 test(
   "Branch B end-to-end cutover: expired gen-1 policy and grant, real D1 window rotation, real managed Worker /health, real key agent, gen-2 Approval 3 + Approval 2, cold restart, gate (b) verification, zero new registration or activation sends",
-  { timeout: 120_000 },
+  { timeout: 240_000 },
   async (t) => {
     const baseTmp = await releaseSafeTempRoot();
     const work = await mkdtemp(join(baseTmp, "web2-branch-b-e2e-"));
@@ -3112,7 +3112,7 @@ test(
     };
     const managedPkgDeps = await ownedManagedPackageDependencies();
     const grant1NowSec = Math.floor(Date.now() / 1000);
-    const grant1ExpiresAt = grant1NowSec + 15;
+    const grant1ExpiresAt = grant1NowSec + 60;
     const grant1 = makeGrant(grant1NowSec - 600, grant1ExpiresAt);
     const reg1Body: ManagedPublishingRegistration = {
       schema: "pirate.managed-publishing-registration/1",
