@@ -14,13 +14,24 @@ import {web2PublishingActivationBody} from "../../packages/community/web2-publis
 import {web2PrivatePracticeActivationBody} from "../../packages/community/web2-private-practice-activation.ts";
 import type {Web2RuntimeBindingPolicy} from "./web2-runtime-binding.ts";
 
+/** Per-exchange time limit shared by the managed key client and agent.
+ * Full-release and application-release signing re-verify the installed release
+ * inventory inside one exchange, which can exceed 5 s on warm or cold cache. */
+export const MANAGED_KEY_CHANNEL_TIMEOUT_MS = 60_000;
+export interface ManagedKeyChannelClock {
+  now?: () => number;
+  setTimeout?: (callback: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+}
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
-async function exchange(socket:Socket, request?:unknown):Promise<any> {
+async function exchange(socket:Socket, request?:unknown, clock?:ManagedKeyChannelClock):Promise<any> {
+  const schedule=clock?.setTimeout??((cb:()=>void,ms:number)=>setTimeout(cb,ms));
+  const cancel=clock?.clearTimeout??((handle:unknown)=>clearTimeout(handle as ReturnType<typeof setTimeout>));
   return await new Promise((resolve,reject)=>{
     const chunks:Buffer[]=[];let size=0,done=false;
-    const stop=(error?:Error)=>{if(done)return;done=true;clearTimeout(timer);if(error){socket.destroy();reject(error);} };
-    const timer=setTimeout(()=>stop(new Error("key_channel_timeout")),5000);
+    const stop=(error?:Error)=>{if(done)return;done=true;cancel(timer);if(error){socket.destroy();reject(error);} };
+    const timer=schedule(()=>stop(new Error("key_channel_timeout")),MANAGED_KEY_CHANNEL_TIMEOUT_MS);
     socket.on("error",e=>stop(e));socket.on("data",(b:Buffer)=>{
       size+=b.length;if(size>65536){stop(new Error("key_channel_limit"));return;} chunks.push(b);
       if(b.includes(10)) {
@@ -110,8 +121,9 @@ async function readCanonical(directory:string,kind:"intent"|"signed",digest:stri
 function exactKeys(value:Record<string,unknown>,keys:string[]) {
   assert.deepEqual(Object.keys(value).sort(),[...keys].sort(),"web2_record_signing_denied");
 }
-export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease;web2SigningDirectory?:string}) {
+export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease;web2SigningDirectory?:string;clock?:ManagedKeyChannelClock}) {
   assert(input.authenticationKey.byteLength===32);
+  const now=input.clock?.now??Date.now;
   const key=Buffer.from(input.authenticationKey);const expected=await lstat(input.socket);
   assert(expected.isSocket() && expected.uid===process.getuid!() && !(expected.mode&0o077));
   let disposed=false;
@@ -119,12 +131,12 @@ export async function createManagedKeyClient(input:{socket:string; installationI
     assert(!disposed);await input.lease.assertHeld();
     const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
-      nonce:randomBytes(24).toString("hex"),expiresAt:Date.now()+5000};
+      nonce:randomBytes(24).toString("hex"),expiresAt:now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS};
     const socket=connect(input.socket);
     try {
-      const response=await exchange(socket,{request,mac:mac(key,request)});
+      const response=await exchange(socket,{request,mac:mac(key,request)},input.clock);
       assert(response.requestNonce===request.nonce && response.installationId===input.installationId &&
-        response.expiresAt>=Date.now() && response.expiresAt<=request.expiresAt &&
+        response.expiresAt>=now() && response.expiresAt<=request.expiresAt &&
         authentic(response.mac,mac(key,{requestNonce:response.requestNonce,installationId:response.installationId,
           expiresAt:response.expiresAt,value:response.value})),"key_agent_authentication_failed");
       return response.value;
@@ -172,7 +184,9 @@ export async function startManagedKeyAgent(input:{
    * every Web2 record; admission never lives in mutable backend JSON. */
   web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[]};
   capturedRoots:string[];
+  clock?:ManagedKeyChannelClock;
 }) {
+  const now=input.clock?.now??Date.now;
   await privateDirectory(input.directory);assert(input.socket.startsWith(input.directory+"/") && input.authenticationKey.byteLength===32);
   for(const path of [input.directory,input.signingKeyFile,...input.keys.map(x=>x.path)])assert(input.capturedRoots.every(r=>path!==r && !path.startsWith(r+"/") && !r.startsWith(path+"/")),"managed_key_material_inside_cohort");
   const web2=input.web2Signing;
@@ -206,9 +220,9 @@ export async function startManagedKeyAgent(input:{
   }
   const key=Buffer.from(input.authenticationKey),nonces=new Set<string>();
   const server=createServer(socket=>{void(async()=>{
-    const packet=await exchange(socket);await input.lease.assertHeld();const r=packet.request;
+    const packet=await exchange(socket,undefined,input.clock);await input.lease.assertHeld();const r=packet.request;
     assert(authentic(packet.mac,mac(key,r)) && r.installationId===input.installationId &&
-      r.expiresAt>=Date.now() && r.expiresAt<=Date.now()+5000 && /^[a-f0-9]{48}$/.test(r.nonce) &&
+      r.expiresAt>=now() && r.expiresAt<=now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS && /^[a-f0-9]{48}$/.test(r.nonce) &&
       !nonces.has(r.nonce),"key_agent_request_denied");
     assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
