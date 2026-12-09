@@ -291,6 +291,8 @@ const web2Corrections: Record<string,string> = {
   web2_publishing_registration_required:"A confirmed on-chain community registration and retained original installation are required before activating.",
   web2_private_practice_template_unavailable:"This installation policy does not carry a signed private-practice activation template.",
   web2_private_practice_activation_changed:"The retained private-practice activation record differs from the confirmed on-chain activation. Inspect the host before retrying.",
+  web2_private_practice_activation_plan_missing:"The retained original installation plan is missing for private-practice activation. Reconcile installation status before retrying.",
+  web2_private_practice_activation_digest_invalid:"The private-practice activation request digest did not match the retained activation record. Reconcile before retrying.",
   original_install_transaction_unavailable:"The original registration transaction could not be read from the chain. Retry once the RPC node has the confirmed transaction.",
   original_web2_runtime_unavailable:"The original Web2 installation runtime is unavailable on this host. Reconcile installation status before retrying.",
   web2_managed_grant_admission_unavailable:"The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.",

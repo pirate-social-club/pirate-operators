@@ -2300,12 +2300,163 @@ test(
       wizardDir,
       new AbortController().signal,
     );
+    // F5: before resumeOriginal attaches the runtime, all four methods throw
+    // coded 503 CommunityError(original_web2_runtime_unavailable) rather than AssertionError.
+    const dummySelection = {
+      planId: "web2-" + ctx.enrollmentId.slice(2),
+      planDigest: hashText("dummy-plan"),
+      installationId: hostInstallationId,
+      binding: {
+        generation: 1,
+        planId: "web2-" + ctx.enrollmentId.slice(2),
+        durableScope,
+        releaseArtifactDigest: bootstrap.body.artifactDigest as Hex,
+        releaseSourceDigest: bootstrap.body.sourceDigest as Hex,
+        targetDigest: hashText("dummy-target"),
+        hostFingerprint,
+      },
+      summary: {
+        name: ctx.draftRegistered.name,
+        origin,
+        communityId: ctx.communityId,
+        controller: ctx.configRev1.controller,
+        publisher: ctx.configRev1.publisher,
+        registrationTransaction: ctx.regTxHash,
+        verifiedListing: false,
+        namesEnabled: false,
+        learningEnabled: false,
+        danceEnabled: false,
+      },
+    };
+    const expectUnavailable503 = (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "original_web2_runtime_unavailable" &&
+      err.status === 503;
+    await assert.rejects(
+      () => svc.port.checkRegisteredApproval!(dummySelection, {} as never),
+      expectUnavailable503,
+    );
+    await assert.rejects(
+      () => svc.port.apply(dummySelection),
+      expectUnavailable503,
+    );
+    await assert.rejects(
+      () => svc.port.checkPublishingActivation!(dummySelection),
+      expectUnavailable503,
+    );
+    await assert.rejects(
+      () => svc.port.activatePublishing!(dummySelection, hashText("act")),
+      expectUnavailable503,
+    );
     await svc.resumeOriginal();
     await svc.shutdownService();
+
+    // F4 positive: a host restarted during the Approval 4 safe-block window
+    // persisted confirmedOnChain: false; once the safe block passes, chain
+    // proof succeeds and restart boot recovers without deadlock.
+    await writeFile(
+      sidecarPath,
+      canonical({ ...validSidecar, confirmedOnChain: false }) + "\n",
+      { mode: 0o600 },
+    );
+    const verifiedUnflagged = await readConfirmedPendingPrivatePracticeActivation({
+      wizardDirectory: wizardDir,
+      privatePracticeActivationFile: ppActFile,
+      privatePracticeTemplate: template,
+      draft: ctx.draftRegistered,
+      chain: ctx.chain,
+    });
+    assert(verifiedUnflagged !== null);
+    assert.equal(verifiedUnflagged.configurationRevision, 2);
+    assert.equal(
+      verifiedUnflagged.activationTransactionHash,
+      publishTxHash.toLowerCase(),
+    );
+    assert.equal(verifiedUnflagged.learningRecords, ctx.learningResults);
+    const resumedUnflagged = await binderRestart.retained(undefined, {
+      allowPendingActivation: true,
+    });
+    assert(resumedUnflagged !== null);
+    const svcUnflagged = await createWeb2BootstrapInstallation(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedPolicy,
+        lease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+      new AbortController().signal,
+    );
+    await svcUnflagged.resumeOriginal();
+    await svcUnflagged.shutdownService();
+    await writeFile(sidecarPath, validSidecarText, { mode: 0o600 });
+
+    // F4 negative: receipt txHash or blockHash disagreeing with
+    // read.configurationEvidence.log must fail closed even if a receipt returns
+    // a matching ConfigurationPublished log.
+    const realPublishReceipt = await ctx.client.getTransactionReceipt({
+      hash: publishTxHash,
+    });
+    const mismatchedTxHash = ("0x" + "9".repeat(64)) as Hex;
+    await writeFile(
+      sidecarPath,
+      canonical({ ...validSidecar, transactionHash: mismatchedTxHash }) + "\n",
+      { mode: 0o600 },
+    );
+    const chainWithMismatchedTxReceipt: Web2ChainAuthority = {
+      ...ctx.chain,
+      client: {
+        ...ctx.chain.client,
+        getTransactionReceipt: async (args) =>
+          args.hash.toLowerCase() === mismatchedTxHash
+            ? { ...realPublishReceipt, transactionHash: mismatchedTxHash }
+            : ctx.chain.client.getTransactionReceipt(args),
+      },
+    };
+    assert.equal(
+      await readConfirmedPendingPrivatePracticeActivation({
+        wizardDirectory: wizardDir,
+        privatePracticeActivationFile: ppActFile,
+        privatePracticeTemplate: template,
+        draft: ctx.draftRegistered,
+        chain: chainWithMismatchedTxReceipt,
+      }),
+      null,
+      "mismatched txHash against read.configurationEvidence.log must fail closed",
+    );
+    await writeFile(sidecarPath, validSidecarText, { mode: 0o600 });
+    const chainWithMismatchedBlockHash: Web2ChainAuthority = {
+      ...ctx.chain,
+      client: {
+        ...ctx.chain.client,
+        getTransactionReceipt: async (args) =>
+          args.hash.toLowerCase() === publishTxHash.toLowerCase()
+            ? { ...realPublishReceipt, blockHash: ("0x" + "8".repeat(64)) as Hex }
+            : ctx.chain.client.getTransactionReceipt(args),
+      },
+    };
+    assert.equal(
+      await readConfirmedPendingPrivatePracticeActivation({
+        wizardDirectory: wizardDir,
+        privatePracticeActivationFile: ppActFile,
+        privatePracticeTemplate: template,
+        draft: ctx.draftRegistered,
+        chain: chainWithMismatchedBlockHash,
+      }),
+      null,
+      "mismatched blockHash against read.configurationEvidence.log must fail closed",
+    );
 
     // Negative fail-closed tamper checks.
     for (const [label, mutated] of [
       ["live:true", { ...validSidecar, live: true }],
+      ["confirmedOnChain:string", { ...validSidecar, confirmedOnChain: "true" }],
       ["wrong txHash", { ...validSidecar, transactionHash: ctx.regTxHash }],
       ["wrong sha256", { ...validSidecar, configurationSha256: "0x" + "1".repeat(64) }],
       ["wrong expiry", { ...validSidecar, expiresAtSeconds: validSidecar.expiresAtSeconds + 1 }],
@@ -2652,6 +2803,7 @@ test(
         currentAdmissionFile: policyBody.currentAdmissionFile,
         boundRuntimeFile,
         registrationAuthority: regAuthority,
+        bindingPolicyFile: policyFile,
       },
     };
     const keyAgent = await startManagedKeyAgent({
@@ -2880,6 +3032,278 @@ test(
       },
       trust,
       handoffDir,
+    );
+
+    // 8. F1 negative: omitting registeredPlan.bindingPolicyFile must fail closed
+    //    on any revision change even when bound.release is validly signed.
+    const { bindingPolicyFile: _omittedPolicy, ...registeredPlanNoPolicy } =
+      planAdmission.registeredPlan!;
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        {
+          ...planAdmission,
+          registeredPlan: registeredPlanNoPolicy,
+        },
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 9. F1 negative: validly signed bound.release disagreeing with bindingPolicyFile's
+    //    learningContract must be refused for both the policy's and the attacker's contract.
+    const attackerLearning = "0x000000000000000000000000000000000000cafe" as Address;
+    const mismatchedLearningRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.map((b) => {
+          if (b.name === "STUDY_PRIVATE_V5_PROFILE" && b.text) {
+            const parsed = JSON.parse(b.text) as Record<string, unknown>;
+            return {
+              ...b,
+              text: JSON.stringify({ ...parsed, contract: attackerLearning }),
+            };
+          }
+          if (b.name === "DANCE_PRIVATE_V2_SOURCE_JSON" && b.text) {
+            const parsed = JSON.parse(b.text) as {
+              pin: Record<string, unknown>;
+              [k: string]: unknown;
+            };
+            return {
+              ...b,
+              text: JSON.stringify({
+                ...parsed,
+                pin: { ...parsed.pin, learningRecords: attackerLearning },
+              }),
+            };
+          }
+          return b;
+        }),
+      },
+    };
+    const mismatchedLearningBoundPath = join(
+      work,
+      "mismatched-learning-bound.json",
+    );
+    await writeFile(
+      mismatchedLearningBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        release: signRecord(mismatchedLearningRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(mismatchedLearningRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    const mismatchedLearningAdmission = {
+      ...planAdmission,
+      registeredPlan: {
+        ...planAdmission.registeredPlan!,
+        boundRuntimeFile: mismatchedLearningBoundPath,
+      },
+    };
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        mismatchedLearningAdmission,
+        trust,
+        handoffDir,
+      ),
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        {
+          ...validRev2Plan,
+          enrollment: {
+            ...validRev2Plan.enrollment,
+            configurationSha256: canonicalDigest({
+              ...configRev2,
+              learningRecords: attackerLearning,
+            }),
+          },
+        } as unknown as Record<string, unknown>,
+        mismatchedLearningAdmission,
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 10. F1 negative: song-only bindingPolicyFile (no privatePractice or
+    //     privatePracticeTemplate) refuses rev-2 even when bound.release claims
+    //     private-practice bindings and intent.policyDigest matches the song-only policy.
+    const { privatePractice: _droppedPp, ...songOnlyPolicyBody } = policyBody;
+    const signedSongOnlyPolicy = signRecord(songOnlyPolicyBody, trust, pkcs8);
+    const songOnlyPolicyFile = join(work, "song-only-policy.json");
+    await writeFile(
+      songOnlyPolicyFile,
+      canonical(signedSongOnlyPolicy) + "\n",
+      { mode: 0o600 },
+    );
+    const songOnlyPolicyBoundPath = join(work, "song-only-policy-bound.json");
+    await writeFile(
+      songOnlyPolicyBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: { policyDigest: canonicalDigest(signedSongOnlyPolicy) },
+        release: boundObj.release,
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        {
+          ...planAdmission,
+          registeredPlan: {
+            ...planAdmission.registeredPlan!,
+            boundRuntimeFile: songOnlyPolicyBoundPath,
+            bindingPolicyFile: songOnlyPolicyFile,
+          },
+        },
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 11. F1 negative: missing bound.intent must be refused even when both
+    //     bound.release and bindingPolicyFile are valid.
+    const missingIntentBoundPath = join(work, "missing-intent-bound.json");
+    await writeFile(
+      missingIntentBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        release: boundObj.release,
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        {
+          ...planAdmission,
+          registeredPlan: {
+            ...planAdmission.registeredPlan!,
+            boundRuntimeFile: missingIntentBoundPath,
+          },
+        },
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 12. F1 negative: bound.release with wrong communityId in STUDY_PRIVATE_V5_PROFILE
+    //     must be refused.
+    const wrongCommunityRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.map((b) => {
+          if (b.name === "STUDY_PRIVATE_V5_PROFILE" && b.text) {
+            const parsed = JSON.parse(b.text) as Record<string, unknown>;
+            return {
+              ...b,
+              text: JSON.stringify({
+                ...parsed,
+                communityId: "0x" + "a".repeat(64),
+              }),
+            };
+          }
+          return b;
+        }),
+      },
+    };
+    const wrongCommunityBoundPath = join(work, "wrong-community-bound.json");
+    await writeFile(
+      wrongCommunityBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        release: signRecord(wrongCommunityRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(wrongCommunityRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        {
+          ...planAdmission,
+          registeredPlan: {
+            ...planAdmission.registeredPlan!,
+            boundRuntimeFile: wrongCommunityBoundPath,
+          },
+        },
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 13. F1 negative: when policy omits dance (configurationRevision undefined),
+    //     only revision 2 is permitted; revision 3 must be refused.
+    const { dance: _droppedDance, ...studyOnlyPp } = ppPolicy;
+    const signedStudyOnlyPolicy = signRecord(
+      { ...policyBody, privatePractice: studyOnlyPp },
+      trust,
+      pkcs8,
+    );
+    const studyOnlyPolicyFile = join(work, "study-only-policy.json");
+    await writeFile(
+      studyOnlyPolicyFile,
+      canonical(signedStudyOnlyPolicy) + "\n",
+      { mode: 0o600 },
+    );
+    const studyOnlyBoundPath = join(work, "study-only-bound.json");
+    await writeFile(
+      studyOnlyBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: { policyDigest: canonicalDigest(signedStudyOnlyPolicy) },
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    const studyOnlyAdmission = {
+      ...planAdmission,
+      registeredPlan: {
+        ...planAdmission.registeredPlan!,
+        boundRuntimeFile: studyOnlyBoundPath,
+        bindingPolicyFile: studyOnlyPolicyFile,
+      },
+    };
+    await verifyWeb2PlanForSigning(
+      validRev2Plan as unknown as Record<string, unknown>,
+      studyOnlyAdmission,
+      trust,
+      handoffDir,
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        {
+          ...validRev2Plan,
+          enrollment: {
+            ...validRev2Plan.enrollment,
+            configurationRevision: 3,
+            configurationSha256: canonicalDigest({
+              ...configRev2,
+              configurationRevision: 3,
+            }),
+          },
+        } as unknown as Record<string, unknown>,
+        studyOnlyAdmission,
+        trust,
+        handoffDir,
+      ),
     );
   },
 );

@@ -146,7 +146,16 @@ export async function createWeb2BootstrapInstallation(
   const port: LinuxWeb2Installation = {
     checkRegisteredApproval: (selection, commitment) =>
       exclusive(async () => {
-        assert(installation?.checkRegisteredApproval && await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.checkRegisteredApproval,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         await installation.checkRegisteredApproval(selection, commitment);
       }),
     checkReselection: (draft, prior, commitment) =>
@@ -163,14 +172,26 @@ export async function createWeb2BootstrapInstallation(
       }),
     apply: (selection) =>
       exclusive(async () => {
-        assert(installation, "original_web2_runtime_unavailable");
-        assert(await binder.retained(),"original_web2_runtime_unavailable");
+        insist(installation, "original_web2_runtime_unavailable", 503);
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.apply(selection);
       }),
     checkPublishingActivation: (selection) =>
       exclusive(async () => {
-        assert(installation?.checkPublishingActivation, "original_web2_runtime_unavailable");
-        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.checkPublishingActivation,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.checkPublishingActivation(selection);
       }),
     activatePublishing: (selection, activationDigest) => {
@@ -178,8 +199,16 @@ export async function createWeb2BootstrapInstallation(
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
       const run = exclusive(async () => {
-        assert(installation?.activatePublishing, "original_web2_runtime_unavailable");
-        assert(await binder.retained(), "original_web2_runtime_unavailable");
+        insist(
+          installation?.activatePublishing,
+          "original_web2_runtime_unavailable",
+          503,
+        );
+        insist(
+          await binder.retained(),
+          "original_web2_runtime_unavailable",
+          503,
+        );
         return installation.activatePublishing(selection, activationDigest);
       }).finally(() => {
         if (inFlightActivation?.key === key) inFlightActivation = undefined;

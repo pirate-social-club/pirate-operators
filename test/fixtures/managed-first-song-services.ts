@@ -143,10 +143,221 @@ async function packageMigrationDirectories(inputs: {
   }
   return await cachedPackageMigrations;
 }
+const cachedBundles = new Map<string, Promise<string>>();
 async function bundle(entry: string) {
-  const result = await build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm",
-    target: "es2024", external: ["node:*"], logLevel: "silent" });
-  return result.outputFiles[0]!.text;
+  let pending = cachedBundles.get(entry);
+  if (!pending) {
+    pending = build({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      platform: "browser",
+      format: "esm",
+      target: "es2024",
+      external: ["node:*"],
+      logLevel: "silent",
+    }).then((result) => result.outputFiles[0]!.text);
+    cachedBundles.set(entry, pending);
+  }
+  return await pending;
+}
+
+type ProxyRunner = <T>(work: () => Promise<T>) => Promise<T>;
+
+function createProxyQueue(): ProxyRunner {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = tail.then(work, work);
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+interface SerializedStatement {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+}
+
+function serializeD1Database(
+  getRaw: () => D1Database,
+  run: ProxyRunner,
+): D1Database {
+  const makeStatement = (
+    sql: string,
+    params: readonly unknown[],
+    sessionConstraint?: string,
+  ): D1PreparedStatement => {
+    const buildStatement = (): D1PreparedStatement => {
+      const target =
+        sessionConstraint !== undefined
+          ? getRaw().withSession(sessionConstraint)
+          : getRaw();
+      const stmt = target.prepare(sql);
+      return params.length > 0 ? stmt.bind(...params) : stmt;
+    };
+    return {
+      sql,
+      params,
+      bind(...values: unknown[]) {
+        return makeStatement(sql, values, sessionConstraint);
+      },
+      first<T = Record<string, unknown>>(colName?: string) {
+        return run(() =>
+          colName !== undefined
+            ? buildStatement().first<T>(colName)
+            : buildStatement().first<T>(),
+        ) as Promise<T | null>;
+      },
+      run<T = Record<string, unknown>>() {
+        return run(() => buildStatement().run<T>());
+      },
+      all<T = Record<string, unknown>>() {
+        return run(() => buildStatement().all<T>());
+      },
+      raw<T = unknown[]>(options?: { columnNames?: boolean }) {
+        return run(
+          () =>
+            (options !== undefined
+              ? buildStatement().raw(options as never)
+              : buildStatement().raw()) as Promise<T[]>,
+        );
+      },
+    } as unknown as D1PreparedStatement;
+  };
+  const makeSession = (constraint?: string): D1DatabaseSession =>
+    ({
+      prepare(sql: string) {
+        return makeStatement(sql, [], constraint);
+      },
+      batch<T = unknown>(statements: D1PreparedStatement[]) {
+        return run(() => {
+          const target = getRaw().withSession(constraint);
+          return target.batch<T>(
+            statements.map((entry) => {
+              const s = entry as unknown as SerializedStatement;
+              const stmt = target.prepare(s.sql);
+              return s.params.length > 0 ? stmt.bind(...s.params) : stmt;
+            }),
+          );
+        });
+      },
+      getBookmark() {
+        return null;
+      },
+    }) as D1DatabaseSession;
+  return {
+    prepare(sql: string) {
+      return makeStatement(sql, []);
+    },
+    batch<T = unknown>(statements: D1PreparedStatement[]) {
+      return run(() => {
+        const target = getRaw();
+        return target.batch<T>(
+          statements.map((entry) => {
+            const s = entry as unknown as SerializedStatement;
+            const stmt = target.prepare(s.sql);
+            return s.params.length > 0 ? stmt.bind(...s.params) : stmt;
+          }),
+        );
+      });
+    },
+    exec(sql: string) {
+      return run(() => getRaw().exec(sql));
+    },
+    dump() {
+      return run(() => getRaw().dump());
+    },
+    withSession(constraint?: string) {
+      return makeSession(constraint);
+    },
+  } as D1Database;
+}
+
+function cloneR2Meta(obj: R2Object): R2Object {
+  const customMetadata = obj.customMetadata
+    ? { ...obj.customMetadata }
+    : undefined;
+  const httpMetadata = obj.httpMetadata ? { ...obj.httpMetadata } : undefined;
+  return {
+    key: obj.key,
+    version: obj.version,
+    size: obj.size,
+    etag: obj.etag,
+    httpEtag: obj.httpEtag,
+    uploaded: obj.uploaded,
+    ...(customMetadata ? { customMetadata } : {}),
+    ...(httpMetadata ? { httpMetadata } : {}),
+  } as R2Object;
+}
+
+function serializeR2Bucket(raw: R2Bucket, run: ProxyRunner): R2Bucket {
+  return {
+    head(key: string) {
+      return run(async () => {
+        const obj = await raw.head(key);
+        return obj ? cloneR2Meta(obj) : null;
+      });
+    },
+    get(key: string, options?: R2GetOptions) {
+      return run(async () => {
+        const obj =
+          options !== undefined
+            ? await raw.get(key, options)
+            : await raw.get(key);
+        if (!obj) return null;
+        const meta = cloneR2Meta(obj);
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        return {
+          ...meta,
+          bodyUsed: false,
+          get body() {
+            return new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes.slice());
+                controller.close();
+              },
+            });
+          },
+          arrayBuffer: async () => bytes.slice().buffer,
+          bytes: async () => bytes.slice(),
+          text: async () => new TextDecoder().decode(bytes),
+          json: async <T>() => JSON.parse(new TextDecoder().decode(bytes)) as T,
+          blob: async () => new Blob([bytes]),
+        } as R2ObjectBody;
+      });
+    },
+    put(
+      key: string,
+      value: Parameters<R2Bucket["put"]>[1],
+      options?: R2PutOptions,
+    ) {
+      return run(async () => {
+        const obj =
+          options !== undefined
+            ? await raw.put(key, value, options)
+            : await raw.put(key, value);
+        return obj ? cloneR2Meta(obj) : null;
+      });
+    },
+    delete(keys: string | string[]) {
+      return run(() => raw.delete(keys));
+    },
+    list(options?: R2ListOptions) {
+      return run(async () => {
+        const res =
+          options !== undefined ? await raw.list(options) : await raw.list();
+        return {
+          objects: res.objects.map(cloneR2Meta),
+          truncated: res.truncated,
+          delimitedPrefixes: [...res.delimitedPrefixes],
+          ...(res.truncated ? { cursor: res.cursor } : {}),
+        } as R2Objects;
+      });
+    },
+  } as unknown as R2Bucket;
 }
 export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean; confirmPins?: boolean } = {}) {
   const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
@@ -170,6 +381,15 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       signer: signer.address.toLowerCase(), providerBindingSha256: hashJson(binding) },
     profile: RecognitionProfile = { ...profileBody, sha256: hashJson(profileBody) };
   const chain = await web2SongChain(profile, { evidenceDirectory: join(evidenceRoot, runId, "chain") }); cleanups.push(() => chain.close());
+  const managedCode = await bundle("services/managed-publishing-worker.ts"), recognitionCode = await bundle("services/shared-recognition-worker.ts");
+  const community = await communityRuntime(); cleanups.push(() => community.dispose());
+  const runCommunityProxy = createProxyQueue();
+  const communityDb = serializeD1Database(() => community.db, runCommunityProxy);
+  const communityMedia = serializeR2Bucket(community.media, runCommunityProxy);
+  for (const name of ["0011_manual_rewards.sql", "0012_owner_budget_windows.sql"])
+    await schema(communityDb, "apps/community-wizard/infra/migrations/" + name);
+  await communityDb.batch(catalogPhaseTransitionStatements(communityDb, await readFile("packages/community/catalog-phase-rebuild.sql", "utf8")));
+  await schema(communityDb, "packages/community/catalog-obligation.sql");
   const pair = generateKeyPairSync("ed25519"),
     privateIssuer = pair.privateKey.export({ format: "der", type: "pkcs8" }),
     trust: TrustAnchor = { keyId: "fixture-pirate-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
@@ -199,7 +419,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
     recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
       quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
-  const managedCode = await bundle("services/managed-publishing-worker.ts"), recognitionCode = await bundle("services/shared-recognition-worker.ts");
   const managedBindings = { MANAGED_PUBLISHING_PROFILE: "managed-web2", MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(options.deferredOriginal ? { ...publishing, registrations: [] } : publishing),
     SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust), SERVICE_ORIGIN: registration.serviceOrigin, SERVICE_PROFILE_HASH: hashText("managed fixture profile"),
     SERVICE_BUDGET_PERIOD: "managed-fixture", SERVICE_REQUEST_CAP: "8", ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
@@ -208,7 +427,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const recognitionBindings = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing), RECOGNITION_CONFIGURATION_JSON: canonical(sign(recognition)), SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
     RECOGNITION_SIGNER_PRIVATE_KEY: signerKey, ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
     ACRCLOUD_ACCESS_SECRET: credentials.accessSecret, ACRCLOUD_CATALOG_TOKEN: "explicit-outside-provider-fixture-token" };
-  const community = await communityRuntime(); cleanups.push(() => community.dispose());
   let providerRequests = 0, uploads = 0, identifies = 0, deletes = 0, lostUpload = false, lostIdentify = false, providerOutage = false, consume = true, pinAdds = 0;
   let canonicalActionHook: { action: string; run(): Promise<unknown> } | undefined;
   const files = new Map<string, { id: number; bucket_id: number; title: string; acr_id: string; state: number; user_defined: unknown }>();
@@ -290,10 +508,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     retention: "Owned actual managed/recognition D1 files retained in private inherited TMPDIR; no keys or credentials copied" }), { mode: 0o600 });
   const optionsForRuntime = () => ({ d1Persist: join(runtimeState, "d1"), workers: [{ name: "managed", ...managedOptions() }, { name: "recognition", ...recognitionOptions() }] });
   const runtime = new Miniflare(optionsForRuntime());
+  const runRuntimeProxy = createProxyQueue();
   async function updateRuntime() {
-    await runtime.setOptions(optionsForRuntime());
-    // Miniflare poisons old stubs on restart; reopen the same durable DBs.
-    db = await runtime.getD1Database("DB", "managed"); recognitionDb = await runtime.getD1Database("DB", "recognition");
+    await runRuntimeProxy(async () => {
+      await runtime.setOptions(optionsForRuntime());
+      // Miniflare poisons old stubs on restart; reopen the same durable DBs.
+      rawDb = await runtime.getD1Database("DB", "managed");
+      rawRecognitionDb = await runtime.getD1Database("DB", "recognition");
+    });
   }
   cleanups.push(() => runtime.dispose());
   const recognitionFetch = async (url: string, init: RequestInit) =>
@@ -303,7 +525,9 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     lease: Awaited<ReturnType<typeof acquireOperation>> | undefined,
     installed: SignedRecord<InstalledWeb2ManagedServiceInputs> | undefined, lost: string | undefined,
     redirect = false, attachCalls = 0, crossed = 0, root: string | undefined;
-  let db = await runtime.getD1Database("DB", "managed"), recognitionDb = await runtime.getD1Database("DB", "recognition");
+  let rawDb = await runtime.getD1Database("DB", "managed"), rawRecognitionDb = await runtime.getD1Database("DB", "recognition");
+  const db = serializeD1Database(() => rawDb, runRuntimeProxy),
+    recognitionDb = serializeD1Database(() => rawRecognitionDb, runRuntimeProxy);
   const rows = async () => (await db.prepare("SELECT * FROM managed_publishing_admissions ORDER BY original_id").all()).results;
   const budgets = async () => (await db.prepare("SELECT * FROM spending_budgets ORDER BY scope,period,asset").all()).results;
   function recognitionRecoveryWakes() {
@@ -331,10 +555,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     await runAlchemyD1Migrations(recognitionDb, pkgDirs.recognitionMigrationsDir);
     if (!options.deferredOriginal) await provisionManagedPublishingInputs(db, publishing, trust);
     await provisionSharedRecognitionInputs(recognitionDb, sign(recognition), trust);
-    for (const name of ["0011_manual_rewards.sql", "0012_owner_budget_windows.sql"])
-      await schema(community.db, "apps/community-wizard/infra/migrations/" + name);
-    await community.db.batch(catalogPhaseTransitionStatements(community.db, await readFile("packages/community/catalog-phase-rebuild.sql", "utf8")));
-    await schema(community.db, "packages/community/catalog-obligation.sql");
     http = await canonicalHttpFixture(new Map([
       [registration.serviceOrigin, async (request: Request) => nodeResponse(await runtime.dispatchFetch(request.url, await workerRequestInit(request)))],
       [registration.scope.origin, async (request: Request) => {
@@ -391,13 +611,13 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         custodyBindingDigest: registration.custody.custodyBindingDigest },
       attachment = { ...attachmentBody, digest: hashJson(attachmentBody) };
     let activeGrant = grant, activeSignedOwner = signedOwner, activeAuthorization = authorization, activeAttachment = attachment;
-    const ownerPorts = (config: ReturnType<typeof chain.current>) => ownerSongRuntime({ DB: community.db, MEDIA: community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+    const ownerPorts = (config: ReturnType<typeof chain.current>) => ownerSongRuntime({ DB: communityDb, MEDIA: communityMedia, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
         MANAGED_PROFILE_HASH: managedBindings.SERVICE_PROFILE_HASH, OWNER_GRANT_JSON: canonical(activeGrant), OWNER_AUTHORIZATION_JSON: canonical(activeSignedOwner),
         ...(options.typedOwnerAuthorization ? { WEB2_PUBLISHING_ATTACHMENT_JSON: canonical(activeAttachment), WEB2_PUBLISHING_ATTACHMENT_SHA256: activeAttachment.digest,
           WEB2_PUBLISHING_SELECTION_SHA256: activeAttachment.selection.selectionDigest, OWNER_GRANT_ADMISSION_REFERENCE: activeAttachment.selection.admissionReference } : {}),
         RECOGNITION_PROFILE_JSON: canonical(profile), CATALOG_TRANSPORT: request => http!.transport(request),
         CATALOG_ACCOUNT_FENCE: async (account, wallet, author) => {
-          const row = await community.db.prepare(`SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
+          const row = await communityDb.prepare(`SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
             WHERE a.account_id=? AND a.author_id=? AND b.subject=? AND b.network=6343`).bind(account, author, wallet).first();
           assert(row, "actual account binding changed");
         } }, config, current, async () => {
@@ -414,7 +634,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     const client = () => reservationClient({ profile, publisher: web2Publisher, transport: request => http!.transport(request),
       current: async intent => assert.deepEqual((await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).intent, intent),
       beforeSend: async intent => {
-        const job = await community.db.prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?")
+        const job = await communityDb.prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?")
           .bind(intent.jobId, Date.now()).first(); assert(job, "actual publication lease lost");
       } });
     let generation = 1;
@@ -528,7 +748,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           headers: { "content-type": "application/json" }, body: canonical(signed) }));
       },
       async waitForDatabaseExpiry() {
-        const deadline = Date.now() + 60000;
+        const deadline = Date.now() + 180_000;
         for (;;) {
           const row = await db.prepare("SELECT unixepoch() AS now").first<{ now: number }>();
           assert(row); if (row.now >= grant.expiresAt) return;
@@ -654,14 +874,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       },
       async acceptCanonicalIntent(variant = 0) {
         const authorId = hashText("retained integration author"), wallet = address(web2Owner.address.toLowerCase());
-        const existingAccount = await community.db.prepare("SELECT account_id FROM community_accounts WHERE author_id=?").bind(authorId).first<{ account_id: string }>();
+        const existingAccount = await communityDb.prepare("SELECT account_id FROM community_accounts WHERE author_id=?").bind(authorId).first<{ account_id: string }>();
         const existingBinding = existingAccount
-          ? await community.db.prepare("SELECT binding_id FROM credential_bindings WHERE account_id=? AND subject=? AND network=6343").bind(existingAccount.account_id, wallet).first<{ binding_id: string }>()
+          ? await communityDb.prepare("SELECT binding_id FROM credential_bindings WHERE account_id=? AND subject=? AND network=6343").bind(existingAccount.account_id, wallet).first<{ binding_id: string }>()
           : null;
         const session: AccountSession = { account_id: existingAccount?.account_id ?? randomUUID(), author_id: authorId, binding_id: existingBinding?.binding_id ?? randomUUID(),
           wallet, session_hash: hashText("retained integration session"), csrf_token: "fixture-csrf", expires_at: Date.now() + 600000 };
-        if (!existingAccount) await community.db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(session.account_id, session.author_id, Date.now()).run();
-        if (!existingBinding) await community.db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
+        if (!existingAccount) await communityDb.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(session.account_id, session.author_id, Date.now()).run();
+        if (!existingBinding) await communityDb.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
         const livePorts = ownerPorts(await current());
         assert(livePorts.catalog);
         const submissionProfile = { execution: publicationExecutionProfile(livePorts), chainId: 6343, communityId: managedDigest(activeGrant.communityId),
@@ -672,17 +892,17 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           audio.set([0xff, 0xfb, 0x90, 0], frame * 417);
           if (variant > 0) audio[frame * 417 + 4] = variant & 0xff;
         }
-        const reserved = await reserveOwnerSubmission(community.db, session, submissionProfile, activeAuthorization, { title: variant > 0 ? `Managed service original ${variant}` : "Managed service original",
+        const reserved = await reserveOwnerSubmission(communityDb, session, submissionProfile, activeAuthorization, { title: variant > 0 ? `Managed service original ${variant}` : "Managed service original",
           language: "en", lyrics: variant > 0 ? `Sail away ${variant}` : "Sail away", original: true, acceptedPolicy: activeGrant.policy.version, rating: "general",
           audioSha256: sha256(audio), audioBytes: audio.length, terms: { revision: 1, allowsDerivatives: false } }, randomUUID()),
           upload = () => new Request(activeGrant.communityOrigin + "/upload", { method: "PUT", headers: { "content-type": "audio/mpeg" }, body: audio });
-        await uploadAudio(community.db, community.media, session.account_id, reserved.submission_id, upload());
+        await uploadAudio(communityDb, communityMedia, session.account_id, reserved.submission_id, upload());
         for (const slot of stemSlots) {
-          await reserveStem(community.db, session.account_id, reserved.submission_id, slot, { sha256: sha256(audio), byteLength: audio.length });
-          await uploadStem(community.db, community.media, session.account_id, reserved.submission_id, slot, upload());
+          await reserveStem(communityDb, session.account_id, reserved.submission_id, slot, { sha256: sha256(audio), byteLength: audio.length });
+          await uploadStem(communityDb, communityMedia, session.account_id, reserved.submission_id, slot, upload());
         }
-        const sealed = await sealSubmission(community.db, community.media, session, submissionProfile, reserved.submission_id, Date.now(), activeAuthorization);
-        await leaseJob(community.db, sealed.jobId, Date.now());
+        const sealed = await sealSubmission(communityDb, communityMedia, session, submissionProfile, reserved.submission_id, Date.now(), activeAuthorization);
+        await leaseJob(communityDb, sealed.jobId, Date.now());
         return (await readCanonicalIntent(livePorts.catalog, sealed.jobId)).intent;
       },
       reservationOriginal: (intent: AcceptedIntent) => recognitionDb.prepare("SELECT reservation_id,intent_json FROM shared_recognition_reservations WHERE reservation_id=?")

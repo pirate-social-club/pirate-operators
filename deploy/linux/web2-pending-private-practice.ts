@@ -111,7 +111,7 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     if (
       parsed.schema !== "pirate.web2-activation-sidecar/1" ||
       parsed.configurationRevision !== 2 ||
-      parsed.confirmedOnChain !== true ||
+      typeof parsed.confirmedOnChain !== "boolean" ||
       parsed.activationPending !== true ||
       parsed.live !== false ||
       parsed.transactionHash === null ||
@@ -219,7 +219,10 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     );
     if (
       read.eligibility.status !== "available" ||
-      read.blockNumber < receipt.blockNumber
+      read.blockNumber < receipt.blockNumber ||
+      read.configurationEvidence.log.transactionHash.toLowerCase() !== txHash ||
+      read.configurationEvidence.log.blockHash.toLowerCase() !==
+        receipt.blockHash.toLowerCase()
     ) {
       return null;
     }

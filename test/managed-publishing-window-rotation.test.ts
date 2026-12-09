@@ -260,12 +260,15 @@ test("in-place D1 window-rotation migration from package output is idempotent, m
   }
 });
 
-test("explicit D1 window rotation keeps expired-window ops readable/replayable, blocks new expired effects, and selects one live admission", async () => {
-  const f = await managedServicesFixture({
-    typedOwnerAuthorization: true,
-    grantSeconds: 65,
-    confirmPins: true,
-  });
+test(
+  "explicit D1 window rotation keeps expired-window ops readable/replayable, blocks new expired effects, and selects one live admission",
+  { timeout: 300_000 },
+  async () => {
+    const f = await managedServicesFixture({
+      typedOwnerAuthorization: true,
+      grantSeconds: 95,
+      confirmPins: true,
+    });
   try {
     const lr = await f.chain.deployLearningResultsV5();
     await f.chain.publishPrivatePracticeRevision(lr);
