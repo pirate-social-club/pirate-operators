@@ -11,23 +11,72 @@ import { pipeline } from "node:stream/promises";
 import { run } from "node:test";
 import { junit, spec } from "node:test/reporters";
 
+const MAX_SHARDS = 16;
+const MAX_CONCURRENCY = 8;
+
 async function main() {
-  // Membership stays identical to Node's sorted positional four-way sharding.
-  // Timing hints may change order only, never selection or timeout policy.
-  const match = /^([1-4])\/4$/.exec(process.env.TEST_SHARD ?? "");
-  if (!match || process.argv.length !== 2)
-    throw new Error("Expected TEST_SHARD=1/4 through 4/4 and no arguments");
-  const index = Number(match[1]);
-  // The container runtime probe has its own CI job so root shards stay offline.
-  const inventory = globSync("test/*.test.ts").sort().filter(
-    (file) => file !== "test/linux-image-runtime-ca.test.ts",
+  // Deterministic LPT bin-packing across 1..total shards using timing hints.
+  // Timing hints determine shard balance and order only, never selection or timeout policy.
+  const match = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(
+    process.env.TEST_SHARD ?? "",
   );
+  if (!match || process.argv.length !== 2) {
+    throw new Error(
+      `Expected TEST_SHARD=i/N (1 <= i <= N <= ${MAX_SHARDS}) and no arguments`,
+    );
+  }
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (
+    !Number.isSafeInteger(index) ||
+    !Number.isSafeInteger(total) ||
+    index < 1 ||
+    index > total ||
+    total > MAX_SHARDS
+  ) {
+    throw new Error(
+      `Expected TEST_SHARD=i/N (1 <= i <= N <= ${MAX_SHARDS}) and no arguments`,
+    );
+  }
+
+  let concurrency = 2;
+  if (process.env.TEST_CONCURRENCY !== undefined && process.env.TEST_CONCURRENCY !== "") {
+    if (!/^[1-9][0-9]*$/.test(process.env.TEST_CONCURRENCY)) {
+      throw new Error(
+        `Expected TEST_CONCURRENCY between 1 and ${MAX_CONCURRENCY}`,
+      );
+    }
+    concurrency = Number(process.env.TEST_CONCURRENCY);
+    if (
+      !Number.isSafeInteger(concurrency) ||
+      concurrency < 1 ||
+      concurrency > MAX_CONCURRENCY
+    ) {
+      throw new Error(
+        `Expected TEST_CONCURRENCY between 1 and ${MAX_CONCURRENCY}`,
+      );
+    }
+  }
+
+  // The container runtime probe has its own CI job so root shards stay offline.
+  // Include test/abi/*.test.ts explicitly so compiled ABI contract checks run in CI.
+  const inventory = [
+    ...globSync("test/*.test.ts"),
+    ...globSync("test/abi/*.test.ts"),
+  ]
+    .map((file) => file.replaceAll("\\", "/"))
+    .sort()
+    .filter((file) => file !== "test/linux-image-runtime-ca.test.ts");
   if (
     inventory.length === 0 ||
+    new Set(inventory).size !== inventory.length ||
     inventory.some((file) => !statSync(file).isFile())
   ) {
-    throw new Error("Root test inventory is empty or contains a non-file");
+    throw new Error(
+      "Root test inventory is empty, contains duplicates, or contains a non-file",
+    );
   }
+
   const hints = JSON.parse(
     readFileSync(
       new URL("./root-test-durations.json", import.meta.url),
@@ -44,7 +93,7 @@ async function main() {
   }
   for (const [file, seconds] of Object.entries(hints.seconds)) {
     if (
-      !/^test\/[^/]+\.test\.ts$/.test(file) ||
+      !/^test\/(?:abi\/)?[^/]+\.test\.ts$/.test(file) ||
       typeof seconds !== "number" ||
       !Number.isFinite(seconds) ||
       seconds < 0
@@ -52,13 +101,42 @@ async function main() {
       throw new Error("Invalid root test duration entry");
     }
   }
-  const files = inventory.filter((_, position) => position % 4 === index - 1);
-  if (files.length === 0) throw new Error("Selected root test shard is empty");
-  files.sort(
+
+  const ordered = [...inventory].sort(
     (a, b) =>
       (hints.seconds[b] ?? 0) - (hints.seconds[a] ?? 0) ||
       (a < b ? -1 : a > b ? 1 : 0),
   );
+  const shards = Array.from({ length: total }, () => ({
+    load: 0,
+    files: /** @type {string[]} */ ([]),
+  }));
+  for (const file of ordered) {
+    let best = 0;
+    for (let i = 1; i < total; i++) {
+      if (
+        shards[i].load < shards[best].load ||
+        (shards[i].load === shards[best].load &&
+          shards[i].files.length < shards[best].files.length)
+      ) {
+        best = i;
+      }
+    }
+    shards[best].files.push(file);
+    shards[best].load += hints.seconds[file] ?? 0;
+  }
+
+  const assigned = shards.flatMap((shard) => shard.files);
+  if (
+    assigned.length !== inventory.length ||
+    new Set(assigned).size !== inventory.length
+  ) {
+    throw new Error("Root test shard partition invariant violated");
+  }
+
+  const selected = shards[index - 1];
+  const files = selected.files;
+  if (files.length === 0) throw new Error("Selected root test shard is empty");
 
   mkdirSync(".local", { recursive: true });
   writeFileSync(
@@ -66,8 +144,11 @@ async function main() {
     JSON.stringify(
       {
         schema: 1,
-        shard: `${index}/4`,
-        concurrency: 2,
+        shard: `${index}/${total}`,
+        totalShards: total,
+        strategy: "lpt",
+        concurrency,
+        predictedSeconds: Math.round(selected.load * 1000) / 1000,
         isolation: "process",
         inventory,
         files,
@@ -95,7 +176,7 @@ async function main() {
   try {
     run({
       files,
-      concurrency: 2,
+      concurrency,
       isolation: "process",
       forceExit: false,
       signal: controller.signal,
