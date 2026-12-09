@@ -186,12 +186,13 @@ export class ManagedPublishingJournal {
     return this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE selection_digest=?").bind(digest).first<AdmissionRow>();
   }
   async retainedSelection(r: ManagedPublishingRegistration) {
-    const row = await this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE original_id=?")
-      .bind(r.scope.enrollmentId).first<AdmissionRow>();
+    const row = await this.db.withSession("first-primary").prepare("SELECT * FROM managed_publishing_admissions WHERE admission_reference=?")
+      .bind(r.admissionReference).first<AdmissionRow>();
     if (!row) return null;
     const expected = selectionFor(r);
     insist(row.selection_digest === expected.selectionDigest && row.admission_reference === r.admissionReference &&
-      row.registration_json === canonical(r) && row.selection_json === canonical(expected), "managed_original_conflict", 409);
+      row.original_id === r.scope.enrollmentId && row.registration_json === canonical(r) && row.selection_json === canonical(expected),
+      "managed_original_conflict", 409);
     return configuredGrantSelection(JSON.parse(row.selection_json), r.scope);
   }
   async prepare(r: ManagedPublishingRegistration) {
@@ -200,7 +201,8 @@ export class ManagedPublishingJournal {
       VALUES(?,?,?,?,?,'prepared') ON CONFLICT DO NOTHING`).bind(r.scope.enrollmentId, r.admissionReference, selection.selectionDigest,
       canonical(selection), canonical(r)).run();
     const row = await this.row(selection.selectionDigest);
-    insist(row?.original_id === r.scope.enrollmentId && row.registration_json === canonical(r) && row.selection_json === canonical(selection),
+    insist(row?.original_id === r.scope.enrollmentId && row.admission_reference === r.admissionReference &&
+      row.registration_json === canonical(r) && row.selection_json === canonical(selection),
       "managed_original_conflict", 409);
     return selection;
   }
@@ -242,13 +244,45 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
   for (const record of c.registrations) {
     const r = authenticatedManagedRegistration(record, trust);
     requireOwnerGrantTime(r.grant, now);
-    const inserted = await db.prepare(`INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,'provisioning') ON CONFLICT DO NOTHING`)
-      .bind(r.admissionReference, r.scope.enrollmentId, canonical(record)).run();
+    const existingRef = await db.withSession("first-primary").prepare(
+      "SELECT record_json,state FROM managed_publishing_registrations WHERE admission_reference=?",
+    ).bind(r.admissionReference).first<{ record_json: string; state: string }>();
+    let insertedChanges = 0;
+    if (!existingRef) {
+      const priorRows = await db.withSession("first-primary").prepare(
+        "SELECT admission_reference,record_json,state FROM managed_publishing_registrations WHERE original_id=?",
+      ).bind(r.scope.enrollmentId).all<{ admission_reference: string; record_json: string; state: string }>();
+      let priorActive: string | undefined;
+      for (const row of priorRows.results) {
+        const prior = authenticatedManagedRegistration(JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>, trust);
+        insist(prior.admissionReference !== r.admissionReference && prior.serviceOrigin === r.serviceOrigin &&
+          canonical(prior.scope) === canonical(r.scope) && prior.configurationSha256 === r.configurationSha256 &&
+          canonical(prior.registrationOriginal) === canonical(r.registrationOriginal),
+          "managed_original_conflict", 409);
+        insist(prior.grant.expiresAt <= r.grant.validFrom, "owner_budget_window_overlap", 409);
+        insist(row.state !== "provisioning", "managed_original_conflict", 409);
+        if (row.state === "active") {
+          insist(priorActive === undefined && (prior.grant.expiresAt <= now || c.disabledAdmissionReferences.includes(prior.admissionReference)),
+            "managed_original_conflict", 409);
+          priorActive = row.admission_reference;
+        }
+      }
+      const statements = [
+        ...(priorActive ? [
+          db.prepare("UPDATE managed_publishing_registrations SET state='superseded' WHERE admission_reference=? AND original_id=? AND state='active'")
+            .bind(priorActive, r.scope.enrollmentId),
+        ] : []),
+        db.prepare("INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,'provisioning') ON CONFLICT DO NOTHING")
+          .bind(r.admissionReference, r.scope.enrollmentId, canonical(record)),
+      ];
+      const results = await db.batch(statements);
+      insertedChanges = results.at(-1)!.meta.changes;
+    }
     await journal.registration(r, false);
     const state = await db.withSession("first-primary").prepare("SELECT state FROM managed_publishing_registrations WHERE admission_reference=?")
       .bind(r.admissionReference).first<{ state: string }>();
     insist(state && ["provisioning", "active"].includes(state.state) && !c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
-    if (inserted.meta.changes !== 1) {
+    if (insertedChanges !== 1) {
       // A retry may confirm an already acquired window, but cannot reconstruct
       // missing counters after an interrupted/unknown provisioning attempt.
       const key = ownerBudgetKey(r.grant, "songs"), assets: readonly OwnerBudgetAsset[] = ["songs", "pin_adds", "pin_bytes", "recognition_requests", "post_fee_wei"],

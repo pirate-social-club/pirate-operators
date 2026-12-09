@@ -140,7 +140,11 @@ export default {
       }
       insist(url.pathname.startsWith("/v1/owner-releases/"), "fresh_catalog_release_path_required", 403);
       const body = await jsonBody(request.clone(), 256 * 1024), communityId = bytes32(object(body.authorization).communityId),
-        r = await service.forCommunity(communityId, "read");
+        rawJobId = body.body && typeof body.body === "object" && !Array.isArray(body.body) &&
+          (body.body as Record<string, unknown>).context && typeof (body.body as Record<string, unknown>).context === "object" &&
+          !Array.isArray((body.body as Record<string, unknown>).context)
+          ? ((body.body as Record<string, unknown>).context as Record<string, unknown>).jobId : undefined,
+        r = await service.forCommunity(communityId, "read", typeof rawJobId === "string" ? rawJobId : undefined);
       // Only the shared lazy supplier/dispatch boundary can distinguish a new
       // purchase from authenticated replay. Do not pre-empt that decision here.
       const response = await managedModeration.fetch(request, await admittedEnv(env, r, () => service.configuration(r), service.gate(r)));
