@@ -5,9 +5,11 @@
 // no workspace link back to pirate-registry.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   bytesToHex,
   createPublicClient,
+  custom,
   decodeFunctionResult,
   encodeAbiParameters,
   encodeDeployData,
@@ -16,8 +18,12 @@ import {
   getContractAddress,
   hexToBytes,
   http,
+  HttpRequestError,
   keccak256,
+  ResponseBodyTooLargeError,
+  RpcRequestError,
   stringToHex,
+  TimeoutError,
   type Abi,
   type Address,
   type Hex,
@@ -101,6 +107,22 @@ export interface SharedRegistrySourceV4 {
   constructor: { admin: Address; paymentToken: Address; treasury: Address };
 }
 
+export interface V4RpcRetryOptions {
+  maxRetries?: number;
+  attemptTimeoutMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  maxTotalMs?: number;
+}
+
+export const DEFAULT_V4_RPC_RETRY: Readonly<Required<V4RpcRetryOptions>> = Object.freeze({
+  maxRetries: 2,
+  attemptTimeoutMs: 4_000,
+  initialBackoffMs: 150,
+  maxBackoffMs: 600,
+  maxTotalMs: 10_000,
+});
+
 export interface SharedV4SourceOptions {
   source: unknown;
   expectedSourceSha256: string;
@@ -109,9 +131,169 @@ export interface SharedV4SourceOptions {
   abi?: Abi;
   initCode?: Hex;
   now?: () => bigint;
+  rpcRetry?: V4RpcRetryOptions;
 }
 
 const sha256Hex = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+const RETRYABLE_V4_READ_METHODS = new Set<string>([
+  "eth_blockNumber",
+  "eth_call",
+  "eth_chainId",
+  "eth_getBlockByHash",
+  "eth_getBlockByNumber",
+  "eth_getCode",
+  "eth_getLogs",
+  "eth_getTransactionByHash",
+  "eth_getTransactionReceipt",
+]);
+
+const NON_RETRYABLE_JSON_RPC_CODES = new Set<number>([
+  -32700, // Parse error
+  -32600, // Invalid request
+  -32601, // Method not found
+  -32602, // Invalid params (e.g. EIP-1898 unsupported)
+  -32004, // Method not supported
+]);
+
+function walkErrorChain(error: unknown): unknown[] {
+  const seen = new Set<unknown>();
+  const chain: unknown[] = [];
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    chain.push(current);
+    current = typeof current === "object" && "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return chain;
+}
+
+export function isTransientRpcReadError(error: unknown): boolean {
+  if (error instanceof V4RegistryError) return false;
+  const chain = walkErrorChain(error);
+  for (const item of chain) {
+    if (item instanceof ResponseBodyTooLargeError) return false;
+    if (item instanceof Error && item.name === "AbortError") return false;
+    const errCode =
+      typeof item === "object" && item !== null && "code" in item
+        ? (item as { code?: unknown }).code
+        : undefined;
+    if (errCode === "ERR_INVALID_URL" || errCode === "ABORT_ERR") return false;
+    if (typeof errCode === "number" && NON_RETRYABLE_JSON_RPC_CODES.has(errCode)) return false;
+  }
+  for (const item of chain) {
+    if (item instanceof TimeoutError) return true;
+    if (item instanceof HttpRequestError) {
+      if (typeof item.status === "number") {
+        return item.status === 408 || item.status === 429 || (item.status >= 500 && item.status <= 599);
+      }
+      return true;
+    }
+    if (item instanceof RpcRequestError) {
+      if (typeof item.status === "number") {
+        return item.status === 408 || item.status === 429 || (item.status >= 500 && item.status <= 599);
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+function normalizeRpcRetryOptions(options?: V4RpcRetryOptions): Required<V4RpcRetryOptions> {
+  const maxRetries = options?.maxRetries ?? DEFAULT_V4_RPC_RETRY.maxRetries;
+  const attemptTimeoutMs = options?.attemptTimeoutMs ?? DEFAULT_V4_RPC_RETRY.attemptTimeoutMs;
+  const initialBackoffMs = options?.initialBackoffMs ?? DEFAULT_V4_RPC_RETRY.initialBackoffMs;
+  const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_V4_RPC_RETRY.maxBackoffMs;
+  const maxTotalMs = options?.maxTotalMs ?? DEFAULT_V4_RPC_RETRY.maxTotalMs;
+  requireV4(
+    Number.isSafeInteger(maxRetries) && maxRetries >= 0 && maxRetries <= 5,
+    "source_invalid",
+    "invalid V4 RPC maxRetries",
+  );
+  requireV4(
+    Number.isSafeInteger(attemptTimeoutMs) && attemptTimeoutMs >= 10 && attemptTimeoutMs <= 15_000,
+    "source_invalid",
+    "invalid V4 RPC attemptTimeoutMs",
+  );
+  requireV4(
+    Number.isSafeInteger(initialBackoffMs) && initialBackoffMs >= 0 && initialBackoffMs <= 5_000,
+    "source_invalid",
+    "invalid V4 RPC initialBackoffMs",
+  );
+  requireV4(
+    Number.isSafeInteger(maxBackoffMs) && maxBackoffMs >= initialBackoffMs && maxBackoffMs <= 5_000,
+    "source_invalid",
+    "invalid V4 RPC maxBackoffMs",
+  );
+  requireV4(
+    Number.isSafeInteger(maxTotalMs) && maxTotalMs >= attemptTimeoutMs && maxTotalMs <= 20_000,
+    "source_invalid",
+    "invalid V4 RPC maxTotalMs",
+  );
+  return { maxRetries, attemptTimeoutMs, initialBackoffMs, maxBackoffMs, maxTotalMs };
+}
+
+function createBoundedReadTransport(rpcUrl: string, policy: Required<V4RpcRetryOptions>) {
+  return custom(
+    {
+      async request({ method, params }) {
+        const deadline = Date.now() + policy.maxTotalMs;
+        const canRetryMethod = RETRYABLE_V4_READ_METHODS.has(method);
+        let attempt = 0;
+        let lastError: unknown;
+        while (true) {
+          const remainingBeforeAttempt = deadline - Date.now();
+          if (attempt > 0 && remainingBeforeAttempt < 10) {
+            throw lastError;
+          }
+          const timeout = Math.min(policy.attemptTimeoutMs, Math.max(10, remainingBeforeAttempt));
+          const inner = http(rpcUrl, { retryCount: 0, timeout })({ retryCount: 0, timeout });
+          try {
+            return await inner.request({ method, params } as never);
+          } catch (error) {
+            lastError = error;
+            if (!canRetryMethod || attempt >= policy.maxRetries || !isTransientRpcReadError(error)) {
+              throw error;
+            }
+            const backoffMs = Math.min(policy.maxBackoffMs, policy.initialBackoffMs * 2 ** attempt);
+            const remainingAfterFailure = deadline - Date.now();
+            if (remainingAfterFailure - backoffMs < 10) {
+              throw error;
+            }
+            attempt += 1;
+            if (backoffMs > 0) {
+              await sleep(backoffMs);
+            }
+          }
+        }
+      },
+    },
+    { retryCount: 0 },
+  );
+}
+
+function isEip1898UnsupportedError(error: unknown): boolean {
+  if (isTransientRpcReadError(error)) return false;
+  for (const item of walkErrorChain(error)) {
+    if (item instanceof HttpRequestError || item instanceof TimeoutError) continue;
+    const code =
+      typeof item === "object" && item !== null && "code" in item
+        ? (item as { code?: unknown }).code
+        : undefined;
+    if (code === -32602) return true;
+    const details =
+      typeof item === "object" &&
+      item !== null &&
+      "details" in item &&
+      typeof (item as { details?: unknown }).details === "string"
+        ? (item as { details: string }).details
+        : undefined;
+    if (details && /requireCanonical|invalid (params|argument)/i.test(details)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Resolves a block tag once and pins every read to that canonical block hash (EIP-1898). */
 export class PinnedV4Reader {
@@ -125,8 +307,14 @@ export class PinnedV4Reader {
     this.rpcUrl = rpcUrl;
   }
 
-  static async open(rpcUrl: string, tag: BlockTag, expectedChainId: bigint): Promise<PinnedV4Reader> {
-    const client = createPublicClient({ transport: http(rpcUrl, { retryCount: 0 }) });
+  static async open(
+    rpcUrl: string,
+    tag: BlockTag,
+    expectedChainId: bigint,
+    rpcRetry?: V4RpcRetryOptions,
+  ): Promise<PinnedV4Reader> {
+    const policy = normalizeRpcRetryOptions(rpcRetry);
+    const client = createPublicClient({ transport: createBoundedReadTransport(rpcUrl, policy) });
     let chainId: number;
     let raw: { number: Hex; hash: Hex; timestamp: Hex } | null;
     try {
@@ -154,8 +342,7 @@ export class PinnedV4Reader {
       return (await this.client.request({ method, params } as never)) as T;
     } catch (error) {
       const message = (error as Error).message;
-      const code = (error as { code?: number }).code ?? (error as { cause?: { code?: number } }).cause?.code;
-      if (code === -32602 || /requireCanonical|invalid (params|argument)/i.test(message)) {
+      if (isEip1898UnsupportedError(error)) {
         throw new V4RegistryError("rpc_unsupported", `${this.rpcUrl} rejected EIP-1898 block hash read: ${message}`);
       }
       throw new V4RegistryError("rpc_error", `${method} at block ${this.block.hash}: ${message}`);
@@ -320,7 +507,7 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const maxAge = options.maxAgeSeconds;
   requireV4(Number.isSafeInteger(maxAge) && maxAge > 0 && maxAge <= 5400, "source_invalid", "invalid V4 safe-block age");
   const now = options.now ?? (() => BigInt(Math.floor(Date.now() / 1000)));
-  const reader = await PinnedV4Reader.open(options.rpcUrl, "safe", BigInt(source.chainId));
+  const reader = await PinnedV4Reader.open(options.rpcUrl, "safe", BigInt(source.chainId), options.rpcRetry);
   Object.freeze(reader.block);
   requireNonzeroBytes32(reader.block.hash, "source_unconfirmed");
   let last = reader.block.timestamp;
