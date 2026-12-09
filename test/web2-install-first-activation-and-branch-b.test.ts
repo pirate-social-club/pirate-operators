@@ -1,0 +1,4295 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
+import { createRequire } from "node:module";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { Miniflare } from "miniflare";
+import {
+  createPublicClient,
+  createWalletClient,
+  decodeEventLog,
+  encodeFunctionData,
+  http,
+  keccak256,
+  zeroAddress,
+  type Abi,
+  type Address,
+  type Hex,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { createWizardServer } from "../apps/community-wizard/server/http.ts";
+import { web2Wire } from "../apps/community-wizard/server/web2-journal.ts";
+import { createWeb2ActivationSetup } from "../apps/community-wizard/server/web2-activation-setup.ts";
+import { createWeb2SigningJournal } from "../apps/community-wizard/server/web2-signing-journal.ts";
+import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
+import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
+import {
+  canonicalDigest,
+  readPrivateJSON,
+  signRecord,
+  verifyRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type { FullRelease, Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import {
+  createManagedKeyClient,
+  startManagedKeyAgent,
+  type Web2SigningAdmission,
+} from "../deploy/linux/managed-key-channel.ts";
+import {
+  createWeb2ManagedServiceInputs,
+  type InstalledWeb2ManagedServiceInputs,
+} from "../deploy/linux/web2-managed-service-inputs.ts";
+import { readConfirmedPendingPrivatePracticeActivation } from "../deploy/linux/web2-pending-private-practice.ts";
+import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
+import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
+import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
+import {
+  authenticateWeb2Enrollment,
+  type Web2ChainAuthority,
+  type Web2HostAdmission,
+  type Web2InstallPlan,
+} from "../deploy/linux/web2-profile-authority.ts";
+import {
+  createWeb2RuntimeBinder,
+  web2TargetDigest,
+  type Web2RuntimeBindingPolicy,
+} from "../deploy/linux/web2-runtime-binding.ts";
+import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
+import {
+  CANONICAL_CREATE2_FACTORY,
+  CANONICAL_CREATE2_FACTORY_RUNTIME,
+  deployCommunityActivation,
+} from "../harness/megaeth/deploy-community-activation.ts";
+import {
+  canonical,
+  CommunityError,
+  hashJson,
+  hashText,
+} from "../packages/community/common.ts";
+import {
+  enrollmentTypedData,
+  planDocument,
+  policyDocument,
+  policyHash,
+  type HostedPolicy,
+} from "../packages/community/hosted-enrollment.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import {
+  CATALOG_OWNER_POLICY_HASH,
+  CATALOG_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { checkedHostedPreparation } from "../packages/community-setup/hosted-enrollment-client.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import {
+  directoryV3Abi,
+  directoryV3Build,
+  parseWeb2ProfileDocument,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
+import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import {
+  installationPlanCommitmentTypedData,
+  parseInstallationPlanCommitment,
+  unsignedInstallationPlanCommitment,
+} from "../packages/community/web2-installation-commitment.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import { web2PrivatePracticeActivationBody } from "../packages/community/web2-private-practice-activation.ts";
+import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { learningResultsV5Abi } from "../packages/protocol/generated/learning-results-v5.ts";
+import {
+  authenticatedManagedRegistration,
+  provisionManagedPublishingInputs,
+  selectionFor,
+  type ManagedPublishingConfiguration,
+  type ManagedPublishingRegistration,
+} from "../packages/release/managed-publishing-admission.ts";
+import {
+  ownerGrantDigest,
+  validateOwnerGrant,
+  type OwnerBudgetGrant,
+} from "../packages/release/owner-grant.ts";
+import managedPublishingWorker from "../services/managed-publishing-worker.ts";
+
+const execute = promisify(execFile);
+const wizardRequire = createRequire(
+  new URL("../apps/community-wizard/package.json", import.meta.url),
+);
+
+const CHAIN_ID = 6343 as const;
+const adminKey =
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
+const controllerKey =
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as Hex;
+const publisherKey =
+  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a" as Hex;
+const registrarKey =
+  "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6" as Hex;
+const moderatorKey =
+  "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a" as Hex;
+
+const adminAccount = privateKeyToAccount(adminKey);
+const controllerAccount = privateKeyToAccount(controllerKey);
+const publisherAccount = privateKeyToAccount(publisherKey);
+const registrarAccount = privateKeyToAccount(registrarKey);
+const moderatorAccount = privateKeyToAccount(moderatorKey);
+const recognitionSignerAccount = privateKeyToAccount(
+  "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba" as Hex,
+);
+
+const chainDef = {
+  id: CHAIN_ID,
+  name: "local-web2-anvil",
+  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: ["http://127.0.0.1"] } },
+} as const;
+
+const sha256Hex = (value: Uint8Array | string) =>
+  createHash("sha256").update(value).digest("hex");
+
+async function hasAmbientCheckoutOrModules(dir: string) {
+  for (let cur = dir; ; cur = dirname(cur)) {
+    for (const name of [".git", "node_modules"]) {
+      try {
+        await lstat(join(cur, name));
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+    if (dirname(cur) === cur) return false;
+  }
+}
+
+async function releaseSafeTempRoot() {
+  const preferred = await realpath(process.env.TMPDIR ?? tmpdir());
+  for (const candidate of [preferred, "/media/t42/codedrive/tmp", "/tmp"]) {
+    try {
+      const resolved = await realpath(candidate);
+      if (!(await hasAmbientCheckoutOrModules(resolved))) return resolved;
+    } catch {
+      /* Try next candidate. */
+    }
+  }
+  return preferred;
+}
+
+async function restoreWritable(root: string) {
+  async function walk(directory: string) {
+    await chmod(directory, 0o700).catch(() => {});
+    for (const entry of await readdir(directory, { withFileTypes: true }).catch(
+      () => [],
+    )) {
+      const target = join(directory, entry.name);
+      if (entry.isDirectory()) await walk(target);
+      else await chmod(target, 0o600).catch(() => {});
+    }
+  }
+  await walk(root);
+}
+
+async function pickFreePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const s = createNetServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      s.close(() =>
+        resolve(typeof addr === "object" && addr ? addr.port : 0),
+      );
+    });
+  });
+}
+
+async function startAnvil(chainId = CHAIN_ID) {
+  const anvilPort = await pickFreePort();
+  const rawRpcUrl = `http://127.0.0.1:${anvilPort}`;
+  const startTs = Math.floor(Date.now() / 1000) - 120;
+  const child = spawn(
+    "anvil",
+    [
+      "--port",
+      String(anvilPort),
+      "--chain-id",
+      String(chainId),
+      "--timestamp",
+      String(startTs),
+      "--silent",
+    ],
+    { stdio: "ignore" },
+  );
+  const rpc = async (method: string, params: unknown[] = []) => {
+    const res = await fetch(rawRpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const json = (await res.json()) as {
+      result?: unknown;
+      error?: { message: string };
+    };
+    if (json.error) throw new Error(json.error.message);
+    return json.result;
+  };
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    try {
+      if (await rpc("eth_chainId")) break;
+    } catch {}
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      throw new Error("anvil_start_timeout");
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  // Proxy JSON-RPC so Anvil responds to blockTag "safe" with "latest" for every HTTP RPC client.
+  const proxy = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks)
+        .toString("utf8")
+        .replaceAll('"safe"', '"latest"');
+      void fetch(rawRpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      })
+        .then(async (up) => {
+          const buf = Buffer.from(await up.arrayBuffer());
+          res.writeHead(up.status, {
+            "content-type": up.headers.get("content-type") ?? "application/json",
+          });
+          res.end(buf);
+        })
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end("rpc proxy error");
+        });
+    });
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyAddr = proxy.address();
+  assert(proxyAddr && typeof proxyAddr === "object");
+  const rpcUrl = `http://127.0.0.1:${proxyAddr.port}`;
+  return {
+    rpcUrl,
+    rpc,
+    async mineSync(blocks = 2) {
+      for (let i = 0; i < blocks; i++) {
+        await rpc("evm_mine", []);
+      }
+    },
+    async close() {
+      proxy.closeAllConnections();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 2000);
+      });
+    },
+  };
+}
+
+async function loadFoundryArtifact(relPath: string) {
+  return JSON.parse(await readFile(relPath, "utf8")) as {
+    abi: Abi;
+    bytecode: { object: Hex };
+  };
+}
+
+async function makeSelfSignedCert(dir: string, name: string, cn: string) {
+  const keyPath = join(dir, `${name}.key`);
+  const certPath = join(dir, `${name}.pem`);
+  await execute(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:P-256",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${cn}`,
+      "-addext",
+      `subjectAltName=DNS:${cn}`,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10_000, maxBuffer: 65536 },
+  );
+  return {
+    keyPath,
+    certPath,
+    key: await readFile(keyPath),
+    cert: await readFile(certPath),
+  };
+}
+
+async function applySqlFile(db: D1Database, path: string) {
+  const owned = createRequire(
+    wizardRequire.resolve("@alchemy.run/cloudflare/D1/Database"),
+  );
+  const parser = await import(
+    pathToFileURL(owned.resolve("@alchemy.run/sql/SqlFile")).href
+  );
+  const statements: string[] = parser.splitSqliteStatements(
+    await readFile(path, "utf8"),
+  );
+  await db.batch(statements.map((statement) => db.prepare(statement)));
+}
+
+async function createHttpIpfsGateway() {
+  const store = new Map<string, Uint8Array>();
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname.startsWith("/ipfs/")) {
+      const cid = url.pathname.slice("/ipfs/".length);
+      const bytes = store.get(cid);
+      if (bytes) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(bytes);
+        return;
+      }
+    }
+    res.writeHead(404).end("not found");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert(addr && typeof addr === "object");
+  const origin = `http://127.0.0.1:${addr.port}`;
+  return {
+    origin,
+    put(uri: string, bytes: Uint8Array) {
+      assert(uri.startsWith("ipfs://"));
+      store.set(uri.slice("ipfs://".length), new Uint8Array(bytes));
+    },
+    async send(request: Request): Promise<Response> {
+      const url = new URL(request.url);
+      if (url.pathname.startsWith("/ipfs/")) {
+        const cid = url.pathname.slice("/ipfs/".length);
+        const bytes = store.get(cid);
+        if (bytes) {
+          return new Response(new Uint8Array(bytes), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    },
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function createMinimalBootstrap(
+  work: string,
+  trust: TrustAnchor,
+  pkcs8: Buffer,
+) {
+  const releaseRoot = join(work, "release");
+  await mkdir(join(releaseRoot, "toolchain/node_modules/tsx/dist"), {
+    recursive: true,
+  });
+  await mkdir(join(releaseRoot, "source/deploy/linux"), { recursive: true });
+  await mkdir(join(releaseRoot, "source/packages/community"), {
+    recursive: true,
+  });
+  await mkdir(join(releaseRoot, "source/services"), { recursive: true });
+  await mkdir(join(releaseRoot, "wizard"), { recursive: true });
+  const requiredFiles: Record<string, string> = {
+    "toolchain/node": "#!/bin/sh\n",
+    "toolchain/node_modules/tsx/package.json": JSON.stringify({
+      name: "tsx",
+      version: "4.20.6",
+    }),
+    "toolchain/node_modules/tsx/dist/loader.mjs": "export {};\n",
+    "source/backend.ts": "export {};\n",
+    "source/package.json": JSON.stringify({ type: "module" }),
+    "source/deploy/linux/local-install-main.ts": "export {};\n",
+    "source/deploy/linux/local-installation.ts": "export {};\n",
+    "source/deploy/linux/web2-local-installation.ts": "export {};\n",
+    "source/deploy/linux/web2-launch.ts": "export {};\n",
+    "source/deploy/linux/web2-service.ts": "export {};\n",
+    "source/deploy/linux/web2-runtime-binding.ts": "export {};\n",
+    "source/packages/community/web2-native-business-binding.ts": "export {};\n",
+    "source/services/community-application.ts": "export {};\n",
+    "source/services/linux-community.ts": "export {};\n",
+    "wizard/index.html": "<!doctype html>\n",
+    "application.mjs": "export default {};\n",
+    "queue.mjs": "export default {};\n",
+    "maintenance.mjs": "export default {};\n",
+    "database.worker.js": "export default {};\n",
+    "bucket.worker.js": "export default {};\n",
+    "object-entry.worker.js": "export default {};\n",
+    "shared.worker.js": "export default {};\n",
+    "zod.worker.js": "export default {};\n",
+    "assets.worker.mjs": "export default {};\n",
+    "asset-index.json": "{}\n",
+    "egress-policy.worker.mjs": "export default {};\n",
+    "deny.worker.mjs": "export default {};\n",
+    "full-gateway.worker.mjs": "export default {};\n",
+    "full-startup.worker.mjs": "export default {};\n",
+    "selected-handler-observer.worker.mjs": "export default {};\n",
+    "maintenance.bootstrap.mjs": "export default {};\n",
+    "cold-reconcile.worker.mjs": "export default {};\n",
+    "operator.mjs": "export default {};\n",
+    "dance-renderer.mjs": "export default {};\n",
+    workerd: "workerd-placeholder\n",
+    "workerd.capnp": "# capnp\n",
+    "full-launch.mjs": "export {};\n",
+    "migration-plan.json": "[]\n",
+  };
+  const files: Record<string, string> = {};
+  const sourceHashes: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(requiredFiles)) {
+    const full = join(releaseRoot, rel);
+    await writeFile(full, content, { mode: 0o444 });
+    const sha = sha256Hex(content);
+    files[rel] = sha;
+    if (rel.startsWith("source/")) sourceHashes[rel.slice(7)] = sha;
+  }
+  for (const dir of [
+    "toolchain/node_modules/tsx/dist",
+    "toolchain/node_modules/tsx",
+    "toolchain/node_modules",
+    "toolchain",
+    "source/deploy/linux",
+    "source/deploy",
+    "source/packages/community",
+    "source/packages",
+    "source/services",
+    "source",
+    "wizard",
+    "",
+  ]) {
+    await chmod(join(releaseRoot, dir), 0o555);
+  }
+  const realReleaseRoot = await realpath(releaseRoot);
+  const body: Web2BootstrapRelease = {
+    schema: "pirate.linux-web2-bootstrap-release/1",
+    sourceHead: "a".repeat(40),
+    sourceTree: "b".repeat(40),
+    root: realReleaseRoot,
+    sourceRoot: join(realReleaseRoot, "source"),
+    execution: {
+      node: "toolchain/node",
+      nodeSha256: files["toolchain/node"]!,
+      nodeVersion: "v24.18.1",
+      loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+      tsxVersion: "4.20.6",
+      backend: "source/backend.ts",
+    },
+    files,
+    sourceHashes,
+    artifactDigest: "0x" + canonicalDigest(files),
+    sourceDigest: "0x" + canonicalDigest(sourceHashes),
+    imageId: "sha256:" + "c".repeat(64),
+  };
+  const signed = signRecord(body, trust, pkcs8);
+  const bootstrapFile = join(work, "bootstrap-record.json");
+  await writeFile(bootstrapFile, canonical(signed) + "\n", { mode: 0o600 });
+  return { body, signed, file: bootstrapFile };
+}
+
+async function deployChainAndCommunity(
+  anvil: Awaited<ReturnType<typeof startAnvil>>,
+  ipfs: Awaited<ReturnType<typeof createHttpIpfsGateway>>,
+  options: { origin: string; name: string; managedOrigin: string },
+) {
+  const client = createPublicClient({
+    chain: chainDef,
+    transport: http(anvil.rpcUrl),
+  });
+  const adminWallet = createWalletClient({
+    account: adminAccount,
+    chain: chainDef,
+    transport: http(anvil.rpcUrl),
+  });
+  const registrarWallet = createWalletClient({
+    account: registrarAccount,
+    chain: chainDef,
+    transport: http(anvil.rpcUrl),
+  });
+  const controllerWallet = createWalletClient({
+    account: controllerAccount,
+    chain: chainDef,
+    transport: http(anvil.rpcUrl),
+  });
+
+  await anvil.rpc("anvil_setCode", [
+    CANONICAL_CREATE2_FACTORY,
+    CANONICAL_CREATE2_FACTORY_RUNTIME,
+  ]);
+
+  const dirArt = await loadFoundryArtifact(
+    "out/CommunityDirectoryV3.sol/CommunityDirectoryV3.json",
+  );
+  const postsArt = await loadFoundryArtifact(
+    "out/CommunityPostsV1.sol/CommunityPostsV1.json",
+  );
+  const dirHash = await adminWallet.deployContract({
+    abi: dirArt.abi,
+    bytecode: dirArt.bytecode.object,
+    args: [adminAccount.address],
+  });
+  const dirReceipt = await client.waitForTransactionReceipt({ hash: dirHash });
+  const directory = dirReceipt.contractAddress!.toLowerCase() as Address;
+
+  const postsHash = await adminWallet.deployContract({
+    abi: postsArt.abi,
+    bytecode: postsArt.bytecode.object,
+    args: [directory],
+  });
+  const postsReceipt = await client.waitForTransactionReceipt({
+    hash: postsHash,
+  });
+  const posts = postsReceipt.contractAddress!.toLowerCase() as Address;
+
+  const blockNow = (await client.getBlock()).timestamp;
+  const regCfgHash = await adminWallet.sendTransaction({
+    to: directory,
+    data: encodeFunctionData({
+      abi: dirArt.abi,
+      functionName: "configureRegistrar",
+      args: [registrarAccount.address, blockNow + 86_400n, 10n, 0n],
+    }),
+  });
+  await client.waitForTransactionReceipt({ hash: regCfgHash });
+
+  const dirCodeHash = keccak256((await client.getCode({ address: directory }))!);
+  const postsCodeHash = keccak256((await client.getCode({ address: posts }))!);
+
+  const communityKey =
+    "0x3333333333333333333333333333333333333333333333333333333333333333" as Hex;
+  const installationId =
+    "0x4444444444444444444444444444444444444444444444444444444444444444" as Hex;
+  const communityId = directoryInstanceId(CHAIN_ID, communityKey);
+
+  const activation = await deployCommunityActivation({
+    rpcUrl: anvil.rpcUrl,
+    privateKey: adminKey,
+    directory,
+    posts,
+    communityKey,
+    dryRun: false,
+  });
+  assert(activation.source, "deployCommunityActivation must emit dance canonical source");
+  const learningResults = activation.learningRecords.address.toLowerCase() as Address;
+  const danceVerdicts = activation.danceVerdicts.address.toLowerCase() as Address;
+
+  const recognitionBody = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: hashText("branch-b-recognition-namespace"),
+    origin: "https://recognition.web2.example",
+    signer: recognitionSignerAccount.address.toLowerCase() as Address,
+    providerBindingSha256: hashText("branch-b-provider-binding"),
+  };
+  const configRev1 = {
+    schema: "pirate.community-config/4" as const,
+    chainId: CHAIN_ID,
+    directory,
+    communityKey,
+    communityId,
+    installationId,
+    controller: controllerAccount.address.toLowerCase() as Address,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    configurationRevision: 1,
+    postsContract: posts,
+    operatorPayments: zeroAddress,
+    learningRecords: zeroAddress,
+    app: { label: options.name, origin: options.origin },
+    feed: { signingKeyId: "pub-1", endpoint: `${options.origin}/api/feed` },
+    policies: {
+      admission: {
+        version: CATALOG_OWNER_POLICY_VERSION,
+        sha256: CATALOG_OWNER_POLICY_HASH,
+      },
+      moderationSigner: moderatorAccount.address.toLowerCase() as Address,
+      recognition: {
+        ...recognitionBody,
+        sha256: hashJson(recognitionBody),
+      },
+    },
+    publisherRevocations: [],
+  };
+  const rev1Bytes = new TextEncoder().encode(canonical(configRev1));
+  const rev1Pin = await preparePin(rev1Bytes, "application/json");
+  ipfs.put(rev1Pin.uri, rev1Bytes);
+
+  const directoryProfile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: CHAIN_ID,
+    directory,
+    directoryCodeHash: dirCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "a".repeat(40),
+    deploymentBlock: dirReceipt.blockNumber,
+    communityKey,
+    communityId,
+    installationId,
+  });
+  const regPlan = prepareWeb2Registration(
+    parseWeb2ProfileDocument(directoryProfile),
+    configRev1,
+    rev1Pin.uri,
+    registrarAccount.address.toLowerCase() as Address,
+    1n,
+  );
+  const regTxHash = await registrarWallet.sendTransaction({
+    to: directory,
+    data: regPlan.data,
+    type: "eip1559",
+  });
+  const regReceipt = await client.waitForTransactionReceipt({
+    hash: regTxHash,
+  });
+  assert.equal(regReceipt.status, "success");
+  const rawRegTx = await anvil.rpc("eth_getRawTransactionByHash", [regTxHash]);
+  assert(typeof rawRegTx === "string" && rawRegTx.startsWith("0x"));
+  await anvil.mineSync(3);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const enrollmentId = hashText(`hosted-enrollment:${regPlan.commitment}`);
+  const notice = "Branch B operator notice";
+  const hostedPolicy: HostedPolicy = {
+    schema: "pirate.hosted-enrollment-policy/1",
+    pilotId: "branch-b-pilot",
+    serviceOrigin: "https://hosted.example",
+    deployment: {
+      schema: "pirate.web2-directory/3",
+      chainId: CHAIN_ID,
+      directory,
+      directoryCodeHash: dirCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "a".repeat(40),
+      deploymentBlock: dirReceipt.blockNumber,
+    },
+    registrar: registrarAccount.address.toLowerCase() as Address,
+    funder: adminAccount.address.toLowerCase() as Address,
+    registrarRevision: "1",
+    noticeSha256: hashText(notice),
+    inviteMaxSeconds: 3600,
+    challengeSeconds: 1800,
+    maxSafeBlockAgeSeconds: 600,
+    broadcastRetrySeconds: 10,
+    maxBroadcastAttempts: 3,
+    registrationGas: "3000000",
+    topupGas: "50000",
+    maxFeePerGas: "1000000",
+    maxPriorityFeePerGas: "1",
+    extraFeeCeiling: "0",
+    extraFeeField: "none",
+    globalCeiling: "1000000000000000000",
+    communityCeiling: "100000000000000000",
+    recipientCeiling: "100000000000000000",
+    controllerInitialWei: "0",
+    publisherInitialWei: "0",
+  };
+
+  const enrollmentRecord = {
+    schema: "pirate.hosted-enrollment/1" as const,
+    id: enrollmentId,
+    policyHash: policyHash(hostedPolicy),
+    inviteId: null,
+    allowanceId: null,
+    noticeSha256: hostedPolicy.noticeSha256,
+    plan: planDocument(regPlan),
+    expiresAt: nowSec + 1200,
+  };
+  const enrollmentTyped = enrollmentTypedData({
+    ...enrollmentRecord,
+    plan: regPlan,
+  });
+  const preparedEnrollment = checkedHostedPreparation(
+    {
+      schema: "pirate.hosted-enrollment/1",
+      enrollmentId,
+      expiresAt: enrollmentRecord.expiresAt,
+      typedData: web2Wire(enrollmentTyped),
+    },
+    regPlan,
+    hostedPolicy,
+    nowSec,
+  );
+  const controllerSignature = await controllerAccount.signTypedData(
+    enrollmentTyped as Parameters<typeof controllerAccount.signTypedData>[0],
+  );
+
+  const deployment = {
+    schema: "pirate.community-deployment/2" as const,
+    name: options.name,
+    origin: options.origin,
+    planId: regPlan.commitment.slice(2),
+    postingPeriod: "weekly-v1" as const,
+    rpcUrl: anvil.rpcUrl,
+    ipfsGateways: [ipfs.origin],
+    managedOrigin: options.managedOrigin,
+    posts: {
+      address: posts,
+      runtimeCodeHash: postsCodeHash,
+      deploymentBlock: String(postsReceipt.blockNumber),
+    },
+    freshness: { maxSafeBlockAgeSeconds: "600" },
+    directoryProfile,
+  };
+
+  const draftInstallFirst = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: options.name,
+    origin: options.origin,
+    deployment,
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId,
+      communityId,
+      installationId,
+      profile: directoryProfile,
+      configurationUri: rev1Pin.uri,
+      operations: [],
+    },
+    authorization: {
+      enrollment: enrollmentRecord,
+      controllerSignature,
+    },
+    configuration: configRev1,
+  });
+
+  const consumedOperations = [
+    {
+      kind: "registration" as const,
+      state: "consumed" as const,
+      transactionHash: regTxHash.toLowerCase() as Hex,
+      receipt: {
+        transactionHash: regTxHash.toLowerCase() as Hex,
+        blockNumber: String(regReceipt.blockNumber),
+        blockHash: regReceipt.blockHash.toLowerCase() as Hex,
+      },
+    },
+  ];
+  const draftRegistered = linuxWeb2DraftFrom({
+    ...draftInstallFirst,
+    enrollment: {
+      ...draftInstallFirst.enrollment,
+      operations: consumedOperations,
+    },
+  });
+
+  const makePrivatePracticePolicy = (
+    stateBase: string,
+    releaseHash: Hex = digest({ release: "branch-b-test" }),
+  ): Web2PrivatePracticePolicySelection => ({
+    schema: "pirate.web2-private-practice-policy/1",
+    learning: {
+      study: true,
+      karaoke: true,
+      contract: learningResults,
+      releaseHash,
+      speechAdmission: {
+        keyGeneration: "gen-1",
+        dailyUnits: 50,
+        websiteStudyReservedUnits: 10,
+        telegramTrialUnits: 0,
+      },
+      speechBudget: { service: "operator", className: "SpeechBudget" },
+      karaokeOperator: {
+        service: "operator",
+        stateRoot: join(stateBase, "operator"),
+        address: controllerAccount.address.toLowerCase() as Address,
+        issuerAddress: publisherAccount.address.toLowerCase() as Address,
+        communityAddress: controllerAccount.address.toLowerCase() as Address,
+        paymentChainId: CHAIN_ID,
+        signatureChainId: CHAIN_ID,
+        paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+        rpcUrl: anvil.rpcUrl,
+        signerKeyFile: join(stateBase, "karaoke.key"),
+        operatorKeyFile: join(stateBase, "operator.key"),
+        quoteValidFrom: nowSec - 600,
+        quoteValidUntil: nowSec + 86_400,
+      },
+    },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice and review terms."),
+          publicityPolicyHash: hashText("unit-publicity/2"),
+          text: "Private practice and review terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm for the 7-second interval.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: activation.source!,
+      rendererService: "dance-renderer",
+      rendererStateRoot: join(stateBase, "dance-renderer"),
+      publisherKeyFile: join(stateBase, "dance-pub.key"),
+    },
+  });
+
+  const chain: Web2ChainAuthority = {
+    client,
+    send: ipfs.send,
+    now: () => BigInt(Math.floor(Date.now() / 1000)),
+    maxSafeBlockAgeSeconds: 600n,
+    deployment: policyDocument(hostedPolicy).deployment,
+    registrar: registrarAccount.address.toLowerCase() as Address,
+    registrarRevision: 1n,
+  };
+
+  return {
+    client,
+    adminWallet,
+    registrarWallet,
+    controllerWallet,
+    directory,
+    posts,
+    dirCodeHash,
+    postsCodeHash,
+    communityKey,
+    communityId,
+    installationId,
+    learningResults,
+    danceVerdicts,
+    activation,
+    configRev1,
+    rev1Pin,
+    directoryProfile,
+    regPlan,
+    regTxHash: regTxHash.toLowerCase() as Hex,
+    regReceipt,
+    rawRegTx: rawRegTx as Hex,
+    notice,
+    hostedPolicy,
+    enrollmentId,
+    enrollmentRecord,
+    enrollmentTyped,
+    preparedEnrollment,
+    controllerSignature,
+    deployment,
+    draftInstallFirst,
+    draftRegistered,
+    makePrivatePracticePolicy,
+    chain,
+  };
+}
+
+function makeEd25519Issuer() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: sha256Hex(publicKey.export({ format: "der", type: "spki" })),
+    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+  return { trust, pkcs8 };
+}
+
+async function createFakeDocker(
+  root: string,
+  opts: {
+    installationId: string;
+    daemonId: string;
+    networkId: string;
+    containerName: string;
+    imageId: string;
+    mounts: Array<{ source: string; target: string; readOnly: boolean }>;
+    argv: string[];
+    user: string;
+    hookUrl?: string;
+  },
+) {
+  const statePath = join(root, "fake-docker-state.json");
+  const configObj = {
+    Image: opts.imageId,
+    User: opts.user,
+    Hostname: opts.containerName,
+    Labels: {
+      "io.pirate.installation": opts.installationId,
+      "io.pirate.resource": "application",
+    },
+    Entrypoint: [opts.argv[0]],
+    Cmd: opts.argv.slice(1),
+  };
+  const configurationDigest = canonicalDigest(configObj);
+  await writeFile(
+    statePath,
+    JSON.stringify({
+      exists: false,
+      running: false,
+      containerId: null,
+      starts: 0,
+      stops: 0,
+    }),
+    { mode: 0o600 },
+  );
+  const scriptPath = join(root, "fake-docker.mjs");
+  const script = `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { randomBytes } from "node:crypto";
+
+const STATE = ${JSON.stringify(statePath)};
+const SPEC = ${JSON.stringify({ ...opts, configObj })};
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
+const cmd = args.slice(i);
+const load = () => JSON.parse(readFileSync(STATE, "utf8"));
+const save = (s) => writeFileSync(STATE, JSON.stringify(s, null, 2) + "\\n");
+
+const rowFor = (s) => ({
+  Id: s.containerId,
+  Name: "/" + SPEC.containerName,
+  Mounts: SPEC.mounts.map((m) => ({ Source: m.source, Destination: m.target, RW: !m.readOnly })),
+  Image: SPEC.imageId,
+  Config: SPEC.configObj,
+  HostConfig: {
+    Privileged: false,
+    ReadonlyRootfs: true,
+    PidMode: "",
+    RestartPolicy: { Name: "no" },
+    CapDrop: ["ALL"],
+  },
+  State: {
+    Status: s.running ? "running" : "created",
+    Running: s.running,
+    Paused: false,
+    Restarting: false,
+    Dead: false,
+    Pid: s.running ? ${process.pid} : 0,
+    ExitCode: 0,
+    StartedAt: s.startedAt || new Date().toISOString(),
+  },
+});
+
+if (cmd[0] === "info") {
+  process.stdout.write(JSON.stringify({
+    ID: SPEC.daemonId, Name: hostname(), OSType: "linux", Architecture: "x86_64",
+    ServerVersion: "27.0.0", KernelVersion: "6.8.0", Driver: "overlay2", CgroupVersion: "2",
+  }));
+} else if (cmd[0] === "network" && cmd[1] === "inspect") {
+  process.stdout.write(JSON.stringify([{ Id: SPEC.networkId, Driver: "bridge", Scope: "local" }]));
+} else if (cmd[0] === "container" && cmd[1] === "ls") {
+  const s = load();
+  process.stdout.write(s.exists && s.containerId ? s.containerId + "\\n" : "");
+} else if (cmd[0] === "container" && cmd[1] === "create") {
+  const s = load();
+  s.exists = true;
+  s.running = false;
+  s.containerId = randomBytes(32).toString("hex");
+  save(s);
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "start") {
+  const s = load();
+  s.running = true;
+  s.starts = (s.starts || 0) + 1;
+  s.startedAt = new Date().toISOString();
+  save(s);
+  if (SPEC.hookUrl) { await fetch(SPEC.hookUrl + "/start", { method: "POST" }); }
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "stop") {
+  const s = load();
+  s.running = false;
+  s.stops = (s.stops || 0) + 1;
+  save(s);
+  if (SPEC.hookUrl) { await fetch(SPEC.hookUrl + "/stop", { method: "POST" }); }
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "inspect") {
+  const s = load();
+  if (!s.exists) { process.exit(1); }
+  const hasFormat = cmd.includes("--format");
+  const row = rowFor(s);
+  process.stdout.write(hasFormat ? JSON.stringify(row) + "\\n" : JSON.stringify([row]) + "\\n");
+} else {
+  process.stderr.write("unsupported: " + cmd.join(" ") + "\\n");
+  process.exit(1);
+}
+`;
+  await writeFile(scriptPath, script, { mode: 0o700 });
+  const resolved = await realpath(scriptPath);
+  const sha256 = sha256Hex(await readFile(resolved));
+  return {
+    docker: resolved,
+    dockerSha256: sha256,
+    configurationDigest,
+  };
+}
+
+async function createFakeCaddy(
+  root: string,
+  opts: {
+    ingressKeyPath: string;
+    ingressCertPath: string;
+    httpsPort: number;
+    upstreamPort: number;
+    upstreamCaPath: string;
+    expectedHost: string;
+  },
+) {
+  const scriptPath = join(root, "fake-caddy.mjs");
+  const script = `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request as httpsRequest } from "node:https";
+const key = readFileSync(${JSON.stringify(opts.ingressKeyPath)});
+const cert = readFileSync(${JSON.stringify(opts.ingressCertPath)});
+const ca = readFileSync(${JSON.stringify(opts.upstreamCaPath)});
+const server = createServer({ key, cert }, (req, res) => {
+  if (req.headers.host !== ${JSON.stringify(opts.expectedHost)}) {
+    res.writeHead(421).end("wrong host");
+    return;
+  }
+  const forward = httpsRequest({
+    hostname: "127.0.0.1", port: ${opts.upstreamPort}, servername: "upstream.test", ca,
+    method: req.method, path: req.url, headers: { host: ${JSON.stringify(opts.expectedHost)} }, timeout: 4000,
+  }, (up) => { res.writeHead(up.statusCode ?? 502, up.headers); up.pipe(res); });
+  forward.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end("upstream error"); });
+  req.pipe(forward);
+});
+server.listen(${opts.httpsPort}, "127.0.0.1");
+const stop = () => { server.closeAllConnections(); server.close(() => process.exit(0)); };
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`;
+  await writeFile(scriptPath, script, { mode: 0o700 });
+  const resolved = await realpath(scriptPath);
+  return {
+    executable: resolved,
+    executableSha256: sha256Hex(await readFile(resolved)),
+  };
+}
+
+test(
+  "install-first and register-first Approval 4 reconcile with createProductionWeb2BootstrapInputs and coded HTTP errors",
+  { timeout: 90_000 },
+  async (t) => {
+    const baseTmp = await releaseSafeTempRoot();
+    const work = await mkdtemp(join(baseTmp, "web2-a4-reconcile-"));
+    t.after(async () => {
+      await restoreWritable(work);
+      await rm(work, { recursive: true, force: true });
+    });
+
+    const ipfs = await createHttpIpfsGateway();
+    t.after(() => ipfs.close());
+    const anvil = await startAnvil();
+    t.after(() => anvil.close());
+
+    const origin = "https://install-first.web2.example";
+    const ctx = await deployChainAndCommunity(anvil, ipfs, {
+      origin,
+      name: "Install First Community",
+      managedOrigin: "https://managed.web2.example",
+    });
+    const { trust, pkcs8 } = makeEd25519Issuer();
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8);
+
+    const stateBase = join(work, "state");
+    const runtimeBase = join(work, "runtime");
+    const bindDir = join(stateBase, "bind");
+    const admissionDir = join(stateBase, "admission");
+    const wizardDir = join(work, "wizard");
+    const controlDir = join(work, "control");
+    const agentDir = join(work, "key-agent");
+    const handoffDir = join(work, "key-handoff");
+    const leaseDir = join(work, "lease");
+    const dockerConfig = join(work, "docker-cfg");
+    const dockerResources = join(work, "docker-res");
+    const dockerOut = join(work, "docker-out");
+    const maintDir = join(work, "maint");
+    const distDir = join(work, "wizard-dist");
+    for (const d of [
+      stateBase,
+      runtimeBase,
+      bindDir,
+      admissionDir,
+      wizardDir,
+      controlDir,
+      agentDir,
+      handoffDir,
+      leaseDir,
+      dockerConfig,
+      dockerResources,
+      dockerOut,
+      maintDir,
+      distDir,
+      join(stateBase, "db"),
+      join(stateBase, "obj"),
+      join(stateBase, "jobs"),
+      join(stateBase, "sched"),
+      join(stateBase, "ready"),
+      join(stateBase, "operator"),
+      join(stateBase, "dance-renderer"),
+    ]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+    }
+    await writeFile(join(distDir, "index.html"), "<!doctype html>\n");
+
+    const dockerSock = join(runtimeBase, "docker.sock");
+    const sockSrv = createNetServer();
+    await new Promise<void>((resolve) => sockSrv.listen(dockerSock, resolve));
+    t.after(() => new Promise<void>((r) => sockSrv.close(() => r())));
+    const dockerSockReal = await realpath(dockerSock);
+
+    const hostInstallationId = "install-first-reconcile-1";
+    const daemonId = "reconcile-daemon-1";
+    const networkId = "1".repeat(64);
+    const fakeDocker = await createFakeDocker(work, {
+      installationId: hostInstallationId,
+      daemonId,
+      networkId,
+      containerName: "reconcile-app",
+      imageId: bootstrap.body.imageId,
+      mounts: [
+        { source: stateBase, target: stateBase, readOnly: false },
+        { source: runtimeBase, target: runtimeBase, readOnly: false },
+      ],
+      argv: [
+        join(bootstrap.body.root, "toolchain/node"),
+        join(bootstrap.body.root, "full-launch.mjs"),
+        join(bindDir, "web2-launch.json"),
+      ],
+      user: "1000:1000",
+    });
+
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId: hostInstallationId,
+      stateRoot: stateBase,
+    });
+    const durableScope = "a".repeat(64);
+    const template = ctx.makePrivatePracticePolicy(stateBase);
+    const nowMs = Date.now();
+    const policyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: bootstrap.body.artifactDigest,
+      bootstrapSourceDigest: bootstrap.body.sourceDigest,
+      installationId: hostInstallationId,
+      generation: 1,
+      issuedAt: nowMs - 60_000,
+      expiresAt: nowMs + 3_600_000,
+      origin,
+      hostFingerprint,
+      publisherCustody: {
+        keyReference: "community-publisher",
+        generation: 1,
+        publisher: publisherAccount.address.toLowerCase(),
+      },
+      preassignedCommunityKey: ctx.communityKey,
+      privatePracticeTemplate: template,
+      graph: {
+        installationId: hostInstallationId,
+        durableScope,
+        releaseRoot: bootstrap.body.root,
+        schemaPath: join(bootstrap.body.root, "workerd.capnp"),
+        stateRoots: {
+          configuration: bindDir,
+          database: join(stateBase, "db"),
+          objects: join(stateBase, "obj"),
+          jobs: join(stateBase, "jobs"),
+          scheduler: join(stateBase, "sched"),
+          readiness: join(stateBase, "ready"),
+        },
+        socket: join(runtimeBase, "control.sock"),
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [
+          "application",
+          "database",
+          "objects",
+          "jobs",
+          "scheduler",
+          "assets",
+        ],
+        queueConfiguration: { scope: durableScope },
+        maintenanceConfiguration: { scope: durableScope },
+        allowedOrigins: [origin],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:18443",
+        tls: {
+          keyFile: join(stateBase, "tls.key"),
+          certificateFile: join(stateBase, "tls.crt"),
+        },
+        migrationPlanFile: join(bootstrap.body.root, "migration-plan.json"),
+        probePlanFile: join(stateBase, "probe.json"),
+        readbackKeyFile: join(stateBase, "readback.key"),
+      },
+      target: {
+        installationId: hostInstallationId,
+        daemonId,
+        docker: fakeDocker.docker,
+        dockerSha256: fakeDocker.dockerSha256,
+        socket: dockerSockReal,
+        dockerConfig,
+        stateRoot: stateBase,
+        resourceDirectory: dockerResources,
+        outputDirectory: dockerOut,
+        cwd: work,
+        environment: { HOME: process.env.HOME, PATH: "/usr/bin:/bin", TZ: "UTC" },
+        maintenanceDirectory: maintDir,
+        allowedReadOnlyRoots: [bootstrap.body.root],
+        allowedWritableRoots: [stateBase, runtimeBase],
+        hostWriters: [],
+        containers: [
+          {
+            key: "application",
+            name: "reconcile-app",
+            imageId: bootstrap.body.imageId,
+            configurationDigest: fakeDocker.configurationDigest,
+            ingress: true,
+            user: "1000:1000",
+            roles: ["application"],
+            network: networkId,
+            argv: [
+              join(bootstrap.body.root, "toolchain/node"),
+              join(bootstrap.body.root, "full-launch.mjs"),
+              join(bindDir, "web2-launch.json"),
+            ],
+            ports: [{ ip: "127.0.0.1", host: 18443, container: 18443 }],
+            mounts: [
+              { source: stateBase, target: stateBase, readOnly: false },
+              { source: runtimeBase, target: runtimeBase, readOnly: false },
+            ],
+          },
+        ],
+      },
+      ingress: {
+        schema: "pirate.linux-public-ingress/1",
+        origin,
+        upstream: "https://127.0.0.1:18443",
+        upstreamServerName: "upstream.test",
+        upstreamCaFile: join(stateBase, "ca.crt"),
+        upstreamCaSha256: "e".repeat(64),
+        executable: "/usr/bin/caddy",
+        executableSha256: "f".repeat(64),
+        configurationFile: join(stateBase, "Caddyfile"),
+        dataDirectory: join(stateBase, "caddy"),
+        httpPort: 18080,
+        httpsPort: 18444,
+        tls: { kind: "local-fixture-ca" },
+      },
+      currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+      bindingDirectory: bindDir,
+      nativeRuntimeDirectory: runtimeBase,
+    };
+    const signedPolicy = signRecord(policyBody, trust, pkcs8);
+    const policyFile = join(work, "binding-policy.json");
+    await writeFile(policyFile, canonical(signedPolicy) + "\n", { mode: 0o600 });
+
+    const targetDigest = web2TargetDigest(
+      policyBody.target,
+      policyBody.ingress,
+      policyBody.nativeRuntimeDirectory,
+    );
+    const planId = "web2-" + ctx.enrollmentId.slice(2);
+    const installFirstPlan: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId,
+      installationId: hostInstallationId,
+      durableScope,
+      generation: 1,
+      draft: ctx.draftInstallFirst,
+      releaseArtifactDigest: bootstrap.body.artifactDigest,
+      releaseSourceDigest: bootstrap.body.sourceDigest,
+      targetDigest,
+      hostFingerprint,
+      enrollment: {
+        schema: "pirate.linux-web2-installation-authorization/1",
+        enrollmentId: ctx.enrollmentId,
+        controller: ctx.configRev1.controller,
+        enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
+        expiresAt: String(ctx.enrollmentRecord.expiresAt),
+        safeBlock: String(ctx.regReceipt.blockNumber),
+        safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        observedAt: String(Math.floor(Date.now() / 1000)),
+        configurationRevision: 1,
+        configurationSha256: canonicalDigest(ctx.configRev1),
+      },
+      registrationAuthority: {
+        registrar: registrarAccount.address.toLowerCase() as Address,
+        registrarRevision: "1",
+        maxSafeBlockAgeSeconds: "600",
+      },
+    };
+    const planFile = join(bindDir, "web2-original.json");
+    await writeFile(
+      planFile,
+      canonical(signRecord(installFirstPlan, trust, pkcs8)) + "\n",
+      { mode: 0o600 },
+    );
+
+    const makeWizardJournal = (
+      plan: Web2InstallPlan,
+      overrideEnrollment = ctx.draftRegistered.enrollment,
+    ) => ({
+      schema: "pirate.web2-wizard-original/1",
+      policyHash: policyHash(ctx.hostedPolicy),
+      revision: 12,
+      phase: "running",
+      pending: null,
+      request: {
+        name: ctx.draftRegistered.name,
+        origin,
+        controller: ctx.configRev1.controller,
+        publisher: ctx.configRev1.publisher,
+      },
+      plan: planDocument(ctx.regPlan),
+      deployment: ctx.deployment,
+      prepared: ctx.preparedEnrollment,
+      controllerSignature: ctx.controllerSignature,
+      recipientProofs: null,
+      enrollment: overrideEnrollment,
+      rejectedAuthorizations: [],
+      installDraft: plan.draft,
+      installPlan: {
+        planId: plan.planId,
+        planDigest: canonicalDigest(plan),
+        installationId: hostInstallationId,
+        binding: {
+          generation: plan.generation,
+          planId: plan.planId,
+          durableScope,
+          releaseArtifactDigest: bootstrap.body.artifactDigest as Hex,
+          releaseSourceDigest: bootstrap.body.sourceDigest as Hex,
+          targetDigest,
+          hostFingerprint,
+        },
+        summary: {
+          name: plan.draft.name,
+          origin,
+          communityId: ctx.communityId,
+          controller: ctx.configRev1.controller,
+          publisher: ctx.configRev1.publisher,
+          registrationTransaction:
+            plan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+              ? plan.enrollment.transactionHash
+              : null,
+          verifiedListing: false,
+          namesEnabled: false,
+          learningEnabled: false,
+          danceEnabled: false,
+        },
+      },
+      installationCommitment: null,
+      observation: {
+        planId: plan.planId,
+        planDigest: canonicalDigest(plan),
+        installationId: hostInstallationId,
+        state: "running",
+      },
+      installationReselection: null,
+    });
+    const wizardJournalPath = join(wizardDir, "web2-wizard-original.json");
+    await writeFile(
+      wizardJournalPath,
+      JSON.stringify(makeWizardJournal(installFirstPlan)),
+      { mode: 0o600 },
+    );
+
+    // Start real managed key agent with private-practice-activation admission.
+    const selfIdentity = await processIdentity(process.pid);
+    assert(selfIdentity);
+    const agentLease = await acquireOperation(
+      leaseDir,
+      "a4-agent-lease",
+      hostInstallationId,
+      { kind: "test-agent" },
+      selfIdentity.pidNamespace,
+    );
+    t.after(() => agentLease.release().catch(() => {}));
+    const signingKeyFile = join(agentDir, "issuer.pkcs8");
+    const pubKeyFile = join(agentDir, "publisher.key");
+    const mediaKeyFile = join(agentDir, "media.key");
+    const speechKeyFile = join(agentDir, "speech.key");
+    await writeFile(signingKeyFile, pkcs8, { mode: 0o600 });
+    await writeFile(pubKeyFile, Buffer.from(publisherKey.slice(2), "hex"), {
+      mode: 0o600,
+    });
+    await writeFile(mediaKeyFile, randomBytes(32), { mode: 0o600 });
+    await writeFile(speechKeyFile, randomBytes(32), { mode: 0o600 });
+    const authKey = randomBytes(32);
+    const authKeyFile = join(work, "auth.key");
+    await writeFile(authKeyFile, authKey, { mode: 0o600 });
+    const agentSock = join(agentDir, "agent.sock");
+    const keyAgent = await startManagedKeyAgent({
+      socket: agentSock,
+      directory: agentDir,
+      installationId: hostInstallationId,
+      authenticationKey: authKey,
+      lease: agentLease,
+      keys: [
+        { ref: "community-publisher", generation: 1, path: pubKeyFile, bytes: 32 },
+        { ref: "community-media", generation: 1, path: mediaKeyFile, bytes: 32 },
+        { ref: "community-speech", generation: 1, path: speechKeyFile, bytes: 32 },
+      ],
+      signingKeyFile,
+      trust,
+      permittedProfileDigests: new Set(),
+      web2Signing: {
+        directory: handoffDir,
+        admissions: [
+          {
+            purpose: "private-practice-activation",
+            generation: 1,
+            installPlanFile: planFile,
+            bindingPolicyFile: policyFile,
+          },
+        ],
+      },
+      capturedRoots: [],
+    });
+    t.after(() => keyAgent.close());
+
+    // Open real production bootstrap inputs.
+    const prodConfigPath = join(work, "prod-backend.json");
+    await writeFile(
+      prodConfigPath,
+      JSON.stringify({
+        schema: "pirate.production-web2-bootstrap/1",
+        installationId: hostInstallationId,
+        controlDirectory: controlDir,
+        bootstrap: bootstrap.signed,
+        trust,
+        keyAuthenticationFile: authKeyFile,
+        keyAgent: { socket: agentSock, web2SigningDirectory: handoffDir },
+        managedInputsFile: join(work, "unused-managed-inputs.json"),
+        managedInputsTrust: trust,
+        rpcTransportUrl: anvil.rpcUrl,
+        signingOrigin: "https://signing.example",
+        wizardDirectory: wizardDir,
+        bindingPolicy: signedPolicy,
+        media: { keyRef: "community-media", keyGeneration: 1 },
+        speech: { keyRef: "community-speech", keyGeneration: 1 },
+        dns: { serverIpv4: "203.0.113.10" },
+        canonicalIngress: { port: 443, caFile: join(work, "unused-ca.pem") },
+        wizard: {
+          notice: ctx.notice,
+          deployment: {
+            postingPeriod: ctx.deployment.postingPeriod,
+            rpcUrl: ctx.deployment.rpcUrl,
+            ipfsGateways: ctx.deployment.ipfsGateways,
+            managedOrigin: ctx.deployment.managedOrigin,
+            posts: ctx.deployment.posts,
+            freshness: ctx.deployment.freshness,
+          },
+          configuration: {
+            operatorPayments: ctx.configRev1.operatorPayments,
+            signingKeyId: ctx.configRev1.feed.signingKeyId,
+            policies: ctx.configRev1.policies,
+          },
+          policy: policyDocument(ctx.hostedPolicy),
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const prod = await createProductionWeb2BootstrapInputs(prodConfigPath, {
+      contentTransport: ipfs.send,
+    });
+    try {
+
+    // Prepare real Approval 4 batch and execute both calls on Anvil.
+    const actPrep = await createWeb2ActivationSetup(wizardDir, {
+      activation: {
+        template,
+        chain: ctx.chain,
+        activate: async () => "unused",
+      },
+      pinConfiguration: async (pin) => {
+        ipfs.put(pin.uri, pin.bytes);
+      },
+      now: () => Math.floor(Date.now() / 1000),
+    });
+    await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
+    const preparedAct = actPrep.snapshot()!;
+    assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
+
+    const publishTxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch.calls[0].address,
+      data: preparedAct.batch.calls[0].data,
+      value: 0n,
+    });
+    assert.equal(
+      (await ctx.client.waitForTransactionReceipt({ hash: publishTxHash }))
+        .status,
+      "success",
+    );
+    const danceTxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch.calls[1].address,
+      data: preparedAct.batch.calls[1].data,
+      value: 0n,
+    });
+    assert.equal(
+      (await ctx.client.waitForTransactionReceipt({ hash: danceTxHash })).status,
+      "success",
+    );
+    await anvil.mineSync(3);
+
+    // Persist a valid live publishing sidecar so prod.createWizard's activation-* guard passes.
+    const nowSec = Math.floor(Date.now() / 1000);
+    const grantWindowBase = {
+      schema: "pirate.owner-publishing-grant/1" as const,
+      communityId: ctx.communityId,
+      communityOrigin: origin,
+      ownerWallet: ctx.configRev1.controller,
+      policy: ctx.configRev1.policies.admission,
+      destination: {
+        chainId: CHAIN_ID,
+        postsContract: ctx.posts,
+        publisher: ctx.configRev1.publisher,
+      },
+      validFrom: nowSec - 60,
+      expiresAt: nowSec + 3600,
+      limits: {
+        songs: 10,
+        pinAdds: 50,
+        pinBytes: "100000000",
+        recognitionRequests: 50,
+        postFeeWei: "100000000000000000",
+      },
+    };
+    const grantWindow: OwnerBudgetGrant = validateOwnerGrant({
+      ...grantWindowBase,
+      sha256: hashJson(grantWindowBase),
+    });
+    const fakeScope = {
+      schema: "pirate.web2-owner-grant-scope/1" as const,
+      enrollmentId: ctx.enrollmentId,
+      installationId: ctx.installationId,
+      hostInstallationId,
+      deploymentDigest: hashJson(ctx.deployment),
+      communityId: ctx.communityId,
+      origin,
+      controller: ctx.configRev1.controller,
+      ownerWallet: ctx.configRev1.controller,
+      policy: ctx.configRev1.policies.admission,
+      chainId: CHAIN_ID,
+      postsContract: ctx.posts,
+      publisher: ctx.configRev1.publisher,
+    };
+    const fakeAdmissionRef = hashText("a4-test-admission-ref");
+    const fakeSelectionCore = {
+      schema: "pirate.web2-configured-owner-grant/1" as const,
+      scope: fakeScope,
+      grant: grantWindow,
+      admissionReference: fakeAdmissionRef,
+    };
+    const fakeSelection = {
+      ...fakeSelectionCore,
+      selectionDigest: hashJson(fakeSelectionCore),
+    };
+    const fakeAuth = {
+      schema: "pirate.owner-publishing-authorization/2" as const,
+      communityId: ctx.communityId,
+      ownerWallet: ctx.configRev1.controller,
+      policy: ctx.configRev1.policies.admission,
+      validFrom: grantWindow.validFrom,
+      expiresAt: grantWindow.expiresAt,
+    };
+    const fakeAccepted = {
+      schema: "pirate.owner-publishing-authorization-record/2" as const,
+      authorization: fakeAuth,
+      signature: ("0x" + "11".repeat(65)) as Hex,
+    };
+    const fakeCustodyDigest = hashText("custody");
+    const fakeAttachmentCore = {
+      schema: "pirate.web2-publishing-attachment/1" as const,
+      selection: fakeSelection,
+      authorization: fakeAccepted,
+      custodyBindingDigest: fakeCustodyDigest,
+    };
+    const fakeAttachment = {
+      ...fakeAttachmentCore,
+      digest: hashJson(fakeAttachmentCore),
+    };
+    const signingJournal = await createWeb2SigningJournal(wizardDir);
+    await signingJournal.save({
+      schema: "pirate.web2-signing-sidecar/1",
+      selection: fakeSelection,
+      custodyBindingDigest: fakeCustodyDigest,
+      authorization: fakeAuth,
+      accepted: fakeAccepted,
+      attachmentPending: false,
+      attachment: fakeAttachment,
+    });
+
+    let runtimeActivateCalls = 0;
+    const openWizardHttp = async (plan: Web2InstallPlan) => {
+      const port = await pickFreePort();
+      const rt = await prod.createWizard({
+        directory: wizardDir,
+        dist: distDir,
+        authorization: { authorize: async () => {} },
+        installation: {
+          prepare: async () => {
+            throw new Error("unused");
+          },
+          apply: async () => {
+            throw new Error("unused");
+          },
+          status: async () => ({
+            planId,
+            planDigest: canonicalDigest(plan),
+            installationId: hostInstallationId,
+            state: "running",
+          }),
+          checkPrivatePracticeActivation: async () => {},
+          activatePrivatePractice: async () => {
+            runtimeActivateCalls++;
+            return {
+              planId,
+              planDigest: canonicalDigest(plan),
+              installationId: hostInstallationId,
+              state: "running",
+              restartElapsedMs: 123,
+            };
+          },
+          close: async () => {},
+        },
+        mediaStorage: {
+          status: async () => ({
+            generation: 1,
+            savedAt: nowSec,
+            provider: "filebase",
+            check: { checkedAt: nowSec },
+            observation: { outcome: "ok", checkedAt: nowSec },
+            definitiveObservation: { outcome: "ok", checkedAt: nowSec },
+          }),
+        } as never,
+        speechCredential: {
+          status: async () => ({
+            generation: 1,
+            savedAt: nowSec,
+            check: { checkedAt: nowSec },
+            observation: { outcome: "ok", checkedAt: nowSec },
+            definitiveObservation: { outcome: "ok", checkedAt: nowSec },
+          }),
+        } as never,
+      });
+      await rt.listen(port);
+      const wizardOrigin = `http://127.0.0.1:${port}`;
+      const post = async (
+        action: string,
+        body: Record<string, unknown> = {},
+      ) => {
+        const s = (await (
+          await fetch(`${wizardOrigin}/api/web2/state`)
+        ).json()) as {
+          csrf: string;
+          view: { revision: number };
+        };
+        const r = await fetch(`${wizardOrigin}/api/web2/${action}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: wizardOrigin,
+            "x-wizard-token": s.csrf,
+          },
+          body: JSON.stringify({ ...body, revision: s.view.revision }),
+        });
+        return {
+          status: r.status,
+          json: (await r.json()) as Record<string, unknown>,
+        };
+      };
+      return { rt, post };
+    };
+
+    // --- 1A. Install-first plan (plan.draft.enrollment.operations === []): MUST SUCCEED ---
+    const w1 = await openWizardHttp(installFirstPlan);
+    try {
+      const confirmRes = await w1.post("activation-confirm", {
+        transactionHash: publishTxHash.toLowerCase(),
+        requestDigest: preparedAct.requestDigest,
+      });
+      assert.equal(
+        confirmRes.status,
+        200,
+        `install-first activation-confirm must succeed, got ${confirmRes.status}: ${JSON.stringify(confirmRes.json)}`,
+      );
+      assert.equal(runtimeActivateCalls, 1);
+
+      const ppActFile = join(
+        admissionDir,
+        "web2-private-practice-activation.json",
+      );
+      const signedPpAct = await readPrivateJSON<SignedRecord<unknown>>(ppActFile);
+      const verifiedPpAct = web2PrivatePracticeActivationBody(
+        verifyRecord(signedPpAct, trust),
+        installFirstPlan,
+        template,
+      );
+      assert.equal(verifiedPpAct.configurationRevision, 2);
+      assert.equal(
+        verifiedPpAct.activationTransactionHash,
+        publishTxHash.toLowerCase(),
+      );
+      assert.equal(verifiedPpAct.learningRecords, ctx.learningResults);
+
+      // Idempotent activation-reconcile returns 200 with unchanged activation file.
+      const beforeBytes = await readFile(ppActFile, "utf8");
+      const reconcileRes = await w1.post("activation-reconcile", {});
+      assert.equal(reconcileRes.status, 200);
+      assert.equal(await readFile(ppActFile, "utf8"), beforeBytes);
+    } finally {
+      await w1.rt.close();
+    }
+
+    // --- 1C. Tamper & coded HTTP responses through createWizardServer (NOT 502) ---
+    const ppActFile = join(admissionDir, "web2-private-practice-activation.json");
+    const savedSidecar = JSON.parse(
+      await readFile(join(wizardDir, "web2-activation-sidecar.json"), "utf8"),
+    );
+    await writeFile(
+      join(wizardDir, "web2-activation-sidecar.json"),
+      canonical({ ...savedSidecar, live: false, activationPending: true }) + "\n",
+      { mode: 0o600 },
+    );
+    await rm(ppActFile);
+
+    // Tamper registration tx hash in journal -> 503 original_install_transaction_unavailable
+    // when journal & draft both carry nonexistent tx hash, then 409 web2_post_receipt_draft_changed
+    // when disk journal differs from the in-memory draft!
+    await writeFile(
+      wizardJournalPath,
+      JSON.stringify(
+        makeWizardJournal(installFirstPlan, {
+          ...ctx.draftRegistered.enrollment,
+          operations: [
+            {
+              kind: "registration",
+              state: "consumed",
+              transactionHash: ("0x" + "9".repeat(64)) as Hex,
+              receipt: {
+                transactionHash: ("0x" + "9".repeat(64)) as Hex,
+                blockNumber: String(ctx.regReceipt.blockNumber),
+                blockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+              },
+            },
+          ],
+        }),
+      ),
+      { mode: 0o600 },
+    );
+    const wTamper = await openWizardHttp(installFirstPlan);
+    try {
+      const missingTxRes = await wTamper.post("activation-reconcile", {});
+      assert.equal(missingTxRes.status, 503);
+      assert.equal(
+        missingTxRes.json.code,
+        "original_install_transaction_unavailable",
+      );
+
+      // Now restore valid tx hash on disk while wTamper holds tampered enrollment in memory ->
+      // assertSameRegistration must return coded 409 web2_post_receipt_draft_changed!
+      await writeFile(
+        wizardJournalPath,
+        JSON.stringify(makeWizardJournal(installFirstPlan)),
+        { mode: 0o600 },
+      );
+      const mismatchRes = await wTamper.post("activation-reconcile", {});
+      assert.equal(mismatchRes.status, 409);
+      assert.equal(mismatchRes.json.code, "web2_post_receipt_draft_changed");
+    } finally {
+      await wTamper.rt.close();
+    }
+
+    // Corrupt existing web2-private-practice-activation.json -> coded 409 web2_private_practice_activation_changed!
+    await writeFile(ppActFile, "{corrupt-json", { mode: 0o600 });
+    const wCorrupt = await openWizardHttp(installFirstPlan);
+    try {
+      const corruptRes = await wCorrupt.post("activation-reconcile", {});
+      assert.equal(corruptRes.status, 409);
+      assert.equal(
+        corruptRes.json.code,
+        "web2_private_practice_activation_changed",
+      );
+    } finally {
+      await wCorrupt.rt.close();
+    }
+
+    // --- 1B. Register-first plan (plan.draft already has consumed registration) MUST ALSO SUCCEED ---
+    await rm(ppActFile);
+    const registerFirstPlan: Web2InstallPlan = {
+      ...installFirstPlan,
+      draft: ctx.draftRegistered,
+      enrollment: {
+        schema: "pirate.linux-web2-enrollment-evidence/1",
+        transactionHash: ctx.regTxHash,
+        registrationBlock: String(ctx.regReceipt.blockNumber),
+        registrationBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        safeBlock: String(ctx.regReceipt.blockNumber),
+        safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        observedAt: String(Math.floor(Date.now() / 1000)),
+        configurationRevision: 1,
+        configurationSha256: canonicalDigest(ctx.configRev1),
+      },
+    };
+    await writeFile(
+      planFile,
+      canonical(signRecord(registerFirstPlan, trust, pkcs8)) + "\n",
+      { mode: 0o600 },
+    );
+    await writeFile(
+      wizardJournalPath,
+      JSON.stringify(makeWizardJournal(registerFirstPlan)),
+      { mode: 0o600 },
+    );
+    const wRegFirst = await openWizardHttp(registerFirstPlan);
+    try {
+      const regFirstRes = await wRegFirst.post("activation-reconcile", {});
+      assert.equal(
+        regFirstRes.status,
+        200,
+        `register-first activation-reconcile must succeed: ${JSON.stringify(regFirstRes.json)}`,
+      );
+      const verifiedRegFirst = web2PrivatePracticeActivationBody(
+        verifyRecord(
+          await readPrivateJSON<SignedRecord<unknown>>(ppActFile),
+          trust,
+        ),
+        registerFirstPlan,
+        template,
+      );
+      assert.equal(verifiedRegFirst.configurationRevision, 2);
+    } finally {
+      await wRegFirst.rt.close();
+    }
+
+    // Direct unit check on authenticateWeb2Enrollment coded 503.
+    await assert.rejects(
+      () =>
+        authenticateWeb2Enrollment(ctx.chain, {
+          ...ctx.draftRegistered,
+          enrollment: {
+            ...ctx.draftRegistered.enrollment,
+            operations: [
+              {
+                kind: "registration",
+                state: "consumed",
+                transactionHash: ("0x" + "8".repeat(64)) as Hex,
+                receipt: {
+                  transactionHash: ("0x" + "8".repeat(64)) as Hex,
+                  blockNumber: String(ctx.regReceipt.blockNumber),
+                  blockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+                },
+              },
+            ],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "original_install_transaction_unavailable" &&
+        err.status === 503,
+    );
+    } finally {
+      await prod.closeControl();
+    }
+  },
+);
+
+test(
+  "confirmed rev-2 pending Approval 4 restart recovery without web2-private-practice-activation.json (and fail-closed tamper refusal)",
+  { timeout: 60_000 },
+  async (t) => {
+    const baseTmp = await releaseSafeTempRoot();
+    const work = await mkdtemp(join(baseTmp, "web2-pending-pp-"));
+    t.after(async () => {
+      await restoreWritable(work);
+      await rm(work, { recursive: true, force: true });
+    });
+
+    const ipfs = await createHttpIpfsGateway();
+    t.after(() => ipfs.close());
+    const anvil = await startAnvil();
+    t.after(() => anvil.close());
+
+    const origin = "https://pending-pp.web2.example";
+    const ctx = await deployChainAndCommunity(anvil, ipfs, {
+      origin,
+      name: "Pending Activation Community",
+      managedOrigin: "https://managed.web2.example",
+    });
+    const { trust, pkcs8 } = makeEd25519Issuer();
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8);
+
+    const stateBase = join(work, "state");
+    const runtimeBase = join(work, "runtime");
+    const bindDir = join(stateBase, "bind");
+    const admissionDir = join(stateBase, "admission");
+    const wizardDir = join(work, "wizard");
+    const leaseDir = join(work, "lease");
+    const dockerConfig = join(work, "docker-cfg");
+    const dockerResources = join(work, "docker-res");
+    const dockerOut = join(work, "docker-out");
+    const maintDir = join(work, "maint");
+    for (const d of [
+      stateBase,
+      runtimeBase,
+      bindDir,
+      admissionDir,
+      wizardDir,
+      leaseDir,
+      dockerConfig,
+      dockerResources,
+      dockerOut,
+      maintDir,
+      join(stateBase, "db"),
+      join(stateBase, "obj"),
+      join(stateBase, "jobs"),
+      join(stateBase, "sched"),
+      join(stateBase, "ready"),
+      join(stateBase, "operator"),
+      join(stateBase, "dance-renderer"),
+    ]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+    }
+
+    const dockerSock = join(runtimeBase, "docker.sock");
+    const sockSrv = createNetServer();
+    await new Promise<void>((resolve) => sockSrv.listen(dockerSock, resolve));
+    t.after(() => new Promise<void>((r) => sockSrv.close(() => r())));
+    const dockerSockReal = await realpath(dockerSock);
+
+    const hostInstallationId = "pending-pp-1";
+    const daemonId = "pending-daemon-1";
+    const networkId = "2".repeat(64);
+    const fakeDocker = await createFakeDocker(work, {
+      installationId: hostInstallationId,
+      daemonId,
+      networkId,
+      containerName: "pending-app",
+      imageId: bootstrap.body.imageId,
+      mounts: [
+        { source: stateBase, target: stateBase, readOnly: false },
+        { source: runtimeBase, target: runtimeBase, readOnly: false },
+      ],
+      argv: [
+        join(bootstrap.body.root, "toolchain/node"),
+        join(bootstrap.body.root, "full-launch.mjs"),
+        join(bindDir, "web2-launch.json"),
+      ],
+      user: "1000:1000",
+    });
+
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId: hostInstallationId,
+      stateRoot: stateBase,
+    });
+    const durableScope = "b".repeat(64);
+    const template = ctx.makePrivatePracticePolicy(stateBase);
+    const nowMs = Date.now();
+    const policyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: bootstrap.body.artifactDigest,
+      bootstrapSourceDigest: bootstrap.body.sourceDigest,
+      installationId: hostInstallationId,
+      generation: 1,
+      issuedAt: nowMs - 60_000,
+      expiresAt: nowMs + 3_600_000,
+      origin,
+      hostFingerprint,
+      preassignedCommunityKey: ctx.communityKey,
+      privatePracticeTemplate: template,
+      graph: {
+        installationId: hostInstallationId,
+        durableScope,
+        releaseRoot: bootstrap.body.root,
+        schemaPath: join(bootstrap.body.root, "workerd.capnp"),
+        stateRoots: {
+          configuration: bindDir,
+          database: join(stateBase, "db"),
+          objects: join(stateBase, "obj"),
+          jobs: join(stateBase, "jobs"),
+          scheduler: join(stateBase, "sched"),
+          readiness: join(stateBase, "ready"),
+        },
+        socket: join(runtimeBase, "control.sock"),
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [
+          "application",
+          "database",
+          "objects",
+          "jobs",
+          "scheduler",
+          "assets",
+        ],
+        queueConfiguration: { scope: durableScope },
+        maintenanceConfiguration: { scope: durableScope },
+        allowedOrigins: [origin],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:18443",
+        tls: {
+          keyFile: join(stateBase, "tls.key"),
+          certificateFile: join(stateBase, "tls.crt"),
+        },
+        migrationPlanFile: join(bootstrap.body.root, "migration-plan.json"),
+        probePlanFile: join(stateBase, "probe.json"),
+        readbackKeyFile: join(stateBase, "readback.key"),
+      },
+      target: {
+        installationId: hostInstallationId,
+        daemonId,
+        docker: fakeDocker.docker,
+        dockerSha256: fakeDocker.dockerSha256,
+        socket: dockerSockReal,
+        dockerConfig,
+        stateRoot: stateBase,
+        resourceDirectory: dockerResources,
+        outputDirectory: dockerOut,
+        cwd: work,
+        environment: { HOME: process.env.HOME, PATH: "/usr/bin:/bin", TZ: "UTC" },
+        maintenanceDirectory: maintDir,
+        allowedReadOnlyRoots: [bootstrap.body.root],
+        allowedWritableRoots: [stateBase, runtimeBase],
+        hostWriters: [],
+        containers: [
+          {
+            key: "application",
+            name: "pending-app",
+            imageId: bootstrap.body.imageId,
+            configurationDigest: fakeDocker.configurationDigest,
+            ingress: true,
+            user: "1000:1000",
+            roles: ["application"],
+            network: networkId,
+            argv: [
+              join(bootstrap.body.root, "toolchain/node"),
+              join(bootstrap.body.root, "full-launch.mjs"),
+              join(bindDir, "web2-launch.json"),
+            ],
+            ports: [{ ip: "127.0.0.1", host: 18443, container: 18443 }],
+            mounts: [
+              { source: stateBase, target: stateBase, readOnly: false },
+              { source: runtimeBase, target: runtimeBase, readOnly: false },
+            ],
+          },
+        ],
+      },
+      ingress: {
+        schema: "pirate.linux-public-ingress/1",
+        origin,
+        upstream: "https://127.0.0.1:18443",
+        upstreamServerName: "upstream.test",
+        upstreamCaFile: join(stateBase, "ca.crt"),
+        upstreamCaSha256: "e".repeat(64),
+        executable: "/usr/bin/caddy",
+        executableSha256: "f".repeat(64),
+        configurationFile: join(stateBase, "Caddyfile"),
+        dataDirectory: join(stateBase, "caddy"),
+        httpPort: 18080,
+        httpsPort: 18444,
+        tls: { kind: "local-fixture-ca" },
+      },
+      currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+      bindingDirectory: bindDir,
+      nativeRuntimeDirectory: runtimeBase,
+    };
+    const signedPolicy = signRecord(policyBody, trust, pkcs8);
+
+    const selfIdentity = await processIdentity(process.pid);
+    assert(selfIdentity);
+    const lease = await acquireOperation(
+      leaseDir,
+      "pending-lease",
+      hostInstallationId,
+      { kind: "test-pending" },
+      selfIdentity.pidNamespace,
+    );
+    t.after(() => lease.release().catch(() => {}));
+
+    const binder1 = await createWeb2RuntimeBinder(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedPolicy,
+        lease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+    );
+    await binder1.bind(ctx.draftRegistered);
+
+    const actSetup = await createWeb2ActivationSetup(wizardDir, {
+      activation: {
+        template,
+        chain: ctx.chain,
+        activate: async () => {
+          throw new Error("simulated crash before writing activation file");
+        },
+      },
+      pinConfiguration: async (pin) => {
+        ipfs.put(pin.uri, pin.bytes);
+      },
+      now: () => Math.floor(Date.now() / 1000),
+    });
+    await actSetup.act("activation-prepare", {}, ctx.draftRegistered);
+    const preparedAct = actSetup.snapshot()!;
+    const publishTxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch!.calls[0].address,
+      data: preparedAct.batch!.calls[0].data,
+      value: 0n,
+    });
+    await ctx.client.waitForTransactionReceipt({ hash: publishTxHash });
+    const danceTxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch!.calls[1].address,
+      data: preparedAct.batch!.calls[1].data,
+      value: 0n,
+    });
+    await ctx.client.waitForTransactionReceipt({ hash: danceTxHash });
+    await anvil.mineSync(3);
+    await assert.rejects(
+      () =>
+        actSetup.act(
+          "activation-confirm",
+          {
+            transactionHash: publishTxHash.toLowerCase(),
+            requestDigest: preparedAct.requestDigest,
+          },
+          ctx.draftRegistered,
+        ),
+      /simulated crash/,
+    );
+
+    const ppActFile = join(admissionDir, "web2-private-practice-activation.json");
+    const sidecarPath = join(wizardDir, "web2-activation-sidecar.json");
+    const validSidecarText = await readFile(sidecarPath, "utf8");
+    const validSidecar = JSON.parse(validSidecarText);
+    assert.equal(validSidecar.confirmedOnChain, true);
+    assert.equal(validSidecar.activationPending, true);
+    assert.equal(validSidecar.live, false);
+
+    // Positive checks.
+    const verified = await readConfirmedPendingPrivatePracticeActivation({
+      wizardDirectory: wizardDir,
+      privatePracticeActivationFile: ppActFile,
+      privatePracticeTemplate: template,
+      draft: ctx.draftRegistered,
+      chain: ctx.chain,
+    });
+    assert(verified !== null);
+    assert.equal(verified.configurationRevision, 2);
+    assert.equal(verified.activationTransactionHash, publishTxHash.toLowerCase());
+    assert.equal(verified.learningRecords, ctx.learningResults);
+
+    const binderRestart = await createWeb2RuntimeBinder(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedPolicy,
+        lease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+    );
+    await assert.rejects(
+      () => binderRestart.retained(),
+      /install_current_authority_changed/,
+    );
+    const resumedHost = await binderRestart.retained(undefined, {
+      allowPendingActivation: true,
+    });
+    assert(resumedHost !== null);
+
+    const svc = await createWeb2BootstrapInstallation(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedPolicy,
+        lease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+      new AbortController().signal,
+    );
+    await svc.resumeOriginal();
+    await svc.shutdownService();
+
+    // Negative fail-closed tamper checks.
+    for (const [label, mutated] of [
+      ["live:true", { ...validSidecar, live: true }],
+      ["wrong txHash", { ...validSidecar, transactionHash: ctx.regTxHash }],
+      ["wrong sha256", { ...validSidecar, configurationSha256: "0x" + "1".repeat(64) }],
+      ["wrong expiry", { ...validSidecar, expiresAtSeconds: validSidecar.expiresAtSeconds + 1 }],
+      ["wrong learning", { ...validSidecar, learningRecords: "0x000000000000000000000000000000000000beef" }],
+    ] as const) {
+      await writeFile(sidecarPath, canonical(mutated) + "\n", { mode: 0o600 });
+      assert.equal(
+        await readConfirmedPendingPrivatePracticeActivation({
+          wizardDirectory: wizardDir,
+          privatePracticeActivationFile: ppActFile,
+          privatePracticeTemplate: template,
+          draft: ctx.draftRegistered,
+          chain: ctx.chain,
+        }),
+        null,
+        `tampered sidecar (${label}) must fail closed`,
+      );
+    }
+    await writeFile(sidecarPath, validSidecarText, { mode: 0o644 });
+    await chmod(sidecarPath, 0o644);
+    assert.equal(
+      await readConfirmedPendingPrivatePracticeActivation({
+        wizardDirectory: wizardDir,
+        privatePracticeActivationFile: ppActFile,
+        privatePracticeTemplate: template,
+        draft: ctx.draftRegistered,
+        chain: ctx.chain,
+      }),
+      null,
+      "world-readable sidecar must fail closed",
+    );
+    await chmod(sidecarPath, 0o600);
+    await writeFile(
+      sidecarPath,
+      canonical({ ...validSidecar, live: true }) + "\n",
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => binderRestart.retained(undefined, { allowPendingActivation: true }),
+      /install_current_authority_changed/,
+    );
+  },
+);
+
+test(
+  "real managed key agent signs rev-2 generation-2 install plans against verified private-practice binding and refuses modified or unbound successors",
+  { timeout: 60_000 },
+  async (t) => {
+    const baseTmp = await releaseSafeTempRoot();
+    const work = await mkdtemp(join(baseTmp, "web2-plan-sign-rev2-"));
+    t.after(async () => {
+      await restoreWritable(work);
+      await rm(work, { recursive: true, force: true });
+    });
+
+    const ipfs = await createHttpIpfsGateway();
+    t.after(() => ipfs.close());
+    const anvil = await startAnvil();
+    t.after(() => anvil.close());
+
+    const origin = "https://plansign.web2.example";
+    const ctx = await deployChainAndCommunity(anvil, ipfs, {
+      origin,
+      name: "Plan Sign Community",
+      managedOrigin: "https://managed.web2.example",
+    });
+    const { trust, pkcs8 } = makeEd25519Issuer();
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8);
+
+    const stateBase = join(work, "state");
+    const runtimeBase = join(work, "runtime");
+    const bindDir = join(stateBase, "bind");
+    const admissionDir = join(stateBase, "admission");
+    const wizardDir = join(work, "wizard");
+    const agentDir = join(work, "key-agent");
+    const handoffDir = join(work, "key-handoff");
+    const leaseDir = join(work, "lease");
+    const dockerConfig = join(work, "docker-cfg");
+    const dockerResources = join(work, "docker-res");
+    const dockerOut = join(work, "docker-out");
+    const maintDir = join(work, "maint");
+    for (const d of [
+      stateBase,
+      runtimeBase,
+      bindDir,
+      admissionDir,
+      wizardDir,
+      agentDir,
+      handoffDir,
+      leaseDir,
+      dockerConfig,
+      dockerResources,
+      dockerOut,
+      maintDir,
+      join(stateBase, "db"),
+      join(stateBase, "obj"),
+      join(stateBase, "jobs"),
+      join(stateBase, "sched"),
+      join(stateBase, "ready"),
+      join(stateBase, "operator"),
+      join(stateBase, "dance-renderer"),
+    ]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+    }
+
+    const dockerSock = join(runtimeBase, "docker.sock");
+    const sockSrv = createNetServer();
+    await new Promise<void>((resolve) => sockSrv.listen(dockerSock, resolve));
+    t.after(() => new Promise<void>((r) => sockSrv.close(() => r())));
+    const dockerSockReal = await realpath(dockerSock);
+
+    const hostInstallationId = "plan-sign-rev2-1";
+    const daemonId = "plan-sign-daemon-1";
+    const networkId = "3".repeat(64);
+    const fakeDocker = await createFakeDocker(work, {
+      installationId: hostInstallationId,
+      daemonId,
+      networkId,
+      containerName: "plansign-app",
+      imageId: bootstrap.body.imageId,
+      mounts: [
+        { source: stateBase, target: stateBase, readOnly: false },
+        { source: runtimeBase, target: runtimeBase, readOnly: false },
+      ],
+      argv: [
+        join(bootstrap.body.root, "toolchain/node"),
+        join(bootstrap.body.root, "full-launch.mjs"),
+        join(bindDir, "web2-launch.json"),
+      ],
+      user: "1000:1000",
+    });
+
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId: hostInstallationId,
+      stateRoot: stateBase,
+    });
+    const durableScope = "c".repeat(64);
+    const ppPolicy = ctx.makePrivatePracticePolicy(stateBase);
+
+    const configRev2 = validateWeb2Configuration(
+      {
+        ...structuredClone(ctx.configRev1),
+        configurationRevision: 2,
+        learningRecords: ctx.learningResults,
+      },
+      parseWeb2ProfileDocument(ctx.directoryProfile),
+    );
+    const rev2Bytes = new TextEncoder().encode(canonical(configRev2));
+    const rev2Pin = await preparePin(rev2Bytes, "application/json");
+    ipfs.put(rev2Pin.uri, rev2Bytes);
+    const pubRev2Tx = await ctx.controllerWallet.sendTransaction({
+      to: ctx.directory,
+      data: encodeFunctionData({
+        abi: directoryV3Abi,
+        functionName: "configureHostedCommunity",
+        args: [
+          ctx.communityId,
+          1n,
+          {
+            controller: ctx.configRev1.controller,
+            publisher: ctx.configRev1.publisher,
+            operatorPayments: ctx.configRev1.operatorPayments,
+            learningRecords: ctx.learningResults,
+            sha256Digest: hashJson(configRev2),
+            uri: rev2Pin.uri,
+          },
+          hashText(configRev2.app.origin),
+        ],
+      }),
+    });
+    await ctx.client.waitForTransactionReceipt({ hash: pubRev2Tx });
+    await anvil.mineSync(3);
+
+    const nowMs = Date.now();
+    const policyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: bootstrap.body.artifactDigest,
+      bootstrapSourceDigest: bootstrap.body.sourceDigest,
+      installationId: hostInstallationId,
+      generation: 2,
+      issuedAt: nowMs - 60_000,
+      expiresAt: nowMs + 3_600_000,
+      origin,
+      hostFingerprint,
+      privatePractice: ppPolicy,
+      graph: {
+        installationId: hostInstallationId,
+        durableScope,
+        releaseRoot: bootstrap.body.root,
+        schemaPath: join(bootstrap.body.root, "workerd.capnp"),
+        stateRoots: {
+          configuration: bindDir,
+          database: join(stateBase, "db"),
+          objects: join(stateBase, "obj"),
+          jobs: join(stateBase, "jobs"),
+          scheduler: join(stateBase, "sched"),
+          readiness: join(stateBase, "ready"),
+        },
+        socket: join(runtimeBase, "control.sock"),
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [
+          "application",
+          "database",
+          "objects",
+          "jobs",
+          "scheduler",
+          "assets",
+        ],
+        queueConfiguration: { scope: durableScope },
+        maintenanceConfiguration: { scope: durableScope },
+        allowedOrigins: [origin],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:18443",
+        tls: {
+          keyFile: join(stateBase, "tls.key"),
+          certificateFile: join(stateBase, "tls.crt"),
+        },
+        migrationPlanFile: join(bootstrap.body.root, "migration-plan.json"),
+        probePlanFile: join(stateBase, "probe.json"),
+        readbackKeyFile: join(stateBase, "readback.key"),
+      },
+      target: {
+        installationId: hostInstallationId,
+        daemonId,
+        docker: fakeDocker.docker,
+        dockerSha256: fakeDocker.dockerSha256,
+        socket: dockerSockReal,
+        dockerConfig,
+        stateRoot: stateBase,
+        resourceDirectory: dockerResources,
+        outputDirectory: dockerOut,
+        cwd: work,
+        environment: { HOME: process.env.HOME, PATH: "/usr/bin:/bin", TZ: "UTC" },
+        maintenanceDirectory: maintDir,
+        allowedReadOnlyRoots: [bootstrap.body.root],
+        allowedWritableRoots: [stateBase, runtimeBase],
+        hostWriters: [],
+        containers: [
+          {
+            key: "application",
+            name: "plansign-app",
+            imageId: bootstrap.body.imageId,
+            configurationDigest: fakeDocker.configurationDigest,
+            ingress: true,
+            user: "1000:1000",
+            roles: ["application"],
+            network: networkId,
+            argv: [
+              join(bootstrap.body.root, "toolchain/node"),
+              join(bootstrap.body.root, "full-launch.mjs"),
+              join(bindDir, "web2-launch.json"),
+            ],
+            ports: [{ ip: "127.0.0.1", host: 18443, container: 18443 }],
+            mounts: [
+              { source: stateBase, target: stateBase, readOnly: false },
+              { source: runtimeBase, target: runtimeBase, readOnly: false },
+            ],
+          },
+        ],
+      },
+      ingress: {
+        schema: "pirate.linux-public-ingress/1",
+        origin,
+        upstream: "https://127.0.0.1:18443",
+        upstreamServerName: "upstream.test",
+        upstreamCaFile: join(stateBase, "ca.crt"),
+        upstreamCaSha256: "e".repeat(64),
+        executable: "/usr/bin/caddy",
+        executableSha256: "f".repeat(64),
+        configurationFile: join(stateBase, "Caddyfile"),
+        dataDirectory: join(stateBase, "caddy"),
+        httpPort: 18080,
+        httpsPort: 18444,
+        tls: { kind: "local-fixture-ca" },
+      },
+      currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+      bindingDirectory: bindDir,
+      nativeRuntimeDirectory: runtimeBase,
+    };
+    const signedPolicy = signRecord(policyBody, trust, pkcs8);
+    const policyFile = join(work, "gen2-policy.json");
+    await writeFile(policyFile, canonical(signedPolicy) + "\n", { mode: 0o600 });
+
+    const selfIdentity = await processIdentity(process.pid);
+    assert(selfIdentity);
+    const lease = await acquireOperation(
+      leaseDir,
+      "plan-sign-lease",
+      hostInstallationId,
+      { kind: "plan-sign-test" },
+      selfIdentity.pidNamespace,
+    );
+    t.after(() => lease.release().catch(() => {}));
+
+    const binder = await createWeb2RuntimeBinder(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedPolicy,
+        lease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+    );
+    await binder.bind(ctx.draftRegistered);
+
+    const targetDigest = web2TargetDigest(
+      policyBody.target,
+      policyBody.ingress,
+      policyBody.nativeRuntimeDirectory,
+    );
+    const boundRuntimeFile = join(bindDir, "web2-bound-runtime.json");
+    const signingKeyFile = join(agentDir, "issuer.pkcs8");
+    await writeFile(signingKeyFile, pkcs8, { mode: 0o600 });
+    const authKey = randomBytes(32);
+    const agentSock = join(agentDir, "agent.sock");
+    const regAuthority = {
+      registrar: registrarAccount.address.toLowerCase() as Address,
+      registrarRevision: "1",
+      maxSafeBlockAgeSeconds: "600",
+    };
+
+    const planAdmission: Extract<
+      Web2SigningAdmission,
+      { purpose: "install-plan" }
+    > = {
+      purpose: "install-plan",
+      generation: 2,
+      durableScope,
+      releaseArtifactDigest: bootstrap.body.artifactDigest,
+      releaseSourceDigest: bootstrap.body.sourceDigest,
+      targetDigest,
+      hostFingerprint,
+      registeredPlan: {
+        currentAdmissionFile: policyBody.currentAdmissionFile,
+        boundRuntimeFile,
+        registrationAuthority: regAuthority,
+      },
+    };
+    const keyAgent = await startManagedKeyAgent({
+      socket: agentSock,
+      directory: agentDir,
+      installationId: hostInstallationId,
+      authenticationKey: authKey,
+      lease,
+      keys: [],
+      signingKeyFile,
+      trust,
+      permittedProfileDigests: new Set(),
+      web2Signing: {
+        directory: handoffDir,
+        admissions: [planAdmission],
+      },
+      capturedRoots: [],
+    });
+    t.after(() => keyAgent.close());
+
+    const keyClient = await createManagedKeyClient({
+      socket: agentSock,
+      installationId: hostInstallationId,
+      authenticationKey: authKey,
+      lease,
+      web2SigningDirectory: handoffDir,
+    });
+    t.after(() => keyClient.dispose());
+
+    const safeBlock = await ctx.client.getBlock({ blockTag: "safe" });
+    const planId = "web2-" + ctx.enrollmentId.slice(2);
+    const validRev2Plan: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId,
+      installationId: hostInstallationId,
+      durableScope,
+      generation: 2,
+      draft: ctx.draftRegistered,
+      releaseArtifactDigest: bootstrap.body.artifactDigest,
+      releaseSourceDigest: bootstrap.body.sourceDigest,
+      targetDigest,
+      hostFingerprint,
+      enrollment: {
+        schema: "pirate.linux-web2-enrollment-evidence/1",
+        transactionHash: ctx.regTxHash,
+        registrationBlock: String(ctx.regReceipt.blockNumber),
+        registrationBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        safeBlock: String(safeBlock.number),
+        safeBlockHash: safeBlock.hash.toLowerCase() as Hex,
+        observedAt: String(Math.floor(Date.now() / 1000)),
+        configurationRevision: 2,
+        configurationSha256: canonicalDigest(configRev2),
+      },
+      registrationAuthority: regAuthority,
+    };
+
+    // 1. Positive: real key agent signs valid rev-2 gen-2 plan via bound.release.
+    const signedPlan = (await keyClient.signWeb2Record({
+      purpose: "install-plan",
+      body: validRev2Plan,
+      generation: 2,
+    })) as SignedRecord<Web2InstallPlan>;
+    assert.equal(
+      canonical(verifyRecord(signedPlan, trust)),
+      canonical(validRev2Plan),
+    );
+
+    // 2. Negative: modified non-learning field in rev-2 configurationSha256 refused.
+    await assert.rejects(
+      () =>
+        keyClient.signWeb2Record({
+          purpose: "install-plan",
+          body: {
+            ...validRev2Plan,
+            enrollment: {
+              ...validRev2Plan.enrollment,
+              configurationSha256: canonicalDigest({
+                ...configRev2,
+                app: { ...configRev2.app, label: "Tampered Label" },
+              }),
+            },
+          },
+          generation: 2,
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // 3. Negative: mismatched learningRecords contract refused.
+    await assert.rejects(
+      () =>
+        keyClient.signWeb2Record({
+          purpose: "install-plan",
+          body: {
+            ...validRev2Plan,
+            enrollment: {
+              ...validRev2Plan.enrollment,
+              configurationSha256: canonicalDigest({
+                ...configRev2,
+                learningRecords: "0x000000000000000000000000000000000000cafe",
+              }),
+            },
+          },
+          generation: 2,
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // 4. Negative: mismatched configurationRevision (3 vs policy 2) refused.
+    await assert.rejects(
+      () =>
+        keyClient.signWeb2Record({
+          purpose: "install-plan",
+          body: {
+            ...validRev2Plan,
+            enrollment: {
+              ...validRev2Plan.enrollment,
+              configurationRevision: 3,
+              configurationSha256: canonicalDigest({
+                ...configRev2,
+                configurationRevision: 3,
+              }),
+            },
+          },
+          generation: 2,
+        }),
+      /web2_record_signing_denied|key_channel_incomplete/,
+    );
+
+    // 5. Negative: installation-authorization/1 at rev 2 refused.
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        {
+          ...validRev2Plan,
+          draft: ctx.draftInstallFirst,
+          enrollment: {
+            schema: "pirate.linux-web2-installation-authorization/1",
+            enrollmentId: ctx.enrollmentId,
+            controller: ctx.configRev1.controller,
+            enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
+            expiresAt: String(ctx.enrollmentRecord.expiresAt),
+            safeBlock: String(safeBlock.number),
+            safeBlockHash: safeBlock.hash.toLowerCase() as Hex,
+            observedAt: String(Math.floor(Date.now() / 1000)),
+            configurationRevision: 2,
+            configurationSha256: canonicalDigest(configRev2),
+          },
+        },
+        planAdmission,
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 6. Negative: Song-only bound.release (no privatePractice bindings) refuses rev-2 evidence.
+    const boundObj = await readPrivateJSON<{
+      schema: string;
+      intent: { policyDigest: string };
+      release: SignedRecord<FullRelease>;
+      applicationRelease: SignedRecord<unknown>;
+    }>(boundRuntimeFile);
+    const fullBody = verifyRecord(boundObj.release, trust);
+    const strippedRelease: FullRelease = {
+      ...fullBody,
+      graph: {
+        ...fullBody.graph,
+        applicationBindings: fullBody.graph.applicationBindings.filter(
+          (b) =>
+            b.name !== "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON" &&
+            b.name !== "STUDY_PRIVATE_V5_PROFILE" &&
+            b.name !== "DANCE_PRIVATE_V2_SOURCE_JSON" &&
+            b.name !== "DANCE_PRIVATE_V2_POLICY_JSON",
+        ),
+      },
+    };
+    const songOnlyBoundPath = join(work, "song-only-bound.json");
+    await writeFile(
+      songOnlyBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        release: signRecord(strippedRelease, trust, pkcs8),
+        applicationRelease: signRecord(
+          web2ApplicationReleaseBody(strippedRelease),
+          trust,
+          pkcs8,
+        ),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(() =>
+      verifyWeb2PlanForSigning(
+        validRev2Plan as unknown as Record<string, unknown>,
+        {
+          ...planAdmission,
+          registeredPlan: {
+            ...planAdmission.registeredPlan!,
+            boundRuntimeFile: songOnlyBoundPath,
+          },
+        },
+        trust,
+        handoffDir,
+      ),
+    );
+
+    // 7. Positive fallback: when bound.release is omitted, signed registeredPlan.bindingPolicyFile
+    //    matching intent.policyDigest + installationId + generation + hostFingerprint is accepted.
+    const policyFallbackBoundPath = join(work, "policy-fallback-bound.json");
+    await writeFile(
+      policyFallbackBoundPath,
+      JSON.stringify({
+        schema: "pirate.web2-bound-runtime/1",
+        intent: boundObj.intent,
+        applicationRelease: boundObj.applicationRelease,
+      }),
+      { mode: 0o600 },
+    );
+    await verifyWeb2PlanForSigning(
+      validRev2Plan as unknown as Record<string, unknown>,
+      {
+        ...planAdmission,
+        registeredPlan: {
+          ...planAdmission.registeredPlan!,
+          boundRuntimeFile: policyFallbackBoundPath,
+          bindingPolicyFile: policyFile,
+        },
+      },
+      trust,
+      handoffDir,
+    );
+  },
+);
+
+test(
+  "Branch B end-to-end cutover: expired gen-1 policy and grant, real D1 window rotation, real managed Worker /health, real key agent, gen-2 Approval 3 + Approval 2, cold restart, gate (b) verification, zero new registration or activation sends",
+  { timeout: 120_000 },
+  async (t) => {
+    const baseTmp = await releaseSafeTempRoot();
+    const work = await mkdtemp(join(baseTmp, "web2-branch-b-e2e-"));
+    t.after(async () => {
+      await restoreWritable(work);
+      await rm(work, { recursive: true, force: true });
+    });
+
+    const ipfs = await createHttpIpfsGateway();
+    t.after(() => ipfs.close());
+    const anvil = await startAnvil();
+    t.after(() => anvil.close());
+
+    const origin = "https://branch-b.web2.example";
+    const managedOrigin = "https://publishing.web2.example";
+    const ctx = await deployChainAndCommunity(anvil, ipfs, {
+      origin,
+      name: "Branch B Community",
+      managedOrigin,
+    });
+    const { trust, pkcs8 } = makeEd25519Issuer();
+    const managedIssuer = makeEd25519Issuer();
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8);
+
+    const stateBase = join(work, "state");
+    const runtimeBase = join(work, "runtime");
+    const bindGen1Dir = join(stateBase, "bind-gen1");
+    const bindGen2Dir = join(stateBase, "bind-gen2");
+    const admissionGen1Dir = join(stateBase, "admission-gen1");
+    const admissionGen2Dir = join(stateBase, "admission-gen2");
+    const wizardDir = join(work, "wizard");
+    const agentDir = join(work, "key-agent");
+    const handoffDir = join(work, "key-handoff");
+    const leaseDir = join(work, "lease");
+    const dockerConfig = join(work, "docker-cfg");
+    const dockerResources = join(work, "docker-res");
+    const dockerOut = join(work, "docker-out");
+    const maintDir = join(work, "maint");
+    const ingressDataDir = join(work, "ingress-data");
+    const certsDir = join(work, "certs");
+    const distDir = join(work, "wizard-dist");
+    for (const d of [
+      stateBase,
+      runtimeBase,
+      bindGen1Dir,
+      bindGen2Dir,
+      admissionGen1Dir,
+      admissionGen2Dir,
+      wizardDir,
+      agentDir,
+      handoffDir,
+      leaseDir,
+      dockerConfig,
+      dockerResources,
+      dockerOut,
+      maintDir,
+      ingressDataDir,
+      join(ingressDataDir, "pki/authorities/local"),
+      certsDir,
+      distDir,
+      join(stateBase, "db"),
+      join(stateBase, "obj"),
+      join(stateBase, "jobs"),
+      join(stateBase, "sched"),
+      join(stateBase, "ready"),
+      join(stateBase, "operator"),
+      join(stateBase, "dance-renderer"),
+    ]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+    }
+    await writeFile(join(distDir, "index.html"), "<!doctype html>\n");
+
+    const hostInstallationId = "branch-b-host-1";
+    const daemonId = "branch-b-daemon-1";
+    const networkId = "4".repeat(64);
+    const httpsPort = await pickFreePort();
+    const httpPort = await pickFreePort();
+    const upstreamPort = await pickFreePort();
+
+    let startUpstream!: () => Promise<void>;
+    let stopUpstream!: () => Promise<void>;
+    const dockerHookSrv = createHttpServer((req, res) => {
+      const done =
+        req.url === "/start"
+          ? startUpstream()
+          : req.url === "/stop"
+            ? stopUpstream()
+            : Promise.resolve();
+      void done.then(
+        () => res.writeHead(200).end("ok"),
+        (e) => res.writeHead(500).end(String(e)),
+      );
+    });
+    await new Promise<void>((resolve) =>
+      dockerHookSrv.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(() => {
+      dockerHookSrv.closeAllConnections();
+      return new Promise<void>((r) => dockerHookSrv.close(() => r()));
+    });
+    const hookAddr = dockerHookSrv.address();
+    assert(hookAddr && typeof hookAddr === "object");
+    const dockerHookUrl = `http://127.0.0.1:${hookAddr.port}`;
+
+    const upstreamCert = await makeSelfSignedCert(certsDir, "upstream", "upstream.test");
+    const ingressCert = await makeSelfSignedCert(certsDir, "ingress", "branch-b.web2.example");
+    await writeFile(
+      join(ingressDataDir, "pki/authorities/local/root.crt"),
+      ingressCert.cert,
+      { mode: 0o600 },
+    );
+
+    const fakeCaddy = await createFakeCaddy(work, {
+      ingressKeyPath: ingressCert.keyPath,
+      ingressCertPath: ingressCert.certPath,
+      httpsPort,
+      upstreamPort,
+      upstreamCaPath: upstreamCert.certPath,
+      expectedHost: "branch-b.web2.example",
+    });
+
+    const dockerSock = join(runtimeBase, "docker.sock");
+    const sockSrv = createNetServer();
+    await new Promise<void>((resolve) => sockSrv.listen(dockerSock, resolve));
+    t.after(() => new Promise<void>((r) => sockSrv.close(() => r())));
+    const dockerSockReal = await realpath(dockerSock);
+
+    const mounts = [
+      { source: stateBase, target: stateBase, readOnly: false },
+      { source: runtimeBase, target: runtimeBase, readOnly: false },
+    ];
+    const fakeDocker = await createFakeDocker(work, {
+      installationId: hostInstallationId,
+      daemonId,
+      networkId,
+      containerName: "branch-b-app",
+      imageId: bootstrap.body.imageId,
+      mounts,
+      argv: [
+        join(bootstrap.body.root, "toolchain/node"),
+        join(bootstrap.body.root, "full-launch.mjs"),
+        join(bindGen2Dir, "web2-launch.json"),
+      ],
+      user: "1000:1000",
+      hookUrl: dockerHookUrl,
+    });
+
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId: hostInstallationId,
+      stateRoot: stateBase,
+    });
+    const durableScope = "e".repeat(64);
+    const ppPolicy = ctx.makePrivatePracticePolicy(stateBase);
+
+    // --- Real Miniflare SQLite D1 + REAL services/managed-publishing-worker.ts (NO stubbed /health!) ---
+    const mf = new Miniflare({
+      d1Databases: { DB: "branch-b-managed-db" },
+      modules: true,
+      script: "export default { fetch() { return new Response('ok'); } };",
+    });
+    t.after(() => mf.dispose());
+    const managedDb = await mf.getD1Database("DB");
+    for (const name of (
+      await readdir("apps/managed-moderation/migrations")
+    ).sort()) {
+      if (name.endsWith(".sql")) {
+        await applySqlFile(
+          managedDb,
+          join("apps/managed-moderation/migrations", name),
+        );
+      }
+    }
+    await applySqlFile(
+      managedDb,
+      "packages/release/schema/managed-publishing-admission.sql",
+    );
+
+    const managedServiceProfileHash = hashText("branch-b-managed-profile");
+    const journalEpoch = hashText("branch-b-journal-epoch");
+    const journalRestoreAnchor = hashText("branch-b-restore-anchor");
+    const managedCredentialSecret = "branchB_managed_credential_secret_0123456789ABCDEF";
+    const managedCredentialSha256 = hashText(managedCredentialSecret);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const grantScope = {
+      schema: "pirate.web2-owner-grant-scope/1" as const,
+      enrollmentId: ctx.enrollmentId,
+      installationId: ctx.installationId,
+      hostInstallationId,
+      deploymentDigest: hashJson(ctx.deployment),
+      communityId: ctx.communityId,
+      origin,
+      controller: ctx.configRev1.controller,
+      ownerWallet: ctx.configRev1.controller,
+      policy: ctx.configRev1.policies.admission,
+      chainId: CHAIN_ID,
+      postsContract: ctx.posts,
+      publisher: ctx.configRev1.publisher,
+    };
+    const custodyBase = {
+      keyReference: "community-publisher",
+      generation: 1,
+      installationId: hostInstallationId,
+      publisher: ctx.configRev1.publisher,
+    };
+    const custodyBinding = {
+      ...custodyBase,
+      custodyBindingDigest: hashJson(custodyBase),
+    };
+
+    const makeGrant = (validFrom: number, expiresAt: number): OwnerBudgetGrant => {
+      const base = {
+        schema: "pirate.owner-publishing-grant/1" as const,
+        communityId: ctx.communityId,
+        communityOrigin: origin,
+        ownerWallet: ctx.configRev1.controller,
+        policy: ctx.configRev1.policies.admission,
+        destination: {
+          chainId: CHAIN_ID,
+          postsContract: ctx.posts,
+          publisher: ctx.configRev1.publisher,
+        },
+        validFrom,
+        expiresAt,
+        limits: {
+          songs: 10,
+          pinAdds: 50,
+          pinBytes: "100000000",
+          recognitionRequests: 50,
+          postFeeWei: "100000000000000000",
+        },
+      };
+      return validateOwnerGrant({ ...base, sha256: hashJson(base) });
+    };
+    const grant1NowSec = Math.floor(Date.now() / 1000);
+    const grant1ExpiresAt = grant1NowSec + 5;
+    const grant1 = makeGrant(grant1NowSec - 600, grant1ExpiresAt);
+    const reg1Body: ManagedPublishingRegistration = {
+      schema: "pirate.managed-publishing-registration/1",
+      issuerKeyId: managedIssuer.trust.keyId,
+      admissionReference: hashText("branch-b-window-1-admission"),
+      serviceOrigin: managedOrigin,
+      scope: grantScope,
+      grant: grant1,
+      deployment: ctx.deployment,
+      configurationSha256: hashJson(ctx.configRev1),
+      registrationOriginal: {
+        plan: planDocument(ctx.regPlan),
+        transactionHash: ctx.regTxHash,
+        rawTransaction: ctx.rawRegTx,
+      },
+      custody: custodyBinding,
+      credential: {
+        keyReference: "managed-credential",
+        generation: 1,
+        sha256: managedCredentialSha256,
+      },
+      moderation: { budgetPeriod: "2026-12", requestCap: 100 },
+    };
+    const signedReg1 = signRecord(
+      reg1Body,
+      managedIssuer.trust,
+      managedIssuer.pkcs8,
+    );
+
+    let activeRegistrations: SignedRecord<ManagedPublishingRegistration>[] = [
+      signedReg1,
+    ];
+    let managedPrivatePracticeTargets: Record<Hex, Address> | undefined =
+      undefined;
+    const currentManagedConfig = (): ManagedPublishingConfiguration => ({
+      schema: "pirate.managed-publishing-service/1",
+      origin: managedOrigin,
+      journal: {
+        epoch: journalEpoch,
+        restoreAnchorSha256: journalRestoreAnchor,
+      },
+      registrations: activeRegistrations,
+      disabledAdmissionReferences: [],
+      ...(managedPrivatePracticeTargets
+        ? { privatePracticeTargets: managedPrivatePracticeTargets }
+        : {}),
+    });
+    const managedEnv = () => ({
+      DB: managedDb,
+      MANAGED_PUBLISHING_PROFILE: "managed-web2",
+      MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(currentManagedConfig()),
+      SERVICE_CONFIGURATION_TRUST_JSON: canonical(managedIssuer.trust),
+      SERVICE_PROFILE_HASH: managedServiceProfileHash,
+      MODERATION_SIGNER_PRIVATE_KEY: moderatorKey,
+    });
+    const callManagedWorker = (request: Request) =>
+      managedPublishingWorker.fetch(request as never, managedEnv() as never);
+
+    // Provision Window 1 while live and attach it via the REAL managed Worker /v1/managed-publishing/prepare + attach!
+    await provisionManagedPublishingInputs(
+      managedDb,
+      currentManagedConfig(),
+      managedIssuer.trust,
+      nowSec,
+    );
+    const authReg1 = authenticatedManagedRegistration(
+      signedReg1,
+      managedIssuer.trust,
+    );
+    const sel1 = selectionFor(authReg1);
+    const managedHeaders1 = {
+      "content-type": "application/json",
+      authorization: "Bearer " + managedCredentialSecret,
+      "x-pirate-installation": hostInstallationId,
+      "x-pirate-admission": reg1Body.admissionReference,
+    };
+    const prep1Res = await callManagedWorker(
+      new Request(`${managedOrigin}/v1/managed-publishing/prepare`, {
+        method: "POST",
+        headers: managedHeaders1,
+        body: canonical({ scope: grantScope }),
+      }),
+    );
+    assert.equal(prep1Res.status, 200);
+    const attach1Res = await callManagedWorker(
+      new Request(`${managedOrigin}/v1/managed-publishing/attach`, {
+        method: "POST",
+        headers: managedHeaders1,
+        body: canonical({ selectionDigest: sel1.selectionDigest }),
+      }),
+    );
+    assert.equal(attach1Res.status, 200);
+
+    // --- Execute real Approval 4 on chain (confirm rev 2 + 10-year DanceVerdictsV2.configureOwner) ---
+    const actSetupGen1 = await createWeb2ActivationSetup(wizardDir, {
+      activation: {
+        template: ppPolicy,
+        chain: ctx.chain,
+        activate: async () => {
+          throw new Error("gen1_reconcile_failed_before_cutover");
+        },
+      },
+      pinConfiguration: async (pin) => {
+        ipfs.put(pin.uri, pin.bytes);
+      },
+      now: () => Math.floor(Date.now() / 1000),
+    });
+    await actSetupGen1.act("activation-prepare", {}, ctx.draftRegistered);
+    const preparedAct = actSetupGen1.snapshot()!;
+    const approval4TxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch!.calls[0].address,
+      data: preparedAct.batch!.calls[0].data,
+      value: 0n,
+    });
+    const approval4Receipt = await ctx.client.waitForTransactionReceipt({
+      hash: approval4TxHash,
+    });
+    assert.equal(approval4Receipt.status, "success");
+    const danceOwnerTxHash = await ctx.controllerWallet.sendTransaction({
+      to: preparedAct.batch!.calls[1].address,
+      data: preparedAct.batch!.calls[1].data,
+      value: 0n,
+    });
+    assert.equal(
+      (await ctx.client.waitForTransactionReceipt({ hash: danceOwnerTxHash }))
+        .status,
+      "success",
+    );
+    await anvil.mineSync(3);
+
+    await assert.rejects(
+      () =>
+        actSetupGen1.act(
+          "activation-confirm",
+          {
+            transactionHash: approval4TxHash.toLowerCase(),
+            requestDigest: preparedAct.requestDigest,
+          },
+          ctx.draftRegistered,
+        ),
+      /gen1_reconcile_failed_before_cutover/,
+    );
+    const retainedSidecar = JSON.parse(
+      await readFile(join(wizardDir, "web2-activation-sidecar.json"), "utf8"),
+    ) as {
+      transactionHash: Hex;
+      configurationSha256: Hex;
+      configurationUri: string;
+      learningRecords: Address;
+      danceVerdicts: Address;
+      validFromSeconds: number;
+      expiresAtSeconds: number;
+    };
+    assert.equal(retainedSidecar.transactionHash, approval4TxHash.toLowerCase());
+
+    // BEFORE rev-2 target pin: real managed /health MUST return 409 managed_canonical_scope_changed!
+    const prePinHealth = await callManagedWorker(
+      new Request(`${managedOrigin}/health`, {
+        headers: {
+          "x-pirate-community": ctx.communityId,
+          "x-pirate-owner-grant": ownerGrantDigest(grant1),
+          "x-pirate-pin-custody": "community",
+        },
+      }),
+    );
+    assert.equal(prePinHealth.status, 409);
+    assert.equal(
+      ((await prePinHealth.json()) as { error: string }).error,
+      "managed_canonical_scope_changed",
+    );
+
+    // --- Build EXPIRED gen-1 policy (retired-gen1-policy.json) and gen-1 Wizard journal ---
+    const nowMs = Date.now();
+    const makeBasePolicy = (
+      generation: number,
+      bindDir: string,
+      admissionDir: string,
+      issuedAt: number,
+      expiresAt: number,
+      extra: Partial<Web2RuntimeBindingPolicy>,
+    ): Web2RuntimeBindingPolicy => ({
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: bootstrap.body.artifactDigest,
+      bootstrapSourceDigest: bootstrap.body.sourceDigest,
+      installationId: hostInstallationId,
+      generation,
+      issuedAt,
+      expiresAt,
+      origin,
+      hostFingerprint,
+      publisherCustody: {
+        keyReference: "community-publisher",
+        generation: 1,
+        publisher: ctx.configRev1.publisher,
+      },
+      preassignedCommunityKey: ctx.communityKey,
+      graph: {
+        installationId: hostInstallationId,
+        durableScope,
+        releaseRoot: bootstrap.body.root,
+        schemaPath: join(bootstrap.body.root, "workerd.capnp"),
+        stateRoots: {
+          configuration: bindDir,
+          database: join(stateBase, "db"),
+          objects: join(stateBase, "obj"),
+          jobs: join(stateBase, "jobs"),
+          scheduler: join(stateBase, "sched"),
+          readiness: join(stateBase, "ready"),
+        },
+        socket: join(runtimeBase, "control.sock"),
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [
+          "application",
+          "database",
+          "objects",
+          "jobs",
+          "scheduler",
+          "assets",
+        ],
+        queueConfiguration: { scope: durableScope },
+        maintenanceConfiguration: { scope: durableScope },
+        allowedOrigins: [origin],
+        secretBindings: [],
+        listenAddress: `127.0.0.1:${upstreamPort}`,
+        tls: {
+          keyFile: upstreamCert.keyPath,
+          certificateFile: upstreamCert.certPath,
+        },
+        migrationPlanFile: join(bootstrap.body.root, "migration-plan.json"),
+        probePlanFile: join(stateBase, "probe.json"),
+        readbackKeyFile: join(stateBase, "readback.key"),
+      },
+      target: {
+        installationId: hostInstallationId,
+        daemonId,
+        docker: fakeDocker.docker,
+        dockerSha256: fakeDocker.dockerSha256,
+        socket: dockerSockReal,
+        dockerConfig,
+        stateRoot: stateBase,
+        resourceDirectory: dockerResources,
+        outputDirectory: dockerOut,
+        cwd: work,
+        environment: { HOME: process.env.HOME, PATH: "/usr/bin:/bin", TZ: "UTC" },
+        maintenanceDirectory: maintDir,
+        allowedReadOnlyRoots: [bootstrap.body.root],
+        allowedWritableRoots: [stateBase, runtimeBase],
+        hostWriters: [],
+        containers: [
+          {
+            key: "application",
+            name: "branch-b-app",
+            imageId: bootstrap.body.imageId,
+            configurationDigest: fakeDocker.configurationDigest,
+            ingress: true,
+            user: "1000:1000",
+            roles: ["application"],
+            network: networkId,
+            argv: [
+              join(bootstrap.body.root, "toolchain/node"),
+              join(bootstrap.body.root, "full-launch.mjs"),
+              join(bindGen2Dir, "web2-launch.json"),
+            ],
+            ports: [
+              { ip: "127.0.0.1", host: upstreamPort, container: upstreamPort },
+            ],
+            mounts,
+          },
+        ],
+      },
+      ingress: {
+        schema: "pirate.linux-public-ingress/1",
+        origin,
+        upstream: `https://127.0.0.1:${upstreamPort}`,
+        upstreamServerName: "upstream.test",
+        upstreamCaFile: upstreamCert.certPath,
+        upstreamCaSha256: sha256Hex(upstreamCert.cert),
+        executable: fakeCaddy.executable,
+        executableSha256: fakeCaddy.executableSha256,
+        configurationFile: join(stateBase, "Caddyfile"),
+        dataDirectory: ingressDataDir,
+        httpPort,
+        httpsPort,
+        tls: { kind: "local-fixture-ca" },
+      },
+      currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+      bindingDirectory: bindDir,
+      nativeRuntimeDirectory: runtimeBase,
+      ...extra,
+    });
+
+    const gen1Policy = makeBasePolicy(
+      1,
+      bindGen1Dir,
+      admissionGen1Dir,
+      nowMs - 600_000,
+      nowMs - 60_000, // EXPIRED gen-1 binding policy!
+      { privatePracticeTemplate: ppPolicy },
+    );
+    const signedGen1Policy = signRecord(gen1Policy, trust, pkcs8);
+    const retiredGen1PolicyFile = join(work, "retired-gen1-policy.json");
+    await writeFile(retiredGen1PolicyFile, canonical(signedGen1Policy) + "\n", {
+      mode: 0o600,
+    });
+
+    // Verify expired gen-1 binding policy refuses control actions.
+    const selfIdentity = await processIdentity(process.pid);
+    assert(selfIdentity);
+    const expiredLeaseDir = join(leaseDir, "expired");
+    await mkdir(expiredLeaseDir, { recursive: true, mode: 0o700 });
+    const expiredLease = await acquireOperation(
+      expiredLeaseDir,
+      "gen1-expired-check",
+      hostInstallationId,
+      { kind: "expired-check" },
+      selfIdentity.pidNamespace,
+    );
+    const expiredBinder = await createWeb2RuntimeBinder(
+      {
+        bootstrap: bootstrap.signed,
+        trust,
+        policy: signedGen1Policy,
+        lease: expiredLease,
+        chain: ctx.chain,
+        now: Date.now,
+        signRelease: async (body) => signRecord(body, trust, pkcs8),
+        signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+        signAdmission: async (body) => signRecord(body, trust, pkcs8),
+        signProfile: async (body) => signRecord(body, trust, pkcs8),
+      },
+      wizardDir,
+    );
+    await assert.rejects(
+      () => expiredBinder.bind(ctx.draftRegistered),
+      /web2_binding_policy_expired/,
+    );
+
+    // Persist gen-1 Wizard original journal + initialized marker.
+    const gen1TargetDigest = web2TargetDigest(
+      gen1Policy.target,
+      gen1Policy.ingress,
+      gen1Policy.nativeRuntimeDirectory,
+    );
+    const planId = "web2-" + ctx.enrollmentId.slice(2);
+    const gen1Plan: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId,
+      installationId: hostInstallationId,
+      durableScope,
+      generation: 1,
+      draft: ctx.draftInstallFirst,
+      releaseArtifactDigest: bootstrap.body.artifactDigest,
+      releaseSourceDigest: bootstrap.body.sourceDigest,
+      targetDigest: gen1TargetDigest,
+      hostFingerprint,
+      enrollment: {
+        schema: "pirate.linux-web2-installation-authorization/1",
+        enrollmentId: ctx.enrollmentId,
+        controller: ctx.configRev1.controller,
+        enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
+        expiresAt: String(ctx.enrollmentRecord.expiresAt),
+        safeBlock: String(ctx.regReceipt.blockNumber),
+        safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        observedAt: String(nowSec - 300),
+        configurationRevision: 1,
+        configurationSha256: canonicalDigest(ctx.configRev1),
+      },
+      registrationAuthority: {
+        registrar: registrarAccount.address.toLowerCase() as Address,
+        registrarRevision: "1",
+        maxSafeBlockAgeSeconds: "600",
+      },
+    };
+    const gen1Binding = {
+      generation: 1,
+      planId,
+      durableScope,
+      releaseArtifactDigest: bootstrap.body.artifactDigest as Hex,
+      releaseSourceDigest: bootstrap.body.sourceDigest as Hex,
+      targetDigest: gen1TargetDigest,
+      hostFingerprint,
+    };
+    const gen1UnsignedCommitment = unsignedInstallationPlanCommitment({
+      enrollmentId: ctx.enrollmentId,
+      communityId: ctx.communityId,
+      installationId: ctx.installationId,
+      ...gen1Binding,
+    });
+    const gen1CommitmentSig = await controllerAccount.signTypedData(
+      installationPlanCommitmentTypedData(
+        parseWeb2ProfileDocument(ctx.directoryProfile),
+        gen1UnsignedCommitment,
+      ) as Parameters<typeof controllerAccount.signTypedData>[0],
+    );
+    const gen1Commitment = parseInstallationPlanCommitment({
+      schema: "pirate.web2-installation-plan-commitment/1",
+      ...gen1UnsignedCommitment,
+      controllerSignature: gen1CommitmentSig,
+    });
+
+    await writeFile(
+      join(wizardDir, "web2-wizard-initialized.json"),
+      JSON.stringify({
+        schema: "pirate.web2-wizard-initialized/1",
+        policyHash: policyHash(ctx.hostedPolicy),
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    await writeFile(
+      join(wizardDir, "web2-wizard-original.json"),
+      JSON.stringify({
+        schema: "pirate.web2-wizard-original/1",
+        policyHash: policyHash(ctx.hostedPolicy),
+        revision: 10,
+        phase: "running",
+        pending: null,
+        request: {
+          name: ctx.draftRegistered.name,
+          origin,
+          controller: ctx.configRev1.controller,
+          publisher: ctx.configRev1.publisher,
+        },
+        plan: planDocument(ctx.regPlan),
+        deployment: ctx.deployment,
+        prepared: ctx.preparedEnrollment,
+        controllerSignature: ctx.controllerSignature,
+        recipientProofs: null,
+        enrollment: ctx.draftRegistered.enrollment,
+        rejectedAuthorizations: [],
+        installDraft: ctx.draftInstallFirst,
+        installPlan: {
+          planId,
+          planDigest: canonicalDigest(gen1Plan),
+          installationId: hostInstallationId,
+          binding: gen1Binding,
+          summary: {
+            name: ctx.draftInstallFirst.name,
+            origin,
+            communityId: ctx.communityId,
+            controller: ctx.configRev1.controller,
+            publisher: ctx.configRev1.publisher,
+            registrationTransaction: null,
+            verifiedListing: false,
+            namesEnabled: false,
+            learningEnabled: false,
+            danceEnabled: false,
+          },
+        },
+        installationCommitment: gen1Commitment,
+        observation: {
+          planId,
+          planDigest: canonicalDigest(gen1Plan),
+          installationId: hostInstallationId,
+          state: "running",
+        },
+        installationReselection: null,
+      }),
+      { mode: 0o600 },
+    );
+
+    // Wait until real wall-clock crosses grant1.expiresAt so Window 1 is genuinely expired!
+    const waitMs = (grant1ExpiresAt + 1) * 1000 - Date.now();
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const postExpiryNowSec = Math.floor(Date.now() / 1000);
+    assert(postExpiryNowSec >= grant1.expiresAt);
+
+    // --- Branch B Step 1: Migrate real managed D1 in-place, rotate to Window 2, pin rev-2 target ---
+    await applySqlFile(
+      managedDb,
+      "packages/release/schema/managed-publishing-admission-window-rotation.sql",
+    );
+    const grant2 = makeGrant(grant1.expiresAt, postExpiryNowSec + 3600); // Strictly non-overlapping: grant1.expiresAt <= grant2.validFrom!
+    const reg2Body: ManagedPublishingRegistration = {
+      ...reg1Body,
+      grant: grant2,
+      admissionReference: hashText("branch-b-window-2-admission"),
+    };
+    const signedReg2 = signRecord(
+      reg2Body,
+      managedIssuer.trust,
+      managedIssuer.pkcs8,
+    );
+    activeRegistrations = [signedReg2];
+    managedPrivatePracticeTargets = {
+      [ctx.communityId]: ctx.learningResults,
+    };
+    await provisionManagedPublishingInputs(
+      managedDb,
+      currentManagedConfig(),
+      managedIssuer.trust,
+      postExpiryNowSec,
+    );
+
+    const installedManagedBody: InstalledWeb2ManagedServiceInputs = {
+      schema: "pirate.linux-web2-managed-service-inputs/1",
+      installationId: hostInstallationId,
+      serviceTrust: managedIssuer.trust,
+      registration: signedReg2,
+      publisherPolicy: policyDocument(ctx.hostedPolicy),
+      managedProfileHash: managedServiceProfileHash,
+      managedProfileGeneration: 2,
+    };
+    const installedManagedRecord = signRecord(installedManagedBody, trust, pkcs8);
+
+    // --- Local HTTPS upstream server querying REAL managedPublishingWorker /health (NO stub!) ---
+    const grant2Digest = ownerGrantDigest(grant2);
+    const grant1Digest = ownerGrantDigest(grant1);
+    const upstreamServer = createHttpsServer(
+      { key: upstreamCert.key, cert: upstreamCert.cert },
+      async (req, res) => {
+        const url = new URL(req.url ?? "/", origin);
+        if (
+          url.pathname === "/api/public/community" ||
+          url.pathname === "/api/community"
+        ) {
+          res
+            .writeHead(200, { "content-type": "application/json" })
+            .end(JSON.stringify({ communityId: ctx.communityId }));
+          return;
+        }
+        if (url.pathname === "/api/capabilities") {
+          const h = await callManagedWorker(
+            new Request(`${managedOrigin}/health`, {
+              headers: {
+                "x-pirate-community": ctx.communityId,
+                "x-pirate-owner-grant": grant2Digest,
+                "x-pirate-pin-custody": "community",
+              },
+            }),
+          );
+          const pubOk = h.status === 200;
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: pubOk,
+              publication: pubOk,
+              study: true,
+              karaoke: true,
+              dance: true,
+              rewards: false,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404).end("not found");
+      },
+    );
+    startUpstream = async () => {
+      if (upstreamServer.listening) return;
+      await new Promise<void>((resolve) =>
+        upstreamServer.listen(upstreamPort, "127.0.0.1", resolve),
+      );
+    };
+    stopUpstream = async () => {
+      if (!upstreamServer.listening) return;
+      upstreamServer.closeAllConnections();
+      await new Promise<void>((resolve) =>
+        upstreamServer.close(() => resolve()),
+      );
+    };
+    t.after(() => stopUpstream());
+
+    // --- Branch B Step 2: Launch gen-2 stack (static policy.privatePractice, real key agent, retired gen-1 policy) ---
+    const gen2Policy = makeBasePolicy(
+      2,
+      bindGen2Dir,
+      admissionGen2Dir,
+      nowMs - 30_000,
+      nowMs + 3_600_000,
+      {
+        privatePractice: ppPolicy, // STATIC policy.privatePractice (NO privatePracticeTemplate!)
+        retiredBindingPolicyFile: retiredGen1PolicyFile,
+        retiredBindingPolicyDigest: canonicalDigest(signedGen1Policy),
+      },
+    );
+    const signedGen2Policy = signRecord(gen2Policy, trust, pkcs8);
+    const gen2PolicyFile = join(work, "gen2-policy.json");
+    await writeFile(gen2PolicyFile, canonical(signedGen2Policy) + "\n", {
+      mode: 0o600,
+    });
+    const gen2TargetDigest = web2TargetDigest(
+      gen2Policy.target,
+      gen2Policy.ingress,
+      gen2Policy.nativeRuntimeDirectory,
+    );
+
+    const signingKeyFile = join(agentDir, "issuer.pkcs8");
+    const pubKeyFile = join(agentDir, "publisher.key");
+    const credKeyFile = join(agentDir, "managed-cred.key");
+    await writeFile(signingKeyFile, pkcs8, { mode: 0o600 });
+    await writeFile(pubKeyFile, Buffer.from(publisherKey.slice(2), "hex"), {
+      mode: 0o600,
+    });
+    const credBytes = Buffer.from(managedCredentialSecret, "utf8");
+    await writeFile(credKeyFile, credBytes, { mode: 0o600 });
+    const authKey = randomBytes(32);
+
+    const startGen2Stack = async (opSuffix: string) => {
+      const localCleanups: Array<() => Promise<void> | void> = [];
+      try {
+        const opLeaseDir = join(leaseDir, opSuffix);
+        await mkdir(opLeaseDir, { recursive: true, mode: 0o700 });
+        const lease = await acquireOperation(
+          opLeaseDir,
+          `gen2-lease-${opSuffix}`,
+          hostInstallationId,
+          { kind: "gen2-branch-b" },
+          selfIdentity.pidNamespace,
+        );
+        const agentSock = join(agentDir, `agent-${opSuffix}.sock`);
+        const agent = await startManagedKeyAgent({
+          socket: agentSock,
+          directory: agentDir,
+          installationId: hostInstallationId,
+          authenticationKey: authKey,
+          lease,
+          keys: [
+            {
+              ref: "community-publisher",
+              generation: 1,
+              path: pubKeyFile,
+              bytes: 32,
+            },
+            {
+              ref: "managed-credential",
+              generation: 1,
+              path: credKeyFile,
+              bytes: credBytes.length,
+            },
+          ],
+          signingKeyFile,
+          trust,
+          permittedProfileDigests: new Set(),
+          web2Signing: {
+            directory: handoffDir,
+            admissions: [
+              {
+                purpose: "full-release",
+                generation: 2,
+                bootstrapFile: bootstrap.file,
+                durableScope,
+              },
+              {
+                purpose: "application-release",
+                generation: 2,
+                bootstrapFile: bootstrap.file,
+                durableScope,
+              },
+              {
+                purpose: "host-admission",
+                generation: 2,
+                releaseArtifactDigest: bootstrap.body.artifactDigest,
+                targetDigest: gen2TargetDigest,
+                hostFingerprint,
+              },
+              {
+                purpose: "install-plan",
+                generation: 2,
+                durableScope,
+                releaseArtifactDigest: bootstrap.body.artifactDigest,
+                releaseSourceDigest: bootstrap.body.sourceDigest,
+                targetDigest: gen2TargetDigest,
+                hostFingerprint,
+                registeredPlan: {
+                  currentAdmissionFile: gen2Policy.currentAdmissionFile,
+                  boundRuntimeFile: join(bindGen2Dir, "web2-bound-runtime.json"),
+                  registrationAuthority: {
+                    registrar: registrarAccount.address.toLowerCase() as Address,
+                    registrarRevision: "1",
+                    maxSafeBlockAgeSeconds: "600",
+                  },
+                  bindingPolicyFile: gen2PolicyFile,
+                },
+              },
+              {
+                purpose: "publishing-activation",
+                generation: 2,
+                installPlanFile: join(bindGen2Dir, "web2-original.json"),
+              },
+            ],
+          },
+          capturedRoots: [],
+        });
+        localCleanups.push(() => agent.close());
+        const keyClient = await createManagedKeyClient({
+          socket: agentSock,
+          installationId: hostInstallationId,
+          authenticationKey: authKey,
+          lease,
+          web2SigningDirectory: handoffDir,
+        });
+        localCleanups.push(() => keyClient.dispose());
+        const managedInputs = await createWeb2ManagedServiceInputs({
+          record: installedManagedRecord,
+          trust,
+          key: keyClient,
+          lease,
+          now: () => Math.floor(Date.now() / 1000),
+          currentInstalled: async () => installedManagedRecord,
+          transport: callManagedWorker,
+        });
+
+        const bootstrapInst = await createWeb2BootstrapInstallation(
+          {
+            bootstrap: bootstrap.signed,
+            trust,
+            policy: signedGen2Policy,
+            lease,
+            chain: ctx.chain,
+            now: Date.now,
+            publishing: {
+              directory: wizardDir,
+              grants: managedInputs.managedGrant,
+              publisher: managedInputs.publisher,
+            },
+            signRelease: (body) =>
+              keyClient.signWeb2Record({
+                purpose: "full-release",
+                body,
+                generation: 2,
+              }) as Promise<SignedRecord<FullRelease>>,
+            signApplicationRelease: (body) =>
+              keyClient.signWeb2Record({
+                purpose: "application-release",
+                body,
+                generation: 2,
+              }) as Promise<SignedRecord<typeof body>>,
+            signAdmission: (body) =>
+              keyClient.signWeb2Record({
+                purpose: "host-admission",
+                body,
+                generation: 2,
+              }) as Promise<SignedRecord<Web2HostAdmission>>,
+            signProfile: (body, generation, registrationWitness) =>
+              keyClient.signWeb2Record({
+                purpose: "install-plan",
+                body,
+                generation,
+                ...(registrationWitness ? { registrationWitness } : {}),
+              }) as Promise<SignedRecord<Web2InstallPlan>>,
+          },
+          wizardDir,
+          new AbortController().signal,
+        );
+        localCleanups.push(() => bootstrapInst.shutdownService());
+        await bootstrapInst.resumeOriginal();
+
+        const setup = await createWeb2Setup(wizardDir, {
+          policy: ctx.hostedPolicy,
+          notice: ctx.notice,
+          deployment: {
+            postingPeriod: ctx.deployment.postingPeriod,
+            rpcUrl: ctx.deployment.rpcUrl,
+            ipfsGateways: ctx.deployment.ipfsGateways,
+            managedOrigin: ctx.deployment.managedOrigin,
+            posts: ctx.deployment.posts,
+            freshness: ctx.deployment.freshness,
+          },
+          configuration: {
+            operatorPayments: ctx.configRev1.operatorPayments,
+            signingKeyId: ctx.configRev1.feed.signingKeyId,
+            policies: ctx.configRev1.policies,
+          },
+          pinConfiguration: async (pin) => {
+            ipfs.put(pin.uri, pin.bytes);
+          },
+          hostInstallationId,
+          publisherProof: managedInputs.publisher,
+          publishing: {
+            chain: ctx.chain,
+            grants: managedInputs.managedGrant,
+            resolvePrivatePracticeRevision: async () => ({
+              learningContract: ctx.learningResults,
+              configurationRevision: 2,
+            }),
+          },
+          // Static policy.privatePractice skips template activation handler (activation: undefined).
+          installation: bootstrapInst.port,
+          speechCredential: {
+            status: async () => ({
+              generation: 1,
+              savedAt: nowSec,
+              check: { checkedAt: nowSec },
+              observation: { outcome: "ok", checkedAt: nowSec },
+              definitiveObservation: { outcome: "ok", checkedAt: nowSec },
+            }),
+          } as never,
+        });
+
+        const server = createWizardServer(
+          undefined,
+          distDir,
+          { infisical: false, cloudflare: false },
+          { web2: setup, authorizeWeb2: async () => {} },
+        );
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        localCleanups.push(async () => {
+          server.closeAllConnections();
+          await new Promise<void>((r) => server.close(() => r()));
+        });
+        const addr = server.address();
+        assert(addr && typeof addr === "object");
+        const wizardOrigin = `http://127.0.0.1:${addr.port}`;
+
+        const state = async () => {
+          const r = await fetch(`${wizardOrigin}/api/web2/state`);
+          assert.equal(r.status, 200);
+          return (await r.json()) as {
+            csrf: string;
+            view: Record<string, any>;
+          };
+        };
+        const post = async (
+          action: string,
+          body: Record<string, unknown> = {},
+        ) => {
+          const s = await state();
+          const r = await fetch(`${wizardOrigin}/api/web2/${action}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              origin: wizardOrigin,
+              "x-wizard-token": s.csrf,
+            },
+            body: JSON.stringify({ ...body, revision: s.view.revision }),
+          });
+          const json = (await r.json()) as Record<string, any>;
+          return { status: r.status, json };
+        };
+
+        let closed = false;
+        return {
+          state,
+          post,
+          async close() {
+            if (closed) return;
+            closed = true;
+            for (const fn of localCleanups.reverse()) {
+              await fn();
+            }
+          },
+        };
+      } catch (err) {
+        for (const fn of localCleanups.reverse()) {
+          await Promise.resolve(fn()).catch(() => {});
+        }
+        throw err;
+      }
+    };
+
+    const countChainEvents = async () => {
+      const [boundLogs, configLogs, danceCmdLogs, controllerNonce] =
+        await Promise.all([
+          ctx.client.getLogs({
+            address: ctx.directory,
+            event: directoryV3Abi.find(
+              (e) => e.type === "event" && e.name === "CommunityBound",
+            )!,
+            args: { communityId: ctx.communityId },
+            fromBlock: 0n,
+            toBlock: "latest",
+          }),
+          ctx.client.getLogs({
+            address: ctx.directory,
+            event: directoryV3Abi.find(
+              (e) => e.type === "event" && e.name === "ConfigurationPublished",
+            )!,
+            args: { communityId: ctx.communityId },
+            fromBlock: 0n,
+            toBlock: "latest",
+          }),
+          ctx.client.getLogs({
+            address: ctx.danceVerdicts,
+            event: danceVerdictsAbi.find(
+              (e) => e.type === "event" && e.name === "CommandAppliedV2",
+            )!,
+            fromBlock: 0n,
+            toBlock: "latest",
+          }),
+          ctx.client.getTransactionCount({
+            address: controllerAccount.address,
+          }),
+        ]);
+      return {
+        boundCount: boundLogs.length,
+        configCount: configLogs.length,
+        danceCmdCount: danceCmdLogs.length,
+        controllerNonce,
+      };
+    };
+    const chainBefore = await countChainEvents();
+    assert.equal(chainBefore.boundCount, 1);
+    assert.equal(chainBefore.configCount, 2);
+    assert.equal(chainBefore.danceCmdCount, 1);
+
+    let stack = await startGen2Stack("run1");
+    t.after(() => stack.close());
+
+    const initial = await stack.state();
+    assert.equal(initial.view.installationReselectionAvailable, true);
+    assert.equal(initial.view.activation, null);
+
+    // 1. POST /api/web2/installation-reselect
+    const reselectRes = await stack.post("installation-reselect", {
+      planId,
+      planDigest: canonicalDigest(gen1Plan),
+    });
+    assert.equal(
+      reselectRes.status,
+      200,
+      `installation-reselect failed: ${JSON.stringify(reselectRes.json)}`,
+    );
+    assert.equal(reselectRes.json.view.installPlan, null);
+    assert.equal(reselectRes.json.view.observation, null);
+
+    // 2. Fresh Approval 3 (Window 2): publishing-prepare -> publishing-authorize -> publishing-attach (REAL managed Worker!)
+    const pubPrep = await stack.post("publishing-prepare", {
+      ownerWallet: ctx.configRev1.controller,
+      rolesReviewed: true,
+    });
+    assert.equal(
+      pubPrep.status,
+      200,
+      `publishing-prepare failed: ${JSON.stringify(pubPrep.json)}`,
+    );
+    const pubSig = await controllerAccount.signTypedData(
+      pubPrep.json.view.publishing.typedData,
+    );
+    const pubAuth = await stack.post("publishing-authorize", {
+      signature: pubSig,
+      requestDigest: pubPrep.json.view.publishing.requestDigest,
+      reviewed: true,
+    });
+    assert.equal(
+      pubAuth.status,
+      200,
+      `publishing-authorize failed: ${JSON.stringify(pubAuth.json)}`,
+    );
+    const pubAttach = await stack.post("publishing-attach", {});
+    assert.equal(
+      pubAttach.status,
+      200,
+      `publishing-attach failed: ${JSON.stringify(pubAttach.json)}`,
+    );
+    assert.equal(pubAttach.json.view.publishing.attached, true);
+    assert.equal(pubAttach.json.view.publishing.live, true);
+
+    // 3. Gen-2 installation-prepare -> real managed key agent signs rev-2 Web2InstallPlan!
+    const instPrep = await stack.post("installation-prepare", {});
+    assert.equal(
+      instPrep.status,
+      200,
+      `installation-prepare failed: ${JSON.stringify(instPrep.json)}`,
+    );
+    const gen2PlanSummary = instPrep.json.view.installPlan;
+    assert(gen2PlanSummary);
+    assert.equal(gen2PlanSummary.binding.generation, 2);
+    assert.equal(gen2PlanSummary.summary.registrationTransaction, ctx.regTxHash);
+
+    const gen2PlanRecord = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+      join(bindGen2Dir, "web2-original.json"),
+    );
+    const gen2PlanBody = verifyRecord(gen2PlanRecord, trust);
+    assert.equal(gen2PlanBody.generation, 2);
+    assert.equal(
+      gen2PlanBody.enrollment.schema,
+      "pirate.linux-web2-enrollment-evidence/1",
+    );
+    assert.equal(gen2PlanBody.enrollment.configurationRevision, 2);
+    const expectedRev2Config = validateWeb2Configuration(
+      {
+        ...structuredClone(ctx.configRev1),
+        configurationRevision: 2,
+        learningRecords: ctx.learningResults,
+      },
+      parseWeb2ProfileDocument(ctx.directoryProfile),
+    );
+    assert.equal(
+      gen2PlanBody.enrollment.configurationSha256,
+      canonicalDigest(expectedRev2Config),
+    );
+    assert.equal(
+      "0x" + gen2PlanBody.enrollment.configurationSha256,
+      retainedSidecar.configurationSha256,
+    );
+
+    // 4. Gen-2 Approval 2 (install) -> creates/starts container, starts fake-caddy, passes waitForCommunityIngress!
+    const gen2InstallSig = await controllerAccount.signTypedData(
+      instPrep.json.view.installationChallenge,
+    );
+    const installRes = await stack.post("install", {
+      planId: gen2PlanSummary.planId,
+      planDigest: gen2PlanSummary.planDigest,
+      approved: true,
+      installationSignature: gen2InstallSig,
+    });
+    assert.equal(
+      installRes.status,
+      200,
+      `gen-2 install failed: ${JSON.stringify(installRes.json)}`,
+    );
+    assert.equal(installRes.json.view.observation.state, "running");
+    assert.equal(installRes.json.view.activation, null);
+
+    // --- Gate (b) & Gate (c) verification helper (run BOTH before AND after cold restart!) ---
+    const verifyGateBAndRealManagedHealth = async (phase: string) => {
+      const chainNow = await countChainEvents();
+      assert.deepEqual(
+        chainNow,
+        chainBefore,
+        `${phase}: zero new registration or activation sends allowed`,
+      );
+
+      // 1. Exact retained Approval 4 tx hash and receipt + ConfigurationPublished event.
+      const sidecarDisk = JSON.parse(
+        await readFile(join(wizardDir, "web2-activation-sidecar.json"), "utf8"),
+      ) as typeof retainedSidecar;
+      assert.equal(sidecarDisk.transactionHash, approval4TxHash.toLowerCase());
+      const receipt = await ctx.client.getTransactionReceipt({
+        hash: sidecarDisk.transactionHash,
+      });
+      assert.equal(receipt.status, "success");
+      const matchedEvent = receipt.logs.some((log) => {
+        if (log.address.toLowerCase() !== ctx.directory) return false;
+        try {
+          const decoded = decodeEventLog({
+            abi: directoryV3Abi,
+            eventName: "ConfigurationPublished",
+            data: log.data,
+            topics: log.topics,
+            strict: true,
+          });
+          return (
+            decoded.args.communityId.toLowerCase() === ctx.communityId &&
+            decoded.args.revision === 2n &&
+            decoded.args.learningRecords.toLowerCase() === ctx.learningResults &&
+            decoded.args.sha256Digest.toLowerCase() ===
+              sidecarDisk.configurationSha256 &&
+            decoded.args.uri === sidecarDisk.configurationUri
+          );
+        } catch {
+          return false;
+        }
+      });
+      assert.equal(
+        matchedEvent,
+        true,
+        `${phase}: retained Approval 4 receipt must carry exact rev-2 ConfigurationPublished event`,
+      );
+
+      // 2. Approved rev-2 configuration hash at safe block.
+      const read = await readWeb2Community(
+        ctx.client,
+        parseWeb2ProfileDocument(ctx.directoryProfile),
+        {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: 600n,
+        },
+        ipfs.send,
+      );
+      assert.equal(read.eligibility.status, "available");
+      assert(read.blockNumber >= receipt.blockNumber);
+      assert.equal(read.config.configurationRevision, 2);
+      assert.equal(canonical(read.config), canonical(expectedRev2Config));
+      assert.equal(hashJson(read.config), sidecarDisk.configurationSha256);
+      assert.equal(
+        hashJson(read.config),
+        "0x" + gen2PlanBody.enrollment.configurationSha256,
+      );
+
+      // 3. LearningResultsV5.isAdmitted(), DanceVerdictsV2.isAdmitted(), DanceVerdictsV2.ownerContext() + expiry at safe block.
+      const [lrAdmitted, dvAdmitted, ownerCtx] = await Promise.all([
+        ctx.client.readContract({
+          address: ctx.learningResults,
+          abi: learningResultsV5Abi,
+          functionName: "isAdmitted",
+          blockNumber: read.blockNumber,
+        }),
+        ctx.client.readContract({
+          address: ctx.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "isAdmitted",
+          blockNumber: read.blockNumber,
+        }),
+        ctx.client.readContract({
+          address: ctx.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "ownerContext",
+          blockNumber: read.blockNumber,
+        }),
+      ]);
+      assert.equal(Boolean(lrAdmitted), true, `${phase}: LearningResultsV5 admitted`);
+      assert.equal(Boolean(dvAdmitted), true, `${phase}: DanceVerdictsV2 admitted`);
+      const [epoch, rev, controller, wallet, validFrom, expiresAt] =
+        ownerCtx as readonly [bigint, bigint, Address, Address, bigint, bigint];
+      assert.equal(epoch, 1n);
+      assert.equal(rev, 2n);
+      assert.equal(controller.toLowerCase(), ctx.configRev1.controller);
+      assert.equal(wallet.toLowerCase(), ctx.configRev1.controller);
+      assert.equal(validFrom, BigInt(sidecarDisk.validFromSeconds));
+      assert.equal(expiresAt, BigInt(sidecarDisk.expiresAtSeconds));
+
+      // 4. Real managed publishing Worker /health (NO stub!):
+      //    - Window 2 grant returns 200 on rev 2.
+      //    - Expired Window 1 grant digest is refused (409 managed_selection_changed).
+      const healthWindow2 = await callManagedWorker(
+        new Request(`${managedOrigin}/health`, {
+          headers: {
+            "x-pirate-community": ctx.communityId,
+            "x-pirate-owner-grant": grant2Digest,
+            "x-pirate-pin-custody": "community",
+          },
+        }),
+      );
+      assert.equal(
+        healthWindow2.status,
+        200,
+        `${phase}: real managed /health must return 200 for Window 2`,
+      );
+      const healthWindow1 = await callManagedWorker(
+        new Request(`${managedOrigin}/health`, {
+          headers: {
+            "x-pirate-community": ctx.communityId,
+            "x-pirate-owner-grant": grant1Digest,
+            "x-pirate-pin-custody": "community",
+          },
+        }),
+      );
+      assert.equal(
+        healthWindow1.status,
+        409,
+        `${phase}: expired Window 1 grant digest must be refused`,
+      );
+      assert.equal(
+        ((await healthWindow1.json()) as { error: string }).error,
+        "managed_selection_changed",
+      );
+
+      // 5. Real /api/capabilities through local HTTPS ingress (backed by REAL managed /health!).
+      const capsRes = await new Promise<{ status: number; body: string }>(
+        (resolve, reject) => {
+          const req = httpsRequest(
+            {
+              hostname: "127.0.0.1",
+              port: httpsPort,
+              servername: "branch-b.web2.example",
+              ca: ingressCert.cert,
+              path: "/api/capabilities",
+              headers: { host: "branch-b.web2.example" },
+            },
+            (res) => {
+              let data = "";
+              res.setEncoding("utf8");
+              res.on("data", (c) => (data += c));
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, body: data }),
+              );
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        },
+      );
+      assert.equal(capsRes.status, 200);
+      const caps = JSON.parse(capsRes.body) as Record<string, unknown>;
+      assert.equal(caps.upload, true);
+      assert.equal(caps.publication, true);
+      assert.equal(caps.study, true);
+      assert.equal(caps.karaoke, true);
+      assert.equal(caps.dance, true);
+    };
+
+    // Gate (b) check BEFORE cold restart:
+    await verifyGateBAndRealManagedHealth("before-cold-restart");
+
+    // --- FULL COLD RESTART of gen-2 stack ---
+    await stack.close();
+    await anvil.mineSync(3);
+
+    stack = await startGen2Stack("cold-restart");
+    const statusAfterRestart = await stack.post("installation-status", {});
+    assert.equal(
+      statusAfterRestart.status,
+      200,
+      `installation-status after cold restart failed: ${JSON.stringify(statusAfterRestart.json)}`,
+    );
+    assert.equal(statusAfterRestart.json.view.observation.state, "running");
+    assert.equal(
+      statusAfterRestart.json.view.installPlan.planDigest,
+      gen2PlanSummary.planDigest,
+    );
+    assert.equal(statusAfterRestart.json.view.publishing.attached, true);
+    assert.equal(statusAfterRestart.json.view.publishing.live, true);
+    assert.equal(statusAfterRestart.json.view.activation, null);
+
+    // Gate (b) check AFTER cold restart at the new safe block:
+    await verifyGateBAndRealManagedHealth("after-cold-restart");
+  },
+);
