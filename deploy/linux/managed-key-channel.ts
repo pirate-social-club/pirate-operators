@@ -205,10 +205,14 @@ export async function startManagedKeyAgent(input:{
         assert(/^[a-f0-9]{64}$/.test(admission.durableScope)&&/^0x[0-9a-f]{64}$/.test(admission.releaseArtifactDigest)&&
           /^0x[0-9a-f]{64}$/.test(admission.releaseSourceDigest)&&/^[a-f0-9]{64}$/.test(admission.targetDigest)&&admission.hostFingerprint.length>0,"web2_record_admission_invalid");
         if(admission.registeredPlan){
-          exactKeys({...admission.registeredPlan},["currentAdmissionFile","boundRuntimeFile","registrationAuthority"]);
+          const rpKeys=Object.hasOwn(admission.registeredPlan,"bindingPolicyFile")
+            ? ["currentAdmissionFile","boundRuntimeFile","registrationAuthority","bindingPolicyFile"]
+            : ["currentAdmissionFile","boundRuntimeFile","registrationAuthority"];
+          exactKeys({...admission.registeredPlan},rpKeys);
           exactKeys({...admission.registeredPlan.registrationAuthority},["registrar","registrarRevision","maxSafeBlockAgeSeconds"]);
-          const {currentAdmissionFile,boundRuntimeFile}=admission.registeredPlan;
-          assert(currentAdmissionFile.startsWith("/") && boundRuntimeFile.startsWith("/"),"web2_record_admission_invalid");
+          const {currentAdmissionFile,boundRuntimeFile,bindingPolicyFile}=admission.registeredPlan;
+          assert(currentAdmissionFile.startsWith("/") && boundRuntimeFile.startsWith("/") &&
+            (!bindingPolicyFile || bindingPolicyFile.startsWith("/")),"web2_record_admission_invalid");
         }
       } else if(admission.purpose==="publishing-activation"){
         assert(admission.installPlanFile.startsWith("/"),"web2_record_admission_invalid");

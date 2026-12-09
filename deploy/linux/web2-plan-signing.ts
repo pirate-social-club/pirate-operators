@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { keccak256, type Hex } from "viem";
+import { keccak256, zeroAddress, type Address, type Hex } from "viem";
 import { exact, object } from "../../packages/community/common.ts";
 import { parseEnrollment, wei } from "../../packages/community/hosted-enrollment.ts";
 import { address } from "../../packages/community/manifest-core.ts";
@@ -12,15 +12,82 @@ import {
   prepareWeb2Registration,
 } from "../../packages/community/web2-registration-chain.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
-import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
-import { canonicalDigest, readPrivateJSON, verifyRecord, type TrustAnchor } from "./installed-records.ts";
-import { readWeb2HostAdmission, type Web2InstallPlan } from "./web2-profile-authority.ts";
+import {
+  web2ApplicationReleaseBody,
+  type Web2NativeOriginal,
+} from "../../packages/community/web2-native-business-binding.ts";
+import {
+  canonicalDigest,
+  readPrivateJSON,
+  verifyRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "./installed-records.ts";
+import type { FullRelease } from "./installed-release.ts";
+import {
+  web2PrivatePracticeRevisionBinding,
+  type Web2PrivatePracticePolicySelection,
+} from "./web2-private-practice-release.ts";
+import {
+  readWeb2HostAdmission,
+  type Web2InstallPlan,
+  type Web2PrivatePracticeRevisionBinding,
+} from "./web2-profile-authority.ts";
 import type { Web2InstallPlanSigningAdmission } from "./managed-key-channel.ts";
 
 export interface RegisteredPlanPolicy {
   currentAdmissionFile: string;
   registrationAuthority: Web2InstallPlan["registrationAuthority"];
   boundRuntimeFile: string;
+  bindingPolicyFile?: string;
+}
+
+function privatePracticeRevisionFromRelease(
+  release: FullRelease,
+): Web2PrivatePracticeRevisionBinding | undefined {
+  const bindings = release.graph.applicationBindings;
+  const hasProfile = bindings.some(
+    (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
+  );
+  if (!hasProfile) return undefined;
+  const studyText = bindings.find(
+    (entry) => entry.name === "STUDY_PRIVATE_V5_PROFILE",
+  )?.text;
+  const danceSourceText = bindings.find(
+    (entry) => entry.name === "DANCE_PRIVATE_V2_SOURCE_JSON",
+  )?.text;
+  const dancePolicyText = bindings.find(
+    (entry) => entry.name === "DANCE_PRIVATE_V2_POLICY_JSON",
+  )?.text;
+  const studyContract = studyText
+    ? (JSON.parse(studyText) as { contract?: string }).contract
+    : undefined;
+  const danceContract = danceSourceText
+    ? (
+        JSON.parse(danceSourceText) as {
+          pin?: { learningRecords?: string };
+        }
+      ).pin?.learningRecords
+    : undefined;
+  if (studyContract && danceContract) {
+    assert(studyContract.toLowerCase() === danceContract.toLowerCase());
+  }
+  const learningContract = (studyContract ?? danceContract)?.toLowerCase();
+  assert(learningContract);
+  const normalizedLearning = address(learningContract);
+  const configurationRevision = dancePolicyText
+    ? (JSON.parse(dancePolicyText) as { configurationRevision?: number })
+        .configurationRevision
+    : undefined;
+  if (configurationRevision !== undefined) {
+    assert(
+      Number.isSafeInteger(configurationRevision) && configurationRevision >= 2,
+    );
+  }
+  return {
+    learningContract: normalizedLearning,
+    ...(configurationRevision !== undefined ? { configurationRevision } : {}),
+  };
 }
 
 function registrationReceipt(draft: LinuxWeb2Draft) {
@@ -62,10 +129,6 @@ export async function verifyWeb2PlanForSigning(
     safeBlock = wei(evidence.safeBlock),
     observedAt = wei(evidence.observedAt);
   sharedBytes32(evidence.safeBlockHash);
-  assert(
-    evidence.configurationSha256 === canonicalDigest(config) &&
-      evidence.configurationRevision === config.configurationRevision,
-  );
   const authority = object(body.registrationAuthority);
   exact(authority, ["registrar", "registrarRevision", "maxSafeBlockAgeSeconds"]);
   const policy = admission.registeredPlan;
@@ -86,6 +149,10 @@ export async function verifyWeb2PlanForSigning(
   const { op, receipt } = registrationReceipt(draft);
   if (evidence.schema === "pirate.linux-web2-installation-authorization/1") {
     exact(evidence, [...commonEvidence, "enrollmentId", "controller", "enrollmentSha256", "expiresAt"]);
+    assert(
+      evidence.configurationSha256 === canonicalDigest(config) &&
+        evidence.configurationRevision === config.configurationRevision,
+    );
     assert(
       document &&
         op?.state !== "consumed" &&
@@ -111,10 +178,12 @@ export async function verifyWeb2PlanForSigning(
       observedNow - observedAt <= age,
   );
   assert(policy);
-  const bound = await readPrivateJSON<{ schema: string; applicationRelease: Web2NativeOriginal["release"] }>(
-    policy.boundRuntimeFile,
-    16 * 1024 ** 2,
-  );
+  const bound = await readPrivateJSON<{
+    schema: string;
+    intent?: { policyDigest?: string };
+    release?: SignedRecord<FullRelease>;
+    applicationRelease: Web2NativeOriginal["release"];
+  }>(policy.boundRuntimeFile, 16 * 1024 ** 2);
   assert(bound.schema === "pirate.web2-bound-runtime/1");
   const release = verifyRecord(bound.applicationRelease, trust);
   assert(
@@ -126,6 +195,62 @@ export async function verifyWeb2PlanForSigning(
       canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)) === canonicalDigest(draft.deployment) &&
       release.publishingAttachmentDigest === body.publishingAttachmentDigest,
   );
+  if (evidence.configurationRevision === config.configurationRevision) {
+    assert(evidence.configurationSha256 === canonicalDigest(config));
+  } else {
+    assert(
+      config.configurationRevision === 1 &&
+        config.learningRecords === zeroAddress &&
+        typeof evidence.configurationRevision === "number" &&
+        Number.isSafeInteger(evidence.configurationRevision) &&
+        evidence.configurationRevision >= 2,
+    );
+    let ppRev: Web2PrivatePracticeRevisionBinding | undefined;
+    if (bound.release) {
+      const fullRelease = verifyRecord(bound.release, trust);
+      assert(
+        canonicalDigest(web2ApplicationReleaseBody(fullRelease)) ===
+          canonicalDigest(release),
+      );
+      ppRev = privatePracticeRevisionFromRelease(fullRelease);
+    }
+    if (!ppRev && policy.bindingPolicyFile) {
+      const signedPolicy = await readPrivateJSON<
+        SignedRecord<{
+          schema?: string;
+          installationId?: string;
+          generation?: number;
+          hostFingerprint?: string;
+          privatePractice?: Web2PrivatePracticePolicySelection;
+          privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
+        }>
+      >(policy.bindingPolicyFile, 16 * 1024 ** 2);
+      if (bound.intent?.policyDigest !== undefined) {
+        assert(canonicalDigest(signedPolicy) === bound.intent.policyDigest);
+      }
+      const policyBody = verifyRecord(signedPolicy, trust);
+      assert(
+        policyBody.schema === "pirate.web2-runtime-binding-policy/1" &&
+          policyBody.installationId === body.installationId &&
+          policyBody.generation === admission.generation &&
+          policyBody.hostFingerprint === admission.hostFingerprint,
+      );
+      const selected =
+        policyBody.privatePractice ?? policyBody.privatePracticeTemplate;
+      if (selected) ppRev = web2PrivatePracticeRevisionBinding(selected);
+    }
+    assert(ppRev);
+    assert(
+      ppRev.configurationRevision === undefined ||
+        evidence.configurationRevision === ppRev.configurationRevision,
+    );
+    const expectedSuccessor = {
+      ...structuredClone(config),
+      configurationRevision: evidence.configurationRevision,
+      learningRecords: ppRev.learningContract.toLowerCase() as Address,
+    };
+    assert(evidence.configurationSha256 === canonicalDigest(expectedSuccessor));
+  }
   if (body.publishingAttachmentDigest !== undefined) sharedBytes32(body.publishingAttachmentDigest);
   const host = await readWeb2HostAdmission({
     path: policy.currentAdmissionFile,

@@ -83,6 +83,7 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 
 export const PUBLISHING_ACTIVATION_SAFETY_MARGIN_MS = 30_000;
@@ -203,6 +204,9 @@ export interface Web2InstallationHostInputs {
   currentAdmissionFile: string;
   minimumGeneration: number;
   planDirectory: string;
+  /** Optional private Wizard directory used to verify a confirmed pending
+   * Approval 4 sidecar when web2-private-practice-activation.json is absent. */
+  wizardDirectory?: string;
   hostFingerprint: string;
   nativeRuntimeDirectory: string;
   /** Optional signed private-practice template activated after rev-1 publishing
@@ -233,6 +237,7 @@ export async function createWeb2Installation(
     currentAdmissionFile: input.currentAdmissionFile,
     minimumGeneration: input.minimumGeneration,
     planDirectory: input.planDirectory,
+    ...(input.wizardDirectory ? { wizardDirectory: input.wizardDirectory } : {}),
     hostFingerprint: input.hostFingerprint,
     nativeRuntimeDirectory: input.nativeRuntimeDirectory,
     ...(input.privatePracticeTemplate
@@ -563,6 +568,20 @@ export async function createWeb2Installation(
               selected.privatePracticeTemplate,
             ),
           });
+        } else if (selected.wizardDirectory) {
+          const pending = await readConfirmedPendingPrivatePracticeActivation({
+            wizardDirectory: selected.wizardDirectory,
+            privatePracticeActivationFile,
+            privatePracticeTemplate: selected.privatePracticeTemplate,
+            draft,
+            chain,
+          });
+          if (pending) {
+            effectiveChain = ownWeb2ChainAuthority({
+              ...chain,
+              privatePracticeRevision: pending.revisionBinding,
+            });
+          }
         }
       }
     }
@@ -657,6 +676,18 @@ export async function createWeb2Installation(
       return undefined;
     const signedPrivatePractice =
       await readSignedPrivatePracticeActivation(body);
+    const pendingPrivatePractice =
+      !signedPrivatePractice &&
+      selected.privatePracticeTemplate &&
+      selected.wizardDirectory
+        ? await readConfirmedPendingPrivatePracticeActivation({
+            wizardDirectory: selected.wizardDirectory,
+            privatePracticeActivationFile,
+            privatePracticeTemplate: selected.privatePracticeTemplate,
+            draft: body.draft,
+            chain,
+          })
+        : null;
     const configuration = signedPrivatePractice
       ? {
           ...body.draft.configuration,
@@ -664,11 +695,22 @@ export async function createWeb2Installation(
             signedPrivatePractice.body.configurationRevision,
           learningRecords: signedPrivatePractice.body.learningRecords,
         }
-      : body.draft.configuration;
+      : pendingPrivatePractice
+        ? {
+            ...body.draft.configuration,
+            configurationRevision: pendingPrivatePractice.configurationRevision,
+            learningRecords: pendingPrivatePractice.learningRecords,
+          }
+        : body.draft.configuration;
     if (signedPrivatePractice) {
       assert(
         hashJson(configuration) ===
           signedPrivatePractice.body.configurationSha256,
+        "web2_private_practice_activation_config_mismatch",
+      );
+    } else if (pendingPrivatePractice) {
+      assert(
+        hashJson(configuration) === pendingPrivatePractice.configurationSha256,
         "web2_private_practice_activation_config_mismatch",
       );
     }
@@ -1278,11 +1320,12 @@ export async function createWeb2Installation(
         );
       }),
     activatePrivatePractice(selection, activationDigest) {
-      assert(
+      insist(
         typeof activationDigest === "string" &&
           activationDigest.length > 0 &&
           activationDigest.length <= 256,
         "web2_private_practice_activation_digest_invalid",
+        409,
       );
       const owned = structuredClone(selection);
       const key = `${owned.planId}:${owned.planDigest}:${activationDigest}`;
