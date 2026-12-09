@@ -16,7 +16,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare";
-import { sha256, type Hex } from "viem";
+import { sha256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { CommunityError, canonical, hashJson, hashText } from "../../packages/community/common.ts";
 import { address } from "../../packages/community/manifest-core.ts";
@@ -42,6 +42,9 @@ import { reserveBudget, type ReservationCondition } from "../../packages/communi
 import { configuredPublishingAdmission } from "../../services/managed-publishing-admission.ts";
 import { signServiceRequest } from "../../packages/moderation/pairing.ts";
 import { readPinnedManagedCommunity } from "../../services/shared-recognition-configuration.ts";
+import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
+import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
+import { preparePin } from "../../packages/community/ipfs.ts";
 import { catalogPhaseTransitionStatements } from "../../packages/community/catalog-phase-transition.ts";
 import { reserveOwnerSubmission, sealSubmission } from "../../packages/community/submissions.ts";
 import { uploadAudio } from "../../packages/community/uploads.ts";
@@ -94,7 +97,7 @@ async function bundle(entry: string) {
     target: "es2024", external: ["node:*"], logLevel: "silent" });
   return result.outputFiles[0]!.text;
 }
-export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean } = {}) {
+export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean; confirmPins?: boolean } = {}) {
   const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
   const journalCandidateEvidence: { field: string; suffix: string; installationRows: number }[] = [];
   const cleanups: Array<() => Promise<void>> = []; let closed = false;
@@ -158,7 +161,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   let providerRequests = 0, uploads = 0, identifies = 0, deletes = 0, lostUpload = false, lostIdentify = false, providerOutage = false, consume = true, pinAdds = 0;
   let canonicalActionHook: { action: string; run(): Promise<unknown> } | undefined;
   const files = new Map<string, { id: number; bucket_id: number; title: string; acr_id: string; state: number; user_defined: unknown }>();
-  let canonicalPorts: CatalogPublicationPorts | undefined, afterRead: (() => Promise<unknown>) | undefined;
+  const pinnedObjects = new Map<string, Uint8Array>();
+  let buildCanonicalPorts: (() => Promise<CatalogPublicationPorts>) | undefined, afterRead: (() => Promise<unknown>) | undefined;
   const outsideResponse = async (request: { url: string; method: string; headers: Iterable<[string, string]>; arrayBuffer(): Promise<ArrayBuffer> }) => {
     const url = new URL(request.url);
     if (url.origin === new URL(chain.deployment.rpcUrl).origin) {
@@ -173,7 +177,27 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       if (canonicalActionHook && canonicalActionHook.action === wire.payload?.action) { const hook = canonicalActionHook; canonicalActionHook = undefined; await hook.run(); }
       return response;
     }
-    if (url.pathname === "/api/v0/add") { pinAdds++; return new Response(null, { status: 503 }); }
+    if (url.pathname === "/api/v0/add") {
+      pinAdds++;
+      if (!options.confirmPins) return new Response(null, { status: 503 });
+      const form = await new Request(request.url, { method: "POST", headers: Object.fromEntries(request.headers), body: await request.arrayBuffer() }).formData();
+      const file = form.get("file");
+      assert(file && typeof file !== "string", "pin_upload_file_missing");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const intent = await preparePin(bytes, file.type === "application/json" ? "application/json" : "audio/mpeg");
+      const cid = intent.uri.slice(7);
+      pinnedObjects.set(cid, bytes);
+      return Response.json({ Name: "content", Hash: cid, Size: String(bytes.byteLength) });
+    }
+    if (options.confirmPins && url.pathname === "/api/v0/pin/ls") {
+      const arg = url.searchParams.get("arg");
+      if (arg && pinnedObjects.has(arg)) return Response.json({ Keys: { [arg]: { Type: "recursive" } } });
+      return Response.json({ Keys: {} });
+    }
+    if (options.confirmPins && url.pathname.startsWith("/ipfs/")) {
+      const cid = url.pathname.slice("/ipfs/".length), bytes = pinnedObjects.get(cid);
+      if (bytes) return new Response(new Uint8Array(bytes), { status: 200 });
+    }
     // Only outside ACRCloud transport is simulated. All provider adapters,
     // signatures, canonical HTTP and durable journals are the actual owners.
     providerRequests++;
@@ -260,8 +284,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     http = await canonicalHttpFixture(new Map([
       [registration.serviceOrigin, async (request: Request) => nodeResponse(await runtime.dispatchFetch(request.url, await workerRequestInit(request)))],
       [registration.scope.origin, async (request: Request) => {
-        assert(canonicalPorts);
-        try { return await communityCanonicalFetch(request, canonicalPorts); }
+        assert(buildCanonicalPorts);
+        try { return await communityCanonicalFetch(request, await buildCanonicalPorts()); }
         catch { return Response.json({ error: "canonical_source_unavailable" }, { status: 403 }); }
       }],
       [profile.origin, async (request: Request) => recognitionFetch(request.url, {
@@ -293,7 +317,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       registrationGas: "3000000", topupGas: "50000", maxFeePerGas: "2000000000", maxPriorityFeePerGas: "1000000", extraFeeCeiling: "0", extraFeeField: "none",
       globalCeiling: "1000000000000000000", communityCeiling: "500000000000000000", recipientCeiling: "200000000000000000",
       controllerInitialWei: "10000000000000000", publisherInitialWei: "10000000000000000" };
-    const current = () => readPinnedManagedCommunity(registration),
+    const current = async () => {
+        const read = await readWeb2Community(chain.client, chain.profile, {
+          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(chain.deployment.freshness.maxSafeBlockAgeSeconds),
+        }, communityIpfsTransport(chain.deployment));
+        assert.equal(read.eligibility.status, "available");
+        return read.config;
+      },
       ownerVerification = { client: chain.client, currentConfiguration: current, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(chain.deployment.freshness.maxSafeBlockAgeSeconds) },
       authorizationBody: OwnerAuthorization = { schema: options.typedOwnerAuthorization ? "pirate.owner-publishing-authorization/2" : "pirate.owner-publishing-authorization/1", communityId: grant.communityId,
@@ -305,7 +336,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       attachmentBody = { schema: "pirate.web2-publishing-attachment/1" as const, selection, authorization: signedOwner,
         custodyBindingDigest: registration.custody.custodyBindingDigest },
       attachment = { ...attachmentBody, digest: hashJson(attachmentBody) },
-      ports = ownerSongRuntime({ DB: community.db, MEDIA: community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
+      ownerPorts = (config: ReturnType<typeof chain.current>) => ownerSongRuntime({ DB: community.db, MEDIA: community.media, COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"11".repeat(32)}`,
         MANAGED_PROFILE_HASH: managedBindings.SERVICE_PROFILE_HASH, OWNER_GRANT_JSON: canonical(grant), OWNER_AUTHORIZATION_JSON: canonical(signedOwner),
         ...(options.typedOwnerAuthorization ? { WEB2_PUBLISHING_ATTACHMENT_JSON: canonical(attachment), WEB2_PUBLISHING_ATTACHMENT_SHA256: attachment.digest,
           WEB2_PUBLISHING_SELECTION_SHA256: selection.selectionDigest, OWNER_GRANT_ADMISSION_REFERENCE: selection.admissionReference } : {}),
@@ -314,15 +345,19 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           const row = await community.db.prepare(`SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
             WHERE a.account_id=? AND a.author_id=? AND b.subject=? AND b.network=6343`).bind(account, author, wallet).first();
           assert(row, "actual account binding changed");
-        } }, chain.current(), current, async () => {
+        } }, config, current, async () => {
           const response = await runtime.dispatchFetch(registration.serviceOrigin + "/health", { headers: {
             "x-pirate-community": grant.communityId, "x-pirate-owner-grant": grant.sha256 } });
           const body = await response.json() as { ownerRelease?: { configured: boolean } };
           return response.ok && body.ownerRelease?.configured === true;
         }, chain.deployment);
-    assert(ports.catalog); canonicalPorts = ports.catalog;
+    buildCanonicalPorts = async () => {
+      const livePorts = ownerPorts(await current());
+      assert(livePorts.catalog);
+      return livePorts.catalog;
+    };
     const client = () => reservationClient({ profile, publisher: web2Publisher, transport: request => http!.transport(request),
-      current: async intent => assert.deepEqual((await readCanonicalIntent(canonicalPorts!, intent.jobId)).intent, intent),
+      current: async intent => assert.deepEqual((await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).intent, intent),
       beforeSend: async intent => {
         const job = await community.db.prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?")
           .bind(intent.jobId, Date.now()).first(); assert(job, "actual publication lease lost");
@@ -342,6 +377,14 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       health: (headers: Record<string, string> = {}) => runtime.dispatchFetch(registration.serviceOrigin + "/health", { headers }),
       async setManagedProfileHash(hash: Hex) {
         managedBindings.SERVICE_PROFILE_HASH = hash;
+        await updateRuntime();
+      },
+      async setPrivatePracticeTargets(targets?: Record<Hex, Address>) {
+        const currentConfig = JSON.parse(managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON) as ManagedPublishingConfiguration;
+        const { privatePracticeTargets: _dropped, ...base } = currentConfig;
+        const next: ManagedPublishingConfiguration = targets === undefined ? base : { ...base, privatePracticeTargets: targets };
+        managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = canonical(next);
+        recognitionBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON = managedBindings.MANAGED_PUBLISHING_CONFIGURATION_JSON;
         await updateRuntime();
       },
       async activeRegistry(state: "disabled" | "removed") {
@@ -365,11 +408,19 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       },
       async reservationCount(id: string) { return (await db.prepare("SELECT count(*) AS n FROM spending_reservations WHERE reservation_id=?").bind(id).first<{ n: number }>())!.n; },
       async pinAudioOriginal(intent: AcceptedIntent) {
-        const context = (await readCanonicalIntent(canonicalPorts!, intent.jobId)).input.context,
+        const context = (await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).input.context,
           issuedAt = Math.floor(Date.now() / 1000), signed = await signServiceRequest(web2Publisher, { action: "release_pin", communityId: chain.profile.communityId,
-            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: 1,
+            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: chain.current().configurationRevision,
             nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120 }, { context, role: "audio" });
         return http!.transport(new Request(registration.serviceOrigin + "/v1/owner-releases/pin", { method: "POST",
+          headers: { "content-type": "application/json" }, body: canonical(signed) }));
+      },
+      async pinAudioStatus(intent: AcceptedIntent) {
+        const context = (await readCanonicalIntent(await buildCanonicalPorts!(), intent.jobId)).input.context,
+          issuedAt = Math.floor(Date.now() / 1000), signed = await signServiceRequest(web2Publisher, { action: "release_pin_status", communityId: chain.profile.communityId,
+            communityOrigin: grant.communityOrigin, serviceOrigin: registration.serviceOrigin, configurationRevision: chain.current().configurationRevision,
+            nonce: hashText(randomUUID()), issuedAt, expiresAt: issuedAt + 120 }, { context, role: "audio" });
+        return http!.transport(new Request(registration.serviceOrigin + "/v1/owner-releases/pin/status", { method: "POST",
           headers: { "content-type": "application/json" }, body: canonical(signed) }));
       },
       async waitForDatabaseExpiry() {
@@ -502,8 +553,10 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           wallet: address(web2Owner.address.toLowerCase()), session_hash: hashText("retained integration session"), csrf_token: "fixture-csrf", expires_at: Date.now() + 600000 };
         await community.db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind(session.account_id, session.author_id, Date.now()).run();
         await community.db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)").bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
-        const submissionProfile = { execution: publicationExecutionProfile(ports), chainId: 6343, communityId: managedDigest(grant.communityId),
-          postsContract: address(grant.destination.postsContract), configurationRevision: 1, publisher: address(grant.destination.publisher),
+        const livePorts = ownerPorts(await current());
+        assert(livePorts.catalog);
+        const submissionProfile = { execution: publicationExecutionProfile(livePorts), chainId: 6343, communityId: managedDigest(grant.communityId),
+          postsContract: address(grant.destination.postsContract), configurationRevision: chain.current().configurationRevision, publisher: address(grant.destination.publisher),
           moderationSigner: chain.current().policies.moderationSigner, recognition: profile, communityOrigin: grant.communityOrigin },
           audio = new Uint8Array(1600 * 417);
         for (let frame = 0; frame < 1600; frame++) audio.set([0xff, 0xfb, 0x90, 0], frame * 417);
@@ -518,7 +571,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         }
         const sealed = await sealSubmission(community.db, community.media, session, submissionProfile, reserved.submission_id, Date.now(), authorization);
         await leaseJob(community.db, sealed.jobId, Date.now());
-        return (await readCanonicalIntent(canonicalPorts!, sealed.jobId)).intent;
+        return (await readCanonicalIntent(livePorts.catalog, sealed.jobId)).intent;
       },
       reservationOriginal: (intent: AcceptedIntent) => recognitionDb.prepare("SELECT reservation_id,intent_json FROM shared_recognition_reservations WHERE reservation_id=?")
         .bind(reservationId(intent)).first<{ reservation_id: string; intent_json: string }>(),

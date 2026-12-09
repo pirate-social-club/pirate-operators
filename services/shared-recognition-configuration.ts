@@ -1,28 +1,55 @@
 import { requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { keccak256 } from "viem";
+import { hexToBytes, keccak256, zeroAddress, type Address, type Hex } from "viem";
 import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
+import { address } from "../packages/community/manifest-core.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
+import { learningResultsV5Abi, learningResultsV5Build, learningResultsV5RuntimeTemplate } from "../packages/protocol/generated/learning-results-v5.ts";
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
 import { memoryIpfsCache } from "../packages/community/ipfs.ts";
-import { authenticatedManagedRegistration, managedDigest, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
+import { authenticatedManagedRegistration, managedDigest, managedPrivatePracticeTarget, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { sharedRecognitionRuntime, type RecognitionWake } from "./shared-recognition-runtime.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
-import type { Hex } from "viem";
 
 /** Verified public configuration documents for this warm isolate only. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 
+function maskLearningV5Immutables(code: Hex): Uint8Array {
+  const bytes = hexToBytes(code);
+  insist(bytes.length === learningResultsV5Build.runtimeBytes, "managed_canonical_scope_changed", 409);
+  for (const ranges of Object.values(learningResultsV5Build.immutableReferences)) {
+    for (const range of ranges) {
+      insist(range.start >= 0 && range.length > 0 && range.start + range.length <= bytes.length,
+        "managed_canonical_scope_changed", 409);
+      bytes.fill(0, range.start, range.start + range.length);
+    }
+  }
+  return bytes;
+}
+function matchesLearningResultsV5Template(code: Hex): boolean {
+  if (code.length !== learningResultsV5RuntimeTemplate.length) return false;
+  const actual = maskLearningV5Immutables(code);
+  const template = maskLearningV5Immutables(learningResultsV5RuntimeTemplate as Hex);
+  if (actual.length !== template.length || keccak256(actual) !== learningResultsV5Build.runtimeTemplateHash) return false;
+  for (let i = 0; i < actual.length; i++) if (actual[i] !== template[i]) return false;
+  return true;
+}
+
 /** Reads genuine original registration, current canonical config and pinned Posts
- * code. An admission hash alone is never independent external evidence. */
-export async function readPinnedManagedCommunity(input: ManagedPublishingRegistration) {
+ * code. Accepts either the pinned revision-1 configuration or its exact
+ * authenticated private-practice revision-2 successor when pinned in the sealed
+ * managed configuration. An admission hash alone is never independent evidence. */
+export async function readPinnedManagedCommunity(
+  input: ManagedPublishingRegistration,
+  options?: { expectedLearningRecords?: Address },
+) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
     plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
     client = megaethReadClient(undefined, d.rpcUrl);
@@ -46,8 +73,36 @@ export async function readPinnedManagedCommunity(input: ManagedPublishingRegistr
   const c = read.config, s = r.scope;
   insist(c.chainId === 6343 && c.installationId === s.installationId && c.communityId === s.communityId &&
     c.controller === s.controller && c.publisher === s.publisher && c.app.origin === s.origin &&
-    c.postsContract === s.postsContract && canonical(c.policies.admission) === canonical(s.policy) &&
-    hashJson(c) === r.configurationSha256, "managed_canonical_scope_changed", 409);
+    c.postsContract === s.postsContract && canonical(c.policies.admission) === canonical(s.policy),
+    "managed_canonical_scope_changed", 409);
+  if (c.configurationRevision === 1) {
+    insist(hashJson(c) === r.configurationSha256, "managed_canonical_scope_changed", 409);
+  } else if (c.configurationRevision === 2) {
+    const pinnedTarget = options?.expectedLearningRecords ? address(options.expectedLearningRecords) : undefined;
+    insist(pinnedTarget, "managed_canonical_scope_changed", 409);
+    const rev1 = read.history[0];
+    insist(read.history.length === 2 && rev1 !== undefined && rev1.configurationRevision === 1 &&
+      rev1.learningRecords === zeroAddress && hashJson(rev1) === r.configurationSha256 &&
+      canonical(rev1) === canonical(plan.config), "managed_canonical_scope_changed", 409);
+    const expectedSuccessor = { ...structuredClone(plan.config), configurationRevision: 2, learningRecords: pinnedTarget };
+    insist(c.learningRecords.toLowerCase() === pinnedTarget && canonical(c) === canonical(expectedSuccessor) &&
+      hashJson(c) === hashJson(expectedSuccessor), "managed_canonical_scope_changed", 409);
+    const learningCode = await client.getCode({ address: pinnedTarget, blockNumber: read.blockNumber });
+    insist(learningCode && learningCode !== "0x" && matchesLearningResultsV5Template(learningCode),
+      "managed_canonical_scope_changed", 409);
+    const [version, dir, dirHash, cid, admitted] = await Promise.all([
+      client.readContract({ address: pinnedTarget, abi: learningResultsV5Abi, functionName: "VERSION", blockNumber: read.blockNumber }),
+      client.readContract({ address: pinnedTarget, abi: learningResultsV5Abi, functionName: "directory", blockNumber: read.blockNumber }),
+      client.readContract({ address: pinnedTarget, abi: learningResultsV5Abi, functionName: "directoryRuntimeHash", blockNumber: read.blockNumber }),
+      client.readContract({ address: pinnedTarget, abi: learningResultsV5Abi, functionName: "communityId", blockNumber: read.blockNumber }),
+      client.readContract({ address: pinnedTarget, abi: learningResultsV5Abi, functionName: "isAdmitted", blockNumber: read.blockNumber }),
+    ]);
+    insist(Number(version) === 5 && (dir as Address).toLowerCase() === p.directory &&
+      (dirHash as Hex).toLowerCase() === p.directoryCodeHash && (cid as Hex).toLowerCase() === p.communityId &&
+      admitted === true, "managed_canonical_scope_changed", 409);
+  } else {
+    insist(false, "managed_canonical_scope_changed", 409);
+  }
   const [code, safe] = await Promise.all([
     client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
     client.getBlock({ blockNumber: read.blockNumber }),
@@ -136,7 +191,9 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       insist(env.RECOGNITION_CONFIGURATION_JSON === canonical(record) || canonical(JSON.parse(env.RECOGNITION_CONFIGURATION_JSON)) === canonical(record),
         "recognition_configuration_changed", 409);
       await admitted();
-      const config = await readPinnedManagedCommunity(r);
+      const config = await readPinnedManagedCommunity(r, {
+        expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId),
+      });
       await admitted();
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;

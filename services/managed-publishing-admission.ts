@@ -1,7 +1,7 @@
 import { bytes32, canonical, hashJson, CommunityError, exact, insist, jsonBody, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { claimOwnerWindow, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPublishingConfiguration,
+import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPrivatePracticeTarget, managedPublishingConfiguration,
   ManagedPublishingJournal, managedDigest, selectionFor, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "./shared-recognition-configuration.ts";
 import type { ManagedEnv } from "./managed-moderation.ts";
@@ -40,10 +40,16 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
     insist(hashJson(plan.config) === r.configurationSha256, "managed_original_conflict", 409);
     await journal.registration(r, false); unchanged(); return plan.config;
   }
+  async function configuration(r: ManagedPublishingRegistration) {
+    await identity(r);
+    const c = await readPinnedManagedCommunity(r, {
+      expectedLearningRecords: managedPrivatePracticeTarget(config, r.scope.communityId),
+    });
+    await journal.registration(r, false); unchanged(); return c;
+  }
   async function current(r: ManagedPublishingRegistration) {
     insist(canonical(registration(r.admissionReference)) === canonical(r), "managed_original_conflict", 409);
-    await identity(r);
-    const c = await readPinnedManagedCommunity(r);
+    const c = await configuration(r);
     await journal.registration(r); requireOwnerGrantTime(r.grant); unchanged(); return c;
   }
   // W1 owns ManagedEnv.MANAGED_ADMISSION_GATE and its final shared definition.
@@ -81,7 +87,7 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
       },
     };
   }
-  return { config, journal, registration, identity, current, gate,
+  return { config, journal, registration, identity, configuration, current, gate,
     async forCommunity(communityId: string, mode: "read" | "effect" = "effect") {
       const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
         JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference

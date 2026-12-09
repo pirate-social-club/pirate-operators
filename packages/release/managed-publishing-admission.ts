@@ -1,7 +1,7 @@
 /** Managed service admission. Grant/selection/observation types belong to their
  * existing owners; an issuer signature authenticates provisioning, not a hash. */
 import { timingSafeEqual } from "node:crypto";
-import { keccak256, type Hex } from "viem";
+import { keccak256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { canonical, bytes32, exact, hashJson, hashText, insist, integer, object, text } from "../community/common.ts";
 import { address, httpsOrigin } from "../community/manifest-core.ts";
@@ -34,6 +34,7 @@ export interface ManagedPublishingConfiguration {
   journal: { epoch: Hex; restoreAnchorSha256: Hex };
   registrations: SignedRecord<ManagedPublishingRegistration>[];
   disabledAdmissionReferences: string[];
+  privatePracticeTargets?: Record<Hex, Address>;
 }
 
 const publicFixtureKeys: readonly Hex[] = Object.freeze([
@@ -118,12 +119,31 @@ export function selectionFor(r: ManagedPublishingRegistration): ConfiguredGrantS
     admissionReference: r.admissionReference };
   return { ...structuredClone(body), selectionDigest: hashJson(body) };
 }
+export function managedPrivatePracticeTarget(config: ManagedPublishingConfiguration, communityId: Hex): Address | undefined {
+  if (!config.privatePracticeTargets || !Object.hasOwn(config.privatePracticeTargets, communityId)) return undefined;
+  return managedAddress(config.privatePracticeTargets[communityId]);
+}
 export function managedPublishingConfiguration(input: ManagedPublishingConfiguration, trust: TrustAnchor) {
-  const c = structuredClone(input); exact(object(c), ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences"]);
+  const c = structuredClone(input);
+  const fields = Object.hasOwn(c, "privatePracticeTargets")
+    ? ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences", "privatePracticeTargets"]
+    : ["schema", "origin", "journal", "registrations", "disabledAdmissionReferences"];
+  exact(object(c), fields);
   exact(object(c.journal), ["epoch", "restoreAnchorSha256"]);
   insist(c.schema === "pirate.managed-publishing-service/1" && Array.isArray(c.registrations) && c.registrations.length >= 0 &&
     c.registrations.length <= 100 && Array.isArray(c.disabledAdmissionReferences) && c.disabledAdmissionReferences.length <= 100,
     "managed_service_configuration_unavailable", 503);
+  if (Object.hasOwn(c, "privatePracticeTargets")) {
+    const rawTargets = object(c.privatePracticeTargets), entries = Object.entries(rawTargets);
+    insist(entries.length <= 100, "managed_service_configuration_unavailable", 503);
+    const normalizedTargets: Record<Hex, Address> = {};
+    for (const [communityId, target] of entries) {
+      const id = managedDigest(communityId), addr = managedAddress(target);
+      insist(id === communityId && addr === target, "managed_service_configuration_unavailable", 503);
+      normalizedTargets[id] = addr;
+    }
+    insist(canonical(normalizedTargets) === canonical(rawTargets), "managed_service_configuration_unavailable", 503);
+  }
   httpsOrigin(c.origin); managedDigest(c.journal.epoch); managedDigest(c.journal.restoreAnchorSha256);
   const registrations = c.registrations.map(r => authenticatedManagedRegistration(r, trust));
   insist(registrations.every(r => r.serviceOrigin === c.origin) &&
