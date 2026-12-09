@@ -1,6 +1,7 @@
 // Explicit local provider simulation from the owned managed-service tests.
 import { readFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
+import { runRetainedBatch } from "../community-runtime.ts";
 import { sha256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hashText, publicId } from "../../packages/community/common.ts";
@@ -59,20 +60,40 @@ export const configuration = validateConfig({
   },
   publisherRevocations: [],
 });
+let managedMigrationStatements: Promise<string[]> | undefined;
+function loadManagedMigration(): Promise<string[]> {
+  managedMigrationStatements ??= readFile(
+    new URL(
+      "../../apps/managed-moderation/migrations/0001_managed.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  ).then((sql) =>
+    sql
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  return managedMigrationStatements;
+}
+
 export async function releaseAdmissionFixture(
   acrCode = 1001,
   responseLost = false,
+  storage?: { db: D1Database; bucket: Awaited<ReturnType<Miniflare["getR2Bucket"]>> },
 ) {
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default {fetch(){return new Response('fixture')}}",
-    compatibilityDate: "2026-08-06",
-    d1Databases: ["DB"],
-    r2Buckets: ["MEDIA"],
-  });
+  const mf = storage
+    ? null
+    : new Miniflare({
+        modules: true,
+        script: "export default {fetch(){return new Response('fixture')}}",
+        compatibilityDate: "2026-08-06",
+        d1Databases: ["DB"],
+        r2Buckets: ["MEDIA"],
+      });
   try {
-    const db = await mf.getD1Database("DB"),
-      bucket = await mf.getR2Bucket("MEDIA");
+    const db = storage ? storage.db : await mf!.getD1Database("DB"),
+      bucket = storage ? storage.bucket : await mf!.getR2Bucket("MEDIA");
     // Bridge Miniflare's RPC type mapping into the small storage contract.
     // Every operation still executes against its actual workerd R2 binding.
     const media = {
@@ -95,19 +116,10 @@ export async function releaseAdmissionFixture(
         return bucket.put(key, value, options);
       },
     };
-    const sql = await readFile(
-      new URL(
-        "../../apps/managed-moderation/migrations/0001_managed.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    await db.batch(
-      sql
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => db.prepare(s)),
+    const statements = await loadManagedMigration();
+    await runRetainedBatch(
+      db,
+      statements.map((s) => db.prepare(s)),
     );
     const title = "Original test song",
       lyrics = "We sail away\nWe sail away";
@@ -301,10 +313,12 @@ export async function releaseAdmissionFixture(
           controller: address("7"),
         };
       },
-      dispose: () => mf.dispose(),
+      dispose: async () => {
+        if (mf) await mf.dispose();
+      },
     };
   } catch (error) {
-    await mf.dispose();
+    if (mf) await mf.dispose();
     throw error;
   }
 }

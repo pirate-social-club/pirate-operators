@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { runRetainedBatch } from "../community-runtime.ts";
 import { managedRequest } from "../../packages/community/managed-client.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
 import { createLyrics } from "../../packages/community/lyric-manifest.ts";
@@ -26,28 +27,39 @@ import {
 import { releaseStoryFixture } from "./release-story.ts";
 import type { Hex } from "viem";
 
+let releaseSchemaStatements: Promise<string[]> | undefined;
+function loadReleaseSchemas(): Promise<string[]> {
+  releaseSchemaStatements ??= Promise.all(
+    [
+      "packages/release/authority-schema.sql",
+      "packages/release/pin-schema.sql",
+      "packages/release/registration-schema.sql",
+    ].map((path) => readFile(path, "utf8")),
+  ).then((files) =>
+    files.flatMap((sql) =>
+      sql
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+  return releaseSchemaStatements;
+}
+
 export async function releaseFixture(
   acrCode = 1001,
   responseLost = false,
   lifetime = 3600,
   preAdmit = true,
+  storage?: Parameters<typeof releaseAdmissionFixture>[2],
 ) {
-  const f = await releaseAdmissionFixture(acrCode, responseLost);
+  const f = await releaseAdmissionFixture(acrCode, responseLost, storage);
   try {
-    for (const path of [
-      "packages/release/authority-schema.sql",
-      "packages/release/pin-schema.sql",
-      "packages/release/registration-schema.sql",
-    ]) {
-      const sql = await readFile(path, "utf8");
-      await f.db.batch(
-        sql
-          .split(";")
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((s) => f.db.prepare(s)),
-      );
-    }
+    const statements = await loadReleaseSchemas();
+    await runRetainedBatch(
+      f.db,
+      statements.map((s) => f.db.prepare(s)),
+    );
     const admissionId = hashJson({
       communityId: configuration.communityId,
       jobId: f.body.jobId,

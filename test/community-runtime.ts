@@ -1,62 +1,122 @@
 import { readFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
 
+const migrationCache = new Map<string, Promise<string[]>>();
+const inFlightBatches = new Set<readonly D1PreparedStatement[]>();
+
+/** Retain D1PreparedStatement proxies until db.batch settles so Miniflare's
+ * FinalizationRegistry cannot send ProxyOps.FREE while the batch request is in flight. */
+export async function runRetainedBatch(
+  db: D1Database,
+  prepared: readonly D1PreparedStatement[],
+) {
+  if (prepared.length === 0) return;
+  inFlightBatches.add(prepared);
+  try {
+    await db.batch([...prepared]);
+  } finally {
+    inFlightBatches.delete(prepared);
+  }
+}
+
+function migrationStatements(name: string): Promise<string[]> {
+  let cached = migrationCache.get(name);
+  if (!cached) {
+    cached = readFile(
+      new URL(`../apps/community-wizard/infra/migrations/${name}`, import.meta.url),
+      "utf8",
+    ).then((sql) =>
+      sql
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    migrationCache.set(name, cached);
+  }
+  return cached;
+}
+
+const BASE_MIGRATIONS = [
+  "0001_setup.sql",
+  "0002_first_song.sql",
+  "0003_publication_journal.sql",
+  "0004_creator_connection.sql",
+  "0005_input_capabilities.sql",
+  "0006_song_stems.sql",
+  "0007_owner_curated.sql",
+  "0008_karaoke.sql",
+  "0009_study.sql",
+  "0010_study_retention.sql",
+] as const;
+
+const LIVE_MIGRATIONS = [
+  "0025_live_swarm_publication.sql",
+  "0026_live_broadcast_admission.sql",
+  "0027_live_ingest_identity.sql",
+] as const;
+
 /**
  * The community D1 and R2. Migration 0013 is the V4 sign-in authorization
  * schema, applied only for a V4 community, as a release applies it only when
  * V4 is selected; a V3 community runs with none of its tables or columns.
  */
-export async function communityRuntime(options: { v4?: boolean; profiles?: boolean } = {}) {
+export async function communityRuntime(
+  options: {
+    v4?: boolean;
+    profiles?: boolean;
+    /** Optional caller-owned isolated D1/R2 bindings (e.g. a shared Miniflare). */
+    storage?: { db: D1Database; media: R2Bucket };
+  } = {},
+) {
   // Semantic D1/R2 qualification with the pinned local engine, not live
   // acceptance of the deployed November compatibility date.
-  const runtime = new Miniflare({
-    modules: true,
-    script: "export default {fetch(){return new Response('fixture')}}",
-    compatibilityDate: "2026-08-06",
-    d1Databases: ["DB"],
-    r2Buckets: ["MEDIA"],
-  });
+  const runtime = options.storage
+    ? null
+    : new Miniflare({
+        modules: true,
+        script: "export default {fetch(){return new Response('fixture')}}",
+        compatibilityDate: "2026-08-06",
+        d1Databases: ["DB"],
+        r2Buckets: ["MEDIA"],
+      });
   try {
-    const db = await runtime.getD1Database("DB"),
+    const db = options.storage
+        ? options.storage.db
+        : await runtime!.getD1Database("DB"),
       // Miniflare's RPC proxy types erase native Date internals. The runtime
       // object exposes the real R2 API exercised below, not a storage mock.
-      media = (await runtime.getR2Bucket("MEDIA")) as unknown as R2Bucket;
-    for (const name of [
-      "0001_setup.sql",
-      "0002_first_song.sql",
-      "0003_publication_journal.sql",
-      "0004_creator_connection.sql",
-      "0005_input_capabilities.sql",
-      "0006_song_stems.sql",
-      "0007_owner_curated.sql",
-      "0008_karaoke.sql",
-      "0009_study.sql",
-      "0010_study_retention.sql",
-    ])
-      await apply(db, name);
+      media = options.storage
+        ? options.storage.media
+        : ((await runtime!.getR2Bucket("MEDIA")) as unknown as R2Bucket);
+    const names: string[] = [...BASE_MIGRATIONS];
+    if (options.v4) names.push("0013_learning_authorization.sql");
+    if (options.profiles) names.push("0019_community_profiles.sql");
+    names.push(...LIVE_MIGRATIONS);
+    const statementGroups = await Promise.all(names.map(migrationStatements));
+    await runRetainedBatch(
+      db,
+      statementGroups.flat().map((statement) => db.prepare(statement)),
+    );
     const applyV4 = () => apply(db, "0013_learning_authorization.sql");
-    if (options.v4) await applyV4();
-    if (options.profiles) await apply(db, "0019_community_profiles.sql");
-    await apply(db, "0025_live_swarm_publication.sql");
-    await apply(db, "0026_live_broadcast_admission.sql");
-    await apply(db, "0027_live_ingest_identity.sql");
-    return { db, media, applyV4, dispose: () => runtime.dispose() };
+    return {
+      db,
+      media,
+      applyV4,
+      dispose: async () => {
+        if (runtime) await runtime.dispose();
+      },
+    };
   } catch (error) {
-    await runtime.dispose();
+    if (runtime) await runtime.dispose();
     throw error;
   }
 }
+
 async function apply(db: D1Database, name: string) {
-  const sql = await readFile(
-    new URL(`../apps/community-wizard/infra/migrations/${name}`, import.meta.url),
-    "utf8",
-  );
-  await db.batch(
-    sql
-      .replace(/--[^\n]*/g, "")
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((s) => db.prepare(s)),
+  const statements = await migrationStatements(name);
+  await runRetainedBatch(
+    db,
+    statements.map((s) => db.prepare(s)),
   );
 }

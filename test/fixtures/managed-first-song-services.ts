@@ -89,10 +89,15 @@ async function schema(db: D1Database, path: string) {
   const statements: string[] = parser.splitSqliteStatements(await readFile(path, "utf8"));
   await db.batch(statements.map(statement => db.prepare(statement)));
 }
-async function bundle(entry: string) {
-  const result = await build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm",
-    target: "es2024", external: ["node:*"], logLevel: "silent" });
-  return result.outputFiles[0]!.text;
+const bundleCache = new Map<string, Promise<string>>();
+function bundle(entry: string) {
+  let cached = bundleCache.get(entry);
+  if (!cached) {
+    cached = build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm",
+      target: "es2024", external: ["node:*"], logLevel: "silent" }).then(result => result.outputFiles[0]!.text);
+    bundleCache.set(entry, cached);
+  }
+  return cached;
 }
 export async function managedServicesFixture(options: { grantSeconds?: number; typedOwnerAuthorization?: boolean; evidenceDirectory?: string; deferredOriginal?: boolean } = {}) {
   const evidenceRoot = options.evidenceDirectory ?? serviceEvidenceRoot;
@@ -119,8 +124,13 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const pair = generateKeyPairSync("ed25519"),
     privateIssuer = pair.privateKey.export({ format: "der", type: "pkcs8" }),
     trust: TrustAnchor = { keyId: "fixture-pirate-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
-    sign = <T>(body: T): SignedRecord<T> => signRecord(body, trust, privateIssuer),
-    now = Math.floor(Date.now() / 1000), installationId = "fixture-host-" + randomUUID(), credential = randomBytes(32).toString("base64url"),
+    sign = <T>(body: T): SignedRecord<T> => signRecord(body, trust, privateIssuer);
+  const [managedCode, recognitionCode] = await Promise.all([
+    bundle("services/managed-publishing-worker.ts"),
+    bundle("services/shared-recognition-worker.ts"),
+  ]);
+  const community = await communityRuntime(); cleanups.push(() => community.dispose());
+  const now = Math.floor(Date.now() / 1000), installationId = "fixture-host-" + randomUUID(), credential = randomBytes(32).toString("base64url"),
     inviteId = hashText("retained managed-service fixture invitation"), custodyBody = { keyReference: "publisher", generation: 1,
       installationId, publisher: chain.current().publisher },
     draft = { schema: "pirate.owner-publishing-grant/1" as const, sha256: hashText("digest placeholder unused by digest projection"),
@@ -145,7 +155,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
       journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
     recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
       quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
-  const managedCode = await bundle("services/managed-publishing-worker.ts"), recognitionCode = await bundle("services/shared-recognition-worker.ts");
   const managedBindings = { MANAGED_PUBLISHING_PROFILE: "managed-web2", MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(options.deferredOriginal ? { ...publishing, registrations: [] } : publishing),
     SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust), SERVICE_ORIGIN: registration.serviceOrigin, SERVICE_PROFILE_HASH: hashText("managed fixture profile"),
     SERVICE_BUDGET_PERIOD: "managed-fixture", SERVICE_REQUEST_CAP: "8", ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
@@ -154,7 +163,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const recognitionBindings = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing), RECOGNITION_CONFIGURATION_JSON: canonical(sign(recognition)), SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
     RECOGNITION_SIGNER_PRIVATE_KEY: signerKey, ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
     ACRCLOUD_ACCESS_SECRET: credentials.accessSecret, ACRCLOUD_CATALOG_TOKEN: "explicit-outside-provider-fixture-token" };
-  const community = await communityRuntime(); cleanups.push(() => community.dispose());
   let providerRequests = 0, uploads = 0, identifies = 0, deletes = 0, lostUpload = false, lostIdentify = false, providerOutage = false, consume = true, pinAdds = 0;
   let canonicalActionHook: { action: string; run(): Promise<unknown> } | undefined;
   const files = new Map<string, { id: number; bucket_id: number; title: string; acr_id: string; state: number; user_defined: unknown }>();

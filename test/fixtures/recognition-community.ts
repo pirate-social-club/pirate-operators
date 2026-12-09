@@ -20,7 +20,7 @@ import { catalogPhaseTransitionStatements } from "../../packages/community/catal
 import { sha256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { Effect } from "effect";
-import { communityRuntime } from "../community-runtime.ts";
+import { communityRuntime, runRetainedBatch } from "../community-runtime.ts";
 import { releaseFixture } from "./release-service.ts";
 import {
   publisher as baselinePublisher,
@@ -68,6 +68,17 @@ import type { AccountSession } from "../../packages/community/accounts.ts";
 
 export const ownerController = privateKeyToAccount(`0x${"41".repeat(32)}`);
 
+const sqlTextCache = new Map<string, Promise<string>>();
+function cachedSql(path: string | URL): Promise<string> {
+  const key = typeof path === "string" ? path : path.href;
+  let cached = sqlTextCache.get(key);
+  if (!cached) {
+    cached = readFile(path, "utf8");
+    sqlTextCache.set(key, cached);
+  }
+  return cached;
+}
+
 export async function catalogCommunityFixture(
   recognition: RecognitionProfile,
   recognitionTransport:(request:Request)=>Promise<Response>,
@@ -77,6 +88,8 @@ export async function catalogCommunityFixture(
     community: identity,
     ownerWallet,
     publisherAccount = baselinePublisher,
+    storage,
+    now: clientNow,
   }: {
     grantSeconds?: number;
     /** Another community identity and origin, such as the application's. */
@@ -89,6 +102,13 @@ export async function catalogCommunityFixture(
     /** The owner wallet; defaults to the fixture's session wallet. */
     ownerWallet?: string;
     publisherAccount?: typeof baselinePublisher;
+    /** Optional caller-owned isolated D1/R2 bindings from a shared Miniflare. */
+    storage?: {
+      community: { db: D1Database; media: R2Bucket };
+      managed: Parameters<typeof releaseFixture>[4];
+    };
+    /** Optional clock in milliseconds for reservation client verification. */
+    now?: () => number;
   } = {},
 ) {
   const publisher=publisherAccount;
@@ -118,44 +138,44 @@ export async function catalogCommunityFixture(
       },
     },
   });
-  const community = await communityRuntime(),
-    managed = await releaseFixture(1001, false, 3600, false);
+  const community = await communityRuntime(
+    storage ? { storage: storage.community } : {},
+  );
+  const managed = await releaseFixture(1001, false, 3600, false, storage?.managed);
   try {
-    const apply = async (db: D1Database, path: string) => {
-      const sql = await readFile(path, "utf8");
-      await db.batch(
-        sql
-          .replace(/--[^\n]*/g, "")
-          .split(";")
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((s) => db.prepare(s)),
-      );
-    };
+    const parseSimple = (sql: string) =>
+      sql
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const parseDraft = (sql: string) =>
+      sql
+        .replace(/^--.*$/gm, "")
+        .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+        .map((v) => v.trim())
+        .filter(Boolean);
+    const [m11, m12, m04, phaseDraft, obligationDraft] = await Promise.all([
+      cachedSql("apps/community-wizard/infra/migrations/0011_manual_rewards.sql"),
+      cachedSql("apps/community-wizard/infra/migrations/0012_owner_budget_windows.sql"),
+      cachedSql("apps/managed-moderation/migrations/0004_owner_budget_windows.sql"),
+      cachedSql(
+        new URL("../../packages/community/catalog-phase-rebuild.sql", import.meta.url),
+      ),
+      cachedSql("packages/community/catalog-obligation.sql"),
+    ]);
     // The shared community runtime stops at Study 0010; owner publishing sits
-    // after rewards 0011 in the real chain, so apply both here.
-    for (const name of [
-      "0011_manual_rewards.sql",
-      "0012_owner_budget_windows.sql",
-    ])
-      await apply(
-        community.db,
-        `apps/community-wizard/infra/migrations/${name}`,
-      );
-    await apply(
+    // after rewards 0011 in the real chain, so apply both plus catalog drafts sequentially.
+    await runRetainedBatch(community.db, [
+      ...parseSimple(m11).map((s) => community.db.prepare(s)),
+      ...parseSimple(m12).map((s) => community.db.prepare(s)),
+      ...catalogPhaseTransitionStatements(community.db, phaseDraft),
+      ...parseDraft(obligationDraft).map((s) => community.db.prepare(s)),
+    ]);
+    await runRetainedBatch(
       managed.db,
-      "apps/managed-moderation/migrations/0004_owner_budget_windows.sql",
+      parseSimple(m04).map((s) => managed.db.prepare(s)),
     );
-    const applyDraft = async(path:string) => {
-      const sql=await readFile(path,"utf8");
-      await community.db.batch(sql.replace(/^--.*$/gm,"").split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/).map(v=>v.trim()).filter(Boolean).map(v=>community.db.prepare(v)));
-    };
-    const phaseDraft = await readFile(
-      new URL("../../packages/community/catalog-phase-rebuild.sql", import.meta.url),
-      "utf8",
-    );
-    await community.db.batch(catalogPhaseTransitionStatements(community.db, phaseDraft));
-    await applyDraft("packages/community/catalog-obligation.sql");
     managed.config.currentConfiguration = async () => configuration;
     const pairing = managed.config.pairings[0]!;
     Object.assign(pairing, {
@@ -300,8 +320,8 @@ export async function catalogCommunityFixture(
         insist(row,"owner_account_fence_changed",403);
       },
     };
-    ports.catalog={...canonicalPorts,publisher,transport:recognitionTransport};
-    const recognitionClient=reservationClient({profile:recognition,publisher,transport:recognitionTransport,
+    ports.catalog={...canonicalPorts,publisher,transport:recognitionTransport,now:clientNow};
+    const recognitionClient=reservationClient({profile:recognition,publisher,transport:recognitionTransport,now:clientNow,
       current:async p=>{assert.equal((await readCanonicalIntent(canonicalPorts,p.jobId)).intent.inputHash,p.inputHash);},
       beforeSend:async p=>{
         const row=await community.db.withSession("first-primary").prepare("SELECT job_id FROM publication_jobs WHERE job_id=? AND lease_token IS NOT NULL AND lease_until>?").bind(p.jobId,Date.now()).first();

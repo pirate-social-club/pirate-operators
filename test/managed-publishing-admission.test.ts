@@ -116,7 +116,7 @@ test("revocation during an awaited canonical read cannot acknowledge attachment"
 });
 
 test("window expiration during an awaited canonical read never extends or replaces the original", async () => {
-  const f = await managedServicesFixture({ grantSeconds: 30 });
+  const f = await managedServicesFixture({ grantSeconds: 8 });
   try {
     await f.prepare(); const original = await f.rows();
     f.afterNextCanonicalRead(() => f.waitPastGrantExpiry());
@@ -149,7 +149,7 @@ test("prepare reselects the exact durable original after revocation, disablement
 });
 
 test("lost actual attachment reply remains reselectable and reconcilable after expiry", async () => {
-  const f = await managedServicesFixture({ grantSeconds: 30 });
+  const f = await managedServicesFixture({ grantSeconds: 5 });
   try {
     const selected = await (await f.prepare()).json(); f.loseReply("attach");
     await assert.rejects(f.attach()); const original = await f.rows(), budgets = await f.budgets();
@@ -163,7 +163,7 @@ test("lost actual attachment reply remains reselectable and reconcilable after e
 });
 
 test("an expired absent original cannot be freshly prepared and unknown attachment cannot become acknowledgement", async () => {
-  const f = await managedServicesFixture({ grantSeconds: 30 });
+  const f = await managedServicesFixture({ grantSeconds: 6 });
   try {
     await f.waitPastGrantExpiry(); assert.equal((await f.prepare()).status, 403);
     assert.deepEqual(await f.rows(), []); await f.artifact("v2-no-expired-mint");
@@ -251,7 +251,7 @@ test("revocation during real canonical readiness blocks the managed HTTP ADD bef
 
 // Correction-v3: captured authority must expire inside the actual D1 transaction. UNRUN.
 test("database-time expiry refuses a captured live admission predicate without consuming counters and retains authenticated replay", async () => {
-  const f = await managedServicesFixture({ grantSeconds: 30 });
+  const f = await managedServicesFixture({ grantSeconds: 5 });
   try {
     await f.prepare(); await f.attach();
     const g = f.registration.grant, gate = f.admissionGate(), live = {

@@ -326,12 +326,14 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         });
       },
     };
+    let clockOffsetMs = 0;
+    const clockNow = () => Date.now() + clockOffsetMs;
     const read = () =>
       readWeb2Community(
         megaethReadClient(undefined, deployment.rpcUrl),
         c.profile,
         {
-          now: () => BigInt(Math.floor(Date.now() / 1000)),
+          now: () => BigInt(Math.floor(clockNow() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(
             deployment.freshness.maxSafeBlockAgeSeconds,
           ),
@@ -351,7 +353,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       {
         client: c.client,
         ownerVerification:{client:megaethReadClient(undefined,deployment.rpcUrl),currentConfiguration:current,
-          now:()=>Math.floor(Date.now()/1000),maxSafeBlockAgeSeconds:BigInt(deployment.freshness.maxSafeBlockAgeSeconds)},
+          now:()=>Math.floor(clockNow()/1000),maxSafeBlockAgeSeconds:BigInt(deployment.freshness.maxSafeBlockAgeSeconds)},
         posts: {
           ...deployment.posts,
           deploymentBlock: BigInt(deployment.posts.deploymentBlock),
@@ -537,6 +539,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       CATALOG_TRANSPORT: (request: Request) =>
         options.http ? http!.transport(request) : catalog.fetch(request),
       COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      CLOCK_NOW: clockNow,
     } as unknown as CommunityEnv;
     // The private registry delegates to actual persisted community inputs and fresh chain reads.
     const canonicalPorts = () =>
@@ -572,6 +575,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
             { validFrom: grant.validFrom, expiresAt: grant.expiresAt },
           ],
         ]),
+        now: clockNow,
         quotas: { service: 100, community: 60 },
         journal,
         queue: {
@@ -632,6 +636,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       PIN_TRANSPORT: pinTransport,
       CATALOG_CANONICAL_TRANSPORT: (request: Request) =>
         http!.transport(request),
+      CLOCK_NOW: clockNow,
       ...(!options.http
         ? {
             CATALOG_RELEASE_INPUTS: {
@@ -640,6 +645,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
                 reservationClient({
                   profile: recognition,
                   publisher: web2Publisher,
+                  now: clockNow,
                   transport: (request) => catalog.fetch(request),
                   current: async (p) => {
                     assert.equal(
@@ -1016,7 +1022,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       },
       async recognitionStatus(jobId:string) {
         const {intent}=await readCanonicalIntent(canonicalPorts(),jobId);
-        return reservationClient({profile:recognition,publisher:web2Publisher,current:async()=>{assert.equal(canonical((await readCanonicalIntent(canonicalPorts(),jobId)).intent),canonical(intent));},beforeSend:async()=>{},transport:request=>http!.transport(request)}).statusEvidence(intent);
+        return reservationClient({profile:recognition,publisher:web2Publisher,now:clockNow,current:async()=>{assert.equal(canonical((await readCanonicalIntent(canonicalPorts(),jobId)).intent),canonical(intent));},beforeSend:async()=>{},transport:request=>http!.transport(request)}).statusEvidence(intent);
       },
       async deliverPendingRecording(recordingId:string) {
         const index=wakes.findIndex(w=>w.kind==="recording"&&w.recordingId===recordingId);assert(index>=0);
@@ -1044,7 +1050,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         const operation=(await operations(jobId)).find(o=>o.step === "publication")!;
         return {operation,authorizationBytes:env.OWNER_AUTHORIZATION_JSON};
       },
-      async waitForOwnerExpiry(){const delay=grant.expiresAt*1000-Date.now()+30;if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay));},
+      async waitForOwnerExpiry(){
+        const deltaMs = grant.expiresAt * 1000 - clockNow() + 1_000;
+        if (deltaMs > 0) clockOffsetMs += deltaMs;
+      },
       async writeRecoveryArtifact(label:string,evidence:unknown){
         const registrationReceipt=await c.client.getTransactionReceipt({hash:c.original.transactionHash});
         const artifact={schema:"pirate.web2-owner-signing-recovery-evidence/1",scope:"actual local HTTP/D1/Anvil; explicit provider/issuer fixtures; no real MOSS/public acceptance",

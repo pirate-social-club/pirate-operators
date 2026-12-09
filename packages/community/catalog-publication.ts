@@ -10,6 +10,7 @@ import { reservationId, type PostingBinding } from "../recognition/intent.ts";
 export interface CatalogPublicationPorts extends CanonicalIntentPorts {
   publisher:PrivateKeyAccount;
   transport?:(request:Request)=>Promise<Response>;
+  now?:()=>number;
   /** Applied at the actual mutating transport boundary; status remains read-only. */
   beforeCatalogDispatch?(operation:ExternalOperation,finalFence:()=>Promise<void>):Promise<void>;
 }
@@ -24,7 +25,7 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
       .bind(operation.operation_id,p.jobId,operation.step,lease,Date.now()).first<{request_hash:string;prepared_json:string|null}>();
     insist(live?.request_hash===operation.request_hash&&live.prepared_json===operation.prepared_json,"publication_lease_lost",409);
   };
-  const client=reservationClient({profile:config.policies.recognition,publisher:ports.publisher,transport:async(request)=>{
+  const client=reservationClient({profile:config.policies.recognition,publisher:ports.publisher,now:ports.now,transport:async(request)=>{
       if(new URL(request.url).pathname!=="/v1/reservations/status") await ports.beforeCatalogDispatch?.(operation,fence);
       return (ports.transport ?? fetch)(request);
     },
