@@ -3,7 +3,7 @@
 // cleanly in one-shot (`once`) and serialized non-overlapping `interval` modes,
 // preserving pre-existing signed zone DNSSEC keys, apex/NS/glue, static hosts,
 // and separately delegated subzones.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -729,7 +729,19 @@ async function runCli(): Promise<void> {
   await loop.done;
 }
 
-const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+export function isMainEntrypoint(
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+): boolean {
+  if (typeof argv1 !== "string" || argv1.length === 0) return false;
+  try {
+    return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+const isMain = isMainEntrypoint();
 if (isMain) {
   runCli().catch((error: unknown) => {
     console.error(error instanceof Error ? error.stack : String(error));
