@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { isInstallationStartTimeout } from "../server/web2-setup.ts";
 import {
   isRecoverableSavedInstallView,
   safeErrorCode,
-  safeStoppedDetail,
   shouldPollWeb2State,
   stoppedFailureFromError,
   stoppedStatusPresentation,
@@ -21,12 +22,10 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
     message:
       "The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
     code: "web2_installation_start_timeout",
-    detail:
-      "The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
   });
 
   // A browser-side or third-party exception without an HTTP runner status must
-  // not surface raw internal messages or codes on the stopped page.
+  // not surface raw internal codes on the stopped page.
   const localError = Object.assign(new Error("internal stack detail"), {
     code: "internal_secret_code",
   });
@@ -35,7 +34,7 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
     message: "internal stack detail",
   });
 
-  // Invalid or multiline runner fields are filtered out.
+  // Invalid runner error codes are filtered out.
   const badRunner = Object.assign(new Error("line 1\nline 2"), {
     status: 502,
     code: "NOT-VALID-CODE",
@@ -46,23 +45,66 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
   });
 });
 
-test("stoppedStatusPresentation validates code and detail", () => {
+test("stoppedStatusPresentation stays terse and validates code", () => {
   assert.deepEqual(
-    stoppedStatusPresentation({
-      code: "web2_installation_start_timeout",
-      detail: "Your approval is saved; try again.",
-    }),
+    stoppedStatusPresentation({ code: "web2_installation_start_timeout" }),
     {
       title: "Setup stopped",
       line: "Your progress is saved.",
-      detail: "Your approval is saved; try again.",
       code: "web2_installation_start_timeout",
     },
   );
-  assert.equal(safeErrorCode("web2_installation_start_timeout"), "web2_installation_start_timeout");
+  assert.deepEqual(stoppedStatusPresentation({ code: "BadCode" }), {
+    title: "Setup stopped",
+    line: "Your progress is saved.",
+  });
+  assert.equal(
+    safeErrorCode("web2_installation_start_timeout"),
+    "web2_installation_start_timeout",
+  );
   assert.equal(safeErrorCode("BadCode"), undefined);
-  assert.equal(safeStoppedDetail("ok line"), "ok line");
-  assert.equal(safeStoppedDetail("two\nlines"), undefined);
+});
+
+test("isInstallationStartTimeout matches TimeoutError and AbortError/ABORT_ERR caused by TimeoutError only", async () => {
+  assert.equal(
+    isInstallationStartTimeout(
+      new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    ),
+    true,
+  );
+  assert.equal(
+    isInstallationStartTimeout(
+      Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+        cause: new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+      }),
+    ),
+    true,
+  );
+  let realAbortError: unknown;
+  try {
+    await delay(5000, undefined, { signal: AbortSignal.timeout(1) });
+  } catch (error) {
+    realAbortError = error;
+  }
+  assert.equal(isInstallationStartTimeout(realAbortError), true);
+
+  // Manual AbortError without a TimeoutError cause must not be misclassified.
+  assert.equal(
+    isInstallationStartTimeout(
+      Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+      }),
+    ),
+    false,
+  );
+  assert.equal(isInstallationStartTimeout(new Error("other failure")), false);
+  assert.equal(isInstallationStartTimeout(null), false);
 });
 
 test("shouldPollWeb2State polls while stopped or server-busy, never during active requests or terminal session states", () => {

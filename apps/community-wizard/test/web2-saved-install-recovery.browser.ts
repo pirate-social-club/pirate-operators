@@ -27,7 +27,7 @@ interface RecordedPost {
 async function prepareGen2SavedInstallDeadline(
   page: Page,
   context: BrowserContext,
-  options: { telegram: boolean },
+  options: { telegram: boolean; timeoutShape?: "abort-timeout" | "timeout" },
 ) {
   const signingOrigin = "https://signing.fixture.example";
   const f = await hostedWizardFixture({
@@ -183,19 +183,27 @@ async function prepareGen2SavedInstallDeadline(
   const gen2Plan = preparedGen2.installPlan!;
   expect(gen2Plan.binding.generation).toBe(gen1Plan.binding.generation + 1);
 
-  // Trigger the saved-install startup deadline (TimeoutError -> HTTP 503
-  // web2_installation_start_timeout) leaving status unavailable before ingress starts.
-  f.timeoutNextApply();
+  // Trigger the saved-install startup deadline (AbortError/ABORT_ERR caused by
+  // TimeoutError, or direct TimeoutError -> HTTP 503 web2_installation_start_timeout)
+  // leaving status unavailable before public ingress starts.
+  f.timeoutNextApply(options.timeoutShape ?? "abort-timeout");
   const appliesBeforeGen2 = f.applies();
   await initiateWindow("Approve");
 
   await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+  await expect(
+    page.getByText("Your progress is saved.", { exact: true }),
+  ).toBeVisible();
   await expect(
     page.locator('[data-error-code="web2_installation_start_timeout"]'),
   ).toBeVisible();
   await expect(
     page.getByText("Error code: web2_installation_start_timeout"),
   ).toBeVisible();
+  // Stopped copy stays terse: long runner prose must not be printed on the page.
+  await expect(
+    page.getByText(/did not answer before the startup wait expired/),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Add Telegram", exact: true }),
   ).toHaveCount(0);
@@ -318,6 +326,7 @@ test("saved-install stopped screen reconciles external completion to live and om
 
   const withoutTelegram = await prepareGen2SavedInstallDeadline(page, context, {
     telegram: false,
+    timeoutShape: "timeout",
   });
   try {
     await withoutTelegram.f.send("install", {
@@ -346,6 +355,98 @@ test("saved-install stopped screen reconciles external completion to live and om
     ]);
   } finally {
     await withoutTelegram.f.close();
+    process.chdir(previous);
+  }
+});
+
+test("failed registration-status read then Try again sends no redeem", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    // Reach registrationRetryRequired=true with the host already running and
+    // zero registrations sent (redeem lost before delivery).
+    await f.send("prepare", f.prepareInput);
+    let view = await f.send("resume-prepare", {});
+    await f.send("authorize", { signature: await f.sign(view.challenge) });
+    view = await f.send("installation-prepare", {});
+    const plan = view.installPlan!;
+    f.loseRedeemBeforeDelivery(1);
+    try {
+      await f.send("install", {
+        planId: plan.planId,
+        planDigest: plan.planDigest,
+        approved: true,
+        installationSignature: await f.sign(view.installationChallenge),
+      });
+    } catch {
+      // Expected lost redeem request before delivery.
+    }
+    const before = await f.state();
+    expect(before.observation?.state).toBe("running");
+    expect(before.registrationRetryRequired).toBe(true);
+    expect(before.installationUnconfirmed).toBe(false);
+    expect(f.redeemDeliveries()).toBe(0);
+    const broadcastsBefore = f.broadcasts();
+
+    await context.addCookies([
+      { name: "wizard_fixture", value: "paired", url: f.origin },
+    ]);
+    const posts: string[] = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith("/api/web2/") && req.method() === "POST") {
+        posts.push(url.pathname.slice("/api/web2/".length));
+      }
+    });
+
+    // Fail the first read-only registration-status check so register-status
+    // lands on Setup stopped.
+    let failStatusOnce = true;
+    await page.route("**/api/web2/registration-status", async (route) => {
+      if (failStatusOnce) {
+        failStatusOnce = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({
+            code: "hosted_status_unavailable",
+            error: "Registration status is temporarily unavailable.",
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const heading = (name: string) =>
+      page.getByRole("heading", { level: 1, name, exact: true });
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+    await expect(
+      page.locator('[data-error-code="hosted_status_unavailable"]'),
+    ).toBeVisible();
+    expect(posts.filter((a) => a === "redeem")).toHaveLength(0);
+    expect(f.redeemDeliveries()).toBe(0);
+
+    // Clicking Try again after a failed registration-status read must re-read
+    // status only and MUST NOT send redeem.
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(page.locator("[data-reason]")).toHaveAttribute(
+      "data-reason",
+      "Registration was not confirmed.",
+      { timeout: 15_000 },
+    );
+    expect(posts.filter((a) => a === "registration-status").length).toBeGreaterThanOrEqual(2);
+    expect(posts.filter((a) => a === "redeem")).toHaveLength(0);
+    expect(f.redeemDeliveries()).toBe(0);
+    expect(f.broadcasts()).toBe(broadcastsBefore);
+  } finally {
+    await f.close();
     process.chdir(previous);
   }
 });

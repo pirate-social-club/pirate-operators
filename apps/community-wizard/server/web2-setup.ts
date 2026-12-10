@@ -211,6 +211,24 @@ export interface Web2SetupInputs {
   transport?: typeof fetch;
   clock?: () => number;
 }
+export function isInstallationStartTimeout(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const e = error as { name?: unknown; code?: unknown; cause?: unknown };
+  if (e.name === "TimeoutError") return true;
+  if (e.name !== "AbortError" && e.code !== "ABORT_ERR") return false;
+  let current: unknown = e.cause;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && typeof current === "object";
+    depth++
+  ) {
+    const c = current as { name?: unknown; cause?: unknown };
+    if (c.name === "TimeoutError") return true;
+    current = c.cause;
+  }
+  return false;
+}
+
 export async function createWeb2Setup(
   directoryInput: string,
   input: Web2SetupInputs,
@@ -1004,11 +1022,7 @@ export async function createWeb2Setup(
           const observation =
             action === "install"
               ? await input.installation.apply(selection).catch((error) => {
-                  if (
-                    error !== null &&
-                    typeof error === "object" &&
-                    (error as { name?: unknown }).name === "TimeoutError"
-                  )
+                  if (isInstallationStartTimeout(error))
                     throw new CommunityError(
                       "web2_installation_start_timeout",
                       503,

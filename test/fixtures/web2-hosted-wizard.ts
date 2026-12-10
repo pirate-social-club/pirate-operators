@@ -634,7 +634,7 @@ export async function hostedWizardFixture(
     let scriptedStatusUnavailable = false;
     // Slow start: apply and this many later status reads report "starting".
     // A lost apply reply: the host applies, then the reply never arrives.
-    let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false, scriptedTimeoutNextApply = false;
+    let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false, scriptedTimeoutNextApply: "abort-timeout" | "timeout" | null = null;
     let fixtureNow: number | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
       now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
@@ -701,9 +701,15 @@ export async function hostedWizardFixture(
           if(scriptedRetired && plan.binding.generation === 1) throw Error("original_web2_runtime_unavailable");
           scriptedApplies++;
           if(scriptedTimeoutNextApply){
-            scriptedTimeoutNextApply=false;
+            const shape=scriptedTimeoutNextApply;
+            scriptedTimeoutNextApply=null;
             scriptedStatusUnavailable=true;
-            throw new DOMException("The operation was aborted due to timeout","TimeoutError");
+            if(shape==="timeout") throw new DOMException("The operation was aborted due to timeout","TimeoutError");
+            throw Object.assign(new Error("The operation was aborted"),{
+              name:"AbortError",
+              code:"ABORT_ERR",
+              cause:new DOMException("The operation was aborted due to timeout","TimeoutError"),
+            });
           }
           if(!applyFailed){applyFailed=true;throw Error("scripted installation apply interrupted");}
           scriptedStatusUnavailable=false;
@@ -1118,7 +1124,7 @@ export async function hostedWizardFixture(
       /** The next successful apply takes effect, then its reply is lost. */
       loseNextApplyReply:()=>{scriptedLoseApplyReply=true;},
       /** The next apply times out waiting for upstream readiness before ingress starts, leaving status unavailable until a later apply finishes. */
-      timeoutNextApply:()=>{scriptedTimeoutNextApply=true;},
+      timeoutNextApply:(shape:"abort-timeout"|"timeout"="abort-timeout")=>{scriptedTimeoutNextApply=shape;},
       applies:()=>scriptedApplies,
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
