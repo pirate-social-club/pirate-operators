@@ -424,7 +424,7 @@ export function canonicalCommunityClient(
             reservationId: reservationId(p),
             requestSha256: hashJson(request),
           },
-          Math.floor(Date.now() / 1000),
+          inputs.chain.ownerVerification?.now() ?? Math.floor(Date.now() / 1000),
         );
         insist(
           r.intentSha256 === hashJson(p) &&

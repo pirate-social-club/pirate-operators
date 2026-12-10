@@ -99,6 +99,7 @@ export async function communityCanonicalFetch(
       profile: config.policies.recognition,
       publisher: ports.publisher,
       transport: ports.transport,
+      now: ports.now,
       current,
       beforeSend: fence,
     }).readyEvidence(p, wire.payload.nonce);

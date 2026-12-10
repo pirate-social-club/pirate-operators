@@ -300,15 +300,16 @@ test("a dispatch journal slower than the deadline does not spend it: the request
 
 test("an owner window that ends while the dispatch journal is written sends nothing, and a later wake outside it never journals", async () => {
   const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
-  let sends = 0, journals = 0, held = false, narrowed = true, cutoff: number | undefined;
+  let sends = 0, journals = 0, held = false, narrowed = true, cutoff: number | undefined, offset = 0;
+  const serviceNow = () => Date.now() + offset;
   const f = await reservationFixture({
-    providerTimer: clock.timer, diagnostics: e => { failures.push(e); },
-    // The first dispatch journal write is still pending, in real time, when the owner window ends.
+    providerTimer: clock.timer, serviceNow, clientNow: serviceNow, diagnostics: e => { failures.push(e); },
+    // The service clock passes the owner window cutoff while the first dispatch journal write is pending.
     serviceDatabase: db => holdBatches(db, DISPATCH_JOURNAL, async () => {
       journals++;
       if (held || cutoff === undefined) return;
       held = true;
-      while (Date.now() < cutoff * 1000 + 50) await new Promise(resolve => setTimeout(resolve, 25));
+      offset += Math.max(0, cutoff * 1000 - serviceNow()) + 1_000;
     }),
     wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
   });
@@ -316,7 +317,7 @@ test("an owner window that ends while the dispatch journal is written sends noth
     // The host's actual authorization runs; only the window it reports is shortened, as an owner window ending soon would be.
     aroundAuthorization(f, async (_operationId, actual) => {
       const window = await actual();
-      cutoff ??= Math.floor(Date.now() / 1000) + 4;
+      cutoff ??= Math.floor(serviceNow() / 1000) + 4;
       return narrowed ? { ...window, expiresAt: Math.min(window.expiresAt, cutoff) } : window;
     });
     const song = await submit(f);
