@@ -397,31 +397,44 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     privateIssuer = pair.privateKey.export({ format: "der", type: "pkcs8" }),
     trust: TrustAnchor = { keyId: "fixture-pirate-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
     sign = <T>(body: T): SignedRecord<T> => signRecord(body, trust, privateIssuer);
-  const now = Math.floor(Date.now() / 1000), installationId = "fixture-host-" + randomUUID(), credential = randomBytes(32).toString("base64url"),
+  const installationId = "fixture-host-" + randomUUID(), credential = randomBytes(32).toString("base64url"),
     inviteId = hashText("retained managed-service fixture invitation"), custodyBody = { keyReference: "publisher", generation: 1,
       installationId, publisher: chain.current().publisher },
-    draft = { schema: "pirate.owner-publishing-grant/1" as const, sha256: hashText("digest placeholder unused by digest projection"),
-      communityId: chain.profile.communityId, communityOrigin: chain.deployment.origin, ownerWallet: address(web2Owner.address.toLowerCase()),
-      policy: chain.current().policies.admission, destination: { chainId: 6343, postsContract: chain.deployment.posts.address,
-        publisher: chain.current().publisher }, validFrom: now - 30, expiresAt: now + (options.grantSeconds ?? 1800),
-      limits: { songs: 2, pinAdds: 10, pinBytes: "16777216", recognitionRequests: 8, postFeeWei: "90000000000000" } },
-    grant = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) }),
-    registration: ManagedPublishingRegistration = { schema: "pirate.managed-publishing-registration/1", issuerKeyId: trust.keyId,
-      admissionReference: "manual-pilot:" + randomUUID(), serviceOrigin: chain.deployment.managedOrigin,
-      scope: { schema: "pirate.web2-owner-grant-scope/1", enrollmentId: hashText(`hosted-enrollment:${inviteId}`), installationId: chain.profile.installationId,
-        hostInstallationId: installationId, deploymentDigest: hashJson(chain.deployment), communityId: chain.profile.communityId,
-        origin: chain.deployment.origin, controller: chain.current().controller, ownerWallet: address(web2Owner.address.toLowerCase()),
-        policy: chain.current().policies.admission, chainId: 6343, postsContract: chain.deployment.posts.address, publisher: chain.current().publisher },
-      grant, deployment: chain.deployment, configurationSha256: hashJson(chain.current()),
-      registrationOriginal: { plan: planDocument(chain.original.plan), rawTransaction: chain.original.rawTransaction,
-        transactionHash: chain.original.transactionHash }, custody: { ...custodyBody, custodyBindingDigest: hashJson(custodyBody) },
-      credential: { keyReference: "service-auth", generation: 1, sha256: hashText(credential) },
-      moderation: { budgetPeriod: "managed-fixture", requestCap: 8 } },
-    journal = { epoch: hashText("fixture exact original epoch"), restoreAnchorSha256: hashText("explicit fresh fixture empty admission") },
-    publishing: ManagedPublishingConfiguration = { schema: "pirate.managed-publishing-service/1", origin: registration.serviceOrigin,
-      journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
-    recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
-      quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
+    journal = { epoch: hashText("fixture exact original epoch"), restoreAnchorSha256: hashText("explicit fresh fixture empty admission") };
+  const buildServiceInputs = (issuedAt: number, grantSeconds: number) => {
+    const draft = { schema: "pirate.owner-publishing-grant/1" as const, sha256: hashText("digest placeholder unused by digest projection"),
+        communityId: chain.profile.communityId, communityOrigin: chain.deployment.origin, ownerWallet: address(web2Owner.address.toLowerCase()),
+        policy: chain.current().policies.admission, destination: { chainId: 6343, postsContract: chain.deployment.posts.address,
+          publisher: chain.current().publisher }, validFrom: issuedAt - 30, expiresAt: issuedAt + grantSeconds,
+        limits: { songs: 2, pinAdds: 10, pinBytes: "16777216", recognitionRequests: 8, postFeeWei: "90000000000000" } },
+      grant = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) }),
+      registration: ManagedPublishingRegistration = { schema: "pirate.managed-publishing-registration/1", issuerKeyId: trust.keyId,
+        admissionReference: "manual-pilot:" + randomUUID(), serviceOrigin: chain.deployment.managedOrigin,
+        scope: { schema: "pirate.web2-owner-grant-scope/1", enrollmentId: hashText(`hosted-enrollment:${inviteId}`), installationId: chain.profile.installationId,
+          hostInstallationId: installationId, deploymentDigest: hashJson(chain.deployment), communityId: chain.profile.communityId,
+          origin: chain.deployment.origin, controller: chain.current().controller, ownerWallet: address(web2Owner.address.toLowerCase()),
+          policy: chain.current().policies.admission, chainId: 6343, postsContract: chain.deployment.posts.address, publisher: chain.current().publisher },
+        grant, deployment: chain.deployment, configurationSha256: hashJson(chain.current()),
+        registrationOriginal: { plan: planDocument(chain.original.plan), rawTransaction: chain.original.rawTransaction,
+          transactionHash: chain.original.transactionHash }, custody: { ...custodyBody, custodyBindingDigest: hashJson(custodyBody) },
+        credential: { keyReference: "service-auth", generation: 1, sha256: hashText(credential) },
+        moderation: { budgetPeriod: "managed-fixture", requestCap: 8 } },
+      publishing: ManagedPublishingConfiguration = { schema: "pirate.managed-publishing-service/1", origin: registration.serviceOrigin,
+        journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
+      recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
+        quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
+    return { grant, registration, publishing, recognition };
+  };
+  // Warm process-cached migration directories before sampling the grant clock
+  // so cold package bundling never consumes short grantSeconds windows.
+  const pkgDirs = cachedPackageMigrations
+    ? await cachedPackageMigrations
+    : await packageMigrationDirectories((() => {
+        const warmup = buildServiceInputs(Math.floor(Date.now() / 1000), 1800);
+        return { publishing: warmup.publishing, recognition: sign(warmup.recognition), trust };
+      })());
+  const now = Math.floor(Date.now() / 1000);
+  const { grant, registration, publishing, recognition } = buildServiceInputs(now, options.grantSeconds ?? 1800);
   const managedBindings = { MANAGED_PUBLISHING_PROFILE: "managed-web2", MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(options.deferredOriginal ? { ...publishing, registrations: [] } : publishing),
     SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust), SERVICE_ORIGIN: registration.serviceOrigin, SERVICE_PROFILE_HASH: hashText("managed fixture profile"),
     SERVICE_BUDGET_PERIOD: "managed-fixture", SERVICE_REQUEST_CAP: "8", ACRCLOUD_HOST: credentials.host, ACRCLOUD_ACCESS_KEY: credentials.accessKey,
@@ -549,11 +562,6 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   }
   let http: Awaited<ReturnType<typeof canonicalHttpFixture>> | undefined;
   try {
-    const pkgDirs = await packageMigrationDirectories({
-      publishing,
-      recognition: sign(recognition),
-      trust,
-    });
     await runAlchemyD1Migrations(db, pkgDirs.migrationsDir);
     await runAlchemyD1Migrations(recognitionDb, pkgDirs.recognitionMigrationsDir);
     if (!options.deferredOriginal) await provisionManagedPublishingInputs(db, publishing, trust);
