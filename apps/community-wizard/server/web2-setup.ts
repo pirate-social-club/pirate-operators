@@ -1003,7 +1003,18 @@ export async function createWeb2Setup(
         if (action !== "installation-prepare") {
           const observation =
             action === "install"
-              ? await input.installation.apply(selection)
+              ? await input.installation.apply(selection).catch((error) => {
+                  if (
+                    error !== null &&
+                    typeof error === "object" &&
+                    (error as { name?: unknown }).name === "TimeoutError"
+                  )
+                    throw new CommunityError(
+                      "web2_installation_start_timeout",
+                      503,
+                    );
+                  throw error;
+                })
               : await input.installation.status(selection);
           checkObservation(observation, p);
           // An unavailable read cannot disprove the last confirmed running observation.
