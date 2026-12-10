@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { isInstallationStartTimeout } from "../server/web2-setup.ts";
+import {
+  isRecoverableSavedInstallView,
+  safeErrorCode,
+  shouldPollWeb2State,
+  stoppedFailureFromError,
+  stoppedStatusPresentation,
+} from "../src/setup/setup-failure.ts";
+
+test("stoppedFailureFromError keeps validated runner codes and hides non-runner internals", () => {
+  const runnerError = Object.assign(
+    new Error(
+      "The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
+    ),
+    { status: 503, code: "web2_installation_start_timeout" },
+  );
+  assert.deepEqual(stoppedFailureFromError(runnerError), {
+    kind: "stopped",
+    message:
+      "The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
+    code: "web2_installation_start_timeout",
+  });
+
+  // A browser-side or third-party exception without an HTTP runner status must
+  // not surface raw internal codes on the stopped page.
+  const localError = Object.assign(new Error("internal stack detail"), {
+    code: "internal_secret_code",
+  });
+  assert.deepEqual(stoppedFailureFromError(localError), {
+    kind: "stopped",
+    message: "internal stack detail",
+  });
+
+  // Invalid runner error codes are filtered out.
+  const badRunner = Object.assign(new Error("line 1\nline 2"), {
+    status: 502,
+    code: "NOT-VALID-CODE",
+  });
+  assert.deepEqual(stoppedFailureFromError(badRunner), {
+    kind: "stopped",
+    message: "line 1\nline 2",
+  });
+});
+
+test("stoppedStatusPresentation stays terse and validates code", () => {
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_installation_start_timeout" }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_installation_start_timeout",
+    },
+  );
+  assert.deepEqual(stoppedStatusPresentation({ code: "BadCode" }), {
+    title: "Setup stopped",
+    line: "Your progress is saved.",
+  });
+  assert.equal(
+    safeErrorCode("web2_installation_start_timeout"),
+    "web2_installation_start_timeout",
+  );
+  assert.equal(safeErrorCode("BadCode"), undefined);
+});
+
+test("isInstallationStartTimeout matches TimeoutError and AbortError/ABORT_ERR caused by TimeoutError only", async () => {
+  assert.equal(
+    isInstallationStartTimeout(
+      new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    ),
+    true,
+  );
+  assert.equal(
+    isInstallationStartTimeout(
+      Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+        cause: new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+      }),
+    ),
+    true,
+  );
+  let realAbortError: unknown;
+  try {
+    await delay(5000, undefined, { signal: AbortSignal.timeout(1) });
+  } catch (error) {
+    realAbortError = error;
+  }
+  assert.equal(isInstallationStartTimeout(realAbortError), true);
+
+  // Manual AbortError without a TimeoutError cause must not be misclassified.
+  assert.equal(
+    isInstallationStartTimeout(
+      Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+      }),
+    ),
+    false,
+  );
+  assert.equal(isInstallationStartTimeout(new Error("other failure")), false);
+  assert.equal(isInstallationStartTimeout(null), false);
+});
+
+test("shouldPollWeb2State polls only for saved-install stops or unfailed server-busy views, leaving non-install stops quiet", () => {
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
+    true,
+  );
+  // Non-install stopped screens must stay completely quiet even if viewBusy is set.
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: undefined }),
+    true,
+  );
+  assert.equal(
+    shouldPollWeb2State({ viewBusy: false, localBusy: false, failureKind: undefined }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: true,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "session-ended" }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "connection-lost" }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "approval" }),
+    false,
+  );
+});
+
+test("isRecoverableSavedInstallView matches only an approved, unconfirmed, non-running saved install plan", () => {
+  const plan = { planId: "web2-abc", planDigest: "d".repeat(64) };
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: true,
+      installationUnconfirmed: true,
+      installPlan: plan,
+      observation: null,
+    }),
+    true,
+  );
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: true,
+      installationUnconfirmed: true,
+      installPlan: plan,
+      observation: { state: "unavailable" },
+    }),
+    true,
+  );
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: true,
+      installationUnconfirmed: true,
+      installPlan: plan,
+      observation: { state: "running" },
+    }),
+    false,
+  );
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: true,
+      installationUnconfirmed: false,
+      installPlan: plan,
+      observation: { state: "unavailable" },
+    }),
+    false,
+  );
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: false,
+      installationUnconfirmed: true,
+      installPlan: plan,
+      observation: null,
+    }),
+    false,
+  );
+  assert.equal(
+    isRecoverableSavedInstallView({
+      installationApproved: true,
+      installationUnconfirmed: true,
+      installPlan: null,
+      observation: null,
+    }),
+    false,
+  );
+});

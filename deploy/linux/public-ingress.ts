@@ -494,11 +494,13 @@ function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObs
   return error === undefined ? "ready" as const : "nonretryable" as const;
 }
 
-export const REGISTERED_INGRESS_WAIT_MS = 60_000;
+/** Base startup wait for an already-registered community container to finish
+ * cold-start release verification and bind its verified TLS upstream. */
+export const REGISTERED_INGRESS_WAIT_MS = 150_000;
 /** Bounded ceiling for a registered community actively answering verified TLS
  * 503 {"error":"public_index_catching_up"} while catching up an empty/lagging
  * public posts index (observed ~75 s for 1.53M MegaETH blocks). Failed startup
- * without catch-up remains capped at REGISTERED_INGRESS_WAIT_MS (60 s). */
+ * without catch-up remains capped at REGISTERED_INGRESS_WAIT_MS (150 s). */
 export const REGISTERED_INDEX_CATCHUP_WAIT_MS = 180_000;
 export const REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS = 15_000;
 export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
@@ -520,9 +522,10 @@ export async function waitForCommunityIngress(
   diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
   // The first installation must finish native initialization before it can
-  // answer a fresh publisher challenge. Registered starts keep the 60 s base
-  // ceiling for startup failures and extend up to REGISTERED_INDEX_CATCHUP_WAIT_MS
-  // only while upstream actively answers verified 503 public_index_catching_up.
+  // answer a fresh publisher challenge. Registered starts keep the 150 s base
+  // ceiling for cold-start boot and startup failures and extend up to
+  // REGISTERED_INDEX_CATCHUP_WAIT_MS only while upstream actively answers
+  // verified 503 public_index_catching_up.
   const started = Date.now();
   const startupWaitMs =
     diagnostic.waitBudget?.startupWaitMs ??

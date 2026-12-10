@@ -30,6 +30,11 @@ import {
   type SpeechPageError,
 } from "./setup/setup-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
+import {
+  isRecoverableSavedInstallView,
+  shouldPollWeb2State,
+  stoppedFailureFromError,
+} from "./setup/setup-failure.ts";
 import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
 import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import {
@@ -55,6 +60,7 @@ type Failure =
   | {
       kind: "stopped";
       message: string;
+      code?: string;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
     }
@@ -143,6 +149,7 @@ export function Web2Wizard() {
     readOnly = false,
     /** A failure this accepts is temporary: setup keeps going on fresh state. */
     transient?: (e: unknown) => boolean,
+    retry?: () => Promise<Web2Snapshot>,
   ) {
     if (busy() || (!readOnly && view()?.busy)) return false;
     setBusy(true);
@@ -158,12 +165,24 @@ export function Web2Wizard() {
         }
         return false;
       }
-      const message = e instanceof Error ? e.message : "This step did not complete.";
       const speechBlocked = (e as { code?: string })?.code === "web2_speech_credential_required";
       if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
-      else if (!speechBlocked) setFailure({ kind: "stopped", message });
+      else if (!speechBlocked) {
+        setFailure({
+          ...stoppedFailureFromError(e),
+          ...(retry ? { retry } : {}),
+        });
+      }
       try {
         setSnapshot(await api.state());
+        if (failure()?.kind === "stopped" && nextStage().page === "live") {
+          attempted.clear();
+          temporaryFailures.clear();
+          observedSince.clear();
+          conflicted.clear();
+          setFailure(null);
+          return true;
+        }
       } catch (lost) {
         setFailure({ kind: (lost as { status?: number }).status === 401 ? "session-ended" : "connection-lost" });
       }
@@ -178,10 +197,24 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state(), true);
   });
-  // A reloaded tab can attach while a long host operation is still running:
-  // poll read-only state without issuing a second action.
+  // A reloaded tab can attach while a long host operation is still running,
+  // and a saved-install stop can complete externally: poll read-only state
+  // without issuing a second action, and reconcile directly to the live page
+  // once complete. Non-install stopped screens stay quiet.
   createEffect(
-    () => Boolean(view()?.busy && !busy() && !failure()),
+    () => {
+      const f = failure();
+      const v = view();
+      const savedInstallStopped =
+        f?.kind === "stopped" &&
+        (f.retry === retrySavedInstall || Boolean(v && isRecoverableSavedInstallView(v)));
+      return shouldPollWeb2State({
+        viewBusy: Boolean(v?.busy),
+        localBusy: busy(),
+        failureKind: f?.kind,
+        savedInstallStopped,
+      });
+    },
     (poll) => {
       if (!poll) return;
       let cancelled = false;
@@ -189,7 +222,17 @@ export function Web2Wizard() {
         if (!cancelled && !busy())
           void api
             .state()
-            .then((next) => !cancelled && setSnapshot(next))
+            .then((next) => {
+              if (cancelled) return;
+              setSnapshot(next);
+              if (failure()?.kind === "stopped" && nextStage().page === "live") {
+                attempted.clear();
+                temporaryFailures.clear();
+                observedSince.clear();
+                conflicted.clear();
+                setFailure(null);
+              }
+            })
             .catch((e: { status?: number }) => {
               // An ended pairing cannot recover by polling; a dropped read can.
               if (!cancelled && e?.status === 401) setFailure({ kind: "session-ended" });
@@ -726,7 +769,7 @@ export function Web2Wizard() {
           string,
           () => Promise<Web2Snapshot>,
           then?:
-            | { every: number; budget?: number; unsettled?: string }
+            | { every: number; budget?: number; unsettled?: string; retry?: () => Promise<Web2Snapshot> }
             | { unsettled: string; retry?: () => Promise<Web2Snapshot> },
         ];
       }
@@ -821,7 +864,12 @@ export function Web2Wizard() {
           auto: [
             "install-observe",
             observeInstall,
-            { every: OBSERVE_MS, budget: INSTALL_STARTUP_BUDGET_MS, unsettled: "Install was not confirmed." },
+            {
+              every: OBSERVE_MS,
+              budget: INSTALL_STARTUP_BUDGET_MS,
+              unsettled: "Install was not confirmed.",
+              retry: retrySavedInstall,
+            },
           ],
         };
       if (v.installationUnconfirmed) {
@@ -830,10 +878,15 @@ export function Web2Wizard() {
         return {
           page: "wait",
           kind: "installing",
-          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", retry: install }],
+          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", retry: retrySavedInstall }],
         };
       }
-      if (v.installationApproved) return { page: "wait", kind: "installing", auto: ["install", install] };
+      if (v.installationApproved)
+        return {
+          page: "wait",
+          kind: "installing",
+          auto: ["install", install, { unsettled: "Install was not confirmed.", retry: retrySavedInstall }],
+        };
       return { page: "approve", kind: "install", approve: install };
     };
     // Install before any registration attempt.
@@ -1007,8 +1060,14 @@ export function Web2Wizard() {
         return true;
       };
       const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
+      // Only saved-install recovery may attach across a failed step; never
+      // attach a mutating retry (such as redeem) when a read-only status check fails.
+      const retryAction =
+        then && "retry" in then && then.retry === retrySavedInstall
+          ? retrySavedInstall
+          : undefined;
       const attempt = () =>
-        void perform(run, false, settle).then((ok) => {
+        void perform(run, false, settle, retryAction).then((ok) => {
           if (!ok) return;
           temporaryFailures.delete(key);
           conflicted.delete(key);
@@ -1039,7 +1098,7 @@ export function Web2Wizard() {
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
         if (Date.now() - observedSince.get(key)! >= then.budget) {
-          setFailure({ kind: "stopped", message: then.unsettled ?? "Setup did not finish." });
+          setFailure({ kind: "stopped", message: then.unsettled ?? "Setup did not finish.", retry: then.retry });
           return;
         }
       }
@@ -1048,6 +1107,33 @@ export function Web2Wizard() {
       return () => window.clearTimeout(timer);
     },
   );
+  async function retrySavedInstall(): Promise<Web2Snapshot> {
+    const fresh = await api.state();
+    setSnapshot(fresh);
+    if (fresh.view.busy || nextStage().page === "live") return fresh;
+    if (!isRecoverableSavedInstallView(fresh.view)) return fresh;
+    // Observe the host read-only once first: if it is already running or
+    // starting, settle or keep observing without issuing a second apply.
+    const checked = await api.send("installation-observe", {}, fresh);
+    if (checked.view.observation?.state === "running" || checked.view.observation?.state === "starting") {
+      return checked;
+    }
+    const plan = checked.view.installPlan ?? fresh.view.installPlan!;
+    setInstalling(true);
+    try {
+      return await api.send(
+        "install",
+        {
+          planId: plan.planId,
+          planDigest: plan.planDigest,
+          approved: true,
+        },
+        checked,
+      );
+    } finally {
+      setInstalling(false);
+    }
+  }
   function tryAgain() {
     const explicit = failure();
     attempted.clear();
@@ -1056,7 +1142,15 @@ export function Web2Wizard() {
     conflicted.clear();
     if (explicit?.kind === "stopped" && explicit.retry) {
       setFailure(null);
-      void perform(explicit.retry);
+      const nextRetry =
+        explicit.retry === retrySavedInstall ? retrySavedInstall : undefined;
+      void perform(explicit.retry, false, undefined, nextRetry);
+      return;
+    }
+    const currentView = view();
+    if (explicit?.kind === "stopped" && currentView && isRecoverableSavedInstallView(currentView)) {
+      setFailure(null);
+      void perform(retrySavedInstall, false, undefined, retrySavedInstall);
       return;
     }
     setFailure(null);
@@ -1105,9 +1199,14 @@ export function Web2Wizard() {
             <StatusPage kind="cant-continue" />
           </Match>
           <Match when={failure()?.kind === "stopped"}>
-            <div data-reason={(failure() as { message: string }).message}>
-              <StatusPage kind="stopped" onAction={tryAgain} />
-            </div>
+            {(() => {
+              const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
+              return (
+                <div data-reason={f().message}>
+                  <StatusPage code={f().code} kind="stopped" onAction={tryAgain} />
+                </div>
+              );
+            })()}
           </Match>
           <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair()}>
             <Switch>
@@ -1224,7 +1323,12 @@ export function Web2Wizard() {
                 kind={s().kind}
                 onApprove={() => {
                   setFailure(null);
-                  void perform(s().approve);
+                  void perform(
+                    s().approve,
+                    false,
+                    undefined,
+                    s().kind === "install" ? retrySavedInstall : undefined,
+                  );
                 }}
                 rows={approvalRows(s().kind)}
                 total={view()?.activation ? 4 : 3}

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect as tcpConnect, createServer as tcpServer, type Socket } from "node:net";
 import test from "node:test";
 import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -351,7 +353,7 @@ test("Web2 ingress bounds cleanup when the actual owned child cannot handle SIGT
 
 test("registered ingress distinguishes healthy public_index_catching_up from failed startup and aligns outer and admission budgets", { timeout: 30000 }, async () => {
   // 1. Explicit outer-request and host-admission budget alignment checks.
-  assert.equal(REGISTERED_INGRESS_WAIT_MS, 60_000);
+  assert.equal(REGISTERED_INGRESS_WAIT_MS, 150_000);
   assert.equal(REGISTERED_INDEX_CATCHUP_WAIT_MS, 180_000);
   assert.equal(REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS, 15_000);
   assert.ok(REGISTERED_INGRESS_WAIT_MS < REGISTERED_INDEX_CATCHUP_WAIT_MS);
@@ -541,6 +543,82 @@ test("waitForCommunityIngress reuses keep-alive TLS sockets without leaking secu
     );
   } finally {
     process.off("warning", onWarning);
+    await f.close();
+  }
+});
+
+test("registered start succeeds when upstream answers verified TLS after ~80 s of connection resets (scaled via waitBudget)", { timeout: 20000 }, async () => {
+  const f = await ingressFixture();
+  const communityId = "0x" + "77".repeat(32);
+  const current = async () => { await f.lease.assertHeld(); };
+  const scale = 50; // 150 s -> 3000 ms, 80 s -> 1600 ms, prior 60 s -> 1200 ms
+  const scaledStartupWaitMs = Math.round(REGISTERED_INGRESS_WAIT_MS / scale);
+  const scaledCatchUpWaitMs = Math.round(REGISTERED_INDEX_CATCHUP_WAIT_MS / scale);
+  const scaledOldLimitMs = Math.round(60_000 / scale);
+  const scaledBootResetMs = Math.round(80_000 / scale);
+  const upstreamPort = Number(new URL(f.ingress.upstream).port);
+  f.setCommunityResponse(200, communityId);
+
+  const openSockets = new Set<Socket>();
+  let readyAt: number | undefined;
+  const proxy = tcpServer((client) => {
+    openSockets.add(client);
+    client.once("close", () => { openSockets.delete(client); });
+    const now = Date.now();
+    if (readyAt === undefined) readyAt = now + scaledBootResetMs;
+    if (now < readyAt) {
+      client.on("error", () => {});
+      // Wait for the TLS ClientHello so resetAndDestroy reliably surfaces ECONNRESET.
+      client.once("data", () => { client.resetAndDestroy(); });
+      return;
+    }
+    const target = tcpConnect({ host: "127.0.0.1", port: upstreamPort });
+    openSockets.add(target);
+    target.once("close", () => { openSockets.delete(target); });
+    client.pipe(target);
+    target.pipe(client);
+    client.on("error", () => { target.destroy(); });
+    target.on("error", () => { client.destroy(); });
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  try {
+    const address = proxy.address();
+    assert(address && typeof address !== "string");
+    const proxiedIngress = {
+      ...f.ingress,
+      upstream: `https://127.0.0.1:${address.port}`,
+    };
+    let obs: CommunityIngressWaitObservation | undefined;
+    await waitForCommunityIngress(proxiedIngress, communityId, current, undefined, {
+      observe: (o) => { obs = o; },
+      waitBudget: {
+        startupWaitMs: scaledStartupWaitMs,
+        catchUpWaitMs: scaledCatchUpWaitMs,
+        probeTimeoutMs: 500,
+      },
+    });
+    assert(obs);
+    assert.equal(obs.outcome, "ready");
+    assert.ok(
+      obs.retryable.connectionReset >= 3,
+      `expected multiple ECONNRESET retries during ~80s scaled boot, got ${obs.retryable.connectionReset}`,
+    );
+    assert.equal(obs.retryable.publicIndexCatchingUp, 0);
+    assert.equal(obs.last?.class, "ready");
+    assert.equal(obs.last?.tlsEstablished, true);
+    assert.equal(obs.last?.httpStatus, 200);
+    assert.ok(
+      obs.elapsedMs >= scaledBootResetMs,
+      `expected upstream readiness after scaled ~80s reset window (${scaledBootResetMs}ms), got ${obs.elapsedMs}ms`,
+    );
+    assert.ok(
+      obs.elapsedMs > scaledOldLimitMs,
+      `expected wait to exceed scaled prior 60s limit (${scaledOldLimitMs}ms), got ${obs.elapsedMs}ms`,
+    );
+  } finally {
+    for (const s of openSockets) s.destroy();
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
     await f.close();
   }
 });
