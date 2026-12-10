@@ -107,14 +107,51 @@ test("isInstallationStartTimeout matches TimeoutError and AbortError/ABORT_ERR c
   assert.equal(isInstallationStartTimeout(null), false);
 });
 
-test("shouldPollWeb2State polls while stopped or server-busy, never during active requests or terminal session states", () => {
+test("shouldPollWeb2State polls only for saved-install stops or unfailed server-busy views, leaving non-install stops quiet", () => {
   assert.equal(
-    shouldPollWeb2State({ viewBusy: false, localBusy: false, failureKind: "stopped" }),
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
     true,
   );
   assert.equal(
-    shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "stopped" }),
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
     true,
+  );
+  // Non-install stopped screens must stay completely quiet even if viewBusy is set.
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+    }),
+    false,
   );
   assert.equal(
     shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: undefined }),
@@ -125,7 +162,12 @@ test("shouldPollWeb2State polls while stopped or server-busy, never during activ
     false,
   );
   assert.equal(
-    shouldPollWeb2State({ viewBusy: false, localBusy: true, failureKind: "stopped" }),
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: true,
+      failureKind: "stopped",
+      savedInstallStopped: true,
+    }),
     false,
   );
   assert.equal(

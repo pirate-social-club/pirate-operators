@@ -397,8 +397,12 @@ test("failed registration-status read then Try again sends no redeem", async ({
       { name: "wizard_fixture", value: "paired", url: f.origin },
     ]);
     const posts: string[] = [];
+    let stateGets = 0;
     page.on("request", (req) => {
       const url = new URL(req.url());
+      if (url.pathname === "/api/web2/state" && req.method() === "GET") {
+        stateGets += 1;
+      }
       if (url.pathname.startsWith("/api/web2/") && req.method() === "POST") {
         posts.push(url.pathname.slice("/api/web2/".length));
       }
@@ -432,6 +436,14 @@ test("failed registration-status read then Try again sends no redeem", async ({
     ).toBeVisible();
     expect(posts.filter((a) => a === "redeem")).toHaveLength(0);
     expect(f.redeemDeliveries()).toBe(0);
+
+    // A non-install stopped screen must stay completely quiet (zero background
+    // GET /api/web2/state polls or POST retries across more than two 1.5s intervals).
+    const stateGetsAtStop = stateGets;
+    const postCountAtStop = posts.length;
+    await page.waitForTimeout(3_500);
+    expect(stateGets).toBe(stateGetsAtStop);
+    expect(posts.length).toBe(postCountAtStop);
 
     // Clicking Try again after a failed registration-status read must re-read
     // status only and MUST NOT send redeem.
