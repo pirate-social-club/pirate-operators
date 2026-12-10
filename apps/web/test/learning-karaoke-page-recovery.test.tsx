@@ -492,3 +492,70 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
   expect(vi.mocked(service.attempt).mock.calls.length).toBeGreaterThan(reads);
   expect(host.textContent).toContain("Starting karaoke…");
 });
+
+// "Sing again" from the results screen. Ways it strands a singer: the request
+// for the next take fails (offline, refused) and the screen does nothing
+// visible because the notice renders only mid-take; the request is slow and
+// the button shows no pending state so the singer taps again or leaves; a
+// failure clears the results they were looking at; a retry after the failure
+// is refused or charges nothing new.
+const offline =
+  "This step's outcome could not be confirmed. Check the same step again.";
+const singAgain = (host: HTMLElement) =>
+  [...host.querySelectorAll("button")].find(
+    (node) => node.textContent?.trim() === "Sing again",
+  );
+// The same route as the first test above: an open take whose finish receipt
+// arrives late lands on the results screen without a ticket.
+async function mountResults() {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(opened)
+    .mockResolvedValue(recovered);
+  const mounted = mount(service);
+  await start(mounted.host);
+  await vi.waitFor(() =>
+    expect(mounted.host.textContent).toContain("Great work!"),
+  );
+  await vi.waitFor(() => expect(singAgain(mounted.host)).toBeDefined());
+  expect(service.ticket).not.toHaveBeenCalled();
+  return { service, ...mounted };
+}
+
+test("a Sing again that fails keeps the results and says why", async () => {
+  const { service, host, capture } = await mountResults();
+  vi.mocked(service.ticket).mockRejectedValueOnce(new Error(offline));
+  singAgain(host)!.click();
+  await vi.waitFor(() =>
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      offline,
+    ),
+  );
+  expect(host.textContent).toContain("Great work!");
+  expect(singAgain(host)?.disabled).toBe(false);
+  expect(capture.started).not.toHaveBeenCalled();
+
+  singAgain(host)!.click();
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  expect(service.ticket).toHaveBeenCalledTimes(2);
+  expect(host.textContent).not.toContain(offline);
+});
+
+test("Sing again shows that it is working while the next take is requested", async () => {
+  const { service, host } = await mountResults();
+  let issue!: (value: Awaited<ReturnType<OperatorKaraokePort["ticket"]>>) => void;
+  vi.mocked(service.ticket).mockReturnValueOnce(
+    new Promise((resolve) => {
+      issue = resolve;
+    }),
+  );
+  singAgain(host)!.click();
+  await vi.waitFor(() => expect(singAgain(host)?.disabled).toBe(true));
+  expect(host.textContent).toContain("Great work!");
+  issue({
+    ticketId: "new-ticket",
+    socketUrl: "wss://fixture.invalid/unused",
+    proof: "fixture-proof",
+  });
+  await vi.waitFor(() => expect(host.textContent).not.toContain("Great work!"));
+});

@@ -380,7 +380,12 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   });
   await denied.goto("http://127.0.0.1:4177/");
   await denied.getByRole("button", { name: "Record", exact: true }).click();
-  await expect(denied.getByRole("alert")).toContainText("refused");
+  // The card names the failure in the app's words; the browser's own
+  // exception text, which the stub above stands in for, is never shown.
+  await expect(denied.getByRole("alert")).toContainText(
+    "Microphone access is blocked",
+  );
+  await expect(denied.getByRole("alert")).not.toContainText("refused");
   await expect(
     denied.getByRole("button", { name: "Record", exact: true }),
   ).toBeEnabled();
