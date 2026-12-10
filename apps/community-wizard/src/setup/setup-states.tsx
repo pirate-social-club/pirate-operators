@@ -103,8 +103,6 @@ export interface StatusPageProps {
   href?: string;
   /** Stopped only: validated snake-case error code from the runner. */
   code?: string;
-  /** Stopped only: safe single-line runner explanation. */
-  detail?: string;
   onAction?: () => void;
   /** Live only: rows below, such as Telegram. */
   children?: JSX.Element;
@@ -113,7 +111,7 @@ export interface StatusPageProps {
 export function StatusPage(props: StatusPageProps) {
   const stopped = () =>
     props.kind === "stopped"
-      ? stoppedStatusPresentation({ detail: props.detail, code: props.code })
+      ? stoppedStatusPresentation({ code: props.code })
       : undefined;
   return (
     <SetupShell>
@@ -136,13 +134,6 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconWarningCircle class="size-14 text-destructive-text" />
               <StateText line={status().line} title={status().title} />
-              <Show when={stopped()?.detail}>
-                {(detail) => (
-                  <Type as="p" class="max-w-md text-center text-sm text-muted-foreground" variant="body">
-                    {detail()}
-                  </Type>
-                )}
-              </Show>
               <Show when={stopped()?.code}>
                 {(code) => (
                   <p class="text-center text-xs text-muted-foreground">

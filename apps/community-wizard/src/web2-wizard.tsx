@@ -61,7 +61,6 @@ type Failure =
       kind: "stopped";
       message: string;
       code?: string;
-      detail?: string;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
     }
@@ -1053,7 +1052,12 @@ export function Web2Wizard() {
         return true;
       };
       const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
-      const retryAction = then && "retry" in then ? then.retry : undefined;
+      // Only saved-install recovery may attach across a failed step; never
+      // attach a mutating retry (such as redeem) when a read-only status check fails.
+      const retryAction =
+        then && "retry" in then && then.retry === retrySavedInstall
+          ? retrySavedInstall
+          : undefined;
       const attempt = () =>
         void perform(run, false, settle, retryAction).then((ok) => {
           if (!ok) return;
@@ -1130,7 +1134,9 @@ export function Web2Wizard() {
     conflicted.clear();
     if (explicit?.kind === "stopped" && explicit.retry) {
       setFailure(null);
-      void perform(explicit.retry, false, undefined, explicit.retry);
+      const nextRetry =
+        explicit.retry === retrySavedInstall ? retrySavedInstall : undefined;
+      void perform(explicit.retry, false, undefined, nextRetry);
       return;
     }
     const currentView = view();
@@ -1189,7 +1195,7 @@ export function Web2Wizard() {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} />
+                  <StatusPage code={f().code} kind="stopped" onAction={tryAgain} />
                 </div>
               );
             })()}

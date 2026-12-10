@@ -10,23 +10,14 @@ export function safeErrorCode(value: unknown): string | undefined {
     : undefined;
 }
 
-export function safeStoppedDetail(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 320 || /[\r\n]/.test(trimmed))
-    return undefined;
-  return trimmed;
-}
-
 export interface StoppedFailureBase {
   kind: "stopped";
   message: string;
   code?: string;
-  detail?: string;
 }
 
 /** Converts a thrown step error into a stopped-screen failure while keeping
- * only validated snake-case error codes and safe runner-sourced messages. */
+ * only validated snake-case runner error codes. */
 export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
   const message =
     error instanceof Error && error.message.trim().length > 0
@@ -39,33 +30,27 @@ export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
   const code = fromRunner
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
-  const detail = fromRunner ? safeStoppedDetail(message) : undefined;
   return {
     kind: "stopped",
     message,
     ...(code ? { code } : {}),
-    ...(detail ? { detail } : {}),
   };
 }
 
 export interface StoppedStatusPresentation {
   title: string;
   line: string;
-  detail?: string;
   code?: string;
 }
 
-/** Projects stopped-screen props into safe display strings for StatusPage. */
+/** Projects stopped-screen props into terse display strings for StatusPage. */
 export function stoppedStatusPresentation(input: {
-  detail?: string;
   code?: string;
 }): StoppedStatusPresentation {
   const code = safeErrorCode(input.code);
-  const detail = safeStoppedDetail(input.detail);
   return {
     title: "Setup stopped",
     line: "Your progress is saved.",
-    ...(detail ? { detail } : {}),
     ...(code ? { code } : {}),
   };
 }
