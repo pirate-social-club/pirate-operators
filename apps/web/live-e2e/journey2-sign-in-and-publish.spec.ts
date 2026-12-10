@@ -365,7 +365,9 @@ function walletIframeHtml() {
         connect: () => Promise.resolve({ status: 'connected', address: '${WALLET_ADDRESS}' }),
         signMessage: async () => {
           const n = ++signCall;
-          await fetch('/__test/sign-gate/' + n);
+          const res = await fetch('/__test/sign-gate/' + n);
+          const mode = (await res.text()).trim();
+          if (mode === 'cancelled') return { status: 'cancelled' };
           return { status: 'success', signature: '0x' + 'a'.repeat(130) };
         },
       },
@@ -401,7 +403,7 @@ for (const viewport of [
     };
     const srv = await startJourney2Fixture(state);
     const penpalSrc = await readFile(PENPAL_PATH, "utf8");
-    const signGateResolvers = new Map<number, () => void>();
+    const signGateResolvers = new Map<number, (mode: string) => void>();
     const signGateSeen = new Map<number, Promise<void>>();
     const signGateSeenResolvers = new Map<number, () => void>();
     for (const n of [1, 2]) {
@@ -424,10 +426,10 @@ for (const viewport of [
       if (gateMatch) {
         const n = Number(gateMatch[1]);
         signGateSeenResolvers.get(n)?.();
-        await new Promise<void>((resolvePromise) => {
+        const mode = await new Promise<string>((resolvePromise) => {
           signGateResolvers.set(n, resolvePromise);
         });
-        return route.fulfill({ status: 200, body: "ok" });
+        return route.fulfill({ status: 200, body: mode });
       }
       return route.fulfill({
         contentType: "text/html",
@@ -449,55 +451,34 @@ for (const viewport of [
       const headingBefore = await page.locator("h1").first().boundingBox();
       expect(headingBefore).not.toBeNull();
 
-      // 2. Waiting state opens in kit Modal with zero layout shift and can be cancelled.
+      // 2. While MOSS is in charge, no waiting sheet opens, Sign in is busy with zero layout shift,
+      // and cancelling inside MOSS frees the button cleanly with zero verify POSTs.
       await signInButton.click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
       await signGateSeen.get(1);
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(signInButton).toBeDisabled();
+      await expect(signInButton).toHaveAttribute("aria-busy", "true");
       await expect(page.locator(".live-status")).toHaveCount(0);
       const headingDuringWait = await page.locator("h1").first().boundingBox();
       expect(headingDuringWait?.y).toBe(headingBefore!.y);
-      const waitText =
-        (await page.locator('[data-sign-in-state="waiting"]').textContent()) ??
-        "";
-      expect(waitText.toLowerCase()).not.toContain("moss");
-      expect(waitText.toLowerCase()).not.toContain("passkey");
 
-      if (viewport.name === "phone") {
-        await page.getByRole("button", { name: "Cancel", exact: true }).click();
-      } else {
-        await page.keyboard.press("Escape");
-      }
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toHaveCount(
-        0,
-      );
+      signGateResolvers.get(1)?.("cancelled");
+      await expect(signInButton).toBeEnabled({ timeout: 5000 });
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      expect(state.verifiedChallengeIds).toEqual([]);
 
-      // 3. Same-document retry (no reload!): settling must be cleared and a late
-      // completion of the cancelled first signer promise must emit zero stale verify POSTs.
+      // 3. Same-document retry (no reload!): settling must be cleared and approving inside MOSS
+      // enters locked working state and verifies only the active attempt's challenge.
       state.verifyGate = new Promise<void>((resolvePromise) => {
         releaseVerify = resolvePromise;
       });
-      await page
-        .getByRole("button", { name: "Sign in", exact: true })
-        .first()
-        .click();
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
+      await signInButton.click();
       await signGateSeen.get(2);
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(signInButton).toBeDisabled();
 
-      // Resolve cancelled attempt #1's pending signer late while attempt #2 is waiting.
-      signGateResolvers.get(1)?.();
-      await page.waitForTimeout(150);
-      expect(state.verifiedChallengeIds).toEqual([]);
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible();
-      await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
-        0,
-      );
-
-      // Now release attempt #2's signer -> enters locked working state with zero layout shift.
-      signGateResolvers.get(2)?.();
+      // Release attempt #2's signer -> enters locked working state with zero layout shift.
+      signGateResolvers.get(2)?.("ok");
       await expect(page.locator('[data-sign-in-state="working"]')).toBeVisible({
         timeout: 5000,
       });
@@ -662,7 +643,7 @@ for (const viewport of [
     };
     const srv = await startJourney2Fixture(state);
     const penpalSrc = await readFile(PENPAL_PATH, "utf8");
-    let releaseSecondSign!: () => void;
+    let releaseSecondSign!: (mode: string) => void;
     let markSecondSignSeen!: () => void;
     const secondSignSeen = new Promise<void>((r) => {
       markSecondSignSeen = r;
@@ -681,10 +662,10 @@ for (const viewport of [
       }
       if (pathname === "/__test/sign-gate/2") {
         markSecondSignSeen();
-        await new Promise<void>((r) => {
+        const mode = await new Promise<string>((r) => {
           releaseSecondSign = r;
         });
-        return route.fulfill({ status: 200, body: "ok" });
+        return route.fulfill({ status: 200, body: mode });
       }
       return route.fulfill({
         contentType: "text/html",
@@ -703,26 +684,16 @@ for (const viewport of [
         .first()
         .click();
 
-      // First prompt verifies immediately, clears public-results, then opens second prompt.
+      // First prompt verifies immediately, clears public-results, closes working sheet,
+      // then opens second MOSS prompt.
       await secondSignSeen;
       expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
       expect(state.publicResultsOnCalls).toBe(1);
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toBeVisible({
-        timeout: 5000,
-      });
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
-      if (viewport.name === "phone") {
-        await page.getByRole("button", { name: "Cancel", exact: true }).click();
-      } else {
-        await page.keyboard.press("Escape");
-      }
-
-      // Cancel must unwind cleanly without reopening "working", and late second-signer
-      // resolution must not emit a second verify POST.
-      await expect(page.locator('[data-sign-in-state="waiting"]')).toHaveCount(
-        0,
-      );
-      releaseSecondSign();
+      // Cancelling second prompt inside MOSS must unwind cleanly without reopening
+      // "working" or "failed" and without emitting a second verify POST.
+      releaseSecondSign("cancelled");
       await page.waitForTimeout(200);
       await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
         0,

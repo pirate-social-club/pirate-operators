@@ -16,6 +16,10 @@ import {
 } from "solid-js";
 import { Button, ErrorState, toast } from "../design-system.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import {
+  createSignInAttemptGuard,
+  SignInCancelledByUser,
+} from "./sign-in-attempt.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
@@ -192,20 +196,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     null,
   );
   const [signInError, setSignInError] = createSignal<string | null>(null);
-  let signInAttempt = 0;
-  let cancelSignInWait: (() => void) | null = null;
-  class SignInCancelledByUser extends Error {
-    constructor() {
-      super("Sign-in was cancelled.");
-      this.name = "SignInCancelledByUser";
-    }
-  }
+  const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
-    signInAttempt++;
-    const cancel = cancelSignInWait;
-    cancelSignInWait = null;
-    cancel?.();
+    signInGuard.cancel();
     setSignInSheet(null);
     setSignInError(null);
     if (settling()) {
@@ -213,34 +207,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       membership.sync();
     }
   }
-  function awaitWhileSignInActive<T>(
-    attempt: number,
-    task: Promise<T>,
-  ): Promise<T> {
-    if (attempt !== signInAttempt)
-      return Promise.reject(new SignInCancelledByUser());
-    return new Promise<T>((resolve, reject) => {
-      const onCancel = () => reject(new SignInCancelledByUser());
-      cancelSignInWait = onCancel;
-      task.then(
-        (value) => {
-          if (cancelSignInWait === onCancel) cancelSignInWait = null;
-          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
-          else resolve(value);
-        },
-        (err) => {
-          if (cancelSignInWait === onCancel) cancelSignInWait = null;
-          if (attempt !== signInAttempt) reject(new SignInCancelledByUser());
-          else reject(err);
-        },
-      );
-    });
-  }
   const actionOwner = createLearningActionOwner(setLearningActions);
   onCleanup(() => {
-    signInAttempt++;
-    cancelSignInWait?.();
-    cancelSignInWait = null;
+    signInGuard.cancel();
     actionOwner.clear();
   });
   let sessionRead = 0;
@@ -356,6 +325,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
+  const signInAvailable = () =>
+    Boolean(boot() && (!capabilitiesReady() || capabilities()?.signIn === true));
   const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
   const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
@@ -622,7 +593,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       else openSing(selected);
       return;
     }
-    if (!boot() || capabilities()?.signIn !== true || busy()) return;
+    if (!signInAvailable() || busy()) return;
     const next = activityUrl(
       new URL(location.href),
       requested.kind,
@@ -978,13 +949,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
   ) {
-    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
-    setSignInSheet("waiting");
-    const account = await awaitWhileSignInActive(attempt, mega.connect());
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    setSignInSheet(null);
+    const account = await signInGuard.awaitActive(attempt, mega.connect());
+    if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
-    const challenge = await awaitWhileSignInActive(
+    const challenge = await signInGuard.awaitActive(
       attempt,
       post<{
         id: string;
@@ -992,57 +964,60 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         kind?: "sign-in-v4";
       }>("/api/auth/challenge", { address: account.address }),
     );
-    const signed = await awaitWhileSignInActive(
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    setSignInSheet(null);
+    const signed = await signInGuard.awaitActive(
       attempt,
       mega.signMessage(challenge.message),
     );
+    if (signed.status === "cancelled") throw new SignInCancelledByUser();
     if (signed.status !== "success" || !signed.signature)
       throw new Error("Couldn’t sign in. Try again.");
-    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("working");
     await post("/api/auth/verify", {
       id: challenge.id,
       signature: signed.signature,
     });
-    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     await refreshSession();
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    if (!session()) throw new Error("Couldn’t sign in. Try again.");
   }
   async function signIn() {
-    if (!boot() || capabilities()?.signIn !== true) {
+    if (!signInAvailable()) {
       setSignInError(null);
       setSignInSheet("unavailable");
       return;
     }
-    const previousCancel = cancelSignInWait;
-    cancelSignInWait = null;
-    const attempt = ++signInAttempt;
-    previousCancel?.();
+    const attempt = signInGuard.start();
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
     setSignInError(null);
-    setSignInSheet("waiting");
+    setSignInSheet(null);
     setSettling(true);
     membership.sync();
     try {
       await settleSignIn(attempt);
     } catch (failure) {
-      if (failure instanceof SignInCancelledByUser || attempt !== signInAttempt)
+      if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt))
         return;
       setSignInError("Couldn’t sign in. Try again.");
       setSignInSheet("failed");
     } finally {
-      if (attempt === signInAttempt) {
+      if (signInGuard.isActive(attempt)) {
         setSettling(false);
         membership.sync();
       }
     }
   }
   async function settleSignIn(attempt: number) {
-    const mega = await awaitWhileSignInActive(attempt, moss());
+    setSignInSheet(null);
+    const mega = await signInGuard.awaitActive(attempt, moss());
     await signInOnce(mega, attempt);
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
@@ -1051,7 +1026,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
     if (current?.publicResults === "off") {
-      const cleared = await awaitWhileSignInActive(
+      const cleared = await signInGuard.awaitActive(
         attempt,
         post("/api/learning/public-results/on", {}, current.csrf).then(
           () => true,
@@ -1061,27 +1036,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // Declining this second prompt leaves the first sign-in in place,
       // whereas explicit cancellation unwinds without reopening "working".
       if (cleared) {
+        setSignInSheet(null);
         try {
           await signInOnce(mega, attempt);
         } catch (error) {
           if (
             error instanceof SignInCancelledByUser ||
-            attempt !== signInAttempt
+            !signInGuard.isActive(attempt)
           ) {
             throw new SignInCancelledByUser();
           }
         }
       }
     }
-    if (attempt !== signInAttempt) throw new SignInCancelledByUser();
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("working");
     await refresh();
-    if (attempt !== signInAttempt) return;
+    if (!signInGuard.isActive(attempt)) return;
+    if (!session()) {
+      throw new Error("Couldn’t sign in. Try again.");
+    }
     setSignInSheet(null);
     setSignInError(null);
-    if (session()) {
-      toast.success("Signed in. Choose a song to study or sing.");
-    }
+    toast.success("Signed in. Choose a song to study or sing.");
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
@@ -1627,7 +1604,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       signedIn={!!session()}
       ready={!!boot()}
       busy={busy() || settling()}
-      canSignIn={Boolean(boot() && capabilities()?.signIn === true) && !liveWatchPostId()}
+      canSignIn={signInAvailable() && !liveWatchPostId()}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
@@ -1871,7 +1848,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           }
           signIn={profileSignIn}
           logout={profileLogout}
-          canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+          canSignIn={signInAvailable()}
           canSignOut={!!session() && !settling()}
           walletAvailable={Boolean(boot() && capabilities()?.rewards === true)}
           canGetHandle={canGetHandle(handleState())}
@@ -1913,7 +1890,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               karaoke={Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false)}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
-              canSignIn={Boolean(boot() && capabilities()?.signIn === true)}
+              canSignIn={signInAvailable()}
               rewards={Boolean(boot() && capabilities()?.rewards === true)}
               offers={rewardOffers()}
               integrations={{

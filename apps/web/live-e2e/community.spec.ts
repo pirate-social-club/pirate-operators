@@ -1260,24 +1260,23 @@ for (const policy of ["same-origin", "strict-origin"]) {
       });
     });
     await page.goto(origin + "/draft?draft=fixture-private-context");
-    await page
+    const signInButton = page
       .getByRole("navigation", { name: "Main navigation", exact: true })
       .locator("..")
-      .getByRole("button", { name: "Sign in", exact: true })
-      .click();
+      .getByRole("button", { name: "Sign in", exact: true });
+    await signInButton.click();
     const body = page.frameLocator("iframe").locator("body");
     await expect(body).toHaveAttribute(
       "data-referrer",
       policy === "same-origin" ? "" : origin + "/",
     );
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
     if (policy === "strict-origin") {
-      await expect(
-        page.locator('[data-sign-in-state="failed"]'),
-      ).toContainText("Couldn’t sign in. Try again.");
+      await expect(signInButton).toBeEnabled({ timeout: 5000 });
+      await expect(signInButton).not.toHaveAttribute("aria-busy", "true");
     } else {
-      await expect(
-        page.locator('[data-sign-in-state="waiting"]'),
-      ).toContainText("Finish in the new window, then come back here.");
+      await expect(signInButton).toBeDisabled();
+      await expect(signInButton).toHaveAttribute("aria-busy", "true");
     }
     await expect(page.locator(".live-status")).toHaveCount(0);
     await expect(

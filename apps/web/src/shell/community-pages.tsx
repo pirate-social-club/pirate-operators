@@ -230,6 +230,8 @@ export function CommunityPages(props: CommunityPagesProps) {
                     class="h-10 rounded-full bg-background/75 px-4 text-sm font-semibold text-foreground backdrop-blur-sm hover:bg-background/90 md:hidden"
                     size="sm"
                     variant="ghost"
+                    disabled={props.busy || props.settling}
+                    aria-busy={props.busy || props.settling ? "true" : undefined}
                     onClick={props.onSignIn}
                   >
                     Sign in
@@ -466,7 +468,12 @@ function AccountSettings(props: CommunityPagesProps & { profile?: boolean }) {
               <>
                 <Type>Sign in to manage your profile.</Type>
                 <Show when={props.canSignIn}>
-                  <Button class="self-start" onClick={props.onSignIn}>
+                  <Button
+                    class="self-start"
+                    disabled={props.busy || props.settling}
+                    aria-busy={props.busy || props.settling ? "true" : undefined}
+                    onClick={props.onSignIn}
+                  >
                     Sign in
                   </Button>
                 </Show>
