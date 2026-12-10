@@ -197,16 +197,24 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state(), true);
   });
-  // A reloaded or stopped tab can attach while a long host operation is still
-  // running or completes externally: poll read-only state without issuing a
-  // second action, and reconcile directly to the live page once complete.
+  // A reloaded tab can attach while a long host operation is still running,
+  // and a saved-install stop can complete externally: poll read-only state
+  // without issuing a second action, and reconcile directly to the live page
+  // once complete. Non-install stopped screens stay quiet.
   createEffect(
-    () =>
-      shouldPollWeb2State({
-        viewBusy: Boolean(view()?.busy),
+    () => {
+      const f = failure();
+      const v = view();
+      const savedInstallStopped =
+        f?.kind === "stopped" &&
+        (f.retry === retrySavedInstall || Boolean(v && isRecoverableSavedInstallView(v)));
+      return shouldPollWeb2State({
+        viewBusy: Boolean(v?.busy),
         localBusy: busy(),
-        failureKind: failure()?.kind,
-      }),
+        failureKind: f?.kind,
+        savedInstallStopped,
+      });
+    },
     (poll) => {
       if (!poll) return;
       let cancelled = false;

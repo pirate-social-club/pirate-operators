@@ -55,16 +55,18 @@ export function stoppedStatusPresentation(input: {
   };
 }
 
-/** Read-only state polling runs while the server is busy or while setup is
- * stopped, so external completion reconciles directly to the live page without
- * polling across ended sessions, lost connections, or active requests. */
+/** Read-only state polling runs while the server is busy (when not failed), or
+ * while setup is stopped on a saved-install recovery (so external completion
+ * reconciles directly to the live page). Every other stopped screen stays
+ * quiet with zero background requests. */
 export function shouldPollWeb2State(input: {
   viewBusy: boolean;
   localBusy: boolean;
   failureKind?: "stopped" | "connection-lost" | "session-ended" | "approval";
+  savedInstallStopped?: boolean;
 }): boolean {
   if (input.localBusy) return false;
-  if (input.failureKind === "stopped") return true;
+  if (input.failureKind === "stopped") return Boolean(input.savedInstallStopped);
   return Boolean(input.viewBusy && !input.failureKind);
 }
 
