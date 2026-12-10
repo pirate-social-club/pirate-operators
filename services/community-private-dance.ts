@@ -315,8 +315,8 @@ export class CommunityPrivateDance {
     }
   }
 
-  async danceCapability(): Promise<CommunityDanceCapability | null> {
-    await this.current?.();
+  async danceCapability(verifyCurrent = true): Promise<CommunityDanceCapability | null> {
+    if (verifyCurrent) await this.current?.();
     if (this.privateV2) {
       if (!(await this.privateV2.hostReady())) return null;
       return {
