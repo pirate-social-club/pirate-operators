@@ -25,32 +25,39 @@ export default defineConfig({
   ],
   timeout: 180000,
   retries: 0,
-  // Each spec file has its own independent live-host.ts, anvil chain port and
-  // attempt ledger; tests inside each spec file remain serial (fullyParallel: false).
-  workers: 4,
+  // Run the V2 suite serially on 4180/19146 alongside the V4 suite on 4181/19147
+  // so only 2 live-host.ts/anvil/Miniflare/Chromium stacks run concurrently and
+  // V2 specs never race on shared simulator stream order or attempt counts.
+  workers: 2,
   reporter: [["list"]],
   outputDir: "../../.local/learning-browser-results",
   projects: [
     {
       name: "learning",
       testMatch: "learning.spec.ts",
+      fullyParallel: false,
+      use: { ...browser, baseURL: "http://localhost:4180" },
+    },
+    {
+      name: "outro",
+      testMatch: "outro.spec.ts",
+      fullyParallel: false,
+      dependencies: ["learning"],
+      use: { ...browser, baseURL: "http://localhost:4180" },
+    },
+    {
+      name: "resume",
+      testMatch: "resume.spec.ts",
+      fullyParallel: false,
+      dependencies: ["outro"],
       use: { ...browser, baseURL: "http://localhost:4180" },
     },
     {
       // A V4 community: signing in is the publication permission.
       name: "learning-v4",
       testMatch: "learning-v4.spec.ts",
+      fullyParallel: false,
       use: { ...browser, baseURL: "http://localhost:4181" },
-    },
-    {
-      name: "outro",
-      testMatch: "outro.spec.ts",
-      use: { ...browser, baseURL: "http://localhost:4182" },
-    },
-    {
-      name: "resume",
-      testMatch: "resume.spec.ts",
-      use: { ...browser, baseURL: "http://localhost:4183" },
     },
   ],
   webServer: [
@@ -64,20 +71,6 @@ export default defineConfig({
       command:
         "KARAOKE_RESULTS_V4=1 LIVE_HOST_PORT=4181 LIVE_CHAIN_PORT=19147 node karaoke-e2e/live-host.ts",
       url: "http://localhost:4181/__fixture/manifest",
-      reuseExistingServer: false,
-      timeout: 90000,
-    },
-    {
-      command:
-        "KARAOKE_RESULTS_V2=1 LIVE_HOST_PORT=4182 LIVE_CHAIN_PORT=19148 node karaoke-e2e/live-host.ts",
-      url: "http://localhost:4182/__fixture/manifest",
-      reuseExistingServer: false,
-      timeout: 90000,
-    },
-    {
-      command:
-        "KARAOKE_RESULTS_V2=1 LIVE_HOST_PORT=4183 LIVE_CHAIN_PORT=19149 node karaoke-e2e/live-host.ts",
-      url: "http://localhost:4183/__fixture/manifest",
       reuseExistingServer: false,
       timeout: 90000,
     },

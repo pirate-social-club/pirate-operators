@@ -9,7 +9,8 @@ export default defineConfig({
   projects: [
     {
       name: "setup",
-      testMatch: "setup.browser.ts",
+      testMatch: "*.browser.ts",
+      testIgnore: "web2*.browser.ts",
       fullyParallel: false,
       use: { baseURL: "http://127.0.0.1:8791" },
     },

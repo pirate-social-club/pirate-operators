@@ -140,7 +140,7 @@ jobs:
           path: |
             out
             cache
-          key: forge-build-v1-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**') }}
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
       - name: Bootstrap dependencies and Solidity compiler
         run: |
           npm ci --ignore-scripts

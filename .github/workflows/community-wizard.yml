@@ -41,7 +41,7 @@ jobs:
           path: |
             out
             cache
-          key: forge-build-v1-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**') }}
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
       - name: Build actual contracts for the Web2 browser journey
         working-directory: .
         run: forge build
