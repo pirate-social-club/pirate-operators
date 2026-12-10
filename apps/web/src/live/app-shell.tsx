@@ -173,7 +173,12 @@ export function CommunityAppShell(props: {
       }}
       signInAction={
         !props.signedIn && props.ready && props.canSignIn
-          ? { onClick: props.onSignIn, prepare: () => {}, preload: () => {} }
+          ? {
+              onClick: props.onSignIn,
+              prepare: () => {},
+              preload: () => {},
+              busy: props.busy,
+            }
           : undefined
       }
       accountControl={

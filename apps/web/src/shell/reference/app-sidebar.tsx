@@ -61,6 +61,7 @@ export interface AppSidebarProps {
     readonly onClick: () => void;
     readonly prepare: () => void;
     readonly preload: () => void;
+    readonly busy?: boolean;
   };
   onHomeClick?: () => void;
   onNavigate?: (id: string) => void;
@@ -213,6 +214,8 @@ export function AppSidebar(props: AppSidebarProps) {
             fallback={
               <Button
                 class="w-full"
+                disabled={props.signInAction?.busy}
+                aria-busy={props.signInAction?.busy ? "true" : undefined}
                 onClick={() => props.signInAction?.onClick()}
                 onFocus={() => props.signInAction?.prepare()}
                 onPointerDown={() => props.signInAction?.prepare()}

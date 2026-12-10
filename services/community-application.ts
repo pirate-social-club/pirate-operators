@@ -1057,19 +1057,43 @@ async function communityFetchBusiness(
         ? false
         : ports.creatorHealth();
     };
-    const ready = async () => {
-      const config = await configuration(true);
+    const checkReleaseReady = async (knownConfig?: CommunityConfig) => {
+      const fresh = knownConfig === undefined;
+      const config = fresh ? await configuration(true) : knownConfig;
+      const currentConfig = fresh
+        ? freshAuthority(ports, deployment)
+        : () => Promise.resolve(config);
       const runtime =
         ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
-      if(ownerOnly(config.policies.admission)) {
-        insist(runtime.release.ownerGrant,"owner_grant_unavailable",503);
-        await requireAuthorizedOwner(runtime.ownerAuthorization,config,runtime.release.ownerGrant.ownerWallet,undefined,runtime.ownerVerification);
+        firstSongRuntime(env, config, currentConfig, deployment);
+      const checks: Promise<unknown>[] = [];
+      if (ownerOnly(config.policies.admission)) {
+        insist(runtime.release.ownerGrant, "owner_grant_unavailable", 503);
+        const ownerCheck = requireAuthorizedOwner(
+          runtime.ownerAuthorization,
+          config,
+          runtime.release.ownerGrant.ownerWallet,
+          undefined,
+          runtime.ownerVerification,
+        );
+        if (fresh) await ownerCheck;
+        else checks.push(ownerCheck);
       }
-      await runtime.checkServices();
-      if (web2) insist(canonical(await configuration(true)) === canonical(config), "community_authority_changed", 409);
+      if (fresh) {
+        await runtime.checkServices();
+        if (web2)
+          insist(
+            canonical(await configuration(true)) === canonical(config),
+            "community_authority_changed",
+            409,
+          );
+      } else {
+        checks.push(runtime.checkServices());
+        await Promise.all(checks);
+      }
       return { config, ports: runtime };
     };
+    const ready = () => checkReleaseReady();
     // Display only: whether this account sees release controls. The release
     // API checks the same authority again before every reservation and seal.
     const sessionPublisher = async (accountId: string, wallet: string) => {
@@ -1898,36 +1922,25 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/capabilities") {
       let releaseReady = false;
-      try {
-        await ready();
-        releaseReady = true;
-      } catch {
-        /* Fail closed while a required peer is unavailable. */
-      }
-      let privateStudy=false;
-      if(web2 && privatePractice?.activities.study) {
-        try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
-        catch { /* A selected but unavailable runtime never falls back to V4. */ }
-      }
-      let privateKaraoke=false;
-      if(web2 && privatePractice?.activities.karaoke) {
-        try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
-        catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
-      }
-      let privateRewards=false;
-      if(web2 && privatePractice?.activities.rewards) {
-        try { requirePrivateRewards(env,privatePractice); privateRewards=true; }
-        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
-      }
+      const checkRelease = async () => {
+        try {
+          await checkReleaseReady(config);
+          releaseReady = true;
+        } catch {
+          /* Fail closed while a required peer is unavailable. */
+        }
+      };
       let publicVideo = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
-      if (
-        ports.privateDance &&
-        (!web2 ||
-          hasProvidedDance ||
-          env.DANCE_PRODUCTION_INPUTS !== undefined ||
-          (!!privatePractice?.activities.dance && hasWeb2PrivateDanceV2Bindings(env)))
-      ) {
+      const checkDance = async () => {
+        if (
+          !ports.privateDance ||
+          (web2 &&
+            !hasProvidedDance &&
+            env.DANCE_PRODUCTION_INPUTS === undefined &&
+            (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
+        )
+          return;
         try {
           const runtime = await ports.privateDance(config);
           if (
@@ -1948,11 +1961,31 @@ async function communityFetchBusiness(
           // song's remix terms; other runtimes advertise public video only when
           // their explicit posting port is composed.
           publicVideo = runtime.hasPublicPosting;
-          const candidate = await runtime.danceCapability();
+          const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
         } catch {
           /* Fail closed when Dance or public-video runtime inputs do not verify. */
         }
+      };
+      const [, , creatorConnection] = await Promise.all([
+        checkRelease(),
+        checkDance(),
+        creatorAvailable(config),
+      ]);
+      let privateStudy=false;
+      if(web2 && privatePractice?.activities.study) {
+        try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
+        catch { /* A selected but unavailable runtime never falls back to V4. */ }
+      }
+      let privateKaraoke=false;
+      if(web2 && privatePractice?.activities.karaoke) {
+        try { requirePrivateKaraoke(env,config,privatePractice); privateKaraoke=true; }
+        catch { /* Fail closed when private Karaoke runtime inputs do not verify. */ }
+      }
+      let privateRewards=false;
+      if(web2 && privatePractice?.activities.rewards) {
+        try { requirePrivateRewards(env,privatePractice); privateRewards=true; }
+        catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       }
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),
@@ -1987,7 +2020,7 @@ async function communityFetchBusiness(
                 },
               }
             : {}),
-        creatorConnection: await creatorAvailable(config),
+        creatorConnection,
         upload: releaseReady,
         publication: releaseReady,
         policyVersion: config.policies.admission.version,
