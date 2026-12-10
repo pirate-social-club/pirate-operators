@@ -91,7 +91,7 @@ test('fresh primary joined reservation fence rejects a permitted stale-session v
   }finally{await f.dispose();}
 });
 test('provisional and final references prevent deletion until the last verified withdrawal',async()=>{
-  const f=await reservationFixture();try {
+  const f=await reservationFixture({secondCommunity:true});try {
     const a=await submit(f);assert.equal((await drive(f,a.jobId)).phase,'published');
     const b=await submit(f,1);await readyReservation(f,b);
     const store=new RecognitionStore(f.db,f.profile.namespace),refs=await rows(f.db,'shared_recognition_publications'),p=JSON.parse(String(refs[0]!.publication_json));

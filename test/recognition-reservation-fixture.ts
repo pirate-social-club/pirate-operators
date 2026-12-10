@@ -7,6 +7,7 @@ import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { hashJson, hashText } from "../packages/community/common.ts";
 import { communityId, address } from "../packages/community/manifest-core.ts";
 import { catalogCommunityFixture } from "./fixtures/recognition-community.ts";
+import { runRetainedBatch } from "./community-runtime.ts";
 import { sharedRecognitionRuntime, type RecognitionWake } from "../services/shared-recognition-runtime.ts";
 import { communityFetch, communityQueue, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -20,17 +21,42 @@ import type { RecognitionFailureEvent, RecognitionReservationTimingSink, Recogni
 
 export const recognitionOwner=privateKeyToAccount(`0x${"51".repeat(32)}`),otherOwner=privateKeyToAccount(`0x${"52".repeat(32)}`),
   reservationSigner=privateKeyToAccount(`0x${"73".repeat(32)}`);
+let recognitionSchemaStatements: Promise<string[]> | undefined;
+function loadRecognitionSchema(): Promise<string[]> {
+  recognitionSchemaStatements ??= readFile(
+    new URL("../packages/recognition/schema.sql", import.meta.url),
+    "utf8",
+  ).then((sql) =>
+    sql
+      .replace(/^--.*$/gm, "")
+      .split(/;\s*(?=CREATE\s|$)/)
+      .map((v) => v.trim())
+      .filter(Boolean),
+  );
+  return recognitionSchemaStatements;
+}
+
 /** providerTimer and wrapProvider are explicit simulations of the deadline clock and provider network. */
-export async function reservationFixture(options:{secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
+export async function reservationFixture(options:{secondCommunity?:boolean;secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
   providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;timingDiagnostics?:RecognitionTimingSink;
   reservationTimingDiagnostics?:RecognitionReservationTimingSink;reservationRequestBudgetMs?:number;
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
-  /** The recognition service's clock in milliseconds; the communities keep real time. */
-  serviceNow?:()=>number}={}) {
-  const mf=new Miniflare({modules:true,script:"export default {fetch(){throw Error('unused')}}",compatibilityDate:"2026-08-06",d1Databases:['DB']});
-  const db=await mf.getD1Database('DB');
-  const sql=await readFile(new URL('../packages/recognition/schema.sql',import.meta.url),'utf8');
-  await db.batch(sql.replace(/^--.*$/gm,'').split(/;\s*(?=CREATE\s|$)/).map(v=>v.trim()).filter(Boolean).map(v=>db.prepare(v)));
+  /** The recognition service's clock in milliseconds; the communities keep real time unless clientNow is set. */
+  serviceNow?:()=>number;
+  clientNow?:()=>number}={}) {
+  const hasSecond = options.secondCommunity ?? Boolean(options.secondCreator);
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default {fetch(){throw Error('unused')}}",
+    compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"],
+  });
+  const schemaStatements = await loadRecognitionSchema();
+  const db = await mf.getD1Database("DB");
+  await runRetainedBatch(
+    db,
+    schemaStatements.map((v) => db.prepare(v)),
+  );
   const namespace=hashText('fresh-two-community-catalog'),credentials={host:'identify-eu-west-1.acrcloud.com',accessKey:'fixture-key',accessSecret:'fixture-secret'},
     binding:ManagedCatalogBinding={schema:'pirate.managed-recognition-binding/1',namespace,catalogOrigin:'https://api-v2.acrcloud.com',bucketId:'123',projectId:'reviewed-fixture-project',
       identifyHost:credentials.host,accessKeySha256:hashJson({accessKey:credentials.accessKey}),associationEvidenceSha256:hashText('explicit simulated same-project association')},
@@ -55,13 +81,31 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     }
     return response;
   };
-  const a=await catalogCommunityFixture(profile,transport,{}, {ownerWallet:recognitionOwner.address}),
-    registry=address(`0x${'8'.repeat(40)}`),b=await catalogCommunityFixture(profile,transport,{}, {ownerWallet:(options.secondCreator??recognitionOwner).address,
-      publisherAccount:privateKeyToAccount(`0x${"62".repeat(32)}`),
-      community:{communityId:communityId(6343,registry),registry,directory:a.configuration.directory,origin:'https://second-community.example'}});
-  communities.set(a.configuration.communityId,a.canonicalPorts);communities.set(b.configuration.communityId,b.canonicalPorts);
+  const a = await catalogCommunityFixture(profile, transport, {}, {
+    ownerWallet: recognitionOwner.address,
+    now: options.clientNow,
+  });
+  const communityFixtures = [a];
+  if (hasSecond) {
+    const registry = address(`0x${"8".repeat(40)}`);
+    const b = await catalogCommunityFixture(profile, transport, {}, {
+      ownerWallet: (options.secondCreator ?? recognitionOwner).address,
+      publisherAccount: privateKeyToAccount(`0x${"62".repeat(32)}`),
+      community: {
+        communityId: communityId(6343, registry),
+        registry,
+        directory: a.configuration.directory,
+        origin: "https://second-community.example",
+      },
+      now: options.clientNow,
+    });
+    communityFixtures.push(b);
+  }
+  for (const fixture of communityFixtures) {
+    communities.set(fixture.configuration.communityId, fixture.canonicalPorts);
+  }
   // The service's own registration grant for each community; tests may narrow an entry.
-  const grants=new Map([a,b].map(f=>[f.configuration.communityId,{validFrom:f.grant.validFrom,expiresAt:f.grant.expiresAt}]));
+  const grants = new Map(communityFixtures.map((f) => [f.configuration.communityId, { validFrom: f.grant.validFrom, expiresAt: f.grant.expiresAt }]));
   const provider={async request(request:Request) {
     const url=new URL(request.url);
     if(url.hostname.startsWith('identify-')) {
@@ -125,7 +169,7 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     }});
   };
   runtime=build();
-  const apps=[a,b].map((f,index)=>{
+  const apps = communityFixtures.map((f, index) => {
     const deployment={...firstSong,origin:f.configuration.app.origin,managedOrigin:f.ports.managed.origin,
       directoryProfile:{...firstSong.directoryProfile,communityId:f.configuration.communityId,registry:f.configuration.registry,directory:f.configuration.directory},
       posts:{...f.posts.profile,deploymentBlock:f.posts.profile.deploymentBlock.toString()}},queue:string[]=[],
@@ -152,6 +196,6 @@ export async function reservationFixture(options:{secondCreator?:typeof recognit
     /** One queue run of a recording through the actual queue entrypoint; a failure is logged, not thrown. */
     runRecording:(recordingId:string)=>runtime.queue({messages:[{body:{kind:'recording',recordingId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},
-    dispose:async()=>{await a.dispose();await b.dispose();await mf.dispose();}};
+    dispose:async()=>{for(const f of communityFixtures)await f.dispose();await mf.dispose();}};
 }
 export type ReservationFixture=Awaited<ReturnType<typeof reservationFixture>>;

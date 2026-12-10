@@ -1,6 +1,7 @@
 // Explicit local provider simulation from the owned managed-service tests.
 import { readFile } from "node:fs/promises";
 import { Miniflare } from "miniflare";
+import { runRetainedBatch } from "../community-runtime.ts";
 import { sha256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hashText, publicId } from "../../packages/community/common.ts";
@@ -59,6 +60,23 @@ export const configuration = validateConfig({
   },
   publisherRevocations: [],
 });
+let managedMigrationStatements: Promise<string[]> | undefined;
+function loadManagedMigration(): Promise<string[]> {
+  managedMigrationStatements ??= readFile(
+    new URL(
+      "../../apps/managed-moderation/migrations/0001_managed.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  ).then((sql) =>
+    sql
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  return managedMigrationStatements;
+}
+
 export async function releaseAdmissionFixture(
   acrCode = 1001,
   responseLost = false,
@@ -95,19 +113,10 @@ export async function releaseAdmissionFixture(
         return bucket.put(key, value, options);
       },
     };
-    const sql = await readFile(
-      new URL(
-        "../../apps/managed-moderation/migrations/0001_managed.sql",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    await db.batch(
-      sql
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => db.prepare(s)),
+    const statements = await loadManagedMigration();
+    await runRetainedBatch(
+      db,
+      statements.map((s) => db.prepare(s)),
     );
     const title = "Original test song",
       lyrics = "We sail away\nWe sail away";

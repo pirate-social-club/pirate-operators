@@ -12,7 +12,7 @@ import { reservationFixture, otherOwner } from "./recognition-reservation-fixtur
 import { submit,drive,rows } from "./recognition-reservation-helpers.ts";
 
 test('two actual community applications publish restrictive songs into one shared catalog with one upload',async()=>{
-  const f=await reservationFixture();try {
+  const f=await reservationFixture({secondCommunity:true});try {
     const a=await submit(f),published=await drive(f,a.jobId);
     assert.equal(published.phase,'published');
     const b=await submit(f,1),second=await drive(f,b.jobId,1);
@@ -38,7 +38,7 @@ test('two actual community applications publish restrictive songs into one share
   }finally{await f.dispose();}
 });
 test('verified alternate encoding reuses the same creator canonical recording without another upload',async()=>{
-  const f=await reservationFixture();try {
+  const f=await reservationFixture({secondCommunity:true});try {
     const a=await submit(f);assert.equal((await drive(f,a.jobId)).phase,'published');
     const b=await submit(f,1,'alternate');assert.notEqual(a.intent.audioSha256,b.intent.audioSha256);
     assert.equal((await drive(f,b.jobId,1)).phase,'published');assert.equal(f.counts.uploads,1);
@@ -70,7 +70,7 @@ test('catalog outage and indexing lag keep real jobs pending and cannot expose p
   }finally{await f.dispose();}
 });
 test('concurrent originals consume one namespace fence and cannot mistake an incomplete catalog for no match',async()=>{
-  const f=await reservationFixture();try {
+  const f=await reservationFixture({secondCommunity:true});try {
     const [a,b]=await Promise.all([submit(f),submit(f,1)]);
     await Promise.all([a.app.deliver(a.jobId),b.app.deliver(b.jobId)]);
     await f.deliverShared();await f.deliverShared();
