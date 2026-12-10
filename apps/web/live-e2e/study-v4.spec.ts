@@ -134,6 +134,25 @@ test("an account withdrawn earlier is restored by signing in", async ({
   expect(state.counts.starts).toBe(1);
 });
 
+test("declining the second prompt keeps the sign-in and still opens the chosen Study link", async ({
+  page,
+}) => {
+  const state = await serveV4(page, {
+    withdrawn: true,
+    declineSecondSignIn: true,
+  });
+  await page.goto(state.url);
+  // Choosing Study while signed out starts sign-in and holds the link.
+  await startStudy(page);
+  // Without the declined permission Study opens and says how to continue.
+  await expect(
+    studyOverlay(page).getByText("Sign out, then sign in again to continue."),
+  ).toBeVisible();
+  await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has("study")).toBe(true);
+  expect(state.signatures).toEqual(["SignIn", "SignIn"]);
+});
+
 test("an account already on signs in once", async ({ page }) => {
   const state = await serveV4(page);
   await page.goto(state.url);

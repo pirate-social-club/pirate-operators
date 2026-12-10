@@ -70,7 +70,7 @@ export const documents: Record<string, string> = {
 
 export async function serveV4(
   page: Page,
-  initial: { withdrawn?: boolean } = {},
+  initial: { withdrawn?: boolean; declineSecondSignIn?: boolean } = {},
 ) {
   let signedIn = false,
     // An account withdrawn before results became always public.
@@ -108,7 +108,8 @@ export async function serveV4(
         body: JSON.stringify({kind, primaryType, message})});
       export const mega = { async initialise(){},
         async connect(){return {address:"${learner}"}},
-        async signMessage(message){await record("message", undefined, message);return {status:"success",signature:"0x5157"}},
+        async signMessage(message){const {declined} = await (await record("message", undefined, message)).json();
+          return declined ? {status:"cancelled"} : {status:"success",signature:"0x5157"}},
         async signData({data}){await record("typed", data.primaryType);return {status:"success",signature:"0x7d"}} };`,
       });
     if (path === "/__fixture/sign") {
@@ -122,7 +123,10 @@ export async function serveV4(
             ? "SignIn"
             : input.kind,
       );
-      return json({ ok: true });
+      return json({
+        ok: true,
+        declined: Boolean(initial.declineSecondSignIn) && signatures.length === 2,
+      });
     }
     if (documents[path])
       return route.fulfill({

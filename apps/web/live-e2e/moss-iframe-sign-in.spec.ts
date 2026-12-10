@@ -1,0 +1,687 @@
+import http from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test, expect, type Page } from "@playwright/test";
+
+const DIST_LIVE = resolve(
+  fileURLToPath(new URL("../dist/live", import.meta.url)),
+);
+const PENPAL_PATH = resolve(
+  fileURLToPath(
+    new URL("../node_modules/penpal/dist/penpal.mjs", import.meta.url),
+  ),
+);
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+};
+
+const COMMUNITY_ID = "0x" + "1".repeat(64);
+const AUTHOR_ID = "0x" + "2".repeat(64);
+const WALLET_ADDRESS = "0x" + "3".repeat(40);
+
+function json(res: http.ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+interface FixtureState {
+  signedIn: boolean;
+  publicResults?: "on" | "off" | "unavailable";
+  sessionReturns401EvenWhenSignedIn?: boolean;
+  capabilitiesGate?: Promise<void> | null;
+  sessionGate?: Promise<void> | null;
+  challengeIds: string[];
+  verifiedChallengeIds: string[];
+  publicResultsOnCalls: number;
+}
+
+async function startLiveFixture(state: FixtureState) {
+  let origin = "";
+  let challengeCounter = 0;
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const p = url.pathname;
+    const m = req.method ?? "GET";
+
+    if (p === "/.well-known/pirate-client.json") {
+      return json(res, 200, {
+        schema: "pirate.community-client-config/1",
+        communityId: COMMUNITY_ID,
+        name: "Harbor Lights",
+        canonicalOrigin: origin,
+        defaultLanguage: "en",
+        postsContract: "0x" + "9".repeat(40),
+        chainId: 6343,
+      });
+    }
+    if (p === "/api/public/community") {
+      return json(res, 200, {
+        communityId: COMMUNITY_ID,
+        name: "Harbor Lights",
+        description: "Late-night recordings from the harbor.",
+      });
+    }
+    if (p === "/api/feed") {
+      return json(res, 200, {
+        schema: "pirate.community-feed/1",
+        communityId: COMMUNITY_ID,
+        posts: [],
+        livePosts: [],
+      });
+    }
+    if (p === "/api/capabilities") {
+      if (state.capabilitiesGate) await state.capabilitiesGate;
+      return json(res, 200, {
+        schema: "pirate.community-capabilities/1",
+        signIn: true,
+        creatorConnection: false,
+        upload: true,
+        publication: true,
+        membership: false,
+        study: false,
+        rewards: false,
+        policyVersion: "pirate-owner-catalog/2026-11-13/1",
+      });
+    }
+    if (p === "/api/session") {
+      if (state.sessionGate) await state.sessionGate;
+      if (!state.signedIn || state.sessionReturns401EvenWhenSignedIn)
+        return json(res, 401, { error: "session_required" });
+      return json(res, 200, {
+        authenticated: true,
+        authorId: AUTHOR_ID,
+        mossAddress: WALLET_ADDRESS,
+        csrf: "fixture-csrf",
+        publisher: true,
+        creator: null,
+        pendingConnection: null,
+        publicResults: state.publicResults ?? "unavailable",
+      });
+    }
+    if (p === "/api/auth/challenge" && m === "POST") {
+      await readBody(req);
+      challengeCounter++;
+      const id = `challenge-${challengeCounter}`;
+      state.challengeIds.push(id);
+      return json(res, 200, {
+        id,
+        message: `Sign in to Harbor Lights (#${challengeCounter})`,
+      });
+    }
+    if (p === "/api/auth/verify" && m === "POST") {
+      const body = JSON.parse((await readBody(req)).toString("utf8")) as {
+        id?: string;
+      };
+      state.verifiedChallengeIds.push(body.id ?? "unknown");
+      state.signedIn = true;
+      return json(res, 200, { authenticated: true, csrf: "fixture-csrf" });
+    }
+    if (p === "/api/learning/public-results/on" && m === "POST") {
+      await readBody(req);
+      state.publicResultsOnCalls++;
+      state.publicResults = "on";
+      return json(res, 200, { ok: true });
+    }
+    if (p.startsWith("/api/profile/")) {
+      return json(res, 401, { error: "session_required" });
+    }
+    if (p.startsWith("/api/")) return json(res, 404, { error: "not_found" });
+
+    const rel = p === "/" ? "/index.html" : p;
+    try {
+      const buf = await readFile(join(DIST_LIVE, rel));
+      res.writeHead(200, {
+        "content-type": MIME[extname(rel)] ?? "application/octet-stream",
+        "referrer-policy": "strict-origin",
+      });
+      res.end(buf);
+    } catch {
+      const idx = await readFile(join(DIST_LIVE, "index.html"));
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "referrer-policy": "strict-origin",
+      });
+      res.end(idx);
+    }
+  });
+
+  await new Promise<void>((resolvePromise) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (addr && typeof addr === "object")
+        origin = `http://127.0.0.1:${addr.port}`;
+      resolvePromise();
+    });
+  });
+
+  return {
+    origin,
+    close: () =>
+      new Promise<void>((r) => {
+        server.closeAllConnections();
+        server.close(() => r());
+      }),
+  };
+}
+
+function interactiveMossIframeHtml() {
+  return `<!doctype html>
+<html>
+  <body style="margin:0;height:100vh;display:flex;align-items:flex-end;justify-content:center;padding-bottom:140px;box-sizing:border-box;background:#111;color:#fff;font-family:sans-serif">
+    <div id="prompt" style="display:flex;flex-direction:column;gap:12px;align-items:center">
+      <div id="stage">idle</div>
+      <button id="moss-connect" type="button" style="display:none;padding:16px 32px;font-size:18px">Connect MOSS</button>
+      <button id="moss-sign" type="button" style="display:none;padding:16px 32px;font-size:18px">Sign with MOSS</button>
+      <button id="moss-cancel" type="button" style="display:none;padding:12px 24px;font-size:16px">Cancel MOSS</button>
+    </div>
+    <script type="module">
+      import { connect, WindowMessenger } from '/penpal.mjs';
+      const origin = document.referrer ? new URL(document.referrer).origin : '*';
+      const stageEl = document.getElementById('stage');
+      const connectBtn = document.getElementById('moss-connect');
+      const signBtn = document.getElementById('moss-sign');
+      const cancelBtn = document.getElementById('moss-cancel');
+      let app = null;
+
+      function hideButtons() {
+        connectBtn.style.display = 'none';
+        signBtn.style.display = 'none';
+        cancelBtn.style.display = 'none';
+        stageEl.textContent = 'idle';
+      }
+
+      const connection = connect({
+        messenger: new WindowMessenger({
+          remoteWindow: window.parent,
+          allowedOrigins: [origin],
+        }),
+        methods: {
+          status: () => ({ status: 'disconnected', network: 'testnet' }),
+          connect: async () => {
+            stageEl.textContent = 'connect';
+            connectBtn.style.display = 'inline-block';
+            cancelBtn.style.display = 'inline-block';
+            await app.show();
+            return await new Promise((resolve) => {
+              const onConnect = async () => {
+                cleanup();
+                hideButtons();
+                await app.hide();
+                resolve({ status: 'connected', address: '${WALLET_ADDRESS}', network: 'testnet' });
+              };
+              const onCancel = async () => {
+                cleanup();
+                hideButtons();
+                await app.hide();
+                resolve({ status: 'cancelled', network: 'testnet' });
+              };
+              const cleanup = () => {
+                connectBtn.removeEventListener('click', onConnect);
+                cancelBtn.removeEventListener('click', onCancel);
+              };
+              connectBtn.addEventListener('click', onConnect);
+              cancelBtn.addEventListener('click', onCancel);
+            });
+          },
+          signMessage: async () => {
+            stageEl.textContent = 'sign';
+            signBtn.style.display = 'inline-block';
+            cancelBtn.style.display = 'inline-block';
+            await app.show();
+            return await new Promise((resolve) => {
+              const onSign = async () => {
+                cleanup();
+                hideButtons();
+                await app.hide();
+                resolve({ status: 'success', signature: '0x' + 'a'.repeat(130) });
+              };
+              const onCancel = async () => {
+                cleanup();
+                hideButtons();
+                await app.hide();
+                resolve({ status: 'cancelled' });
+              };
+              const cleanup = () => {
+                signBtn.removeEventListener('click', onSign);
+                cancelBtn.removeEventListener('click', onCancel);
+              };
+              signBtn.addEventListener('click', onSign);
+              cancelBtn.addEventListener('click', onCancel);
+            });
+          },
+        },
+      });
+      app = await connection.promise;
+      await app.ready();
+    </script>
+  </body>
+</html>`;
+}
+
+async function routeInteractiveMoss(page: Page) {
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml(),
+    });
+  });
+}
+
+async function assertMossOwnsPointer(page: Page) {
+  const info = await page.evaluate(() => {
+    const el = document.querySelector(
+      'iframe[src^="https://account.megaeth.com"]',
+    ) as HTMLIFrameElement | null;
+    return {
+      bodyPointerEvents: getComputedStyle(document.body).pointerEvents,
+      iframePointerEvents: el ? getComputedStyle(el).pointerEvents : null,
+      sheetPresent: Boolean(document.querySelector("[data-sign-in-state]")),
+    };
+  });
+  expect(info.sheetPresent).toBe(false);
+  expect(info.bodyPointerEvents).not.toBe("none");
+  expect(info.iframePointerEvents).not.toBe("none");
+}
+
+async function pressMossButton(
+  page: Page,
+  selector: string,
+  press: (x: number, y: number) => Promise<void>,
+) {
+  const iframe = page.locator('iframe[src^="https://account.megaeth.com"]');
+  await expect(iframe).toBeVisible({ timeout: 5000 });
+  const frame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
+  const btn = frame.locator(selector);
+  await expect(btn).toBeVisible({ timeout: 5000 });
+  await assertMossOwnsPointer(page);
+  const box = await btn.boundingBox();
+  expect(box).not.toBeNull();
+  // A real top-level press at the button's viewport coordinates exercises
+  // Chromium's true hit-testing over the full-screen iframe.
+  await press(box!.x + box!.width / 2, box!.y + box!.height / 2);
+}
+
+const clickMossButton = (page: Page, selector: string) =>
+  pressMossButton(page, selector, (x, y) => page.mouse.click(x, y));
+const tapMossButton = (page: Page, selector: string) =>
+  pressMossButton(page, selector, (x, y) => page.touchscreen.tap(x, y));
+
+test("desktop sign-in clicking inside real MOSS iframe completes on first click without modal interference", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  await routeInteractiveMoss(page);
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    await expect(signInButton).toBeDisabled();
+    await expect(signInButton).toHaveAttribute("aria-busy", "true");
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+    ).toBeVisible({ timeout: 5000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+    await expect(
+      page.getByRole("button", { name: "Sign in", exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("cancelling inside MOSS frees the Sign in button with no error sheet and allows retry", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  await routeInteractiveMoss(page);
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+
+    // Cancel during connect inside MOSS.
+    await signInButton.click();
+    await expect(signInButton).toBeDisabled();
+    await clickMossButton(page, "#moss-cancel");
+
+    await expect(signInButton).toBeEnabled({ timeout: 5000 });
+    await expect(signInButton).not.toHaveAttribute("aria-busy", "true");
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    expect(state.verifiedChallengeIds).toEqual([]);
+
+    // Cancel during signMessage inside MOSS.
+    await signInButton.click();
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-cancel");
+
+    await expect(signInButton).toBeEnabled({ timeout: 5000 });
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    expect(state.verifiedChallengeIds).toEqual([]);
+
+    // Subsequent attempt completes cleanly.
+    await signInButton.click();
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+    ).toBeVisible({ timeout: 5000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("verify succeeding with no session shows failed sheet, and retry closes sheet before MOSS opens", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state: FixtureState = {
+    signedIn: false,
+    sessionReturns401EvenWhenSignedIn: true,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  await routeInteractiveMoss(page);
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+
+    await signInButton.click();
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    // /api/auth/verify returned 200, but /api/session returned 401 -> must show failed sheet, not close silently.
+    await expect(page.locator('[data-sign-in-state="failed"]')).toBeVisible({
+      timeout: 5000,
+    });
+    await expect(page.locator('[data-sign-in-state="failed"]')).toContainText(
+      "Couldn’t sign in. Try again.",
+    );
+
+    // Now allow /api/session to succeed and retry from the failed sheet.
+    state.sessionReturns401EvenWhenSignedIn = false;
+    state.signedIn = false;
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+
+    // Failed sheet must be closed before MOSS connect and sign prompts open.
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+    ).toBeVisible({ timeout: 5000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1", "challenge-2"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("second signInOnce prompt in settleSignIn closes working sheet before MOSS opens", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const state: FixtureState = {
+    signedIn: false,
+    publicResults: "off",
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  await routeInteractiveMoss(page);
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+
+    await signInButton.click();
+    // First sign-in prompt.
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    // Second sign-in prompt after public-results/on must close working sheet before MOSS opens.
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+    ).toBeVisible({ timeout: 5000 });
+    expect(state.publicResultsOnCalls).toBe(1);
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1", "challenge-2"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("sign-in works while /api/capabilities is still pending without showing unavailable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  let releaseCapabilities!: () => void;
+  const capabilitiesGate = new Promise<void>((resolvePromise) => {
+    releaseCapabilities = resolvePromise;
+  });
+  const state: FixtureState = {
+    signedIn: false,
+    capabilitiesGate,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  await routeInteractiveMoss(page);
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible({ timeout: 5000 });
+
+    // /api/capabilities is still held pending; clicking Sign in must launch MOSS, never unavailable.
+    await signInButton.click();
+    await expect(
+      page.locator('[data-sign-in-state="unavailable"]'),
+    ).toHaveCount(0);
+
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+    ).toBeVisible({ timeout: 5000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    releaseCapabilities();
+    await srv.close();
+  }
+});
+
+test.describe("phone", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+
+  test("phone sign-in tapping inside real MOSS iframe completes on first tap without sheet interference", async ({
+    page,
+  }) => {
+    const state: FixtureState = {
+      signedIn: false,
+      challengeIds: [],
+      verifiedChallengeIds: [],
+      publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page);
+
+    try {
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      const signInButton = page
+        .getByRole("button", { name: "Sign in", exact: true })
+        .first();
+      await expect(signInButton).toBeVisible();
+      await signInButton.tap();
+
+      await expect(signInButton).toBeDisabled();
+      await expect(signInButton).toHaveAttribute("aria-busy", "true");
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+      await tapMossButton(page, "#moss-connect");
+      await tapMossButton(page, "#moss-sign");
+
+      await expect(
+        page
+          .getByRole("status")
+          .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+      ).toBeVisible({ timeout: 5000 });
+      expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Sign in", exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+for (const route of ["#/", "#/songs"]) {
+  test(`a signed-in visitor never sees Sign in on ${route} while the session is loading`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    let releaseSession!: () => void;
+    const state: FixtureState = {
+      signedIn: true,
+      sessionGate: new Promise<void>((resolvePromise) => {
+        releaseSession = resolvePromise;
+      }),
+      challengeIds: [],
+      verifiedChallengeIds: [],
+      publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page);
+    // Catches a button that appears only briefly, between polled assertions.
+    await page.addInitScript(() => {
+      const seen = window as unknown as { signInSeen: boolean };
+      seen.signInSeen = false;
+      new MutationObserver(() => {
+        for (const button of document.querySelectorAll("button"))
+          if (button.textContent?.trim() === "Sign in") seen.signInSeen = true;
+      }).observe(document, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
+    const signInSeen = () =>
+      page.evaluate(
+        () => (window as unknown as { signInSeen: boolean }).signInSeen,
+      );
+    const profile = page
+      .getByRole("navigation", { name: "Main navigation", exact: true })
+      .locator("..")
+      .getByRole("button", { name: /Profile/ });
+
+    try {
+      const capabilities = page.waitForResponse("**/api/capabilities");
+      await page.goto(`${srv.origin}/${route}`, {
+        waitUntil: "domcontentloaded",
+      });
+      // The community and its capabilities are in; only the session is held.
+      await (await capabilities).finished();
+      await expect(page.locator("[data-shell-auth]")).not.toHaveAttribute(
+        "data-shell-auth",
+        "resolving",
+      );
+      await page.waitForTimeout(500);
+      await expect(
+        page.getByRole("button", { name: "Sign in", exact: true }),
+      ).toHaveCount(0);
+      await expect(profile).toHaveCount(0);
+
+      releaseSession();
+      await expect(profile).toBeVisible({ timeout: 5000 });
+      expect(await signInSeen()).toBe(false);
+      expect(state.challengeIds).toEqual([]);
+    } finally {
+      releaseSession();
+      await srv.close();
+    }
+  });
+}
