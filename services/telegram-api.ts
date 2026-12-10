@@ -118,20 +118,63 @@ export function telegramApi(
       };
       if (!response.ok || !json.ok) {
         const status = json.error_code ?? response.status;
-        throw new TelegramDeliveryError(
-          status === 403
-            ? "telegram_bot_blocked"
-            : status === 429
-              ? "telegram_rate_limited"
-              : "telegram_delivery_unavailable",
-          [400, 401, 403, 404, 413, 429].includes(status)
-            ? "known_failed"
-            : "unknown",
-          Math.max(
+        const retryAfterSec =
+          typeof json.parameters?.retry_after === "number" &&
+          Number.isFinite(json.parameters.retry_after) &&
+          json.parameters.retry_after > 0
+            ? json.parameters.retry_after
+            : 1;
+        const retryAfterMs = Math.max(
+          1000,
+          Math.min(3600_000, Math.ceil(retryAfterSec * 1000)),
+        );
+        if (status === 403) {
+          throw new TelegramDeliveryError(
+            "telegram_bot_blocked",
+            "known_failed",
             1000,
-            Math.min(3600_000, (json.parameters?.retry_after ?? 1) * 1000),
-          ),
-          status === 403,
+            true,
+            "blocked",
+            403,
+          );
+        }
+        if (status === 429) {
+          throw new TelegramDeliveryError(
+            "telegram_rate_limited",
+            "known_failed",
+            retryAfterMs,
+            false,
+            "rate_limited",
+            429,
+          );
+        }
+        if (status === 401) {
+          throw new TelegramDeliveryError(
+            "telegram_bot_unauthorized",
+            "known_failed",
+            1000,
+            false,
+            "auth_fault",
+            401,
+          );
+        }
+        if ([400, 404, 413].includes(status)) {
+          throw new TelegramDeliveryError(
+            "telegram_delivery_rejected",
+            "known_failed",
+            1000,
+            false,
+            "permanent",
+            status,
+          );
+        }
+        throw new TelegramDeliveryError(
+          "telegram_delivery_unavailable",
+          "unknown",
+          retryAfterMs,
+          false,
+          "unknown",
+          status,
         );
       }
       telegramCheck(

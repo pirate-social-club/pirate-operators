@@ -29,6 +29,26 @@ function recordingContentType(recorder: MediaRecorder): SupportedContentType {
  * is still pending — and the duration/size limits are enforced while
  * recording, not only once it stops.
  */
+/** The card prints this message as it is. A browser's own exception text
+ * differs per browser and is never translated, so name the failure in the same
+ * words Karaoke uses for the same refusals. */
+function microphoneFailure(error: unknown): Error {
+  // Read the name off any object: a DOMException from another realm is not
+  // always an instance of this realm's Error.
+  const name =
+    typeof error === "object" && error !== null && "name" in error
+      ? String(error.name)
+      : "";
+  return new Error(
+    name === "NotAllowedError" || name === "SecurityError"
+      ? "Microphone access is blocked"
+      : name === "NotFoundError" || name === "OverconstrainedError"
+        ? "No microphone found"
+        : "Couldn't start audio capture",
+    { cause: error },
+  );
+}
+
 export function createStudyingBrowserRecorder(): StudyingRecorder {
   let recorder: MediaRecorder | undefined;
   let stream: MediaStream | undefined;
@@ -87,9 +107,11 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
       }
       const myGeneration = ++generation;
       oversize = false;
-      const acquired = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-      });
+      const acquired = await navigator.mediaDevices
+        .getUserMedia({ audio: true })
+        .catch((error: unknown) => {
+          throw microphoneFailure(error);
+        });
       if (myGeneration !== generation) {
         // Cancelled (or disposed) while permission was pending: stop the
         // late-arriving tracks instead of starting an orphaned recording.

@@ -126,8 +126,10 @@ export function telegramTrialRetention(
     });
     if (
       pending ||
-      deliveries.some((item) =>
-        ["sending", "unknown"].includes(item.value.state),
+      deliveries.some(
+        (item) =>
+          item.value.state === "sending" ||
+          (item.value.state === "unknown" && !item.value.unrecoverable),
       )
     ) {
       recoveryHeld++;

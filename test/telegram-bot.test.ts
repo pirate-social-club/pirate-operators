@@ -71,42 +71,42 @@ test("duplicate and racing delivery grades once; verdict is delivered before the
   assert.ok(verdict > 0 && text[verdict + 1].startsWith("Say it back:"));
   assert.equal(text.filter((value) => value === "Correct").length, 1);
 });
-test("wrong webhook secret, group/user mismatch, forwarded voice and wrong bot are rejected before speech", async (t) => {
+test("wrong webhook secret is 403 and group/user mismatch or forwarded voice are ignored with 200 before speech", async (t) => {
   const f = await botFixture();
   t.after(f.dispose);
   await f.choose();
   const voice = f.voiceUpdate();
   assert.equal((await f.webhook(voice, "wrong-secret")).status, 403);
-  assert.equal(
-    (
-      await f.webhook({
-        ...voice,
-        message: {
-          ...voice.message,
-          chat: { id: Number(actor.userId), type: "group" },
-        },
-      })
-    ).status,
-    403,
-  );
-  assert.equal(
-    (
-      await f.webhook({
-        ...voice,
-        message: { ...voice.message, from: { id: 123 } },
-      })
-    ).status,
-    403,
-  );
-  assert.equal(
-    (
-      await f.webhook({
-        ...voice,
-        message: { ...voice.message, forward_origin: { type: "user" } },
-      })
-    ).status,
-    403,
-  );
+  const groupRes = await f.webhook({
+    ...voice,
+    message: {
+      ...voice.message,
+      chat: { id: Number(actor.userId), type: "group" },
+    },
+  });
+  assert.equal(groupRes.status, 200);
+  assert.deepEqual(await groupRes.json(), {
+    ok: true,
+    ignored: "telegram_private_chat_required",
+  });
+  const mismatchRes = await f.webhook({
+    ...voice,
+    message: { ...voice.message, from: { id: 123 } },
+  });
+  assert.equal(mismatchRes.status, 200);
+  assert.deepEqual(await mismatchRes.json(), {
+    ok: true,
+    ignored: "telegram_private_chat_required",
+  });
+  const forwardedRes = await f.webhook({
+    ...voice,
+    message: { ...voice.message, forward_origin: { type: "user" } },
+  });
+  assert.equal(forwardedRes.status, 200);
+  assert.deepEqual(await forwardedRes.json(), {
+    ok: true,
+    ignored: "telegram_forwarded_message_refused",
+  });
   await f.bot.tick();
   assert.equal(f.speechCalls(), 0);
 });
