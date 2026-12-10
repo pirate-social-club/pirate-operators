@@ -119,7 +119,10 @@ export async function openInstalledCommunityStorage(
           insist(plan.publishingAttachmentDigest, "community_pin_grant_inactive", 403);
           const intent = await readPrivateJSON<{
             publishingAttachment?: Web2PublishingAttachment;
-          }>(join(policy.bindingDirectory, "web2-binding-intent.json"));
+          }>(
+            join(policy.bindingDirectory, "web2-binding-intent.json"),
+            16 * 1024 ** 2,
+          );
           insist(
             plan.publishingAttachmentDigest &&
               intent.publishingAttachment?.digest ===
