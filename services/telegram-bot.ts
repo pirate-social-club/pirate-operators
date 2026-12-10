@@ -20,15 +20,68 @@ import {
 import type { TelegramNativeMessage } from "../packages/telegram/messages.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import type { TelegramBotViews } from "./telegram-bot-view.ts";
-import type { TelegramOutbox } from "./telegram-outbox.ts";
-import { telegramScan } from "./telegram-store.ts";
+import {
+  isTerminalOutboxRow,
+  type TelegramOutbound,
+  type TelegramOutbox,
+} from "./telegram-outbox.ts";
+import { telegramScanDue } from "./telegram-store.ts";
 
-interface UpdateReceipt {
+export const MAX_UPDATE_TRIES = 5;
+
+const IGNORED_UPDATE_ERRORS = new Set([
+  "telegram_update_unsupported",
+  "telegram_private_chat_required",
+  "telegram_forwarded_message_refused",
+  "telegram_command_unsupported",
+  "telegram_callback_wrong_bot",
+  "telegram_voice_wrong_bot",
+  "telegram_callback_invalid",
+  "telegram_voice_invalid",
+]);
+
+function isWellFormedTelegramEnvelope(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const updateId = (value as Record<string, unknown>).update_id;
+  return (
+    typeof updateId === "number" &&
+    Number.isSafeInteger(updateId) &&
+    updateId >= 0
+  );
+}
+
+function updateFailureCode(error: unknown): string {
+  if (error instanceof TelegramError) return error.code;
+  if (
+    error instanceof Error &&
+    /^[a-z][a-z0-9_]{1,80}$/.test(error.message)
+  ) {
+    return error.message;
+  }
+  return "telegram_unavailable";
+}
+
+function scrubTerminalUpdate(update: TelegramUpdate): TelegramUpdate {
+  return update.kind === "voice"
+    ? {
+        id: update.id,
+        actor: update.actor,
+        messageId: update.messageId,
+        kind: "command",
+        command: "help",
+      }
+    : update;
+}
+
+export interface UpdateReceipt {
   update: TelegramUpdate;
   fingerprint: string;
-  state: "queued" | "processing" | "complete";
+  state: "queued" | "processing" | "complete" | "failed";
   retryAt: number;
   createdAt: number;
+  tries?: number;
+  failure?: string | null;
+  failedAt?: number | null;
   preferenceApplied?: {
     key: "reminders" | "rewards" | "dance";
     value: boolean;
@@ -68,11 +121,20 @@ export class TelegramBot {
         403,
       );
       this.views.linking.grants.current(this.scope);
+      const body = await readJson(request);
       let update: TelegramUpdate;
       try {
-        update = parseTelegramUpdate(await readJson(request), this.scope);
+        update = parseTelegramUpdate(body, this.scope);
       } catch (error) {
-        if (!(error instanceof TelegramError) || this.views.linkingAvailable)
+        if (
+          !(error instanceof TelegramError) ||
+          (!IGNORED_UPDATE_ERRORS.has(error.code) &&
+            !(
+              error.code === "telegram_identity_invalid" &&
+              isWellFormedTelegramEnvelope(body)
+            ) &&
+            this.views.linkingAvailable)
+        )
           throw error;
         return Response.json(
           { ok: true, ignored: error.code },
@@ -105,6 +167,9 @@ export class TelegramBot {
           state: "queued",
           retryAt: grants.now(),
           createdAt: grants.now(),
+          tries: 0,
+          failure: null,
+          failedAt: null,
         };
         grants.store.set(key, record);
         grants.store.set(`update-ready:${key}`, key);
@@ -171,7 +236,12 @@ export class TelegramBot {
         if (action.key !== "reminders") await grants.assert(actor);
         grants.store.transaction(() => {
           const receipt = grants.store.get<UpdateReceipt>(receiptKey)!;
-          if (receipt.preferenceApplied) return;
+          if (
+            receipt.preferenceApplied ||
+            receipt.state === "complete" ||
+            receipt.state === "failed"
+          )
+            return;
           telegramCheck(
             grants.store.get<number>(`control:${actorKey(actor)}`) ===
               update.id,
@@ -270,12 +340,11 @@ export class TelegramBot {
   async processUpdate(key: string) {
     const grants = this.views.linking.grants;
     const receipt = grants.store.get<UpdateReceipt>(key);
-    if (
-      !receipt ||
-      receipt.state === "complete" ||
-      receipt.retryAt > grants.now()
-    )
+    if (!receipt || receipt.state === "complete" || receipt.state === "failed") {
+      grants.store.delete(`update-ready:${key}`);
       return;
+    }
+    if (receipt.retryAt > grants.now()) return;
     const update = receipt.update,
       control =
         update.kind === "callback" ||
@@ -292,8 +361,16 @@ export class TelegramBot {
     if (!scopeCurrent) {
       grants.store.transaction(() => {
         const current = grants.store.get<UpdateReceipt>(key);
-        if (current && current.state !== "complete") {
-          grants.store.set(key, { ...current, state: "complete" });
+        if (
+          current &&
+          current.state !== "complete" &&
+          current.state !== "failed"
+        ) {
+          grants.store.set(key, {
+            ...current,
+            state: "complete",
+            update: scrubTerminalUpdate(current.update),
+          });
         }
         grants.store.delete(`update-ready:${key}`);
       });
@@ -301,21 +378,42 @@ export class TelegramBot {
     }
     const claimed = grants.store.transaction(() => {
       const current = grants.store.get<UpdateReceipt>(key)!;
-      if (current.state === "complete" || current.retryAt > grants.now())
+      if (
+        current.state === "complete" ||
+        current.state === "failed" ||
+        current.retryAt > grants.now()
+      )
         return false;
       if (control) {
         const controlKey = `control:${actorKey(update.actor)}`,
           last = grants.store.get<number>(controlKey) ?? -1;
         if (last > update.id) {
-          grants.store.set(key, { ...current, state: "complete" });
+          grants.store.set(key, {
+            ...current,
+            state: "complete",
+            update: scrubTerminalUpdate(current.update),
+          });
           grants.store.delete(`update-ready:${key}`);
           return false;
         }
         grants.store.set(controlKey, update.id);
       }
+      const nextTries = (current.tries ?? 0) + 1;
+      if (nextTries > MAX_UPDATE_TRIES) {
+        grants.store.set(key, {
+          ...current,
+          state: "failed",
+          update: scrubTerminalUpdate(current.update),
+          failure: current.failure ?? "telegram_update_retries_exhausted",
+          failedAt: grants.now(),
+        });
+        grants.store.delete(`update-ready:${key}`);
+        return false;
+      }
       grants.store.set(key, {
         ...current,
         state: "processing",
+        tries: nextTries,
         retryAt: grants.now() + 30_000,
       });
       return true;
@@ -328,8 +426,35 @@ export class TelegramBot {
       const code =
         error instanceof TelegramError ? error.code : "telegram_unavailable";
       if (code === "telegram_control_stale") messages = [];
-      else if (code === "telegram_unavailable") throw error;
-      else if (code === "telegram_start_required")
+      else if (code === "telegram_unavailable") {
+        const failure = updateFailureCode(error);
+        grants.store.transaction(() => {
+          const current = grants.store.get<UpdateReceipt>(key);
+          if (
+            !current ||
+            current.state === "complete" ||
+            current.state === "failed"
+          )
+            return;
+          const tries = current.tries ?? 1;
+          if (tries >= MAX_UPDATE_TRIES) {
+            grants.store.set(key, {
+              ...current,
+              state: "failed",
+              update: scrubTerminalUpdate(current.update),
+              failure,
+              failedAt: grants.now(),
+            });
+            grants.store.delete(`update-ready:${key}`);
+          } else {
+            grants.store.set(key, {
+              ...current,
+              failure,
+            });
+          }
+        });
+        throw error;
+      } else if (code === "telegram_start_required")
         messages = [{ kind: "start-required" }];
       else
         messages = [
@@ -377,8 +502,13 @@ export class TelegramBot {
       }
     }
     grants.store.transaction(() => {
-      const current = grants.store.get<UpdateReceipt>(key)!;
-      if (current.state === "complete") return;
+      const current = grants.store.get<UpdateReceipt>(key);
+      if (
+        !current ||
+        current.state === "complete" ||
+        current.state === "failed"
+      )
+        return;
       if (
         !control ||
         grants.store.get<number>(`control:${actorKey(update.actor)}`) ===
@@ -412,16 +542,7 @@ export class TelegramBot {
       grants.store.set(key, {
         ...current,
         state: "complete",
-        update:
-          update.kind === "voice"
-            ? {
-                id: update.id,
-                actor: update.actor,
-                messageId: update.messageId,
-                kind: "command",
-                command: "help",
-              }
-            : update,
+        update: scrubTerminalUpdate(current.update),
       });
       grants.store.delete(`update-ready:${key}`);
     });
@@ -481,21 +602,48 @@ export class TelegramBot {
       "telegram_tick_limit_invalid",
     );
     const grants = this.views.linking.grants,
+      now = grants.now(),
       actors = new Map<string, ChatActor>();
-    for (const item of telegramScan<string>(
+    for (const item of telegramScanDue<string>(
       grants.store,
       "update-ready:",
       limit,
+      (entry) => {
+        const receipt = grants.store.get<UpdateReceipt>(entry.value);
+        if (
+          !receipt ||
+          receipt.state === "complete" ||
+          receipt.state === "failed"
+        )
+          return true;
+        if (!sameScope(receipt.update.actor, this.scope)) return true;
+        return receipt.retryAt <= now;
+      },
     )) {
       const receipt = grants.store.get<UpdateReceipt>(item.value);
       if (receipt && sameScope(receipt.update.actor, this.scope))
         actors.set(actorKey(receipt.update.actor), receipt.update.actor);
       await this.processUpdate(item.value).catch(() => undefined);
     }
-    for (const item of telegramScan<string>(
+    for (const item of telegramScanDue<string>(
       grants.store,
       "job-ready:",
       limit,
+      (entry) => {
+        const job = grants.store.get<TelegramStudyWork>(
+          `speech-job:${entry.value}`,
+        );
+        if (!job) return true;
+        if (job.actor.communityId !== this.scope.communityId) return true;
+        if (
+          job.state === "assessed" ||
+          job.state === "refused" ||
+          job.state === "applied" ||
+          job.state === "cancelled"
+        )
+          return true;
+        return job.nextAt <= now;
+      },
     )) {
       const job = grants.store.get<TelegramStudyWork>(
         `speech-job:${item.value}`,
@@ -511,10 +659,23 @@ export class TelegramBot {
     } catch {
       scopeCurrent = false;
     }
-    for (const item of telegramScan<ChatActor>(
+    const drainNow = grants.now();
+    for (const item of telegramScanDue<ChatActor>(
       grants.store,
       "outbox-ready:",
       limit,
+      (entry) => {
+        if (!sameScope(entry.value, this.scope)) return scopeCurrent;
+        const head =
+          grants.store.get<number>(`outbox-head:${actorKey(entry.value)}`) ?? 1;
+        const row = grants.store.get<TelegramOutbound>(
+          `outbox:${actorKey(entry.value)}:${String(head).padStart(16, "0")}`,
+        );
+        if (!row) return true;
+        if (isTerminalOutboxRow(row)) return true;
+        if (scopeCurrent && !sameScope(row.actor, this.scope)) return true;
+        return row.nextAt <= drainNow;
+      },
     )) {
       if (sameScope(item.value, this.scope)) {
         actors.set(actorKey(item.value), item.value);

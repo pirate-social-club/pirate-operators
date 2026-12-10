@@ -35,7 +35,33 @@ export interface TelegramOutbound {
   tries: number;
   nextAt: number;
   messageId: number | null;
+  failure?: string | null;
+  resolvedAt?: number | null;
+  unrecoverable?: boolean;
+  escalatedAt?: number | null;
   blockCapture?: TelegramGrantCapture;
+}
+
+const MAX_RATE_LIMIT_TRIES = 8;
+const MAX_RETRYABLE_TRIES = 3;
+const MAX_RETRY_DELAY_MS = 3600_000;
+const SEND_LEASE_MS = 30_000;
+
+export const isTerminalOutboxRow = (row: TelegramOutbound) =>
+  row.state === "sent" ||
+  row.state === "cancelled" ||
+  (row.state === "unknown" && row.unrecoverable === true);
+
+function deterministicJitterMs(
+  actor: ChatActor,
+  effectId: string,
+  tries: number,
+  baseDelayMs: number,
+) {
+  const maxJitter = Math.min(1000, Math.floor(baseDelayMs * 0.25));
+  if (maxJitter <= 0) return 0;
+  const hash = digest([actorKey(actor), effectId, tries]);
+  return Number.parseInt(hash.slice(2, 6), 16) % (maxJitter + 1);
 }
 
 /** Retire the former native verdict copy while preserving delivery identity. */
@@ -219,7 +245,7 @@ export class TelegramOutbox {
           this.grants.store.delete(readyKey);
           return null;
         }
-        if (stored.state === "sent" || stored.state === "cancelled") {
+        if (isTerminalOutboxRow(stored)) {
           this.grants.store.set(headKey, head + 1);
           continue;
         }
@@ -241,6 +267,84 @@ export class TelegramOutbox {
       return currentActor;
     });
   }
+  private advanceHead(actor: ChatActor, headKey: string, nextHead: number) {
+    this.grants.store.set(headKey, nextHead);
+    const nextKey = `outbox:${actorKey(actor)}:${String(nextHead).padStart(16, "0")}`;
+    if (!this.grants.store.get<TelegramOutbound>(nextKey)) {
+      this.grants.store.delete(`outbox-ready:${actorKey(actor)}`);
+    }
+  }
+  private cancelDependentPin(
+    actor: ChatActor,
+    targetEffect: string,
+    candidateSequence: number,
+    now: number,
+  ) {
+    const pinKey = `outbox:${actorKey(actor)}:${String(candidateSequence).padStart(16, "0")}`;
+    const pinRow = this.grants.store.get<TelegramOutbound>(pinKey);
+    if (
+      pinRow &&
+      pinRow.state === "pending" &&
+      pinRow.payload.kind === "pin" &&
+      pinRow.payload.targetEffect === targetEffect
+    ) {
+      this.grants.store.set(pinKey, {
+        ...pinRow,
+        state: "cancelled",
+        failure: "telegram_pin_target_unavailable",
+        resolvedAt: now,
+      });
+      return true;
+    }
+    return false;
+  }
+  private escalateUnconfirmed(
+    key: string,
+    row: TelegramOutbound,
+    failure: string,
+    headKey: string,
+    head: number,
+    requireLeaseExpired = false,
+  ) {
+    const now = this.grants.now();
+    this.grants.store.transaction(() => {
+      const current = this.grants.store.get<TelegramOutbound>(key);
+      if (
+        !current ||
+        (current.state !== "sending" && current.state !== "unknown") ||
+        isTerminalOutboxRow(current) ||
+        (requireLeaseExpired && current.nextAt > now)
+      )
+        return;
+      this.grants.store.set(key, {
+        ...current,
+        state: "unknown",
+        unrecoverable: true,
+        failure,
+        escalatedAt: now,
+        resolvedAt: now,
+      });
+      this.grants.store.set(
+        `outbox-escalated:${actorKey(row.actor)}:${String(row.sequence).padStart(16, "0")}`,
+        {
+          kind: "unconfirmed_delivery",
+          effectId: row.effectId,
+          actorHash: actorKey(row.actor),
+          sequence: row.sequence,
+          tries: current.tries,
+          failure,
+          escalatedAt: now,
+        },
+      );
+      const pinCancelled = this.cancelDependentPin(
+        row.actor,
+        row.effectId,
+        head + 1,
+        now,
+      );
+      this.advanceHead(row.actor, headKey, head + (pinCancelled ? 2 : 1));
+    });
+  }
   async drain(actor: ChatActor, limit = 20, scope?: BotScope) {
     telegramCheck(
       Number.isSafeInteger(limit) && limit > 0 && limit <= 50,
@@ -258,7 +362,7 @@ export class TelegramOutbox {
       }
       const value = scrubTelegramVerdict(stored);
       if (value !== stored) this.grants.store.set(key, value);
-      if (value.state === "sent" || value.state === "cancelled") {
+      if (isTerminalOutboxRow(value)) {
         this.grants.store.set(headKey, head + 1);
         continue;
       }
@@ -285,8 +389,19 @@ export class TelegramOutbox {
         break;
       }
       if (row.state === "sending" || row.state === "unknown") {
+        if (!this.delivery.recover) {
+          this.escalateUnconfirmed(
+            item.key,
+            row,
+            row.failure ?? "telegram_delivery_uncertain",
+            headKey,
+            head,
+            true,
+          );
+          continue;
+        }
         const receipt = await this.delivery
-          .recover?.(row.effectId)
+          .recover(row.effectId)
           .catch(() => null);
         if (!receipt) {
           const current = this.grants.store.get<TelegramOutbound>(item.key)!;
@@ -297,6 +412,35 @@ export class TelegramOutbox {
         this.finish(item.key, row, receipt);
         sent++;
         continue;
+      }
+      if (row.payload.kind === "pin") {
+        const targetDelivered = this.grants.store.get<number>(
+          `delivered:${actorKey(actor)}:${row.payload.targetEffect}`,
+        );
+        if (!targetDelivered) {
+          const targetId = digest([actorKey(actor), row.payload.targetEffect]);
+          const targetKey = this.grants.store.get<string>(
+            `outbox-effect:${targetId}`,
+          );
+          const targetRow = targetKey
+            ? this.grants.store.get<TelegramOutbound>(targetKey)
+            : undefined;
+          if (!targetRow || isTerminalOutboxRow(targetRow)) {
+            const now = this.grants.now();
+            this.grants.store.transaction(() => {
+              const current = this.grants.store.get<TelegramOutbound>(item.key)!;
+              this.grants.store.set(item.key, {
+                ...current,
+                state: "cancelled",
+                failure: "telegram_pin_target_unavailable",
+                resolvedAt: now,
+              });
+              this.advanceHead(actor, headKey, head + 1);
+            });
+            continue;
+          }
+          break;
+        }
       }
       // A wake must exist before the call can return a blocking observation.
       if (this.publication) await this.publication.arm();
@@ -316,6 +460,7 @@ export class TelegramOutbox {
           ...current,
           state: "sending",
           tries: current.tries + 1,
+          nextAt: this.grants.now() + SEND_LEASE_MS,
           blockCapture: this.grants.publicationCapture(current.actor),
         };
         this.grants.store.set(item.key, row);
@@ -343,27 +488,176 @@ export class TelegramOutbox {
         );
         sent++;
       } catch (error) {
-        const known =
-          error instanceof TelegramDeliveryError &&
-          error.outcome === "known_failed";
+        const deliveryError =
+          error instanceof TelegramDeliveryError ? error : null;
+        const disposition = deliveryError ? deliveryError.disposition : "unknown";
+        const failure = deliveryError
+          ? deliveryError.message
+          : "telegram_delivery_uncertain";
+        const now = this.grants.now();
+        if (disposition === "unknown" && !this.delivery.recover) {
+          this.escalateUnconfirmed(item.key, row, failure, headKey, head);
+          break;
+        }
+        if (disposition === "permanent") {
+          this.grants.store.transaction(() => {
+            const current = this.grants.store.get<TelegramOutbound>(item.key)!;
+            this.grants.store.set(item.key, {
+              ...current,
+              state: "cancelled",
+              failure,
+              resolvedAt: now,
+            });
+            const pinCancelled = this.cancelDependentPin(
+              row.actor,
+              row.effectId,
+              head + 1,
+              now,
+            );
+            this.advanceHead(actor, headKey, head + (pinCancelled ? 2 : 1));
+          });
+          continue;
+        }
+        if (disposition === "auth_fault") {
+          this.grants.store.transaction(() => {
+            const current = this.grants.store.get<TelegramOutbound>(item.key)!;
+            this.grants.store.set(item.key, {
+              ...current,
+              state: "cancelled",
+              failure,
+              resolvedAt: now,
+            });
+            this.grants.store.set(
+              `bot-auth-fault:${row.actor.communityId}:${row.actor.botId}:${row.actor.generation}`,
+              {
+                communityId: row.actor.communityId,
+                botId: row.actor.botId,
+                generation: row.actor.generation,
+                effectId: row.effectId,
+                actorHash: actorKey(row.actor),
+                code: failure,
+                detectedAt: now,
+              },
+            );
+            this.grants.store.set(
+              `outbox-escalated:${actorKey(row.actor)}:${String(row.sequence).padStart(16, "0")}`,
+              {
+                kind: "auth_fault",
+                effectId: row.effectId,
+                actorHash: actorKey(row.actor),
+                sequence: row.sequence,
+                tries: current.tries,
+                failure,
+                escalatedAt: now,
+              },
+            );
+            const pinCancelled = this.cancelDependentPin(
+              row.actor,
+              row.effectId,
+              head + 1,
+              now,
+            );
+            this.advanceHead(actor, headKey, head + (pinCancelled ? 2 : 1));
+          });
+          break;
+        }
         this.grants.store.transaction(() => {
-          if (error instanceof TelegramDeliveryError && error.blocked) {
+          if (deliveryError?.blocked) {
             if (this.publication && row.blockCapture)
               this.publication.block(row.actor, row.effectId, row.blockCapture);
             else this.grants.block(row.actor);
           }
           const current = this.grants.store.get<TelegramOutbound>(item.key)!;
+          if (disposition === "blocked") {
+            this.grants.store.set(item.key, {
+              ...current,
+              state: "cancelled",
+              failure,
+              resolvedAt: now,
+            });
+            return;
+          }
+          if (disposition === "rate_limited") {
+            const retryAfterMs = Math.max(
+              1000,
+              Math.min(MAX_RETRY_DELAY_MS, deliveryError?.retryAfterMs ?? 1000),
+            );
+            const expBackoffMs = Math.min(
+              60_000,
+              1000 * 2 ** Math.min(Math.max(0, row.tries - 1), 6),
+            );
+            const baseDelayMs = Math.max(retryAfterMs, expBackoffMs);
+            const jitterMs = deterministicJitterMs(
+              row.actor,
+              row.effectId,
+              row.tries,
+              baseDelayMs,
+            );
+            const delayMs = Math.min(MAX_RETRY_DELAY_MS, baseDelayMs + jitterMs);
+            if (row.tries < MAX_RATE_LIMIT_TRIES) {
+              this.grants.store.set(item.key, {
+                ...current,
+                state: "pending",
+                failure,
+                nextAt: now + delayMs,
+              });
+            } else {
+              this.grants.store.set(item.key, {
+                ...current,
+                state: "cancelled",
+                failure,
+                resolvedAt: now,
+              });
+              const pinCancelled = this.cancelDependentPin(
+                row.actor,
+                row.effectId,
+                head + 1,
+                now,
+              );
+              this.advanceHead(actor, headKey, head + (pinCancelled ? 2 : 1));
+            }
+            return;
+          }
+          if (disposition === "retryable") {
+            const baseDelayMs = Math.min(
+              MAX_RETRY_DELAY_MS,
+              Math.max(
+                deliveryError?.retryAfterMs ?? 1000,
+                1000 * 2 ** Math.min(Math.max(0, row.tries - 1), 4),
+              ),
+            );
+            if (row.tries < MAX_RETRYABLE_TRIES) {
+              this.grants.store.set(item.key, {
+                ...current,
+                state: "pending",
+                failure,
+                nextAt: now + baseDelayMs,
+              });
+            } else {
+              this.grants.store.set(item.key, {
+                ...current,
+                state: "cancelled",
+                failure,
+                resolvedAt: now,
+              });
+              const pinCancelled = this.cancelDependentPin(
+                row.actor,
+                row.effectId,
+                head + 1,
+                now,
+              );
+              this.advanceHead(actor, headKey, head + (pinCancelled ? 2 : 1));
+            }
+            return;
+          }
           this.grants.store.set(item.key, {
             ...current,
-            state: known
-              ? row.tries < 3 && !(error as TelegramDeliveryError).blocked
-                ? "pending"
-                : "cancelled"
-              : "unknown",
+            state: "unknown",
+            failure,
             nextAt:
-              this.grants.now() +
-              (error instanceof TelegramDeliveryError
-                ? Math.min(3600_000, error.retryAfterMs)
+              now +
+              (deliveryError
+                ? Math.min(MAX_RETRY_DELAY_MS, deliveryError.retryAfterMs)
                 : 1000),
           });
         });
@@ -390,7 +684,13 @@ export class TelegramOutbox {
         ...current,
         state: "sent",
         messageId: receipt.messageId,
+        failure: null,
+        unrecoverable: false,
+        escalatedAt: null,
       });
+      this.grants.store.delete(
+        `outbox-escalated:${actorKey(row.actor)}:${String(row.sequence).padStart(16, "0")}`,
+      );
       this.grants.store.set(
         `delivered:${actorKey(row.actor)}:${row.effectId}`,
         receipt.messageId,

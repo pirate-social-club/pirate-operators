@@ -59,13 +59,17 @@ export function parseTelegramUpdate(
     "telegram_update_unsupported",
   );
   const callback = root.callback_query ? object(root.callback_query) : null;
-  const message = object(callback ? callback.message : root.message),
-    sender = object(callback ? callback.from : message.from);
-  const chat = object(message.chat),
+  if (callback) {
+    telegramCheck(callback.message, "telegram_update_unsupported");
+  }
+  const message = object(callback ? callback.message : root.message);
+  const chat = object(message.chat);
+  telegramCheck(chat.type === "private", "telegram_private_chat_required", 403);
+  const sender = object(callback ? callback.from : message.from),
     userId = telegramId(sender.id),
     chatId = telegramId(chat.id);
   telegramCheck(
-    chat.type === "private" && userId === chatId && sender.is_bot !== true,
+    userId === chatId && sender.is_bot !== true,
     "telegram_private_chat_required",
     403,
   );
@@ -148,19 +152,27 @@ export function parseTelegramUpdate(
       },
     };
   }
+  telegramCheck(
+    typeof message.text === "string",
+    "telegram_update_unsupported",
+  );
+  const trimmed = message.text.trim();
   const match =
-    typeof message.text === "string"
-      ? /^\/(start|songs|resume|download|rewards|connect|settings|history|website|stop)(?:\s*)$/.exec(
-          message.text.trim(),
-        )
-      : null;
+    /^\/(start|songs|resume|download|rewards|connect|settings|history|website|stop|help)(?:\s*)$/.exec(
+      trimmed,
+    );
+  if (!match) {
+    telegramCheck(
+      !trimmed.startsWith("/"),
+      "telegram_command_unsupported",
+    );
+    telegramCheck(false, "telegram_update_unsupported");
+  }
   return {
     id,
     actor,
     messageId,
     kind: "command",
-    command: match
-      ? (match[1] as Extract<TelegramUpdate, { kind: "command" }>["command"])
-      : "help",
+    command: match[1] as Extract<TelegramUpdate, { kind: "command" }>["command"],
   };
 }

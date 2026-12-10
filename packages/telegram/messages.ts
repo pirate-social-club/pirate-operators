@@ -36,20 +36,45 @@ export type TelegramNativeMessage =
 export interface TelegramDelivery {
   messageId: number;
 }
+export type TelegramDeliveryDisposition =
+  | "retryable"
+  | "rate_limited"
+  | "permanent"
+  | "auth_fault"
+  | "blocked"
+  | "unknown";
 export class TelegramDeliveryError extends Error {
   readonly outcome: "known_failed" | "unknown";
   readonly retryAfterMs: number;
   readonly blocked: boolean;
+  readonly disposition: TelegramDeliveryDisposition;
+  readonly statusCode?: number;
   constructor(
     code: string,
     outcome: "known_failed" | "unknown",
     retryAfterMs = 1000,
     blocked = false,
+    disposition?: TelegramDeliveryDisposition,
+    statusCode?: number,
   ) {
     super(code);
     this.outcome = outcome;
     this.retryAfterMs = retryAfterMs;
     this.blocked = blocked;
+    this.statusCode = statusCode;
+    this.disposition =
+      disposition ??
+      (outcome === "unknown"
+        ? "unknown"
+        : blocked
+          ? "blocked"
+          : code === "telegram_rate_limited"
+            ? "rate_limited"
+            : code === "telegram_bot_unauthorized"
+              ? "auth_fault"
+              : code === "telegram_delivery_rejected"
+                ? "permanent"
+                : "retryable");
   }
 }
 export interface TelegramDeliveryPort {

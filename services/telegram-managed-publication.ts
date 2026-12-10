@@ -115,7 +115,7 @@ export class TelegramManagedPublication {
       503,
     );
   }
-  private needsInitialization() {
+  needsInitialization() {
     const actual = this.grants.store.get<BotRegistration>(
       `bot:${this.registration.communityId}`,
     );
