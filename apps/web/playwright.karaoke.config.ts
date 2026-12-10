@@ -4,11 +4,10 @@ export default defineConfig({
   testDir: "karaoke-e2e",
   testMatch: "*.spec.ts",
   timeout: 60000,
-  // Timing-flake quarantine, expires 2026-12-05: the learning-recovery
-  // audio predicate (docs/archive/incidents/karaoke-audio-timing-flake-learning-recovery-20261121.md)
-  // gets one retry; the owner owes a timing-margin review before the expiry.
-  retries: 1,
-  workers: 1,
+  retries: 0,
+  // playback (4178), capture (4179/19145) and live (4180/19146) use independent
+  // hosts, chains and state; keep tests within each file serial (fullyParallel: false).
+  workers: 3,
   reporter: [["list"]],
   outputDir: "../../.local/karaoke-browser-results",
   use: {
