@@ -12,7 +12,12 @@ function httpStatus(error: unknown): unknown {
 
 export function isWeb2SessionEnded(error: unknown): boolean {
   const status = httpStatus(error);
-  return status === 401 || status === 403;
+  if (status === 401) return true;
+  if (status !== 403 || !(error instanceof Error) || ("code" in error && error.code !== undefined))
+    return false;
+  // The pairing proxy and the Wizard's CSRF guard use these uncoded replies.
+  return error.message === "operator_authorization_required" ||
+    error.message === "Setup session expired. Reload the page.";
 }
 
 export function safeErrorCode(value: unknown): string | undefined {

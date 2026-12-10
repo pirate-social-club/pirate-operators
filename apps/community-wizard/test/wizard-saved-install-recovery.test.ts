@@ -12,18 +12,25 @@ import {
 } from "../src/setup/setup-failure.ts";
 import { createWeb2WizardClient } from "../src/web2-api.ts";
 
-test("pairing proxy denials retain their HTTP status without a runner JSON body", async () => {
+test("the Wizard client distinguishes pairing and CSRF denials from other HTTP errors", async () => {
   const snapshot = {
     available: true,
     csrf: "a".repeat(64),
     view: { revision: 1 },
   } as Awaited<ReturnType<ReturnType<typeof createWeb2WizardClient>["state"]>>;
-  for (const status of [401, 403, 503]) {
-    const client = createWeb2WizardClient(async () => new Response("Unavailable", { status }));
+  const responses = [
+    { status: 401, body: "Unavailable", ended: true },
+    { status: 403, body: '{"error":"operator_authorization_required"}', ended: true },
+    { status: 403, body: '{"error":"Setup session expired. Reload the page."}', ended: true },
+    { status: 403, body: "Forbidden", ended: false },
+    { status: 503, body: "Unavailable", ended: false },
+  ];
+  for (const { status, body, ended } of responses) {
+    const client = createWeb2WizardClient(async () => new Response(body, { status }));
     for (const request of [() => client.state(), () => client.send("telegram-check", {}, snapshot)]) {
       await assert.rejects(request, (error: unknown) => {
         assert.equal((error as { status?: unknown }).status, status);
-        assert.equal(isWeb2SessionEnded(error), status === 401 || status === 403);
+        assert.equal(isWeb2SessionEnded(error), ended);
         return true;
       });
     }
