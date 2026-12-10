@@ -8,8 +8,8 @@ export default defineConfig({
   plugins: [solid({ ssr: false })],
   resolve: { alias, dedupe },
   test: {
-    maxWorkers: 1,
-    fileParallelism: false,
+    maxWorkers: 4,
+    fileParallelism: true,
     projects: [
       {
         extends: true,

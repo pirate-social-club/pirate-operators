@@ -35,6 +35,13 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/community-wizard
+      - name: Restore Solidity build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            out
+            cache
+          key: forge-build-v1-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**') }}
       - name: Build actual contracts for the Web2 browser journey
         working-directory: .
         run: forge build

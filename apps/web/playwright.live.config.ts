@@ -3,7 +3,9 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "live-e2e",
   timeout: 30000,
-  workers: 1,
+  fullyParallel: true,
+  retries: 0,
+  workers: 4,
   reporter: [["list"]],
   use: {
     browserName: "chromium",
