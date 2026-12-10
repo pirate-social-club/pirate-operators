@@ -9,6 +9,7 @@ import { Type } from "@/components/data-display/type/type";
 import { Spinner } from "@/components/feedback/spinner/spinner";
 import { IconCheck, IconCheckCircle, IconWarningCircle } from "@/components/media/icons";
 import { cn } from "@/lib/cn";
+import { stoppedStatusPresentation } from "./setup-failure.ts";
 import type { WaitKind, WaitProgress } from "./setup-progress.ts";
 import { SetupShell } from "./setup-shell.tsx";
 
@@ -100,12 +101,20 @@ export interface StatusPageProps {
   domain?: string;
   /** Live only: where "Open community" goes. */
   href?: string;
+  /** Stopped only: validated snake-case error code from the runner. */
+  code?: string;
+  /** Stopped only: safe single-line runner explanation. */
+  detail?: string;
   onAction?: () => void;
   /** Live only: rows below, such as Telegram. */
   children?: JSX.Element;
 }
 
 export function StatusPage(props: StatusPageProps) {
+  const stopped = () =>
+    props.kind === "stopped"
+      ? stoppedStatusPresentation({ detail: props.detail, code: props.code })
+      : undefined;
   return (
     <SetupShell>
       <section class="flex flex-col items-center gap-5" role={props.kind === "live" ? "status" : "alert"}>
@@ -127,6 +136,23 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconWarningCircle class="size-14 text-destructive-text" />
               <StateText line={status().line} title={status().title} />
+              <Show when={stopped()?.detail}>
+                {(detail) => (
+                  <Type as="p" class="max-w-md text-center text-sm text-muted-foreground" variant="body">
+                    {detail()}
+                  </Type>
+                )}
+              </Show>
+              <Show when={stopped()?.code}>
+                {(code) => (
+                  <p class="text-center text-xs text-muted-foreground">
+                    Error code:{" "}
+                    <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground" data-error-code={code()}>
+                      {code()}
+                    </code>
+                  </p>
+                )}
+              </Show>
               <Show when={status().action}>
                 {(action) => (
                   <div class="flex justify-center pt-2">
