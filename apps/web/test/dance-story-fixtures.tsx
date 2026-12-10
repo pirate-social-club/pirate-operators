@@ -41,7 +41,38 @@ export type DanceStoryMode =
   | "loading"
   | "anonymous"
   | "error"
-  | "held";
+  | "held"
+  | TakeFailureMode;
+/** A take that fails while recording or saving, the way production fails. */
+export type TakeFailureMode =
+  | "take_stopped"
+  | "take_turned"
+  | "take_left"
+  | "take_unusable"
+  | "storage_full";
+// The capture layer's own errors, with its messages (platform/capture.ts), and
+// the browser's error when an IndexedDB write runs out of space.
+const takeFailure = (mode: TakeFailureMode): Error =>
+  mode === "take_stopped"
+    ? new VideoCaptureError("encoder_failed", "Recording stopped. Try again.")
+    : mode === "take_turned"
+      ? new VideoCaptureError(
+          "orientation_lost",
+          "The phone rotated during capture. Retake in one orientation.",
+        )
+      : mode === "take_left"
+        ? new VideoCaptureError(
+            "interrupted",
+            "The recording stopped because you left the page. Record again.",
+          )
+        : mode === "take_unusable"
+          ? new VideoCaptureError(
+              "invalid_media",
+              "That video’s format isn’t supported. Choose an MP4 or MOV recorded on a phone.",
+            )
+          : new DOMException("browser text", "QuotaExceededError");
+const takeFails = (mode: DanceStoryMode): mode is TakeFailureMode =>
+  mode.startsWith("take_") || mode === "storage_full";
 const fixtureUrl = new URL(
   "./dance-fixtures/paper-neutral-avc-aac.mp4",
   import.meta.url,
@@ -98,6 +129,20 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         type: "video/mp4",
       });
     };
+    let kept: File | undefined;
+    const save = async (file: File) => {
+      await f.seed({
+        upload: {
+          requestId: "story_original_request",
+          recordingSha256: sha(16),
+          bytes: file.size,
+          mediaId: "media",
+          put: "acknowledged",
+          status: mediaFixture(f.c),
+        },
+      });
+      return view("processing");
+    };
     return {
       prepare: async () => {
         if (props.mode === "saved") {
@@ -137,17 +182,14 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       record: async (_signal, stage, progress, preview) => {
         stage("recording");
         progress(0);
+        // As in the real recorder, a capture failure leaves no take, while a
+        // full disk fails saving a finished take, which is kept for "Resume
+        // recording" (dance-recorder.ts recover).
+        if (takeFails(props.mode) && props.mode !== "storage_full" && !refused) {
+          refused = true;
+          throw takeFailure(props.mode);
+        }
         const file = await original();
-        await f.seed({
-          upload: {
-            requestId: "story_original_request",
-            recordingSha256: sha(16),
-            bytes: file.size,
-            mediaId: "media",
-            put: "acknowledged",
-            status: mediaFixture(f.c),
-          },
-        });
         preview?.(
           {
             sessionId: f.c.captureId,
@@ -158,7 +200,13 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
           f.c.expiresAtMs,
         );
         stop();
-        return view("processing");
+        if (props.mode === "storage_full" && !refused) {
+          refused = true;
+          kept = file;
+          stage("saving");
+          throw takeFailure(props.mode);
+        }
+        return save(file);
       },
       observe: async () => {
         observations++;
@@ -172,11 +220,18 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         blob: await original(),
         expiresAtMs: f.c.expiresAtMs,
       }),
-      recover: async () => ({
-        kind: "objectives",
-        session: null,
-        context: { consent: options.consent },
-      }),
+      recover: async () => {
+        if (kept) {
+          const file = kept;
+          kept = undefined;
+          return save(file);
+        }
+        return {
+          kind: "objectives",
+          session: null,
+          context: { consent: options.consent },
+        };
+      },
       resume: async () => {
         const file = await original();
         await f.seed({

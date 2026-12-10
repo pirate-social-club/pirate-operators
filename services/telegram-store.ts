@@ -86,3 +86,58 @@ export function telegramScan<T>(
   else store.delete(cursorKey);
   return rows;
 }
+
+/** Bounded fair scan that skips future-delayed entries across pages so
+ * delayed keys at the front of a prefix cannot starve due keys further down. */
+export function telegramScanDue<T>(
+  store: TelegramJournal,
+  prefix: string,
+  limit: number,
+  isDue: (item: { key: string; value: T }) => boolean,
+  maxScan = Math.max(limit * 10, 200),
+) {
+  const cursorKey = `scan:${prefix}`;
+  let after = store.get<string>(cursorKey);
+  let wrapped = !after;
+  let scanned = 0;
+  let lastKey: string | undefined;
+  const due: { key: string; value: T }[] = [];
+  const seen = new Set<string>();
+  const pageSize = Math.min(Math.max(limit, 50), 200);
+
+  while (due.length < limit && scanned < maxScan) {
+    const rows = store.entries<T>(prefix, pageSize, after);
+    if (!rows.length) {
+      if (wrapped) break;
+      wrapped = true;
+      after = undefined;
+      continue;
+    }
+    let stoppedOnSeen = false;
+    for (const row of rows) {
+      if (seen.has(row.key)) {
+        stoppedOnSeen = true;
+        break;
+      }
+      seen.add(row.key);
+      lastKey = row.key;
+      scanned++;
+      if (isDue(row)) {
+        due.push(row);
+        if (due.length >= limit) break;
+      }
+      if (scanned >= maxScan) break;
+    }
+    if (stoppedOnSeen || due.length >= limit || scanned >= maxScan) break;
+    if (rows.length < pageSize) {
+      if (wrapped) break;
+      wrapped = true;
+      after = undefined;
+    } else {
+      after = rows.at(-1)!.key;
+    }
+  }
+  if (lastKey) store.set(cursorKey, lastKey);
+  else store.delete(cursorKey);
+  return due;
+}
