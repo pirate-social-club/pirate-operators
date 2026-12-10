@@ -68,7 +68,7 @@ interface Harness {
 }
 
 /** A fresh enrollment, through original identification, stopped before the upload. */
-async function harness(): Promise<Harness> {
+async function harness(secondCommunity = false): Promise<Harness> {
   const failures: RecognitionFailureEvent[] = [], offset = { ms: 0 }, timer = { failNextArm: false }, batch: Harness["batch"] = {};
   const deadline: ProviderDeadlineTimer = {
     set(expire, ms) {
@@ -78,6 +78,7 @@ async function harness(): Promise<Harness> {
     clear(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
   };
   const f = await reservationFixture({
+    secondCommunity,
     providerTimer: deadline, serviceNow: () => Date.now() + offset.ms, diagnostics: e => { failures.push(e); },
     serviceDatabase: db => intercept(db, (sql, values, run) => batch.hook ? batch.hook(sql, values, run) : run()),
   });
@@ -409,7 +410,7 @@ async function cancel(f: ReservationFixture, index: number, jobId: string) {
  * while the recording is pending.
  */
 async function twoCommunities() {
-  const h = await harness(), b = await submit(h.f, 1);
+  const h = await harness(true), b = await submit(h.f, 1);
   await b.app.deliver(b.jobId);
   const rowB = (await rows(h.f.db, "shared_recognition_reservations")).find(r => r.community_id !== h.communityId)!;
   const intentB = JSON.parse(String(rowB.intent_json)) as { audioSha256: string };

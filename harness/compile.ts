@@ -1,4 +1,4 @@
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import solc from "solc";
 import type { Abi, Hex } from "viem";
 
@@ -68,7 +68,9 @@ export function compile(): Artifacts {
     lastCompilation = { input, version, artifacts: serialized };
   }
   mkdirSync(".local/artifacts", { recursive: true });
-  writeFileSync(".local/artifacts/contracts.json", serialized);
+  const temp = `.local/artifacts/contracts.${process.pid}.${Date.now()}.json`;
+  writeFileSync(temp, serialized);
+  renameSync(temp, ".local/artifacts/contracts.json");
   // Callers own their result, including nested ABI data, on every invocation.
   return JSON.parse(serialized) as Artifacts;
 }

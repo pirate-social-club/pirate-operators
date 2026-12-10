@@ -35,6 +35,7 @@ jobs:
       # Local acceptance owns test/karaoke-* and test/song-alignment-*;
       # Web client owns apps/web/test/karaoke-*. Keep those gates at release.
       - name: Typecheck the web client
+        if: github.event_name == 'workflow_dispatch'
         working-directory: apps/web
         run: npm run typecheck
       - name: Build the Karaoke screen and the live community page

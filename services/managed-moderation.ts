@@ -54,6 +54,8 @@ export interface ManagedEnv {
   CATALOG_RELEASE_INPUTS?: CatalogOwnerReleaseInputs;
   /** Explicit managed-side qualification transport; never a community credential. */
   CATALOG_CANONICAL_TRANSPORT?: (request:Request)=>Promise<Response>;
+  /** Optional clock in milliseconds for deterministic tests; defaults to Date.now in production. */
+  CLOCK_NOW?: () => number;
   DB: D1Database;
   MEDIA: R2Bucket;
   JOBS: Queue<{ admissionId: string }>;
@@ -271,7 +273,7 @@ export default {
               const chainClient = megaethReadClient(undefined,deployment.rpcUrl);
               return canonicalCommunityClient({signer:config.signer,
                 chain:{client:chainClient,ownerVerification:isWeb2Deployment(deployment) ? {client:chainClient,currentConfiguration:()=>config.currentConfiguration(pairing),
-                  now:()=>Math.floor(Date.now()/1000),maxSafeBlockAgeSeconds:BigInt(deployment.freshness.maxSafeBlockAgeSeconds)} : undefined,
+                  now:()=>Math.floor((env.CLOCK_NOW ?? Date.now)()/1000),maxSafeBlockAgeSeconds:BigInt(deployment.freshness.maxSafeBlockAgeSeconds)} : undefined,
                   posts:{...deployment.posts,deploymentBlock:BigInt(deployment.posts.deploymentBlock)},ipfs:communityIpfsTransport(deployment)},
                 currentConfiguration:()=>config.currentConfiguration(pairing),transport:env.CATALOG_CANONICAL_TRANSPORT});
             };

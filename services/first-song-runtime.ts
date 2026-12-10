@@ -54,6 +54,8 @@ export interface FirstSongRuntimeEnv {
   /** Trusted service binding; the configured managed origin remains the request scope. */
   MANAGED_RELEASE_SERVICE?: Fetcher;
   COMMUNITY_PIN_SERVICE?: Fetcher;
+  /** Optional clock in milliseconds for deterministic tests; defaults to Date.now in production. */
+  CLOCK_NOW?: () => number;
 }
 function managedTransport(env: FirstSongRuntimeEnv) {
   return env.MANAGED_RELEASE_SERVICE
@@ -203,7 +205,7 @@ export function ownerSongRuntime(
     ownerAuthorization,
     ownerVerification: isWeb2Deployment(deployment) ? {
       client: managedChainClient, currentConfiguration,
-      now: () => Math.floor(Date.now() / 1000),
+      now: () => Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000),
       maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
     } : undefined,
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
@@ -223,11 +225,11 @@ export function ownerSongRuntime(
     const pin=recognitionProfile(JSON.parse(env.RECOGNITION_PROFILE_JSON));
     insist(canonical(pin)===canonical(configuration.policies.recognition) && pin.signer!==grant!.ownerWallet,"recognition_pin_changed",503);
     runtime.catalog={db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
-      posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,
+      posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,now:env.CLOCK_NOW,
       beforeCatalogDispatch:async(_operation,finalFence)=>{
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
         await finalFence();
-        const now=Math.floor(Date.now()/1000);
+        const now=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
         insist(now>=owner.validFrom&&now<owner.expiresAt,"owner_authorization_outside_window",403);
       },currentAccount:env.CATALOG_ACCOUNT_FENCE,
       authorizeRecognition:async(id,request)=>{requireOwnerGrantScope(grant!,await currentConfiguration());await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>{

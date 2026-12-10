@@ -3,7 +3,7 @@
 // provides an atomic SQLite/D1 storage adapter with schema bootstrap for
 // `schema/pirate-name-claims-v4.sql`, explicit typed configuration validation,
 // asymmetric Ed25519 per-community bearer authentication, and graceful shutdown.
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -549,6 +549,41 @@ export interface StartClaimServerOptions {
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   suggestGenerateCandidate?: (attempt: number) => string;
   nowMs?: () => number;
+  logError?: (line: string) => void;
+}
+
+const SAFE_ERROR_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
+
+function normalizeClaimRoute(pathname: string): string {
+  switch (pathname) {
+    case "/healthz":
+    case "/api/pirate-names/quote":
+    case "/api/pirate-names/suggest":
+    case "/api/pirate-names/mine":
+    case "/api/pirate-names/claims":
+      return pathname;
+    default:
+      if (/^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}$/.test(pathname)) {
+        return "/api/pirate-names/claims/:requestId";
+      }
+      if (/^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}\/reconcile$/.test(pathname)) {
+        return "/api/pirate-names/claims/:requestId/reconcile";
+      }
+      return "unmatched";
+  }
+}
+
+function sanitizeErrorCode(value: unknown, fallback = "internal_error"): string {
+  return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value) ? value : fallback;
+}
+
+function extractResponseErrorCode(body: Buffer, fallback = "internal_error"): string {
+  try {
+    const parsed = JSON.parse(body.toString("utf8")) as { error?: unknown };
+    return sanitizeErrorCode(parsed?.error, fallback);
+  } catch {
+    return fallback;
+  }
 }
 
 async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | undefined> {
@@ -568,16 +603,6 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
     chunks.push(buf);
   }
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-}
-
-async function writeWebResponse(res: ServerResponse, response: Response): Promise<void> {
-  const headers: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    headers[key] = value;
-  });
-  const body = Buffer.from(await response.arrayBuffer());
-  res.writeHead(response.status, headers);
-  res.end(body);
 }
 
 export interface RunningClaimServer {
@@ -657,16 +682,52 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let shuttingDown = false;
     let inFlight = 0;
     let drainResolve: (() => void) | null = null;
+    const logError =
+      options.logError ??
+      ((line: string) => {
+        console.error(line);
+      });
+    const emitHttp5xxLog = (route: string, status: number, code: string) => {
+      if (status < 500) return;
+      logError(
+        JSON.stringify({
+          event: "claim_server_http_5xx",
+          route,
+          status,
+          code: sanitizeErrorCode(code, "internal_error"),
+        }),
+      );
+    };
+    const sendResponse = async (
+      res: ServerResponse,
+      route: string,
+      response: Response,
+      fallbackCode = "internal_error",
+    ): Promise<void> => {
+      const headers: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+      const body = Buffer.from(await response.arrayBuffer());
+      if (response.status >= 500) {
+        emitHttp5xxLog(route, response.status, extractResponseErrorCode(body, fallbackCode));
+      }
+      res.writeHead(response.status, headers);
+      res.end(body);
+    };
 
     const server = createServer(async (req, res) => {
       inFlight += 1;
+      let route = "unmatched";
       try {
         const hostHeader = req.headers.host ?? `${config.host}:${config.port}`;
         const url = new URL(req.url ?? "/", `http://${hostHeader}`);
+        route = normalizeClaimRoute(url.pathname);
         if (url.pathname === "/healthz") {
           if (req.method !== "GET" && req.method !== "HEAD") {
-            await writeWebResponse(
+            await sendResponse(
               res,
+              route,
               Response.json(
                 { error: "method_not_allowed" },
                 { status: 405, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
@@ -685,22 +746,26 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             abiSha256: sharedRegistryV4Build.abiSha256,
             uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
           };
-          await writeWebResponse(
+          await sendResponse(
             res,
+            route,
             Response.json(body, {
               status,
               headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
             }),
+            "service_unavailable",
           );
           return;
         }
         if (shuttingDown) {
-          await writeWebResponse(
+          await sendResponse(
             res,
+            route,
             Response.json(
               { error: "service_unavailable", message: "server is shutting down" },
               { status: 503, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
             ),
+            "service_unavailable",
           );
           return;
         }
@@ -717,8 +782,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         });
         const response = await pirateNameClaimApi(webRequest, { service, authenticate });
         if (!response) {
-          await writeWebResponse(
+          await sendResponse(
             res,
+            route,
             Response.json(
               { error: "not_found" },
               { status: 404, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
@@ -726,19 +792,23 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           );
           return;
         }
-        await writeWebResponse(res, response);
+        await sendResponse(res, route, response);
       } catch (error) {
         const status = error instanceof PirateClaimServiceError ? error.status : 500;
         const code = error instanceof PirateClaimServiceError ? error.code : "internal_error";
         const message = error instanceof Error ? error.message : String(error);
         if (!res.headersSent) {
-          await writeWebResponse(
+          await sendResponse(
             res,
+            route,
             Response.json(
               { error: code, message },
               { status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
             ),
+            code,
           );
+        } else if (status >= 500) {
+          emitHttp5xxLog(route, status, code);
         }
       } finally {
         inFlight -= 1;
@@ -839,7 +909,19 @@ async function runCli(): Promise<void> {
   process.once("SIGTERM", () => handleSignal("SIGTERM"));
 }
 
-const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+export function isMainEntrypoint(
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+): boolean {
+  if (typeof argv1 !== "string" || argv1.length === 0) return false;
+  try {
+    return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+const isMain = isMainEntrypoint();
 if (isMain) {
   runCli().catch((error: unknown) => {
     console.error(error instanceof Error ? error.stack : String(error));

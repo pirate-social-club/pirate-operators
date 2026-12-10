@@ -13,6 +13,8 @@ export interface ManagedClient {
   publisher: PrivateKeyAccount;
   configuration: CommunityConfig;
   transport?: (request: Request) => Promise<Response>;
+  /** Optional request deadline in milliseconds; defaults to 60_000 in production. */
+  timeoutMs?: number;
 }
 /** Every server request is bound to the current community publisher, canonical
  * origin and complete body. Cookies and service/provider keys never cross it. */
@@ -49,7 +51,7 @@ export async function managedRequest(
     headers: { "content-type": "application/json" },
     body: JSON.stringify(signed),
     redirect: "manual",
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(client.timeoutMs ?? 60000),
   });
   const response = await (client.transport
     ? client.transport(request)

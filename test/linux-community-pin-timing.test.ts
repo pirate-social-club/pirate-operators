@@ -1128,31 +1128,35 @@ test("all three release_pin roles remove redundant audio/read/ready calls while 
   assert.equal(h.getAdds(), 3);
 });
 
-test("injected-delay 1:1 WAN qualification times audio, lyrics, and post_manifest against the unchanged 60s managedRequest client with >= 20s headroom", { timeout: 180000 }, async (t) => {
-  // Real 1:1 wall-clock delays matching the observed live host-94 component
-  // medians from reh2-gen2-live-timings.json (plus Pinata 2s cap -> Filebase
-  // fallback and 1s Filebase add). Explicitly injected delays, distinct from
-  // actual live WAN runs.
+test("scaled 1:4 WAN qualification times audio, lyrics, and post_manifest against the managedRequest deadline and provider fallback with >= 1/3 headroom", { timeout: 60000 }, async (t) => {
+  // Uniform 1:4 scaled delays preserving exact observed live host-94 component
+  // ratios from reh2-gen2-live-timings.json (plus Pinata timeout -> Filebase
+  // fallback and Filebase add) against a matching 1:4 scaled managedRequest
+  // deadline (15s vs production 60s), asserting proportional >= 5s (>= 20s at 1:1)
+  // headroom and verifying real AbortSignal.timeout enforcement on overrun.
+  const scale = 4;
+  const deadlineMs = 60_000 / scale;
   const h = await communityPinHarness({
-    originCallDelayMs: 2_300,
-    workerStatusDelayMs: 6_200,
-    attachmentDelayMs: 2_100,
-    configReadDelayMs: 680,
-    grantReconcileDelayMs: 1_200,
-    pinLsDelayMs: 300,
-    addDelayMs: 1_000,
-    pinataDelayMs: 10_000,
-    pinataTimeoutMs: 2_000,
-    filebaseGatewayDelayMs: 200,
+    originCallDelayMs: 2_300 / scale,
+    workerStatusDelayMs: 6_200 / scale,
+    attachmentDelayMs: 2_100 / scale,
+    configReadDelayMs: 680 / scale,
+    grantReconcileDelayMs: 1_200 / scale,
+    pinLsDelayMs: 300 / scale,
+    addDelayMs: 1_000 / scale,
+    pinataDelayMs: 10_000 / scale,
+    pinataTimeoutMs: 2_000 / scale,
+    filebaseGatewayDelayMs: 200 / scale,
   });
   t.after(() => h.dispose());
 
+  const client = { ...h.client, timeoutMs: deadlineMs };
   const results: Record<string, { elapsedMs: number; headroomMs: number; canonicalCalls: number; workerStatusCalls: number }> = {};
   for (const role of ["audio", "lyrics", "post_manifest"] as const) {
     h.reset();
     const t0 = Date.now();
     const res = await managedRequest(
-      h.client,
+      client,
       "/v1/owner-releases/pin",
       "release_pin",
       { context: h.input.context, role },
@@ -1161,16 +1165,50 @@ test("injected-delay 1:1 WAN qualification times audio, lyrics, and post_manifes
     assert.equal(res.status, 200, `${role} failed with ${res.status}`);
     results[role] = {
       elapsedMs,
-      headroomMs: 60_000 - elapsedMs,
+      headroomMs: deadlineMs - elapsedMs,
       canonicalCalls: h.counts.canonicalCalls,
       workerStatusCalls: h.counts.workerStatusCalls,
     };
   }
   const worst = Math.max(...Object.values(results).map((r) => r.elapsedMs));
-  t.diagnostic(`injected_wan_1to1_results=${JSON.stringify({ results, worstElapsedMs: worst, worstHeadroomMs: 60_000 - worst })}`);
+  t.diagnostic(`injected_wan_scaled_results=${JSON.stringify({ scale, deadlineMs, results, worstElapsedMs: worst, worstHeadroomMs: deadlineMs - worst })}`);
   assert.ok(
-    60_000 - worst >= 20_000,
-    `expected >= 20s headroom on unchanged 60s client, got worst=${worst}ms (${JSON.stringify(results)})`,
+    deadlineMs - worst >= 20_000 / scale,
+    `expected >= ${20_000 / scale}ms headroom on ${deadlineMs}ms deadline, got worst=${worst}ms (${JSON.stringify(results)})`,
   );
   assert.equal(h.getAdds(), 3);
+
+  // Verify managedRequest attaches a real AbortSignal.timeout matching timeoutMs on overrun.
+  await assert.rejects(
+    managedRequest(
+      {
+        ...h.client,
+        timeoutMs: 150,
+        transport: (req) =>
+          new Promise<Response>((resolve, reject) => {
+            if (req.signal?.aborted) {
+              reject(req.signal.reason ?? new Error("aborted"));
+              return;
+            }
+            const onAbort = () => reject(req.signal.reason ?? new Error("aborted"));
+            req.signal?.addEventListener("abort", onAbort, { once: true });
+            h.client.transport(req).then(
+              (res) => {
+                req.signal?.removeEventListener("abort", onAbort);
+                resolve(res);
+              },
+              (err) => {
+                req.signal?.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+            );
+          }),
+      },
+      "/v1/owner-releases/pin",
+      "release_pin",
+      { context: h.input.context, role: "audio" },
+    ),
+    (err: unknown) =>
+      err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
+  );
 });

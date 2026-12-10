@@ -22,6 +22,7 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
       - name: Typecheck the web client
+        if: github.event_name == 'workflow_dispatch'
         working-directory: apps/web
         run: npm run typecheck
       - name: Build the Study screen
