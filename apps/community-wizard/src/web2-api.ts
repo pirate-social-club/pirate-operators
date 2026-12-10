@@ -120,8 +120,9 @@ export function createWeb2WizardClient(
       );
     }
     if (!response.body)
-      throw Error(
-        "The runner returned an incomplete response. Retain the original request.",
+      throw Object.assign(
+        Error("The runner returned an incomplete response. Retain the original request."),
+        { status: response.status },
       );
     const reader = response.body.getReader(),
       chunks: Uint8Array[] = [];
@@ -150,8 +151,9 @@ export function createWeb2WizardClient(
     try {
       value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(all));
     } catch {
-      throw Error(
-        "The runner reply is incomplete. Reconcile the original request.",
+      throw Object.assign(
+        Error("The runner reply is incomplete. Reconcile the original request."),
+        { status: response.status },
       );
     }
     if (!response.ok)

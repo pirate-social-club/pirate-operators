@@ -4,11 +4,38 @@ import test from "node:test";
 import { isInstallationStartTimeout } from "../server/web2-setup.ts";
 import {
   isRecoverableSavedInstallView,
+  isWeb2SessionEnded,
   safeErrorCode,
   shouldPollWeb2State,
   stoppedFailureFromError,
   stoppedStatusPresentation,
 } from "../src/setup/setup-failure.ts";
+import { createWeb2WizardClient } from "../src/web2-api.ts";
+
+test("the Wizard client distinguishes pairing and CSRF denials from other HTTP errors", async () => {
+  const snapshot = {
+    available: true,
+    csrf: "a".repeat(64),
+    view: { revision: 1 },
+  } as Awaited<ReturnType<ReturnType<typeof createWeb2WizardClient>["state"]>>;
+  const responses = [
+    { status: 401, body: "Unavailable", ended: true },
+    { status: 403, body: '{"error":"operator_authorization_required"}', ended: true },
+    { status: 403, body: '{"error":"Setup session expired. Reload the page."}', ended: true },
+    { status: 403, body: "Forbidden", ended: false },
+    { status: 503, body: "Unavailable", ended: false },
+  ];
+  for (const { status, body, ended } of responses) {
+    const client = createWeb2WizardClient(async () => new Response(body, { status }));
+    for (const request of [() => client.state(), () => client.send("telegram-check", {}, snapshot)]) {
+      await assert.rejects(request, (error: unknown) => {
+        assert.equal((error as { status?: unknown }).status, status);
+        assert.equal(isWeb2SessionEnded(error), ended);
+        return true;
+      });
+    }
+  }
+});
 
 test("stoppedFailureFromError keeps validated runner codes and hides non-runner internals", () => {
   const runnerError = Object.assign(
@@ -31,7 +58,7 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
   });
   assert.deepEqual(stoppedFailureFromError(localError), {
     kind: "stopped",
-    message: "internal stack detail",
+    message: "This step did not complete.",
   });
 
   // Invalid runner error codes are filtered out.
@@ -41,7 +68,7 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
   });
   assert.deepEqual(stoppedFailureFromError(badRunner), {
     kind: "stopped",
-    message: "line 1\nline 2",
+    message: "This step did not complete.",
   });
 });
 

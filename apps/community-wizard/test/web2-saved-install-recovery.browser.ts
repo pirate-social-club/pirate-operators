@@ -24,17 +24,17 @@ interface RecordedPost {
   body: Record<string, unknown> | null;
 }
 
-async function prepareGen2SavedInstallDeadline(
+async function prepareGen2InstallApproval(
   page: Page,
   context: BrowserContext,
-  options: { telegram: boolean; timeoutShape?: "abort-timeout" | "timeout" },
+  telegram: boolean,
 ) {
   const signingOrigin = "https://signing.fixture.example";
   const f = await hostedWizardFixture({
     publishing: true,
     signingOrigin,
     scriptedInstallation: true,
-    telegram: options.telegram,
+    telegram,
   });
 
   // Drive gen-1 through install, registration, and publishing, then retire
@@ -182,7 +182,16 @@ async function prepareGen2SavedInstallDeadline(
   const preparedGen2 = await f.state();
   const gen2Plan = preparedGen2.installPlan!;
   expect(gen2Plan.binding.generation).toBe(gen1Plan.binding.generation + 1);
+  return { f, gen2Plan, broadcastsAfterGen1, signedTypes, posts, heading, initiateWindow };
+}
 
+async function prepareGen2SavedInstallDeadline(
+  page: Page,
+  context: BrowserContext,
+  options: { telegram: boolean; timeoutShape?: "abort-timeout" | "timeout" },
+) {
+  const approval = await prepareGen2InstallApproval(page, context, options.telegram);
+  const { f, broadcastsAfterGen1, signedTypes, posts, heading, initiateWindow } = approval;
   // Trigger the saved-install startup deadline (AbortError/ABORT_ERR caused by
   // TimeoutError, or direct TimeoutError -> HTTP 503 web2_installation_start_timeout)
   // leaving status unavailable before public ingress starts.
@@ -222,13 +231,8 @@ async function prepareGen2SavedInstallDeadline(
   expect(firstInstallPost?.code).toBe("web2_installation_start_timeout");
 
   return {
-    f,
-    gen2Plan,
-    broadcastsAfterGen1,
+    ...approval,
     appliesAfterDeadline: f.applies(),
-    signedTypes,
-    posts,
-    heading,
   };
 }
 
@@ -355,6 +359,236 @@ test("saved-install stopped screen reconciles external completion to live and om
     ]);
   } finally {
     await withoutTelegram.f.close();
+    process.chdir(previous);
+  }
+});
+
+test("the pairing proxy's 403 ends a stopped saved-install session and cancels state polling", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  await page.clock.install();
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const { f, heading, posts, signedTypes } = await prepareGen2SavedInstallDeadline(page, context, { telegram: false });
+  try {
+    const postsAtStop = posts.length;
+    let deniedPolls = 0;
+    await page.route("**/api/web2/state", (route) => {
+      deniedPolls++;
+      return route.fulfill({ status: 403, json: { error: "operator_authorization_required" } });
+    });
+    await expect(heading("Setup session ended")).toBeVisible({ timeout: 5_000 });
+    await page.clock.fastForward(6_000);
+    expect(deniedPolls).toBe(1);
+    expect(posts).toHaveLength(postsAtStop);
+    expect(signedTypes).toEqual(["OwnerPublishingAuthorization", "InstallationPlan"]);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("a publishing action's coded 403 shows its error while the pairing stays active", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, grantWindowSeconds: -1 });
+  try {
+    await f.send("prepare", f.prepareInput);
+    const enrollment = await f.send("resume-prepare", {});
+    await f.send("authorize", { signature: await f.sign(enrollment.challenge) });
+    const install = await f.send("installation-prepare", {});
+    await f.send("install", {
+      planId: install.installPlan!.planId,
+      planDigest: install.installPlan!.planDigest,
+      approved: true,
+      installationSignature: await f.sign(install.installationChallenge),
+    });
+    await f.mine();
+    await f.send("reconcile", {});
+
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(page.getByRole("heading", { name: "Turn on publishing" })).toBeVisible();
+
+    const code = "owner_grant_outside_window";
+    const denial = page.waitForResponse((response) => response.url().endsWith("/api/web2/publishing-prepare"));
+    const stateRead = page.waitForResponse((response) => response.url().endsWith("/api/web2/state") &&
+      response.request().method() === "GET" && response.ok(), { timeout: 5_000 });
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    const [reply] = await Promise.all([
+      denial,
+      stateRead,
+      expect(page.getByRole("heading", { name: "Setup stopped" })).toBeVisible(),
+    ]);
+    expect(reply.status()).toBe(403);
+    await expect(page.locator(`[data-error-code="${code}"]`)).toBeVisible();
+    await expect(page.getByText(
+      "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+      { exact: true },
+    )).toBeVisible();
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("a lost install approval reply recovers a slow start with one signature and one apply", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const { f, gen2Plan, heading, signedTypes, broadcastsAfterGen1, initiateWindow } =
+    await prepareGen2InstallApproval(page, context, false);
+  try {
+    const applies = f.applies();
+    let installRequests = 0;
+    let manifestRequests = 0;
+    context.on("request", (request) => {
+      if (request.url().endsWith("/api/web2/install")) installRequests++;
+      if (request.url().endsWith("/operator-signing/manifest.json")) manifestRequests++;
+    });
+    f.startSlowly(3);
+    const lostApproval = page.waitForEvent("requestfailed", (request) => request.url().endsWith("/api/web2/install"));
+    await page.route("**/api/web2/install", async (route) => {
+      const saved = await route.fetch();
+      expect(saved.status()).toBe(200);
+      await route.abort("failed");
+    }, { times: 1 });
+    await initiateWindow("Approve");
+    await lostApproval;
+    await expect(heading("Setup stopped")).toBeVisible();
+    expect((await f.state()).installationApproved).toBe(true);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(heading("Installing your community")).toBeVisible();
+    await expect(page.getByText("Starting it", { exact: true })).toBeVisible();
+    await expect(heading("Your community is live")).toBeVisible({ timeout: 25_000 });
+    expect((await f.state()).installPlan?.planDigest).toBe(gen2Plan.planDigest);
+    expect(f.applies()).toBe(applies + 1);
+    expect(f.broadcasts()).toBe(broadcastsAfterGen1);
+    expect(signedTypes).toEqual(["OwnerPublishingAuthorization", "InstallationPlan"]);
+    expect(installRequests).toBe(1);
+    expect(manifestRequests).toBe(0);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("a lost storage save still reconciles its original request when install finishes elsewhere", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const { f, gen2Plan, heading, signedTypes } = await prepareGen2InstallApproval(page, context, false);
+  try {
+    const install = await f.state();
+    const installSignature = await f.sign(install.installationChallenge);
+    const requestIds: unknown[] = [];
+    page.on("request", (request) => {
+      if (/\/api\/web2\/storage-(save|reconcile)$/.test(request.url()))
+        requestIds.push(request.postDataJSON().requestId);
+    });
+    await page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: "Storage", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    f.filebase.accepted.set("fixture-storage-replacement", 4);
+    const checks = () => f.filebase.calls.filter(({ path }) => path.includes("/pin/ls")).length;
+    const checksBefore = checks();
+    await page.route("**/api/web2/storage-save", async (route) => {
+      expect((await route.fetch()).status()).toBe(200);
+      await f.send("install", {
+        planId: gen2Plan.planId,
+        planDigest: gen2Plan.planDigest,
+        approved: true,
+        installationSignature: installSignature,
+      });
+      await route.abort("failed");
+    }, { times: 1 });
+    await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
+    await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading("Setup stopped")).toBeVisible();
+    expect(requestIds).toHaveLength(2);
+    expect(requestIds[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(requestIds[1]).toBe(requestIds[0]);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(heading("Your community is live")).toBeVisible();
+    expect(requestIds).toEqual(Array(3).fill(requestIds[0]));
+    expect((await f.state()).mediaStorage?.pinCount).toBe(4);
+    expect(checks()).toBe(checksBefore + 1);
+    expect(signedTypes).toEqual(["OwnerPublishingAuthorization"]);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("an unconfirmed install completing elsewhere leaves failed storage reconciliation stopped until retry", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const { f, gen2Plan, heading } = await prepareGen2InstallApproval(page, context, false);
+  try {
+    const install = await f.state();
+    const approvedPlan = { planId: gen2Plan.planId, planDigest: gen2Plan.planDigest, approved: true };
+    const installSignature = await f.sign(install.installationChallenge);
+    const storageRequests: { action: string; requestId: string }[] = [];
+    let installRequests = 0;
+    let stateReads = 0;
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (!path.startsWith("/api/web2/")) return;
+      const action = path.slice("/api/web2/".length);
+      if (action === "state") stateReads++;
+      if (action === "install" || action === "installation-observe") installRequests++;
+      if (action === "storage-save" || action === "storage-reconcile")
+        storageRequests.push({ action, requestId: request.postDataJSON().requestId });
+    });
+
+    await page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: "Storage", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    f.filebase.accepted.set("fixture-storage-replacement", 4);
+    await page.route("**/api/web2/storage-save", async (route) => {
+      expect((await route.fetch()).status()).toBe(200);
+      await route.abort("failed");
+    }, { times: 1 });
+    await page.route("**/api/web2/storage-reconcile", async (route) => {
+      f.timeoutNextApply();
+      const timeout = await f.post("install", { ...approvedPlan, installationSignature: installSignature });
+      expect(timeout.status).toBe(503);
+      expect(timeout.body.code).toBe("web2_installation_start_timeout");
+      await route.abort("failed");
+    }, { times: 1 });
+    const stoppedState = page.waitForResponse(async (response) => {
+      if (!response.url().endsWith("/api/web2/state") || !response.ok()) return false;
+      return (await response.json()).view.installationUnconfirmed === true;
+    }, { timeout: 10_000 });
+    await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    expect((await (await stoppedState).json()).view.installationApproved).toBe(true);
+    await expect(heading("Setup stopped")).toBeVisible();
+    const requestId = storageRequests[0]?.requestId;
+    expect(requestId).toMatch(/^[0-9a-f]{32}$/);
+    expect(storageRequests).toEqual([
+      { action: "storage-save", requestId },
+      { action: "storage-reconcile", requestId },
+    ]);
+
+    const readsAtStop = stateReads;
+    await f.send("install", approvedPlan);
+    expect((await f.state()).observation?.state).toBe("running");
+    await page.waitForTimeout(3_200);
+    await expect(heading("Setup stopped")).toBeVisible();
+    expect(stateReads).toBe(readsAtStop);
+
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(heading("Your community is live")).toBeVisible();
+    expect(storageRequests).toEqual([
+      { action: "storage-save", requestId },
+      { action: "storage-reconcile", requestId },
+      { action: "storage-reconcile", requestId },
+    ]);
+    expect(installRequests).toBe(0);
+    expect((await f.state()).mediaStorage?.pinCount).toBe(4);
+  } finally {
+    await f.close();
     process.chdir(previous);
   }
 });

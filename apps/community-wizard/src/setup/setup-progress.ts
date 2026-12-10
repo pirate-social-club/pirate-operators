@@ -21,6 +21,14 @@ export interface ProgressFacts {
   operations?: ReadonlyArray<{ kind: "registration" | "topup"; state: string }>;
   /** Recipients the service funds with one top-up each; 0 when funding is unavailable. */
   fundedRecipients?: number;
+  /** Durable post-enrollment activity activation facts from the runner sidecar. */
+  activation?: {
+    transactionHash?: string | null;
+    confirmedOnChain?: boolean;
+    waitingForSafeBlock?: boolean;
+    pending?: boolean;
+    live?: boolean;
+  } | null;
 }
 
 export interface WaitProgress {
@@ -32,11 +40,24 @@ export interface WaitProgress {
 const INSTALLING = ["Setting up the app", "Starting it"];
 const REGISTERING = ["Recording your community", "Waiting for the network to confirm"];
 const FUNDING = "Topping up network fees";
+const ACTIVATING_ACTIVITIES = [
+  "Transaction submitted",
+  "Waiting for safe block confirmation",
+  "Turning on activities on your server",
+];
 
 export function waitProgress(kind: WaitKind, facts: ProgressFacts): WaitProgress | undefined {
   if (kind === "installing")
     // Only a starting host places the install: the app is set up and starting.
     return facts.observation?.state === "starting" ? { steps: INSTALLING, current: 1 } : undefined;
+  if (kind === "activating-activities") {
+    const activation = facts.activation;
+    // Only a durably saved activation transaction places the wait.
+    if (!activation?.transactionHash) return undefined;
+    if (activation.live) return { steps: ACTIVATING_ACTIVITIES, current: ACTIVATING_ACTIVITIES.length };
+    if (activation.confirmedOnChain) return { steps: ACTIVATING_ACTIVITIES, current: 2 };
+    return { steps: ACTIVATING_ACTIVITIES, current: 1 };
+  }
   if (kind !== "registering") return undefined;
   const operations = facts.operations ?? [];
   const registration = operations.find((op) => op.kind === "registration");

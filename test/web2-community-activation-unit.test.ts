@@ -38,6 +38,7 @@ import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import {
   canonical,
+  CommunityError,
   hashJson,
   hashText,
 } from "../packages/community/common.ts";
@@ -1944,6 +1945,21 @@ if (cmd[0] === "info") {
     } finally {
       await prodInputs.closeControl();
     }
+
+    // 5. Request-path missing web2-original.json with activation file present throws
+    //    coded 409 CommunityError (never raw AssertionError).
+    await writeFile(
+      join(stateBase, "admission-b/web2-private-practice-activation.json"),
+      canonical(signedActivation) + "\n",
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => binderB.retained(),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.status === 409 &&
+        err.code === "web2_private_practice_activation_plan_missing",
+    );
   } finally {
     await keyAgent?.close();
     if (sockSrv) {

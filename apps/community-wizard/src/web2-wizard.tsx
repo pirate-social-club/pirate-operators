@@ -31,9 +31,15 @@ import {
 } from "./setup/setup-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
+  ACTIVATION_OBSERVE_MS,
+  ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+  classifyObserveFailure,
+  isActivationPendingError,
   isRecoverableSavedInstallView,
+  isWeb2SessionEnded,
   shouldPollWeb2State,
   stoppedFailureFromError,
+  type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
 import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
 import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
@@ -56,14 +62,14 @@ import "./setup/setup.css";
 
 type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "speech" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
+const installRecovery = { action: "install" } as const;
+type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
 type Failure =
-  | {
-      kind: "stopped";
-      message: string;
-      code?: string;
+  | (StoppedFailureBase & {
+      recovery?: Recovery;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
-    }
+    })
   | { kind: "approval"; error: ApprovalError }
   | { kind: "connection-lost" }
   | { kind: "session-ended" };
@@ -146,45 +152,50 @@ export function Web2Wizard() {
    * shows the connection page; an ended pairing shows the session page. */
   async function perform(
     work: () => Promise<Web2Snapshot>,
-    readOnly = false,
-    /** A failure this accepts is temporary: setup keeps going on fresh state. */
-    transient?: (e: unknown) => boolean,
-    retry?: () => Promise<Web2Snapshot>,
+    options: {
+      readOnly?: boolean;
+      /** A failure this accepts is temporary: setup keeps going on fresh state. */
+      transient?: (e: unknown) => boolean;
+      recovery?: Recovery;
+    } = {},
   ) {
+    const { readOnly, transient, recovery } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
     setBusy(true);
     try {
       setSnapshot(await work());
       return true;
     } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return false;
+      }
       if (transient?.(e)) {
         try {
           setSnapshot(await api.state());
         } catch (lost) {
-          setFailure({ kind: (lost as { status?: number }).status === 401 ? "session-ended" : "connection-lost" });
+          setFailure({ kind: isWeb2SessionEnded(lost) ? "session-ended" : "connection-lost" });
         }
         return false;
       }
-      const speechBlocked = (e as { code?: string })?.code === "web2_speech_credential_required";
+      const stopped = stoppedFailureFromError(e);
+      const speechBlocked = stopped.code === "web2_speech_credential_required";
       if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
       else if (!speechBlocked) {
         setFailure({
-          ...stoppedFailureFromError(e),
-          ...(retry ? { retry } : {}),
+          ...stopped,
+          recovery,
         });
       }
       try {
         setSnapshot(await api.state());
-        if (failure()?.kind === "stopped" && nextStage().page === "live") {
-          attempted.clear();
-          temporaryFailures.clear();
-          observedSince.clear();
-          conflicted.clear();
+        if (recovery?.action === "install" && failure()?.kind === "stopped" && nextStage().page === "live") {
+          resetAttempts();
           setFailure(null);
           return true;
         }
       } catch (lost) {
-        setFailure({ kind: (lost as { status?: number }).status === 401 ? "session-ended" : "connection-lost" });
+        setFailure({ kind: isWeb2SessionEnded(lost) ? "session-ended" : "connection-lost" });
       }
       return false;
     } finally {
@@ -195,7 +206,7 @@ export function Web2Wizard() {
     api.send(action, input, snapshot()!);
 
   onSettled(() => {
-    void perform(() => api.state(), true);
+    void perform(() => api.state(), { readOnly: true });
   });
   // A reloaded tab can attach while a long host operation is still running,
   // and a saved-install stop can complete externally: poll read-only state
@@ -204,39 +215,35 @@ export function Web2Wizard() {
   createEffect(
     () => {
       const f = failure();
-      const v = view();
-      const savedInstallStopped =
-        f?.kind === "stopped" &&
-        (f.retry === retrySavedInstall || Boolean(v && isRecoverableSavedInstallView(v)));
       return shouldPollWeb2State({
-        viewBusy: Boolean(v?.busy),
+        viewBusy: Boolean(view()?.busy),
         localBusy: busy(),
         failureKind: f?.kind,
-        savedInstallStopped,
+        savedInstallStopped: f?.kind === "stopped" && f.recovery?.action === "install",
       });
     },
     (poll) => {
       if (!poll) return;
       let cancelled = false;
       const timer = window.setInterval(() => {
-        if (!cancelled && !busy())
+        if (!cancelled && !busy()) {
+          const previousFailure = failure();
           void api
             .state()
             .then((next) => {
-              if (cancelled) return;
+              if (cancelled || busy() || failure() !== previousFailure) return;
               setSnapshot(next);
-              if (failure()?.kind === "stopped" && nextStage().page === "live") {
-                attempted.clear();
-                temporaryFailures.clear();
-                observedSince.clear();
-                conflicted.clear();
+              if (previousFailure?.kind === "stopped" && previousFailure.recovery?.action === "install" &&
+                  nextStage().page === "live") {
+                resetAttempts();
                 setFailure(null);
               }
             })
-            .catch((e: { status?: number }) => {
+            .catch((e: unknown) => {
               // An ended pairing cannot recover by polling; a dropped read can.
-              if (!cancelled && e?.status === 401) setFailure({ kind: "session-ended" });
+              if (!cancelled && isWeb2SessionEnded(e)) setFailure({ kind: "session-ended" });
             });
+        }
       }, 1500);
       return () => {
         cancelled = true;
@@ -410,7 +417,9 @@ export function Web2Wizard() {
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
-    if (!(await perform(() => send("storage-reconcile", { requestId })))) return;
+    if (!(await perform(() => send("storage-reconcile", { requestId }), {
+      recovery: { action: "storage-reconcile", requestId },
+    }))) return;
     if (pending() === requestId) {
       clearPendingRequest();
       setPending(null);
@@ -433,7 +442,6 @@ export function Web2Wizard() {
     input: Record<string, unknown>,
   ): Promise<Web2SpeechOutcome | null> {
     if (busy() || view()?.busy) return null;
-    const ended = (e: unknown) => (e as { status?: number }).status === 401;
     setBusy(true);
     try {
       const snap = await send(action, input);
@@ -441,14 +449,14 @@ export function Web2Wizard() {
       const reply = snap.view.outcome;
       return reply?.action.startsWith("speech-") ? (reply as Web2SpeechOutcome) : null;
     } catch (e) {
-      if (ended(e)) {
+      if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
         return null;
       }
       try {
         setSnapshot(await api.state());
       } catch (lost) {
-        if (ended(lost)) setFailure({ kind: "session-ended" });
+        if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
       }
       return null;
     } finally {
@@ -514,7 +522,6 @@ export function Web2Wizard() {
     input: Record<string, unknown>,
   ): Promise<Web2TelegramOutcome | null> {
     if (busy() || view()?.busy) return null;
-    const ended = (e: unknown) => (e as { status?: number }).status === 401;
     setBusy(true);
     try {
       const snap = await send(action, input);
@@ -522,14 +529,14 @@ export function Web2Wizard() {
       const reply = snap.view.outcome;
       return reply?.action.startsWith("telegram-") ? (reply as Web2TelegramOutcome) : null;
     } catch (e) {
-      if (ended(e)) {
+      if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
         return null;
       }
       try {
         setSnapshot(await api.state());
       } catch (lost) {
-        if (ended(lost)) setFailure({ kind: "session-ended" });
+        if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
       }
       return null;
     } finally {
@@ -769,8 +776,8 @@ export function Web2Wizard() {
           string,
           () => Promise<Web2Snapshot>,
           then?:
-            | { every: number; budget?: number; unsettled?: string; retry?: () => Promise<Web2Snapshot> }
-            | { unsettled: string; retry?: () => Promise<Web2Snapshot> },
+            | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; recovery?: typeof installRecovery }
+            | { unsettled: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery },
         ];
       }
     | { page: "failed"; message: string }
@@ -868,7 +875,7 @@ export function Web2Wizard() {
               every: OBSERVE_MS,
               budget: INSTALL_STARTUP_BUDGET_MS,
               unsettled: "Install was not confirmed.",
-              retry: retrySavedInstall,
+              recovery: installRecovery,
             },
           ],
         };
@@ -878,14 +885,14 @@ export function Web2Wizard() {
         return {
           page: "wait",
           kind: "installing",
-          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", retry: retrySavedInstall }],
+          auto: ["install-check", observeInstall, { unsettled: "Install was not confirmed.", recovery: installRecovery }],
         };
       }
       if (v.installationApproved)
         return {
           page: "wait",
           kind: "installing",
-          auto: ["install", install, { unsettled: "Install was not confirmed.", retry: retrySavedInstall }],
+          auto: ["install", install, { unsettled: "Install was not confirmed.", recovery: installRecovery }],
         };
       return { page: "approve", kind: "install", approve: install };
     };
@@ -990,7 +997,12 @@ export function Web2Wizard() {
           auto: [
             "activation-reconcile",
             () => send("activation-reconcile"),
-            { every: OBSERVE_MS },
+            {
+              every: ACTIVATION_OBSERVE_MS,
+              budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+              unsettled: "Activation is still waiting for safe block confirmation.",
+              unsettledCode: "web2_activation_safe_block_pending",
+            },
           ],
         };
       }
@@ -1001,7 +1013,15 @@ export function Web2Wizard() {
         kind: "activate",
         approve: async () => {
           const transactionHash = await executeActivationBatch(batch, requestDigest);
-          return send("activation-confirm", { transactionHash, requestDigest });
+          try {
+            return await send("activation-confirm", { transactionHash, requestDigest });
+          } catch (error) {
+            if (isActivationPendingError(error)) {
+              const fresh = await api.state();
+              if (fresh.view.activation?.transactionHash === transactionHash) return fresh;
+            }
+            throw error;
+          }
         },
       };
     }
@@ -1013,6 +1033,7 @@ export function Web2Wizard() {
       observation: v.observation,
       operations: v.enrollment?.operations,
       fundedRecipients: v.fundingAvailable ? v.recipients.length : 0,
+      activation: v.activation,
     });
   };
   const recoveringEffect = () => {
@@ -1021,6 +1042,7 @@ export function Web2Wizard() {
     return Boolean(
       v.publishing?.pending ||
         v.activation?.pending ||
+        v.activation?.waitingForSafeBlock ||
         v.installationUnconfirmed ||
         v.observation?.state === "starting" ||
         v.registrationRetryRequired,
@@ -1046,9 +1068,14 @@ export function Web2Wizard() {
       // run of temporary (503) failures; mutations never do.
       const observe = Boolean(then && "every" in then);
       const temporary = (e: unknown) => {
-        const count = (temporaryFailures.get(key) ?? 0) + 1;
-        temporaryFailures.set(key, count);
-        return (e as { status?: number })?.status === 503 && count <= OBSERVE_TEMPORARY_LIMIT;
+        const decision = classifyObserveFailure({
+          key,
+          error: e,
+          temporaryCount: temporaryFailures.get(key) ?? 0,
+          temporaryLimit: OBSERVE_TEMPORARY_LIMIT,
+        });
+        temporaryFailures.set(key, decision.nextTemporaryCount);
+        return decision.tolerate;
       };
       // Another client moved first: the runner refused this step on its
       // revision check before any effect. Re-read state. A new stage runs at
@@ -1060,14 +1087,12 @@ export function Web2Wizard() {
         return true;
       };
       const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
-      // Only saved-install recovery may attach across a failed step; never
-      // attach a mutating retry (such as redeem) when a read-only status check fails.
-      const retryAction =
-        then && "retry" in then && then.retry === retrySavedInstall
-          ? retrySavedInstall
-          : undefined;
+      const recovery = then?.recovery;
       const attempt = () =>
-        void perform(run, false, settle, retryAction).then((ok) => {
+        void perform(run, {
+          recovery,
+          transient: settle,
+        }).then((ok) => {
           if (!ok) return;
           temporaryFailures.delete(key);
           conflicted.delete(key);
@@ -1086,19 +1111,21 @@ export function Web2Wizard() {
           // A one-shot step refused before any effect: ask again on the
           // cadence, and stop if another client keeps moving first.
           if (refused > OBSERVE_TEMPORARY_LIMIT) {
-            setFailure({ kind: "stopped", message: "Setup is continuing in another tab." });
+            const message = "Setup is continuing in another tab.";
+            setFailure({ kind: "stopped", message, detail: message, recovery });
             return;
           }
           const timer = window.setTimeout(attempt, OBSERVE_MS);
           return () => window.clearTimeout(timer);
         }
-        if (then) setFailure({ kind: "stopped", message: then.unsettled, retry: then.retry });
+        if (then) setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
         return;
       }
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
         if (Date.now() - observedSince.get(key)! >= then.budget) {
-          setFailure({ kind: "stopped", message: then.unsettled ?? "Setup did not finish.", retry: then.retry });
+          const message = then.unsettled ?? "Setup did not finish.";
+          setFailure({ kind: "stopped", message, detail: message, code: then.unsettledCode, recovery });
           return;
         }
       }
@@ -1134,28 +1161,27 @@ export function Web2Wizard() {
       setInstalling(false);
     }
   }
-  function tryAgain() {
-    const explicit = failure();
+  function resetAttempts() {
     attempted.clear();
     temporaryFailures.clear();
     observedSince.clear();
     conflicted.clear();
-    if (explicit?.kind === "stopped" && explicit.retry) {
-      setFailure(null);
-      const nextRetry =
-        explicit.retry === retrySavedInstall ? retrySavedInstall : undefined;
-      void perform(explicit.retry, false, undefined, nextRetry);
-      return;
-    }
-    const currentView = view();
-    if (explicit?.kind === "stopped" && currentView && isRecoverableSavedInstallView(currentView)) {
-      setFailure(null);
-      void perform(retrySavedInstall, false, undefined, retrySavedInstall);
-      return;
-    }
+  }
+  function tryAgain() {
+    const currentFailure = failure();
+    const stopped = currentFailure?.kind === "stopped" ? currentFailure : undefined;
+    resetAttempts();
     setFailure(null);
-    const lost = pending();
-    void perform(() => api.state(), true).then((ok) => {
+    if (stopped?.recovery?.action === "install") {
+      void perform(retrySavedInstall, { recovery: installRecovery });
+      return;
+    }
+    if (stopped?.retry) {
+      void perform(stopped.retry);
+      return;
+    }
+    const lost = stopped?.recovery?.action === "storage-reconcile" ? stopped.recovery.requestId : pending();
+    void perform(() => api.state(), { readOnly: true }).then((ok) => {
       if (ok && lost) void reconcileStorage(lost);
     });
   }
@@ -1203,7 +1229,7 @@ export function Web2Wizard() {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} kind="stopped" onAction={tryAgain} />
+                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} />
                 </div>
               );
             })()}
@@ -1323,12 +1349,10 @@ export function Web2Wizard() {
                 kind={s().kind}
                 onApprove={() => {
                   setFailure(null);
-                  void perform(
-                    s().approve,
-                    false,
-                    undefined,
-                    s().kind === "install" ? retrySavedInstall : undefined,
-                  );
+                  const approval = s();
+                  void perform(approval.approve, {
+                    recovery: approval.kind === "install" ? installRecovery : undefined,
+                  });
                 }}
                 rows={approvalRows(s().kind)}
                 total={view()?.activation ? 4 : 3}

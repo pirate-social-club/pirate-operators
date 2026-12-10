@@ -19,6 +19,11 @@ import {
   parseWeb2ProfileDocument,
   web2ProfileDocument,
 } from "../../packages/community/web2-directory.ts";
+import {
+  DEFAULT_LOG_CHUNK_BLOCKS,
+  scanChunkedLogs,
+  type ChunkedLogScanOptions,
+} from "../../packages/community/directory-log-pages.ts";
 import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
 import {
   bindWeb2RegistrationTransaction,
@@ -84,6 +89,8 @@ export interface Web2ChainAuthority {
    * LearningResultsV5 contract and approved current principals while preserving
    * rev 1 registration history and immutable origin/posts identity. */
   privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
+  /** Optional chunking/retry bounds for cold-boot CommunityBound eth_getLogs scans. */
+  logScan?: ChunkedLogScanOptions;
 }
 export interface Web2EnrollmentEvidence {
   schema: "pirate.linux-web2-enrollment-evidence/1";
@@ -173,11 +180,13 @@ export function ownWeb2ChainAuthority(
         });
       })()
     : undefined;
+  const logScan = input.logScan ? Object.freeze({ ...input.logScan }) : undefined;
   const result = {
     ...input,
     deployment: structuredClone(input.deployment),
     registrar: address(input.registrar),
     ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
+    ...(logScan ? { logScan } : {}),
   };
   assert(typeof result.now === "function" && typeof result.send === "function");
   assert(
@@ -482,6 +491,52 @@ export async function authenticateWeb2InstallationAuthorization(
   };
 }
 
+/** Scan CommunityBound logs across [profile.deploymentBlock, safeBlockNumber]
+ * in bounded chunks with per-chunk retry and adaptive narrowing, preserving the
+ * canonical safe-block upper bound and unique-binding invariant. */
+export async function readCommunityBoundLogs(
+  client: PublicClient,
+  profile: Pick<
+    ReturnType<typeof parseWeb2ProfileDocument>,
+    "directory" | "communityId" | "deploymentBlock"
+  >,
+  safeBlockNumber: bigint,
+  options?: ChunkedLogScanOptions,
+) {
+  insist(
+    safeBlockNumber >= profile.deploymentBlock,
+    "install_safe_view_unavailable",
+    503,
+  );
+  const event = directoryV3Abi.find(
+    (row) => row.type === "event" && row.name === "CommunityBound",
+  );
+  assert(event, "directory_binding_event_unavailable");
+  const logs = await scanChunkedLogs(
+    profile.deploymentBlock,
+    safeBlockNumber,
+    (fromBlock, toBlock) =>
+      client.getLogs({
+        address: profile.directory,
+        event,
+        args: { communityId: profile.communityId },
+        fromBlock,
+        toBlock,
+        strict: true,
+      }),
+    {
+      chunkBlocks: DEFAULT_LOG_CHUNK_BLOCKS,
+      ...options,
+      stopAfter: 1,
+    },
+  );
+  for (const log of logs) {
+    insist(log.removed !== true, "removed_install_registration_event", 503);
+  }
+  insist(logs.length <= 1, "ambiguous_install_registration", 503);
+  return logs;
+}
+
 /** Select the authority evidence appropriate to this exact draft. A consumed
  * registration keeps the stronger chain-transaction path; before that receipt
  * exists the controller-signed enrollment is the only admitted authority. */
@@ -509,26 +564,19 @@ export async function authenticateWeb2InstallEnrollment(
   // receipt, registration events, safe block and current Directory binding.
   if (draft.authorization !== undefined) {
     const authority = ownWeb2ChainAuthority(input),
-      profile = parseWeb2ProfileDocument(draft.enrollment.profile),
-      event = directoryV3Abi.find(
-        (row) => row.type === "event" && row.name === "CommunityBound",
-      );
-    assert(event, "directory_binding_event_unavailable");
+      profile = parseWeb2ProfileDocument(draft.enrollment.profile);
     const safe = await authority.client.getBlock({ blockTag: "safe" });
     insist(
       safe.number !== null && safe.hash !== null,
       "install_safe_view_unavailable",
       503,
     );
-    const logs = await authority.client.getLogs({
-      address: profile.directory,
-      event,
-      args: { communityId: profile.communityId },
-      fromBlock: profile.deploymentBlock,
-      toBlock: safe.number,
-      strict: true,
-    });
-    insist(logs.length <= 1, "ambiguous_install_registration", 503);
+    const logs = await readCommunityBoundLogs(
+      authority.client,
+      profile,
+      safe.number,
+      authority.logScan,
+    );
     const discovered = logs[0]?.transactionHash;
     if (discovered) {
       const recovered = linuxWeb2DraftFrom({

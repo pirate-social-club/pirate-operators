@@ -2,13 +2,14 @@
 // recovery described in docs/self-hosting/web2-operator-signing.md. No runtime
 // dependency on old probes, consent policy, login or public operator APIs.
 import {hashJson,canonical,insist,object,exact} from "../../../packages/community/common.ts";
+import {SUPPORTED_SIGNING_PURPOSES,type SigningPurpose} from "../../../packages/community-setup/operator-signing-preflight.ts";
 import {decodeFunctionData,toFunctionSelector,zeroAddress,zeroHash,type Abi,type Address,type Hex,type TypedDataDefinition} from "viem";
 import {directoryV3Abi} from "../../../packages/community/generated/directory-v3.ts";
 import {danceVerdictsAbi} from "../../../packages/dance-chain/v2/abi.ts";
 import {danceCommand,type DancePayload} from "../../../packages/dance-chain/v2/wire.ts";
 import type {Web2ActivationBatchData,Web2Wallet} from "../../../deploy/linux/web2-operator-inputs.ts";
+export {SUPPORTED_SIGNING_PURPOSES,type SigningPurpose};
 export const MOSS_WINDOW_PROTOCOL="pirate.web2-moss-window/1";
-export type SigningPurpose="connect"|"enrollment"|"installation-plan"|"owner-authorization"|"community-activation";
 export interface MossWindowRequest {
   protocol:typeof MOSS_WINDOW_PROTOCOL;kind:"request";channel:Hex;requestDigest:Hex;
   purpose:SigningPurpose;expectedController:Address|null;network:"testnet";data:unknown;
