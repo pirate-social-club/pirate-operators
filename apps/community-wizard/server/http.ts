@@ -1,3 +1,4 @@
+import { AssertionError } from "node:assert";
 import {
   createServer,
   type IncomingMessage,
@@ -253,12 +254,21 @@ export function createWizardServer(
         );
       else throw new SetupError("Not found.", 404);
     } catch (error) {
+      const assertionCode = codedAssertionError(error);
       if (error instanceof CommunityError)
         json(error.status, { code: error.code, error: web2Corrections[error.code] ?? "This Web2 step did not complete. Retain the original request and reconcile before retrying." });
       else if (error instanceof LinuxInputError)
         json(error.code === "operator_pairing_required" ? 401 : 409, {
           error: error.correction,
           code: error.code,
+        });
+      else if (assertionCode)
+        json(assertionCode.endsWith("_unavailable") ? 503 : 409, {
+          code: assertionCode,
+          error:
+            web2Corrections[assertionCode] ??
+            namespaceCorrections[assertionCode] ??
+            "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
         });
       else if(error && typeof error==="object" && "code" in error && typeof error.code==="string" && namespaceCorrections[error.code])
         json(409,{code:error.code,error:namespaceCorrections[error.code]});
@@ -278,7 +288,30 @@ export function createWizardServer(
   return server;
 }
 
+const SAFE_ERROR_CODE = /^[a-z][a-z0-9_]{2,80}$/;
+
+function codedAssertionError(error: unknown): string | null {
+  const isAssertion =
+    error instanceof AssertionError ||
+    (error instanceof Error &&
+      error.name === "AssertionError" &&
+      (error as { code?: unknown }).code === "ERR_ASSERTION");
+  if (!isAssertion) return null;
+  const generated = (error as { generatedMessage?: unknown }).generatedMessage;
+  if (generated === true) return null;
+  return SAFE_ERROR_CODE.test(error.message) ? error.message : null;
+}
+
 const web2Corrections: Record<string,string> = {
+  web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
+  web2_activation_safe_block_pending:"The activation transaction is waiting for safe block confirmation on chain. Wait and reconcile before retrying.",
+  web2_activation_transaction_reverted:"The activation transaction reverted on chain. Inspect the transaction before retrying.",
+  web2_activation_directory_unavailable:"The directory state could not be verified on chain. Wait and reconcile before retrying.",
+  web2_activation_configuration_mismatch:"The on-chain revision 2 configuration did not match the prepared activation record. Inspect the community state before retrying.",
+  web2_activation_safe_block_reorganized:"The chain safe block changed during activation verification. Reconcile before retrying.",
+  web2_activation_onchain_effect_incomplete:"The on-chain activation did not complete every expected contract update. Inspect the community state before retrying.",
+  web2_activation_contracts_not_deployed:"The expected community activity contracts were not found on chain at the safe block.",
+  web2_binding_policy_expired:"This host binding policy has expired. Refresh host provisioning before continuing.",
   publisher_custody_binding_unavailable:"The preprovisioned server publisher custody binding is unavailable. No new enrollment or gas allocation is authorized.",
   web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
   web2_host_admission_buffer_insufficient:"Not enough host admission time remains to complete publishing activation. Nothing was attached and no restart was started.",

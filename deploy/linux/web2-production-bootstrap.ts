@@ -226,7 +226,7 @@ export async function createProductionWeb2BootstrapInputs(
     const channel = key;
     const signDynamic = async <T>(purpose: Web2SigningPurpose, body: T, generation: number, registrationWitness?: Hex): Promise<SignedRecord<T>> => {
       const signed = await channel.signWeb2Record({ purpose, body: structuredClone(body), generation, ...(registrationWitness ? {registrationWitness} : {}) }) as SignedRecord<T>;
-      assert.equal(canonical(verifyRecord(signed, cfg.trust)), canonical(body), "web2_dynamic_record_signer_changed_body");
+      insist(canonical(verifyRecord(signed, cfg.trust)) === canonical(body), "web2_dynamic_record_signer_changed_body", 503);
       return signed;
     };
     const managedRecord = async () => readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(cfg.managedInputsFile, 16 * 1024 ** 2);
@@ -630,10 +630,9 @@ export async function createProductionWeb2BootstrapInputs(
         const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(activationFile),
           activation = web2PublishingActivationBody(verifyRecord(activationRecord, cfg.trust), plan),
           attachment = await publishingReader.attachment(draft);
-        assert.equal(activation.attachmentDigest, attachment.digest, "web2_publishing_activation_attachment_changed");
-        assert.equal(canonical(activation.attachment), canonical(attachment), "web2_publishing_activation_attachment_changed");
-        assert.equal(activation.installationId === cfg.installationId && activation.generation === plan.generation, true,
-          "web2_publishing_activation_generation_changed");
+        insist(activation.attachmentDigest === attachment.digest && canonical(activation.attachment) === canonical(attachment), "web2_publishing_activation_attachment_changed", 409);
+        insist(activation.installationId === cfg.installationId && activation.generation === plan.generation,
+          "web2_publishing_activation_generation_changed", 409);
         return attachment;
       });
     return {

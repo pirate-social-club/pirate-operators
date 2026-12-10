@@ -181,7 +181,7 @@ export async function retainWeb2Record(
   assert(/^[a-z0-9-]{1,120}(?![\s\S])/.test(name));
   const path = join(directory, name + ".json"),
     bytes = Buffer.from(JSON.stringify(value) + "\n");
-  assert(bytes.length <= 16 * 1024 ** 2, "web2_control_record_too_large");
+  insist(bytes.length <= 16 * 1024 ** 2, "web2_control_record_too_large", 409);
   let file;
   try {
     file = await open(
@@ -196,9 +196,10 @@ export async function retainWeb2Record(
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = await privateFile(path, 16 * 1024 ** 2);
     try {
-      assert(
+      insist(
         (await existing.readFile()).equals(bytes),
         "original_install_record_changed",
+        409,
       );
       await existing.sync();
     } finally {
@@ -313,7 +314,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     const planRecord = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"),
     );
-    assert(planRecord, "web2_private_practice_activation_plan_missing");
+    insist(planRecord, "web2_private_practice_activation_plan_missing", 409);
     const plan = verifyRecord(planRecord, captured.trust);
     const verified = web2PrivatePracticeActivationBody(
       verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, captured.trust),
@@ -464,11 +465,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         op.transactionHash === reselection.registrationTransaction), "web2_installation_context_changed", 409);
   }
   function live() {
-    assert(
+    insist(
       Number.isSafeInteger(now()) &&
         policy.issuedAt <= now() &&
         now() < policy.expiresAt,
       "web2_binding_policy_expired",
+      409,
     );
   }
   async function authenticate(
@@ -479,16 +481,17 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     live();
     await lease.assertHeld();
     await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
-    assert(draft.origin === policy.origin, "web2_binding_origin_changed");
+    insist(draft.origin === policy.origin, "web2_binding_origin_changed", 409);
     if (policy.preassignedCommunityKey !== undefined) {
       const expectedCommunityId = directoryInstanceId(
         6343,
         bytes32(policy.preassignedCommunityKey),
       );
-      assert(
+      insist(
         draft.enrollment.profile.communityKey === policy.preassignedCommunityKey &&
           draft.enrollment.communityId === expectedCommunityId,
         "web2_binding_preassigned_community_changed",
+        409,
       );
     }
     const activePpRev =
@@ -506,9 +509,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     const controller = await createLocalController(policy.target, lease);
     try {
       const host = await controller.inspectHost(AbortSignal.timeout(45000));
-      assert(
+      insist(
         host.supported && host.fingerprint === policy.hostFingerprint,
         "web2_binding_host_changed",
+        409,
       );
     } finally {
       await controller.dispose();
@@ -518,20 +522,22 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     return enrollment;
   }
   function validateIntent(intent: BindingIntent, draft?: LinuxWeb2Draft) {
-    assert(
+    insist(
       intent.schema === "pirate.web2-runtime-binding-intent/1" &&
         intent.policyDigest === policyDigest &&
         intent.bootstrapDigest === bootstrapDigest,
       "original_runtime_binding_changed",
+      409,
     );
     const owned = linuxWeb2DraftFrom(intent.draft);
     if (draft)
-      assert(
+      insist(
         canonicalDigest(owned) === canonicalDigest(draft),
         "original_web2_draft_changed",
+        409,
       );
     const graph = graphFor(owned, intent.publishingAttachment);
-    assert(
+    insist(
       canonicalDigest(intent.release) ===
         canonicalDigest({
           ...bootstrap,
@@ -540,27 +546,30 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           requiredRoles: graph.requiredRoles,
         }),
       "bound_runtime_graph_or_artifacts_changed",
+      409,
     );
-    assert(
+    insist(
       Number.isSafeInteger(intent.admission.issuedAt) &&
         policy.issuedAt <= intent.admission.issuedAt &&
         intent.admission.issuedAt <= now(),
       "bound_runtime_admission_time_changed",
+      409,
     );
-    assert(
+    insist(
       canonicalDigest(intent.admission) ===
         canonicalDigest(admissionFor(owned, intent.admission.issuedAt)),
       "bound_runtime_admission_changed",
+      409,
     );
     return owned;
   }
   function graphFor(draft: LinuxWeb2Draft, attachment?: Web2PublishingAttachment): NativeGraph {
     if (attachment) {
       const a = publishingAttachment(attachment), scope = a.selection.scope, c = draft.configuration;
-      assert(scope.enrollmentId === draft.enrollment.enrollmentId && scope.hostInstallationId === policy.installationId &&
+      insist(scope.enrollmentId === draft.enrollment.enrollmentId && scope.hostInstallationId === policy.installationId &&
         scope.installationId === c.installationId && scope.communityId === c.communityId && scope.origin === draft.origin &&
         scope.controller === c.controller && scope.publisher === c.publisher && scope.postsContract === c.postsContract &&
-        scope.deploymentDigest === hashJson(draft.deployment),"web2_publishing_attachment_scope_changed");
+        scope.deploymentDigest === hashJson(draft.deployment),"web2_publishing_attachment_scope_changed",409);
     }
     const baseGraph: NativeGraph = {
       ...structuredClone(policy.graph),
@@ -672,30 +681,32 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     expectTemplateRevision = false,
     allowPendingActivation = false,
   ): Promise<Web2InstallationHostInputs> {
-    assert(bound.schema === "pirate.web2-bound-runtime/1");
+    insist(bound.schema === "pirate.web2-bound-runtime/1", "original_runtime_binding_changed", 409);
     const draft = validateIntent(bound.intent);
-    assert(
+    insist(
       canonicalDigest(verifyRecord(bound.release, captured.trust)) ===
         canonicalDigest(bound.intent.release) &&
         canonicalDigest(verifyRecord(bound.admission, captured.trust)) ===
           canonicalDigest(bound.intent.admission),
       "runtime_issuer_changed_body",
+      503,
     );
     await verifyInstalledRelease(bound.release, captured.trust);
-    assert(
+    insist(
       canonicalDigest(
         verifyRecord(bound.applicationRelease, captured.trust),
       ) === canonicalDigest(web2ApplicationReleaseBody(bound.intent.release)),
       "application_release_identity_changed",
+      409,
     );
     await authenticate(draft, expectTemplateRevision, allowPendingActivation);
     if (bound.intent.publishingAttachment) {
-      assert(publishing,"web2_publishing_authority_unavailable");
+      insist(publishing,"web2_publishing_authority_unavailable",503);
       const currentAttachment = await pendingActivationScope.run(
         { draft, allowPendingActivation },
         () => publishing.attachment(draft),
       );
-      assert(canonical(currentAttachment) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
+      insist(canonical(currentAttachment) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed",409);
     }
     await retainWeb2Record(
       policy.bindingDirectory,
@@ -713,9 +724,10 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       (await optionalWeb2Record<SignedRecord<Web2HostAdmission>>(
         policy.currentAdmissionFile,
       )) ?? bound.admission;
-    assert(
+    insist(
       basename(policy.currentAdmissionFile) === "web2-host-admission.json",
       "owned_admission_filename_required",
+      409,
     );
     // Re-sync the exact current envelope, including a newer signed refresh.
     // Never replace it with the earlier admission embedded in the bound result.
@@ -777,8 +789,8 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       } : {}),
       signProfile: async (body,generation,registrationWitness) => {
         if (bound.intent.publishingAttachment) {
-          assert(publishing,"web2_publishing_authority_unavailable");
-          assert(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed");
+          insist(publishing,"web2_publishing_authority_unavailable",503);
+          insist(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed",409);
         }
         return signProfile(body,generation,registrationWitness);
       },
@@ -793,8 +805,8 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       live();
       await lease.assertHeld();
       await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
-      assert(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
-        "web2_original_installation_changed");
+      insist(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
+        "web2_original_installation_changed", 409);
       const activePpRev = await resolvePrivatePracticeRevision(draft, true);
       const effectiveChain = activePpRev
         ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
@@ -819,7 +831,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         : null;
     },
     async bind(value: unknown, reselection?: LinuxWeb2Reselection) {
-      assert(!busy, "web2_binding_in_progress");
+      insist(!busy, "web2_binding_in_progress", 409);
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
@@ -890,7 +902,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
             web2ApplicationReleaseBody(intent.release),
           ),
           admission = await signAdmission(structuredClone(intent.admission));
-        assert(
+        insist(
           canonicalDigest(verifyRecord(release, captured.trust)) ===
             canonicalDigest(intent.release) &&
             canonicalDigest(verifyRecord(admission, captured.trust)) ===
@@ -899,6 +911,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
               verifyRecord(applicationRelease, captured.trust),
             ) === canonicalDigest(web2ApplicationReleaseBody(intent.release)),
           "runtime_issuer_changed_body",
+          503,
         );
         await authenticate(draft);
         await verifyInstalledRelease(release, captured.trust);

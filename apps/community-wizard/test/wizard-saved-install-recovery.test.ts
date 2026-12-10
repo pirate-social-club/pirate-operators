@@ -4,11 +4,31 @@ import test from "node:test";
 import { isInstallationStartTimeout } from "../server/web2-setup.ts";
 import {
   isRecoverableSavedInstallView,
+  isWeb2SessionEnded,
   safeErrorCode,
   shouldPollWeb2State,
   stoppedFailureFromError,
   stoppedStatusPresentation,
 } from "../src/setup/setup-failure.ts";
+import { createWeb2WizardClient } from "../src/web2-api.ts";
+
+test("pairing proxy denials retain their HTTP status without a runner JSON body", async () => {
+  const snapshot = {
+    available: true,
+    csrf: "a".repeat(64),
+    view: { revision: 1 },
+  } as Awaited<ReturnType<ReturnType<typeof createWeb2WizardClient>["state"]>>;
+  for (const status of [401, 403, 503]) {
+    const client = createWeb2WizardClient(async () => new Response("Unavailable", { status }));
+    for (const request of [() => client.state(), () => client.send("telegram-check", {}, snapshot)]) {
+      await assert.rejects(request, (error: unknown) => {
+        assert.equal((error as { status?: unknown }).status, status);
+        assert.equal(isWeb2SessionEnded(error), status === 401 || status === 403);
+        return true;
+      });
+    }
+  }
+});
 
 test("stoppedFailureFromError keeps validated runner codes and hides non-runner internals", () => {
   const runnerError = Object.assign(
@@ -31,7 +51,7 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
   });
   assert.deepEqual(stoppedFailureFromError(localError), {
     kind: "stopped",
-    message: "internal stack detail",
+    message: "This step did not complete.",
   });
 
   // Invalid runner error codes are filtered out.
@@ -41,7 +61,7 @@ test("stoppedFailureFromError keeps validated runner codes and hides non-runner 
   });
   assert.deepEqual(stoppedFailureFromError(badRunner), {
     kind: "stopped",
-    message: "line 1\nline 2",
+    message: "This step did not complete.",
   });
 });
 

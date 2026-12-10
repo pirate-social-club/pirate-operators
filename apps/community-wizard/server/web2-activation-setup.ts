@@ -3,6 +3,7 @@ import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   encodeFunctionData,
+  TransactionReceiptNotFoundError,
   zeroAddress,
   type Address,
   type Hex,
@@ -73,6 +74,7 @@ export interface Web2ActivationView {
   transactionHash: Hex | null;
   confirmedOnChain: boolean;
   pending: boolean;
+  waitingForSafeBlock: boolean;
   live: boolean;
   expiresAtSeconds: number | null;
   restartElapsedMs: number | null;
@@ -246,6 +248,7 @@ export async function createWeb2ActivationSetup(
         transactionHash: null,
         confirmedOnChain: false,
         pending: false,
+        waitingForSafeBlock: false,
         live: false,
         expiresAtSeconds: null,
         restartElapsedMs: null,
@@ -259,6 +262,9 @@ export async function createWeb2ActivationSetup(
       transactionHash: j.transactionHash,
       confirmedOnChain: j.confirmedOnChain,
       pending: j.activationPending,
+      waitingForSafeBlock: Boolean(
+        j.transactionHash && !j.confirmedOnChain && j.activationPending && !j.live,
+      ),
       live: j.live,
       expiresAtSeconds: j.expiresAtSeconds,
       restartElapsedMs: j.restartElapsedMs,
@@ -306,8 +312,13 @@ export async function createWeb2ActivationSetup(
     let receipt: Awaited<ReturnType<typeof chain.client.getTransactionReceipt>>;
     try {
       receipt = await chain.client.getTransactionReceipt({ hash: txHash });
-    } catch {
-      throw new CommunityError("web2_activation_transaction_pending", 503);
+    } catch (error) {
+      throw new CommunityError(
+        error instanceof TransactionReceiptNotFoundError
+          ? "web2_activation_transaction_pending"
+          : "web2_activation_directory_unavailable",
+        503,
+      );
     }
     insist(
       receipt.status === "success",
@@ -404,6 +415,30 @@ export async function createWeb2ActivationSetup(
       "web2_activation_onchain_effect_incomplete",
       409,
     );
+  }
+
+  const UNSETTLED_ACTIVATION_CODES = new Set([
+    "web2_activation_transaction_pending",
+    "web2_activation_safe_block_pending",
+  ]);
+
+  async function tryVerifyConfirmedOnChain(
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    txHash: Hex,
+  ): Promise<boolean> {
+    try {
+      await verifyConfirmedOnChain(saved, draft, txHash);
+      return true;
+    } catch (error) {
+      if (
+        error instanceof CommunityError &&
+        UNSETTLED_ACTIVATION_CODES.has(error.code)
+      ) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async function act(
@@ -653,16 +688,18 @@ export async function createWeb2ActivationSetup(
         );
       }
       if (saved.live) return;
+      let current = saved;
       if (saved.transactionHash === null || !saved.activationPending) {
-        await journal.save({
+        current = {
           ...saved,
           transactionHash: txHash,
           activationPending: true,
-        });
+        };
+        await journal.save(current);
       }
-      await verifyConfirmedOnChain(saved, draft, txHash);
+      if (!(await tryVerifyConfirmedOnChain(current, draft, txHash))) return;
       const confirmed: Web2ActivationSidecar = {
-        ...saved,
+        ...current,
         transactionHash: txHash,
         confirmedOnChain: true,
         activationPending: true,
@@ -697,7 +734,15 @@ export async function createWeb2ActivationSetup(
       exact(body, []);
       if (saved.live) return;
       insist(saved.transactionHash, "web2_activation_transaction_required", 409);
-      await verifyConfirmedOnChain(saved, draft, saved.transactionHash);
+      if (!(await tryVerifyConfirmedOnChain(saved, draft, saved.transactionHash))) {
+        if (!saved.activationPending) {
+          await journal.save({
+            ...saved,
+            activationPending: true,
+          });
+        }
+        return;
+      }
       const confirmed: Web2ActivationSidecar = {
         ...saved,
         confirmedOnChain: true,

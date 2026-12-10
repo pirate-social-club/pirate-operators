@@ -3,6 +3,17 @@
 // without Solid JSX compilation.
 
 export const SAFE_ERROR_CODE = /^[a-z][a-z0-9_]{2,80}$/;
+export const ACTIVATION_OBSERVE_MS = 5_000;
+export const ACTIVATION_SAFE_BLOCK_BUDGET_MS = 15 * 60 * 1_000;
+
+function httpStatus(error: unknown): unknown {
+  return error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+}
+
+export function isWeb2SessionEnded(error: unknown): boolean {
+  const status = httpStatus(error);
+  return status === 401 || status === 403;
+}
 
 export function safeErrorCode(value: unknown): string | undefined {
   return typeof value === "string" && SAFE_ERROR_CODE.test(value)
@@ -10,30 +21,55 @@ export function safeErrorCode(value: unknown): string | undefined {
     : undefined;
 }
 
+function safeStoppedDetail(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed && trimmed.length <= 320 && !/[\r\n]/.test(trimmed) ? trimmed : undefined;
+}
+
+export function isActivationPendingError(error: unknown): boolean {
+  if (httpStatus(error) !== 503) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === "web2_activation_transaction_pending" || code === "web2_activation_safe_block_pending";
+}
+
+/** Expected chain lag leaves the bounded observation's outage budget intact. */
+export function classifyObserveFailure(input: {
+  key: string;
+  error: unknown;
+  temporaryCount: number;
+  temporaryLimit: number;
+}): { tolerate: boolean; nextTemporaryCount: number } {
+  const { key, error, temporaryCount, temporaryLimit } = input;
+  if (key === "activation-reconcile" && isActivationPendingError(error)) {
+    return { tolerate: true, nextTemporaryCount: temporaryCount };
+  }
+  const nextTemporaryCount = temporaryCount + 1;
+  return { tolerate: httpStatus(error) === 503 && nextTemporaryCount <= temporaryLimit, nextTemporaryCount };
+}
+
 export interface StoppedFailureBase {
   kind: "stopped";
   message: string;
   code?: string;
+  detail?: string;
 }
 
 /** Converts a thrown step error into a stopped-screen failure while keeping
- * only validated snake-case runner error codes. */
+ * only validated runner error codes and bounded correction text. */
 export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
-  const message =
-    error instanceof Error && error.message.trim().length > 0
-      ? error.message
-      : "This step did not complete.";
-  const fromRunner =
-    error !== null &&
-    typeof error === "object" &&
-    typeof (error as { status?: unknown }).status === "number";
+  const fromRunner = typeof httpStatus(error) === "number";
   const code = fromRunner
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
+  const correction = fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
+  // The saved-install screen uses its existing short copy and error code.
+  const detail = code === "web2_installation_start_timeout" ? undefined : correction;
   return {
     kind: "stopped",
-    message,
+    message: correction ?? "This step did not complete.",
     ...(code ? { code } : {}),
+    ...(detail ? { detail } : {}),
   };
 }
 
@@ -41,17 +77,21 @@ export interface StoppedStatusPresentation {
   title: string;
   line: string;
   code?: string;
+  detail?: string;
 }
 
 /** Projects stopped-screen props into terse display strings for StatusPage. */
 export function stoppedStatusPresentation(input: {
   code?: string;
+  detail?: string;
 }): StoppedStatusPresentation {
   const code = safeErrorCode(input.code);
+  const detail = safeStoppedDetail(input.detail);
   return {
     title: "Setup stopped",
     line: "Your progress is saved.",
     ...(code ? { code } : {}),
+    ...(detail ? { detail } : {}),
   };
 }
 

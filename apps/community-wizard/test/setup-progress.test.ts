@@ -6,6 +6,11 @@ const reg = (state: string) => ({ kind: "registration" as const, state });
 const topup = (state: string) => ({ kind: "topup" as const, state });
 const REG = ["Recording your community", "Waiting for the network to confirm"];
 const FUNDED = [...REG, "Topping up network fees"];
+const ACTIVITIES = [
+  "Transaction submitted",
+  "Waiting for safe block confirmation",
+  "Turning on activities on your server",
+];
 
 test("setup waits list only steps a recorded runner fact places", () => {
   const cases: Array<[string, Parameters<typeof waitProgress>[0], ProgressFacts, ReturnType<typeof waitProgress>]> = [
@@ -25,6 +30,11 @@ test("setup waits list only steps a recorded runner fact places", () => {
     ["consumed, a top-up dispatched", "registering", { operations: [reg("consumed"), topup("consumed"), topup("dispatched")], fundedRecipients: 2 }, { steps: FUNDED, current: 2 }],
     ["everything consumed", "registering", { operations: [reg("consumed"), topup("consumed"), topup("consumed")], fundedRecipients: 2 }, { steps: FUNDED, current: 3 }],
     ["consumed, unfunded policy", "registering", { operations: [reg("consumed")], fundedRecipients: 0 }, { steps: REG, current: 2 }],
+    // Activity activation lists steps only once a transaction is durably saved.
+    ["activities without tx", "activating-activities", { activation: { transactionHash: null, confirmedOnChain: false, waitingForSafeBlock: false, pending: false, live: false } }, undefined],
+    ["activities waiting for safe block", "activating-activities", { activation: { transactionHash: "0x" + "1".repeat(64), confirmedOnChain: false, waitingForSafeBlock: true, pending: true, live: false } }, { steps: ACTIVITIES, current: 1 }],
+    ["activities confirmed on chain, restarting host", "activating-activities", { activation: { transactionHash: "0x" + "1".repeat(64), confirmedOnChain: true, waitingForSafeBlock: false, pending: true, live: false } }, { steps: ACTIVITIES, current: 2 }],
+    ["activities live", "activating-activities", { activation: { transactionHash: "0x" + "1".repeat(64), confirmedOnChain: true, waitingForSafeBlock: false, pending: false, live: true } }, { steps: ACTIVITIES, current: 3 }],
     // Activation and the other waits have no separable runner facts.
     ["activation pending", "activating", { observation: { state: "running" } }, undefined],
     ["preparing", "preparing", {}, undefined],

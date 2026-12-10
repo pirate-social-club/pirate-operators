@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { build } from "esbuild";
 import { privateDirectory } from "../apps/community-wizard/server/state.ts";
 import { bytes32, canonical, exact, hashJson, hashText, insist, object, text } from "../packages/community/common.ts";
+import { SUPPORTED_SIGNING_PURPOSES } from "../packages/community-setup/operator-signing-preflight.ts";
 
 export const managedPrefix = "pirate-managed-firstsong-20261105";
 export const managedOrigin = `https://${managedPrefix}.piratesocialclub.workers.dev`;
@@ -496,8 +497,13 @@ async function pinnedOperatorSigningAssets(input: OperatorSigningBuildInputs) {
     path.endsWith(".css") ? "text/css" : path.endsWith(".png") ? "image/png" : path.endsWith(".svg") ? "image/svg+xml" : path.endsWith(".woff2") ? "font/woff2" : "unavailable";
   insist(files.reduce((total, file) => total + file.bytes.length, 0) <= 32 * 1024 * 1024, "operator_signing_closure_limit");
   const { operatorSigningClosure } = await import("../services/managed-publishing-worker.ts");
-  const closure = operatorSigningClosure({ schema: "pirate.operator-signing-closure/1", origin: i.origin, contentSecurityPolicy: i.contentSecurityPolicy,
-    files: files.map(f => ({ path: f.path, sha256: sha256(f.bytes), contentType: contentType(f.path) })) });
+  const closure = operatorSigningClosure({
+    schema: "pirate.operator-signing-closure/1",
+    origin: i.origin,
+    contentSecurityPolicy: i.contentSecurityPolicy,
+    supportedPurposes: [...SUPPORTED_SIGNING_PURPOSES],
+    files: files.map(f => ({ path: f.path, sha256: sha256(f.bytes), contentType: contentType(f.path) })),
+  });
   return { closure, files, sourceHashes };
 }
 async function writeSigningAssets(cwd: string, closure: import("../services/managed-publishing-worker.ts").OperatorSigningClosure,

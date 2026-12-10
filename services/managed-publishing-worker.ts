@@ -2,8 +2,18 @@
  * in managed-moderation.ts; fresh Web2 uses only journal-admitted owner grants. */
 import { sha256 } from "viem";
 import { loopbackSigningOpener } from "../apps/community-wizard/src/web2-moss-window.ts";
+import {
+  OPERATOR_SIGNING_ASSET_MAX_BYTES,
+  OPERATOR_SIGNING_CLOSURE_SCHEMA,
+  OPERATOR_SIGNING_CONTENT_SECURITY_POLICY,
+  OPERATOR_SIGNING_MANIFEST_PATH,
+  OPERATOR_SIGNING_MANIFEST_SCHEMA,
+  validateSupportedSigningPurposes,
+  type OperatorSigningManifest,
+  type SigningPurpose,
+} from "../packages/community-setup/operator-signing-preflight.ts";
 import type { ManagedEnv } from "./managed-moderation.ts";
-import { bytes32, CommunityError, exact, insist, jsonBody, object } from "../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, insist, jsonBody, object } from "../packages/community/common.ts";
 import type { ManagedPublishingAdmissionEnv } from "./managed-publishing-admission.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
@@ -22,17 +32,28 @@ export interface OperatorSigningClosure {
   schema: "pirate.operator-signing-closure/1";
   origin: string;
   contentSecurityPolicy: string;
+  supportedPurposes?: SigningPurpose[];
   files: { path: string; sha256: string; contentType: string }[];
+}
+export interface ValidatedOperatorSigningClosure extends OperatorSigningClosure {
+  supportedPurposes: SigningPurpose[];
 }
 // Exact committed W1 response contract. Wildcards are confined to MegaETH's
 // required SDK endpoints; configuration cannot select a broader policy.
-const signingContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://*.megaeth.com; frame-src https://*.megaeth.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-export function operatorSigningClosure(input: OperatorSigningClosure) {
-  const p = structuredClone(input); exact(object(p), ["schema", "origin", "contentSecurityPolicy", "files"]);
+const signingContentSecurityPolicy = OPERATOR_SIGNING_CONTENT_SECURITY_POLICY;
+export function operatorSigningClosure(input: OperatorSigningClosure): OperatorSigningClosure {
+  const p = structuredClone(input), raw = object(p);
+  const hasPurposes = Object.prototype.hasOwnProperty.call(raw, "supportedPurposes");
+  exact(raw, hasPurposes
+    ? ["schema", "origin", "contentSecurityPolicy", "supportedPurposes", "files"]
+    : ["schema", "origin", "contentSecurityPolicy", "files"]);
   const origin = new URL(p.origin);
-  insist(p.schema === "pirate.operator-signing-closure/1" && origin.protocol === "https:" && p.origin === origin.origin &&
+  insist(p.schema === OPERATOR_SIGNING_CLOSURE_SCHEMA && origin.protocol === "https:" && p.origin === origin.origin &&
     p.contentSecurityPolicy === signingContentSecurityPolicy && Array.isArray(p.files) && p.files.length > 0 && p.files.length <= 64,
     "operator_signing_closure_unavailable", 503);
+  const supportedPurposes = hasPurposes
+    ? validateSupportedSigningPurposes(p.supportedPurposes, "operator_signing_purposes_invalid", 503)
+    : undefined;
   for (const file of p.files) {
     exact(object(file), ["path", "sha256", "contentType"]);
     insist(file.path === "/operator-signing" || /^\/assets\/[A-Za-z0-9_-]+\.[A-Za-z0-9]+(?![\s\S])/.test(file.path), "operator_signing_asset_path_invalid", 503);
@@ -41,15 +62,65 @@ export function operatorSigningClosure(input: OperatorSigningClosure) {
       (file.path === "/operator-signing" ? file.contentType === "text/html" : file.contentType !== "text/html"), "operator_signing_asset_type_invalid", 503);
   }
   insist(new Set(p.files.map(file => file.path)).size === p.files.length && p.files.some(file => file.path === "/operator-signing"), "operator_signing_closure_invalid", 503);
-  return p;
+  return supportedPurposes === undefined ? p : { ...p, supportedPurposes };
 }
-async function signingAsset(request: Request, env: Pick<ManagedPublishingEnv, "OPERATOR_SIGNING_PROFILE_JSON" | "ASSETS">) {
+export function operatorSigningClosureSha256(input: OperatorSigningClosure): string {
+  const closure = operatorSigningClosure(input);
+  insist(closure.supportedPurposes !== undefined, "operator_signing_purposes_invalid", 503);
+  return hashJson(closure);
+}
+async function verifiedSigningAssetBytes(
+  assets: Fetcher,
+  origin: string,
+  file: OperatorSigningClosure["files"][number],
+) {
+  // Send no incoming cookies, auth, nonce or signing payload to the assets binding.
+  const response = await assets.fetch(new Request(origin + file.path, { redirect: "manual" }));
+  insist(response.status === 200 && response.body, "operator_signing_asset_unavailable", 503);
+  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let length = 0;
+  try { for (;;) { const part = await reader.read(); if (part.done) break; length += part.value.byteLength;
+    if (length > OPERATOR_SIGNING_ASSET_MAX_BYTES) { await reader.cancel(); throw new Error("operator_signing_asset_limit"); } chunks.push(part.value); }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(length); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  insist(sha256(bytes) === file.sha256, "operator_signing_asset_changed", 503);
+  return bytes;
+}
+function signingRequestContext(request: Request, env: Pick<ManagedPublishingEnv, "OPERATOR_SIGNING_PROFILE_JSON" | "ASSETS">) {
   insist(typeof env.OPERATOR_SIGNING_PROFILE_JSON === "string" && env.OPERATOR_SIGNING_PROFILE_JSON.length <= 32768 && env.ASSETS,
     "operator_signing_closure_unavailable", 503);
   const profile = operatorSigningClosure(JSON.parse(env.OPERATOR_SIGNING_PROFILE_JSON)), url = new URL(request.url), host = request.headers.get("host");
   insist(url.origin === profile.origin, "operator_signing_wrong_origin", 403);
   insist(host === null || host === url.host, "operator_signing_wrong_host", 403);
   insist(!url.hash && !url.pathname.includes("%"), "operator_signing_path_invalid", 404);
+  return { profile, url, assets: env.ASSETS };
+}
+async function signingManifest(request: Request, env: Pick<ManagedPublishingEnv, "OPERATOR_SIGNING_PROFILE_JSON" | "ASSETS">) {
+  const { profile, url, assets } = signingRequestContext(request, env);
+  insist(!url.search, "operator_signing_path_invalid", 404);
+  insist(request.method === "GET" || request.method === "HEAD", "operator_signing_method_unavailable", 405);
+  insist(profile.supportedPurposes !== undefined, "operator_signing_purposes_invalid", 503);
+  for (const file of profile.files) {
+    await verifiedSigningAssetBytes(assets, profile.origin, file);
+  }
+  const manifest: OperatorSigningManifest = {
+    schema: OPERATOR_SIGNING_MANIFEST_SCHEMA,
+    origin: profile.origin,
+    closureSha256: hashJson(profile),
+    supportedPurposes: profile.supportedPurposes,
+    files: profile.files,
+  };
+  return new Response(request.method === "HEAD" ? null : canonical(manifest), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "strict-origin",
+      "x-frame-options": "DENY",
+    },
+  });
+}
+async function signingAsset(request: Request, env: Pick<ManagedPublishingEnv, "OPERATOR_SIGNING_PROFILE_JSON" | "ASSETS">) {
+  const { profile, url, assets } = signingRequestContext(request, env);
   if (url.pathname === "/operator-signing") {
     let opener: string;
     try { opener = loopbackSigningOpener(url.searchParams.get("openerOrigin") ?? ""); }
@@ -60,15 +131,7 @@ async function signingAsset(request: Request, env: Pick<ManagedPublishingEnv, "O
   } else insist(!url.search, "operator_signing_path_invalid", 404);
   insist(request.method === "GET" || request.method === "HEAD", "operator_signing_method_unavailable", 405);
   const file = profile.files.find(file => file.path === url.pathname); insist(file, "operator_signing_asset_not_found", 404);
-  // Send no incoming cookies, auth, nonce or signing payload to the assets binding.
-  const response = await env.ASSETS.fetch(new Request(profile.origin + file.path, { redirect: "manual" }));
-  insist(response.status === 200 && response.body, "operator_signing_asset_unavailable", 503);
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let length = 0;
-  try { for (;;) { const part = await reader.read(); if (part.done) break; length += part.value.byteLength;
-    if (length > 2 * 1024 * 1024) { await reader.cancel(); throw new Error("operator_signing_asset_limit"); } chunks.push(part.value); }
-  } finally { reader.releaseLock(); }
-  const bytes = new Uint8Array(length); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-  insist(sha256(bytes) === file.sha256, "operator_signing_asset_changed", 503);
+  const bytes = await verifiedSigningAssetBytes(assets, profile.origin, file);
   return new Response(request.method === "HEAD" ? null : bytes, { headers: { "content-type": file.contentType,
     "cache-control": "no-store", "content-security-policy": profile.contentSecurityPolicy, "x-content-type-options": "nosniff",
     "referrer-policy": "strict-origin", "x-frame-options": "DENY", "cross-origin-opener-policy": "unsafe-none",
@@ -111,11 +174,15 @@ export default {
     try {
       const url = new URL(request.url);
       if (env.MANAGED_PUBLISHING_PROFILE === "operator-signing-only") {
+        if (url.pathname === OPERATOR_SIGNING_MANIFEST_PATH) return await signingManifest(request, env);
         if (url.pathname === "/operator-signing" || url.pathname.startsWith("/assets/")) return await signingAsset(request, env);
         return Response.json({ error: "operator_signing_backend_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
       }
-      if (env.MANAGED_PUBLISHING_PROFILE === "managed-web2" && (url.pathname === "/operator-signing" || url.pathname.startsWith("/assets/")))
-        return await signingAsset(request, env);
+      if (env.MANAGED_PUBLISHING_PROFILE === "managed-web2") {
+        if (url.pathname === OPERATOR_SIGNING_MANIFEST_PATH) return await signingManifest(request, env);
+        if (url.pathname === "/operator-signing" || url.pathname.startsWith("/assets/"))
+          return await signingAsset(request, env);
+      }
       const { default: managedModeration } = await import("./managed-moderation.ts");
       if (historical(env)) return await managedModeration.fetch(request, env);
       const { configuredPublishingAdmission } = await import("./managed-publishing-admission.ts"), service = configuredPublishingAdmission(env);
