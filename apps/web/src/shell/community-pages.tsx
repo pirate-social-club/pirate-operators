@@ -45,6 +45,8 @@ export interface CommunityPagesProps {
   communityId: string;
   feed: CommunityFeed | null;
   session: CommunitySessionView | null;
+  /** True until the first session read settles; `session` is not yet known. */
+  sessionPending?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   settling: boolean;
@@ -305,7 +307,13 @@ export function CommunityPages(props: CommunityPagesProps) {
           {(collection) => (
             <YourSongsPage
               songs={collection().active}
-              state={props.session ? collection().state : "signed-out"}
+              state={
+                props.session
+                  ? collection().state
+                  : props.sessionPending
+                    ? "loading"
+                    : "signed-out"
+              }
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}

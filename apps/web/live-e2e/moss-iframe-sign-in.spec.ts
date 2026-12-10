@@ -46,6 +46,7 @@ interface FixtureState {
   publicResults?: "on" | "off" | "unavailable";
   sessionReturns401EvenWhenSignedIn?: boolean;
   capabilitiesGate?: Promise<void> | null;
+  sessionGate?: Promise<void> | null;
   challengeIds: string[];
   verifiedChallengeIds: string[];
   publicResultsOnCalls: number;
@@ -101,6 +102,7 @@ async function startLiveFixture(state: FixtureState) {
       });
     }
     if (p === "/api/session") {
+      if (state.sessionGate) await state.sessionGate;
       if (!state.signedIn || state.sessionReturns401EvenWhenSignedIn)
         return json(res, 401, { error: "session_required" });
       return json(res, 200, {
@@ -307,7 +309,11 @@ async function assertMossOwnsPointer(page: Page) {
   expect(info.iframePointerEvents).not.toBe("none");
 }
 
-async function clickMossButton(page: Page, selector: string) {
+async function pressMossButton(
+  page: Page,
+  selector: string,
+  press: (x: number, y: number) => Promise<void>,
+) {
   const iframe = page.locator('iframe[src^="https://account.megaeth.com"]');
   await expect(iframe).toBeVisible({ timeout: 5000 });
   const frame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
@@ -316,10 +322,15 @@ async function clickMossButton(page: Page, selector: string) {
   await assertMossOwnsPointer(page);
   const box = await btn.boundingBox();
   expect(box).not.toBeNull();
-  // Real top-level mouse click at the button's viewport coordinates exercises
+  // A real top-level press at the button's viewport coordinates exercises
   // Chromium's true hit-testing over the full-screen iframe.
-  await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  await press(box!.x + box!.width / 2, box!.y + box!.height / 2);
 }
+
+const clickMossButton = (page: Page, selector: string) =>
+  pressMossButton(page, selector, (x, y) => page.mouse.click(x, y));
+const tapMossButton = (page: Page, selector: string) =>
+  pressMossButton(page, selector, (x, y) => page.touchscreen.tap(x, y));
 
 test("desktop sign-in clicking inside real MOSS iframe completes on first click without modal interference", async ({
   page,
@@ -557,3 +568,120 @@ test("sign-in works while /api/capabilities is still pending without showing una
     await srv.close();
   }
 });
+
+test.describe("phone", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+
+  test("phone sign-in tapping inside real MOSS iframe completes on first tap without sheet interference", async ({
+    page,
+  }) => {
+    const state: FixtureState = {
+      signedIn: false,
+      challengeIds: [],
+      verifiedChallengeIds: [],
+      publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page);
+
+    try {
+      await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+      const signInButton = page
+        .getByRole("button", { name: "Sign in", exact: true })
+        .first();
+      await expect(signInButton).toBeVisible();
+      await signInButton.tap();
+
+      await expect(signInButton).toBeDisabled();
+      await expect(signInButton).toHaveAttribute("aria-busy", "true");
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+      await tapMossButton(page, "#moss-connect");
+      await tapMossButton(page, "#moss-sign");
+
+      await expect(
+        page
+          .getByRole("status")
+          .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+      ).toBeVisible({ timeout: 5000 });
+      expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Sign in", exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+for (const route of ["#/", "#/songs"]) {
+  test(`a signed-in visitor never sees Sign in on ${route} while the session is loading`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    let releaseSession!: () => void;
+    const state: FixtureState = {
+      signedIn: true,
+      sessionGate: new Promise<void>((resolvePromise) => {
+        releaseSession = resolvePromise;
+      }),
+      challengeIds: [],
+      verifiedChallengeIds: [],
+      publicResultsOnCalls: 0,
+    };
+    const srv = await startLiveFixture(state);
+    await routeInteractiveMoss(page);
+    // Catches a button that appears only briefly, between polled assertions.
+    await page.addInitScript(() => {
+      const seen = window as unknown as { signInSeen: boolean };
+      seen.signInSeen = false;
+      new MutationObserver(() => {
+        for (const button of document.querySelectorAll("button"))
+          if (button.textContent?.trim() === "Sign in") seen.signInSeen = true;
+      }).observe(document, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    });
+    const signInSeen = () =>
+      page.evaluate(
+        () => (window as unknown as { signInSeen: boolean }).signInSeen,
+      );
+    const profile = page
+      .getByRole("navigation", { name: "Main navigation", exact: true })
+      .locator("..")
+      .getByRole("button", { name: /Profile/ });
+
+    try {
+      const capabilities = page.waitForResponse("**/api/capabilities");
+      await page.goto(`${srv.origin}/${route}`, {
+        waitUntil: "domcontentloaded",
+      });
+      // The community and its capabilities are in; only the session is held.
+      await (await capabilities).finished();
+      await expect(page.locator("[data-shell-auth]")).not.toHaveAttribute(
+        "data-shell-auth",
+        "resolving",
+      );
+      await page.waitForTimeout(500);
+      await expect(
+        page.getByRole("button", { name: "Sign in", exact: true }),
+      ).toHaveCount(0);
+      await expect(profile).toHaveCount(0);
+
+      releaseSession();
+      await expect(profile).toBeVisible({ timeout: 5000 });
+      expect(await signInSeen()).toBe(false);
+      expect(state.challengeIds).toEqual([]);
+    } finally {
+      releaseSession();
+      await srv.close();
+    }
+  });
+}

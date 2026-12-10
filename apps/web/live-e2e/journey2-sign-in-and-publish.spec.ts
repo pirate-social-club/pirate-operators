@@ -621,7 +621,7 @@ for (const viewport of [
     }
   });
 
-  test(`Journey 2 (${viewport.name}): cancelling legacy second sign-in prompt does not reopen working or trap gated routes`, async ({
+  test(`Journey 2 (${viewport.name}): declining legacy second sign-in prompt finishes the first sign-in without reopening working or trapping gated routes`, async ({
     page,
   }) => {
     await page.setViewportSize({
@@ -691,10 +691,18 @@ for (const viewport of [
       expect(state.publicResultsOnCalls).toBe(1);
       await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
 
-      // Cancelling second prompt inside MOSS must unwind cleanly without reopening
-      // "working" or "failed" and without emitting a second verify POST.
+      // Declining the second prompt inside MOSS leaves the first sign-in in place: the
+      // page refreshes and says so, without reopening "working" or "failed" and without
+      // emitting a second verify POST.
       releaseSecondSign("cancelled");
-      await page.waitForTimeout(200);
+      await expect(
+        page
+          .getByRole("status")
+          .filter({ hasText: "Signed in. Choose a song to study or sing." }),
+      ).toBeVisible({ timeout: 5000 });
+      await expect(
+        page.getByRole("button", { name: "Sign in", exact: true }),
+      ).toHaveCount(0);
       await expect(page.locator('[data-sign-in-state="working"]')).toHaveCount(
         0,
       );

@@ -325,8 +325,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     session: settling() ? null : session(),
     songs: feed()?.posts ?? [],
   });
+  // Until /api/session answers, the visitor may already be signed in, and
+  // starting sign-in would discard that answer. Capabilities may still load.
   const signInAvailable = () =>
-    Boolean(boot() && (!capabilitiesReady() || capabilities()?.signIn === true));
+    Boolean(
+      boot() &&
+        sessionReady() &&
+        (!capabilitiesReady() || capabilities()?.signIn === true),
+    );
   const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
   const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
@@ -988,6 +994,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   async function signIn() {
     if (!signInAvailable()) {
+      // A session still loading is not a sign-in failure.
+      if (boot() && !sessionReady()) return;
       setSignInError(null);
       setSignInSheet("unavailable");
       return;
@@ -1025,6 +1033,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // withdrawal and sign the same text once more. If that check is still
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
+    let declined = false;
     if (current?.publicResults === "off") {
       const cleared = await signInGuard.awaitActive(
         attempt,
@@ -1033,24 +1042,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           () => false,
         ),
       );
-      // Declining this second prompt leaves the first sign-in in place,
-      // whereas explicit cancellation unwinds without reopening "working".
+      // Declining this second prompt leaves the first sign-in in place, and
+      // the page still opens below, without reopening "working". An attempt
+      // that was itself cancelled or superseded unwinds instead.
       if (cleared) {
         setSignInSheet(null);
         try {
           await signInOnce(mega, attempt);
         } catch (error) {
-          if (
-            error instanceof SignInCancelledByUser ||
-            !signInGuard.isActive(attempt)
-          ) {
-            throw new SignInCancelledByUser();
-          }
+          if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+          declined = error instanceof SignInCancelledByUser;
         }
       }
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    setSignInSheet("working");
+    if (!declined) setSignInSheet("working");
     await refresh();
     if (!signInGuard.isActive(attempt)) return;
     if (!session()) {
@@ -1880,6 +1886,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
+              sessionPending={!sessionReady()}
               accountHandle={accountHandle()}
               accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
