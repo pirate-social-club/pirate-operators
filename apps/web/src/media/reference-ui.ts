@@ -8,11 +8,16 @@ export { FormNote } from "@/patterns/forms/form-layout/form-layout";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {
   IconArrowsClockwise,
+  IconChatCircleDots,
   IconImage,
+  IconMicrophoneStage,
   IconMusicNote,
   IconPlay,
+  IconShareNetwork,
   IconUploadSimple,
+  IconVideoCamera,
   IconWarningCircle,
   IconX,
 } from "@/components/media/icons";
 export { cn } from "@/lib/cn";
+export { createMediaQuery } from "@/lib/media-query";

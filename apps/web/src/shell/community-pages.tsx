@@ -63,6 +63,8 @@ export interface CommunityPagesProps {
   offers: RewardAvailableOffers | null;
   integrations?: ShellIntegrations;
   context: () => ShellFeatureContext;
+  /** Home, where that is not the community's own page. */
+  home?: () => JSX.Element;
   composer?: () => JSX.Element;
   pendingSongs?: () => JSX.Element;
   pendingSongCount?: number;
@@ -76,7 +78,7 @@ export interface CommunityPagesProps {
 }
 
 const back = () =>
-  history.length > 1 ? history.back() : location.assign("/#/");
+  history.length > 1 ? history.back() : location.assign("/#/community");
 
 /** Pure page assembly. Reference layout/markup lives in the copied components. */
 export function CommunityPages(props: CommunityPagesProps) {
@@ -195,12 +197,19 @@ export function CommunityPages(props: CommunityPagesProps) {
           asMain
           loadingLabel="Loading preview…"
           exitLabel="Back to community"
-          onExit={() => props.onNavigate("/#/")}
+          onExit={() => props.onNavigate("/#/community")}
         >
           <LazyTelegramGuestTrialRoute />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={props.view === "home" || props.view === "publish"}>
+      <Show when={props.view === "home" && props.home}>{props.home?.()}</Show>
+      <Show
+        when={
+          props.view === "community" ||
+          props.view === "publish" ||
+          (props.view === "home" && !props.home)
+        }
+      >
         <CommunityPageShell
           community={community()}
           feed={() =>
@@ -351,7 +360,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               : undefined
           }
           onBack={goBack}
-          onOpenCommunity={() => props.onNavigate("/#/")}
+          onOpenCommunity={() => props.onNavigate("/#/community")}
           onRetry={props.onRefresh}
           extraContent={
             <Show when={cardPost() && props.session && props.rewards && props.offers}>

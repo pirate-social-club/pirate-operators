@@ -1,0 +1,70 @@
+import { createMemo, createSignal, onCleanup } from "solid-js";
+import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
+import type { PublicSongView } from "../api-contract.ts";
+import { mediaClient, type MediaFeedItem } from "./client.ts";
+import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
+
+/** Home for a community that posts videos. */
+export function HomeFeed(props: {
+  communityId: string;
+  songs: readonly PublicSongView[];
+  activities: (postId: string) => readonly FeedActivity[];
+  navigate: (href: string) => void;
+  startAt?: string;
+  onVideo?: (id: string) => void;
+  moreBelowHeader?: boolean;
+  transport?: typeof fetch;
+}) {
+  const transport: typeof fetch = (input, init) =>
+    (props.transport ?? fetch)(input, init);
+  const client = mediaClient(() => "", transport);
+  const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  let live = true;
+  let taps = 0;
+  let reading: Promise<SongIdentity | null> | undefined;
+  onCleanup(() => {
+    live = false;
+  });
+  /** Asked again after a failure, so one lost answer does not unlink every song. */
+  const identify = () =>
+    (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
+      reading = undefined;
+      if (live) setIdentity(found);
+      return found;
+    }));
+  void identify();
+
+  async function openSong(item: MediaFeedItem) {
+    const tap = ++taps;
+    const known = posts().get(item.songKey);
+    const postId =
+      known ?? postsBySongKey(await identify(), props.songs).get(item.songKey);
+    // Whoever has left, or tapped something else since, is not sent anywhere.
+    if (!live || tap !== taps) return;
+    props.navigate(postId ? `/#song-${postId}` : "/#/community");
+  }
+
+  return (
+    <MediaFeed
+      client={client}
+      startAt={props.startAt}
+      onVideo={props.onVideo}
+      activities={(item) => {
+        const postId = posts().get(item.songKey);
+        return postId ? props.activities(postId) : [];
+      }}
+      onSong={(item) => void openSong(item)}
+      onShare={(item) => {
+        const postId = posts().get(item.songKey);
+        void shareCommunityLink(
+          new URL(postId ? `/#song-${postId}` : "/", location.origin).href,
+          item.title,
+        );
+      }}
+      onBrowse={() => props.navigate("/#/community")}
+      moreBelowHeader={props.moreBelowHeader}
+    />
+  );
+}

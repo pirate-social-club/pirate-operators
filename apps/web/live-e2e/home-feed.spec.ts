@@ -1,0 +1,496 @@
+// Home as the community's videos, against the built App and a local HTTP
+// protocol fixture. The clip is a real MP4, so the player really plays it.
+import http from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { songKeyOf } from "../../../packages/protocol/records.ts";
+
+const here = (path: string) =>
+  resolve(fileURLToPath(new URL(path, import.meta.url)));
+const DIST = here("../dist/live");
+const CLIP = here(
+  "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4",
+);
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+};
+const COMMUNITY = `0x${"b".repeat(64)}` as const;
+const POSTS = `0x${"4".repeat(40)}` as const;
+const SONGS = [
+  { postId: `0x${"1".repeat(64)}` as const, title: "Harbor Signal" },
+  { postId: `0x${"2".repeat(64)}` as const, title: "Low Tide" },
+];
+const keyOf = (postId: `0x${string}`) =>
+  songKeyOf({ chainId: 6343, posts: POSTS, communityId: COMMUNITY, postId });
+/** Six videos over two pages; odd ones use the first song. */
+const VIDEOS = [1, 2, 3, 4, 5, 6].map((n) => ({
+  id: `00000000-0000-4000-8000-00000000000${n}`,
+  songKey: keyOf(SONGS[(n + 1) % 2]!.postId) as string,
+  songRevision: 1,
+  title: SONGS[(n + 1) % 2]!.title,
+  readyAt: 1796582400000 - n,
+  playbackUrl: `/api/media/00000000-0000-4000-8000-00000000000${n}/playback`,
+  durationMs: 4000,
+}));
+
+interface Home {
+  publicVideo?: boolean;
+  videos?: typeof VIDEOS;
+  signedIn?: boolean;
+  capabilities?: Record<string, unknown>;
+  /** Answer these paths with 503 while listed. */
+  down?: Set<string>;
+  /** Never answer these paths. */
+  silent?: Set<string>;
+}
+
+async function home(options: Home = {}) {
+  const clip = await readFile(CLIP);
+  const requests: string[] = [];
+  let origin = "";
+  const json = (res: http.ServerResponse, body: unknown, status = 200) => {
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    });
+    res.end(JSON.stringify(body));
+  };
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url!, origin);
+    const path = url.pathname;
+    requests.push(path + url.search);
+    if (options.silent?.has(path)) return;
+    if (options.down?.has(path)) return json(res, { error: "down" }, 503);
+    if (path === "/.well-known/pirate-client.json")
+      return json(res, {
+        schema: "pirate.community-client-config/1",
+        communityId: COMMUNITY,
+        canonicalOrigin: origin,
+        apiBase: "/api",
+        protocolVersions: [1],
+        defaultLanguage: "en",
+        supportedLanguages: ["en"],
+        mirrors: [],
+        ...((options.publicVideo ?? true) ? { publicVideo: true } : {}),
+      });
+    if (path === "/.well-known/pirate-community.json")
+      return json(res, {
+        chainId: 6343,
+        communityId: COMMUNITY,
+        postsContract: POSTS,
+      });
+    if (path === "/api/public/community")
+      return json(res, {
+        communityId: COMMUNITY,
+        name: "Harbor Sound",
+        description: "",
+        posts: SONGS.map((song) => ({
+          manifest: {
+            schema: "pirate.community-post/4",
+            ...song,
+            authorId: `0x${"c".repeat(64)}`,
+            language: "en",
+            rating: "general",
+          },
+          audioUrl: `/api/public/posts/${song.postId}/audio`,
+          postUrl: `/#song-${song.postId}`,
+          transactionHash: `0x${"e".repeat(64)}`,
+        })),
+      });
+    if (path === "/api/capabilities")
+      return json(res, {
+        schema: "pirate.community-capabilities/1",
+        membership: false,
+        signIn: true,
+        creatorConnection: false,
+        upload: false,
+        publication: false,
+        policyVersion: "pirate.community/1",
+        ...options.capabilities,
+      });
+    if (path === "/api/session")
+      return options.signedIn
+        ? json(res, {
+            authenticated: true,
+            authorId: `0x${"d".repeat(64)}`,
+            mossAddress: `0x${"1".repeat(40)}`,
+            csrf: "fixture",
+            creator: null,
+            pendingConnection: null,
+            publicResults: "unavailable",
+            publisher: false,
+          })
+        : json(res, { error: "session_required" }, 401);
+    if (path === "/api/media/feed") {
+      const videos = options.videos ?? VIDEOS;
+      const more = url.searchParams.get("cursor") === "more";
+      return json(res, {
+        version: MEDIA_VERSION,
+        items: more ? videos.slice(3) : videos.slice(0, 3),
+        cursor: !more && videos.length > 3 ? "more" : null,
+      });
+    }
+    if (/^\/api\/media\/[0-9a-f-]{36}\/playback$/.test(path)) {
+      res.writeHead(200, {
+        "content-type": "video/mp4",
+        "content-length": clip.length,
+      });
+      return res.end(clip);
+    }
+    if (path.startsWith("/api/")) return json(res, { error: "not_found" }, 404);
+    const file = path === "/" ? "/index.html" : path;
+    try {
+      const bytes = await readFile(join(DIST, file));
+      res.writeHead(200, {
+        "content-type": TYPES[extname(file)] ?? "application/octet-stream",
+      });
+      res.end(bytes);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  return {
+    origin,
+    requests,
+    async [Symbol.asyncDispose]() {
+      server.closeAllConnections();
+      await new Promise((closed) => server.close(closed));
+    },
+  };
+}
+
+const post = (page: Page, n: number) =>
+  page.locator(`[data-media-post="${VIDEOS[n - 1]!.id}"]`);
+const playing = (video: Locator) =>
+  video.evaluate(
+    (element: HTMLVideoElement) => !element.paused && element.currentTime > 0,
+  );
+const plays = (page: Page, n: number) =>
+  expect.poll(() => playing(post(page, n).locator("video")));
+const videos = (page: Page) => page.getByRole("region", { name: "Videos" });
+const songs = (page: Page) => page.locator("[data-community-post]");
+const swipe = async (page: Page, to: number, key = "ArrowDown") => {
+  await videos(page).press(key);
+  await expect(post(page, to)).toBeInViewport({ ratio: 0.99 });
+  await plays(page, to).toBe(true);
+};
+/** A tab on a phone, a sidebar link on a desktop. */
+const forYou = (page: Page) =>
+  page
+    .getByRole("button", { name: "For You", exact: true })
+    .or(page.getByRole("link", { name: "For You", exact: true }))
+    .filter({ visible: true });
+const songOf = (page: Page, n: number) =>
+  post(page, n).getByRole("button", {
+    name: VIDEOS[n - 1]!.title,
+    exact: true,
+  });
+
+const screens = {
+  phone: { width: 390, height: 844 },
+  desktop: { width: 1280, height: 900 },
+};
+
+for (const [screen, viewport] of Object.entries(screens)) {
+  test.describe(screen, () => {
+    test.use({ viewport });
+
+    test("Home fills the screen with the community's videos and plays them one at a time", async ({
+      page,
+    }) => {
+      // Nothing here waits for the slow read of what the community can do.
+      await using site = await home({ silent: new Set(["/api/capabilities"]) });
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(site.origin);
+
+      await plays(page, 1).toBe(true);
+      const first = post(page, 1).locator("video");
+      await expect(first).toBeInViewport();
+      expect(await first.evaluate((v: HTMLVideoElement) => v.muted)).toBe(true);
+      await expect(songs(page)).toHaveCount(0);
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+        "For You",
+      );
+      const box = (await videos(page).boundingBox())!;
+      expect(box.y).toBe(0);
+      expect(box.height).toBe(viewport.height);
+      expect(box.x + box.width).toBe(viewport.width);
+      // The page itself never scrolls: the videos do.
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollHeight - innerHeight,
+        ),
+      ).toBe(0);
+      await page.screenshot({
+        path: test.info().outputPath(`home-${screen}.png`),
+      });
+
+      // Past the first page, and only the one on screen plays.
+      for (const n of [2, 3, 4]) {
+        await swipe(page, n);
+        await plays(page, n - 1).toBe(false);
+      }
+      expect(
+        site.requests.filter((path) => path.startsWith("/api/media/feed")),
+      ).toEqual(["/api/media/feed", "/api/media/feed?cursor=more"]);
+      expect(errors).toEqual([]);
+    });
+
+    test("a video paused by its viewer plays again when they come back to it", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      const box = (await post(page, 1).locator("video").boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await plays(page, 1).toBe(false);
+      await swipe(page, 2);
+      await swipe(page, 1, "ArrowUp");
+    });
+
+    test("sound, once on, stays on for the next video", async ({ page }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      await page
+        .getByRole(screen === "phone" ? "button" : "menuitem", {
+          name: "Unmute",
+        })
+        .click();
+      const muted = (n: number) =>
+        post(page, n)
+          .locator("video")
+          .evaluate((video: HTMLVideoElement) => video.muted);
+      await expect.poll(() => muted(1)).toBe(false);
+      await swipe(page, 2);
+      expect(await muted(2)).toBe(false);
+    });
+
+    test("a video's song opens, and coming back finds the same video", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await swipe(page, 2);
+      await songOf(page, 2).click();
+      await expect(page).toHaveURL(`${site.origin}/#song-${SONGS[1]!.postId}`);
+      await expect(
+        page.getByRole("heading", { name: "Low Tide", level: 1 }),
+      ).toBeVisible();
+      await expect(videos(page)).toHaveCount(0);
+      await page.goBack();
+      await plays(page, 2).toBe(true);
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+    });
+
+    test("a song that could not be found the first time is looked for again", async ({
+      page,
+    }) => {
+      const down = new Set(["/.well-known/pirate-community.json"]);
+      await using site = await home({ down, capabilities: { study: true } });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await expect
+        .poll(() =>
+          site.requests.includes("/.well-known/pirate-community.json"),
+        )
+        .toBe(true);
+      // Nothing leads to a song nobody has found.
+      await expect(page.getByRole("button", { name: "Study" })).toHaveCount(0);
+      down.clear();
+      await songOf(page, 1).click();
+      await expect(page).toHaveURL(`${site.origin}/#song-${SONGS[0]!.postId}`);
+    });
+
+    test("a song this community does not have opens the community", async ({
+      page,
+    }) => {
+      const other = { ...VIDEOS[0]!, songKey: `0x${"9".repeat(64)}` };
+      await using site = await home({ videos: [other] });
+      await page.goto(site.origin);
+      await songOf(page, 1).click();
+      await expect(page).toHaveURL(`${site.origin}/#/community`);
+      await expect(songs(page)).toHaveCount(2);
+    });
+
+    test("Study and Karaoke open for the video's own song", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: {
+          study: true,
+          studyRuntime: "private-v5",
+          learningServiceMode: "internal",
+        },
+      });
+      for (const [name, query] of [
+        ["Study", "study"],
+        ["Karaoke", "sing"],
+      ] as const) {
+        await page.goto(site.origin);
+        await plays(page, 1).toBe(true);
+        await swipe(page, 2);
+        await post(page, 2).getByRole("button", { name, exact: true }).click();
+        await expect(page).toHaveURL(
+          (url) => url.searchParams.get(query) === SONGS[1]!.postId,
+        );
+        await expect(videos(page)).toHaveCount(0);
+      }
+    });
+
+    test("with no videos Home says so and leads to the songs", async ({
+      page,
+    }) => {
+      await using site = await home({ videos: [] });
+      await page.goto(site.origin);
+      await expect(page.getByText("Nothing here yet")).toBeVisible();
+      await page.getByRole("button", { name: "Browse songs" }).click();
+      await expect(page).toHaveURL(`${site.origin}/#/community`);
+      await expect(songs(page)).toHaveCount(2);
+    });
+
+    test("a feed that fails says so and can be tried again", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed"]);
+      await using site = await home({ down });
+      await page.goto(site.origin);
+      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      down.clear();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await plays(page, 1).toBe(true);
+    });
+
+    test("failing to load more videos keeps the ones already here", async ({
+      page,
+    }) => {
+      const down = new Set<string>();
+      await using site = await home({ down });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      down.add("/api/media/feed");
+      await videos(page).press("ArrowDown");
+      await expect
+        .poll(() => site.requests.includes("/api/media/feed?cursor=more"))
+        .toBe(true);
+      await plays(page, 2).toBe(true);
+      down.clear();
+      await videos(page).press("ArrowDown");
+      await expect(post(page, 4)).toHaveCount(1);
+    });
+
+    test("the community has its own page, with its songs", async ({ page }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      if (screen === "phone")
+        await page.getByRole("button", { name: "Open navigation" }).click();
+      await page
+        .getByRole("link", { name: "Harbor Sound" })
+        .filter({ visible: true })
+        .click();
+      await expect(page).toHaveURL(`${site.origin}/#/community`);
+      await expect(songs(page)).toHaveCount(2);
+      await expect(
+        page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+      ).toBeVisible();
+      await expect(videos(page)).toHaveCount(0);
+      await forYou(page).click();
+      await plays(page, 1).toBe(true);
+    });
+
+    test("a community without videos keeps its own page as Home", async ({
+      page,
+    }) => {
+      await using site = await home({
+        publicVideo: false,
+        silent: new Set(["/api/capabilities"]),
+      });
+      for (const path of ["/", "/#/community"]) {
+        await page.goto(site.origin + path);
+        await expect(
+          page.getByRole("heading", { name: "Harbor Sound", level: 1 }),
+        ).toBeVisible();
+        await expect(songs(page)).toHaveCount(2);
+        await expect(forYou(page)).toHaveAttribute("aria-current", "page");
+      }
+      expect(site.requests).not.toContain("/api/media/feed");
+    });
+
+    test("until the community answers Home waits, and shows nothing it may take back", async ({
+      page,
+    }) => {
+      await using site = await home({
+        silent: new Set(["/.well-known/pirate-client.json"]),
+      });
+      await page.goto(site.origin);
+      await expect(page.getByRole("status", { name: "Loading" })).toBeVisible();
+      await expect(page.locator("[data-community-avatar-loading]")).toHaveCount(
+        0,
+      );
+    });
+
+    test("a community that cannot be read says so, then shows its videos", async ({
+      page,
+    }) => {
+      const down = new Set(["/.well-known/pirate-client.json"]);
+      await using site = await home({ down });
+      await page.goto(site.origin);
+      await expect(
+        page.getByRole("heading", { name: "Couldn’t load this community" }),
+      ).toBeVisible();
+      down.clear();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await plays(page, 1).toBe(true);
+    });
+  });
+}
+
+test("on a phone nothing over the video overlaps anything else", async ({
+  page,
+}) => {
+  await page.setViewportSize(screens.phone);
+  await using site = await home({ capabilities: { study: true } });
+  await page.goto(site.origin);
+  const box = async (locator: Locator) => {
+    await expect(locator).toBeVisible();
+    return (await locator.boundingBox())!;
+  };
+  const menu = await box(page.getByRole("button", { name: "Open navigation" }));
+  const signIn = await box(page.getByRole("button", { name: "Sign in" }));
+  const more = await box(
+    post(page, 1)
+      .getByRole("button", { name: "More options" })
+      .filter({ visible: true }),
+  );
+  const title = await box(songOf(page, 1));
+  await box(post(page, 1).getByRole("button", { name: "Study" }));
+  const rail = await box(post(page, 1).locator("[data-feed-rail]"));
+  const tabs = await box(
+    page.getByRole("navigation", { name: "Primary navigation" }),
+  );
+  const right = (b: typeof menu) => b.x + b.width;
+  const bottom = (b: typeof menu) => b.y + b.height;
+  expect(right(menu)).toBeLessThanOrEqual(signIn.x);
+  expect(bottom(signIn)).toBeLessThanOrEqual(more.y);
+  expect(bottom(more)).toBeLessThanOrEqual(rail.y);
+  expect(right(title)).toBeLessThanOrEqual(rail.x);
+  expect(bottom(title)).toBeLessThanOrEqual(tabs.y);
+  expect(bottom(rail)).toBeLessThanOrEqual(tabs.y);
+});

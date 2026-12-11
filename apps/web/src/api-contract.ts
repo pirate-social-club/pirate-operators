@@ -8,6 +8,8 @@ export interface CommunityClientConfig {
   readonly defaultLanguage: string;
   readonly supportedLanguages: readonly string[];
   readonly mirrors: readonly string[];
+  /** The community posts videos, so Home is their feed. */
+  readonly publicVideo?: true;
   readonly signature?: never;
   readonly fixture?: true;
 }

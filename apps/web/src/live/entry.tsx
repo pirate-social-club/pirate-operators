@@ -50,6 +50,8 @@ import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
+import { HomeWaiting } from "../media/home-waiting.tsx";
+import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
   appView,
   activityRoute,
@@ -81,6 +83,9 @@ const LazyDancePageMount = lazy(() => import("./dance-pages.tsx"), {
 });
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
   export: "ChooseHandle",
+});
+const LazyHomeFeed = lazy(() => import("../media/home-feed.tsx"), {
+  export: "HomeFeed",
 });
 const LazyPublicVideoFeedSection = lazy(
   () => import("../media/public-video-feed-section.tsx"),
@@ -132,9 +137,9 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
         feature="Live watch"
         loadingFallback={null}
         exitLabel="Back to community"
-        onExit={() => location.assign("/#/")}
+        onExit={() => location.assign("/#/community")}
       >
-        <LazyLiveWatchPage slug={slug} onBack={() => location.assign("/#/")} />
+        <LazyLiveWatchPage slug={slug} onBack={() => location.assign("/#/community")} />
       </DeferredFeatureBoundary>
     );
   }
@@ -684,7 +689,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       history.back();
       return;
     }
-    navigateInApp("/#/");
+    navigateInApp("/#/community");
   }
   async function refreshSession() {
     const request = ++sessionRead;
@@ -1157,7 +1162,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const feedRefreshTimer = setInterval(() => {
     if (
       walletPage || feedRefreshInFlight || document.visibilityState === "hidden" ||
-      !boot() || !feed() || (view() !== "home" && view() !== "songs")
+      !boot() || !feed() || !["home", "community", "songs"].includes(view())
     ) return;
     feedRefreshInFlight = true;
     void get<CommunityFeed>("/api/feed").then((posts) => {
@@ -1681,13 +1686,64 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     return undefined;
   };
+  const videoHome = () => boot()?.publicVideo === true;
+  // Only the first answer is waited for here: a community that could not be
+  // read shows its own page, which says so and can try again.
+  const homeWaiting = () => !boot() && bootPending() && bootGeneration === 1;
+  const fullScreenHome = () =>
+    !walletPage && !practiceOpen() && view() === "home" &&
+    (videoHome() || homeWaiting());
+  // Home opens on the video it was left on.
+  let lastVideo: string | undefined;
+  const feedActivities = (postId: string): readonly FeedActivity[] => {
+    const dance = danceNavigation();
+    return [
+      ...(capabilities()?.study === true
+        ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
+        : []),
+      ...(karaokeAvailable(capabilities())
+        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`) }]
+        : []),
+      ...(dance
+        ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]
+        : []),
+    ];
+  };
+  const homePage = () => (
+    <Show
+      when={videoHome() ? boot()?.communityId : undefined}
+      keyed
+      fallback={<HomeWaiting />}
+    >
+      {(communityId) => (
+        <DeferredFeatureBoundary
+          feature="Videos"
+          asMain
+          loadingFallback={<HomeWaiting />}
+          exitLabel="Browse songs"
+          onExit={() => navigateInApp("/#/community")}
+        >
+          <LazyHomeFeed
+            communityId={communityId}
+            songs={feed()?.posts ?? []}
+            activities={feedActivities}
+            navigate={navigateInApp}
+            startAt={lastVideo}
+            onVideo={(id) => { lastVideo = id; }}
+            moreBelowHeader={!session() && signInAvailable()}
+          />
+        </DeferredFeatureBoundary>
+      )}
+    </Show>
+  );
   return (
     <CommunityAppShell
       name={name()}
       communityId={boot()?.communityId ?? ""}
       publicProfileAuthor={publicProfileAuthor(fragment())}
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
-      view={view()}
+      view={!videoHome() && view() === "community" ? "home" : view()}
+      fullScreen={fullScreenHome()}
       walletPage={walletPage}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
@@ -1853,7 +1909,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={!walletPage && !practiceOpen()}>
         <Show when={status()}>
           <p
-            class={`live-status${statusError() ? " live-error" : ""}`}
+            class={`live-status${statusError() ? " live-error" : ""}${fullScreenHome() ? " live-status-over" : ""}`}
             role="status"
             aria-live="polite"
           >
@@ -1863,7 +1919,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <Show
           when={
             loadError() &&
-            !(view() === "home" && !feed() && !bootPending()) &&
+            !fullScreenHome() &&
+            !(["home", "community"].includes(view()) && !feed() && !bootPending()) &&
             !(view() === "publish" && composerBootstrapFailed())
           }
         >
@@ -1885,7 +1942,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           </Show>
         </Show>
         <Show when={routeNotice()}>
-          <p role="status" class="px-5 py-3 text-sm">
+          <p
+            role="status"
+            class={`px-5 py-3 text-sm${fullScreenHome() ? " live-status-over" : ""}`}
+          >
             {routeNotice()}{" "}
             <a href="/#/songs" onClick={closeStudy}>
               Browse songs
@@ -1935,6 +1995,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           {(authors) => (
             <CommunityPages
               view={view()}
+              home={fullScreenHome() ? homePage : undefined}
               hash={fragment()}
               name={name()}
               description={description()}
@@ -2063,7 +2124,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                               <DeferredFeatureError
                                 feature="Song composer"
                                 exitLabel="Back to community"
-                                onExit={() => navigateInApp("/#/")}
+                                onExit={() => navigateInApp("/#/community")}
                               />
                             </Show>
                           }
@@ -2107,7 +2168,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             onOpenChange={(open) => {
                               if (!open) {
                                 setComposerInitialVideo(undefined);
-                                navigateInApp("/#/");
+                                navigateInApp("/#/community");
                               }
                             }}
                           />
@@ -2121,10 +2182,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                     feature="Live broadcast"
                     loadingFallback={null}
                     exitLabel="Back to community"
-                    onExit={() => navigateInApp("/#/")}
+                    onExit={() => navigateInApp("/#/community")}
                   >
                     <LazyLiveBroadcastMount
-                      onClose={() => navigateInApp("/#/")}
+                      onClose={() => navigateInApp("/#/community")}
                       csrf={() => session()!.csrf}
                     />
                   </DeferredFeatureBoundary>
@@ -2140,11 +2201,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             feature="Live watch"
             loadingFallback={null}
             exitLabel="Back to community"
-            onExit={() => navigateInApp("/#/")}
+            onExit={() => navigateInApp("/#/community")}
           >
             <LazyLiveWatchPage
               postId={postId()}
-              onBack={() => navigateInApp("/#/")}
+              onBack={() => navigateInApp("/#/community")}
             />
           </DeferredFeatureBoundary>
         )}

@@ -1,194 +1,338 @@
 // Reference: pirate-web-solid c7cb8783, home-video-feed.tsx and the pinned
-// VerticalFeed/MediaPost/VideoPlayer/MediaMore pure presentation components.
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+// VerticalFeed/VideoPlayer/MediaMore pure presentation components.
+import {
+  createEffect,
+  createSignal,
+  For,
+  onCleanup,
+  onSettled,
+  Show,
+  type Accessor,
+} from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   VerticalFeed,
   type VerticalFeedPlaceholderContext,
 } from "@/patterns/engagement/vertical-feed/vertical-feed";
 import { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
 import { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
-import { Button, Spinner } from "./reference-ui.ts";
+import {
+  Button,
+  IconChatCircleDots,
+  IconMicrophoneStage,
+  IconMusicNote,
+  IconShareNetwork,
+  IconVideoCamera,
+  Spinner,
+  createMediaQuery,
+} from "./reference-ui.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 
-/** Reference frame/player/mute/song interaction. No admitted social counts
- * or author profile exist, so those rail rows are omitted without dummy data. */
-export function MediaFeedCard(props: {
-  item: MediaFeedItem;
-  onSong: (key: string, revision: number) => void;
-  context?: VerticalFeedPlaceholderContext;
+export interface FeedActivity {
+  readonly id: "study" | "karaoke" | "dance";
+  readonly label: string;
+  readonly open: () => void;
+}
+
+const activityIcon = {
+  study: IconChatCircleDots,
+  karaoke: IconMicrophoneStage,
+  dance: IconVideoCamera,
+};
+
+function RailButton(props: {
+  label: string;
+  text?: string;
+  id?: string;
+  onClick: () => void;
+  children: JSX.Element;
 }) {
-  const [paused, setPaused] = createSignal(false),
-    [started, setStarted] = createSignal(false),
-    [muted, setMuted] = createSignal(true);
-  const playing = () =>
-    (props.context?.active() ?? true) &&
-    !paused() &&
-    (props.context?.autoplay() ?? started());
+  return (
+    <button
+      type="button"
+      aria-label={props.label}
+      data-feed-action={props.id}
+      class="flex cursor-pointer flex-col items-center rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => props.onClick()}
+    >
+      <span class="flex items-center justify-center rounded-full p-3 transition-colors md:bg-black/30 md:hover:bg-black/40">
+        {props.children}
+      </span>
+      <Show when={props.text}>
+        <span class="text-sm font-semibold leading-5 text-foreground">
+          {props.text}
+        </span>
+      </Show>
+    </button>
+  );
+}
+
+/** One video: full screen on a phone, a 9:16 card with its actions beside it
+ * on a desktop (Paper Screens/Posts/Feed, 8YJ-0). Nothing on the server says
+ * who made a video or what they wrote, so neither is shown. */
+function FeedVideo(props: {
+  item: MediaFeedItem;
+  context: VerticalFeedPlaceholderContext;
+  /** Loaded ahead of the swipe that reaches it. */
+  near: boolean;
+  activities: readonly FeedActivity[];
+  onSong: () => void;
+  onShare: () => void;
+  moreBelowHeader: boolean;
+}) {
+  // ownedWrite: the effect below writes it from its apply phase.
+  const [paused, setPaused] = createSignal(false, { ownedWrite: true });
+  const desktop = createMediaQuery("(min-width: 768px)");
+  const playing = () => props.context.autoplay() && !paused();
+  // Swiping back to a video plays it, whoever paused it before.
+  createEffect(
+    () => props.context.active(),
+    (active) => {
+      if (!active) setPaused(false);
+    },
+  );
+  const muted = () => props.context.muted() ?? true;
+
+  const rail = () => (
+    <div class="flex flex-col items-center gap-2 md:gap-6" data-feed-rail>
+      <RailButton label="Share video" id="share" onClick={props.onShare}>
+        <IconShareNetwork class="size-8 text-foreground md:size-7" />
+      </RailButton>
+      <For each={props.activities}>
+        {(activity) => {
+          const Icon = activityIcon[activity.id];
+          return (
+            <RailButton
+              label={activity.label}
+              text={activity.label}
+              id={activity.id}
+              onClick={activity.open}
+            >
+              <Icon class="size-8 text-foreground md:size-7" />
+            </RailButton>
+          );
+        }}
+      </For>
+      <button
+        type="button"
+        aria-label={`Open ${props.item.title}`}
+        data-feed-action="song"
+        class="flex size-12 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => props.onSong()}
+      >
+        <IconMusicNote class="size-6" />
+      </button>
+    </div>
+  );
+
   return (
     <article
-      class="relative flex h-[100dvh] w-full snap-start items-center justify-center bg-background md:h-screen md:gap-5"
+      class="relative flex h-full w-full items-center justify-center bg-background"
+      aria-label={props.item.title}
       data-media-post={props.item.id}
     >
-      <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
-        <VideoPlayer
-          videoUrl={props.item.playbackUrl}
-          isPlaying={playing()}
-          isMuted={props.context?.muted() ?? muted()}
-          priorityLoad={props.context?.active() ?? true}
-          onTogglePlay={() => {
-            const wasPlaying = playing();
-            props.context?.markUserInteracted();
-            setStarted(true);
-            setPaused(wasPlaying);
-          }}
-          onPlayFailed={() => setPaused(true)}
-        />
-        <MediaMore
-          isMuted={props.context?.muted() ?? muted()}
-          belowHeader
-          onToggleMute={() => {
-            props.context?.markUserInteracted();
-            const next = !(props.context?.muted() ?? muted());
-            setMuted(next);
-            props.context?.reportMuteToggle(next);
-          }}
-        />
-        <div class="pointer-events-none absolute bottom-[calc(5rem+env(safe-area-inset-bottom))] left-6 right-20 z-40 md:bottom-4">
-          <button
-            type="button"
-            class="pointer-events-auto mt-1 block cursor-pointer text-sm leading-5 text-primary-foreground/70 hover:underline"
-            onClick={() =>
-              props.onSong(props.item.songKey, props.item.songRevision)
-            }
-          >
-            {props.item.title}
-          </button>
+      <div class="relative flex h-full w-full md:h-auto md:w-auto md:items-end md:gap-5">
+        <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
+          <VideoPlayer
+            videoUrl={props.item.playbackUrl}
+            isPlaying={playing()}
+            isMuted={muted()}
+            priorityLoad={props.near}
+            onTogglePlay={() => {
+              props.context.markUserInteracted();
+              setPaused(playing());
+            }}
+            onPlayFailed={() => setPaused(true)}
+          />
+          {/* What is written over a video stays readable on a bright one. */}
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-0 top-0 z-30 h-36 bg-gradient-to-b from-background/70 to-transparent md:hidden"
+          />
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
+          />
+          <MediaMore
+            isMuted={muted()}
+            belowHeader={props.moreBelowHeader}
+            onToggleMute={() => {
+              props.context.markUserInteracted();
+              props.context.reportMuteToggle(!muted());
+            }}
+          />
+          {/* Both corners clear the phone's 4rem tabs. */}
+          <div class="pointer-events-none absolute bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] left-0 right-0 z-40 flex py-6 pl-6 pr-20 md:bottom-4 md:left-6 md:right-6 md:p-0">
+            <button
+              type="button"
+              class="pointer-events-auto block max-w-full cursor-pointer truncate text-left text-base leading-6 text-primary-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-feed-song={props.item.songKey}
+              onClick={() => props.onSong()}
+            >
+              {props.item.title}
+            </button>
+          </div>
+          <Show when={!desktop()}>
+            <div class="absolute bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] right-4 z-40">
+              {rail()}
+            </div>
+          </Show>
         </div>
+        <Show when={desktop()}>
+          <div class="shrink-0 pb-4">{rail()}</div>
+        </Show>
       </div>
     </article>
   );
 }
-export function MediaFeed(props: {
-  client: MediaClient;
-  onSong: (key: string, revision: number) => void;
+
+function FeedMessage(props: {
+  text: string;
+  action: string;
+  onAction: () => void;
 }) {
-  const [items, setItems] = createSignal<MediaFeedItem[]>([]),
-    [cursor, setCursor] = createSignal<string | null>(null);
-  const [loading, setLoading] = createSignal(false),
-    [loaded, setLoaded] = createSignal(false),
-    [error, setError] = createSignal(false),
+  return (
+    <div class="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+      <p class="text-lg font-semibold text-foreground" role="status">
+        {props.text}
+      </p>
+      <Button variant="secondary" onClick={() => props.onAction()}>
+        {props.action}
+      </Button>
+    </div>
+  );
+}
+
+export function MediaFeed(props: {
+  client: Pick<MediaClient, "feed">;
+  /** The video to open on, when it is still among the first ones. */
+  startAt?: string;
+  onVideo?: (id: string) => void;
+  activities?: (item: MediaFeedItem) => readonly FeedActivity[];
+  onSong: (item: MediaFeedItem) => void;
+  onShare: (item: MediaFeedItem) => void;
+  onBrowse: () => void;
+  moreBelowHeader?: boolean;
+}) {
+  const [items, setItems] = createSignal<readonly MediaFeedItem[]>([]),
+    [cursor, setCursor] = createSignal<string | null>(null),
+    [state, setState] = createSignal<"loading" | "ready" | "failed">("loading"),
+    [loadingMore, setLoadingMore] = createSignal(false),
+    [active, setActive] = createSignal<string | undefined>(undefined, {
+      ownedWrite: true,
+    }),
     [muted, setMuted] = createSignal(true);
-  let disposed = false;
+  let run = 0;
   onCleanup(() => {
-    disposed = true;
+    run++;
   });
-  async function load(more = false) {
-    if (loading() || (more && !cursor())) return;
-    setLoading(true);
-    setError(false);
+  /** A page can come back empty before the last one: skip ahead a little. */
+  async function page(from?: string) {
+    let next = await props.client.feed(from);
+    for (let skips = 0; !next.items.length && next.cursor && skips < 4; skips++)
+      next = await props.client.feed(next.cursor);
+    return next;
+  }
+  async function load() {
+    const current = ++run;
     try {
-      let page = await props.client.feed(
-          more ? (cursor() ?? undefined) : undefined,
-        ),
-        scanned = 1;
-      while (!page.items.length && page.cursor && scanned++ < 4)
-        page = await props.client.feed(page.cursor);
-      if (disposed) return;
-      setItems((previous) =>
-        Array.from(
-          new Map(
-            [...(more ? previous : []), ...page.items].map((item) => [
-              item.id,
-              item,
-            ]),
-          ).values(),
-        ),
-      );
-      setCursor(page.cursor);
-      setLoaded(true);
+      const first = await page();
+      if (current !== run) return;
+      setItems(first.items);
+      setCursor(first.cursor);
+      setState("ready");
     } catch {
-      if (!disposed) setError(true);
-    } finally {
-      if (!disposed) setLoading(false);
+      if (current === run) setState("failed");
     }
   }
-  createEffect(
-    () => props.client,
-    () => {
-      void load();
-    },
+  /** A failure keeps what is already on screen; the next swipe tries again. */
+  async function loadMore() {
+    const from = cursor();
+    if (!from || loadingMore()) return;
+    const current = run;
+    setLoadingMore(true);
+    try {
+      const next = await page(from);
+      if (current !== run) return;
+      setItems((seen) => [
+        ...seen,
+        ...next.items.filter((item) => !seen.some(({ id }) => id === item.id)),
+      ]);
+      setCursor(next.cursor);
+    } catch {
+    } finally {
+      if (current === run) setLoadingMore(false);
+    }
+  }
+  onSettled(() => {
+    void load();
+  });
+  const posts = () =>
+    items().map(({ id }) => ({ id, placeholder: true as const }));
+  const index = (id: string | undefined) =>
+    items().findIndex((item) => item.id === id);
+  const near = (id: string) =>
+    Math.abs(index(id) - Math.max(0, index(active()))) <= 1;
+  const row = (id: string, context: VerticalFeedPlaceholderContext) => (
+    <Show when={items().find((item) => item.id === id)}>
+      {(item: Accessor<MediaFeedItem>) => (
+        <FeedVideo
+          item={item()}
+          context={context}
+          near={near(id)}
+          activities={props.activities?.(item()) ?? []}
+          onSong={() => props.onSong(item())}
+          onShare={() => props.onShare(item())}
+          moreBelowHeader={props.moreBelowHeader ?? false}
+        />
+      )}
+    </Show>
   );
   return (
     <main
-      class="h-[100dvh] bg-background md:h-screen"
-      aria-label="Videos for you"
-      data-video-feed-state={
-        loading() && !loaded() ? "loading" : error() ? "error" : "ready"
-      }
+      class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+      data-video-feed={state()}
     >
-      <Show
-        when={loaded() || error()}
-        fallback={
-          <div class="grid h-full place-items-center">
-            <Spinner label="Loading videos" />
-          </div>
-        }
-      >
-        <Show
-          when={!error()}
-          fallback={
-            <div class="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-              <p>Couldn't load the feed.</p>
-              <Button variant="secondary" onClick={() => void load()}>
-                Try again
-              </Button>
-            </div>
-          }
-        >
-          <Show
-            when={items().length}
-            fallback={
-              <div class="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-                <p class="text-lg font-semibold">Nothing here yet</p>
-                <Show when={cursor()}>
-                  <Button disabled={loading()} onClick={() => void load(true)}>
-                    Load more
-                  </Button>
-                </Show>
-              </div>
-            }
-          >
-            <VerticalFeed
-              posts={items().map((item) => ({
-                id: item.id,
-                placeholder: true as const,
-              }))}
-              autoplay
-              forceAutoplay
-              muted={muted()}
-              onMuteToggle={(_id, value) => setMuted(value)}
-              hasMore={cursor() !== null}
-              loading={loading()}
-              onEndReached={() => void load(true)}
-              feedLabel="Videos for you"
-              hasMobileFooter
-              renderPlaceholder={(id, context) => {
-                const item = items().find((candidate) => candidate.id === id);
-                return (
-                  <Show when={item}>
-                    {(value) => (
-                      <MediaFeedCard
-                        item={value()}
-                        context={context}
-                        onSong={props.onSong}
-                      />
-                    )}
-                  </Show>
-                );
-              }}
-            />
-          </Show>
-        </Show>
+      <h1 class="sr-only">For You</h1>
+      <Show when={state() === "loading"}>
+        <div class="flex h-full items-center justify-center">
+          <Spinner size="lg" label="Loading" />
+        </div>
+      </Show>
+      <Show when={state() === "failed"}>
+        <FeedMessage
+          text="Couldn’t load the feed."
+          action="Try again"
+          onAction={() => {
+            setState("loading");
+            void load();
+          }}
+        />
+      </Show>
+      <Show when={state() === "ready" && !items().length}>
+        <FeedMessage
+          text="Nothing here yet"
+          action="Browse songs"
+          onAction={props.onBrowse}
+        />
+      </Show>
+      <Show when={state() === "ready" && items().length}>
+        <VerticalFeed
+          posts={posts()}
+          initialPostId={props.startAt}
+          autoplay
+          muted={muted()}
+          onMuteToggle={(_id, next) => setMuted(next)}
+          hasMore={cursor() !== null}
+          onEndReached={() => void loadMore()}
+          onActivePostChange={(id) => {
+            setActive(id);
+            props.onVideo?.(id);
+          }}
+          feedLabel="Videos"
+          hasMobileFooter
+          renderPlaceholder={row}
+        />
       </Show>
     </main>
   );

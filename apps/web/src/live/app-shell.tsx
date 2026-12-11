@@ -35,6 +35,8 @@ export function CommunityAppShell(props: {
   publicProfileAuthor?: string;
   ownPublicProfile?: boolean;
   view: AppView;
+  /** The page is one full screen of video, under the phone's header and tabs. */
+  fullScreen?: boolean;
   walletPage: boolean;
   practiceOpen: boolean;
   signedIn: boolean;
@@ -114,7 +116,7 @@ export function CommunityAppShell(props: {
             {
               communityId: props.communityId || "current",
               displayName: props.name,
-              href: "/#/",
+              href: "/#/community",
             },
           ]
         : [];
@@ -139,6 +141,21 @@ export function CommunityAppShell(props: {
     const href = items().find((item) => item.id === id)?.href;
     if (href) go(href);
   };
+  const menuButton = (className: string) => (
+    <IconButton
+      ref={(element: HTMLButtonElement) => {
+        menuTrigger = element;
+      }}
+      aria-label="Open navigation"
+      aria-expanded={menuOpen() ? "true" : "false"}
+      aria-haspopup="dialog"
+      onClick={() => setMenuOpen(true)}
+      variant="ghost"
+      class={className}
+    >
+      <IconList class="size-6" />
+    </IconButton>
+  );
   const sidebar = (mobile: boolean) => (
     <AppSidebar
       class={
@@ -152,13 +169,17 @@ export function CommunityAppShell(props: {
       onNavigateCommunity={go}
       communityState={{ kind: "hidden" }}
       communities={knownCommunities()}
-      currentPath={props.view === "song" ? "/#/" : undefined}
+      currentPath={
+        props.view === "community" || props.view === "song"
+          ? "/#/community"
+          : undefined
+      }
       navigationScope={{
         kind: "community",
         community: {
           communityId: props.communityId,
           displayName: props.name,
-          href: "/#/",
+          href: "/#/community",
         },
       }}
       signInAction={
@@ -261,10 +282,15 @@ export function CommunityAppShell(props: {
                   community: {
                     communityId: props.communityId,
                     displayName: props.name,
-                    href: "/#/",
+                    href: "/#/community",
                   },
                 }}
-                currentPath={props.view === "home" ? "/#/" : undefined}
+                currentPath={
+                  props.view === "community" ||
+                  (props.view === "home" && !props.fullScreen)
+                    ? "/#/community"
+                    : undefined
+                }
                 onNavigate={go}
                 onRetry={() => {}}
               />
@@ -272,7 +298,7 @@ export function CommunityAppShell(props: {
           </Sheet>
           <SidebarContent
             class={
-              props.composing || policy().hideMobileFooter
+              props.composing || props.fullScreen || policy().hideMobileFooter
                 ? "min-h-[100dvh] bg-background md:min-h-screen"
                 : "min-h-[100dvh] bg-background pb-20 md:min-h-screen md:pb-0"
             }
@@ -281,7 +307,30 @@ export function CommunityAppShell(props: {
               inert={props.practiceOpen || props.busy || !props.ready}
               aria-busy={!props.ready || props.busy ? "true" : "false"}
             >
-              <Show when={!policy().hideMobileHeader && !props.composing}>
+              <Show when={props.fullScreen && !props.composing}>
+                <header class="pointer-events-none fixed inset-x-0 top-[env(safe-area-inset-top,0px)] z-40 flex h-16 items-center justify-between px-4 md:hidden">
+                  {menuButton("pointer-events-auto -ms-1.5")}
+                  <Show
+                    when={!props.signedIn && props.ready && props.canSignIn}
+                  >
+                    <Button
+                      class="pointer-events-auto -me-3 text-base"
+                      variant="ghost"
+                      disabled={props.busy}
+                      onClick={() => props.onSignIn()}
+                    >
+                      Sign in
+                    </Button>
+                  </Show>
+                </header>
+              </Show>
+              <Show
+                when={
+                  !props.fullScreen &&
+                  !policy().hideMobileHeader &&
+                  !props.composing
+                }
+              >
                 <div class="md:hidden">
                   <AppHeader
                     forceMobile
@@ -291,21 +340,7 @@ export function CommunityAppShell(props: {
                     showProfileAction={false}
                     showWalletAction={false}
                     showConnectAction={false}
-                    mobileLeadingContent={
-                      <IconButton
-                        ref={(element: HTMLButtonElement) => {
-                          menuTrigger = element;
-                        }}
-                        aria-label="Open navigation"
-                        aria-expanded={menuOpen() ? "true" : "false"}
-                        aria-haspopup="dialog"
-                        onClick={() => setMenuOpen(true)}
-                        variant="ghost"
-                        class="-ms-1.5"
-                      >
-                        <IconList class="size-6" />
-                      </IconButton>
-                    }
+                    mobileLeadingContent={menuButton("-ms-1.5")}
                     mobileCenterContent={
                       <Show
                         when={
@@ -328,9 +363,11 @@ export function CommunityAppShell(props: {
               id="app-content"
               tabindex={-1}
               class={
-                policy().hideMobileHeader || props.composing
-                  ? "min-h-[100dvh] w-full md:min-h-screen"
-                  : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] md:min-h-screen md:pt-0"
+                props.fullScreen
+                  ? "relative min-h-[100dvh] w-full md:min-h-screen"
+                  : policy().hideMobileHeader || props.composing
+                    ? "min-h-[100dvh] w-full md:min-h-screen"
+                    : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] md:min-h-screen md:pt-0"
               }
             >
               {props.children}
