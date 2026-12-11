@@ -79,8 +79,10 @@ async function serveLearningEntry(
 
 async function openSong(page: Page) {
   await page.goto(origin);
+  const homeUrl = page.url();
   await page.locator("[data-community-post]").getByRole("link", { name: "Fixture song", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Fixture song", level: 1 })).toBeVisible();
+  return homeUrl;
 }
 
 async function holdSession(page: Page, failure?: 503 | 403 | "transport") {
@@ -93,6 +95,13 @@ async function holdSession(page: Page, failure?: 503 | 403 | "transport") {
     await route.fallback();
   }, { times: 1 });
   return release;
+}
+
+async function failFirstChallenge(page: Page) {
+  await page.route(origin + "/api/auth/challenge", (route) =>
+    route.fulfill({ status: 503, json: { error: "fixture_challenge_unavailable" } }),
+    { times: 1 },
+  );
 }
 
 for (const profile of ["web2-private", "v3"] as const) {
@@ -181,6 +190,77 @@ test("a pending signed-out click starts one sign-in and preserves the activity",
   }
 });
 
+for (const [name, parameter] of [["Study", "study"], ["Karaoke", "sing"]] as const) {
+  test(`retrying a failed sign-in opens the chosen ${name} song once`, async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private", true);
+    await failFirstChallenge(page);
+    await openSong(page);
+    const songUrl = page.url();
+    const historyLength = await page.evaluate(() => history.length);
+    const dialog = page.getByRole("dialog", { name: "Sign in" });
+    await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeEnabled();
+    await activityLink(page, name).click();
+    await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+    await expect(page).toHaveURL(songUrl);
+
+    await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+    if (name === "Study") await readyStudy(page);
+    else await expect(startKaraoke(page)).toBeEnabled();
+    expect(new URL(page.url()).searchParams.get(parameter)).toBe(fixture.postId);
+    expect(fixture.signInRequests).toEqual([
+      "/api/auth/challenge", "/api/auth/challenge", "/api/auth/verify",
+    ]);
+    expect(await page.evaluate(() => history.length)).toBe(historyLength + 1);
+    await page.goBack();
+    await expect(page).toHaveURL(songUrl);
+    await expect(activityLink(page, name)).toBeVisible();
+  });
+}
+
+test("dismissing failed sign-in drops Study before a later header sign-in", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private", true);
+  await failFirstChallenge(page);
+  await openSong(page);
+  const songUrl = page.url();
+  const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  await expect(headerSignIn).toBeEnabled();
+  await activityLink(page, "Study").click();
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await dialog.getByRole("button", { name: "Continue", exact: true }).press("Escape");
+  await expect(dialog).toBeHidden();
+
+  await headerSignIn.click();
+  await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+  await expect(page).toHaveURL(songUrl);
+  await expect(activityLink(page, "Study")).toBeVisible();
+  await expect(study(page)).toHaveCount(0);
+  expect(fixture.counts.starts).toBe(0);
+  expect(fixture.signInRequests).toEqual([
+    "/api/auth/challenge", "/api/auth/challenge", "/api/auth/verify",
+  ]);
+});
+
+test("retrying a failed session read after verification opens the chosen Study song", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private", true);
+  await openSong(page);
+  const songUrl = page.url();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true }).first()).toBeEnabled();
+  await page.route(sessionUrl, (route) =>
+    route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
+    { times: 1 },
+  );
+  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  await activityLink(page, "Study").click();
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  await expect(page).toHaveURL(songUrl);
+
+  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await readyStudy(page);
+  expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
+  expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+});
+
 for (const failure of [503, 403, "transport"] as const) {
   test(`a pending Study click can retry session failure ${failure} without opening MOSS`, async ({ page }) => {
     const fixture = await serveLearningEntry(page, "web2-private");
@@ -208,22 +288,23 @@ for (const failure of [503, 403, "transport"] as const) {
   });
 }
 
-for (const scenario of ["signed out", "pending session", "history traversal"] as const) {
-  test(`first MOSS cancellation respects the originating Study navigation with ${scenario}`, async ({ page }) => {
-    let cancelFirstConnect!: () => void;
-    const firstConnect = new Promise<"cancelled">((resolve) => {
-      cancelFirstConnect = () => resolve("cancelled");
+for (const scenario of ["cancelling while signed out", "cancelling after a pending session", "using Back and Forward"] as const) {
+  test(`Study intent clears after ${scenario} during the first MOSS prompt`, async ({ page }) => {
+    let finishFirstConnect!: (outcome: "success" | "cancelled") => void;
+    const firstConnect = new Promise<"success" | "cancelled">((resolve) => {
+      finishFirstConnect = resolve;
     });
     let connections = 0;
     const fixture = await serveLearningEntry(page, "web2-private", true, async () => {
       connections++;
       return connections === 1 ? firstConnect : "success";
     });
-    const release = scenario === "pending session" ? await holdSession(page) : undefined;
+    const release = scenario === "cancelling after a pending session" ? await holdSession(page) : undefined;
     const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
     try {
-      await openSong(page);
+      const homeUrl = await openSong(page);
       const songUrl = page.url();
+      const historyLength = await page.evaluate(() => history.length);
       if (!release) await expect(signIn).toBeEnabled();
       await activityLink(page, "Study").click();
       if (release) {
@@ -232,35 +313,36 @@ for (const scenario of ["signed out", "pending session", "history traversal"] as
         release();
       }
       await expect.poll(() => connections).toBe(1);
-      const activityUrl = page.url();
-      expect(new URL(activityUrl).searchParams.get("study")).toBe(fixture.postId);
 
-      if (scenario === "history traversal") {
+      if (scenario === "using Back and Forward") {
         await page.goBack();
-        await expect(page).toHaveURL(songUrl);
+        await expect(page).toHaveURL(homeUrl);
         await page.goForward();
-        await expect(page).toHaveURL(activityUrl);
-        await expect(study(page).getByRole("heading", { name: "Sign in to study" })).toBeVisible();
+        await expect(page).toHaveURL(songUrl);
+        finishFirstConnect("success");
+      } else {
+        finishFirstConnect("cancelled");
+        await expect(signIn).toBeEnabled();
+        expect(fixture.signInRequests).toEqual([]);
+        if (!release) {
+          await page.goBack();
+          await expect(page).toHaveURL(homeUrl);
+          await expect(page.getByRole("heading", { name: "Study browser fixture", exact: true })).toBeVisible();
+          await page.goForward();
+        }
+        await expect(page).toHaveURL(songUrl);
+        await signIn.click();
       }
 
-      cancelFirstConnect();
-      await expect(signIn).toBeEnabled();
-      expect(fixture.signInRequests).toEqual([]);
-      if (scenario === "history traversal") {
-        await expect(page).toHaveURL(activityUrl);
-        return;
-      }
-
-      await expect(page).toHaveURL(songUrl);
-      await signIn.click();
       await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
       await expect(page).toHaveURL(songUrl);
+      expect(await page.evaluate(() => history.length)).toBe(historyLength);
       await expect(study(page)).toHaveCount(0);
       expect(fixture.counts.starts).toBe(0);
       expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
     } finally {
       release?.();
-      cancelFirstConnect();
+      finishFirstConnect("cancelled");
     }
   });
 }
