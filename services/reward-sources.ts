@@ -19,6 +19,7 @@ import { studyFirstPassScore } from "../packages/protocol/learning-results-v3.ts
 import { rewardScore } from "../packages/protocol/payments.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
 import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
+import { STUDY_SCORING_POLICY_V5_HASH } from "../packages/study/grader-revision.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import {
   megapotPurchase,
@@ -243,7 +244,9 @@ export function qualifiesRewardResult(
       r.activity === 2 &&
       r.status === 1 &&
       r.qualificationPolicy === source.studyPolicy &&
-      r.scoringPolicy === STUDY_SCORING_POLICY_HASH &&
+      [STUDY_SCORING_POLICY_HASH, STUDY_SCORING_POLICY_V5_HASH].includes(
+        r.scoringPolicy,
+      ) &&
       studyFirstPassScore(e.assessment.outcomes).qualifies
     );
   if (

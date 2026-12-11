@@ -289,7 +289,13 @@ export async function upgradeWeb2Schema(
 
   const readPopulatedCounts = async () => {
     const counts: Array<{ table: string; count: number }> = [];
-    for (const table of populatedTables) {
+    for (const table of [
+      ...populatedTables,
+      // A rebuilt table must come back with every row it had.
+      ...(transition.allowedAlteredTables.includes("study_attempts")
+        ? ["study_attempts"]
+        : []),
+    ]) {
       const exists = await db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name=?")
         .bind(table)
@@ -331,16 +337,28 @@ export async function upgradeWeb2Schema(
       .join(" ");
     const allowedAltered = new Set(transition.allowedAlteredTables);
     for (const table of allowedAltered) {
-      if (table !== "reward_offers") {
+      if (table !== "reward_offers" && table !== "study_attempts") {
         throw Error("web2_upgrade_unreviewed_migration_append_profile");
       }
     }
-    const excludeAllowedAlteredSql = allowedAltered.has("reward_offers")
-      ? `AND NOT (json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')='reward_offers')`
-      : "";
-    const verifyAllowedAlteredSql = allowedAltered.has("reward_offers")
-      ? `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reward_offers' AND sql LIKE '%settled_at INTEGER%')`
-      : "";
+    const excludeAllowedAlteredSql = transition.allowedAlteredTables
+      .map(
+        (table) =>
+          `AND NOT (json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')='${table}')`,
+      )
+      .join(" ");
+    const verifyAllowedAlteredSql = [
+      ...(allowedAltered.has("reward_offers")
+        ? [
+            `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reward_offers' AND sql LIKE '%settled_at INTEGER%')`,
+          ]
+        : []),
+      ...(allowedAltered.has("study_attempts")
+        ? [
+            `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_attempts' AND instr(sql,'''script_aware_token_phonetic_v4'',''script_aware_token_phonetic_v5''')>0)`,
+          ]
+        : []),
+    ].join(" ");
     const priorPreservedCheck =
       transition.mode === "append_only"
         ? `AND NOT EXISTS(

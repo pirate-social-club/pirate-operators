@@ -187,11 +187,17 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   if(Object.hasOwn(rawSelection,"liveSwarm")){
    keys.push("liveSwarm");
   }
+  if(Object.hasOwn(rawSelection,"studyGraderV5")){
+   // Web2 always carries it, so a selection can only restate that.
+   assert(o.profile==="web2-first-song/1" && rawSelection.studyGraderV5===true,"explicit_study_grader_schema_required");
+   keys.push("studyGraderV5");
+  }
   assert.deepEqual(Object.keys(rawSelection).sort(),[...keys].sort(),"explicit_migration_selection_required");
   const flag=(name:string)=>{const value=rawSelection[name];assert(typeof value==="boolean","migration_selection_boolean_required: "+name);return value;};
   const migrations={rewards:flag("rewards"),ownerPublishing:flag("ownerPublishing"),v4:flag("v4"),
    rewardClosure:flag("rewardClosure"),media:flag("media"),dance:flag("dance"),
    ...(rawSelection.privateDance===true?{privateDance:true}:{}),
+   ...(o.profile==="web2-first-song/1"?{studyGraderV5:true}:{}),
    ...(Object.hasOwn(rawSelection,"liveSwarm")?{liveSwarm:flag("liveSwarm")}:{})};
   const migrationRoot=join(root,"apps/community-wizard/infra/migrations"),names=communityMigrations(await readdir(migrationRoot),migrations);
   const sql=await command(python.source,python.sha256,["-B",join(root,"deploy/linux/split-migrations.py"),migrationRoot,JSON.stringify(names)],"split-migrations");
