@@ -2,6 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 // C12: setup waits show only runner-substantiated progress, at phone width,
 // and reopening or a second tab only observes. A lost install reply is
@@ -263,6 +264,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
     await shot(page, "activating");
     releaseRestart();
+    await skipTelegramStep(page);
     await expect(heading(page, "Your community is live")).toBeVisible({ timeout: 15000 });
     await expect.poll(() => count("publishing-attach")).toBe(1);
     await expect.poll(() => count("publishing-reconcile")).toBe(1);

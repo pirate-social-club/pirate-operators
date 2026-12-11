@@ -27,6 +27,10 @@ export const ConnectTelegram: Story = {
   name: "connect-telegram",
   render: () => <ConnectTelegramPage onBack={back} value={token} />,
 };
+export const TelegramStep: Story = {
+  name: "telegram-step",
+  render: () => <ConnectTelegramPage onSkip={back} value="" />,
+};
 export const LiveTelegramConnected: Story = {
   name: "live-telegram-connected",
   render: () => (
@@ -49,7 +53,25 @@ export const TelegramNotReached: Story = {
 };
 export const TelegramNotConfirmed: Story = {
   name: "telegram-not-confirmed",
-  render: () => <ConnectTelegramPage error="unconfirmed" onBack={back} value={token} />,
+  render: () => <ConnectTelegramPage confirming error="unconfirmed" onBack={back} value="" />,
+};
+export const TelegramReplyLost: Story = {
+  name: "telegram-reply-lost",
+  render: () => <ConnectTelegramPage confirming error="unknown" onSkip={back} value="" />,
+};
+export const TelegramRefused: Story = {
+  name: "telegram-refused",
+  render: () => (
+    <ConnectTelegramPage
+      error={{
+        message: "The bot was changed in another tab. Reload and try again.",
+        code: "web2_telegram_generation_changed",
+        settled: true,
+      }}
+      onSkip={back}
+      value=""
+    />
+  ),
 };
 export const TelegramDisconnectError: Story = {
   name: "telegram-disconnect-error",

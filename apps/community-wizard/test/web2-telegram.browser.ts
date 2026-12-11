@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { lstat, readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 // End-to-end installed acceptance run (offline simulated providers):
 // 1. Fresh setup requires DNS control, Filebase storage, and a verified
@@ -158,7 +159,8 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect(heading("Turn on publishing")).toBeVisible();
     await initiateWindow("Approve");
 
-    // 3. Live page shows Telegram row (disconnected).
+    // 3. Skipping the Telegram step, the live page shows its row (disconnected).
+    await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible();
     await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();
     await checkLayout("live-telegram-add");
