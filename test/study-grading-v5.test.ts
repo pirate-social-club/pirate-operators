@@ -50,6 +50,106 @@ test("v5 accepts dropped-g and wanna equivalents without rewriting historical v4
   );
 });
 
+test("v5 hears a dropped-g word that a provider split into its stem and a small word", () => {
+  const blues = "Those jazzin' blues are driving me insane";
+  for (const [reference, heard] of [
+    [blues, "Those jazz and blues are driving me insane"],
+    [blues, "Those jazz in blues are driving me insane"],
+    [blues, "Those jazz and blues are drive in me insane"],
+    ["Those jazzing blues", "Those jazz and blues"],
+    ["Runnin’ down the road", "Run and down the road"],
+    ["Walkin' and talkin'", "Walk in and talk in"],
+    ["Hopin' for a letter", "Hope and for a letter"],
+    ["Hoppin' down the road", "Hop and down the road"],
+    ["Leavin' and changin'", "Leave and and change in"],
+    ["Puttin' on the style", "Put in on the style"],
+    ["Beginnin' to see", "Begin and to see"],
+    ["Openin' the door", "Open and the door"],
+    ["Arguin' all night", "Argue and all night"],
+    ["Goin' home and bein' free", "Go in home and be in free"],
+    [
+      "There's nothin' to them but that blue refrain",
+      "There's nothing to them but that blue refrain",
+    ],
+  ] as const) {
+    const grade = v5(reference, heard);
+    assert.equal(grade.matchKind, "exact", `${reference} / ${heard}`);
+    assert.deepEqual(grade.missing, []);
+    assert.deepEqual(grade.extra, []);
+  }
+  // Historical v4 results keep the grade they were given.
+  for (const reference of [blues, blues.replace("jazzin'", "jazzing")])
+    assert.equal(
+      v4(reference, "Those jazz and blues are driving me insane").correct,
+      false,
+    );
+
+  // A different word that shares the participle's stem is still the wrong word.
+  for (const [sung, said] of [
+    ["hopin'", "hop"],
+    ["hoppin'", "hope"],
+    ["starin'", "star"],
+    ["starrin'", "stare"],
+    ["ridin'", "rid"],
+    ["winnin'", "wine"],
+    ["pinin'", "pin"],
+    ["bitin'", "bit"],
+    ["doin'", "doe"],
+    ["dyin'", "dye"],
+    ["singin'", "singe"],
+    ["breathin'", "breath"],
+    ["pastin'", "past"],
+    ["rangin'", "rang"],
+    ["evenin'", "even"],
+    ["buttin'", "but"],
+  ] as const)
+    for (const ending of ["and", "in"]) {
+      const written = sung.replace("'", "g");
+      for (const word of [sung, written])
+        assert.equal(
+          v5(
+            `I was ${word} all day long`,
+            `I was ${said} ${ending} all day long`,
+          ).correct,
+          false,
+          `${word} / ${said} ${ending}`,
+        );
+    }
+
+  // Neither the rest of the line nor the word itself is graded more loosely.
+  for (const [reference, heard] of [
+    [blues, "Those jazz and blues are not driving me insane"],
+    [blues, "Those jazz and 2 blues are driving me insane"],
+    [blues, "Those jazz and blues are driving insane"],
+    [blues, "Those jazz and blues are driving me wild"],
+    [blues, "Those rock and blues are driving me insane"],
+    [blues, "Those jazz or blues are driving me insane"],
+    [blues, "Those jazz and and blues are driving me insane"],
+    ["There's nothin' to them", "There's not in to them"],
+    ["There's nothin' to them", "There's noth and to them"],
+    ["Notin' the time", "Not in the time"],
+    ["Teasin' me", "Teas and me"],
+    ["Bein' free", "Bee and free"],
+    ["Rock and roll", "Rockin' roll"],
+    ["Bring the thunder", "Br and the thunder"],
+  ] as const)
+    assert.equal(
+      v5(reference, heard).correct,
+      false,
+      `${reference} / ${heard}`,
+    );
+  // The rule is English, and belongs to this revision alone.
+  assert.equal(
+    gradeTranscriptV2(
+      "jazzing",
+      "jazz and",
+      "fr",
+      STUDY_TRANSCRIPT_GRADER_POLICY_V5,
+    ).correct,
+    false,
+  );
+});
+
 test("v5 normalization never lets a meaningful omitted word use the phonetic budget", () => {
   for (const [reference, heard] of [
     ["We wanna go home", "We want to home"],

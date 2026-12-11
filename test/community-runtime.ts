@@ -56,6 +56,9 @@ const LIVE_MIGRATIONS = [
   "0027_live_ingest_identity.sql",
 ] as const;
 
+/** Only widens the saved grader CHECK, so a v4 community runs unchanged. */
+const STUDY_GRADER_MIGRATION = "0028_study_grader_v5.sql";
+
 /**
  * The community D1 and R2. Migration 0013 is the V4 sign-in authorization
  * schema, applied only for a V4 community, as a release applies it only when
@@ -81,7 +84,7 @@ export async function communityRuntime(
     const names: string[] = [...BASE_MIGRATIONS];
     if (options.v4) names.push("0013_learning_authorization.sql");
     if (options.profiles) names.push("0019_community_profiles.sql");
-    names.push(...LIVE_MIGRATIONS);
+    names.push(...LIVE_MIGRATIONS, STUDY_GRADER_MIGRATION);
     const statementGroups = await Promise.all(names.map(migrationStatements));
     await runRetainedBatch(
       db,

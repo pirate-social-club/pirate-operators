@@ -1333,6 +1333,7 @@ test(
       const issuedSpeechTokens = new Set<string>();
       let speechWsHits = 0;
       let nextStudyTranscript = "";
+      const alignedLyrics: string[] = [];
       const { peer: fixturePeer, cleanup: cleanupPeer } =
         await ensureRfc1918Peer();
       cleanups.push(cleanupPeer);
@@ -1366,6 +1367,7 @@ test(
         ) {
           const form = await request.formData();
           const text = String(form.get("text") ?? "");
+          alignedLyrics.push(text);
           return Response.json(simulatedAlignment(text, COMPACT_ALIGNMENT));
         }
         if (
@@ -1493,6 +1495,8 @@ test(
       });
       assert.equal(savedKey.state, "saved");
       initVault.dispose();
+      // Saving the key tries it on a sample, which times no song.
+      assert.deepEqual(alignedLyrics.splice(0), ["hello"]);
 
       // Build complete Linux release artifacts with Study + Karaoke + Rewards.
       const secretsDir = join(nativeSandbox, "secrets");
@@ -1908,7 +1912,7 @@ if (cmd[0] === "info") {
             version: 1,
             scope: durableScope,
             name: "community-maintenance",
-            intervalSeconds: 300,
+            intervalSeconds: 10,
             retryDelaySeconds: 5,
             leaseMs: 30_000,
           },
@@ -2572,8 +2576,10 @@ if (cmd[0] === "info") {
             attempt: StudyAttempt;
             lesson: StudyLesson;
           };
+          // Grader v5 lets a wrong first take be recorded again, so a miss is
+          // two wrong takes of the first line.
           nextStudyTranscript =
-            opts.missFirstPassLine1 && step === 1
+            opts.missFirstPassLine1 && lesson.current.presentationNumber === 1
               ? "unrelated wrong phrase"
               : opened.attempt.line.text;
           const submitRes = await rt.call(
@@ -2608,7 +2614,19 @@ if (cmd[0] === "info") {
         "both Song 1 and Song 2 must be visible on /api/feed",
       );
 
-      // Align Song 1 lyrics so Karaoke works cleanly.
+      // Song 1 was published before this boot with no alignment. Maintenance
+      // times it without anybody signing for it.
+      const timedBy = Date.now() + 90_000;
+      let timed: Response;
+      for (;;) {
+        timed = await rt.call(`/api/public/posts/${chain.song1.postId}/karaoke`);
+        if (timed.status === 200 || Date.now() > timedBy) break;
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      assert.equal(timed.status, 200, await timed.clone().text());
+      assert.deepEqual(alignedLyrics, [chain.song1.lyricsManifest.sourceText]);
+
+      // A host who signs for it as well is shown the same alignment.
       const alignReq: AlignmentRequest = {
         schema: "pirate.song-alignment-request/1",
         communityId: chain.communityId,
@@ -2840,6 +2858,10 @@ if (cmd[0] === "info") {
       // 5 completed Study sessions: E (1), A (2), D (1), C (1); zero for B (incomplete).
       assert.equal(persistedStudyRows.length, 5);
       for (const row of persistedStudyRows) {
+        assert.equal(
+          JSON.parse(row.value).result.body.graderRevision,
+          "script_aware_token_phonetic_v5",
+        );
         assert.ok(row.key.startsWith(STUDY_V5_REWARD_RESULT_PREFIX));
         assert.ok(!row.key.includes(accountB.wallet));
         const lower = row.value.toLowerCase();
@@ -3141,6 +3163,9 @@ if (cmd[0] === "info") {
       );
       const readbackLesson = (await studyReadbackRes.json()) as StudyLesson;
       assert.equal(readbackLesson.status, "completed");
+
+      // No later boot, and no tick in any of them, aligned it again.
+      assert.deepEqual(alignedLyrics, [chain.song1.lyricsManifest.sourceText]);
 
       await rt.close();
       disposed = true;

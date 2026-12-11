@@ -117,7 +117,7 @@ import {
 } from "./study-operator-client.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
-import { reserveCommunitySpeech } from "./study-speech-reservation.ts";
+import { alignmentSpeech, alignUntimedSongs } from "./karaoke-auto-alignment.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
 import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -206,6 +206,10 @@ import {
   v4LearningRecords,
 } from "./learning-sign-in.ts";
 import { StudyError } from "../packages/study/contracts.ts";
+import {
+  validateStudyGraderActivation,
+  type StudyGraderActivation,
+} from "../packages/study/grader-revision.ts";
 import { recoverStudyLessons } from "./study-recovery.ts";
 import { deleteExpiredStudyHistory } from "./study-retention.ts";
 import {
@@ -1414,6 +1418,15 @@ async function communityFetchBusiness(
               config,
               reads: publicReads,
               categorical,
+              ...(env.STUDY_GRADER_ACTIVATION
+                ? {
+                    studyActivation: validateStudyGraderActivation(
+                      JSON.parse(
+                        env.STUDY_GRADER_ACTIVATION,
+                      ) as StudyGraderActivation,
+                    ),
+                  }
+                : {}),
             })
           : undefined);
       const simulatedVeryEndpoints =
@@ -1728,9 +1741,8 @@ async function communityFetchBusiness(
       const signed = await jsonBody(request, 16 * 1024);
       const alignmentConfig = await configuration();
       if (web2) requirePrivateKaraoke(env, alignmentConfig, privatePractice);
-      let alignmentReservation:
-        | Awaited<ReturnType<typeof reserveCommunitySpeech>>
-        | undefined;
+      const requestDigest = hashJson(signed),
+        speech = alignmentSpeech(env, `alignment:${requestDigest}`, requestDigest);
       try {
         const aligned = await runSongAlignment(
           env.DB,
@@ -1743,47 +1755,25 @@ async function communityFetchBusiness(
             speechService: env.COMMUNITY_SPEECH_SERVICE,
             transport: ports.alignmentTransport,
             now: ports.now,
-            beforeSend:
-              env.KARAOKE_SERVICE_MODE === "internal"
-                ? async () => {
-                    if (env.SPEECH_ADMISSION_CONFIG && env.SPEECH_BUDGET) {
-                      const reqDigest = hashJson(signed);
-                      alignmentReservation = await reserveCommunitySpeech(
-                        env,
-                        "website-karaoke",
-                        `alignment:${reqDigest}`,
-                        reqDigest,
-                      );
-                      return;
-                    }
-                    insist(
-                      env.KARAOKE_SPEECH_BUDGET,
-                      "speech_budget_unconfigured",
-                      503,
-                    );
-                    await env.KARAOKE_SPEECH_BUDGET.getByName(
-                      "elevenlabs-service",
-                    ).claim();
-                  }
-                : undefined,
+            beforeSend: speech.beforeSend,
+            ...(isWeb2Deployment(deployment)
+              ? {
+                  verification: {
+                    client: publicReads.client,
+                    currentConfiguration: freshAuthority(ports, deployment),
+                    now: () => Math.floor((ports.now?.() ?? Date.now()) / 1000),
+                    maxSafeBlockAgeSeconds: BigInt(
+                      deployment.freshness.maxSafeBlockAgeSeconds,
+                    ),
+                  },
+                }
+              : {}),
           },
         );
-        if (alignmentReservation) {
-          await alignmentReservation.resolve("succeeded", {
-            schema: "pirate.song-alignment/1",
-            state: aligned.state,
-          });
-        }
+        await speech.settle(aligned.state);
         return reply(aligned);
       } catch (error) {
-        if (alignmentReservation) {
-          await alignmentReservation
-            .resolve("unknown", {
-              schema: "pirate.song-alignment/1",
-              outcome: "failed",
-            })
-            .catch(() => undefined);
-        }
+        await speech.abandon();
         throw error;
       }
     }
@@ -2505,6 +2495,120 @@ async function recoverLivePublications(env: CommunityEnv) {
     transport.close();
   }
 }
+/** Study recovery, Study Rewards and Dance upkeep of a Web2 community. */
+async function maintainWeb2Practice(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided?: CommunityDependencies,
+) {
+  const privatePractice=communityPrivatePractice(env,deployment);
+  if(privatePractice?.activities.study) {
+    requirePrivateStudy(env,config,privatePractice);
+    await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
+      client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
+    },now:ports.now});
+    if (
+      privatePractice.activities.study.kind === "private-v5" &&
+      env.STUDY_RUNTIME === "private-v5" &&
+      env.STUDY_PRIVATE_V5_PROFILE &&
+      env.KARAOKE_OPERATOR &&
+      env.KARAOKE_OPERATOR_ADDRESS &&
+      env.KARAOKE_SIGNER_PRIVATE_KEY
+    ) {
+      try {
+        const studyProfile = privateStudyV5Profile(env, config.communityId);
+        const profileHash = digest(studyProfile) as Hex;
+        if (profileHash === privatePractice.activities.study.profileHash) {
+          const operatorAddress =
+            env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
+          const signatureChainId = Number(
+            env.KARAOKE_SIGNATURE_CHAIN_ID ??
+              env.KARAOKE_PAYMENT_CHAIN_ID ??
+              config.chainId,
+          );
+          const operatorPorts: StudyOperatorPorts = {
+            binding: env.KARAOKE_OPERATOR,
+            issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
+            now: ports.now ?? Date.now,
+            authority: {
+              chainId: studyProfile.chainId,
+              communityId: studyProfile.communityId,
+              contract: studyProfile.contract,
+              operator: operatorAddress,
+            },
+          };
+          await repairScheduledStudyRewardResults({
+            db: env.DB,
+            config,
+            profileHash,
+            operatorAddress,
+            signatureChainId,
+            now: ports.now,
+            fetchResult: (lessonId) =>
+              fetchPrivateStudyV5Result(
+                operatorPorts,
+                lessonId,
+                async () => {},
+              ),
+          });
+        }
+      } catch (error) {
+        console.warn(
+          JSON.stringify({
+            event: "study_reward_result_repair_tick_failed",
+            code:
+              error instanceof Error && error.message
+                ? error.message
+                : "study_reward_repair_unavailable",
+          }),
+        );
+      }
+    }
+  }
+  if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
+    insist(ports.privateDance,"dance_private_v2_runtime_required",503);
+    const runtime = await ports.privateDance(config);
+    insist(
+      runtime.communityId === config.communityId &&
+        runtime.privateV2 &&
+        runtime.privateV2.policyHash === privatePractice.activities.dance.policyHash,
+      "dance_private_v2_runtime_required",
+      503,
+    );
+    await runtime.tick();
+  }
+}
+/** The automatic forced alignments of a Web2 community that chose Karaoke. Its
+ * failures are reported here and never reach the caller. */
+async function alignWeb2Karaoke(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+) {
+  try {
+    const practice = communityPrivatePractice(env, deployment);
+    if (!practice?.activities.karaoke || !ports.publicReads) return;
+    requirePrivateKaraoke(env, config, practice);
+    await alignUntimedSongs({
+      env,
+      db: env.DB,
+      media: env.MEDIA,
+      config,
+      reads: ports.publicReads,
+      now: ports.now,
+    });
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "karaoke_alignment_unavailable",
+        code: error instanceof Error ? error.message : "unknown",
+      }),
+    );
+  }
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -2517,82 +2621,12 @@ export async function communityScheduled(
     await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
     await recoverLivePublications(env);
     await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
-    const privatePractice=communityPrivatePractice(env,deployment);
-    if(privatePractice?.activities.study) {
-      requirePrivateStudy(env,config,privatePractice);
-      await recoverStudyLessons({env,db:env.DB,config,reads:ports.publicReads ?? {
-        client:megaethReadClient(undefined,deployment.rpcUrl),profile:publicPostsProfile(deployment),
-      },now:ports.now});
-      if (
-        privatePractice.activities.study.kind === "private-v5" &&
-        env.STUDY_RUNTIME === "private-v5" &&
-        env.STUDY_PRIVATE_V5_PROFILE &&
-        env.KARAOKE_OPERATOR &&
-        env.KARAOKE_OPERATOR_ADDRESS &&
-        env.KARAOKE_SIGNER_PRIVATE_KEY
-      ) {
-        try {
-          const studyProfile = privateStudyV5Profile(env, config.communityId);
-          const profileHash = digest(studyProfile) as Hex;
-          if (profileHash === privatePractice.activities.study.profileHash) {
-            const operatorAddress =
-              env.KARAOKE_OPERATOR_ADDRESS.toLowerCase() as Address;
-            const signatureChainId = Number(
-              env.KARAOKE_SIGNATURE_CHAIN_ID ??
-                env.KARAOKE_PAYMENT_CHAIN_ID ??
-                config.chainId,
-            );
-            const operatorPorts: StudyOperatorPorts = {
-              binding: env.KARAOKE_OPERATOR,
-              issuerKey: env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
-              now: ports.now ?? Date.now,
-              authority: {
-                chainId: studyProfile.chainId,
-                communityId: studyProfile.communityId,
-                contract: studyProfile.contract,
-                operator: operatorAddress,
-              },
-            };
-            await repairScheduledStudyRewardResults({
-              db: env.DB,
-              config,
-              profileHash,
-              operatorAddress,
-              signatureChainId,
-              now: ports.now,
-              fetchResult: (lessonId) =>
-                fetchPrivateStudyV5Result(
-                  operatorPorts,
-                  lessonId,
-                  async () => {},
-                ),
-            });
-          }
-        } catch (error) {
-          console.warn(
-            JSON.stringify({
-              event: "study_reward_result_repair_tick_failed",
-              code:
-                error instanceof Error && error.message
-                  ? error.message
-                  : "study_reward_repair_unavailable",
-            }),
-          );
-        }
-      }
-    }
-    if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
-      insist(ports.privateDance,"dance_private_v2_runtime_required",503);
-      const runtime = await ports.privateDance(config);
-      insist(
-        runtime.communityId === config.communityId &&
-          runtime.privateV2 &&
-          runtime.privateV2.policyHash === privatePractice.activities.dance.policyHash,
-        "dance_private_v2_runtime_required",
-        503,
-      );
-      await runtime.tick();
-    }
+    // Side by side, so neither can hold up or cut short the other.
+    const [practice]=await Promise.allSettled([
+      maintainWeb2Practice(env,deployment,ports,config,provided),
+      alignWeb2Karaoke(env,deployment,ports,config),
+    ]);
+    if(practice.status==="rejected") throw practice.reason;
     return;
   }
   const failures: unknown[] = [];
@@ -2760,6 +2794,7 @@ export async function communityQueue(
   }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
+  let published = false;
   for (const message of batch.messages) {
     try {
       const job = message.body;
@@ -2805,7 +2840,8 @@ export async function communityQueue(
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
-        await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
+        const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
+        published ||= web2 && phase === "published";
       }
       message.ack();
     } catch (error) {
@@ -2817,6 +2853,7 @@ export async function communityQueue(
       message.retry({ delaySeconds });
     }
   }
+  if (published && config) await alignWeb2Karaoke(env, deployment, ports, config);
 }
 
 export default {

@@ -3,7 +3,9 @@
  * state-preserving upgrade verification. Reads signed launch/original/upgrade
  * artifacts from disk, persists Miniflare D1 and R2 under graph.stateRoots,
  * runs maintenance.bootstrap.mjs on every cold start, and serves real TLS
- * HTTPS via services/linux-community.ts. */
+ * HTTPS via services/linux-community.ts. The operator's Study routes and speech
+ * budget run in this process, over the host's real speech socket. Nothing here
+ * keeps time, so a test sends each maintenance tick itself. */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
@@ -34,6 +36,8 @@ import {
   fetchCommunityDanceRendererSocket,
   verifyCommunityDanceRendererSocket,
 } from "../../deploy/linux/community-dance-renderer-socket.ts";
+import { communitySpeechSocket } from "../../deploy/linux/community-release-path.ts";
+import { fetchCommunitySpeechSocket } from "../../deploy/linux/community-speech-socket.ts";
 import { verifyInstalledRelease } from "../../deploy/linux/installed-release.ts";
 import { assertStartAllowed } from "../../deploy/linux/maintenance-guard.ts";
 import maintenanceBootstrap from "../../deploy/linux/maintenance.bootstrap.mjs";
@@ -45,6 +49,11 @@ import {
 import linuxApplication, {
   type LinuxCommunityEnv,
 } from "../../services/linux-community.ts";
+import type { Env as OperatorEnv } from "../../services/runtime.ts";
+import { studyOperatorRoute } from "../../services/study-operator.ts";
+import type { StudyPrivateV5Env } from "../../services/study-v5-profile.ts";
+import { speechRepairFixture } from "../karaoke-admission-repair1-fixture.ts";
+import { MAINTENANCE_TICK_PATH } from "./disposable-web2-maintenance.ts";
 
 const args = process.argv.slice(2);
 const launchFile =
@@ -293,6 +302,50 @@ for (const secret of graph.secretBindings) {
   appBindings[secret.name] = (await readPrivateText(secret.path)).trim();
 }
 
+// The operator, as its own actor would be bound: the same speech budget and
+// Study routes, with the only way to a provider being the host's speech socket.
+const operator = graph.actors.find((actor) =>
+  actor.bindings.some((b) => b.service === "community-speech"),
+);
+let synchronizeOperatorClock = () => {};
+if (operator && appBindings.SPEECH_ADMISSION_CONFIG) {
+  const operatorBindings: Record<string, string> = {};
+  for (const entry of operator.bindings) {
+    if (entry.text !== undefined) operatorBindings[entry.name] = entry.text;
+    else if (entry.file !== undefined)
+      operatorBindings[entry.name] = (await readPrivateText(entry.file)).trim();
+  }
+  const speech = {
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) =>
+      fetchCommunitySpeechSocket(
+        communitySpeechSocket(graph.readbackKeyFile),
+        new Request(input, init),
+      ),
+  };
+  const budget = speechRepairFixture(
+    JSON.parse(appBindings.SPEECH_ADMISSION_CONFIG),
+  );
+  synchronizeOperatorClock = () =>
+    budget.advance(Math.floor(Date.now() / 1000) - budget.store.now());
+  const operatorEnv = {
+    ...operatorBindings,
+    ...budget.env,
+    COMMUNITY_SPEECH_SERVICE: speech,
+  } as unknown as OperatorEnv & StudyPrivateV5Env;
+  Object.assign(actorBindings, {
+    COMMUNITY_SPEECH_SERVICE: speech,
+    SPEECH_BUDGET: budget.env.SPEECH_BUDGET,
+    KARAOKE_OPERATOR: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) =>
+        (await studyOperatorRoute(
+          new Request(input, init),
+          operatorEnv,
+          budget.store,
+        )) ?? absentActor.fetch(),
+    },
+  });
+}
+
 let managedReleaseService: { fetch: () => Promise<Response> } | undefined;
 if (appBindings.WEB2_PUBLISHING_ACTIVATION_JSON) {
   const parsedActivation = JSON.parse(
@@ -392,6 +445,16 @@ const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
         headers,
         ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
       });
+      synchronizeOperatorClock();
+      if (method === "POST" && req.url === MAINTENANCE_TICK_PATH) {
+        await linuxApplication.scheduled(
+          { scheduledTime: Date.now(), cron: "", noRetry() {} },
+          env,
+        );
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
       const webRes = await linuxApplication.fetch(webReq, env);
       res.statusCode = webRes.status;
       const setCookies =

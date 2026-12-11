@@ -243,11 +243,83 @@ const joinedTokenSpan = (
   return 0;
 };
 
+// V5 only. A sung dropped-g participle ("jazzin' blues") is often transcribed
+// as its verb and a separate "and" or "in" ("jazz and blues"). Only that exact
+// pair stands for the participle: English must spell the first word's own -ing
+// form as the expected word, so "run and" is runnin' and "hope and" is hopin',
+// but "hop and" is hoppin' and never hopin'. Neither may carry a negation or
+// number.
+const shortVerbs = new Set(["go", "do", "be"]);
+// Words whose spelling alone would make them another verb's participle.
+const otherWords = new Set(
+  (
+    "bath breath cloth loath sheath sooth teeth wreath bast hast past wast " +
+    "lung rang secret caste singe swinge tinge but even her off out"
+  ).split(" "),
+);
+const participlesOf = (verb: string): string[] => {
+  if ((verb.length < 3 && !shortVerbs.has(verb)) || otherWords.has(verb))
+    return [];
+  // A plural or third person: teas is not how teasing is heard.
+  if (/[^s]s$/u.test(verb)) return [];
+  // hope, hoping; argue, arguing. See and dye keep their e.
+  if (/[a-z][^aeiouy]e$|ue$/u.test(verb)) return [`${verb.slice(0, -1)}ing`];
+  const plain = `${verb}ing`,
+    doubled = `${verb}${verb.at(-1)}ing`;
+  // One syllable doubles its last letter: hop, hopping. Longer verbs may:
+  // begin, beginning, but open, opening.
+  if (/^(?:qu|[^aeiou])*[aeiouy][^aeiouwxy]$/u.test(verb)) return [doubled];
+  return /(?:qu|[^aeiou])[aeiouy][^aeiouwxy]$/u.test(verb)
+    ? [plain, doubled]
+    : [plain];
+};
+const splitParticipleEndings = new Set(["and", "in"]);
+const SPLIT_PARTICIPLE_WORDS = 2;
+const isSplitParticiple = (
+  words: readonly string[],
+  end: number,
+  target: string,
+): boolean => {
+  if (end < SPLIT_PARTICIPLE_WORDS) return false;
+  const verb = words[end - 2] as string;
+  return (
+    splitParticipleEndings.has(words[end - 1] as string) &&
+    /^[a-z]+$/u.test(verb) &&
+    !isMeaningChangingStudyToken(target) &&
+    !isMeaningChangingStudyToken(verb) &&
+    participlesOf(verb).includes(target)
+  );
+};
+
+/** A split participle can only turn a refusal into a match, so it is tried
+ * last and every reading the ordinary comparison accepts keeps its own diff. */
 export const gradeTranscriptV2 = (
   reference: string,
   heardTranscript: string,
   dominantLanguage: string | null,
   policyRevision: StudyTranscriptGraderPolicyRevision,
+): StudyTranscriptGradeV2 => {
+  const compare = (splitParticiples: boolean) =>
+    compareTranscript(
+      reference,
+      heardTranscript,
+      dominantLanguage,
+      policyRevision,
+      splitParticiples,
+    );
+  const grade = compare(false);
+  if (grade.correct || policyRevision !== STUDY_TRANSCRIPT_GRADER_POLICY_V5)
+    return grade;
+  const split = compare(true);
+  return split.correct ? split : grade;
+};
+
+const compareTranscript = (
+  reference: string,
+  heardTranscript: string,
+  dominantLanguage: string | null,
+  policyRevision: StudyTranscriptGraderPolicyRevision,
+  splitParticiples: boolean,
 ): StudyTranscriptGradeV2 => {
   const v3 = policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V3;
   const v5 = policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V5;
@@ -334,6 +406,19 @@ export const gradeTranscriptV2 = (
             distance[left - 1]?.[right - joinedActual] ?? 0,
           );
         }
+        if (
+          splitParticiples &&
+          isSplitParticiple(
+            actualForms,
+            right,
+            expectedForms[left - 1] as string,
+          )
+        ) {
+          row[right] = Math.min(
+            row[right] as number,
+            distance[left - 1]?.[right - SPLIT_PARTICIPLE_WORDS] ?? 0,
+          );
+        }
       }
     }
   }
@@ -341,6 +426,8 @@ export const gradeTranscriptV2 = (
   const missing: StudyTokenPositionV2[] = [];
   const extra: string[] = [];
   const substituted: StudyTokenSubstitutionV2[] = [];
+  // What was heard, with each split participle read as the word it stands for.
+  const heard = [...actual];
   let left = expected.length;
   let right = actual.length;
   while (left > 0 || right > 0) {
@@ -393,6 +480,27 @@ export const gradeTranscriptV2 = (
       left -= 1;
       right -= 1;
     } else if (
+      splitParticiples &&
+      alignWordBoundaries &&
+      left > 0 &&
+      right > 0 &&
+      isSplitParticiple(
+        actualForms,
+        right,
+        expectedForms[left - 1] as string,
+      ) &&
+      distance[left]?.[right] ===
+        distance[left - 1]?.[right - SPLIT_PARTICIPLE_WORDS]
+    ) {
+      matched.push({ token: expected[left - 1] as string, position: left - 1 });
+      heard.splice(
+        right - SPLIT_PARTICIPLE_WORDS,
+        SPLIT_PARTICIPLE_WORDS,
+        expected[left - 1] as string,
+      );
+      left -= 1;
+      right -= SPLIT_PARTICIPLE_WORDS;
+    } else if (
       left > 0 &&
       right > 0 &&
       distance[left]?.[right] === 1 + (distance[left - 1]?.[right - 1] ?? 0)
@@ -439,7 +547,7 @@ export const gradeTranscriptV2 = (
       policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V3 ||
       policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V4 ||
       v5)
-      ? phoneticStreamSimilarity(expected, actual)
+      ? phoneticStreamSimilarity(expected, heard)
       : null;
   // Ported calibration: the floor accepts short inflection/fragmentation errors,
   // while the cap prevents long lines from absorbing semantic substitutions.

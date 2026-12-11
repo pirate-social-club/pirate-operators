@@ -18,6 +18,7 @@ import {
   studyGraderAt,
   type StudyGraderActivation,
 } from "../packages/study/grader-revision.ts";
+import { STUDY_TRANSCRIPT_GRADER_POLICY_V5 } from "../packages/study/transcript-grading.ts";
 import {
   studySourceLines,
   studySourceSelection,
@@ -400,7 +401,12 @@ export function livePrivateStudyV5(
             history,
           ),
           startedAt,
-          studyGraderAt(startedAt, activation),
+          // Private v5 has no public policy period to wait for, so it starts
+          // on grader v5 unless the host scheduled a change. Lessons already
+          // saved keep the grader they began with.
+          activation
+            ? studyGraderAt(startedAt, activation)
+            : STUDY_TRANSCRIPT_GRADER_POLICY_V5,
         );
         row = await store.create(owner, requestId, {
           ...initial,

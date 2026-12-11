@@ -85,6 +85,7 @@ const sha256Text = (text: string) =>
 
 function buildMigrationPlanDoc(options: {
   privateDance: boolean;
+  studyGraderV5?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -105,6 +106,7 @@ function buildMigrationPlanDoc(options: {
     media: true,
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
+    ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const migrations = JSON.parse(
     execFileSync(
@@ -332,6 +334,95 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
     () => verifyAppendOnlySchemaEquivalence(priorPlan, driftedSuccessor),
     /web2_upgrade_schema_equivalence_failed/,
   );
+});
+
+test("0028 is the only rebuild an upgrade may run, from whichever schema it finds", async () => {
+  const plan = (
+    privateDance: boolean,
+    studyGraderV5: boolean,
+    frozenSchema: string | null = null,
+  ) =>
+    buildMigrationPlanDoc({
+      privateDance,
+      studyGraderV5,
+      frozenSchema,
+      releaseSha256: sha256Text(`${privateDance} ${studyGraderV5} ${frozenSchema}`),
+    });
+  const oldest = plan(false, false, B427D02B_SCHEMA);
+  for (const [prior, successor, profileId, requiresPrivateDance] of [
+    [plan(true, false), plan(true, true), "study-grader-v5-v1", true],
+    [plan(false, false), plan(false, true), "study-grader-v5-v1", false],
+    [oldest, plan(true, true), "private-dance-rewards-expiry-study-grader-v5-v1", true],
+    [oldest, plan(false, true), "rewards-expiry-study-grader-v5-v1", false],
+  ] as const) {
+    const transition = await validateAppendOnlyMigrationTransition(
+      prior.migrations,
+      successor.migrations,
+    );
+    assert.equal(transition.profileId, profileId);
+    assert.equal(transition.requiresPrivateDance, requiresPrivateDance);
+    assert(transition.allowedAlteredTables.includes("study_attempts"));
+    assert.equal(transition.appended.at(-1)!.name, "0028_study_grader_v5.sql");
+    const equivalence = await verifyAppendOnlySchemaEquivalence(prior, successor);
+    assert.equal(
+      equivalence.upgradedSchemaSha256,
+      equivalence.freshSuccessorSchemaSha256,
+    );
+  }
+
+  // Going back would leave a v5 attempt the older schema cannot hold.
+  await assert.rejects(
+    validateAppendOnlyMigrationTransition(
+      plan(true, true).migrations,
+      plan(true, false).migrations,
+    ),
+    /web2_upgrade_migration_not_pure_append/,
+  );
+
+  // Nothing close to it will do: not without the copy, in another order, or
+  // with rows left behind. Neither a new digest nor the old one excuses it.
+  const prior = plan(true, false).migrations;
+  const successor = plan(true, true).migrations;
+  const rebuild = successor.at(-1)!;
+  for (const [label, change] of [
+    ["no copy", (sql: string) => sql.replace(/INSERT INTO study_attempts_v5[^;]*;/, "")],
+    ["some rows", (sql: string) => sql.replace("FROM study_attempts;", "FROM study_attempts LIMIT 1;")],
+    ["no index", (sql: string) => sql.replace(/CREATE INDEX[^;]*;/, "")],
+    ["another drop", (sql: string) => sql.replace("DROP TABLE study_attempts;", "DROP TABLE study_attempts; DROP TABLE study_lessons;")],
+  ] as const) {
+    const sql = change(rebuild.sql!);
+    assert.notEqual(sql, rebuild.sql, label);
+    const statements = sql.split(/(?<=;\n)/);
+    assert.equal(statements.join(""), sql);
+    for (const [sha256, refusal] of [
+      [sha256Text(sql), /web2_upgrade_unreviewed_migration_append_profile/],
+      [rebuild.sha256, /Migration bytes changed/],
+    ] as const)
+      await assert.rejects(
+        validateAppendOnlyMigrationTransition(prior, [
+          ...successor.slice(0, -1),
+          { ...rebuild, sql, sha256, statements },
+        ]),
+        refusal,
+        label,
+      );
+  }
+  // Nor the reviewed bytes divided so that the drop runs with something else.
+  const [first, ...rest] = rebuild.statements;
+  for (const statements of [
+    [rebuild.sql!],
+    [first!, rest.join("")],
+    [first! + rest[0]!, ...rest.slice(1)],
+  ]) {
+    assert.equal(statements.join(""), rebuild.sql);
+    await assert.rejects(
+      validateAppendOnlyMigrationTransition(prior, [
+        ...successor.slice(0, -1),
+        { ...rebuild, statements },
+      ]),
+      /web2_upgrade_non_additive_migration_statement/,
+    );
+  }
 });
 
 test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b state, preserves data and triggers, replays idempotently, and refuses drift/downgrade", async () => {
@@ -639,7 +730,104 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     );
     assert.equal(res3.status, 200, await res3.clone().text());
 
-    // 4. Downgrade back to gen-1 fails closed!
+    // 4. Gen-3 rebuilds study_attempts for grader v5 and keeps every v4 attempt.
+    const attempt = (id: string, policy: string) =>
+      db
+        .prepare(
+          `INSERT INTO study_attempts(attempt_id,account_id,community_id,request_id,line_json,policy,
+            started_at,completed_at,state,lesson_id,presentation_number,take_number,grade_json)
+           VALUES(?,'acc-1',?,?,'{"lineId":"l1"}',?,1000,2000,'assessed','lesson-1',1,1,'{"correct":true}')`,
+        )
+        .bind(id, draft.enrollment.communityId, `request-${id}`, policy)
+        .run();
+    const attempts = async () =>
+      (await db.prepare("SELECT * FROM study_attempts ORDER BY attempt_id").all()).results;
+    await db
+      .prepare(
+        "INSERT INTO study_lessons(lesson_id,account_id,community_id,request_id,song_json,state_json,revision,started_at) VALUES('lesson-1','acc-1',?,'lesson-request','{}','{}',1,1000)",
+      )
+      .bind(draft.enrollment.communityId)
+      .run();
+    await attempt("a1", "script_aware_token_phonetic_v4");
+    await attempt("a2", "script_aware_token_phonetic_v4");
+    await assert.rejects(
+      attempt("a3", "script_aware_token_phonetic_v5"),
+      /CHECK constraint failed/,
+    );
+    const history = await attempts();
+
+    const gen3ReleaseSha = "c".repeat(64);
+    const gen3Migrations = JSON.stringify(
+      buildMigrationPlanDoc({
+        privateDance: true,
+        studyGraderV5: true,
+        frozenSchema: null,
+        releaseSha256: gen3ReleaseSha,
+      }),
+    );
+    const gen3Raw = nativeCanonical({
+      ...upgradeObj,
+      previousGeneration: 2,
+      previousPlanDigest: nativeDigest(gen2Plan.body),
+      previousUpgradeDigest: nativeDigest(upgradeObj),
+      previousReleaseSha256: succReleaseSha,
+      releaseSha256: gen3ReleaseSha,
+      record: makeSignedPlan(3, "0x" + "3a".repeat(32), "0x" + "3b".repeat(32)),
+      release: makeAppRelease("0x" + "3a".repeat(32), "0x" + "3b".repeat(32)),
+    });
+    const startGen3 = () =>
+      maintenanceBootstrap.fetch(
+        new Request("http://maintenance.internal/initialize", { method: "POST" }),
+        {
+          DB: db,
+          MEDIA: media,
+          MIGRATION_PLAN_JSON: gen3Migrations,
+          NATIVE_APPLICATION_ORIGINAL_JSON: origRaw,
+          NATIVE_APPLICATION_UPGRADE_JSON: gen3Raw,
+        },
+      );
+    // A refused upgrade leaves the old table, and everything in it, in place.
+    await db.prepare("CREATE TABLE rogue_drift_table(id INTEGER PRIMARY KEY)").run();
+    await assert.rejects(startGen3, /web2_schema_refusal/);
+    assert.deepEqual(await attempts(), history);
+    await assert.rejects(
+      attempt("a3", "script_aware_token_phonetic_v5"),
+      /CHECK constraint failed/,
+    );
+    await db.prepare("DROP TABLE rogue_drift_table").run();
+
+    const res4 = await startGen3();
+    assert.equal(res4.status, 200, await res4.clone().text());
+    assert.deepEqual(
+      ((await res4.json()) as typeof init2).appendedMigrations.map((m) => m.name),
+      ["0028_study_grader_v5.sql"],
+    );
+    assert.deepEqual(await attempts(), history);
+    await attempt("a3", "script_aware_token_phonetic_v5");
+    await assert.rejects(
+      attempt("a4", "script_aware_token_phonetic_v6"),
+      /CHECK constraint failed/,
+    );
+    const upgraded = await attempts();
+    assert.equal((await startGen3()).status, 200);
+    assert.deepEqual(await attempts(), upgraded);
+
+    // 5. Downgrade back to gen-2 or gen-1 fails closed!
+    await assert.rejects(
+      () =>
+        maintenanceBootstrap.fetch(
+          new Request("http://maintenance.internal/initialize", { method: "POST" }),
+          {
+            DB: db,
+            MEDIA: media,
+            MIGRATION_PLAN_JSON: JSON.stringify(succPlan),
+            NATIVE_APPLICATION_ORIGINAL_JSON: origRaw,
+            NATIVE_APPLICATION_UPGRADE_JSON: upgradeRaw,
+          },
+        ),
+      /Migration ledger changed/,
+    );
+    assert.deepEqual(await attempts(), upgraded);
     await assert.rejects(
       () =>
         maintenanceBootstrap.fetch(

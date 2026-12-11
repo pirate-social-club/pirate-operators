@@ -1,10 +1,9 @@
 // Karaoke material for a published song in the community application: one
 // forced alignment per lyric revision, the timed Karaoke manifest built from
 // it, and the private stems a signed-in learner sings with.
-import { recoverMessageAddress, sha256, type Hex } from "viem";
+import { sha256, type Hex } from "viem";
 import {
   bytes32,
-  canonical,
   exact,
   hashJson,
   insist,
@@ -13,9 +12,14 @@ import {
 } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { LyricManifest } from "../packages/community/lyric-manifest.ts";
-import { alignmentOperation } from "../packages/alignment/operation.ts";
+import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
+import {
+  alignmentOperation,
+  AlignmentUnspent,
+} from "../packages/alignment/operation.ts";
 import { sendAlignment } from "../packages/alignment/elevenlabs.ts";
 import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import {
   providerFetch,
   providerJson,
@@ -23,6 +27,10 @@ import {
 } from "../packages/moderation/provider-http.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
 import type { KaraokeManifest } from "../packages/protocol/payments.ts";
+import {
+  alignmentSignature,
+  verifyAlignmentSignature,
+} from "./alignment-request-signature.ts";
 import {
   publicLyricManifest,
   publicSongs,
@@ -115,13 +123,13 @@ export interface SignedAlignmentRequest {
   request: AlignmentRequest;
   signature: Hex;
 }
-export const alignmentRequestMessage = (request: AlignmentRequest) =>
-  canonical(request);
+export { alignmentRequestMessage } from "./alignment-request-signature.ts";
 
 async function verifiedRequest(
   value: unknown,
   config: CommunityConfig,
   nowS: number,
+  verification?: OwnerVerification,
 ): Promise<SignedAlignmentRequest> {
   const signed = object(value);
   exact(signed, ["request", "signature"]);
@@ -152,26 +160,12 @@ async function verifiedRequest(
     "invalid_alignment_request",
     409,
   );
-  insist(
-    typeof signed.signature === "string" &&
-      /^0x[0-9a-f]{130}$/.test(signed.signature),
-    "invalid_alignment_signature",
-    403,
-  );
-  // Only the community controller, the publishing owner, buys an alignment.
-  const signer = await recoverMessageAddress({
-    message: alignmentRequestMessage(request),
-    signature: signed.signature as Hex,
-  });
-  insist(
-    signer.toLowerCase() === config.controller,
-    "untrusted_alignment_controller",
-    403,
-  );
-  return { request, signature: signed.signature as Hex };
+  const signature = alignmentSignature(signed.signature);
+  await verifyAlignmentSignature(request, signature, config, verification);
+  return { request, signature };
 }
 
-export interface AlignmentRunPorts {
+export interface AlignmentSendPorts {
   beforeSend?: () => Promise<void>;
   apiKey?: string;
   speechService?: {
@@ -180,11 +174,137 @@ export interface AlignmentRunPorts {
   transport?: ProviderTransport;
   now?: () => number;
 }
+export interface AlignmentRunPorts extends AlignmentSendPorts {
+  /** Chain verification of the controller's signature. Web2 supplies it. */
+  verification?: OwnerVerification;
+}
+/** Authority for one forced alignment, from a signed request or the host. */
+export interface AlignmentGrant {
+  hash: Hex;
+  expiresAtMs: number;
+}
+
+/** Answers that refuse the request outright, whatever their body says: a key
+ * that is wrong or not allowed, no credit left, or too many requests. */
+const REFUSED = new Set([401, 402, 403, 429]);
+/** Whether certainly nothing was aligned: the request was refused, or the
+ * host's speech proxy says it was never sent. Any other failure, a server error
+ * above all, may have come after the provider did the work. */
+const alignedNothing = (response: Response, fromProxy: boolean) =>
+  REFUSED.has(response.status) ||
+  (fromProxy && response.headers.get(SPEECH_UNSENT_HEADER) === "true");
+
 /**
  * Runs, resumes or reports the one forced alignment of a published lyric
- * revision. The controller's short-lived signed request authorizes the send;
- * the operation identity, not the request, bounds it to one purchase.
+ * revision. The operation identity, not the grant, bounds it to one purchase,
+ * so a song keeps the grant that first opened its operation.
  */
+export async function alignPublishedSong(
+  db: D1Database,
+  media: R2Bucket,
+  config: CommunityConfig,
+  song: { postId: Hex; lyrics: LyricManifest; stem: PublishedStem },
+  grant: AlignmentGrant,
+  ports: AlignmentSendPorts,
+) {
+  const now = ports.now ?? Date.now,
+    { postId, lyrics, stem } = song,
+    saved = await db
+      .prepare(
+        "SELECT state,grant_hash FROM song_alignments WHERE community_id=? AND post_id=? AND lyrics_revision=?",
+      )
+      .bind(config.communityId, postId, lyrics.revision)
+      .first<{ state: string; grant_hash: Hex }>();
+  const useManagedSpeech =
+    !ports.transport && !ports.apiKey && Boolean(ports.speechService);
+  const authorize = async () => {
+    insist(now() < grant.expiresAtMs, "alignment_request_expired", 409);
+    if (!useManagedSpeech) {
+      insist(
+        typeof ports.apiKey === "string" &&
+          /^[\x21-\x7e]{16,16384}$/.test(ports.apiKey),
+        "alignment_key_unavailable",
+        503,
+      );
+    }
+  };
+  const vocalBytes = async () => {
+    const stored = await stemBytes(media, stem),
+      bytes = new Uint8Array(await stored.arrayBuffer());
+    insist(sha256(bytes) === stem.sha256, "published_stem_changed", 503);
+    return bytes;
+  };
+  // Read before the operation claims its one call: a song whose vocal cannot
+  // be read has spent nothing.
+  const vocal =
+    !saved || saved.state === "planned" ? await vocalBytes() : undefined;
+  return alignmentOperation(
+    db,
+    {
+      communityId: config.communityId,
+      postId,
+      lyricsRevision: lyrics.revision,
+    },
+    saved?.grant_hash ?? grant.hash,
+    {
+      lyricsSha256: hashJson(lyrics),
+      vocalSha256: stem.sha256,
+      durationMs: stem.duration_ms,
+    },
+    {
+      authorize,
+      async send(received) {
+        let unspent = true;
+        try {
+          const transport = useManagedSpeech
+            ? {
+                request: (req: Request) => ports.speechService!.fetch(req),
+              }
+            : (ports.transport ?? providerFetch);
+          const sendable = vocal ?? (await vocalBytes());
+          await ports.beforeSend?.();
+          return await sendAlignment({
+            vocal: sendable,
+            vocalSha256: stem.sha256,
+            durationMs: stem.duration_ms,
+            lyrics,
+            ...(useManagedSpeech
+              ? { managedCredential: true }
+              : { apiKey: ports.apiKey }),
+            deadline: Math.min(grant.expiresAtMs, Date.now() + 120000),
+            authorize,
+            received,
+            transport: {
+              async request(request) {
+                unspent = false;
+                const response = await transport.request(request);
+                unspent = alignedNothing(response, useManagedSpeech);
+                insist(!unspent, "alignment_provider_refused", 503);
+                insist(response.status < 500, "alignment_answer_lost", 503);
+                return response;
+              },
+            },
+          });
+        } catch (error) {
+          if (!unspent) throw error;
+          throw new AlignmentUnspent(
+            error instanceof Error ? error.message : "alignment_unsent",
+          );
+        }
+      },
+      interpret(receipt) {
+        const result = alignmentResult(
+          providerJson(receipt),
+          lyrics,
+          stem.duration_ms,
+        );
+        return { mode: result.mode, words: result.words };
+      },
+    },
+  );
+}
+
+/** One forced alignment under the controller's short-lived signed request. */
 export async function runSongAlignment(
   db: D1Database,
   media: R2Bucket,
@@ -194,7 +314,12 @@ export async function runSongAlignment(
   ports: AlignmentRunPorts,
 ) {
   const now = ports.now ?? Date.now,
-    signed = await verifiedRequest(value, config, Math.floor(now() / 1000)),
+    signed = await verifiedRequest(
+      value,
+      config,
+      Math.floor(now() / 1000),
+      ports.verification,
+    ),
     { request } = signed,
     lyrics = await publishedLyrics(db, config, reads, request.postId);
   insist(
@@ -210,70 +335,13 @@ export async function runSongAlignment(
     "vocals",
   );
   insist(stem.sha256 === request.vocalSha256, "alignment_vocal_changed", 409);
-  const useManagedSpeech =
-    !ports.transport && !ports.apiKey && Boolean(ports.speechService);
-  const authorize = async () => {
-    insist(
-      Math.floor(now() / 1000) < request.expiresAt,
-      "alignment_request_expired",
-      409,
-    );
-    if (!useManagedSpeech) {
-      insist(
-        typeof ports.apiKey === "string" &&
-          /^[\x21-\x7e]{16,16384}$/.test(ports.apiKey),
-        "alignment_key_unavailable",
-        503,
-      );
-    }
-  };
-  return alignmentOperation(
+  return alignPublishedSong(
     db,
-    {
-      communityId: config.communityId,
-      postId: request.postId,
-      lyricsRevision: request.lyricsRevision,
-    },
-    hashJson(signed),
-    {
-      lyricsSha256: request.lyricsSha256,
-      vocalSha256: stem.sha256,
-      durationMs: stem.duration_ms,
-    },
-    {
-      authorize,
-      async send(received) {
-        const stored = await stemBytes(media, stem),
-          vocal = new Uint8Array(await stored.arrayBuffer());
-        insist(sha256(vocal) === stem.sha256, "published_stem_changed", 503);
-        await ports.beforeSend?.();
-        return sendAlignment({
-          vocal,
-          vocalSha256: stem.sha256,
-          durationMs: stem.duration_ms,
-          lyrics,
-          ...(useManagedSpeech
-            ? { managedCredential: true }
-            : { apiKey: ports.apiKey }),
-          deadline: Math.min(request.expiresAt * 1000, Date.now() + 120000),
-          authorize,
-          received,
-          transport: useManagedSpeech
-            ? {
-                request: (req: Request) => ports.speechService!.fetch(req),
-              }
-            : (ports.transport ?? providerFetch),
-        });
-      },
-      interpret(receipt) {
-        const result = alignmentResult(
-          providerJson(receipt),
-          lyrics,
-          stem.duration_ms,
-        );
-        return { mode: result.mode, words: result.words };
-      },
-    },
+    media,
+    config,
+    { postId: request.postId, lyrics, stem },
+    { hash: hashJson(signed), expiresAtMs: request.expiresAt * 1000 },
+    ports,
   );
 }
 

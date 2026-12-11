@@ -79,6 +79,7 @@ export function web2PrivatePracticeMigrations(
     rewardClosure: true as const,
     media: true as const,
     dance: true as const,
+    studyGraderV5: true as const,
     ...(flags.dance ? { privateDance: true as const } : {}),
   };
 }
@@ -251,6 +252,7 @@ export interface Web2PrivatePracticeReleaseBindings {
     rewardClosure: true;
     media: true;
     dance: true;
+    studyGraderV5: true;
     privateDance?: true;
   };
   actorModules: Array<{ source: string; output: string }>;

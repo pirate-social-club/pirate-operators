@@ -186,6 +186,7 @@ import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
 import { danceSubmissionId } from "../packages/dance-chain/v2/wire.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
+import { alignmentRequestTypedData } from "../services/alignment-request-signature.ts";
 import {
   alignmentRequestMessage,
   KARAOKE_MAX_SEGMENT_MS,
@@ -3722,14 +3723,29 @@ test(
         vocalSha256: audioPin.sha256,
         expiresAt: Math.floor(Date.now() / 1000) + 300,
       };
-      const alignSig = await controllerAccount.signMessage({
-        message: alignmentRequestMessage(alignReq),
-      });
-      const alignRes = await callIngress("/api/operator/song-alignment", {
-        method: "POST",
-        headers: { origin: ORIGIN, "content-type": "application/json" },
-        body: JSON.stringify({ request: alignReq, signature: alignSig }),
-      });
+      const askToAlign = (signature: Hex) =>
+        callIngress("/api/operator/song-alignment", {
+          method: "POST",
+          headers: { origin: ORIGIN, "content-type": "application/json" },
+          body: JSON.stringify({ request: alignReq, signature }),
+        });
+      // The controller is a smart account by now, so its own code answers for
+      // it. The key behind it signing a plain message is not the account.
+      const byKey = await askToAlign(
+        await controllerAccount.signMessage({
+          message: alignmentRequestMessage(alignReq),
+        }),
+      );
+      assert.equal(byKey.status, 403, await byKey.clone().text());
+      const alignRes = await askToAlign(
+        await controllerAccount.signTypedData(
+          alignmentRequestTypedData(alignReq, {
+            chainId: CHAIN_ID,
+            directory: directory.address,
+            controller: controllerAccount.address,
+          }),
+        ),
+      );
       assert.equal(alignRes.status, 200, await alignRes.clone().text());
       assert.equal(
         ((await alignRes.json()) as { state: string }).state,
