@@ -16,9 +16,10 @@ async function serveLearningEntry(
   page: Page,
   profile: "web2-private" | "web2-disabled" | "v3",
   anonymous = false,
+  connectWallet?: () => Promise<"success" | "cancelled">,
 ) {
   const web2 = profile !== "v3";
-  const fixture = await serveStudy(page, { anonymous, privateStudy: web2 });
+  const fixture = await serveStudy(page, { anonymous, privateStudy: web2, connectWallet });
   const postId = new URL(fixture.url).searchParams.get("study")!;
   const capabilities: CommunityCapabilities = {
     schema: "pirate.community-capabilities/1",
@@ -82,13 +83,15 @@ async function openSong(page: Page) {
   await expect(page.getByRole("heading", { name: "Fixture song", level: 1 })).toBeVisible();
 }
 
-async function holdSession(page: Page) {
+async function holdSession(page: Page, failure?: 503 | 403 | "transport") {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   await page.route(sessionUrl, async (route) => {
     await held;
+    if (failure === "transport") return route.abort("failed");
+    if (failure) return route.fulfill({ status: failure, json: { error: "fixture_session_unavailable" } });
     await route.fallback();
-  });
+  }, { times: 1 });
   return release;
 }
 
@@ -177,6 +180,90 @@ test("a pending signed-out click starts one sign-in and preserves the activity",
     release();
   }
 });
+
+for (const failure of [503, 403, "transport"] as const) {
+  test(`a pending Study click can retry session failure ${failure} without opening MOSS`, async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private");
+    const release = await holdSession(page, failure);
+    try {
+      await openSong(page);
+      const songUrl = page.url();
+      await activityLink(page, "Study").click();
+      await expect(page).toHaveURL(songUrl);
+      release();
+      await expect(page.getByText("Couldn’t check your sign-in. Please try again.")).toBeVisible();
+      await expect(page).toHaveURL(songUrl);
+      await expect(study(page)).toHaveCount(0);
+      expect(fixture.counts.walletLoads).toBe(0);
+      expect(fixture.signInRequests).toEqual([]);
+
+      await activityLink(page, "Study").click();
+      await readyStudy(page);
+      expect(fixture.counts.starts).toBe(1);
+      expect(fixture.counts.walletLoads).toBe(0);
+      expect(fixture.signInRequests).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+}
+
+for (const scenario of ["signed out", "pending session", "history traversal"] as const) {
+  test(`first MOSS cancellation respects the originating Study navigation with ${scenario}`, async ({ page }) => {
+    let cancelFirstConnect!: () => void;
+    const firstConnect = new Promise<"cancelled">((resolve) => {
+      cancelFirstConnect = () => resolve("cancelled");
+    });
+    let connections = 0;
+    const fixture = await serveLearningEntry(page, "web2-private", true, async () => {
+      connections++;
+      return connections === 1 ? firstConnect : "success";
+    });
+    const release = scenario === "pending session" ? await holdSession(page) : undefined;
+    const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+    try {
+      await openSong(page);
+      const songUrl = page.url();
+      if (!release) await expect(signIn).toBeEnabled();
+      await activityLink(page, "Study").click();
+      if (release) {
+        await expect(page).toHaveURL(songUrl);
+        expect(connections).toBe(0);
+        release();
+      }
+      await expect.poll(() => connections).toBe(1);
+      const activityUrl = page.url();
+      expect(new URL(activityUrl).searchParams.get("study")).toBe(fixture.postId);
+
+      if (scenario === "history traversal") {
+        await page.goBack();
+        await expect(page).toHaveURL(songUrl);
+        await page.goForward();
+        await expect(page).toHaveURL(activityUrl);
+        await expect(study(page).getByRole("heading", { name: "Sign in to study" })).toBeVisible();
+      }
+
+      cancelFirstConnect();
+      await expect(signIn).toBeEnabled();
+      expect(fixture.signInRequests).toEqual([]);
+      if (scenario === "history traversal") {
+        await expect(page).toHaveURL(activityUrl);
+        return;
+      }
+
+      await expect(page).toHaveURL(songUrl);
+      await signIn.click();
+      await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+      await expect(page).toHaveURL(songUrl);
+      await expect(study(page)).toHaveCount(0);
+      expect(fixture.counts.starts).toBe(0);
+      expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+    } finally {
+      release?.();
+      cancelFirstConnect();
+    }
+  });
+}
 
 test("leaving the song cancels its pending activity even when Forward returns to the song", async ({ page }) => {
   const fixture = await serveLearningEntry(page, "web2-private", true);

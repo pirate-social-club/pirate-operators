@@ -1052,11 +1052,12 @@ test("direct entry to deferred lazy routes loads and mounts each feature cleanly
   page.on("pageerror", (err) => errors.push(err.message));
 
   try {
-    // Enable study, rewards, and dance capabilities for direct-entry routes
+    // Enable Study, Karaoke, rewards, and Dance for direct-entry routes.
     await page.route("**/api/capabilities", async (route) => {
       const response = await route.fetch();
       const body = await response.json();
       body.study = true;
+      body.learningServiceMode = "internal";
       body.rewards = true;
       body.dance = {
         communityId: COMMUNITY_ID,

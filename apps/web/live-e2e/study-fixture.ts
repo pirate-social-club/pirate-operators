@@ -62,6 +62,7 @@ export async function serveStudy(
     anonymous?: boolean;
     available?: boolean;
     privateStudy?: boolean;
+    connectWallet?: () => Promise<"success" | "cancelled">;
     loseStart?: boolean;
     delaySignature?: boolean;
     rejectSignatureOnce?: boolean;
@@ -94,6 +95,7 @@ export async function serveStudy(
     signatures: 0,
     abandons: 0,
     rewardOfferRequests: 0,
+    walletLoads: 0,
   };
   let releaseSignature: (() => void) | undefined;
   const signatureWait = options.delaySignature
@@ -126,14 +128,20 @@ export async function serveStudy(
         contentType: "application/json",
         body: JSON.stringify(value),
       });
-    if (path === walletChunk)
+    if (path === walletChunk) {
+      counts.walletLoads++;
       return route.fulfill({
         contentType: "application/javascript",
         body: `
-      export const mega = { async initialise(){}, async connect(){return {address:"0x${"7".repeat(40)}"}},
+      export const mega = { async initialise(){}, async connect(){
+        ${options.connectWallet ? 'const response = await fetch("/__fixture/connect", { method: "POST" }); if ((await response.json()).status === "cancelled") return { status: "cancelled" };' : ""}
+        return {address:"0x${"7".repeat(40)}"}},
         async signMessage(){return {status:"success",signature:"fixture-sign-in"}},
         async signData(){const response=await fetch("/__fixture/signature",{method:"POST"});if(!response.ok)throw new Error("Wallet signature cancelled.");document.body.dataset.fixtureSignatureReturned="true";return {status:"success",signature:"fixture-enrollment"}} };`,
       });
+    }
+    if (path === "/__fixture/connect" && options.connectWallet)
+      return json({ status: await options.connectWallet() });
     if (path === "/__fixture/signature") {
       counts.signatures++;
       await signatureWait;
