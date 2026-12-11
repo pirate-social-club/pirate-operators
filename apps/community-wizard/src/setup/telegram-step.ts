@@ -38,22 +38,45 @@ export function offersTelegramStep(input: {
   );
 }
 
-/** The runner's answer to a thrown Telegram step, or undefined when no answer
- * arrived. */
+/** A live page opens Telegram before the finish page for the optional step or
+ * for work left unfinished. Skipping also covers a first bot left unfinished;
+ * the finish page opens it again. */
+export function opensTelegramFirst(input: {
+  telegram: { state: string; generation: number; pendingReplacement?: unknown } | null;
+  skipped: boolean;
+  /** A save this browser sent is not finished, and the operator has not left
+   * it for the finish page. */
+  requested: boolean;
+}): boolean {
+  const { telegram, skipped, requested } = input;
+  if (!telegram) return false;
+  if (requested) return true;
+  if (skipped && telegram.generation === 0) return false;
+  return (
+    telegram.state === "pending" || Boolean(telegram.pendingReplacement) || offersTelegramStep({ telegram, skipped })
+  );
+}
+
+/** The runner's answer to a thrown Telegram step, or undefined when no whole
+ * answer arrived. Only a complete, coded refusal settles the save: a cut-off
+ * reply, even a 200, may follow a save that landed. */
 export function telegramSaveError(error: unknown): TelegramRefusal | undefined {
   const status = (error as { status?: unknown } | null)?.status;
-  if (typeof status !== "number") return undefined;
+  if (typeof status !== "number" || status < 400) return undefined;
   const { message, code } = stoppedFailureFromError(error);
-  return { message, ...(code ? { code } : {}), settled: status < 500 };
+  return { message, ...(code ? { code } : {}), settled: status < 500 && code !== undefined };
 }
 
 interface TelegramSaveState {
   busy: boolean;
   /** A token is in the field. */
   entered: boolean;
-  /** A save this browser sent is still without an answer. */
+  /** A save this browser sent is not finished. */
   requested: boolean;
-  /** The runner keeps a token whose webhook is not confirmed. */
+  /** The runner answered that same save: it keeps that token. */
+  confirmed: boolean;
+  /** The runner keeps a token whose webhook is not confirmed. It may be an
+   * earlier bot's, not the requested one. */
   staged: boolean;
   /** What the last save or check reported. */
   error?: TelegramError | TelegramRefusal;
@@ -71,5 +94,5 @@ export function confirmsTelegramSave(state: TelegramSaveState): boolean {
 export function telegramShownError(state: TelegramSaveState): TelegramError | TelegramRefusal | undefined {
   if (state.error) return state.error;
   if (!confirmsTelegramSave(state)) return undefined;
-  return state.staged ? "unconfirmed" : "unknown";
+  return state.staged && (state.confirmed || !state.requested) ? "unconfirmed" : "unknown";
 }

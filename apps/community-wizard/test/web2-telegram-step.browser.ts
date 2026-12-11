@@ -11,14 +11,18 @@ import { setupLayoutProblems } from "./setup-layout.ts";
 //    then finishes. Before that the runner refuses a bot and no page asks.
 // 2. A failed save stays on the step with its own error, and a retry connects
 //    without another signature or install.
-// 3. Skipping finishes at once and stays skipped; Telegram is still added from
-//    the finish page.
+//    A save the runner has not answered is not called saved until a check of
+//    that same request says so.
+// 3. Skipping finishes at once and stays skipped, also after an unfinished
+//    save; Telegram is still added or finished from the finish page.
 
 const signingOrigin = "https://signing.fixture.example";
 const bot = { id: "9121969577", username: "harborlightsbot", token: "9121969577:FixtureStepBotOne_0123456789abcdef" };
 const otherBot = { id: "9221969588", username: "harbornightsbot", token: "9221969588:FixtureStepBotTwo_0123456789abcdef" };
 const wrongToken = "9999999999:FixtureStepWrongToken_0123456789abcdef";
 const tokens = [bot.token, otherBot.token, wrongToken];
+const tokenSaved = "Token saved. Couldn’t finish connecting. Check again.";
+const saveUnknown = "Couldn’t confirm the save. Check again.";
 
 type Fixture = Awaited<ReturnType<typeof hostedWizardFixture>>;
 
@@ -66,12 +70,17 @@ async function wizard(page: Page, context: BrowserContext) {
   // Everything the runner tells the page, and every action the page sends.
   const replies: string[] = [];
   const actions: string[] = [];
+  /** The request each Telegram action was about. */
+  const sent: Array<{ action: string; requestId?: string }> = [];
   page.on("response", async (response) => {
     if (new URL(response.url()).pathname.startsWith("/api/web2/")) replies.push(await response.text().catch(() => ""));
   });
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
-    if (request.method() === "POST" && path.startsWith("/api/web2/")) actions.push(path.slice("/api/web2/".length));
+    if (request.method() !== "POST" || !path.startsWith("/api/web2/")) return;
+    const action = path.slice("/api/web2/".length);
+    actions.push(action);
+    if (action.startsWith("telegram-")) sent.push({ action, requestId: request.postDataJSON().requestId });
   });
   const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
   const button = (name: string) => page.getByRole("button", { name, exact: true });
@@ -79,6 +88,7 @@ async function wizard(page: Page, context: BrowserContext) {
     f,
     signed,
     actions,
+    sent,
     heading,
     button,
     open: () => page.goto(f.origin + "/?setup=linux-web2"),
@@ -296,6 +306,149 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
       expect(w.actions).toEqual(["telegram-connect", "telegram-check"]);
+      expect(w.signed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test("a second bot's unanswered save is never reported as the first bot's saved token", async ({ page, context }) => {
+    test.setTimeout(120_000);
+    const w = await wizard(page, context);
+    const { f, heading, button } = w;
+    const expectUnknown = async () => {
+      await w.expectStillConnecting(saveUnknown);
+      await expect(page.getByText(tokenSaved, { exact: true })).toHaveCount(0);
+    };
+    try {
+      await goLive(f);
+      await w.open();
+      await expect(heading("Connect Telegram")).toBeVisible();
+      f.telegram.setWebhookUnavailable = true;
+      await w.save(bot.token);
+      await w.expectStillConnecting(tokenSaved);
+
+      // The second bot's save times out before the runner sees it.
+      await page.route("**/api/web2/telegram-connect", (route) => route.abort("timedout"), { times: 1 });
+      await w.save(otherBot.token);
+      await expectUnknown();
+      expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
+      await page.reload();
+      await expectUnknown();
+      // Leaving the page does not answer the save either.
+      await button("Skip").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      await page.reload();
+      await expect(heading("Your community is live")).toBeVisible();
+      await button("Add Telegram").click();
+      await expectUnknown();
+      await button("Back").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      await button("Add Telegram").click();
+      await expectUnknown();
+      await button("Check again").click();
+      await w.expectStillConnecting("Not saved. Enter the token again.");
+      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-connect", "telegram-connect", "telegram-check"]);
+      expect(w.sent[2]!.requestId).toBe(w.sent[1]!.requestId);
+
+      // This time the runner keeps the second bot, but its reply is lost. Only
+      // checking that same request reports the token saved.
+      await page.route(
+        "**/api/web2/telegram-connect",
+        async (route) => {
+          expect((await route.fetch()).status()).toBe(200);
+          await route.abort("failed");
+        },
+        { times: 1 },
+      );
+      await w.save(otherBot.token);
+      await expectUnknown();
+      expect((await f.state()).telegram).toMatchObject({ state: "pending", username: "@harbornightsbot" });
+      await page.reload();
+      await expectUnknown();
+      await button("Check again").click();
+      await w.expectStillConnecting(tokenSaved);
+      expect(w.sent.slice(3).map(({ action }) => action)).toEqual(["telegram-connect", "telegram-check"]);
+      expect(w.sent[4]!.requestId).toBe(w.sent[3]!.requestId);
+      await page.reload();
+      await w.expectStillConnecting(tokenSaved);
+
+      f.telegram.setWebhookUnavailable = false;
+      await button("Check again").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      await expect(button("Telegram bot @harbornightsbot")).toBeVisible();
+      expect([...f.telegram.webhooks.keys()]).toEqual([otherBot.id]);
+      await w.expectNoTokenShown();
+      expect(w.signed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test("a cut-off reply keeps its request and finishes with Check again", async ({ page, context }) => {
+    test.setTimeout(120_000);
+    const w = await wizard(page, context);
+    const { f, heading, button } = w;
+    try {
+      await goLive(f);
+      await w.open();
+      await expect(heading("Connect Telegram")).toBeVisible();
+      // The runner connects the bot; its 200 reply arrives incomplete.
+      await page.route(
+        "**/api/web2/telegram-connect",
+        async (route) => {
+          const reply = await (await route.fetch()).text();
+          expect(JSON.parse(reply).view.outcome.state).toBe("connected");
+          await route.fulfill({ status: 200, contentType: "application/json", body: reply.slice(0, -1) });
+        },
+        { times: 1 },
+      );
+      await w.save(bot.token);
+      await w.expectStillConnecting(saveUnknown);
+      await expect(button("Save")).toHaveCount(0);
+      await page.reload();
+      await w.expectStillConnecting(saveUnknown);
+      await button("Check again").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
+      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-connect", "telegram-check"]);
+      expect(w.sent[0]!.requestId).toMatch(/^[0-9a-f]{32}$/);
+      expect(w.sent[1]!.requestId).toBe(w.sent[0]!.requestId);
+      expect(w.signed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test("skipping an unfinished bot stays skipped, and the finish page still finishes it", async ({ page, context }) => {
+    test.setTimeout(120_000);
+    const w = await wizard(page, context);
+    const { f, heading, button } = w;
+    try {
+      await goLive(f);
+      await w.open();
+      await expect(heading("Connect Telegram")).toBeVisible();
+      f.telegram.setWebhookFailOnce = true;
+      await w.save(bot.token);
+      await w.expectStillConnecting(tokenSaved);
+      await button("Skip").click();
+      await expect(heading("Your community is live")).toBeVisible();
+
+      await page.reload();
+      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Connect Telegram")).toHaveCount(0);
+      expect((await f.state()).telegram?.state).toBe("pending");
+      expect(w.actions).toEqual(["telegram-connect"]);
+
+      // The finish page does not call it connected, and opens it again.
+      await expect(button("Telegram bot @harborlightsbot")).toHaveCount(0);
+      await button("Add Telegram").click();
+      await w.expectStillConnecting(tokenSaved);
+      await button("Check again").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
+      expect(w.actions).toEqual(["telegram-connect", "telegram-check"]);
+      expect(w.sent[1]!.requestId).toBe(w.sent[0]!.requestId);
       expect(w.signed).toEqual([]);
     } finally {
       await f.close();
