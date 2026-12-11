@@ -40,6 +40,9 @@ export interface FeedShare {
   readonly open: () => void;
 }
 
+/** How many pages with nothing to show are read past without being asked. */
+const PAGES = 5;
+
 const activityIcon = {
   study: IconChatCircleDots,
   karaoke: IconMicrophoneStage,
@@ -225,73 +228,67 @@ export function MediaFeed(props: {
   moreBelowHeader?: boolean;
 }) {
   const [items, setItems] = createSignal<readonly MediaFeedItem[]>([]),
-    [cursor, setCursor] = createSignal<string | null>(null),
-    [state, setState] = createSignal<"loading" | "ready" | "failed">("loading"),
-    [loadingMore, setLoadingMore] = createSignal(false),
-    [moreFailed, setMoreFailed] = createSignal(false),
+    [hasMore, setHasMore] = createSignal(true),
+    [reading, setReading] = createSignal<"now" | "stopped" | "failed">("now"),
     [active, setActive] = createSignal<string | undefined>(undefined, {
       ownedWrite: true,
     }),
     [muted, setMuted] = createSignal(true);
-  let run = 0;
+  /** Where to read on from: undefined before the first page, null after the
+   * last. Each page moves it, so a failed one is all that is read again. */
+  let cursor: string | null | undefined;
+  let busy = false,
+    gone = false;
   onCleanup(() => {
-    run++;
+    gone = true;
   });
-  /** The next page with a video on it. Videos that can no longer be shown are
-   * left out of their page, so one can be empty before the last. */
-  async function page(from?: string) {
-    let next = await props.client.feed(from);
-    while (!next.items.length && next.cursor) {
-      if (next.cursor === from) throw new Error("The feed repeats a page.");
-      from = next.cursor;
-      next = await props.client.feed(from);
-    }
-    return next;
-  }
-  async function load() {
-    const current = ++run;
+  /** Reads on to the next page with a new video on it. Videos that can no
+   * longer be shown are left out of their page, so one can be empty before the
+   * last. After a few of those it stops, and its viewer can have it go on. */
+  async function read() {
+    if (busy || cursor === null) return;
+    busy = true;
+    setReading("now");
+    const seen = new Set(items().map(({ id }) => id));
+    let found: readonly MediaFeedItem[] = [],
+      end: "stopped" | "failed" = "stopped";
     try {
-      const first = await page();
-      if (current !== run) return;
-      setItems(first.items);
-      setCursor(first.cursor);
-      setState("ready");
+      for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
+        const page = await props.client.feed(cursor);
+        if (gone) return;
+        cursor = page.cursor;
+        found = page.items.filter(({ id }) => !seen.has(id));
+      }
     } catch {
-      if (current === run) setState("failed");
+      if (gone) return;
+      end = "failed";
     }
-  }
-  /** A failure keeps what is already on screen. The next swipe tries again,
-   * and on the last video, where there is none, its viewer can. */
-  async function loadMore() {
-    const from = cursor();
-    if (!from || loadingMore()) return;
-    const current = run;
-    setLoadingMore(true);
-    setMoreFailed(false);
-    try {
-      const next = await page(from);
-      if (current !== run) return;
-      setItems((seen) => [
-        ...seen,
-        ...next.items.filter((item) => !seen.some(({ id }) => id === item.id)),
-      ]);
-      setCursor(next.cursor);
-    } catch {
-      if (current === run) setMoreFailed(true);
-    } finally {
-      if (current === run) setLoadingMore(false);
-    }
+    busy = false;
+    setItems((before) => [...before, ...found]);
+    setHasMore(cursor !== null);
+    setReading(end);
   }
   onSettled(() => {
-    void load();
+    void read();
   });
+  const state = () =>
+    items().length || reading() === "stopped"
+      ? "ready"
+      : reading() === "now"
+        ? "loading"
+        : "failed";
   const posts = () =>
     items().map(({ id }) => ({ id, placeholder: true as const }));
   const index = (id: string | undefined) =>
     items().findIndex((item) => item.id === id);
   const near = (id: string) =>
     Math.abs(index(id) - Math.max(0, index(active()))) <= 1;
-  const stuck = () => moreFailed() && index(active()) === items().length - 1;
+  // On any other video, a swipe reads on.
+  const stuck = () =>
+    reading() !== "now" &&
+    hasMore() &&
+    items().length > 0 &&
+    index(active()) === items().length - 1;
   const row = (id: string, context: VerticalFeedPlaceholderContext) => (
     <Show when={items().find((item) => item.id === id)}>
       {(item: Accessor<MediaFeedItem>) => (
@@ -322,28 +319,25 @@ export function MediaFeed(props: {
         <FeedMessage
           text="Couldn’t load the feed."
           action="Try again"
-          onAction={() => {
-            setState("loading");
-            void load();
-          }}
+          onAction={() => void read()}
         />
       </Show>
       <Show when={state() === "ready" && !items().length}>
         <FeedMessage
           text="Nothing here yet"
-          action="Browse songs"
-          onAction={props.onBrowse}
+          action={hasMore() ? "Load more" : "Browse songs"}
+          onAction={() => (hasMore() ? void read() : props.onBrowse())}
         />
       </Show>
-      <Show when={state() === "ready" && items().length}>
+      <Show when={items().length}>
         <VerticalFeed
           posts={posts()}
           initialPostId={props.startAt}
           autoplay
           muted={muted()}
           onMuteToggle={(_id, next) => setMuted(next)}
-          hasMore={cursor() !== null}
-          onEndReached={() => void loadMore()}
+          hasMore={hasMore()}
+          onEndReached={() => void read()}
           onActivePostChange={(id) => {
             setActive(id);
             props.onVideo?.(id);
@@ -355,16 +349,14 @@ export function MediaFeed(props: {
       </Show>
       <Show when={stuck()}>
         <div class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
-          <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card py-2 pl-4 pr-2">
-            <p class="text-sm text-foreground" role="status">
-              Couldn’t load more.
-            </p>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => void loadMore()}
-            >
-              Try again
+          <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card p-2">
+            <Show when={reading() === "failed"}>
+              <p class="pl-2 text-sm text-foreground" role="status">
+                Couldn’t load more.
+              </p>
+            </Show>
+            <Button size="sm" variant="secondary" onClick={() => void read()}>
+              {reading() === "failed" ? "Try again" : "Load more"}
             </Button>
           </div>
         </div>

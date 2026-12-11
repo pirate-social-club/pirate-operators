@@ -46,6 +46,8 @@ interface Home {
   pages?: (typeof VIDEOS)[];
   signedIn?: boolean;
   capabilities?: Record<string, unknown>;
+  /** Answer this path only once its promise is kept. */
+  hold?: { path: string; until: Promise<void> };
   /** Answer these paths with 503 while listed, with or without their query. */
   down?: Set<string>;
   /** Never answer these paths. */
@@ -68,6 +70,7 @@ async function home(options: Home = {}) {
     const path = url.pathname;
     requests.push(path + url.search);
     if (options.silent?.has(path)) return;
+    if (options.hold?.path === path + url.search) await options.hold.until;
     if (options.down?.has(path) || options.down?.has(path + url.search))
       return json(res, { error: "down" }, 503);
     if (path === "/.well-known/pirate-client.json")
@@ -443,19 +446,82 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(again).toHaveCount(0);
     });
 
-    test("pages with nothing left to show never hide the videos after them", async ({
+    test("trying again reads the page that failed, not the empty ones before it", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed?cursor=1"]);
+      await using site = await home({
+        down,
+        pages: [[], VIDEOS.slice(0, 1), [], VIDEOS.slice(1, 2)],
+      });
+      const reads = (cursor = "") =>
+        site.requests.filter((path) => path === `/api/media/feed${cursor}`)
+          .length;
+      const again = page.getByRole("button", { name: "Try again" });
+      await page.goto(site.origin);
+      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      down.clear();
+      down.add("/api/media/feed?cursor=3");
+      await again.click();
+      await plays(page, 1).toBe(true);
+      expect([reads(), reads("?cursor=1")]).toEqual([1, 2]);
+
+      await expect(page.getByText("Couldn’t load more.")).toBeVisible();
+      expect([reads("?cursor=2"), reads("?cursor=3")]).toEqual([1, 1]);
+      await again.click();
+      await expect.poll(() => reads("?cursor=3")).toBe(2);
+      await expect(again).toBeVisible();
+      down.clear();
+      await again.click();
+      await swipe(page, 2);
+      expect([reads("?cursor=2"), reads("?cursor=3")]).toEqual([1, 3]);
+    });
+
+    test("a long run of pages with nothing to show waits to be asked, then reads on", async ({
       page,
     }) => {
       const gap = Array.from({ length: 7 }, () => []);
       await using site = await home({
-        pages: [...gap, VIDEOS.slice(0, 1), ...gap, VIDEOS.slice(1, 2), ...gap],
+        pages: [...gap, VIDEOS.slice(0, 1), ...gap, VIDEOS.slice(1, 2)],
+      });
+      const reads = () =>
+        site.requests.filter((path) => path.startsWith("/api/media/feed"))
+          .length;
+      const more = page.getByRole("button", { name: "Load more" });
+      await page.goto(site.origin);
+      await expect(page.getByText("Nothing here yet")).toBeVisible();
+      await expect(more).toBeVisible();
+      expect(reads()).toBe(5);
+      await more.click();
+      await plays(page, 1).toBe(true);
+      await expect(more).toBeVisible();
+      expect(reads()).toBe(13);
+      await more.click();
+      await swipe(page, 2);
+      await expect(more).toHaveCount(0);
+      expect(reads()).toBe(16);
+    });
+
+    test("leaving Home stops looking for its next video", async ({ page }) => {
+      let answer!: () => void;
+      const until = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const path = "/api/media/feed?cursor=1";
+      await using site = await home({
+        hold: { path, until },
+        pages: [VIDEOS.slice(0, 1), [], VIDEOS.slice(1, 2)],
       });
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
-      await swipe(page, 2);
-      await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(
-        0,
-      );
+      await expect.poll(() => site.requests.includes(path)).toBe(true);
+      await page.evaluate(() => location.assign("/#/community"));
+      await expect(videos(page)).toHaveCount(0);
+      const answered = page.waitForResponse((res) => res.url().endsWith(path));
+      answer();
+      await (await answered).finished();
+      await page.waitForTimeout(500);
+      expect(site.requests).not.toContain("/api/media/feed?cursor=2");
     });
 
     test("sharing says what its link opens", async ({ page }) => {

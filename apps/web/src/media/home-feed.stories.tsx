@@ -150,6 +150,25 @@ export const MoreFailed: Story = {
   },
 };
 
+/** The only video so far, with nothing on the next few pages after it. */
+export const MoreToLoad: Story = {
+  args: {
+    client: {
+      feed: async (cursor) => ({
+        version: MEDIA_VERSION,
+        items: cursor ? [] : videos.slice(0, 1),
+        cursor: "more",
+      }),
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("button", { name: "Load more" }),
+    ).toBeVisible();
+  },
+};
+
 export const Loading: Story = {
   args: { client: { feed: () => new Promise<never>(() => {}) } },
 };
