@@ -45,3 +45,14 @@ test("the Web2 host reuses verified configuration bytes while every chain read s
   f.chain.unavailable(false);
   assert.notEqual(outage.status, 200);
 });
+
+// Failure case: the header reporting a second timer that no chain call uses.
+test("server-timing reports the chain calls its own request made", { timeout: 180000 }, async (t) => {
+  const f = await web2FirstSongFixture();
+  t.after(f.close);
+  const response = await f.application.fetch("/api/capabilities");
+  assert.equal(response.status, 200, await response.clone().text());
+  const timing = response.headers.get("server-timing") ?? "";
+  for (const name of ["total", "configuration", "rpc_eth_getLogs", "rpc_eth_getTransactionReceipt"])
+    assert.match(timing, new RegExp(`(?:^|, )${name};dur=`), name);
+});

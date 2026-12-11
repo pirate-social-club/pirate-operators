@@ -184,10 +184,10 @@ test(
 // account, input and signature fences. Fresh spending after expiry still fails.
 for (const version of [1,2] as const) test(`V${version} lost paid pin reply recovers its immutable original after expiry without another effect`, {timeout:180000},async(t)=>{
   const f=await web2FirstSongFixture({http:true,authorizationVersion:version,ownerWindowSeconds:80});t.after(f.close);
-  const owner=await f.login();f.loseNextPinAcknowledgement();
+  const owner=await f.login();f.loseNextPinAcknowledgement("audio");
   const song=await f.publish(owner,{stopAfterLostPin:true});
   const original=await f.originalPin(song.jobId),effects={...f.effects};
-  assert.equal(original.operation.status,"uncertain");assert.equal(effects.pinAdds,1);
+  assert.equal(original.operation.status,"uncertain");assert.equal(effects.pinAdds,2,"audio and the lyrics beside it are each sent once");
   if(version===2)await f.managedAdmission.revoke();
   await f.waitForOwnerExpiry();
   const recovered=await f.recoverOriginalPin(song.jobId,owner);

@@ -1,12 +1,14 @@
 import {
+  BlockNotFoundError,
   decodeEventLog,
   keccak256,
+  TransactionReceiptNotFoundError,
   type Address,
   type ContractFunctionReturnType,
   type Hex,
   type PublicClient,
 } from "viem";
-import { canonical, hashText, insist, object } from "./common.ts";
+import { canonical, CommunityError, hashText, insist, object } from "./common.ts";
 import { fetchPublicIpfs, type IpfsTransport, type PublicIpfsCache } from "./ipfs.ts";
 import {
   authenticateConfigurationLog,
@@ -14,6 +16,10 @@ import {
 } from "./directory-reader.ts";
 import { configurationLogPages } from "./directory-log-pages.ts";
 import type { ConfigurationEvidence } from "./directory-checkpoint.ts";
+import type {
+  Web2HistoryCheckpoint,
+  Web2HistoryCheckpoints,
+} from "./web2-directory-checkpoint.ts";
 import {
   directoryV3Abi,
   validateWeb2Profile,
@@ -157,8 +163,8 @@ export function evaluateWeb2Eligibility(
   });
 }
 
-// Explicit V3 cold reader. Bounded pages, no lifetime cap, no V1/V2 cache/schema
-// fallback. Existing caches stay untouched until separately versioned adoption.
+// Explicit V3 reader. Bounded pages, no lifetime cap, no V1/V2 cache/schema
+// fallback. Without a checkpoint it searches from the deployment block.
 export async function readWeb2Community(
   client: PublicClient,
   profile: Web2DirectoryProfile,
@@ -166,8 +172,65 @@ export async function readWeb2Community(
   send?: IpfsTransport,
   /** Verified configuration bytes only; every chain read stays live. */
   cache?: PublicIpfsCache,
+  /** Where an earlier complete read ended; it only narrows the event search. */
+  checkpoints?: Web2HistoryCheckpoints,
 ) {
-  const p = validateWeb2Profile(profile);
+  const p = validateWeb2Profile(profile),
+    saved = checkpoints?.load(p);
+  if (saved)
+    try {
+      return await readDirectory(client, p, policy, send, cache, checkpoints, saved);
+    } catch (error) {
+      // A refusal may only mean the chain replaced what was retained. Forget
+      // it and let a search from the deployment block decide, so a checkpoint
+      // can neither grant nor refuse anything the full search would not. A
+      // transport failure proves nothing about the checkpoint and keeps it.
+      if (
+        !(error instanceof CommunityError) &&
+        !(error instanceof TransactionReceiptNotFoundError) &&
+        !(error instanceof BlockNotFoundError)
+      )
+        throw error;
+      checkpoints!.discard(p);
+    }
+  return readDirectory(client, p, policy, send, cache, checkpoints);
+}
+
+const eventIdentity = (log: ConfigurationLog) =>
+  `${log.blockHash}:${log.transactionHash}:${log.logIndex}`;
+
+/** Retained events first, then every block from the checkpoint to the head. The
+ * checkpoint block is searched again so the two parts overlap. The caller
+ * authenticates each event, and their order, whichever part it came from. */
+async function* historyPages(
+  client: PublicClient,
+  p: Web2DirectoryProfile,
+  through: bigint,
+  resume: Web2HistoryCheckpoint | undefined,
+): AsyncGenerator<readonly ConfigurationLog[]> {
+  const retained = (resume?.logs ?? []).filter(
+    (log) => log.blockNumber <= through,
+  );
+  yield retained;
+  const known = new Set(retained.map(eventIdentity));
+  const from = !resume
+    ? p.deploymentBlock
+    : resume.through < through
+      ? resume.through
+      : through;
+  for await (const page of configurationLogPages(client, p, from, through))
+    yield page.filter((log) => !known.has(eventIdentity(log)));
+}
+
+async function readDirectory(
+  client: PublicClient,
+  p: Web2DirectoryProfile,
+  policy: Web2EligibilityPolicy,
+  send?: IpfsTransport,
+  cache?: PublicIpfsCache,
+  checkpoints?: Web2HistoryCheckpoints,
+  resume?: Web2HistoryCheckpoint,
+) {
   // Own the policy before awaits; a concurrent caller cannot replace it midway.
   const now = policy?.now,
     maxSafeBlockAgeSeconds = policy?.maxSafeBlockAgeSeconds;
@@ -203,6 +266,9 @@ export async function readWeb2Community(
     abi: directoryV3Abi,
     blockNumber: through,
   } as const;
+  // A load-balanced node may answer from behind the checkpoint. Its own state
+  // and receipts still bound every retained event at or below its head.
+  const anchor = resume && resume.through <= through ? resume : undefined;
   const [
     code,
     row,
@@ -217,6 +283,7 @@ export async function readWeb2Community(
     hnsAuthorityRow,
     web2AcceptedGeneration,
     hnsAcceptedGeneration,
+    anchorBlock,
   ] = await Promise.all([
     client.getCode({ address: p.directory, blockNumber: through }),
     client.readContract({ ...request, functionName: "getCommunity" }),
@@ -237,6 +304,7 @@ export async function readWeb2Community(
     }),
     client.readContract({ ...request, functionName: "getWeb2ProofGeneration" }),
     client.readContract({ ...request, functionName: "getHnsProofGeneration" }),
+    anchor && client.getBlock({ blockNumber: anchor.through }),
   ]);
   const web2Authority = Object.freeze({
     verifier: web2AuthorityRow[0],
@@ -290,16 +358,18 @@ export async function readWeb2Community(
     "invalid_directory_configuration",
     503,
   );
+  // An unchanged hash at the checkpoint fixes every block beneath it.
+  insist(
+    !anchor || anchorBlock?.hash === anchor.blockHash,
+    "directory_checkpoint_reorganized",
+    503,
+  );
   const state = web2ConfigurationState();
   const history: Web2CommunityConfig[] = [];
+  const verified: ConfigurationLog[] = [];
   let last: ConfigurationLog | undefined;
   let configurationEvidence: ConfigurationEvidence | undefined;
-  for await (const page of configurationLogPages(
-    client,
-    p,
-    p.deploymentBlock,
-    through,
-  ))
+  for await (const page of historyPages(client, p, through, resume))
     for (const log of page) {
       insist(
         log.args.communityId === p.communityId &&
@@ -403,6 +473,7 @@ export async function readWeb2Community(
           logIndex: log.logIndex,
         }),
       });
+      verified.push(configurationEvidence.log);
       last = log;
     }
   insist(
@@ -438,6 +509,7 @@ export async function readWeb2Community(
   const capturedAt = now();
   queryTime(capturedAt);
   insist(capturedAt >= startedAt, "directory_query_clock_regressed", 503);
+  checkpoints?.save(p, { through, blockHash: safeHash, logs: verified });
   const verificationSnapshot: Web2VerificationSnapshot = Object.freeze({
     schema: "pirate.directory-verification-snapshot/2",
     profile: p,

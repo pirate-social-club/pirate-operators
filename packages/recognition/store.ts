@@ -274,6 +274,30 @@ export class RecognitionStore {
       .bind(id,this.namespace,id,this.namespace).first<{source_json:string;kind:string}>();
     return row ? row.kind === "intent" ? acceptedIntent(JSON.parse(row.source_json)) : verifiedPublication(JSON.parse(row.source_json)) : null;
   }
+  /** The run a quick re-check would follow, or null when the minute cron should
+   * decide. Quick runs only look in the Console again: once a verification has
+   * answered, another run could pay for a second one, so those keep the cron's
+   * pace, as do withdrawals and every settled recording. */
+  async quickCheckAttempt(id: string): Promise<number | null> {
+    const row = await this.get(id);
+    if (!row || !["pending", "upload_unknown", "processing"].includes(row.state)) return null;
+    if (!(await this.source(id))) return null;
+    const answered = await this.db
+      .prepare("SELECT 1 FROM shared_recognition_events WHERE recording_id=? AND kind='receipt:verify' LIMIT 1")
+      .bind(id)
+      .first();
+    return answered ? null : row.attempt;
+  }
+  /** Reservations that were waiting for this recording to become ready. */
+  async waitingReservations(id: string): Promise<string[]> {
+    const rows = await this.db
+      .prepare(
+        "SELECT reservation_id FROM shared_recognition_reservations WHERE recording_id=? AND namespace=? AND state='enrollment_pending' ORDER BY reservation_id LIMIT 20",
+      )
+      .bind(id, this.namespace)
+      .all<{ reservation_id: string }>();
+    return rows.results.map((row) => row.reservation_id);
+  }
   /** Server-verified withdrawal facts must match the enrolled revision exactly. */
   async withdraw(input: VerifiedPublication, withdrawalEvidenceSha256: string) {
     const p = verifiedPublication(input),

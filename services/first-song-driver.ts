@@ -2,6 +2,7 @@ import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/commun
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import { catalogOwner } from "../packages/community/owner-policy.ts";
 import { catalogPublication, type CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
+import { sharedIntentAuthority } from "../packages/recognition/canonical-intent.ts";
 import { requireExecutionProfile } from "../packages/community/publication-profile.ts";
 import { requireStems } from "../packages/community/stems.ts";
 import {
@@ -120,6 +121,36 @@ const releaseBinding = (ports: FirstSongDriverPorts) => {
 export function firstSongDriver(
   ports: FirstSongDriverPorts,
 ): PublicationDriver {
+  // One leased step reads the Directory once for its catalog intent; the last
+  // check before each reservation request that may change state reads it again.
+  let catalogAttempt: { lease: string | null | undefined; operation: string; ports: CatalogPublicationPorts } | undefined;
+  const catalogStep = (operation: ExternalOperation, job: PublicationJob | undefined) => {
+    insist(ports.catalog, "recognition_runtime_unconfigured", 503);
+    const lease = job?.lease_token;
+    if (!lease || catalogAttempt?.lease !== lease || catalogAttempt.operation !== operation.operation_id)
+      catalogAttempt = { lease, operation: operation.operation_id, ports: sharedIntentAuthority(ports.catalog) };
+    return catalogPublication(ports.catalog, operation, lease, catalogAttempt.ports);
+  };
+  // Reads that only decide whether a leased step may begin are made once per
+  // lease: preparing and executing a step, or two pins side by side, ask the
+  // same question moments apart. Every effect still proves its owner itself.
+  const onceUnderLease = <T, A extends unknown[]>(read: (...args: A) => Promise<T>) => {
+    let held: { lease: string; result: Promise<T> } | undefined;
+    return (job: PublicationJob | undefined, ...args: A): Promise<T> => {
+      const lease = job?.lease_token;
+      if (!lease) return read(...args);
+      if (held?.lease !== lease) {
+        const opened = { lease, result: read(...args) };
+        held = opened;
+        // A failure is reported to whoever asked and never remembered.
+        opened.result.catch(() => { if (held === opened) held = undefined; });
+      }
+      return held.result;
+    };
+  };
+  const servicesReady = onceUnderLease(() => ports.checkServices());
+  const ownerReady = onceUnderLease(() => authorizeOwner());
+  const sharesReadiness = (step: PublicationStep) => step.startsWith("pin_") || step.startsWith("catalog_");
   async function authorizeOwner() {
     if (!ports.release.ownerGrant) return;
     return requireAuthorizedOwner(ports.ownerAuthorization, ports.managed.configuration,
@@ -170,14 +201,17 @@ export function firstSongDriver(
         value: registration,
       });
     }
-    for (const step of ["pin_audio", "pin_lyrics", "pin_manifest"] as const)
-      await validateReleaseResult(
+    await Promise.all((["pin_audio", "pin_lyrics", "pin_manifest"] as const).map((step) =>
+      validateReleaseResult(
         input,
         ports.release,
         step,
         pinResult(input.progress[step]),
-      );
+      )));
   };
+  // Pinned bytes are named by their own digest, so bytes proved public while
+  // preparing a posting need no second download to broadcast it.
+  const mediaPublic = onceUnderLease(validateMedia);
   return {
     async request(job: PublicationJob, step: PublicationStep) {
       const input = await publicationInput(
@@ -200,16 +234,26 @@ export function firstSongDriver(
         step.startsWith("pin_") ? ports.release.client.origin : ports.managed.origin,
       );
     },
+    /** Lyrics and audio are sealed together and neither pin reads the other's
+     * result. The manifest names both, so it stays last. */
+    companions(step) {
+      return step === "pin_audio" ? ["pin_lyrics"] : [];
+    },
     async prepare(operation,job) {
       const input = await load(operation);
-      await ports.checkServices();
-      await authorizeOwner();
+      if (sharesReadiness(operation.step)) {
+        await servicesReady(job);
+        await ownerReady(job);
+      } else {
+        await ports.checkServices();
+        await authorizeOwner();
+      }
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         insist(ports.catalog, "recognition_runtime_unconfigured",503);
         return {replay:{kind:"provider_idempotency",provider:"pirate-recognition-reservation/1",key:operation.operation_id},payload:{intentHash:input.job.input_hash}};
       }
       if (operation.step === "publication") {
-        await validateMedia(input);
+        await mediaPublic(job, input);
         await authorizeOwner();
         return preparePosting(operation, ports.posting);
       }
@@ -227,11 +271,11 @@ export function firstSongDriver(
     },
     async execute(operation,job) {
       const input = await load(operation);
-      await ports.checkServices();
+      if (sharesReadiness(operation.step)) await servicesReady(job);
+      else await ports.checkServices();
       await authorizeOwner();
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
-        insist(ports.catalog,"recognition_runtime_unconfigured",503);
-        const c=await catalogPublication(ports.catalog,operation,job?.lease_token);
+        const c=await catalogStep(operation,job);
         return confirmed(await (operation.step === "catalog_reserve" ? c.reserve("execute") : c.commit("execute")));
       }
       if (operation.step === "admission")
@@ -246,7 +290,7 @@ export function firstSongDriver(
           await releaseRegistration(input, ports.release, "execute"),
         );
       if (operation.step === "publication") {
-        await validateMedia(input);
+        await mediaPublic(job, input);
         const owner=await authorizeOwner();
         const beforeBroadcast=async()=>{
           await ports.posting.beforeBroadcast?.(operation);
@@ -279,8 +323,7 @@ export function firstSongDriver(
     async reconcile(operation,job) {
       const input = await load(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
-        insist(ports.catalog,"recognition_runtime_unconfigured",503);
-        const c=await catalogPublication(ports.catalog,operation,job?.lease_token);
+        const c=await catalogStep(operation,job);
         return operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile");
       }
       if (operation.step === "admission")
@@ -299,8 +342,7 @@ export function firstSongDriver(
     async validate(operation, result,job) {
       const input = await load(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
-        insist(ports.catalog,"recognition_runtime_unconfigured",503);
-        const c=await catalogPublication(ports.catalog,operation,job?.lease_token),fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
+        const c=await catalogStep(operation,job),fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
         insist(canonical(fresh)===canonical(result),"catalog_receipt_changed",503);return;
       }
       if (operation.step === "admission")

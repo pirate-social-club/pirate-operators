@@ -64,8 +64,8 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     profile:RecognitionProfile={...publicProfile,sha256:hashJson(publicProfile)},journal={epoch:hashText('retained fixture journal epoch'),restoreAnchorSha256:hashText('explicit fresh empty fixture admission')};
   // Explicit fresh installation identity, not a ready recording/publication seed.
   await db.prepare('INSERT INTO shared_recognition_installation VALUES(?,?,?,?)').bind(namespace,profile.sha256,journal.epoch,journal.restoreAnchorSha256).run();
-  const communities=new Map<string,CanonicalIntentPorts>(),communityOverrides=new Map<string,CanonicalCommunity>(),wakes:RecognitionWake[]=[],files=new Map<string,Record<string,unknown>>(),
-    flags={outage:false,indexing:false,lostIdentify:false,lostUpload:false,lostDelete:false,ambiguous:false,loseReserveAck:false,loseBindAck:false,loseCommitAck:false,unknownBeforeUpload:false,loseReserveBeforeService:false,inconclusive:false},
+  const communities=new Map<string,CanonicalIntentPorts>(),communityOverrides=new Map<string,CanonicalCommunity>(),wakes:RecognitionWake[]=[],sends:Array<{wake:RecognitionWake;delaySeconds:number}>=[],files=new Map<string,Record<string,unknown>>(),
+    flags={outage:false,indexing:false,lostIdentify:false,lostUpload:false,lostDelete:false,ambiguous:false,loseReserveAck:false,loseBindAck:false,loseCommitAck:false,unknownBeforeUpload:false,loseReserveBeforeService:false,inconclusive:false,queueOutage:false},
     counts={identifies:0,uploads:0,deletes:0,lookups:0},requests:Array<ReturnType<Request["clone"]>>=[],withdrawn=new Set<string>(),
     responses:Array<{path:string;status:number;body:string}>=[];
   let runtime:ReturnType<typeof sharedRecognitionRuntime>;
@@ -156,7 +156,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   };
   const build=()=>{
     return sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities:liveCommunities,grants,now:options.serviceNow,
-    quotas:{service:100,community:60},journal,queue:{send:async message=>{wakes.push(message);}},providerTransport:options.wrapProvider?.(provider)??provider,
+    quotas:{service:100,community:60},journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
     providerTimer:options.providerTimer,diagnostics:options.diagnostics,timingDiagnostics:options.timingDiagnostics,
     reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,enrollmentLeaseMs:options.enrollmentLeaseMs,
     cancellation:async(ports,p)=>{
@@ -188,7 +188,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     return {f,env,ports,call,signIn,queue,async deliver(id:string){let outcome='';await communityQueue({messages:[{body:{jobId:id},ack:()=>{outcome='ack';},retry:()=>{outcome='retry';}} as unknown as Message<{jobId:string}>]},env,ports);return outcome;},
       recover:()=>communityScheduled(env,ports)};
   });
-  return {db,profile,binding,communities,communityOverrides,grants,apps,wakes,flags,counts,requests,responses,files,
+  return {db,profile,binding,communities,communityOverrides,grants,apps,wakes,sends,flags,counts,requests,responses,files,
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */

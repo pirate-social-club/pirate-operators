@@ -1,6 +1,6 @@
 import { canonical, hashJson, insist, object } from "./common.ts";
 import { catalogObligation, retainCatalogChainReceipt, retainCatalogPosting } from "./catalog-outbox.ts";
-import { canonicalPosting, readCanonicalIntent, type CanonicalIntentPorts } from "../recognition/canonical-intent.ts";
+import { canonicalPosting, readCanonicalIntent, sharedIntentAuthority, type CanonicalIntentPorts } from "../recognition/canonical-intent.ts";
 import { reservationClient } from "../recognition/reservation-client.ts";
 import { preparedOperation, type OperationResult, type Reconciliation } from "./publication.ts";
 import { parseTransaction } from "viem";
@@ -14,8 +14,11 @@ export interface CatalogPublicationPorts extends CanonicalIntentPorts {
   /** Applied at the actual mutating transport boundary; status remains read-only. */
   beforeCatalogDispatch?(operation:ExternalOperation,finalFence:()=>Promise<void>):Promise<void>;
 }
-export async function catalogPublication(ports:CatalogPublicationPorts,operation:ExternalOperation,lease:string|null|undefined) {
-  const {intent:p,config,input}=await readCanonicalIntent(ports,operation.job_id);
+/** `attempt` is the caller's view of `ports` for one leased step. Supplying the
+ * same view again lets that step reuse what it has already proved. */
+export async function catalogPublication(ports:CatalogPublicationPorts,operation:ExternalOperation,lease:string|null|undefined,
+  attempt:CatalogPublicationPorts=sharedIntentAuthority(ports)) {
+  const {intent:p,config,input}=await readCanonicalIntent(attempt,operation.job_id);
   insist(config.policies.recognition,"recognition_profile_required",503);
   insist(lease && input.job.lease_token===lease,"publication_lease_lost",409);
   const fence=async()=>{
@@ -29,7 +32,11 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
       if(new URL(request.url).pathname!=="/v1/reservations/status") await ports.beforeCatalogDispatch?.(operation,fence);
       return (ports.transport ?? fetch)(request);
     },
-    current:async()=>{insist(canonical((await readCanonicalIntent(ports,p.jobId)).intent)===canonical(p),"recognition_intent_changed",409);},
+    current:async(_,purpose)=>{
+      const live=await readCanonicalIntent(purpose==="effect"?ports:attempt,p.jobId);
+      insist(canonical(live.intent)===canonical(p),"recognition_intent_changed",409);
+      insist(canonical(live.config)===canonical(config),"recognition_authority_changed",403);
+    },
     beforeSend:fence});
   const result=(recordingId:string,state:string,publicationSha256:string|null=null):OperationResult=>({kind:'confirmed',providerId:hashJson({intent:hashJson(p),state}),
     value:{reservationId:reservationId(p),
@@ -63,12 +70,12 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
       insist(tx.nonce!==undefined,"recognition_signed_posting_required",409);
       const posting:PostingBinding={operationId:operation.operation_id,requestHash:operation.request_hash,
         signedTransaction:prepared.replay.signedTransaction,transactionHash:prepared.replay.transactionHash,nonce:tx.nonce};
-      await retainCatalogPosting(ports.db,p,posting);await canonicalPosting(ports,p,posting);
+      await retainCatalogPosting(ports.db,p,posting);await canonicalPosting(attempt,p,posting);
       await client.bind(p,posting);await fence();
     },
     async commit(mode:'execute'|'reconcile'):Promise<Reconciliation> {
       await retainCatalogChainReceipt(ports.db,p);
-      const obligation=await catalogObligation(ports.db,p.jobId),posting=await canonicalPosting(ports,p,JSON.parse(obligation.posting_json!));
+      const obligation=await catalogObligation(ports.db,p.jobId),posting=await canonicalPosting(attempt,p,JSON.parse(obligation.posting_json!));
       const r=mode==='execute'?await client.commit(p,posting):await client.statusEvidence(p);
       const proof=()=>canonical({request:r.request,receipt:r.receipt});
       if(r.payload.state!=='committed') return r.payload.state==='committing'&&mode==='reconcile' ? {kind:'absent',proof:proof()} : {kind:'unknown'};

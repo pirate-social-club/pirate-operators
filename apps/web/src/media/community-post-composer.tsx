@@ -183,6 +183,9 @@ function ComposerSession(props: CommunityPostComposerProps) {
       if (current()) setSongBusy(false);
     }
   };
+  const textAllowed = () => props.text?.capability.allowed === true;
+  const songOrVideo = () =>
+    props.song?.capability.allowed === true || Boolean(props.video);
   const postedSong = () =>
     props.song?.owner
       .items()
@@ -211,10 +214,11 @@ function ComposerSession(props: CommunityPostComposerProps) {
                   unavailable={
                     !props.accountId
                       ? "Choose your active community profile before posting."
-                      : !props.text?.capability.allowed
+                      : !textAllowed() && !songOrVideo()
                         ? "Posting isn’t available right now."
                         : undefined
                   }
+                  textUnavailable={!textAllowed() && songOrVideo()}
                   onSong={
                     props.song?.capability.allowed
                       ? (file) => {

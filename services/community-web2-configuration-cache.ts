@@ -3,6 +3,7 @@ import { canonical, insist } from "../packages/community/common.ts";
 import { ensureCommunityIdentity } from "../packages/community/accounts.ts";
 import type { IpfsTransport, PublicIpfsCache } from "../packages/community/ipfs.ts";
 import type { Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
+import type { Web2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import {
   readWeb2Community,
   type Web2EligibilityPolicy,
@@ -19,6 +20,7 @@ export async function readAndCacheWeb2Configuration(input: {
   policy: Web2EligibilityPolicy;
   transport?: IpfsTransport;
   cache?: PublicIpfsCache;
+  checkpoints?: Web2HistoryCheckpoints;
   origin: string;
 }) {
   const origin = input.origin;
@@ -28,6 +30,7 @@ export async function readAndCacheWeb2Configuration(input: {
     input.policy,
     input.transport,
     input.cache,
+    input.checkpoints,
   );
   insist(
     read.eligibility.status === "available",

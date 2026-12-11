@@ -1,8 +1,7 @@
-import { bytes32, exact, object } from "../packages/community/common.ts";
 import { recognitionFailureEvent, reportRecognitionFailure } from "../packages/recognition/failure-diagnostics.ts";
 import { configuredRecognitionRuntime, type SharedRecognitionEnv } from "./shared-recognition-configuration.ts";
 import { reservationActions } from "./shared-recognition-reservations.ts";
-import type { RecognitionWake } from "./shared-recognition-runtime.ts";
+import { recognitionWake, type RecognitionWake } from "../packages/recognition/wake.ts";
 
 const unavailable = () => Response.json({ error: "recognition_configuration_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
 
@@ -27,11 +26,7 @@ export default {
   async queue(batch, env) {
     const started = Date.now();
     try {
-      for (const message of batch.messages) {
-        const body = object(message.body);
-        if (body.kind === "reservation") { exact(body, ["kind", "reservationId"]); if (typeof body.reservationId !== "string" || body.reservationId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.reservationId); }
-        else { exact(body, ["kind", "recordingId"]); if (body.kind !== "recording") throw new Error("invalid_recognition_wake"); if (typeof body.recordingId !== "string" || body.recordingId.length !== 66) throw new Error("invalid_recognition_wake"); bytes32(body.recordingId); }
-      }
+      for (const message of batch.messages) recognitionWake(message.body);
     } catch (error) {
       // One line for the whole batch, with no kind, ID or other body data:
       // nothing in the batch is trusted yet. The batch is still rejected whole.

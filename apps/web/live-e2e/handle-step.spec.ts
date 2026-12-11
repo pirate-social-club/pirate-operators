@@ -209,3 +209,69 @@ test("a song posted before the claim sync initially shows the fallback label and
   await expect(page.locator("article").filter({ hasText: "Earlier owner song" })).toContainText("quiet-harbor-4821.pirate");
   expect(state.profileMutations).toHaveLength(1);
 });
+
+const slowConfirm = "Still confirming your handle on testnet…";
+const couldNotGet = "Couldn't get it right now. Try later from your profile.";
+
+test("a handle the chain takes over ten minutes to confirm is never called a failure", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  let settled = false, reads = 0;
+  await page.route(`${origin}/api/pirate-names/claims/*`, route => {
+    reads++;
+    return settled ? route.fallback()
+      : route.fulfill({ json: fixtureClaim("quiet-harbor-4821", "pending") });
+  });
+  await page.goto(origin + "/#/");
+
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(offer.getByText("Available.")).toBeVisible();
+  await offer.getByRole("button", { name: "Get handle" }).click();
+  await expect(offer.getByRole("button", { name: "Getting your handle…" })).toBeVisible();
+  for (let minute = 1; minute <= 12; minute++) {
+    const before = reads;
+    await page.clock.fastForward(60_000);
+    await expect.poll(() => reads, { message: `still asking after ${minute} minutes` }).toBeGreaterThan(before);
+    await expect(offer.getByText(slowConfirm)).toBeVisible();
+    await expect(page.getByText(couldNotGet)).toHaveCount(0);
+  }
+  settled = true;
+  await page.clock.fastForward(5_000);
+  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
+  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible();
+});
+
+test("the first post need not wait for a slow handle, and a refused one still says so", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const original = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key: string) {
+      return key.startsWith("pirate.handle-offered/1:") ? "1" : original.call(this, key);
+    };
+  });
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  let refused = false;
+  await page.route(`${origin}/api/pirate-names/claims/*`, route => refused
+    ? route.fulfill({ status: 404, json: { error: "claim_not_found", message: "fixture refusal" } })
+    : route.fulfill({ json: fixtureClaim("quiet-harbor-4821", "pending") }));
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  const required = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(required.getByText("Available.")).toBeVisible();
+  await required.getByRole("button", { name: "Get handle" }).click();
+  await expect(required.getByRole("button", { name: "Getting your handle…" })).toBeVisible();
+  await expect(required.getByRole("button", { name: "Continue without waiting" })).toHaveCount(0);
+  await page.clock.fastForward(60_000);
+  await expect(required.getByText(slowConfirm)).toBeVisible();
+  await required.getByRole("button", { name: "Continue without waiting" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+
+  refused = true;
+  await page.reload();
+  await expect(required.getByRole("button", { name: "Getting your handle…" })).toBeVisible();
+  await page.clock.fastForward(5_000);
+  await expect(required.getByText(couldNotGet)).toBeVisible();
+});

@@ -193,14 +193,13 @@ export default {
         await service.journal.installation();
         const community = request.headers.get("x-pirate-community"), grantDigest = request.headers.get("x-pirate-owner-grant");
         insist(community !== null && grantDigest !== null, "managed_scoped_health_required", 403);
-        const { managedDigest, requireDedicatedManagedSigner, selectionFor } = await import("../packages/release/managed-publishing-admission.ts"),
-          r = await service.forCommunity(managedDigest(community)), current = await service.current(r),
+        const { managedDigest, requireDedicatedManagedSigner } = await import("../packages/release/managed-publishing-admission.ts"),
+          { registration: r, configuration: current, observation } = await service.attached(managedDigest(community)),
           signer = requireDedicatedManagedSigner(managedDigest(env.MODERATION_SIGNER_PRIVATE_KEY), r.deployment.rpcUrl);
         insist((request.headers.get("x-pirate-pin-custody") === "community" ||
           (typeof env.FILEBASE_IPFS_TOKEN === "string" && env.FILEBASE_IPFS_TOKEN.length > 0 && env.FILEBASE_IPFS_TOKEN.length <= 8192)) &&
           signer.address.toLowerCase() === current.policies.moderationSigner, "managed_release_credentials_unavailable", 503);
         insist(managedDigest(grantDigest) === r.grant.sha256, "managed_selection_changed", 409);
-        const observation = await service.journal.observation(r, selectionFor(r).selectionDigest);
         return Response.json({ service: "pirate-managed-web2/1", status: "available", profileHash: bytes32(env.SERVICE_PROFILE_HASH),
           release: { configured: false }, ownerRelease: { configured: true, grantSha256: r.grant.sha256, expiresAt: r.grant.expiresAt,
             selectionDigest: observation.selectionDigest, admissionReference: observation.admissionReference } }, { headers: { "cache-control": "no-store" } });

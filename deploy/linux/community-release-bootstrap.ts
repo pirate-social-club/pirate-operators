@@ -4,6 +4,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { hashJson, insist } from "../../packages/community/common.ts";
 import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
+import { memoryWeb2HistoryCheckpoints } from "../../packages/community/web2-directory-checkpoint.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import {
   readPrivateJSON,
@@ -58,6 +59,7 @@ export async function openInstalledCommunityStorage(
     keyGeneration: storage.keyGeneration,
   });
   const pins = await openCommunityPinExecutor({ ...common, vault });
+  const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
   try {
     const listener = await listenCommunityRelease(
       policy.graph.readbackKeyFile,
@@ -141,6 +143,7 @@ export async function openInstalledCommunityStorage(
             chain,
             chain.send,
             chain.cache,
+            directoryCheckpoints,
           );
           insist(
             view.eligibility.status === "available",

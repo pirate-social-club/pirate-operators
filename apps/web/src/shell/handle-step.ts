@@ -4,8 +4,8 @@ import {
 
 /** offer: once after the first sign-in, closable. profile: Get handle, closable.
  * required: a public action without a handle; it cannot be closed until the
- * handle settles or the service fails (then the action continues as the
- * account's fallback name). */
+ * handle settles, the service fails, or the chain is taking minutes to confirm
+ * (then the action continues as the account's fallback name). */
 export type HandleSheetMode = "offer" | "profile" | "required";
 export type HandlePhase =
   | "suggesting" | "editing" | "checking" | "available" | "taken" | "invalid"
@@ -20,6 +20,9 @@ export interface HandleStepState {
   readonly claim: PirateNameClaimView | null;
   readonly mode: HandleSheetMode | null;
   readonly phase: HandlePhase;
+  /** The claim is accepted and the chain has not settled it yet. This is not
+   * a failure and can take several minutes. */
+  readonly confirming: boolean;
   readonly invalid: HandleInvalid | null;
   readonly label: string;
   /** The required sheet failed; public actions go through without a handle. */
@@ -28,8 +31,12 @@ export interface HandleStepState {
 
 export const emptyHandleStep = (owner: string | null): HandleStepState => ({
   owner, service: "unknown", tld: "pirate", claim: null, mode: null,
-  phase: "suggesting", invalid: null, label: "", fallback: false,
+  phase: "suggesting", confirming: false, invalid: null, label: "", fallback: false,
 });
+/** Whether the sheet offers a way out. */
+export const canCloseHandle = (state: HandleStepState): boolean =>
+  state.mode !== "required" || state.phase === "failed" ||
+  (state.phase === "getting" && state.confirming);
 export const hasHandle = (state: HandleStepState): boolean => state.claim?.state === "consumed";
 export const canGetHandle = (state: HandleStepState): boolean =>
   state.owner !== null && state.service === "on" && !hasHandle(state);
@@ -45,6 +52,14 @@ export function labelProblem(value: string): "short" | HandleInvalid | null {
   return null;
 }
 
+/** The service answered and will not answer otherwise. A missing answer, a busy
+ * service or an unreadable reply says nothing about the claim, so a few of
+ * those are tolerated before the sheet gives up. */
+const refusedRead = (error: unknown): boolean =>
+  error instanceof PirateNamesError && error.status >= 400 && error.status < 500 &&
+  error.status !== 408 && error.status !== 429;
+const MAX_FAILED_READS = 5;
+
 const takenReasons = new Set(["name_taken", "name_reserved", "not_free", "invalid_label"]);
 
 export function createHandleStep(options: {
@@ -56,13 +71,20 @@ export function createHandleStep(options: {
   markOffered: (owner: string) => void;
   setTimer?: (run: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
+  now?: () => number;
   quoteDelayMs?: number;
+  /** Between reads of a claim that was only just made. */
   pollMs?: number;
-  maxPolls?: number;
+  /** Between reads once the claim is known to be slow. */
+  slowPollMs?: number;
+  /** How long a claim may be pending before the sheet says so. */
+  slowAfterMs?: number;
 }) {
   const setTimer = options.setTimer ?? ((run, ms) => setTimeout(run, ms));
   const clearTimer = options.clearTimer ?? ((id) => clearTimeout(id as ReturnType<typeof setTimeout>));
-  const pollMs = options.pollMs ?? 2000, maxPolls = options.maxPolls ?? 45;
+  const now = options.now ?? Date.now;
+  const pollMs = options.pollMs ?? 2000, slowPollMs = options.slowPollMs ?? 5000,
+    slowAfterMs = options.slowAfterMs ?? 30_000;
   let state = emptyHandleStep(null), generation = 0, sheet = 0, disposed = false;
   let quoteTimer: unknown, pollTimer: unknown, polling: string | null = null;
   let attempt: { label: string; key: string } | null = null;
@@ -103,43 +125,52 @@ export function createHandleStep(options: {
       if (current(g)) update({ service: "off" });
     }
   }
-  /** Follows one original claim until it settles. The sheet never says the
-   * handle is yours before the service reports `consumed`. */
+  /** Follows one original claim until it settles, however long the chain takes.
+   * The sheet never says the handle is yours before the service reports
+   * `consumed`, and never says it failed while the service reports `pending`. */
   function watch(requestId: string) {
     if (polling === requestId) return;
     if (pollTimer !== undefined) clearTimer(pollTimer);
     polling = requestId;
-    const g = generation;
-    let polls = 0;
+    const g = generation, started = now();
+    let failures = 0;
     const tick = async () => {
       pollTimer = undefined;
       if (!current(g) || polling !== requestId) return;
+      let view: PirateNameClaimView;
       try {
-        const view = await options.names.claimStatus(requestId);
-        if (!current(g) || polling !== requestId) return;
+        view = await options.names.claimStatus(requestId);
         if (view.requestId !== requestId) throw new PirateNamesError("invalid_response", 502);
-        if (view.state !== "pending") { polling = null; settle(view); return; }
-      } catch { /* A read failure is not an outcome; keep observing. */ }
-      if (!current(g) || polling !== requestId) return;
-      if (++polls < maxPolls) pollTimer = setTimer(() => void tick(), pollMs);
-      else {
-        polling = null;
-        if (state.phase === "getting") update({ phase: "failed" });
+        failures = 0;
+      } catch (error) {
+        if (!current(g) || polling !== requestId) return;
+        if (refusedRead(error) || ++failures >= MAX_FAILED_READS) {
+          polling = null;
+          update({ confirming: false, phase: state.phase === "getting" ? "failed" : state.phase });
+        } else again();
+        return;
       }
+      if (!current(g) || polling !== requestId) return;
+      if (view.state !== "pending") { polling = null; settle(view); return; }
+      if (!state.confirming && now() - started >= slowAfterMs) update({ confirming: true });
+      again();
     };
-    pollTimer = setTimer(() => void tick(), pollMs);
+    const again = () => {
+      pollTimer = setTimer(() => void tick(), now() - started < slowAfterMs ? pollMs : slowPollMs);
+    };
+    again();
   }
   function settle(view: PirateNameClaimView) {
     if (view.state === "consumed") {
       attempt = null;
-      if (state.mode === "required") { sheet++; update({ claim: view, mode: null, phase: "suggesting", label: "" }); }
-      else update({ claim: view, phase: state.mode ? "done" : state.phase, label: view.label });
+      if (state.mode === "required") { sheet++; update({ claim: view, confirming: false, mode: null, phase: "suggesting", label: "" }); }
+      else update({ claim: view, confirming: false, phase: state.mode ? "done" : state.phase, label: view.label });
     } else if (view.state === "pending") {
       update({ claim: view, phase: state.mode ? "getting" : state.phase, label: view.label });
       watch(view.requestId);
     } else {
       attempt = null;
-      update({ claim: view, phase: state.mode && state.phase === "getting" ? "failed" : state.phase });
+      update({ claim: view, confirming: false, phase: state.mode && state.phase === "getting" ? "failed" : state.phase });
     }
   }
   async function open(mode: HandleSheetMode) {
@@ -230,7 +261,7 @@ export function createHandleStep(options: {
   }
   function close() {
     if (state.mode === null) return;
-    if (state.mode === "required" && state.phase !== "failed") return;
+    if (!canCloseHandle(state)) return;
     if (quoteTimer !== undefined) clearTimer(quoteTimer);
     quoteTimer = undefined; sheet++;
     update({
