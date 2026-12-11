@@ -34,6 +34,12 @@ export interface FeedActivity {
   readonly open: () => void;
 }
 
+/** A video has no address of its own, so this says what a link to it opens. */
+export interface FeedShare {
+  readonly label: string;
+  readonly open: () => void;
+}
+
 const activityIcon = {
   study: IconChatCircleDots,
   karaoke: IconMicrophoneStage,
@@ -76,8 +82,8 @@ function FeedVideo(props: {
   /** Loaded ahead of the swipe that reaches it. */
   near: boolean;
   activities: readonly FeedActivity[];
+  share: FeedShare;
   onSong: () => void;
-  onShare: () => void;
   moreBelowHeader: boolean;
 }) {
   // ownedWrite: the effect below writes it from its apply phase.
@@ -95,7 +101,11 @@ function FeedVideo(props: {
 
   const rail = () => (
     <div class="flex flex-col items-center gap-2 md:gap-6" data-feed-rail>
-      <RailButton label="Share video" id="share" onClick={props.onShare}>
+      <RailButton
+        label={props.share.label}
+        id="share"
+        onClick={() => props.share.open()}
+      >
         <IconShareNetwork class="size-8 text-foreground md:size-7" />
       </RailButton>
       <For each={props.activities}>
@@ -209,8 +219,8 @@ export function MediaFeed(props: {
   startAt?: string;
   onVideo?: (id: string) => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
+  share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
-  onShare: (item: MediaFeedItem) => void;
   onBrowse: () => void;
   moreBelowHeader?: boolean;
 }) {
@@ -218,6 +228,7 @@ export function MediaFeed(props: {
     [cursor, setCursor] = createSignal<string | null>(null),
     [state, setState] = createSignal<"loading" | "ready" | "failed">("loading"),
     [loadingMore, setLoadingMore] = createSignal(false),
+    [moreFailed, setMoreFailed] = createSignal(false),
     [active, setActive] = createSignal<string | undefined>(undefined, {
       ownedWrite: true,
     }),
@@ -226,11 +237,15 @@ export function MediaFeed(props: {
   onCleanup(() => {
     run++;
   });
-  /** A page can come back empty before the last one: skip ahead a little. */
+  /** The next page with a video on it. Videos that can no longer be shown are
+   * left out of their page, so one can be empty before the last. */
   async function page(from?: string) {
     let next = await props.client.feed(from);
-    for (let skips = 0; !next.items.length && next.cursor && skips < 4; skips++)
-      next = await props.client.feed(next.cursor);
+    while (!next.items.length && next.cursor) {
+      if (next.cursor === from) throw new Error("The feed repeats a page.");
+      from = next.cursor;
+      next = await props.client.feed(from);
+    }
     return next;
   }
   async function load() {
@@ -245,12 +260,14 @@ export function MediaFeed(props: {
       if (current === run) setState("failed");
     }
   }
-  /** A failure keeps what is already on screen; the next swipe tries again. */
+  /** A failure keeps what is already on screen. The next swipe tries again,
+   * and on the last video, where there is none, its viewer can. */
   async function loadMore() {
     const from = cursor();
     if (!from || loadingMore()) return;
     const current = run;
     setLoadingMore(true);
+    setMoreFailed(false);
     try {
       const next = await page(from);
       if (current !== run) return;
@@ -260,6 +277,7 @@ export function MediaFeed(props: {
       ]);
       setCursor(next.cursor);
     } catch {
+      if (current === run) setMoreFailed(true);
     } finally {
       if (current === run) setLoadingMore(false);
     }
@@ -273,6 +291,7 @@ export function MediaFeed(props: {
     items().findIndex((item) => item.id === id);
   const near = (id: string) =>
     Math.abs(index(id) - Math.max(0, index(active()))) <= 1;
+  const stuck = () => moreFailed() && index(active()) === items().length - 1;
   const row = (id: string, context: VerticalFeedPlaceholderContext) => (
     <Show when={items().find((item) => item.id === id)}>
       {(item: Accessor<MediaFeedItem>) => (
@@ -281,8 +300,8 @@ export function MediaFeed(props: {
           context={context}
           near={near(id)}
           activities={props.activities?.(item()) ?? []}
+          share={props.share(item())}
           onSong={() => props.onSong(item())}
-          onShare={() => props.onShare(item())}
           moreBelowHeader={props.moreBelowHeader ?? false}
         />
       )}
@@ -333,6 +352,22 @@ export function MediaFeed(props: {
           hasMobileFooter
           renderPlaceholder={row}
         />
+      </Show>
+      <Show when={stuck()}>
+        <div class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
+          <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card py-2 pl-4 pr-2">
+            <p class="text-sm text-foreground" role="status">
+              Couldn’t load more.
+            </p>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void loadMore()}
+            >
+              Try again
+            </Button>
+          </div>
+        </div>
       </Show>
     </main>
   );

@@ -42,10 +42,11 @@ const VIDEOS = [1, 2, 3, 4, 5, 6].map((n) => ({
 
 interface Home {
   publicVideo?: boolean;
-  videos?: typeof VIDEOS;
+  /** The feed, a page at a time. */
+  pages?: (typeof VIDEOS)[];
   signedIn?: boolean;
   capabilities?: Record<string, unknown>;
-  /** Answer these paths with 503 while listed. */
+  /** Answer these paths with 503 while listed, with or without their query. */
   down?: Set<string>;
   /** Never answer these paths. */
   silent?: Set<string>;
@@ -67,7 +68,8 @@ async function home(options: Home = {}) {
     const path = url.pathname;
     requests.push(path + url.search);
     if (options.silent?.has(path)) return;
-    if (options.down?.has(path)) return json(res, { error: "down" }, 503);
+    if (options.down?.has(path) || options.down?.has(path + url.search))
+      return json(res, { error: "down" }, 503);
     if (path === "/.well-known/pirate-client.json")
       return json(res, {
         schema: "pirate.community-client-config/1",
@@ -129,12 +131,12 @@ async function home(options: Home = {}) {
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
-      const videos = options.videos ?? VIDEOS;
-      const more = url.searchParams.get("cursor") === "more";
+      const pages = options.pages ?? [VIDEOS.slice(0, 3), VIDEOS.slice(3)];
+      const at = Number(url.searchParams.get("cursor"));
       return json(res, {
         version: MEDIA_VERSION,
-        items: more ? videos.slice(3) : videos.slice(0, 3),
-        cursor: !more && videos.length > 3 ? "more" : null,
+        items: pages[at],
+        cursor: at + 1 < pages.length ? String(at + 1) : null,
       });
     }
     if (/^\/api\/media\/[0-9a-f-]{36}\/playback$/.test(path)) {
@@ -179,6 +181,7 @@ const plays = (page: Page, n: number) =>
 const videos = (page: Page) => page.getByRole("region", { name: "Videos" });
 const songs = (page: Page) => page.locator("[data-community-post]");
 const swipe = async (page: Page, to: number, key = "ArrowDown") => {
+  await expect(post(page, to)).toBeAttached();
   await videos(page).press(key);
   await expect(post(page, to)).toBeInViewport({ ratio: 0.99 });
   await plays(page, to).toBe(true);
@@ -242,7 +245,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       }
       expect(
         site.requests.filter((path) => path.startsWith("/api/media/feed")),
-      ).toEqual(["/api/media/feed", "/api/media/feed?cursor=more"]);
+      ).toEqual(["/api/media/feed", "/api/media/feed?cursor=1"]);
       expect(errors).toEqual([]);
     });
 
@@ -321,7 +324,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       page,
     }) => {
       const other = { ...VIDEOS[0]!, songKey: `0x${"9".repeat(64)}` };
-      await using site = await home({ videos: [other] });
+      await using site = await home({ pages: [[other]] });
       await page.goto(site.origin);
       await songOf(page, 1).click();
       await expect(page).toHaveURL(`${site.origin}/#/community`);
@@ -357,7 +360,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
     test("with no videos Home says so and leads to the songs", async ({
       page,
     }) => {
-      await using site = await home({ videos: [] });
+      await using site = await home({ pages: [[]] });
       await page.goto(site.origin);
       await expect(page.getByText("Nothing here yet")).toBeVisible();
       await page.getByRole("button", { name: "Browse songs" }).click();
@@ -387,12 +390,119 @@ for (const [screen, viewport] of Object.entries(screens)) {
       down.add("/api/media/feed");
       await videos(page).press("ArrowDown");
       await expect
-        .poll(() => site.requests.includes("/api/media/feed?cursor=more"))
+        .poll(() => site.requests.includes("/api/media/feed?cursor=1"))
         .toBe(true);
       await plays(page, 2).toBe(true);
       down.clear();
       await videos(page).press("ArrowDown");
       await expect(post(page, 4)).toHaveCount(1);
+    });
+
+    test("the only video so far offers to try again when the next cannot be read", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed?cursor=1"]);
+      await using site = await home({
+        down,
+        pages: [VIDEOS.slice(0, 1), VIDEOS.slice(1, 2)],
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      const again = page.getByRole("button", { name: "Try again" });
+      const tries = () =>
+        site.requests.filter((path) => path === "/api/media/feed?cursor=1")
+          .length;
+      await again.click();
+      await expect.poll(tries).toBe(2);
+      await expect(again).toBeVisible();
+      expect(await playing(post(page, 1).locator("video"))).toBe(true);
+      down.clear();
+      await again.click();
+      await expect(again).toHaveCount(0);
+      await swipe(page, 2);
+      await expect(again).toHaveCount(0);
+      expect(tries()).toBe(3);
+    });
+
+    test("a swipe does what Try again would, so it is offered only on the last video", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed?cursor=1"]);
+      await using site = await home({ down });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      const again = page.getByRole("button", { name: "Try again" });
+      await swipe(page, 2);
+      await expect
+        .poll(() => site.requests.includes("/api/media/feed?cursor=1"))
+        .toBe(true);
+      await expect(again).toHaveCount(0);
+      await swipe(page, 3);
+      await expect(again).toBeVisible();
+      await swipe(page, 2, "ArrowUp");
+      await expect(again).toHaveCount(0);
+    });
+
+    test("pages with nothing left to show never hide the videos after them", async ({
+      page,
+    }) => {
+      const gap = Array.from({ length: 7 }, () => []);
+      await using site = await home({
+        pages: [...gap, VIDEOS.slice(0, 1), ...gap, VIDEOS.slice(1, 2), ...gap],
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await swipe(page, 2);
+      await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(
+        0,
+      );
+    });
+
+    test("sharing says what its link opens", async ({ page }) => {
+      const shared = () =>
+        page.evaluate(() => (window as unknown as { shared: unknown }).shared);
+      await page.addInitScript(() => {
+        navigator.share = async (data) => {
+          Object.assign(window, { shared: data });
+        };
+      });
+      const down = new Set<string>();
+      await using site = await home({ down });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await post(page, 1).getByRole("button", { name: "Share song" }).click();
+      await expect.poll(shared).toEqual({
+        title: "Harbor Signal",
+        url: `${site.origin}/#song-${SONGS[0]!.postId}`,
+      });
+      // A song nobody has found leaves only the community to share.
+      down.add("/.well-known/pirate-community.json");
+      await page.reload();
+      await plays(page, 1).toBe(true);
+      await post(page, 1)
+        .getByRole("button", { name: "Share community" })
+        .click();
+      await expect.poll(shared).toEqual({
+        title: "Harbor Sound",
+        url: `${site.origin}/`,
+      });
+    });
+
+    test("a notice on Home covers the video and moves nothing", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(`${site.origin}/?study=a&study=b`);
+      await plays(page, 1).toBe(true);
+      const notice = (await page
+        .getByRole("status")
+        .filter({ hasText: "Browse songs" })
+        .boundingBox())!;
+      const feed = (await videos(page).boundingBox())!;
+      expect(feed.y).toBe(0);
+      expect(notice.x).toBeGreaterThan(feed.x);
+      expect(notice.x + notice.width).toBeLessThan(feed.x + feed.width);
+      expect(notice.y).toBeGreaterThanOrEqual(64);
     });
 
     test("the community has its own page, with its songs", async ({ page }) => {

@@ -56,12 +56,22 @@ export function HomeFeed(props: {
         return postId ? props.activities(postId) : [];
       }}
       onSong={(item) => void openSong(item)}
-      onShare={(item) => {
+      share={(item) => {
         const postId = posts().get(item.songKey);
-        void shareCommunityLink(
-          new URL(postId ? `/#song-${postId}` : "/", location.origin).href,
-          item.title,
-        );
+        return postId
+          ? {
+              label: "Share song",
+              open: () =>
+                void shareCommunityLink(
+                  `${location.origin}/#song-${postId}`,
+                  item.title,
+                ),
+            }
+          : {
+              label: "Share community",
+              open: () =>
+                void shareCommunityLink(`${location.origin}/`, document.title),
+            };
       }}
       onBrowse={() => props.navigate("/#/community")}
       moreBelowHeader={props.moreBelowHeader}

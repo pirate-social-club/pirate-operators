@@ -52,7 +52,7 @@ function Home(props: {
         client={props.client}
         activities={() => activities}
         onSong={fn()}
-        onShare={fn()}
+        share={() => ({ label: "Share song", open: fn() })}
         onBrowse={props.onBrowse ?? fn()}
         moreBelowHeader={!props.signedIn}
       />
@@ -86,7 +86,7 @@ export const Videos: Story = {
         name: "Midnight Waves",
       }),
     );
-    for (const name of ["Share video", "Study", "Karaoke", "Dance"])
+    for (const name of ["Share song", "Study", "Karaoke", "Dance"])
       await expect(await first.findByRole("button", { name })).toBeVisible();
     await expect(
       first.getByRole("button", { name: "Midnight Waves" }),
@@ -121,6 +121,31 @@ export const Failed: Story = {
     ).toBeVisible();
     await expect(
       canvas.getByRole("button", { name: "Try again" }),
+    ).toBeVisible();
+  },
+};
+
+/** The only video here, with more behind it that could not be read. */
+export const MoreFailed: Story = {
+  args: {
+    client: {
+      feed: async (cursor) => {
+        if (cursor) throw new Error("unavailable");
+        return {
+          version: MEDIA_VERSION,
+          items: videos.slice(0, 1),
+          cursor: "more",
+        };
+      },
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("button", { name: "Try again" }),
+    ).toBeVisible();
+    await expect(
+      canvas.getByRole("article", { name: "Midnight Waves" }),
     ).toBeVisible();
   },
 };
