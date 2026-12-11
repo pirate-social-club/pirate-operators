@@ -3,6 +3,7 @@ import { rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 // Off-host saved-install deadline recovery acceptance:
 // Reproduces the generation-2 saved-install startup deadline (TimeoutError ->
@@ -250,8 +251,10 @@ test("saved-install deadline shows error code, finishes the same approved plan o
     // Recoverable case: container is now healthy and ready for ingress, so
     // clicking Try again directly (without reloading or re-signing) observes
     // once, re-sends the exact same approved plan without installationSignature,
-    // and reaches Your community is live with Add Telegram visible.
+    // and reaches the Telegram step, then Your community is live with Add
+    // Telegram visible.
     await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await skipTelegramStep(page);
     await expect(ctx.heading("Your community is live")).toBeVisible({
       timeout: 15_000,
     });
@@ -301,6 +304,7 @@ test("saved-install stopped screen reconciles external completion to live automa
       planDigest: withTelegram.gen2Plan.planDigest,
       approved: true,
     });
+    await skipTelegramStep(page);
     await expect(withTelegram.heading("Your community is live")).toBeVisible({
       timeout: 15_000,
     });

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 // Under D1 the fresh-install publishing approval has no editable owner field:
 // the connected controller wallet is always used as the publishing owner.
@@ -115,6 +116,7 @@ test("fresh-install publishing approval omits editable owner input and binds con
     expect(prepareBodies).toHaveLength(0);
 
     await initiateWindow("Approve");
+    await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15000 });
     expect(prepareBodies).toHaveLength(1);
     expect(prepareBodies[0]!.ownerWallet?.toLowerCase()).toBe(fDefault.prepareInput.controller.toLowerCase());

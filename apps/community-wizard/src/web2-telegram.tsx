@@ -13,3 +13,14 @@ export function pendingTelegramRequest(): string | null {
 export function clearPendingTelegramRequest() {
   sessionStorage.removeItem(PENDING_KEY);
 }
+
+/** The community whose optional Telegram step this tab skipped, so a reload
+ * goes to the finish page. A public identifier, never a token. */
+const SKIPPED_KEY = "pirate.web2-telegram-step-skipped";
+
+export function retainSkippedTelegramStep(communityId: string) {
+  sessionStorage.setItem(SKIPPED_KEY, communityId);
+}
+export function skippedTelegramStep(): string | null {
+  return sessionStorage.getItem(SKIPPED_KEY);
+}

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 test("actual hosted Web2 enrollment installs before registration and resumes in the browser without an invitation", async ({
   page,
@@ -336,6 +337,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await shot("activating-mobile");
     await expect(page.getByRole("button")).toHaveCount(0);
     releaseAttach();
+    await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible();
     await shot("live-mobile");
     await expect(page.getByRole("link", { name: "Open community" })).toHaveAttribute("href", (await f.state()).selection!.origin);

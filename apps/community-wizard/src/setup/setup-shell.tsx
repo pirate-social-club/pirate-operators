@@ -214,6 +214,8 @@ export interface SetupKeyFormProps {
   error?: string;
   /** Something else failed: shown under the input only. */
   note?: string;
+  /** The runner's validated error code for that failure. */
+  code?: string;
   /** Save, or Check again once a save may have landed. */
   action: string;
   onAction?: () => void;
@@ -247,6 +249,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
         type="password"
         value={props.value}
       />
+      <Show when={props.code}>{(code) => <SetupErrorCode code={code()} />}</Show>
       <Show
         when={props.secondaryAction}
         fallback={<SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />}
@@ -329,6 +332,18 @@ export function SetupAlert(props: ParentProps) {
   return (
     <p class="text-base leading-6 text-destructive-text" role="alert">
       {props.children}
+    </p>
+  );
+}
+
+/** The runner's error code, for reporting a problem. */
+export function SetupErrorCode(props: { code: string; class?: string }) {
+  return (
+    <p class={cn("text-xs text-muted-foreground", props.class)}>
+      Error code:{" "}
+      <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground" data-error-code={props.code}>
+        {props.code}
+      </code>
     </p>
   );
 }
