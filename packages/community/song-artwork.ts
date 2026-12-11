@@ -11,7 +11,7 @@ import {
   CATALOG_OWNER_POLICY_VERSION,
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "./owner-policy.ts";
-import { draftArtworkKey, sealedArtwork } from "./song-artwork-version.ts";
+import { artworkKey, chooseArtwork, type StoredArtwork } from "./song-artwork-version.ts";
 import { ownedSubmission } from "./submissions.ts";
 
 /** The submission, while its owner may still change its cover. */
@@ -34,20 +34,15 @@ async function openSubmission(
   return row;
 }
 
-/** Says so when the song was sealed with something else in the meantime. */
-async function stillOpen(
-  db: D1Database,
-  accountId: string,
-  submissionId: string,
-  digest: Hex | undefined,
+/** Deletes a cover nothing names any more. One left behind is never shown. */
+async function forget(
+  media: R2Bucket,
+  communityId: Hex,
+  postId: string,
+  artwork: StoredArtwork | undefined,
 ) {
-  const row = await ownedSubmission(db, submissionId, accountId);
-  insist(
-    row.upload_state !== "sealed" ||
-      (await sealedArtwork(db, submissionId)) === digest,
-    "artwork_already_final",
-    409,
-  );
+  if (artwork)
+    await media.delete(artworkKey(communityId, postId, artwork)).catch(() => {});
 }
 
 async function boundedArtwork(request: Request) {
@@ -91,14 +86,14 @@ export async function saveSongArtwork(
   const bytes = await boundedArtwork(request);
   const contentType = artworkType(bytes);
   insist(contentType, "artwork_type_unsupported", 415);
-  const digest = sha256(bytes);
-  const saved = await media.put(draftArtworkKey(communityId, row.post_id), bytes, {
-    httpMetadata: { contentType },
-    customMetadata: { sha256: digest },
-  });
+  const artwork = { sha256: sha256(bytes), version: crypto.randomUUID() };
+  const key = artworkKey(communityId, row.post_id, artwork);
+  const saved = await media.put(key, bytes, { httpMetadata: { contentType } });
   insist(saved, "artwork_not_stored", 503);
-  await stillOpen(db, accountId, submissionId, digest);
-  return { artwork: { sha256: digest, byteLength: bytes.length } };
+  const choice = await chooseArtwork(db, accountId, submissionId, artwork);
+  await forget(media, communityId, row.post_id, choice.accepted ? choice.replaced : artwork);
+  insist(choice.accepted, "artwork_already_final", 409);
+  return { artwork: { sha256: artwork.sha256, byteLength: bytes.length } };
 }
 
 export async function removeSongArtwork(
@@ -109,8 +104,9 @@ export async function removeSongArtwork(
   submissionId: string,
 ) {
   const row = await openSubmission(db, accountId, submissionId);
-  await media.delete(draftArtworkKey(communityId, row.post_id));
-  await stillOpen(db, accountId, submissionId, undefined);
+  const choice = await chooseArtwork(db, accountId, submissionId, null);
+  insist(choice.accepted, "artwork_already_final", 409);
+  await forget(media, communityId, row.post_id, choice.replaced);
   return { artwork: null };
 }
 

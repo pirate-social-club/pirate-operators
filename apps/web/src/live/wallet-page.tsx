@@ -109,10 +109,12 @@ export function WalletPage(props: WalletPageProps) {
                 <Show
                   when={operator()}
                   fallback={
-                    <LazyRewardWallet
-                      csrf={session().csrf}
-                      onExit={() => location.assign("/")}
-                    />
+                    <div class="px-4 py-6 md:py-8">
+                      <LazyRewardWallet
+                        csrf={session().csrf}
+                        onExit={() => location.assign("/")}
+                      />
+                    </div>
                   }
                 >
                   <LazyRewardOperator

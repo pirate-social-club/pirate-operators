@@ -32,11 +32,12 @@ const CODES = [
   "file_too_large",
   "unsupported_language",
 ] as const;
-export type ElevenLabsCode = (typeof CODES)[number];
+/** ElevenLabs has no code for `no_speech`; it is recognised by its shape. */
+export type ElevenLabsCode = (typeof CODES)[number] | "no_speech";
 
 export interface ElevenLabsRefusal {
   httpStatus: number;
-  /** Present only when ElevenLabs used a code this module knows. */
+  /** Present only when ElevenLabs gave a reason this module knows. */
   code?: ElevenLabsCode;
   /** Permissions ElevenLabs named as missing. */
   missing?: ElevenLabsPermission[];
@@ -88,6 +89,18 @@ async function boundedText(response: Response, signal?: AbortSignal): Promise<st
   return new TextDecoder().decode(bytes);
 }
 
+/** `[{loc: ["body", "file"], msg: "… no speech …"}]`: how ElevenLabs refuses a
+ * recording in which nobody speaks. */
+function saysNoSpeech([problem]: readonly unknown[]): boolean {
+  const { loc, msg } = (problem ?? {}) as { loc?: unknown; msg?: unknown };
+  return (
+    Array.isArray(loc) &&
+    loc.includes("file") &&
+    typeof msg === "string" &&
+    /\bno speech\b/i.test(msg)
+  );
+}
+
 /** Reads a refused response. It never throws: an unreadable body, or one still
  * arriving at `signal`, leaves only the status. The response body is consumed. */
 export async function readElevenLabsRefusal(
@@ -99,6 +112,10 @@ export async function readElevenLabsRefusal(
   try {
     detail = (JSON.parse(await boundedText(response, signal)) as { detail?: unknown } | null)?.detail;
   } catch {
+    return refusal;
+  }
+  if (Array.isArray(detail)) {
+    if (saysNoSpeech(detail)) refusal.code = "no_speech";
     return refusal;
   }
   const { status, code, message } =
@@ -153,6 +170,8 @@ export function elevenLabsRecordingRefused(refusal: ElevenLabsRefusal): boolean 
     case "invalid_audio":
     case "audio_too_short":
       return refusal.httpStatus === 400 || refusal.httpStatus === 422;
+    case "no_speech":
+      return refusal.httpStatus === 422;
     default:
       return false;
   }

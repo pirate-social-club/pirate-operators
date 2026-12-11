@@ -6,6 +6,7 @@
 // 4. A file that is not a picture is served from the community's address.
 // 5. Songs without one stop working.
 // 6. It stays up after its song is taken down.
+// 7. Adding or removing one is accepted and then lost.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MAX_ARTWORK_BYTES } from "../packages/community/artwork-image.ts";
@@ -20,6 +21,34 @@ const picture = (signature: number[], size = 4096) => {
 const jpeg = picture([0xff, 0xd8, 0xff, 0xe0]);
 const png = picture([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const webp = picture([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+
+/** Runs `first` before each database transaction that changes a draft cover or
+ * seals a song. */
+function beforeTransactions(
+  env: { DB: D1Database },
+  first: (kind: "changing" | "sealing") => Promise<void>,
+) {
+  let prepared = "";
+  env.DB = new Proxy(env.DB, {
+    get: (target, name) => {
+      if (name === "prepare")
+        return (sql: string) => {
+          prepared += sql;
+          return target.prepare(sql);
+        };
+      if (name === "batch")
+        return async (statements: D1PreparedStatement[]) => {
+          const sql = prepared;
+          prepared = "";
+          if (sql.includes("SET upload_state='sealed'")) await first("sealing");
+          else if (sql.includes("draftArtwork")) await first("changing");
+          return target.batch(statements);
+        };
+      const value = Reflect.get(target, name);
+      return value.bind?.(target) ?? value;
+    },
+  });
+}
 
 test("an owner's cover is published with its song and only its song", { timeout: 300_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true });
@@ -56,6 +85,9 @@ test("an owner's cover is published with its song and only its song", { timeout:
       assert.equal(await status(owner.write(uploadPath, "DELETE", "")), 200);
       assert.equal(await status(put(webp)), 200);
       assert.equal(await status(put(webp)), 200);
+      // Only the one chosen is kept.
+      const kept = await f.application.env.MEDIA.list({ prefix: "song-artwork/" });
+      assert.equal(kept.objects.length, 1);
 
       // Nobody else sees it yet.
       const early = await fetch(artworkPath);
@@ -96,7 +128,7 @@ test("an owner's cover is published with its song and only its song", { timeout:
       const value = Reflect.get(target, name);
       if (name !== "prepare") return value.bind?.(target) ?? value;
       return (sql: string) => {
-        if (sql.includes("artworkSha256")) throw new Error("fixture outage");
+        if (sql.includes("'$.artwork'")) throw new Error("fixture outage");
         return target.prepare(sql);
       };
     },
@@ -104,32 +136,23 @@ test("an owner's cover is published with its song and only its song", { timeout:
   assert.equal((await f.assertPublicSong(song)).post.artworkUrl, undefined);
 });
 
-test("a song keeps the cover it was sent with, for as long as the song is up", { timeout: 300_000 }, async (t) => {
+test("a song has the cover last accepted for it, for as long as the song is up", { timeout: 300_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true });
   t.after(f.close);
   const owner = await f.login();
   const { env, fetch } = f.application;
-  const media = env.MEDIA;
-
-  // Storage that can hold a cover's own write back, as a slow network would.
-  const held: Array<{ release: () => void; gate: Promise<void> }> = [];
+  const held: Array<() => void> = [];
   let holding = false, whileSealing: (() => Promise<void>) | undefined;
-  const reach = async (key: string) => {
-    if (key.startsWith("song-artwork/")) return whileSealing?.();
-    if (!holding) return;
-    const gate = Promise.withResolvers<void>();
-    held.push({ release: gate.resolve, gate: gate.promise });
-    await gate.promise;
-  };
-  env.MEDIA = new Proxy(media, {
-    get: (target, name) => {
-      const value = Reflect.get(target, name);
-      if (name !== "put" && name !== "delete") return value.bind?.(target) ?? value;
-      return async (key: string, ...rest: unknown[]) => {
-        if (key.startsWith("song-artwork")) await reach(key);
-        return value.call(target, key, ...rest);
-      };
-    },
+  beforeTransactions(env, async (kind) => {
+    if (kind === "sealing") {
+      const change = whileSealing;
+      whileSealing = undefined;
+      await change?.();
+    } else if (holding) {
+      const gate = Promise.withResolvers<void>();
+      held.push(gate.resolve);
+      await gate.promise;
+    }
   });
 
   let artworkPath = "", sealPath = "";
@@ -140,16 +163,15 @@ test("a song keeps the cover it was sent with, for as long as the song is up", {
       artworkPath = `/api/public/posts/${postId}/artwork`;
       sealPath = `/api/uploads/${submissionId}/seal`;
       assert.equal((await owner.write(path, "PUT", webp)).status, 200);
-      // These are let in before the song is sealed and reach storage after.
+      // These are let in before the song is sealed and take effect after.
       holding = true;
       for (const [method, body] of [["PUT", jpeg], ["DELETE", ""]] as const) {
         late.push(owner.write(path, method, body));
         while (held.length < late.length) await new Promise((resolve) => setTimeout(resolve, 5));
       }
       holding = false;
-      // And this one lands while the song is being sealed.
+      // Sealing has read the submission, cover and all, when this is accepted.
       whileSealing = async () => {
-        whileSealing = undefined;
         assert.equal((await owner.write(path, "PUT", png)).status, 200);
       };
     },
@@ -159,19 +181,20 @@ test("a song keeps the cover it was sent with, for as long as the song is up", {
     const response = await fetch(artworkPath);
     return response.status === 200 ? new Uint8Array(await response.arrayBuffer()) : response.status;
   };
-  assert.deepEqual(await shown(), webp);
+  assert.deepEqual(await shown(), png);
   for (const [index, request] of late.entries()) {
-    held[index]!.release();
+    held[index]!();
     const refused = await request;
     assert.equal(refused.status, 409);
     assert.equal(((await refused.json()) as { error: string }).error, "artwork_already_final");
-    assert.deepEqual(await shown(), webp);
+    assert.deepEqual(await shown(), png);
   }
+  assert.equal((await env.MEDIA.list({ prefix: "song-artwork/" })).objects.length, 1);
   // The same song sent again is still the same song.
   const again = await owner.write(sealPath, "POST", "{}", { "content-type": "application/json" });
   assert.equal(again.status, 202, await again.clone().text());
   assert.equal(((await again.json()) as { jobId: string }).jobId, song.jobId);
-  assert.deepEqual(await shown(), webp);
+  assert.deepEqual(await shown(), png);
 
   // Its publisher's songs are withdrawn: the cover goes with the song.
   const { post, receipt } = await f.assertPublicSong(song);
@@ -208,16 +231,25 @@ test("a song without a cover is published as before", { timeout: 300_000 }, asyn
   const f = await web2FirstSongFixture({ http: true });
   t.after(f.close);
   const owner = await f.login();
-  let artworkPath = "";
+  let artworkPath = "", whileSealing: (() => Promise<void>) | undefined;
+  beforeTransactions(f.application.env, async (kind) => {
+    if (kind !== "sealing") return;
+    const change = whileSealing;
+    whileSealing = undefined;
+    await change?.();
+  });
   const song = await f.publish(owner, {
     beforeSeal: async (submissionId, postId) => {
       artworkPath = `/api/public/posts/${postId}/artwork`;
-      // Added, then thought better of.
       const path = `/api/uploads/${submissionId}/artwork`;
       assert.equal((await owner.write(path, "PUT", jpeg)).status, 200);
-      assert.equal((await owner.write(path, "DELETE", "")).status, 200);
+      // Taken away just after sealing read the submission.
+      whileSealing = async () => {
+        assert.equal((await owner.write(path, "DELETE", "")).status, 200);
+      };
     },
   });
+  assert.equal(whileSealing, undefined);
   const { post } = await f.assertPublicSong(song);
   assert.equal("artworkUrl" in post, false);
   assert.equal((await f.application.fetch(artworkPath)).status, 404);

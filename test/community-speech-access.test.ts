@@ -98,7 +98,14 @@ test("the real requests carry the key and a recording ElevenLabs can read", asyn
   assert.equal(seen[3]!.form!.get("text"), "hello");
 });
 
+/** ElevenLabs refusing one field of the request. */
+const refusedField = (loc: unknown, msg: unknown) =>
+  Response.json({ detail: [{ type: "value_error", loc, msg }] }, { status: 422 });
+const noSpeech = () => refusedField(["body", "file"], "Value error, no speech detected in the file");
+
 test("a silent recording refused for its content does not decline the key", async () => {
+  for (const path of [TRANSCRIBE, ALIGN])
+    assert.equal((await check({ [path]: noSpeech })).state, "ok", path);
   assert.equal(
     (await check({
       [TRANSCRIBE]: () => elevenLabsRefusal(400, "audio_too_short"),
@@ -120,6 +127,13 @@ const unexplained = [
   () => Response.json({ detail: [{ loc: ["body", "file"], msg: "field required" }] }),
   () => elevenLabsRefusal(200, "invalid_parameters"),
   () => elevenLabsRefusal(200, "file_too_large"),
+  () => refusedField(["body", "model_id"], "no speech model by that name"),
+  () => refusedField(["body", "file"], null),
+  () => refusedField("file", "no speech"),
+  () => Response.json({ detail: [] }),
+  () => Response.json({ detail: [null] }),
+  () => Response.json({ detail: "no speech in file" }),
+  () => Response.json({ detail: [{ loc: ["body", "text"], msg: "field required" }, { loc: ["body", "file"], msg: "no speech" }] }),
 ];
 const refuses = (status: number, reply: () => Response) => () => new Response(reply().body, { status });
 
@@ -132,12 +146,17 @@ test("an unexplained refusal of the recording proves nothing about the key", asy
           { state: "unavailable" },
           `${path} ${status} ${index}`,
         );
+  // Only the status ElevenLabs uses for it.
+  for (const path of [TRANSCRIBE, ALIGN])
+    for (const status of [400, 413, 415, 500])
+      assert.deepEqual(await check({ [path]: refuses(status, noSpeech) }), { state: "unavailable" });
 });
 
 test("the realtime token, which takes no recording, is never excused by one", async () => {
   for (const status of [400, 413, 415, 422])
     for (const reply of [
       ...unexplained,
+      noSpeech,
       () => elevenLabsRefusal(200, "audio_too_short"),
       () => elevenLabsRefusal(200, "invalid_audio"),
       () => elevenLabsRefusal(200, "invalid_content"),

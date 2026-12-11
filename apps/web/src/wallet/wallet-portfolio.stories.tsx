@@ -23,7 +23,7 @@ function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
     }
   });
   return (
-    <div class="min-h-screen bg-background text-foreground">
+    <div class="min-h-screen bg-background p-6 text-foreground">
       <LiveRewardWallet
         csrf="catalog-session"
         onExit={fn()}

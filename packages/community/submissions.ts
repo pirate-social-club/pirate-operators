@@ -28,7 +28,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "./owner-policy.ts";
 import { catalogObligationStatement, intentFromSealed } from "./catalog-outbox.ts";
-import { fixArtwork } from "./song-artwork-version.ts";
+import { sealedArtwork, type StoredArtwork } from "./song-artwork-version.ts";
 import { recognitionProfile, type RecognitionProfile } from "../recognition/intent.ts";
 import type { OwnerAuthorization } from "./owner-authorization.ts";
 
@@ -330,7 +330,28 @@ export async function sealSubmission(
   time = Date.now(),
   ownerAuthorization?: OwnerAuthorization,
 ) {
-  const row = await ownedSubmission(db, id, session.account_id);
+  for (let tries = 1; ; tries++) {
+    const row = await ownedSubmission(db, id, session.account_id);
+    try {
+      return await sealRow(db, media, session, profile, row, time, ownerAuthorization);
+    } catch (error) {
+      // Its cover may have been changed since it was read. If so, seal that.
+      const current = await ownedSubmission(db, id, session.account_id);
+      if (tries === 4 || current.metadata_json === row.metadata_json) throw error;
+    }
+  }
+}
+
+async function sealRow(
+  db: D1Database,
+  media: R2Bucket,
+  session: AccountSession,
+  profile: SubmissionProfile,
+  row: Submission,
+  time: number,
+  ownerAuthorization?: OwnerAuthorization,
+) {
+  const id = row.submission_id;
   insist(
     row.upload_state === "uploaded" || row.upload_state === "sealed",
     "upload_not_complete",
@@ -347,15 +368,15 @@ export async function sealSubmission(
   );
   // Reopening after a configuration change cannot silently move an upload to a
   // different publisher/policy. Its initial request already captured the profile.
-  const metadata = JSON.parse(row.metadata_json) as
+  const { draftArtwork, ...metadata } = JSON.parse(row.metadata_json) as (
     | SongMetadata
-    | OwnerSongMetadata;
+    | OwnerSongMetadata
+  ) & { draftArtwork?: StoredArtwork };
   const catalog = metadata.acceptedPolicy === CATALOG_OWNER_POLICY_VERSION;
   const owner = catalog || metadata.acceptedPolicy === UNREGISTERED_OWNER_POLICY_VERSION;
   insist(owner === !!ownerAuthorization, "submission_policy_mismatch", 409);
-  const artworkSha256 = owner
-    ? await fixArtwork(db, media, profile.communityId, row)
-    : undefined;
+  const artwork =
+    row.upload_state === "sealed" ? await sealedArtwork(db, id) : draftArtwork;
   const authority = owner
     ? {
         ...profile,
@@ -368,7 +389,7 @@ export async function sealSubmission(
           sha256: catalog ? CATALOG_OWNER_POLICY_HASH : UNREGISTERED_OWNER_POLICY_HASH,
         },
         ownerAuthorizationSha256: hashJson(ownerAuthorization),
-        ...(artworkSha256 ? { artworkSha256 } : {}),
+        ...(artwork ? { artwork } : {}),
       }
     : {
         ...profile,
@@ -404,10 +425,10 @@ export async function sealSubmission(
   await db.batch([
     db
       .prepare(
-        `UPDATE media_submissions SET upload_state='sealed',sealed_at=COALESCE(sealed_at,?)
-      WHERE submission_id=? AND account_id=? AND upload_state='uploaded'`,
+        `UPDATE media_submissions SET upload_state='sealed',sealed_at=COALESCE(sealed_at,?),metadata_json=?
+      WHERE submission_id=? AND account_id=? AND upload_state='uploaded' AND metadata_json=?`,
       )
-      .bind(time, id, session.account_id),
+      .bind(time, canonical(metadata), id, session.account_id, row.metadata_json),
     db
       .prepare(
         `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
