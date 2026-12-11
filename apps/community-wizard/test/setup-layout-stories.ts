@@ -28,7 +28,7 @@ const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 const index = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
 type Entry = { type: string; id: string; title: string; name: string };
 const stories = (Object.values(index.entries) as Entry[]).filter(
-  (e) => e.type === "story" && (e.id.startsWith("wizard-setup") || e.id.startsWith("wizard-telegram")),
+  (e) => e.type === "story" && /^wizard-(setup|speech|telegram)/.test(e.id),
 );
 const browser = await chromium.launch();
 const failures: string[] = [];

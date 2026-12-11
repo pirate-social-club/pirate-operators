@@ -18,6 +18,7 @@ import {
   type StudyAttemptLesson,
 } from "../packages/study/contracts.ts";
 import {
+  reportStudySpeechRefusal,
   StudySpeechError,
   type StudyTranscriber,
 } from "../packages/study/speech-transcriber.ts";
@@ -259,6 +260,7 @@ export function makeStudyService(options: {
               now(),
             );
           } catch (error) {
+            reportStudySpeechRefusal(error);
             const known =
               error instanceof StudySpeechError &&
               error.outcome === "known_failed";

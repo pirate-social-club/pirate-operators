@@ -2268,6 +2268,7 @@ test(
         assert.deepEqual(declined.view.outcome, {
           action: "speech-save",
           state: "declined",
+          reason: "invalid_key",
         });
         assert.deepEqual(declined.view.speechCredential, { state: "empty" });
 
@@ -2326,6 +2327,8 @@ test(
       } finally {
         await wiz2.close();
       }
+      // The Wizard's own key checks are not speech the host proxied.
+      speechProxyHits = 0;
     }
 
     // 5. Supported Linux Web2 release build + graph policy binding + real

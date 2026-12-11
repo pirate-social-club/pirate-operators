@@ -5,6 +5,7 @@ import { createWeb2Journal, web2Wire } from "../../apps/community-wizard/server/
 import { prepareWeb2WizardRegistration } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import { createHostedEnrollmentClient } from "../../packages/community-setup/hosted-enrollment-client.ts";
 import { parseEnrollment, planDocument } from "../../packages/community/hosted-enrollment.ts";
+import { elevenLabsAccepts, elevenLabsInvalidKey } from "./elevenlabs.ts";
 import { operatorSigningFixture, availablePort } from "./linux-web2-installation.ts";
 import { CommunityError } from "../../packages/community/common.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
@@ -516,6 +517,8 @@ export async function hostedWizardFixture(
     };
     const elevenlabs = {
       accepted: new Set<string>(["sk_fixture_speech_preverified"]),
+      /** An accepted key's refusals, by path. */
+      refusals: new Map<string, (path: string) => Response | undefined>(),
       unavailable: false,
       calls: [] as Array<{ method: string; path: string; apiKey: string | null }>,
     };
@@ -529,12 +532,8 @@ export async function hostedWizardFixture(
       });
       if (elevenlabs.unavailable)
         return new Response("unavailable", { status: 503 });
-      if (!apiKey || !elevenlabs.accepted.has(apiKey))
-        return new Response("refused", { status: 401 });
-      return new Response(JSON.stringify({ subscription: { tier: "starter" } }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      if (!apiKey || !elevenlabs.accepted.has(apiKey)) return elevenLabsInvalidKey();
+      return elevenlabs.refusals.get(apiKey)?.(url.pathname) ?? elevenLabsAccepts(request);
     };
     const telegram = {
       bots: new Map<string, { id: string; username: string }>(),

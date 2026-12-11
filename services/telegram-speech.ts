@@ -2,6 +2,7 @@ import { sha256 } from "viem";
 import { digest } from "../packages/protocol/index.ts";
 import { readStudyAudio } from "./study-spoken.ts";
 import {
+  reportStudySpeechRefusal,
   StudySpeechError,
   type StudyTranscript,
   type StudyTranscriber,
@@ -500,6 +501,7 @@ export class TelegramTrialSpeech {
         this.context(job),
       );
     } catch (error) {
+      reportStudySpeechRefusal(error);
       if (
         error instanceof StudySpeechError &&
         error.outcome === "known_failed"
