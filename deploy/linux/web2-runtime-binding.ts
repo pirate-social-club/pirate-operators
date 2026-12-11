@@ -48,6 +48,10 @@ import { web2PublishingActivationBody } from "../../packages/community/web2-publ
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import {
+  readVerifiedCompletedWeb2Upgrade,
+  type VerifiedCompletedWeb2Upgrade,
+} from "./web2-state-preserving-upgrade.ts";
+import {
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   readWeb2HostAdmission,
@@ -224,6 +228,135 @@ export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
     throw error;
   }
 }
+/** Refuse a signed host policy whose opt-in features this release cannot run.
+ * An in-place upgrade checks this before stopping the running generation, so
+ * its control service cannot refuse the same policy afterwards. */
+export async function validateWeb2PolicyFeatures(
+  policy: Web2RuntimeBindingPolicy,
+  bootstrap: Web2BootstrapRelease,
+) {
+  assertNoDirectTelegramGraphBindings(policy.graph);
+  if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
+  assertNoDirectLiveGraphBindings(policy.graph);
+  if (policy.live) {
+    validateWeb2LivePolicy(policy.live);
+    if (policy.live.enabled) {
+      for (const migration of WEB2_LIVE_REQUIRED_MIGRATIONS) {
+        assert(
+          Object.hasOwn(bootstrap.files, `sql/${migration}`),
+          `web2_live_migration_missing:${migration}`,
+        );
+      }
+    }
+  }
+  assertNoDirectPirateNamesGraphBindings(policy.graph);
+  if (policy.pirateNames) {
+    validateWeb2PirateNamesPolicy(policy.pirateNames, policy.origin);
+    if (policy.pirateNames.enabled && !policy.graph.fixtureTransport) {
+      await assertDurablePirateNamesSigningKeyStorage(
+        policy.pirateNames.signingKeyFile,
+      );
+    }
+  }
+  if (policy.preassignedCommunityKey !== undefined) {
+    assert(
+      /^0x[0-9a-f]{64}$/.test(policy.preassignedCommunityKey) &&
+        !/^0x0+$/.test(policy.preassignedCommunityKey),
+      "web2_preassigned_community_key_invalid",
+    );
+  }
+  if (policy.privatePractice) {
+    assert(
+      policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
+      "web2_private_practice_policy_invalid",
+    );
+    for (const mod of web2PrivatePracticeActorModules({
+      study: Boolean(policy.privatePractice.learning?.study),
+      karaoke: Boolean(policy.privatePractice.learning?.karaoke),
+      dance: Boolean(policy.privatePractice.dance),
+    })) {
+      assert(
+        Object.hasOwn(bootstrap.files, mod.output),
+        `web2_private_practice_module_missing:${mod.output}`,
+      );
+    }
+  }
+  if (policy.privatePracticeTemplate) {
+    assert(!policy.privatePractice, "web2_private_practice_template_conflict");
+    assert(
+      policy.preassignedCommunityKey !== undefined,
+      "web2_private_practice_template_requires_community_key",
+    );
+    web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate);
+    for (const mod of web2PrivatePracticeActorModules({
+      study: Boolean(policy.privatePracticeTemplate.learning?.study),
+      karaoke: Boolean(policy.privatePracticeTemplate.learning?.karaoke),
+      dance: Boolean(policy.privatePracticeTemplate.dance),
+    })) {
+      assert(
+        Object.hasOwn(bootstrap.files, mod.output),
+        `web2_private_practice_module_missing:${mod.output}`,
+      );
+    }
+    const expectedCommunityId = directoryInstanceId(
+      6343,
+      bytes32(policy.preassignedCommunityKey),
+    );
+    if (policy.privatePracticeTemplate.dance) {
+      assert(
+        policy.privatePracticeTemplate.dance.source.domain.communityId.toLowerCase() ===
+          expectedCommunityId.toLowerCase(),
+        "web2_private_practice_template_community_mismatch",
+      );
+    }
+    for (const root of [
+      policy.privatePracticeTemplate.learning?.karaokeOperator.stateRoot,
+      policy.privatePracticeTemplate.dance?.rendererStateRoot,
+    ]) {
+      if (root !== undefined) {
+        assert(
+          policy.target.allowedWritableRoots.some(
+            (allowed) => root === allowed || root.startsWith(allowed + "/"),
+          ),
+          "web2_private_practice_template_state_root_unwritable",
+        );
+      }
+    }
+  }
+}
+/** Apply every opt-in feature the signed policy selects. A fresh binding, an
+ * in-place upgrade and the completed-upgrade check share this, so none of them
+ * can silently omit a selected feature. */
+export function applyWeb2PolicyFeatures(
+  baseGraph: NativeGraph,
+  policy: Pick<
+    Web2RuntimeBindingPolicy,
+    "privatePractice" | "telegram" | "live" | "pirateNames"
+  >,
+  draft: LinuxWeb2Draft,
+): NativeGraph {
+  let graph = baseGraph;
+  if (policy.privatePractice)
+    graph = applyWeb2PrivatePracticeToGraph(
+      graph,
+      buildWeb2PrivatePracticeFromPolicy(
+        draft.deployment,
+        graph.durableScope,
+        policy.privatePractice,
+      ),
+    ).graph;
+  if (policy.telegram)
+    graph = applyWeb2TelegramToGraph(graph, policy.telegram).graph;
+  if (policy.live) graph = applyWeb2LiveToGraph(graph, policy.live).graph;
+  if (policy.pirateNames)
+    graph = applyWeb2PirateNamesToGraph(
+      graph,
+      policy.pirateNames,
+      draft.enrollment.communityId,
+      draft.origin,
+    ).graph;
+  return graph;
+}
 export const web2TargetDigest = (
   target: InstalledTarget,
   ingress: PublicIngress,
@@ -350,94 +483,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
   );
   assert(!policy.graph.secretBindings.some(x=>ownerBindingNames.includes(x.name)) &&
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
-  assertNoDirectTelegramGraphBindings(policy.graph);
-  if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
-  assertNoDirectLiveGraphBindings(policy.graph);
-  if (policy.live) {
-    validateWeb2LivePolicy(policy.live);
-    if (policy.live.enabled) {
-      for (const migration of WEB2_LIVE_REQUIRED_MIGRATIONS) {
-        assert(
-          Object.hasOwn(bootstrap.files, `sql/${migration}`),
-          `web2_live_migration_missing:${migration}`,
-        );
-      }
-    }
-  }
-  assertNoDirectPirateNamesGraphBindings(policy.graph);
-  if (policy.pirateNames) {
-    validateWeb2PirateNamesPolicy(policy.pirateNames, policy.origin);
-    if (policy.pirateNames.enabled && !policy.graph.fixtureTransport) {
-      await assertDurablePirateNamesSigningKeyStorage(
-        policy.pirateNames.signingKeyFile,
-      );
-    }
-  }
-  if (policy.preassignedCommunityKey !== undefined) {
-    assert(
-      /^0x[0-9a-f]{64}$/.test(policy.preassignedCommunityKey) &&
-        !/^0x0+$/.test(policy.preassignedCommunityKey),
-      "web2_preassigned_community_key_invalid",
-    );
-  }
-  if (policy.privatePractice) {
-    assert(
-      policy.privatePractice.schema === "pirate.web2-private-practice-policy/1",
-      "web2_private_practice_policy_invalid",
-    );
-    for (const mod of web2PrivatePracticeActorModules({
-      study: Boolean(policy.privatePractice.learning?.study),
-      karaoke: Boolean(policy.privatePractice.learning?.karaoke),
-      dance: Boolean(policy.privatePractice.dance),
-    })) {
-      assert(
-        Object.hasOwn(bootstrap.files, mod.output),
-        `web2_private_practice_module_missing:${mod.output}`,
-      );
-    }
-  }
-  if (policy.privatePracticeTemplate) {
-    assert(!policy.privatePractice, "web2_private_practice_template_conflict");
-    assert(
-      policy.preassignedCommunityKey !== undefined,
-      "web2_private_practice_template_requires_community_key",
-    );
-    web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate);
-    for (const mod of web2PrivatePracticeActorModules({
-      study: Boolean(policy.privatePracticeTemplate.learning?.study),
-      karaoke: Boolean(policy.privatePracticeTemplate.learning?.karaoke),
-      dance: Boolean(policy.privatePracticeTemplate.dance),
-    })) {
-      assert(
-        Object.hasOwn(bootstrap.files, mod.output),
-        `web2_private_practice_module_missing:${mod.output}`,
-      );
-    }
-    const expectedCommunityId = directoryInstanceId(
-      6343,
-      bytes32(policy.preassignedCommunityKey),
-    );
-    if (policy.privatePracticeTemplate.dance) {
-      assert(
-        policy.privatePracticeTemplate.dance.source.domain.communityId.toLowerCase() ===
-          expectedCommunityId.toLowerCase(),
-        "web2_private_practice_template_community_mismatch",
-      );
-    }
-    for (const root of [
-      policy.privatePracticeTemplate.learning?.karaokeOperator.stateRoot,
-      policy.privatePracticeTemplate.dance?.rendererStateRoot,
-    ]) {
-      if (root !== undefined) {
-        assert(
-          policy.target.allowedWritableRoots.some(
-            (allowed) => root === allowed || root.startsWith(allowed + "/"),
-          ),
-          "web2_private_practice_template_state_root_unwritable",
-        );
-      }
-    }
-  }
+  await validateWeb2PolicyFeatures(policy, bootstrap);
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");
@@ -591,30 +637,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         ] : []),
       ],
     };
-    let finalGraph = baseGraph;
-    if (policy.privatePractice) {
-      const produced = buildWeb2PrivatePracticeFromPolicy(
-        draft.deployment,
-        finalGraph.durableScope,
-        policy.privatePractice,
-      );
-      finalGraph = applyWeb2PrivatePracticeToGraph(finalGraph, produced).graph;
-    }
-    if (policy.telegram) {
-      finalGraph = applyWeb2TelegramToGraph(finalGraph, policy.telegram).graph;
-    }
-    if (policy.live) {
-      finalGraph = applyWeb2LiveToGraph(finalGraph, policy.live).graph;
-    }
-    if (policy.pirateNames) {
-      finalGraph = applyWeb2PirateNamesToGraph(
-        finalGraph,
-        policy.pirateNames,
-        draft.enrollment.communityId,
-        draft.origin,
-      ).graph;
-    }
-    return finalGraph;
+    return applyWeb2PolicyFeatures(baseGraph, policy, draft);
   }
   function admissionFor(
     draft: LinuxWeb2Draft,
@@ -649,6 +672,14 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     await syncDirectory(dirname(publishingActivationFile));
+  }
+  async function ensurePirateNamesSigningKey() {
+    if (!policy.pirateNames?.enabled) return;
+    await ensureWeb2PirateNamesSigningKey({
+      signingKeyFile: policy.pirateNames.signingKeyFile,
+      publicKeyFile: policy.pirateNames.publicKeyFile,
+      ...(policy.graph.fixtureTransport ? { allowVolatileForTest: true } : {}),
+    });
   }
   async function checkCutover(prior: LinuxWeb2PlanSummary | number, files = new Set<string>(), created = false) {
     live();
@@ -748,13 +779,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       minimumGeneration: policy.generation,
     });
     await ensurePublishingActivationFile();
-    if (policy.pirateNames?.enabled) {
-      await ensureWeb2PirateNamesSigningKey({
-        signingKeyFile: policy.pirateNames.signingKeyFile,
-        publicKeyFile: policy.pirateNames.publicKeyFile,
-        ...(policy.graph.fixtureTransport ? { allowVolatileForTest: true } : {}),
-      });
-    }
+    await ensurePirateNamesSigningKey();
     return {
       release: bound.release,
       applicationRelease: bound.applicationRelease,
@@ -796,6 +821,125 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       },
     };
   }
+  /** The Wizard's reselection fence selected the generation that retired the
+   * predecessor. An in-place upgrade supersedes that generation without
+   * rewriting the fence, so hold it to the immutable original plan and the
+   * retained binding that plan was prepared from. */
+  async function checkUpgradedSuccessor(
+    upgraded: VerifiedCompletedWeb2Upgrade,
+    draft: LinuxWeb2Draft,
+    reselection?: LinuxWeb2Reselection | null,
+  ) {
+    const intent = await optionalWeb2Record<BindingIntent>(intentPath);
+    if (intent)
+      insist(
+        intent.schema === "pirate.web2-runtime-binding-intent/1" &&
+          canonicalDigest(linuxWeb2DraftFrom(intent.draft)) ===
+            canonicalDigest(draft) &&
+          intent.publishingAttachment?.digest ===
+            upgraded.originalPlan.publishingAttachmentDigest,
+        "original_runtime_binding_changed",
+        409,
+      );
+    if (!reselection) return intent;
+    const plan = upgraded.originalPlan;
+    insist(
+      intent &&
+        intent.policyDigest === reselection.policyDigest &&
+        (upgraded.completed.previousGeneration !== plan.generation ||
+          upgraded.completed.priorPolicyDigest === reselection.policyDigest) &&
+        reselection.binding.generation > reselection.previousGeneration &&
+        canonical(reselection.binding) ===
+          canonical({
+            generation: plan.generation,
+            planId: plan.planId,
+            durableScope: plan.durableScope,
+            releaseArtifactDigest: plan.releaseArtifactDigest,
+            releaseSourceDigest: plan.releaseSourceDigest,
+            targetDigest: plan.targetDigest,
+            hostFingerprint: plan.hostFingerprint,
+          }) &&
+        draft.enrollment.operations.some(
+          (op) =>
+            op.kind === "registration" &&
+            op.state === "consumed" &&
+            op.transactionHash === reselection.registrationTransaction,
+        ),
+      "web2_installation_context_changed",
+      409,
+    );
+    return intent;
+  }
+  async function hostInputsFromCompletedUpgrade(
+    upgraded: VerifiedCompletedWeb2Upgrade,
+    reselection?: LinuxWeb2Reselection | null,
+    expectTemplateRevision = false,
+    allowPendingActivation = false,
+  ): Promise<Web2InstallationHostInputs> {
+    const draft = linuxWeb2DraftFrom(upgraded.originalPlan.draft);
+    const originalIntent = await checkUpgradedSuccessor(upgraded, draft, reselection);
+    await authenticate(draft, expectTemplateRevision, allowPendingActivation);
+    // The release embeds the attachment the original binding was prepared with.
+    // A later change to the retained attachment needs a new reviewed release.
+    if (originalIntent?.publishingAttachment) {
+      insist(publishing, "web2_publishing_authority_unavailable", 503);
+      const currentAttachment = await pendingActivationScope.run(
+        { draft, allowPendingActivation },
+        () => publishing.attachment(draft),
+      );
+      insist(
+        canonical(currentAttachment) ===
+          canonical(originalIntent.publishingAttachment),
+        "web2_publishing_attachment_changed",
+        409,
+      );
+    }
+    insist(
+      basename(policy.currentAdmissionFile) === "web2-host-admission.json",
+      "owned_admission_filename_required",
+      409,
+    );
+    await readWeb2HostAdmission({
+      path: policy.currentAdmissionFile,
+      trust: captured.trust,
+      now,
+      installationId: policy.installationId,
+      draft,
+      releaseArtifactDigest: bootstrap.artifactDigest,
+      targetDigest,
+      hostFingerprint: policy.hostFingerprint,
+      minimumGeneration: policy.generation,
+      planId: upgraded.upgradePlan.planId,
+    });
+    await checkActivation(upgraded.originalPlan);
+    await ensurePublishingActivationFile();
+    await ensurePirateNamesSigningKey();
+    return {
+      release: upgraded.launch.release,
+      applicationRelease: upgraded.launch.applicationRelease,
+      trust: captured.trust,
+      lease,
+      target: structuredClone(policy.target),
+      ingress,
+      chain,
+      currentAdmissionFile: policy.currentAdmissionFile,
+      minimumGeneration: policy.generation,
+      planDirectory: policy.bindingDirectory,
+      wizardDirectory,
+      hostFingerprint: policy.hostFingerprint,
+      nativeRuntimeDirectory: policy.nativeRuntimeDirectory,
+      ...(policy.privatePracticeTemplate
+        ? { privatePracticeTemplate: structuredClone(policy.privatePracticeTemplate) }
+        : {}),
+      now,
+      activeUpgrade: {
+        upgrade: upgraded.upgrade,
+        upgradeDigest: upgraded.upgradeDigest,
+        originalNativeDigest: upgraded.originalNativeDigest,
+      },
+      signProfile,
+    };
+  }
   let busy = false;
   return {
     bootstrap: captured.bootstrap,
@@ -819,6 +963,19 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       reselection?: LinuxWeb2Reselection | null,
       options?: { expectTemplateRevision?: boolean; allowPendingActivation?: boolean },
     ) {
+      const upgraded = await readVerifiedCompletedWeb2Upgrade({
+        policy: captured.policy,
+        bootstrap: captured.bootstrap,
+        trust: captured.trust,
+        targetDigest,
+      });
+      if (upgraded)
+        return hostInputsFromCompletedUpgrade(
+          upgraded,
+          reselection,
+          Boolean(options?.expectTemplateRevision),
+          Boolean(options?.allowPendingActivation),
+        );
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
       if (bound) checkSuccessor(bound.intent.draft, reselection);
       return bound
@@ -835,6 +992,21 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       busy = true;
       try {
         const draft = linuxWeb2DraftFrom(value);
+        const upgraded = await readVerifiedCompletedWeb2Upgrade({
+          policy: captured.policy,
+          bootstrap: captured.bootstrap,
+          trust: captured.trust,
+          targetDigest,
+        });
+        if (upgraded) {
+          insist(
+            canonicalDigest(linuxWeb2DraftFrom(upgraded.originalPlan.draft)) ===
+              canonicalDigest(draft),
+            "original_web2_draft_changed",
+            409,
+          );
+          return hostInputsFromCompletedUpgrade(upgraded, reselection);
+        }
         if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
         checkSuccessor(draft, reselection);
         const enrollment = await authenticate(draft);
@@ -887,15 +1059,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           intent,
         );
         await ensurePublishingActivationFile();
-        if (policy.pirateNames?.enabled) {
-          await ensureWeb2PirateNamesSigningKey({
-            signingKeyFile: policy.pirateNames.signingKeyFile,
-            publicKeyFile: policy.pirateNames.publicKeyFile,
-            ...(policy.graph.fixtureTransport
-              ? { allowVolatileForTest: true }
-              : {}),
-          });
-        }
+        await ensurePirateNamesSigningKey();
         await authenticate(draft);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(

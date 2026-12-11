@@ -15,7 +15,9 @@ import {
   readWeb2HostAdmission,
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
-import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
+import { publicIngressFrom } from "./public-ingress.ts";
+import { web2TargetDigest, type Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
+import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
@@ -80,17 +82,29 @@ export async function openInstalledCommunityStorage(
             "community_pin_installation_changed",
             403,
           );
+          const targetDigest = web2TargetDigest(
+            policy.target,
+            publicIngressFrom(policy.ingress),
+            policy.nativeRuntimeDirectory,
+          );
+          const upgraded = await readVerifiedCompletedWeb2Upgrade({
+            policy: binding.policy,
+            bootstrap: binding.bootstrap,
+            trust: binding.trust,
+            targetDigest,
+          });
+          const activePlan = upgraded ? upgraded.upgradePlan : plan;
           await readWeb2HostAdmission({
             path: policy.currentAdmissionFile,
             trust: binding.trust,
             now: binding.now,
             installationId,
-            draft: plan.draft,
-            releaseArtifactDigest: plan.releaseArtifactDigest,
-            targetDigest: plan.targetDigest,
-            hostFingerprint: plan.hostFingerprint,
-            minimumGeneration: Math.max(policy.generation, plan.generation),
-            planId: plan.planId,
+            draft: activePlan.draft,
+            releaseArtifactDigest: activePlan.releaseArtifactDigest,
+            targetDigest: activePlan.targetDigest,
+            hostFingerprint: activePlan.hostFingerprint,
+            minimumGeneration: Math.max(policy.generation, activePlan.generation),
+            planId: activePlan.planId,
           });
           return plan;
         };

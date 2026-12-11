@@ -43,6 +43,22 @@ function installedBody(input: InstalledWeb2ManagedServiceInputs) {
     "managed_installed_binding_changed", 409);
   return { body, r, policy };
 }
+/** Pure authentication helper for installed managed service inputs. Verifies
+ * both the outer record against `trust` and the inner registration against
+ * `body.serviceTrust`, and checks `expectedInstallationId`. */
+export function authenticateInstalledWeb2ManagedServiceInputs(
+  record: SignedRecord<InstalledWeb2ManagedServiceInputs>,
+  trust: TrustAnchor,
+  expectedInstallationId: string,
+) {
+  const verified = installedBody(verifyRecord(structuredClone(record), structuredClone(trust)));
+  insist(
+    verified.body.installationId === expectedInstallationId,
+    "managed_installed_binding_changed",
+    409,
+  );
+  return verified;
+}
 /** Callable host provisioning producer. Input authority comes from the signed
  * Pirate registration and the independently installed host signing channel.
  * It adopts existing refs/generations and signs only this validated record. */
