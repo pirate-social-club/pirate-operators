@@ -1026,6 +1026,7 @@ export const SUPPORTED_NODE_ERRNOS: ReadonlySet<string> = new Set([
 ]);
 
 export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
+  "community_dance_renderer_ownership_uncertain",
   "backend_command_failed_or_custody_uncertain",
   "backend_live_child_identity_unproved",
   "backend_private_file_required",
@@ -1066,6 +1067,7 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "web2_upgrade_state_root_changed",
   "web2_upgrade_study_profile_changed",
   "web2_upgrade_policy_expired",
+  "web2_upgrade_policy_invalid",
   "web2_upgrade_host_changed",
   "web2_upgrade_journal_conflict",
   "web2_upgrade_rollback_in_progress",

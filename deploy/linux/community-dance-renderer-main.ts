@@ -37,7 +37,7 @@ async function ensurePrivateDir(path: string) {
   await privateDirectory(path);
 }
 
-export async function runCommunityDanceRendererMain(configPath: string) {
+export async function readCommunityDanceRendererConfig(configPath: string) {
   const cfg = await readPrivateJSON<CommunityDanceRendererProcessConfig>(
     configPath,
     256 * 1024,
@@ -50,6 +50,11 @@ export async function runCommunityDanceRendererMain(configPath: string) {
       Array.isArray(cfg.ipfsGateways),
     "community_dance_renderer_config_invalid",
   );
+  return cfg;
+}
+
+export async function runCommunityDanceRendererMain(configPath: string) {
+  const cfg = await readCommunityDanceRendererConfig(configPath);
 
   const ffmpeg = await verifyPinnedFfmpegTools({
     ffmpegPath: cfg.ffmpegPath,

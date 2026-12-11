@@ -453,7 +453,6 @@ export async function createProductionWeb2BootstrapInputs(
           policy: cfg.bindingPolicy,
           bootstrap: cfg.bootstrap,
           trust: cfg.trust,
-          targetDigest,
         });
         const activePlan = upgraded ? upgraded.upgradePlan : plan;
         const summary = wizard.installPlan;

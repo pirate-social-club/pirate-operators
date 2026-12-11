@@ -33,6 +33,7 @@ import { installedWeb2UpgradeDanceRenderer } from "./web2-upgrade-dance-renderer
 import {
   abortPreSwapWeb2Restore,
   executeWeb2StatePreservingUpgrade,
+  insistPolicyInstallation,
   inspectWeb2UpgradeStatus,
   restoreWeb2PreMigrationBackup,
   rollbackStoppedWeb2Upgrade,
@@ -215,13 +216,17 @@ export async function runWeb2UpgradeOperation(
   try {
     // A killed command leaves its renderer running. End it whatever this action
     // goes on to do, because the control service opens its own next. A headless
-    // deployment has no control service and runs its renderer separately.
-    if (cfg.serviceConfigurationFile)
-      for (const record of [cfg.priorPolicy, cfg.successorPolicy])
-        if (record)
-          await endAbandonedDanceRenderers(
-            verifyRecord(record, cfg.trust).graph.readbackKeyFile,
-          );
+    // deployment has no control service and runs its renderer separately. The
+    // lease covers one installation, so signal nothing for a policy of another.
+    if (cfg.serviceConfigurationFile) {
+      const policies = [priorPolicy];
+      if (cfg.successorPolicy)
+        policies.push(verifyRecord(cfg.successorPolicy, cfg.trust));
+      for (const policy of policies)
+        insistPolicyInstallation(policy, lease.installationId);
+      for (const policy of policies)
+        await endAbandonedDanceRenderers(policy.graph.readbackKeyFile);
+    }
 
     if (action === "rollback") {
       await rollbackStoppedWeb2Upgrade(

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, rm } from "node:fs/promises";
+import { chmod, lstat, rename, rm } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
 import { communityDanceRendererSocket } from "./community-release-path.ts";
 import { MAX_DANCE_RENDER_REQUEST_BYTES } from "./community-dance-renderer-service.ts";
@@ -44,7 +44,10 @@ export async function listenCommunityDanceRenderer(
     Buffer.byteLength(file) < 108,
     "community_dance_renderer_socket_path_too_long",
   );
-  await rm(file, { force: true });
+  // Closing a listener unlinks the path it was bound to, whoever has that path
+  // by then. So bind a path of this process's own and move it into place.
+  const bound = join(dirname(file), `renderer-${process.pid}.sock`);
+  await rm(bound, { force: true });
 
   const server = createServer(
     { requestTimeout: 120_000, headersTimeout: 15_000 },
@@ -147,13 +150,16 @@ export async function listenCommunityDanceRenderer(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(file, () => {
+    server.listen(bound, () => {
       server.off("error", reject);
       resolve();
     });
   });
+  let own: Awaited<ReturnType<typeof lstat>>;
   try {
-    await chmod(file, 0o600);
+    await chmod(bound, 0o600);
+    own = await lstat(bound);
+    await rename(bound, file);
   } catch (error) {
     server.close();
     throw error;
@@ -162,11 +168,15 @@ export async function listenCommunityDanceRenderer(
   return {
     socketPath: file,
     close: async () => {
+      // Only this listener's own socket. Its inode cannot be reused while the
+      // listener is open, so compare before closing it.
+      const current = await lstat(file).catch(() => null);
+      if (current?.dev === own.dev && current.ino === own.ino)
+        await rm(file, { force: true });
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
-      await rm(file, { force: true });
     },
   };
 }

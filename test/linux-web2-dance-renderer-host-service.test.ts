@@ -515,6 +515,33 @@ test("ffmpeg version pin refuses missing, unpinned, mismatched, and encoder-miss
   }
 });
 
+test("a renderer that closes after it was replaced leaves the replacement's socket alone", async (t) => {
+  const sandbox = await createTempSandbox("dance-socket-");
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const readbackKeyFile = join(sandbox, "readback.key");
+  const answering = async (name: string) => {
+    const listener = await listenCommunityDanceRenderer(
+      readbackKeyFile,
+      async () => new Response(name),
+    );
+    t.after(() => listener.close().catch(() => undefined));
+    return listener;
+  };
+
+  const earlier = await answering("earlier");
+  const replacement = await answering("replacement");
+  await earlier.close();
+  const response = await fetchCommunityDanceRendererSocket(
+    replacement.socketPath,
+    new Request("https://community-dance-renderer.internal/health"),
+  );
+  assert.equal(await response.text(), "replacement");
+  assert.equal((await lstat(replacement.socketPath)).mode & 0o777, 0o600);
+
+  await replacement.close();
+  assert.deepEqual(await readdir(sandbox), []);
+});
+
 // ============================================================================
 // 3. Oversized/malformed refusal, timeout cleanup, and retryable error handling
 // ============================================================================

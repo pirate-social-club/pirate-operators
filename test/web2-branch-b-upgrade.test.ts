@@ -4,12 +4,24 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { generatePrivateKey } from "viem/accounts";
-import { verifyCommunityDanceRendererSocket } from "../deploy/linux/community-dance-renderer-socket.ts";
+import {
+  fetchCommunityDanceRendererSocket,
+  verifyCommunityDanceRendererSocket,
+} from "../deploy/linux/community-dance-renderer-socket.ts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
   readPrivateJSON,
@@ -50,6 +62,47 @@ const renderers = async (f: BranchBInstallation) => {
   }
   return pids;
 };
+const rendererAnswers = async (readbackKeyFile: string) => {
+  try {
+    const health = await fetchCommunityDanceRendererSocket(
+      await verifyCommunityDanceRendererSocket(readbackKeyFile),
+      new Request("https://community-dance-renderer.internal/health"),
+    );
+    return health.ok;
+  } catch {
+    return false;
+  }
+};
+/** A real renderer that nothing supervises, as a killed command leaves one. */
+async function unsupervisedRenderer(
+  t: TestContext,
+  configuration: string,
+  readbackKeyFile: string,
+) {
+  const child = spawn(
+    process.execPath,
+    [
+      fileURLToPath(
+        new URL(
+          "../deploy/linux/community-dance-renderer-main.ts",
+          import.meta.url,
+        ),
+      ),
+      configuration,
+    ],
+    { detached: true, stdio: "ignore" },
+  );
+  t.after(() => child.kill("SIGKILL"));
+  const running = async () =>
+    child.exitCode === null &&
+    child.signalCode === null &&
+    (await rendererAnswers(readbackKeyFile));
+  while (!(await running())) {
+    assert.equal(child.exitCode, null, "the renderer exited before answering");
+    await delay(50);
+  }
+  return running;
+}
 const applicationText = (graph: NativeGraph, name: string) =>
   graph.applicationBindings.find((binding) => binding.name === name)?.text;
 const launchGraph = async (f: BranchBInstallation) =>
@@ -195,6 +248,85 @@ test(
         if (policy.pirateNames?.enabled) policy.pirateNames.keyId = "replaced";
       }),
     });
+    // A killed command left this installation's renderer running. While nothing
+    // can say whose it is, no renderer is signalled and nothing else happens.
+    const rendererFile = join(f.wizardDir, "dance-renderer/config.json");
+    const rendererConfiguration = await readFile(rendererFile, "utf8");
+    const abandoned = await unsupervisedRenderer(
+      t,
+      rendererFile,
+      f.readbackKeyFile,
+    );
+    for (const [label, damage] of [
+      ["malformed", () => writeFile(rendererFile, "{")],
+      ["not private", () => chmod(rendererFile, 0o644)],
+      ["missing", () => rm(rendererFile)],
+    ] as const) {
+      await damage();
+      await refuses(
+        `renderer configuration ${label}`,
+        "community_dance_renderer_ownership_uncertain",
+        {},
+      );
+      assert(await abandoned(), label);
+      await writeFile(rendererFile, rendererConfiguration);
+      await chmod(rendererFile, 0o600);
+    }
+
+    // Nor is any renderer signalled for a policy of another installation that
+    // the same issuer signed, because this lease does not cover it.
+    const neighbour = join(f.root, "neighbour");
+    const neighbourKeyFile = join(neighbour, "readback.key");
+    const neighbourConfiguration = join(neighbour, "config.json");
+    await mkdir(neighbour, { mode: 0o700 });
+    await writeFile(neighbourKeyFile, "key", { mode: 0o600 });
+    await writeFile(
+      neighbourConfiguration,
+      JSON.stringify({
+        ...JSON.parse(rendererConfiguration),
+        readbackKeyFile: neighbourKeyFile,
+        tempRoot: join(neighbour, "tmp"),
+        audioCacheDir: join(neighbour, "audio-cache"),
+      }),
+      { mode: 0o600 },
+    );
+    const neighbouring = await unsupervisedRenderer(
+      t,
+      neighbourConfiguration,
+      neighbourKeyFile,
+    );
+    for (const [label, belongs] of [
+      ["policy", (policy) => [policy, policy.target, policy.graph]],
+      ["graph", (policy) => [policy.graph]],
+    ] as [
+      string,
+      (policy: Web2RuntimeBindingPolicy) => { installationId: string }[],
+    ][]) {
+      await refuses(
+        `another installation's ${label}`,
+        "web2_upgrade_policy_invalid",
+        {
+          successorPolicy: resign((policy) => {
+            for (const part of belongs(policy))
+              part.installationId = "linux-web2-neighbour";
+            policy.graph.readbackKeyFile = neighbourKeyFile;
+          }),
+        },
+      );
+      assert(await neighbouring(), label);
+      assert(await abandoned(), label);
+    }
+
+    // With its configuration back it is plainly this installation's, so the
+    // next command ends it and leaves the other one alone, though refused too.
+    await refuses("private practice left out again", "web2_upgrade_study_profile_changed", {
+      successorPolicy: resign((policy) => {
+        delete policy.privatePractice;
+      }),
+    });
+    assert.deepEqual(await renderers(f), []);
+    assert(await neighbouring());
+
     // Without the boot entry nobody owns the Dance renderer the successor
     // needs. Everything is signed and staged by then, but nothing is stopped.
     const running = await runningContainers(f);

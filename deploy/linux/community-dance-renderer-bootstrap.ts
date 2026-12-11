@@ -7,8 +7,8 @@ import {
   open,
   readdir,
   readFile,
+  readlink,
   rename,
-  rm,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -29,6 +29,7 @@ import {
   verifyCommunityDanceRendererSocket,
 } from "./community-dance-renderer-socket.ts";
 import {
+  readCommunityDanceRendererConfig,
   runCommunityDanceRendererMain,
   type CommunityDanceRendererProcessConfig,
 } from "./community-dance-renderer-main.ts";
@@ -98,41 +99,92 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals) {
   }
 }
 
-/** Renderer processes started to listen on this socket, by their command line. */
-async function danceRenderersOf(socket: string): Promise<number[]> {
+/** The configuration file a renderer was started with, or null for any other
+ * process, including one that has exited. */
+async function rendererConfiguration(id: string): Promise<string | null> {
+  let argv: string[];
+  try {
+    if ((await lstat(`/proc/${id}`)).uid !== process.getuid!()) return null;
+    argv = (await readFile(`/proc/${id}/cmdline`, "utf8")).split("\0");
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ESRCH") return null;
+    throw error;
+  }
+  // Every argument is terminated, so the last element is empty.
+  const [entrypoint, configPath] = argv.slice(-3, -1);
+  return configPath && basename(entrypoint!) === basename(MAIN_ENTRYPOINT)
+    ? configPath
+    : null;
+}
+
+/** Whether a renderer is certainly another installation's: it listens on one
+ * socket only, and that one is in another directory. */
+async function listensElsewhere(id: string, socket: string): Promise<boolean> {
+  try {
+    const held = new Set<string>();
+    for (const fd of await readdir(`/proc/${id}/fd`)) {
+      const target = await readlink(`/proc/${id}/fd/${fd}`).catch(() => "");
+      const inode = /^socket:\[(\d+)\]$/.exec(target)?.[1];
+      if (inode) held.add(inode);
+    }
+    const directories: string[] = [];
+    for (const row of (
+      await readFile(`/proc/${id}/net/unix`, "utf8")
+    ).split("\n")) {
+      // Flags 00010000 mark a listening socket.
+      const [, inode, path] =
+        /^\S+ \S+ \S+ 00010000 \S+ \S+ +(\d+) (\/.*)$/.exec(row) ?? [];
+      if (inode && held.has(inode)) directories.push(dirname(path!));
+    }
+    return directories.length > 0 && !directories.includes(dirname(socket));
+  } catch {
+    return false;
+  }
+}
+
+/** Renderers started to listen on this socket, and whether any other running
+ * renderer might have been. */
+async function danceRenderersOf(socket: string) {
   const pids: number[] = [];
+  let uncertain = false;
   for (const id of await readdir("/proc")) {
     if (!/^[0-9]+$/.test(id)) continue;
+    const configPath = await rendererConfiguration(id);
+    if (configPath === null) continue;
     try {
-      if ((await lstat(`/proc/${id}`)).uid !== process.getuid!()) continue;
-      const argv = (await readFile(`/proc/${id}/cmdline`, "utf8")).split("\0");
-      // Every argument is terminated, so the last element is empty.
-      const [entrypoint, configPath] = argv.slice(-3, -1);
-      if (!configPath || basename(entrypoint!) !== basename(MAIN_ENTRYPOINT))
-        continue;
-      const config = JSON.parse(
-        await readFile(configPath, "utf8"),
-      ) as CommunityDanceRendererProcessConfig;
+      const config = await readCommunityDanceRendererConfig(configPath);
       if (communityDanceRendererSocket(config.readbackKeyFile) === socket)
         pids.push(Number(id));
     } catch {
-      // It exited meanwhile, or is not one of this installation's renderers.
+      if (
+        !(await listensElsewhere(id, socket)) &&
+        (await rendererConfiguration(id)) !== null
+      )
+        uncertain = true;
     }
   }
-  return pids;
+  return { pids, uncertain };
 }
 
 /** A supervisor that is killed outright leaves its detached renderer running,
- * and that process would later unlink the socket from under the next one. Only
- * for the holder of the installation's lease: every renderer for this socket is
- * then abandoned, including one the dead supervisor had restarted. */
+ * beside the one the next supervisor starts. Only for the holder of the
+ * installation's lease: every renderer for this socket is then abandoned,
+ * including one the dead supervisor had restarted. Signals nothing until every
+ * running renderer is known to be this installation's or another's. */
 export async function endAbandonedDanceRenderers(readbackKeyFile: string) {
   const socket = communityDanceRendererSocket(readbackKeyFile);
   for (let attempt = 0; ; attempt++) {
-    const abandoned = await danceRenderersOf(socket);
-    if (abandoned.length === 0) return;
-    insist(attempt < 50, "community_dance_renderer_abandoned", 409);
-    for (const pid of abandoned) killProcessGroup(pid, "SIGKILL");
+    const { pids, uncertain } = await danceRenderersOf(socket);
+    if (pids.length === 0 && !uncertain) return;
+    insist(
+      attempt < 50,
+      uncertain
+        ? "community_dance_renderer_ownership_uncertain"
+        : "community_dance_renderer_abandoned",
+      409,
+    );
+    if (!uncertain) for (const pid of pids) killProcessGroup(pid, "SIGKILL");
     await delay(100);
   }
 }
@@ -327,7 +379,8 @@ export async function superviseCommunityDanceRenderer(options: {
           await Promise.race([exited, delay(2_000, undefined, { ref: false })]);
         }
       }
-      await rm(socketPath, { force: true }).catch(() => {});
+      // The child removes its own socket. A killed child leaves a dead one,
+      // which the next renderer replaces.
       await purgeDirectoryContents(tempRoot).catch(() => {});
     },
   };

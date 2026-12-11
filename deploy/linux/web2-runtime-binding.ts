@@ -967,7 +967,6 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         policy: captured.policy,
         bootstrap: captured.bootstrap,
         trust: captured.trust,
-        targetDigest,
       });
       if (upgraded)
         return hostInputsFromCompletedUpgrade(
@@ -996,7 +995,6 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           policy: captured.policy,
           bootstrap: captured.bootstrap,
           trust: captured.trust,
-          targetDigest,
         });
         if (upgraded) {
           insist(

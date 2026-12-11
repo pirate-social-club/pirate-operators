@@ -601,20 +601,31 @@ async function verifyOperatorSigner(
   );
 }
 
+/** A policy signed by the same issuer may still be another installation's. */
+export function insistPolicyInstallation(
+  policy: Web2RuntimeBindingPolicy,
+  installationId: string,
+) {
+  insist(
+    policy.schema === "pirate.web2-runtime-binding-policy/1" &&
+      policy.installationId === installationId &&
+      policy.target.installationId === installationId &&
+      policy.graph.installationId === installationId,
+    "web2_upgrade_policy_invalid",
+    409,
+  );
+}
+
 function validatePolicyContinuity(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
   installationId: string,
 ) {
+  insistPolicyInstallation(prior, installationId);
+  insistPolicyInstallation(successor, installationId);
   insist(
-    prior.schema === "pirate.web2-runtime-binding-policy/1" &&
-      successor.schema === "pirate.web2-runtime-binding-policy/1" &&
-      prior.installationId === installationId &&
-      successor.installationId === installationId &&
-      successor.target.installationId === installationId &&
-      successor.graph.installationId === installationId &&
-      successor.bootstrapArtifactDigest === bootstrap.artifactDigest &&
+    successor.bootstrapArtifactDigest === bootstrap.artifactDigest &&
       successor.bootstrapSourceDigest === bootstrap.sourceDigest &&
       successor.graph.releaseRoot === bootstrap.root &&
       successor.graph.stateRoots.configuration === successor.bindingDirectory,
@@ -6603,10 +6614,8 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
   policy: SignedRecord<Web2RuntimeBindingPolicy>;
   bootstrap: SignedRecord<Web2BootstrapRelease>;
   trust: TrustAnchor;
-  targetDigest: string;
 }): Promise<VerifiedCompletedWeb2Upgrade | null> {
   const policy = verifyRecord(input.policy, input.trust);
-  const bootstrap = verifyRecord(input.bootstrap, input.trust);
   const planDirectory = policy.bindingDirectory;
 
   await assertNoInProgressWeb2Upgrade(planDirectory);
@@ -6622,6 +6631,12 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
     completed !== null && committedUpgrade !== null,
     "web2_upgrade_state_incomplete",
     409,
+  );
+  const bootstrap = verifyRecord(input.bootstrap, input.trust);
+  const targetDigest = web2TargetDigest(
+    policy.target,
+    publicIngressFrom(policy.ingress),
+    policy.nativeRuntimeDirectory,
   );
   insist(
     completed.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
@@ -6641,7 +6656,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
     policy.generation === completed.generation &&
       completed.successorPolicyDigest === policyDigest &&
       completed.successorBootstrapDigest === bootstrapDigest &&
-      completed.targetDigest === input.targetDigest,
+      completed.targetDigest === targetDigest,
     "web2_service_successor_binding_mismatch",
     409,
   );
@@ -6686,7 +6701,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
       upgradePlan.durableScope === policy.graph.durableScope &&
       upgradePlan.releaseArtifactDigest === bootstrap.artifactDigest &&
       upgradePlan.releaseSourceDigest === bootstrap.sourceDigest &&
-      upgradePlan.targetDigest === input.targetDigest &&
+      upgradePlan.targetDigest === targetDigest &&
       upgradePlan.hostFingerprint === policy.hostFingerprint,
     "web2_service_upgrade_record_mismatch",
     409,
