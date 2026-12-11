@@ -575,7 +575,6 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await page.setViewportSize({ width: 1440, height: 1000 });
   await serve(page, true, false, true, "strict-origin", {
     songs: true,
-    rewards: true,
     joined: true,
   });
   await page.goto(origin);
@@ -793,7 +792,6 @@ test("mobile community, library, post and composer use the accepted route chrome
 }) => {
   await serve(page, true, false, true, "strict-origin", {
     songs: true,
-    rewards: true,
   });
   for (const width of [320, 390, 767]) {
     await page.setViewportSize({ width, height: 844 });

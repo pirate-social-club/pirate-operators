@@ -281,6 +281,11 @@ test("application separates bootstrap from directory manifest, serves assets wit
       page.headers.get("content-security-policy")!,
       /frame-src https:\/\/\*\.megaeth.com/,
     );
+    // The composer previews a cover the browser has not uploaded yet.
+    assert.match(
+      page.headers.get("content-security-policy")!,
+      /img-src 'self' data: blob:;/,
+    );
     assert.equal((await f.call("/api/feed")).status, 503);
     assert.equal(
       (

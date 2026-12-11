@@ -80,6 +80,16 @@ language, rating and a media list. Each media entry has a role, immutable
 must satisfy the admission cover decision; withheld artwork is not pinned as
 a public side effect. Lyrics/timed lyrics are revisioned assets, not calldata.
 
+A community may also show a cover that is not part of the publication. The
+operator's own song policies, which state that content moderation is deferred,
+let the operator add one JPEG, PNG or WebP image of at most 2 MiB to a
+submission until it is sealed. The community server keeps it under
+`song-artwork/<communityId>/<postId>` and serves it at
+`/api/public/posts/<postId>/artwork` once the song is published. It is neither
+pinned nor named in the manifest, whose `coverDisplayed` stays `false`: the
+signed record makes no claim about it, a mirror does not have it, and a song
+whose cover is missing is complete without one. No other policy may use it.
+
 An admission summary carries the policy version/hash, publish decision,
 rating, coverDisplayed and the digest of retained signed evidence. Provider
 details, capabilities and private input metadata never enter this manifest.

@@ -164,6 +164,26 @@ describe("Paper parity 2026-12-07: Karaoke Ready (223-0)", () => {
     expect(activeLine?.textContent).toContain(storyStageLines[0]!.text);
     expect(nextLine?.textContent).toContain(storyStageLines[1]!.text);
   });
+
+  test("the stage has its song's cover, or Paper's backdrop, and the result has neither", () => {
+    const surface = (props: { artworkSrc?: string; singingStatus: "idle" | "ended" }) => (
+      <KaraokePracticeSurface
+        title="Paper Moon"
+        lines={storyStageLines}
+        onStartSinging={() => {}}
+        onExit={() => {}}
+        {...props}
+      />
+    );
+    const cover = "/api/public/posts/0x1/artwork";
+    const has = (host: HTMLElement) => [
+      host.querySelectorAll("[data-karaoke-backdrop]").length,
+      host.querySelectorAll(`img[src="${cover}"]`).length,
+    ];
+    expect(has(mount(() => surface({ singingStatus: "idle" })))).toEqual([1, 0]);
+    expect(has(mount(() => surface({ singingStatus: "idle", artworkSrc: cover })))).toEqual([0, 1]);
+    expect(has(mount(() => surface({ singingStatus: "ended", artworkSrc: cover })))).toEqual([0, 0]);
+  });
 });
 
 describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", () => {
@@ -190,7 +210,6 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
             logout={logoutSpy}
             canSignIn
             canSignOut
-            walletAvailable
           />
         );
       });
@@ -261,7 +280,6 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
           logout={async () => {}}
           canSignIn
           canSignOut
-          walletAvailable
         />
       );
     });
@@ -292,7 +310,6 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
           logout={async () => {}}
           canSignIn
           canSignOut
-          walletAvailable
           learningPolicy={{
             termsUrl: "/learning/terms",
             privacyUrl: "/learning/privacy",

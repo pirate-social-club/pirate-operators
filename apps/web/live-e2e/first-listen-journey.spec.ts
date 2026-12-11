@@ -1223,7 +1223,7 @@ test("deferred routes recover from one-shot 503 on composer, lazy routes, shared
     // 4. Wallet lazy route one-shot 503 -> visible recovery alert -> Reload page preserves /wallet
     await runRecoveryCase(
       "/wallet",
-      "**/rewards-*.js",
+      "**/member-wallet-*.js",
       "Wallet could not be loaded",
       async (page) => {
         await expect(page.locator("main")).toBeVisible();

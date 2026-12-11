@@ -143,6 +143,8 @@ export function createCommunityComposerRuntime(
           primaryAudioLabel: next.files.audio.name,
           instrumentalAudioUpload: next.files.instrumental,
           vocalAudioUpload: next.files.vocals,
+          coverUpload: next.cover?.file ?? null,
+          coverLabel: next.cover?.file?.name,
         });
         setLyrics(next.body.lyrics);
       }
@@ -366,6 +368,14 @@ export function createCommunityComposerRuntime(
       setSong: (next: SongComposerState) => {
         owner.assert();
         if (!latest) setSong(next);
+        else if (!latest.jobId)
+          // A saved release is fixed, except for a cover not uploaded yet.
+          setSong((saved) => ({
+            ...saved,
+            coverUpload: next.coverUpload,
+            coverLabel: next.coverLabel,
+            coverSource: next.coverSource,
+          }));
       },
       setLyrics: (next: string) => {
         owner.assert();

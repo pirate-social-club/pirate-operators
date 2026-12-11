@@ -7,6 +7,7 @@ import type {
   SongFlowRuntime,
 } from "../reference/src/features/posts/post-composer/types.ts";
 import type { ComposerSteps } from "../reference/src/features/posts/post-composer/composer-steps.ts";
+import { createObjectUrl } from "../reference/src/features/posts/post-composer/media-hooks.ts";
 import { formatReleaseLanguage } from "../release-labels.ts";
 export interface CommunityReleaseUI {
   authorized(): boolean;
@@ -68,6 +69,7 @@ function ReviewRow(props: {
   );
 }
 export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
+  const cover = createObjectUrl(() => props.controller.song.state.coverUpload);
   // An uploaded draft is retained: Song's title, lyrics and files are fixed
   // from then on, so Review offers no Change that could not edit them.
   const change = () =>
@@ -79,7 +81,23 @@ export function SongReviewStep(props: Props & { steps: ComposerSteps }) {
       <div class="rounded-[var(--radius-lg)] px-1">
         <ReviewRow
           label={props.controller.copy.review.song}
-          value={props.controller.song.state.title ?? ""}
+          value={
+            <span class="flex min-w-0 items-center gap-3">
+              <Show when={cover()}>
+                {(url) => (
+                  <img
+                    alt=""
+                    class="size-12 shrink-0 rounded-[var(--radius-md)] border border-border-soft object-cover"
+                    data-cover-preview
+                    src={url()}
+                  />
+                )}
+              </Show>
+              <span class="min-w-0 truncate">
+                {props.controller.song.state.title ?? ""}
+              </span>
+            </span>
+          }
           onChange={change()}
         />
         <ReviewRow

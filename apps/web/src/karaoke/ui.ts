@@ -9,7 +9,7 @@ export {
   IconArrowCounterClockwise,
   IconCaretLeft,
   IconGift,
-  IconMicrophoneStage,
+  IconMicrophone,
   IconPause,
   IconX,
 } from "@/components/media/icons";

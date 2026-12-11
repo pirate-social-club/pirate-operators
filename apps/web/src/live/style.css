@@ -21,6 +21,7 @@
 @source "./karaoke.tsx";
 @source "./study.tsx";
 @source "./rewards.tsx";
+@source "./wallet-page.tsx";
 @source "./reward-operator.tsx";
 @source "../study/";
 @source "../ui/";

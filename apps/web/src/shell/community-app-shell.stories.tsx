@@ -42,7 +42,6 @@ const meta = {
     communityId: "harbor-collective",
     view: "home",
     walletPage: false,
-    rewards: true,
     practiceOpen: false,
     signedIn: false,
     ready: true,

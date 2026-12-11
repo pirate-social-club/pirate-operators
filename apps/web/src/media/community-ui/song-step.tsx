@@ -1,4 +1,4 @@
-// Song step: the audio first (its card shows the embedded artwork), then the
+// Song step: the audio first (its card shows the cover), then the cover, the
 // title and optional lyrics, one full-width field per row. Next uploads the
 // audio and opens Review; there is no release-settings step.
 // Primary audio, Instrumental and Vocals are required; the title is prefilled
@@ -22,20 +22,14 @@ import {
   COMMUNITY_LYRICS_LIMIT as PUBLIC_SONG_LYRICS_MAX_CHARACTERS,
   mp3Issue as publicSongAudioIssue,
 } from "../community-song-validation.ts";
-import {
-  extractEmbeddedAudioArtworkFile,
-  extractEmbeddedAudioTitle,
-} from "../reference/src/features/posts/post-composer/audio-artwork.ts";
+import { acceptsCover } from "../community-contracts.ts";
+import { readSongFile } from "../community-song-cover.ts";
+import { CoverField } from "./cover-field.tsx";
 import { PostComposerAttachmentCard } from "../reference/src/features/posts/post-composer/attachment-card.tsx";
 import { FieldLabel } from "../reference/src/features/posts/post-composer/fields.tsx";
 import { createObjectUrl } from "../reference/src/features/posts/post-composer/media-hooks.ts";
 import type { PostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import type { SongFlowRuntime } from "../reference/src/features/posts/post-composer/types.ts";
-
-function titleFromFilename(name: string): string {
-  const index = name.lastIndexOf(".");
-  return (index > 0 ? name.slice(0, index) : name).trim();
-}
 
 export function SongStep(props: {
   controller: PostComposerController;
@@ -49,6 +43,8 @@ export function SongStep(props: {
   const [readingFile, setReadingFile] = createSignal(false);
   const [fileError, setFileError] = createSignal<string | null>(null);
   const audioLocked = () => props.runtime?.retained === true;
+  const coverLocked = () =>
+    props.runtime?.locked === true || props.runtime?.prepared === true;
   let dragCounter = 0;
   let audioInput: HTMLInputElement | undefined;
 
@@ -77,22 +73,21 @@ export function SongStep(props: {
     setFileError(null);
     setReadingFile(true);
     try {
-      const [embeddedTitle, artwork] = await Promise.all([
-        extractEmbeddedAudioTitle(file),
-        extractEmbeddedAudioArtworkFile(file),
-      ]);
+      const tags = await readSongFile(file);
       if (selection !== fileSelection || audioLocked()) return;
       controller.song.update((current) => ({
         ...current,
         primaryAudioUpload: file,
         primaryAudioLabel: file.name,
-        title:
-          current.title?.trim() ||
-          embeddedTitle ||
-          titleFromFilename(file.name),
-        coverUpload: artwork,
-        coverLabel: artwork?.name,
-        coverSource: artwork ? "embedded" : undefined,
+        title: current.title?.trim() || tags.title,
+        // The author's own cover outlives a change of recording.
+        ...(current.coverSource === "upload" && current.coverUpload
+          ? {}
+          : {
+              coverUpload: tags.cover,
+              coverLabel: tags.cover?.name,
+              coverSource: tags.cover ? ("embedded" as const) : undefined,
+            }),
         lyricsEditorState: "hidden",
       }));
     } catch {
@@ -116,9 +111,9 @@ export function SongStep(props: {
       ...state,
       primaryAudioUpload: null,
       primaryAudioLabel: undefined,
-      coverUpload: null,
-      coverLabel: undefined,
-      coverSource: undefined,
+      ...(state.coverSource === "embedded"
+        ? { coverUpload: null, coverLabel: undefined, coverSource: undefined }
+        : {}),
     }));
   };
 
@@ -235,6 +230,22 @@ export function SongStep(props: {
           onReject={setFileError}
         />
       </section>
+
+      <Show when={acceptsCover(props.release?.policy() ?? "")}>
+        <CoverField
+          embedded={song().coverSource === "embedded"}
+          file={song().coverUpload ?? null}
+          locked={coverLocked()}
+          onChange={(file) =>
+            controller.song.update((current) => ({
+              ...current,
+              coverUpload: file,
+              coverLabel: file?.name,
+              coverSource: file ? "upload" : undefined,
+            }))
+          }
+        />
+      </Show>
 
       <section>
         <FieldLabel htmlFor="song-track-title" label="Song title" required />

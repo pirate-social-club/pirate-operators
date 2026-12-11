@@ -202,19 +202,17 @@ export function CommunityAccountSettings(
                     class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                   />
                 </button>
-                <Show when={props.walletAvailable}>
-                  <button
-                    type="button"
-                    class={settingsRowClass}
-                    onClick={() => props.navigate("/wallet")}
-                  >
-                    <span>Wallet</span>
-                    <IconCaretRight
-                      aria-hidden="true"
-                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
-                    />
-                  </button>
-                </Show>
+                <button
+                  type="button"
+                  class={settingsRowClass}
+                  onClick={() => props.navigate("/wallet")}
+                >
+                  <span>Wallet</span>
+                  <IconCaretRight
+                    aria-hidden="true"
+                    class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
+                  />
+                </button>
                 <Show when={props.services?.telegram}>
                   <div class="py-3">{props.services?.telegram?.()}</div>
                 </Show>

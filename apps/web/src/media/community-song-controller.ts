@@ -15,12 +15,23 @@ import {
   songCapability,
   type CommunityOwner,
 } from "./community-contracts.ts";
-import { jsonWrite, type CommunityHttp } from "./community-http.ts";
+import {
+  CommunityPortError,
+  jsonWrite,
+  type CommunityHttp,
+} from "./community-http.ts";
 import {
   createScopedBrowserStorage,
   type ScopedStorage,
   type BrowserStoragePlatform,
 } from "./community-browser-storage.ts";
+
+import {
+  savedCover,
+  storeCover,
+  validCover,
+  type SavedCover,
+} from "./community-song-cover.ts";
 
 export interface SongReleaseInput {
   title: string;
@@ -29,10 +40,12 @@ export interface SongReleaseInput {
   file: File;
   instrumental: File;
   vocals: File;
+  cover?: File | null;
   allowsDerivatives?: boolean | null;
 }
 export type SongCommand =
   | "reserve"
+  | "cover"
   | "audio"
   | "instrumental-reserve"
   | "instrumental-upload"
@@ -60,6 +73,7 @@ export interface CommunitySongDraft {
   bodyDigest: string;
   files: { audio: File; instrumental: File; vocals: File };
   hashes: { audio: string; instrumental: string; vocals: string };
+  cover?: SavedCover;
   submissionId?: string;
   postId?: string;
   jobId?: string;
@@ -86,7 +100,8 @@ export function createBrowserSongStorage(
           draft.files.audio,
           draft.files.instrumental,
           draft.files.vocals,
-        ].every((file) => file instanceof File)
+        ].every((file) => file instanceof File) ||
+        !validCover(draft.cover)
       )
         throw new Error("Saved release File/authority is unavailable.");
     },
@@ -196,6 +211,12 @@ export class CommunitySongController {
       for (const slot of ["audio", "instrumental", "vocals"] as const)
         if ((await fileHash(draft.files[slot])) !== draft.hashes[slot])
           throw new Error("Saved release recording changed.");
+    if (
+      !draft.jobId &&
+      draft.cover?.file &&
+      (await fileHash(draft.cover.file)) !== draft.cover.sha256
+    )
+      throw new Error("Saved release cover changed.");
     if (draft.hashes.audio !== draft.body.audioSha256)
       throw new Error("Saved master digest changed.");
   }
@@ -367,6 +388,7 @@ export class CommunitySongController {
       );
     }
     await this.recoverUploads();
+    await this.saveCover();
     draft = this.require();
     this.reportUploadProgress(draft);
     if (!draft.master) {
@@ -455,6 +477,33 @@ export class CommunitySongController {
     }
     this.reportUploadProgress(this.require());
   }
+  private async saveCover() {
+    const { cover, submissionId, jobId } = this.require();
+    if (!cover || cover.stored || jobId) return;
+    this.uploadAbort = new AbortController();
+    const { signal } = this.uploadAbort;
+    try {
+      await this.command(
+        "cover",
+        () => storeCover(this.http, submissionId!, cover, signal),
+        (reply) => {
+          if ((reply.artwork?.sha256 ?? null) !== cover.sha256)
+            throw new Error("Cover upload acknowledgement is uncertain.");
+          return { ...this.require(), cover: { ...cover, stored: true } };
+        },
+      );
+    } catch (error) {
+      // The author can change the cover; trying the same one again cannot work.
+      if (
+        error instanceof CommunityPortError &&
+        [400, 409, 413, 415].includes(error.status)
+      )
+        throw new Error("That cover art wasn’t accepted. Replace or remove it.");
+      throw error;
+    } finally {
+      this.uploadAbort = undefined;
+    }
+  }
   prepare(input?: SongReleaseInput) {
     return this.exclusive(async () => {
       if (this.record) this.reportUploadProgress(this.record);
@@ -463,6 +512,7 @@ export class CommunitySongController {
         if (!this.record) {
           if (!input) throw new Error("Choose the recording and stems first.");
           const captured = await this.capture(input);
+          const cover = await savedCover(undefined, input.cover);
           this.assertActive();
           await this.save({
             version: "pirate.community-song-draft/1",
@@ -471,6 +521,7 @@ export class CommunitySongController {
             authorId: this.owner.authorId,
             requestId: crypto.randomUUID(),
             ...captured,
+            ...(cover ? { cover } : {}),
             master: false,
             stems: { instrumental: false, vocals: false },
             pending: null,
@@ -485,6 +536,9 @@ export class CommunitySongController {
             throw new Error(
               "Finish the saved release before choosing another recording or policy.",
             );
+          const cover = await savedCover(this.record.cover, input.cover);
+          if (cover !== this.record.cover && !this.record.jobId)
+            await this.save({ ...this.record, cover });
         }
         if (this.require().jobId) return this.require();
         await this.prepareSaved();

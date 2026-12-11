@@ -3,7 +3,7 @@ import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
   IconArrowCounterClockwise,
-  IconMicrophoneStage,
+  IconMicrophone,
   Spinner,
   Type,
 } from "./ui.ts";
@@ -236,12 +236,14 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     <LearningActivityFrame
       as="main"
       ariaLabel={props.title}
-      background={props.artworkSrc ? (
+      background={ended() ? undefined : props.artworkSrc ? (
         <>
           <img alt="" aria-hidden="true" class="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-20 blur-2xl" src={props.artworkSrc} />
           <div aria-hidden="true" class="absolute inset-0 bg-gradient-to-b from-background/50 via-background/70 to-background" />
         </>
-      ) : undefined}
+      ) : (
+        <div aria-hidden="true" class="absolute inset-0 bg-gradient-to-b from-[color-mix(in_oklab,var(--primary)_8%,var(--card))] to-background" data-karaoke-backdrop />
+      )}
       contentLabel={ended() ? "Results" : undefined}
       footer={footerKind() || props.statusSlot ? (
         <ActivityFooter
@@ -252,7 +254,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
             : footerKind() === "interrupted"
               ? resuming()
               : !resultsFooter() && (busy() || Boolean(props.restarting))}
-          primaryIcon={footerKind() === "start" && !resultsFooter() && !props.startError ? <IconMicrophoneStage class="size-5" /> : undefined}
+          primaryIcon={footerKind() === "start" && !resultsFooter() && !props.startError ? <IconMicrophone class="size-5" /> : undefined}
           primaryLabel={footerKind() ? (footerKind() === "status"
             ? props.centeredStatusAction?.label
             : footerKind() === "interrupted"

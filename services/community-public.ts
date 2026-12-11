@@ -2,6 +2,7 @@ import type { PublicClient } from "viem";
 import { canonical, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
+import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import {
   fetchPublicIpfs,
   type IpfsTransport,
@@ -31,6 +32,8 @@ export interface PublicReadPorts {
   contentCache?: PublicIpfsCache;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
+  /** The posts this community keeps a cover for. */
+  artwork?: (communityId: string) => Promise<ReadonlySet<string>>;
 }
 export async function publicSongs(
   db: D1Database,
@@ -136,6 +139,10 @@ export async function publicSongViews(
 ) {
   const records = await publicSongs(db, config, ports),
     views: PublicSongView[] = [];
+  // A feed without pictures is still a feed.
+  const artwork = records.length
+    ? await ports.artwork?.(config.communityId).catch(() => undefined)
+    : undefined;
   for (const { post, transactionHash } of records) {
     const lyricsText = (
       await publicLyricManifest(post, ports.transport, ports.contentCache)
@@ -157,6 +164,9 @@ export async function publicSongViews(
           : {}),
       },
       audioUrl: `/api/public/posts/${post.postId}/audio`,
+      ...(artwork?.has(post.postId)
+        ? { artworkUrl: songArtworkUrl(post.postId) }
+        : {}),
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),

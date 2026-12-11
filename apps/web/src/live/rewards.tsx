@@ -70,7 +70,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
     return label && !/^0x[0-9a-fA-F]{6,}/.test(label) ? label : undefined;
   });
   return (
-    <main data-learner-wallet>
+    <main class="px-4 py-6 md:py-8" data-learner-wallet>
       <Show when={!wallet.view()}>
         <Type as="h1" variant="h1">
           {location.pathname === "/verify/very"

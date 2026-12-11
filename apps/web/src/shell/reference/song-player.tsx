@@ -84,6 +84,11 @@ function SongTileControls(props: {
   readonly onSeek: (ms: number) => void;
   readonly onRetry: () => void;
 }) {
+  const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();
+  const visibleArtworkSrc = () =>
+    props.artworkSrc && failedArtworkSrc() !== props.artworkSrc
+      ? props.artworkSrc
+      : undefined;
   const showScrubber = () =>
     props.active &&
     (props.playing ||
@@ -105,7 +110,7 @@ function SongTileControls(props: {
       <div class="flex min-w-0 items-center gap-3">
         <div class="grid size-14 shrink-0 place-items-center overflow-hidden rounded-lg bg-surface-skeleton">
           <Show
-            when={props.artworkSrc}
+            when={visibleArtworkSrc()}
             fallback={<IconMusicNote class="size-7 text-muted-foreground" />}
           >
             {(src) => (
@@ -114,6 +119,7 @@ function SongTileControls(props: {
                 aria-hidden="true"
                 class="size-full object-cover"
                 src={src()}
+                onError={() => setFailedArtworkSrc(src())}
               />
             )}
           </Show>
