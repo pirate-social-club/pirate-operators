@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { skipTelegramStep } from "./telegram-step.ts";
 
 test("post-reselection Wizard UI runs fresh Approval 3 then gen-2 installation-prepare and Approval 2 with zero new registration sends", async ({
   page,
@@ -142,6 +143,7 @@ test("post-reselection Wizard UI runs fresh Approval 3 then gen-2 installation-p
 
     // Owner signs gen-2 Approval 2 -> install completes -> Your community is live.
     await initiateWindow("Approve");
+    await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({
       timeout: 15_000,
     });

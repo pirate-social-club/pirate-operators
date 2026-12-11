@@ -13,8 +13,14 @@ import {
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import {
   clearPendingTelegramRequest,
+  confirmedTelegramRequest,
+  leftTelegramRequest,
   pendingTelegramRequest,
+  retainConfirmedTelegramRequest,
+  retainLeftTelegramRequest,
   retainPendingTelegramRequest,
+  retainSkippedTelegramStep,
+  skippedTelegramStep,
 } from "./web2-telegram.tsx";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
 import {
@@ -47,8 +53,16 @@ import {
   ConnectTelegramPage,
   TelegramBotPage,
   TelegramRow,
-  type TelegramError,
 } from "./setup/telegram-pages.tsx";
+import {
+  confirmsTelegramSave,
+  offersTelegramStep,
+  opensTelegramFirst,
+  telegramSaveError,
+  telegramShownError,
+  type TelegramError,
+  type TelegramRefusal,
+} from "./setup/telegram-step.ts";
 import "./setup/setup.css";
 
 /** Installed Community setup. The pages are the kit-built components shown in
@@ -111,10 +125,13 @@ export function Web2Wizard() {
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
-  const [telegramError, setTelegramError] = createSignal<TelegramError>();
+  const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
   const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
+  const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
+  const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
+  const [telegramSkipped, setTelegramSkipped] = createSignal(skippedTelegramStep());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
@@ -517,11 +534,15 @@ export function Web2Wizard() {
           : undefined);
 
   // Community Telegram bot (once live) -----------------------------------
+  const telegramBusy = () => busy() || Boolean(view()?.busy);
+  const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
+  /** The optional step before the finish page. */
+  const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
   async function telegramAct(
     action: "telegram-connect" | "telegram-check" | "telegram-disconnect",
     input: Record<string, unknown>,
   ): Promise<Web2TelegramOutcome | null> {
-    if (busy() || view()?.busy) return null;
+    if (telegramBusy()) return null;
     setBusy(true);
     try {
       const snap = await send(action, input);
@@ -532,6 +553,14 @@ export function Web2Wizard() {
       if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
         return null;
+      }
+      const refused = telegramSaveError(e);
+      const connecting = action === "telegram-connect";
+      // A refused check leaves the earlier save to check again.
+      setTelegramError(refused && { ...refused, settled: refused.settled && connecting });
+      if (refused?.settled && connecting) {
+        clearPendingTelegramRequest();
+        setPendingTelegram(null);
       }
       try {
         setSnapshot(await api.state());
@@ -550,9 +579,27 @@ export function Web2Wizard() {
     if (tg?.state === "disconnecting") return "bot";
     if (tg?.state === "connected" && tg.cleanupPending && (telegramCleanupAutoTried() || tg.cleanupCustodyMissing))
       return "bot";
-    if (tg && (tg.state === "pending" || tg.pendingReplacement || pendingTelegram())) return "connect";
-    return "live";
+    const requested = Boolean(pendingTelegram()) && pendingTelegram() !== leftTelegram();
+    return opensTelegramFirst({ telegram: tg, skipped: skippedTelegram(), requested }) ? "connect" : "live";
   };
+  /** Leaving a save does not answer it: its request is kept for the next
+   * visit to the page. */
+  function leaveTelegram() {
+    const requestId = pendingTelegram();
+    if (requestId) {
+      retainLeftTelegramRequest(requestId);
+      setLeftTelegram(requestId);
+    }
+    setTelegramToken("");
+    setTelegramError(undefined);
+    setTelegramScreen("live");
+  }
+  function skipTelegram() {
+    const communityId = view()!.selection!.communityId;
+    retainSkippedTelegramStep(communityId);
+    setTelegramSkipped(communityId);
+    leaveTelegram();
+  }
   async function retryTelegramCleanup() {
     setTelegramError(undefined);
     await telegramAct("telegram-check", {});
@@ -579,19 +626,29 @@ export function Web2Wizard() {
       void telegramAct("telegram-check", {});
     },
   );
-  const telegramPageError = (): TelegramError | undefined => {
-    const tg = telegram();
-    const unconfirmed = Boolean(pendingTelegram() || tg?.state === "pending" || tg?.pendingReplacement);
-    if (!busy() && unconfirmed && !telegramToken().trim()) return "unconfirmed";
-    return telegramError();
-  };
+  const telegramSave = () => ({
+    busy: telegramBusy(),
+    entered: Boolean(telegramToken().trim()),
+    requested: Boolean(pendingTelegram()),
+    confirmed: confirmedTelegram() === pendingTelegram(),
+    staged: Boolean(telegram()?.state === "pending" || telegram()?.pendingReplacement),
+    error: telegramError(),
+  });
+  /** The runner answered this save: it keeps the token, not yet connected. */
+  function confirmTelegram(requestId: string) {
+    retainConfirmedTelegramRequest(requestId);
+    setConfirmedTelegram(requestId);
+  }
   async function saveTelegram() {
-    setTelegramError(undefined);
+    if (telegramBusy()) return;
     const entered = telegramToken().trim();
     const tg = telegram();
     const pendingId = pendingTelegram();
-    const unconfirmed = Boolean(pendingId || tg?.state === "pending" || tg?.pendingReplacement);
-    if (unconfirmed && !entered) {
+    const confirming = confirmsTelegramSave(telegramSave());
+    setTelegramError(undefined);
+    // Only an answer leaves this page, whatever a fresh state says.
+    setTelegramScreen("connect");
+    if (confirming) {
       const outcome = await telegramAct("telegram-check", pendingId ? { requestId: pendingId } : {});
       if (!outcome) return;
       if (outcome.state === "connected") {
@@ -614,6 +671,8 @@ export function Web2Wizard() {
         setTelegramError("rejected");
       } else if (outcome.state === "unavailable") {
         setTelegramError("unreachable");
+      } else if (outcome.state === "unconfirmed" && pendingId) {
+        confirmTelegram(pendingId);
       }
       return;
     }
@@ -641,7 +700,10 @@ export function Web2Wizard() {
       }
       return;
     }
-    if (outcome.state === "unconfirmed") return;
+    if (outcome.state === "unconfirmed") {
+      confirmTelegram(requestId);
+      return;
+    }
     clearPendingTelegramRequest();
     setPendingTelegram(null);
     setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
@@ -1403,26 +1465,25 @@ export function Web2Wizard() {
               >
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
-                    busy={busy()}
-                    error={telegramPageError()}
-                    onBack={() => {
-                      setTelegramToken("");
-                      setTelegramError(undefined);
-                      if (telegramReplacing() && telegram()?.state === "connected") {
-                        setTelegramReplacing(false);
-                        setTelegramScreen("bot");
-                      } else {
-                        clearPendingTelegramRequest();
-                        setPendingTelegram(null);
-                        setTelegramReplacing(false);
-                        setTelegramScreen("live");
-                      }
-                    }}
+                    busy={telegramBusy()}
+                    confirming={confirmsTelegramSave(telegramSave())}
+                    error={telegramShownError(telegramSave())}
+                    onBack={
+                      telegramStep()
+                        ? undefined
+                        : () => {
+                            const replacing = telegramReplacing() && telegram()?.state === "connected";
+                            leaveTelegram();
+                            setTelegramReplacing(false);
+                            if (replacing) setTelegramScreen("bot");
+                          }
+                    }
                     onContinue={() => void saveTelegram()}
                     onInput={(value) => {
                       setTelegramToken(value);
                       setTelegramError(undefined);
                     }}
+                    onSkip={telegramStep() ? skipTelegram : undefined}
                     value={telegramToken()}
                   />
                 </Match>

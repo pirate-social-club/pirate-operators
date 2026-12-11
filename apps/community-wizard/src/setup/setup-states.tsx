@@ -11,7 +11,7 @@ import { IconCheck, IconCheckCircle, IconWarningCircle } from "@/components/medi
 import { cn } from "@/lib/cn";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import type { WaitKind, WaitProgress } from "./setup-progress.ts";
-import { SetupShell } from "./setup-shell.tsx";
+import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";
 
 const WAITS: Record<WaitKind, { title: string; line: string }> = {
   preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
@@ -144,14 +144,7 @@ export function StatusPage(props: StatusPageProps) {
                 )}
               </Show>
               <Show when={stopped()?.code}>
-                {(code) => (
-                  <p class="text-center text-xs text-muted-foreground">
-                    Error code:{" "}
-                    <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground" data-error-code={code()}>
-                      {code()}
-                    </code>
-                  </p>
-                )}
+                {(code) => <SetupErrorCode class="text-center" code={code()} />}
               </Show>
               <Show when={status().action}>
                 {(action) => (
