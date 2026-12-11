@@ -12,6 +12,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   chmod,
   mkdir,
@@ -1470,12 +1471,21 @@ export async function createBranchBInstallation(t: TestContext) {
     releaseSourceDigest: gen5Bootstrap.body.sourceDigest as Hex,
     targetDigest: gen5TargetDigest,
   });
+  // A chain read needs a safe block that is recent, and not ahead of this
+  // host's clock. Each mined block moves the chain's clock on by a second, so
+  // mine only once the safe block is old, then let this clock catch up.
+  const freshSafeBlock = async () => {
+    const age = async () =>
+      Math.floor(Date.now() / 1000) -
+      Number((await hosted.client.getBlock({ blockTag: "safe" })).timestamp);
+    if ((await age()) > 60) await hosted.mine();
+    while ((await age()) < 0) await delay(100);
+  };
   const operationFile = join(root, "upgrade-operation.json");
   const writeOperation = async (
     overrides: Partial<Web2UpgradeOperationConfiguration> = {},
   ) => {
-    // Every chain read must see a fresh safe block.
-    await hosted.mine();
+    await freshSafeBlock();
     const operation: Web2UpgradeOperationConfiguration = {
       schema: "pirate.linux-web2-upgrade-operation/1",
       installationId,
@@ -1511,7 +1521,7 @@ export async function createBranchBInstallation(t: TestContext) {
     bootstrap: SignedRecord<Web2BootstrapRelease>,
     policy: SignedRecord<Web2RuntimeBindingPolicy>,
   ) => {
-    await hosted.mine();
+    await freshSafeBlock();
     const service = await openControlService(bootstrap, policy);
     try {
       const paired = await startPairedOperator({
