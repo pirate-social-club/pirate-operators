@@ -78,7 +78,7 @@ export interface CommunityPagesProps {
 }
 
 const back = () =>
-  history.length > 1 ? history.back() : location.assign("/#/community");
+  history.length > 1 ? history.back() : location.assign("/#/");
 
 /** Pure page assembly. Reference layout/markup lives in the copied components. */
 export function CommunityPages(props: CommunityPagesProps) {

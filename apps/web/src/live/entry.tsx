@@ -683,13 +683,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     location.assign(target);
   }
-  function backToCommunity() {
+  function backFromSong() {
     clearPendingLearning();
     if (readNavState()?.canBackInApp === true && history.length > 1) {
       history.back();
       return;
     }
-    navigateInApp("/#/community");
+    navigateInApp("/#/");
   }
   async function refreshSession() {
     const request = ++sessionRead;
@@ -2046,7 +2046,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   : {}),
               }}
               context={featureContext}
-              onBack={backToCommunity}
+              onBack={backFromSong}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
               onSignIn={() => void startFreshSignIn()}
