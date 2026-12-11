@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { keccak256, type Hex } from "viem";
 import { hashJson } from "../packages/community/common.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
+import { studyQualificationPolicy } from "../packages/records/study-qualification.ts";
+import {
+  STUDY_SCORING_POLICY_V5_HASH,
+  type StudyGraderActivation,
+} from "../packages/study/grader-revision.ts";
+import { studyQualificationPolicyV5 } from "../packages/study/qualification-v5.ts";
 import { RewardOffers } from "../packages/rewards/offers.ts";
 import type {
   QualificationEntry,
@@ -386,6 +394,131 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
       },
     });
     assert.deepEqual(rehearsal.resultSources, both.resultSources);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("Study is rewarded only under the scoring its policy names, and v5 only once it has begun", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const song = {
+      chainId: 6343n,
+      posts: `0x${"77".repeat(20)}`,
+      communityId: rewardHash(7),
+      postId: rewardHash(8),
+    };
+    const offer: RewardOfferInput = {
+      offerId: "offer_study_v5",
+      drawingId: "1",
+      songKey: songKeyOf({ ...song, chainId: 6343 } as never),
+      opensAt: 50000,
+      cutoffAt: 90000,
+      purchaseHash: rewardHash(1),
+      ticketIds: ["1"],
+    };
+    // Grader v5 begins at second 60, the start of the seventh ten seconds.
+    const begun: StudyGraderActivation = {
+      schema: "pirate.study-grader-activation/1",
+      revision: "script_aware_token_phonetic_v5",
+      epochStartS: 0,
+      periodSeconds: 10,
+      effectivePeriod: 6,
+      effectiveAtMs: 60000,
+    };
+    const rewarded = async (
+      studyPolicy: string,
+      scoringPolicy: string,
+      studyActivation?: StudyGraderActivation,
+      change: Record<string, unknown> = {},
+      period = 7n,
+    ) => {
+      const source = { ...original, studyPolicy } as RewardResultSource,
+        resultSourceHash = hashJson(source);
+      const block = (n: bigint) => ({
+        number: n,
+        timestamp: n,
+        hash: rewardHash(Number(n)) as Hex,
+      });
+      const live = liveRewardSources({
+        db: f.db,
+        profile: { ...liveProfile, resultSourceHash },
+        sources: rewardResultSources(source, undefined),
+        config: {
+          communityId: song.communityId,
+          learningRecords: source.contract,
+        } as never,
+        reads: {
+          client: {
+            getBlock: async (q: { blockTag?: string; blockNumber?: bigint }) =>
+              block(q.blockTag === "safe" ? 100n : q.blockNumber!),
+          } as never,
+          profile: {} as never,
+        },
+        ...(studyActivation ? { studyActivation } : {}),
+        readResults: (async () => [
+          {
+            verified: true,
+            commitment: rewardHash(301),
+            period,
+            problems: [],
+            assessment: {
+              activity: 2,
+              outcomes: [1, 2, 3, 4].map((sourceOrdinal) => ({
+                sourceOrdinal,
+                status: "correct",
+              })),
+            },
+            result: {
+              learner: `0x${"55".repeat(20)}`,
+              grader,
+              activity: 2,
+              status: 1,
+              startedAt: 61n,
+              completedAt: 75n,
+              song,
+              qualificationPolicy: studyPolicy,
+              scoringPolicy,
+              ...change,
+            },
+          },
+        ]) as never,
+      });
+      return (await live.qualifiers(offer)).map((entry) => entry.accountId);
+    };
+    const paid = ["learner_01"],
+      v4Policy = digest(studyQualificationPolicy([grader])),
+      v5Policy = digest(studyQualificationPolicyV5([grader])),
+      v4Scoring = STUDY_SCORING_POLICY_HASH,
+      v5Scoring = STUDY_SCORING_POLICY_V5_HASH;
+    // Each grader's own pair, v4 whether or not v5 has begun.
+    assert.deepEqual(await rewarded(v4Policy, v4Scoring), paid);
+    assert.deepEqual(await rewarded(v4Policy, v4Scoring, begun), paid);
+    assert.deepEqual(await rewarded(v5Policy, v5Scoring, begun), paid);
+    // Never one grader's scoring under the other's policy, or under one that
+    // does not name v5.
+    assert.deepEqual(await rewarded(v4Policy, v5Scoring, begun), []);
+    assert.deepEqual(await rewarded(v5Policy, v4Scoring, begun), []);
+    assert.deepEqual(
+      await rewarded(original.studyPolicy, v5Scoring, begun),
+      [],
+    );
+    // V5 is prospective: announced, begun before the lesson, and in a period
+    // that is really when the lesson finished.
+    assert.deepEqual(await rewarded(v5Policy, v5Scoring), []);
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, {
+        ...begun,
+        effectivePeriod: 7,
+        effectiveAtMs: 70000,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, begun, { startedAt: 59n }),
+      [],
+    );
+    assert.deepEqual(await rewarded(v5Policy, v5Scoring, begun, {}, 6n), []);
   } finally {
     await f.dispose();
   }

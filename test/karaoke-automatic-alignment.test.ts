@@ -4,28 +4,41 @@
 //
 // Failures first: a published song waits for somebody to sign for it; a key
 // that is not saved yet, a full speech budget or a refusal spends the song's
-// one alignment; a lost answer buys a second; a second tick buys a second; a
-// smart-account host is turned away; or its signing key overrules it.
+// one alignment; a lost answer or an ElevenLabs error buys a second, or is not
+// charged; a second tick buys a second; corrected words are never timed, or
+// cost the first ones theirs; a smart-account host is turned away; or its
+// signing key overrules it.
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createWalletClient,
+  http,
   serializeErc6492Signature,
   size,
   type Hex,
   type PrivateKeyAccount,
 } from "viem";
+import { foundry } from "viem/chains";
 import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
 import {
   DEFAULT_ALIGNMENT,
   simulatedAlignment,
 } from "../harness/karaoke-elevenlabs-simulator.ts";
 import { accounts, keys } from "../harness/runtime.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import {
   canonical,
   CommunityError,
   hashJson,
   hashText,
 } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import {
+  createLyrics,
+  validateLyrics,
+} from "../packages/community/lyric-manifest.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { validatePost } from "../packages/community/post-manifest.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import {
   alignmentRequestTypedData,
@@ -37,7 +50,11 @@ import {
 } from "../services/karaoke-song.ts";
 import { walletAuthorityFixture } from "./fixtures/wallet-account-authority.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
-import { web2Controller, web2Other } from "./fixtures/web2-first-song-chain.ts";
+import {
+  web2Controller,
+  web2Other,
+  web2Publisher,
+} from "./fixtures/web2-first-song-chain.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
 const LYRICS = [
@@ -159,6 +176,82 @@ async function karaokeCommunity(
         body: (await response.json()) as Record<string, any>,
       };
     },
+    /** The publisher's next revision of a song, with other words. */
+    async correct(postId: Hex, words: string) {
+      const { chain } = f,
+        saved = await db
+          .prepare(
+            "SELECT manifest_json FROM public_post_revisions WHERE post_id=? ORDER BY revision DESC LIMIT 1",
+          )
+          .bind(postId)
+          .first<string>("manifest_json"),
+        post = validatePost(JSON.parse(saved!)),
+        pinned = async (value: unknown) => {
+          const bytes = new TextEncoder().encode(canonical(value)),
+            pin = await preparePin(bytes, "application/json");
+          chain.contents.set(pin.uri.slice(7), bytes);
+          return pin;
+        },
+        media = post.media.find(({ role }) => role === "lyrics")!,
+        old = validateLyrics(
+          JSON.parse(
+            new TextDecoder().decode(chain.contents.get(media.uri.slice(7))),
+          ),
+        ),
+        lyrics = await pinned({
+          ...createLyrics(
+            {
+              chainId: old.chainId,
+              postsContract: old.postsContract,
+              communityId: old.communityId,
+              postId: old.postId,
+            },
+            words,
+            old.language,
+          ),
+          revision: old.revision + 1,
+        }),
+        manifest = await pinned({
+          ...post,
+          revision: post.revision + 1,
+          media: post.media.map((entry) =>
+            entry.role === "lyrics"
+              ? {
+                  ...entry,
+                  uri: lyrics.uri,
+                  sha256: lyrics.sha256,
+                  byteLength: lyrics.byteLength,
+                }
+              : entry,
+          ),
+        });
+      const publisher = createWalletClient({
+        account: web2Publisher,
+        chain: { ...foundry, id: 6343 },
+        transport: http(deployment.rpcUrl),
+      });
+      const transaction = await publisher.writeContract({
+        address: deployment.posts.address as Hex,
+        abi: postsAbi,
+        functionName: "publishRevision",
+        gasPrice: 1_000_000_000n,
+        args: [
+          post.communityId,
+          postId,
+          BigInt(post.revision),
+          BigInt(post.configurationRevision),
+          post.authorId,
+          0,
+          manifest.sha256,
+          manifest.uri,
+        ],
+      });
+      const receipt = await chain.client.waitForTransactionReceipt({
+        hash: transaction,
+      });
+      assert.equal(receipt.status, "success");
+      await chain.rpc("evm_mine", []);
+    },
     async close() {
       budget.close();
       await f.close();
@@ -210,7 +303,7 @@ test(
 );
 
 test(
-  "a song published before its host could be timed is timed when it can be, and only a lost answer ends that",
+  "a song whose host is not ready waits, and one that may have been paid for is never sent again",
   { timeout: 300_000 },
   async (t) => {
     const f = await karaokeCommunity();
@@ -224,8 +317,7 @@ test(
     assert.deepEqual(f.host.sent, []);
     assert.equal((await f.karaoke(postId)).status, 404);
 
-    // Nothing that failed before ElevenLabs aligned anything is held against
-    // it: not a key it refuses, its own outage, or being out of reach.
+    // Nothing ElevenLabs plainly refused, or never got, is held against it.
     f.host.key = "fixture-elevenlabs-key";
     let sent = 0;
     for (const [label, refuse] of [
@@ -235,10 +327,12 @@ test(
           Response.json({ detail: { status: "invalid" } }, { status: 401 }),
       ],
       [
-        "out of service",
-        async () =>
-          Response.json({ detail: { status: "down" } }, { status: 503 }),
+        "key refused without a word",
+        async () => new Response(null, { status: 401 }),
       ],
+      ["no credit", async () => new Response(null, { status: 402 })],
+      ["not allowed", async () => new Response("no", { status: 403 })],
+      ["too many requests", async () => new Response(null, { status: 429 })],
       [
         "out of reach",
         async () => {
@@ -263,7 +357,7 @@ test(
     }
     assert.deepEqual(
       f.budget.resolutions.map((row) => row.state),
-      ["refused", "refused", "refused"],
+      Array(sent).fill("refused"),
       "a refusal is not charged to the day's speech budget",
     );
 
@@ -283,25 +377,102 @@ test(
       (await f.alignments()).map((row) => row.state),
       ["planned"],
     );
-    await f.wait();
-    f.budget.advance(86_400);
 
-    // Then one answer is lost on its way back. ElevenLabs may have been paid,
-    // so the song is never sent again.
-    f.host.answer = async () => {
-      throw new Error("socket hang up");
-    };
+    // Anything else may have come after ElevenLabs did the work and charged
+    // for it, so the song is never sent again and the budget stays spent.
+    for (const [label, answer, state] of [
+      [
+        "lost on its way back",
+        async () => {
+          throw new Error("socket hang up");
+        },
+        "uncertain",
+      ],
+      [
+        "an ElevenLabs outage",
+        async () =>
+          Response.json({ detail: { status: "down" } }, { status: 503 }),
+        "uncertain",
+      ],
+      [
+        "an ElevenLabs error without a word",
+        async () => new Response(null, { status: 500 }),
+        "uncertain",
+      ],
+      [
+        "an ElevenLabs error in the proxy's own words",
+        async () =>
+          Response.json(
+            { error: "speech_credential_unavailable" },
+            { status: 503, headers: { [SPEECH_UNSENT_HEADER]: "true" } },
+          ),
+        "uncertain",
+      ],
+      [
+        "an answer nobody can use",
+        async () => Response.json({}),
+        "unavailable",
+      ],
+    ] as const) {
+      // Each is a song's first real answer, on a day with budget for it.
+      await f.application.db.exec("DELETE FROM song_alignments");
+      f.budget.advance(86_400);
+      f.host.answer = answer;
+      await f.tick();
+      assert.equal(f.host.sent.length, ++sent, label);
+      assert.equal(f.budget.resolutions.at(-1)?.state, "unknown", label);
+      f.budget.advance(86_400);
+      f.host.answer = async (text) =>
+        Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT));
+      await f.wait();
+      await f.tick();
+      assert.equal(f.host.sent.length, sent, label);
+      assert.deepEqual(
+        (await f.alignments()).map((row) => row.state),
+        [state],
+        label,
+      );
+    }
+  },
+);
+
+test(
+  "words corrected after publication are timed too, and the first words keep their timing",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    await f.publish(await f.login());
+    const postId = await f.posted(),
+      [first] = await f.alignments();
+    assert.equal(first!.state, "complete");
+    assert.equal(first!.lyrics_revision, 1);
+
+    const corrected = [...LYRICS.slice(0, 3), "The stars were bright"];
+    await f.correct(postId, corrected.join("\n"));
+    f.budget.advance(86_400);
+    // Nobody has opened the community since, and two ticks overlap.
+    await Promise.all([f.tick(), f.tick()]);
     await f.tick();
-    assert.equal(f.host.sent.length, ++sent);
-    assert.deepEqual(
-      (await f.alignments()).map((row) => row.state),
-      ["uncertain"],
+    assert.deepEqual(f.host.sent, [LYRICS.join("\n"), corrected.join("\n")]);
+    const [kept, second, ...others] = (await f.alignments()).sort(
+      (a, b) => Number(a.lyrics_revision) - Number(b.lyrics_revision),
     );
-    await f.wait();
-    f.host.answer = async (text) =>
-      Response.json(simulatedAlignment(text, DEFAULT_ALIGNMENT));
-    await f.tick();
-    assert.equal(f.host.sent.length, sent);
+    assert.deepEqual(others, []);
+    assert.deepEqual(kept, first);
+    assert.equal(second!.post_id, postId);
+    assert.equal(second!.state, "complete");
+    assert.equal(second!.lyrics_revision, 2);
+
+    const song = await f.karaoke(postId);
+    assert.equal(song.status, 200, JSON.stringify(song.body));
+    assert.deepEqual(
+      (song.body.manifest ?? song.body).lines.map(
+        (line: { text: string }) => line.text,
+      ),
+      corrected,
+    );
   },
 );
 

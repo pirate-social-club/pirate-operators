@@ -59,6 +59,14 @@ test("v5 hears a dropped-g word that a provider split into its stem and a small 
     ["Those jazzing blues", "Those jazz and blues"],
     ["Runnin’ down the road", "Run and down the road"],
     ["Walkin' and talkin'", "Walk in and talk in"],
+    ["Hopin' for a letter", "Hope and for a letter"],
+    ["Hoppin' down the road", "Hop and down the road"],
+    ["Leavin' and changin'", "Leave and and change in"],
+    ["Puttin' on the style", "Put in on the style"],
+    ["Beginnin' to see", "Begin and to see"],
+    ["Openin' the door", "Open and the door"],
+    ["Arguin' all night", "Argue and all night"],
+    ["Goin' home and bein' free", "Go in home and be in free"],
     [
       "There's nothin' to them but that blue refrain",
       "There's nothing to them but that blue refrain",
@@ -76,6 +84,38 @@ test("v5 hears a dropped-g word that a provider split into its stem and a small 
       false,
     );
 
+  // A different word that shares the participle's stem is still the wrong word.
+  for (const [sung, said] of [
+    ["hopin'", "hop"],
+    ["hoppin'", "hope"],
+    ["starin'", "star"],
+    ["starrin'", "stare"],
+    ["ridin'", "rid"],
+    ["winnin'", "wine"],
+    ["pinin'", "pin"],
+    ["bitin'", "bit"],
+    ["doin'", "doe"],
+    ["dyin'", "dye"],
+    ["singin'", "singe"],
+    ["breathin'", "breath"],
+    ["pastin'", "past"],
+    ["rangin'", "rang"],
+    ["evenin'", "even"],
+    ["buttin'", "but"],
+  ] as const)
+    for (const ending of ["and", "in"]) {
+      const written = sung.replace("'", "g");
+      for (const word of [sung, written])
+        assert.equal(
+          v5(
+            `I was ${word} all day long`,
+            `I was ${said} ${ending} all day long`,
+          ).correct,
+          false,
+          `${word} / ${said} ${ending}`,
+        );
+    }
+
   // Neither the rest of the line nor the word itself is graded more loosely.
   for (const [reference, heard] of [
     [blues, "Those jazz and blues are not driving me insane"],
@@ -88,6 +128,8 @@ test("v5 hears a dropped-g word that a provider split into its stem and a small 
     ["There's nothin' to them", "There's not in to them"],
     ["There's nothin' to them", "There's noth and to them"],
     ["Notin' the time", "Not in the time"],
+    ["Teasin' me", "Teas and me"],
+    ["Bein' free", "Bee and free"],
     ["Rock and roll", "Rockin' roll"],
     ["Bring the thunder", "Br and the thunder"],
   ] as const)

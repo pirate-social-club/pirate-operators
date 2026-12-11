@@ -6,7 +6,7 @@
 import type { Hex } from "viem";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import type { PublicReadPorts } from "./community-public.ts";
+import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import {
   alignPublishedSong,
   publishedLyrics,
@@ -63,10 +63,15 @@ export function alignmentSpeech(
             ).claim();
           }
         : undefined,
-    /** An alignment still planned was never made, so it costs nothing. */
+    /** An alignment still planned was never made, so it costs nothing. One
+     * that did not finish may have been, so it is charged and left unknown. */
     async settle(state: string) {
       await reservation?.resolve(
-        state === "planned" ? "refused" : "succeeded",
+        state === "complete"
+          ? "succeeded"
+          : state === "planned"
+            ? "refused"
+            : "unknown",
         { schema: "pirate.song-alignment/1", state },
       );
     },
@@ -84,11 +89,14 @@ export function alignmentSpeech(
 interface Candidate {
   post_id: Hex;
   state: string | null;
-  started_at: number | null;
 }
-/** Published songs with a sealed vocal and no settled alignment. A running one
- * belongs to whoever claimed it; uncertain and unavailable ones have had their
- * call and are never sent again. */
+/** Published songs with a sealed vocal whose current words have no settled
+ * alignment. A running one belongs to whoever claimed it; uncertain and
+ * unavailable ones have had their call and are never sent again.
+ *
+ * Each revision of a song's words has its own alignment. A published post pins
+ * its current words by hash, and their revision number is part of what is
+ * hashed, so an alignment is this revision's when it was made for that hash. */
 async function unalignedSongs(
   db: D1Database,
   communityId: string,
@@ -97,10 +105,17 @@ async function unalignedSongs(
   return (
     await db
       .prepare(
-        `SELECT s.post_id,a.state,a.started_at FROM media_submissions s
+        `SELECT s.post_id,a.state FROM media_submissions s
       JOIN publication_jobs j ON j.submission_id=s.submission_id
       JOIN media_stems m ON m.submission_id=s.submission_id
+      JOIN public_post_revisions p ON p.community_id=?1 AND p.post_id=s.post_id
+      AND p.revision=(SELECT MAX(r.revision) FROM public_post_revisions r
+        WHERE r.community_id=?1 AND r.post_id=s.post_id)
+      JOIN json_each(p.manifest_json,'$.media') l
+      ON json_extract(l.value,'$.role')='lyrics'
       LEFT JOIN song_alignments a ON a.community_id=?1 AND a.post_id=s.post_id
+      AND json_extract(a.request_json,'$.intent.lyricsSha256')
+        =json_extract(l.value,'$.sha256')
       WHERE s.upload_state='sealed' AND j.phase='published'
       AND json_extract(j.authority_json,'$.communityId')=?1
       AND m.slot='vocals' AND m.state='sealed'
@@ -157,6 +172,7 @@ export async function alignUntimedSongs(input: {
     outcomes: Array<{ postId: Hex; state: string }> = [];
   try {
     if (!service) return outcomes;
+    await syncPublicSongs(db, config, reads);
     const songs = await unalignedSongs(db, config.communityId, now());
     if (!songs.length) return outcomes;
     const ready =

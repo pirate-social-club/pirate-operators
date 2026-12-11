@@ -206,6 +206,10 @@ import {
   v4LearningRecords,
 } from "./learning-sign-in.ts";
 import { StudyError } from "../packages/study/contracts.ts";
+import {
+  validateStudyGraderActivation,
+  type StudyGraderActivation,
+} from "../packages/study/grader-revision.ts";
 import { recoverStudyLessons } from "./study-recovery.ts";
 import { deleteExpiredStudyHistory } from "./study-retention.ts";
 import {
@@ -1405,6 +1409,15 @@ async function communityFetchBusiness(
               config,
               reads: publicReads,
               categorical,
+              ...(env.STUDY_GRADER_ACTIVATION
+                ? {
+                    studyActivation: validateStudyGraderActivation(
+                      JSON.parse(
+                        env.STUDY_GRADER_ACTIVATION,
+                      ) as StudyGraderActivation,
+                    ),
+                  }
+                : {}),
             })
           : undefined);
       const simulatedVeryEndpoints =

@@ -22,27 +22,39 @@ export const studyQualificationPolicyV5 = (graders: readonly string[]) => ({
 export type StudyQualificationPolicyV5 = ReturnType<
   typeof studyQualificationPolicyV5
 >;
+/** Grader v5 counts from the period it was announced for, never backwards: a
+ * lesson begun before it, or a period that is not its finish's, is refused. */
+export function gradedUnderV5(
+  { result, period }: Pick<PublicResultV3, "result" | "period">,
+  activation: StudyGraderActivation,
+): boolean {
+  validateStudyGraderActivation(activation);
+  return (
+    result.scoringPolicy === STUDY_SCORING_POLICY_V5_HASH &&
+    period >= BigInt(activation.effectivePeriod) &&
+    result.startedAt * 1000n >= BigInt(activation.effectiveAtMs) &&
+    result.completedAt >= result.startedAt &&
+    period ===
+      (result.completedAt - BigInt(activation.epochStartS)) /
+        BigInt(activation.periodSeconds)
+  );
+}
 export function qualifiesStudyResultV5(
   evidence: PublicResultV3,
   policies: ReadonlyMap<Hex, StudyQualificationPolicyV5>,
   evaluationPeriod: bigint,
   activation: StudyGraderActivation,
 ): boolean {
-  validateStudyGraderActivation(activation);
-  const { result, assessment } = evidence,
+  const graded = gradedUnderV5(evidence, activation),
+    { result, assessment } = evidence,
     policy = policies.get(result.qualificationPolicy);
   if (
     !evidence.verified ||
     assessment?.activity !== 2 ||
     result.activity !== 2 ||
     result.status !== 1 ||
-    evidence.period < BigInt(activation.effectivePeriod) ||
+    !graded ||
     evidence.period > evaluationPeriod ||
-    result.startedAt * 1000n < BigInt(activation.effectiveAtMs) ||
-    result.completedAt < result.startedAt ||
-    evidence.period !==
-      (result.completedAt - BigInt(activation.epochStartS)) /
-        BigInt(activation.periodSeconds) ||
     !policy ||
     policy.schema !== "pirate.study-qualification/2" ||
     policy.activity !== 2 ||

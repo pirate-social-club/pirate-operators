@@ -244,11 +244,35 @@ const joinedTokenSpan = (
 };
 
 // V5 only. A sung dropped-g participle ("jazzin' blues") is often transcribed
-// as its stem and a separate "and" or "in" ("jazz and blues"). Only that exact
-// pair stands for the participle: the first word must be the expected word's
-// own stem, spelled as a word ("run and" for runnin', "drive in" for drivin'),
-// and neither may carry a negation or number.
-const shortParticipleStems = new Set(["go", "do", "be"]);
+// as its verb and a separate "and" or "in" ("jazz and blues"). Only that exact
+// pair stands for the participle: English must spell the first word's own -ing
+// form as the expected word, so "run and" is runnin' and "hope and" is hopin',
+// but "hop and" is hoppin' and never hopin'. Neither may carry a negation or
+// number.
+const shortVerbs = new Set(["go", "do", "be"]);
+// Words whose spelling alone would make them another verb's participle.
+const otherWords = new Set(
+  (
+    "bath breath cloth loath sheath sooth teeth wreath bast hast past wast " +
+    "lung rang secret caste singe swinge tinge but even her off out"
+  ).split(" "),
+);
+const participlesOf = (verb: string): string[] => {
+  if ((verb.length < 3 && !shortVerbs.has(verb)) || otherWords.has(verb))
+    return [];
+  // A plural or third person: teas is not how teasing is heard.
+  if (/[^s]s$/u.test(verb)) return [];
+  // hope, hoping; argue, arguing. See and dye keep their e.
+  if (/[a-z][^aeiouy]e$|ue$/u.test(verb)) return [`${verb.slice(0, -1)}ing`];
+  const plain = `${verb}ing`,
+    doubled = `${verb}${verb.at(-1)}ing`;
+  // One syllable doubles its last letter: hop, hopping. Longer verbs may:
+  // begin, beginning, but open, opening.
+  if (/^(?:qu|[^aeiou])*[aeiouy][^aeiouwxy]$/u.test(verb)) return [doubled];
+  return /(?:qu|[^aeiou])[aeiouy][^aeiouwxy]$/u.test(verb)
+    ? [plain, doubled]
+    : [plain];
+};
 const splitParticipleEndings = new Set(["and", "in"]);
 const SPLIT_PARTICIPLE_WORDS = 2;
 const isSplitParticiple = (
@@ -256,18 +280,14 @@ const isSplitParticiple = (
   end: number,
   target: string,
 ): boolean => {
-  if (end < SPLIT_PARTICIPLE_WORDS || !/^[a-z]+ing$/u.test(target))
-    return false;
-  const stem = target.slice(0, -"ing".length);
-  if (stem.length < 3 && !shortParticipleStems.has(stem)) return false;
-  const word = words[end - 2] as string;
+  if (end < SPLIT_PARTICIPLE_WORDS) return false;
+  const verb = words[end - 2] as string;
   return (
+    splitParticipleEndings.has(words[end - 1] as string) &&
+    /^[a-z]+$/u.test(verb) &&
     !isMeaningChangingStudyToken(target) &&
-    !isMeaningChangingStudyToken(word) &&
-    (word === stem ||
-      word === `${stem}e` ||
-      word === stem.replace(/([bdgklmnprt])\1$/u, "$1")) &&
-    splitParticipleEndings.has(words[end - 1] as string)
+    !isMeaningChangingStudyToken(verb) &&
+    participlesOf(verb).includes(target)
   );
 };
 
@@ -388,7 +408,11 @@ const compareTranscript = (
         }
         if (
           splitParticiples &&
-          isSplitParticiple(actualForms, right, expectedForms[left - 1] as string)
+          isSplitParticiple(
+            actualForms,
+            right,
+            expectedForms[left - 1] as string,
+          )
         ) {
           row[right] = Math.min(
             row[right] as number,

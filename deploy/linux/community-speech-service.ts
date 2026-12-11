@@ -1,3 +1,4 @@
+import { SPEECH_UNSENT_HEADER } from "../../packages/alignment/speech-proxy.ts";
 import { insist } from "../../packages/community/common.ts";
 import type {
   CommunitySpeechCredential,
@@ -111,15 +112,22 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     } catch (error) {
       // speech_proxy_unavailable means the provider may have the request. The
       // other two mean it certainly does not, so a caller may send again.
+      const unsent = !sending || neverSent(error);
       return Response.json(
         {
           error: !sending
             ? "speech_credential_unavailable"
-            : neverSent(error)
+            : unsent
               ? "speech_provider_unreachable"
               : "speech_proxy_unavailable",
         },
-        { status: 503, headers: { "cache-control": "no-store" } },
+        {
+          status: 503,
+          headers: {
+            "cache-control": "no-store",
+            ...(unsent ? { [SPEECH_UNSENT_HEADER]: "true" } : {}),
+          },
+        },
       );
     }
   };

@@ -2574,8 +2574,10 @@ if (cmd[0] === "info") {
             attempt: StudyAttempt;
             lesson: StudyLesson;
           };
+          // Grader v5 lets a wrong first take be recorded again, so a miss is
+          // two wrong takes of the first line.
           nextStudyTranscript =
-            opts.missFirstPassLine1 && step === 1
+            opts.missFirstPassLine1 && lesson.current.presentationNumber === 1
               ? "unrelated wrong phrase"
               : opened.attempt.line.text;
           const submitRes = await rt.call(

@@ -19,6 +19,7 @@ import {
 } from "../packages/alignment/operation.ts";
 import { sendAlignment } from "../packages/alignment/elevenlabs.ts";
 import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import {
   providerFetch,
   providerJson,
@@ -183,18 +184,15 @@ export interface AlignmentGrant {
   expiresAtMs: number;
 }
 
-/** Whether the provider plainly refused, and so aligned nothing. A failure
- * that does not say so in JSON may have come from in between, and the host's
- * speech proxy says speech_proxy_unavailable when it lost a sent request. */
-async function alignedNothing(response: Response) {
-  if (![401, 402, 403, 429].includes(response.status) && response.status < 500)
-    return false;
-  const detail = (await response
-    .clone()
-    .json()
-    .catch(() => null)) as { error?: unknown } | null;
-  return detail !== null && detail?.error !== "speech_proxy_unavailable";
-}
+/** Answers that refuse the request outright, whatever their body says: a key
+ * that is wrong or not allowed, no credit left, or too many requests. */
+const REFUSED = new Set([401, 402, 403, 429]);
+/** Whether certainly nothing was aligned: the request was refused, or the
+ * host's speech proxy says it was never sent. Any other failure, a server error
+ * above all, may have come after the provider did the work. */
+const alignedNothing = (response: Response, fromProxy: boolean) =>
+  REFUSED.has(response.status) ||
+  (fromProxy && response.headers.get(SPEECH_UNSENT_HEADER) === "true");
 
 /**
  * Runs, resumes or reports the one forced alignment of a published lyric
@@ -280,7 +278,7 @@ export async function alignPublishedSong(
               async request(request) {
                 unspent = false;
                 const response = await transport.request(request);
-                unspent = await alignedNothing(response);
+                unspent = alignedNothing(response, useManagedSpeech);
                 insist(!unspent, "alignment_provider_refused", 503);
                 insist(response.status < 500, "alignment_answer_lost", 503);
                 return response;

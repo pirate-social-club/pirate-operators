@@ -210,10 +210,9 @@ test(
         assert.deepEqual(await alignments(f), []);
         assert.equal((await karaoke()).status, 404);
 
-        // ElevenLabs is out of service the first time it is asked.
-        host.key = "fixture-elevenlabs-key";
-        host.align = async () =>
-          Response.json({ detail: { status: "unavailable" } }, { status: 503 });
+        // ElevenLabs does not accept the first key that is saved.
+        host.key = "fixture-elevenlabs-key-mistyped";
+        host.align = async () => new Response(null, { status: 401 });
         await tick(f);
         assert.equal(host.alignments, 1);
         assert.deepEqual(
@@ -224,7 +223,9 @@ test(
         await tick(f);
         assert.equal(host.alignments, 1);
 
-        // A quarter of an hour later, after a restart, two ticks overlap.
+        // A quarter of an hour later, with the key put right and after a
+        // restart, two ticks overlap.
+        host.key = "fixture-elevenlabs-key";
         await f.stopContainer(await successorId(f));
         const db = await database(f, true);
         db.exec("UPDATE song_alignments SET started_at=started_at-900000");

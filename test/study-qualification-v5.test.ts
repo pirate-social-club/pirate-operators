@@ -29,6 +29,7 @@ import type { PublicResultV3 } from "../packages/records/results-v3.ts";
 import {
   reviewStudyGraderActivation,
   STUDY_SCORING_POLICY_V5_HASH,
+  type StudyGraderActivation,
 } from "../packages/study/grader-revision.ts";
 
 test("v5 terminal facts bind a new scoring policy while historical bundle bytes remain frozen", () => {
@@ -120,7 +121,7 @@ test("v5 qualification is prospective and rejects old grading, wrong period, inc
     );
 });
 
-test("rewards accept a result graded by v4 or v5, and by nothing else", () => {
+test("a result qualifies under its own grader's policy, and v5's only once it has begun", () => {
   const graded = (revision?: "script_aware_token_phonetic_v5") => {
     const f = studyResultFixture();
     if (revision) f.input.state.graderRevision = revision;
@@ -151,6 +152,16 @@ test("rewards accept a result graded by v4 or v5, and by nothing else", () => {
   const policies = new Map(
     [v4.policy, v5.policy].map((policy) => [digest(policy), policy]),
   );
+  const { period } = v5.evidence;
+  const begins = (effectivePeriod: number) => ({
+    schema: "pirate.study-grader-activation/1" as const,
+    revision: "script_aware_token_phonetic_v5" as const,
+    epochStartS: 1793552400,
+    periodSeconds: 86400,
+    effectivePeriod,
+    effectiveAtMs: (1793552400 + effectivePeriod * 86400) * 1000,
+  });
+  const begun = begins(Number(period));
   for (const [name, { evidence }, other] of [
     ["v4", v4, v5],
     ["v5", v5, v4],
@@ -170,10 +181,15 @@ test("rewards accept a result graded by v4 or v5, and by nothing else", () => {
       studyPolicy: result.qualificationPolicy,
       karaokePolicy: digest("karaoke"),
     } as RewardResultSource;
-    const onChain = (e: PublicResultV3) =>
-      qualifiesStudyResult(e, policies, e.period);
-    const rewarded = (e: PublicResultV3) =>
-      qualifiesRewardResult(e, offer, source);
+    const onChain = (
+      e: PublicResultV3,
+      activation: StudyGraderActivation | undefined = begun,
+    ) => qualifiesStudyResult(e, policies, e.period, activation);
+    const rewarded = (
+      e: PublicResultV3,
+      activation: StudyGraderActivation | undefined = begun,
+      from = source,
+    ) => qualifiesRewardResult(e, offer, from, activation);
     assert.equal(onChain(evidence), true, name);
     assert.equal(rewarded(evidence), true, name);
 
@@ -207,6 +223,39 @@ test("rewards accept a result graded by v4 or v5, and by nothing else", () => {
     const { qualificationPolicy, scoringPolicy } = other.evidence.result;
     assert.equal(onChain(changed({ qualificationPolicy })), false, name);
     assert.equal(onChain(changed({ scoringPolicy })), false, name);
+    assert.equal(rewarded(changed({ scoringPolicy })), false, name);
+    assert.equal(
+      rewarded(changed({ qualificationPolicy }), begun, {
+        ...source,
+        studyPolicy: qualificationPolicy,
+      }),
+      false,
+      name,
+    );
+    // V4 counts whether or not v5 has begun. V5 counts only where it was
+    // announced, from then on, and in the period its lesson finished.
+    const unannounced = [
+      qualifiesStudyResult(evidence, policies, period),
+      qualifiesRewardResult(evidence, offer, source),
+      onChain(evidence, begins(Number(period) + 1)),
+      rewarded(evidence, begins(Number(period) + 1)),
+    ];
+    assert.deepEqual(unannounced, Array(4).fill(name === "v4"), name);
+    if (name === "v5")
+      for (const e of [
+        { ...evidence, period: period - 1n },
+        { ...evidence, period: period + 1n },
+        changed({ startedAt: BigInt(begun.effectiveAtMs / 1000) - 1n }),
+        changed({ startedAt: result.completedAt + 1n }),
+      ]) {
+        assert.equal(onChain(e), false);
+        assert.equal(rewarded(e), false);
+      }
+    assert.equal(
+      qualifiesStudyResult(evidence, policies, period - 1n, begun),
+      false,
+      name,
+    );
     // Outside the song or the offer's hours, nothing is rewarded.
     assert.equal(
       rewarded(changed({ song: { ...result.song, postId: digest("other") } })),
