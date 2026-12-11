@@ -391,24 +391,59 @@ test("a claim the chain gives up on fails even after a long confirmation", async
   assert.deepEqual([h.state().phase, h.state().confirming], ["failed", false]);
 });
 
-test("a required sheet can be left once confirming is slow, and the handle still arrives", async () => {
-  let settled = false, claimed = false;
-  const h = timedHarness({
-    mine: async () => fixtureMine(claimed ? fixtureClaim("quiet-harbor-4821", "pending") : null),
-    claimStatus: async () => fixtureClaim("quiet-harbor-4821", settled ? "consumed" : "pending"),
-  });
+/** A claim the chain has not settled, read through `mine` as the service would. */
+function pendingClaim() {
+  let claim: ReturnType<typeof fixtureClaim> | null = null;
+  const names = {
+    mine: async () => fixtureMine(claim),
+    claim: async (label: string) => claim = fixtureClaim(label, "pending"),
+    claimStatus: async () => claim!,
+  };
+  return { names, become(state: "consumed" | "expired-unconsumed") { claim = fixtureClaim("quiet-harbor-4821", state); } };
+}
+
+test("a required sheet cannot be left however slow the chain is, and opens the gate only when the handle settles", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
   await h.start("required");
-  claimed = true;
-  await h.pass(20_000);
-  h.step.close();
-  assert.equal(h.state().mode, "required", "a claim that may settle in seconds is worth waiting for");
-  await h.pass(20_000);
-  h.step.close();
-  assert.deepEqual([h.state().mode, h.state().fallback, needsHandle(h.state())], [null, true, false]);
-  await h.step.open("profile");
-  assert.deepEqual([h.state().phase, h.state().confirming], ["getting", true], "reopening shows the same claim");
-  h.step.close();
-  settled = true;
+  for (let minute = 0; minute <= 12; minute++) {
+    h.step.close();
+    assert.deepEqual([h.state().mode, h.state().phase, h.state().fallback, needsHandle(h.state())],
+      ["required", "getting", false, true], `after ${minute} minutes`);
+    await h.pass(MINUTE);
+  }
+  assert.equal(h.state().confirming, true);
+  claim.become("consumed");
   await h.pass(5000);
-  assert.deepEqual([h.state().mode, hasHandle(h.state())], [null, true]);
+  assert.deepEqual([h.state().mode, hasHandle(h.state()), h.state().fallback], [null, true, false]);
+});
+
+test("leaving a slow required sheet or its flow never lets a later public action skip the handle", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
+  await h.start("required");
+  await h.pass(MINUTE);
+  h.step.close();
+  h.step.release();
+  assert.deepEqual([h.state().mode, h.state().fallback, needsHandle(h.state())], [null, false, true]);
+  await h.step.open("required");
+  assert.deepEqual([h.state().mode, h.state().phase, h.state().confirming], ["required", "getting", true], "the same claim is still confirming");
+  h.step.release();
+  claim.become("expired-unconsumed");
+  await h.pass(5000);
+  assert.deepEqual([h.state().fallback, needsHandle(h.state())], [false, true], "an expired claim is still no handle");
+});
+
+test("an optional sheet can be left while confirming, which is not a way around the gate", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
+  await h.start("profile");
+  await h.pass(MINUTE);
+  assert.equal(h.state().confirming, true);
+  h.step.close();
+  assert.deepEqual([h.state().mode, h.state().fallback, needsHandle(h.state())], [null, false, true]);
+  await h.step.open("required");
+  h.step.close();
+  assert.deepEqual([h.state().mode, h.state().phase], ["required", "getting"]);
+  h.step.release();
+  claim.become("consumed");
+  await h.pass(5000);
+  assert.deepEqual([h.state().mode, hasHandle(h.state())], [null, true], "the handle arrives with the sheet closed");
 });

@@ -17,8 +17,9 @@ export interface ChooseHandleProps {
 
 /** Paper Flows/Auth/ChooseHandle: one field with a fixed suffix and one button.
  * Phone: a bottom sheet closed by tapping outside. Desktop: a 440px dialog
- * with a close mark. The required sheet has no way to close until it fails or
- * the chain is slow to confirm, when it says so and offers a way on. */
+ * with a close mark. The required sheet has no way to close until it fails.
+ * When the chain is slow to confirm, both say so, and a sheet that can be
+ * closed offers to. */
 export function ChooseHandle(props: ChooseHandleProps) {
   const id = createUniqueId();
   let field: HTMLInputElement | undefined;
@@ -96,7 +97,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
                       disabled={phase() !== "available"}>
                       {phase() === "getting" ? "Getting your handle…" : "Get handle"}
                     </Button>
-                    <Show when={confirming()}>
+                    <Show when={confirming() && closable()}>
                       <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
                         Continue without waiting
                       </Button>

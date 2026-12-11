@@ -336,7 +336,9 @@ export class RecognitionStore {
     ]);
     return before.recording_id;
   }
-  async claim(id: string, leaseMs = 60000) {
+  /** `after` claims only a recording that has made exactly that many attempts,
+   * so of several deliveries following one run at most one ever runs. */
+  async claim(id: string, leaseMs = 60000, after?: number) {
     insist(
       Number.isSafeInteger(leaseMs) && leaseMs >= 1000 && leaseMs <= 180000,
       "invalid_recognition_lease",
@@ -346,11 +348,11 @@ export class RecognitionStore {
       .prepare(
         `UPDATE shared_recognition_recordings
       SET claim_token=?,lease_until=?,attempt=attempt+1
-      WHERE recording_id=? AND namespace=? AND lease_until<=? AND state<>'deleted'
+      WHERE recording_id=? AND namespace=? AND lease_until<=? AND (? IS NULL OR attempt=?) AND state<>'deleted'
       AND (state NOT IN ('ready','failed') OR NOT EXISTS(SELECT 1 FROM shared_recognition_publications p
         WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.state='active') AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations q WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.state IN ('enrollment_pending','ready','committing'))) RETURNING *`,
       )
-      .bind(token(), now + leaseMs, id, this.namespace, now)
+      .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
   async requireClaim(r: Recording) {

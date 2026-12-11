@@ -4,8 +4,8 @@ import {
 
 /** offer: once after the first sign-in, closable. profile: Get handle, closable.
  * required: a public action without a handle; it cannot be closed until the
- * handle settles, the service fails, or the chain is taking minutes to confirm
- * (then the action continues as the account's fallback name). */
+ * handle settles or the service fails (then the action continues as the
+ * account's fallback name). A slow chain is neither. */
 export type HandleSheetMode = "offer" | "profile" | "required";
 export type HandlePhase =
   | "suggesting" | "editing" | "checking" | "available" | "taken" | "invalid"
@@ -35,8 +35,7 @@ export const emptyHandleStep = (owner: string | null): HandleStepState => ({
 });
 /** Whether the sheet offers a way out. */
 export const canCloseHandle = (state: HandleStepState): boolean =>
-  state.mode !== "required" || state.phase === "failed" ||
-  (state.phase === "getting" && state.confirming);
+  state.mode !== "required" || state.phase === "failed";
 export const hasHandle = (state: HandleStepState): boolean => state.claim?.state === "consumed";
 export const canGetHandle = (state: HandleStepState): boolean =>
   state.owner !== null && state.service === "on" && !hasHandle(state);

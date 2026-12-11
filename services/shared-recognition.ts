@@ -289,11 +289,13 @@ export function sharedRecognitionService(ports: SharedRecognitionPorts) {
     },
     /** `after` names the run a quick re-check follows; any run since retires it. */
     async run(recordingId: string, signal?: AbortSignal, after?: number) {
-      const s = store(),
-        id = bytes32(recordingId);
-      if (after !== undefined && (await s.get(id))?.attempt !== after)
-        return "idle" as const;
-      return advanceEnrollment(s, id, ports.enrollment, signal);
+      return advanceEnrollment(
+        store(),
+        bytes32(recordingId),
+        ports.enrollment,
+        signal,
+        after,
+      );
     },
     async runReservation(id:string,communityId?:string) {
       insist(reservations,"recognition_reservations_unconfigured",503);return reservations.run(id,communityId);

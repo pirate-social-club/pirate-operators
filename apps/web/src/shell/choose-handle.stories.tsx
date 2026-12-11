@@ -195,9 +195,10 @@ export const RequiredStillConfirming: Story = {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await userEvent.click(await dialog.findByRole("button", { name: "Continue without waiting" }, { timeout: 3000 }));
-    await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
-    await expect(within(canvasElement).getByText("Posting continues without a handle")).toBeVisible();
+    await expect(await dialog.findByText("Still confirming your handle on testnet…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(dialog.queryByRole("button", { name: "Continue without waiting" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
   },
 };
 

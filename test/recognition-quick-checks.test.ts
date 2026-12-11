@@ -85,6 +85,62 @@ test("cron runs and repeated deliveries never leave more than one chain of quick
   } finally { await f.dispose(); }
 });
 
+/** The service's own D1, with one hook that runs just before the next claim is made. */
+function beforeNextClaim() {
+  let hook: (() => Promise<void>) | undefined;
+  const bound = (target: object, key: string | symbol): unknown => {
+    const value: unknown = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const claim = (statement: D1PreparedStatement): D1PreparedStatement => new Proxy(statement, {
+    get: (target, key) => key === "bind" ? (...values: unknown[]) => claim(target.bind(...values))
+      : key === "first" ? async () => {
+          const run = hook;
+          hook = undefined;
+          await run?.();
+          return target.first();
+        }
+      : bound(target, key),
+  });
+  const prepared = <T extends D1Database | D1DatabaseSession>(source: T): T => new Proxy(source, {
+    get: (target, key) => key === "prepare"
+      ? (sql: string) => /attempt=attempt\+1/.test(sql) ? claim(target.prepare(sql)) : target.prepare(sql)
+      : key === "withSession" && "withSession" in target
+        ? (constraint?: D1SessionConstraint) => prepared(target.withSession(constraint))
+        : bound(target, key),
+  });
+  return {
+    database: (db: D1Database): D1Database => prepared(db),
+    run(next: () => Promise<void>) { hook = next; },
+    pending: () => hook !== undefined,
+  };
+}
+
+test("a delayed delivery cannot claim the run after the one it follows", async () => {
+  const claims = beforeNextClaim(), f = await reservationFixture({ serviceDatabase: claims.database });
+  try {
+    await indexing(f);
+    const wake = f.wakes.shift()!, { attempt } = await state(f), lookups = f.counts.lookups;
+    assert.deepEqual([wake.kind, "attempt" in wake && wake.attempt], ["recording", attempt]);
+    // Both deliveries of one message have started. The second runs to the end
+    // while the first is held just short of its claim.
+    claims.run(async () => {
+      f.wakes.push(wake);
+      await f.deliverShared();
+    });
+    f.wakes.push(wake);
+    await f.deliverShared();
+    assert.equal(claims.pending(), false, "the first delivery reached its claim");
+    assert.equal(f.counts.lookups, lookups + 1, "only one lookup is made and charged");
+    assert.equal((await state(f)).attempt, attempt + 1, "only one run is claimed");
+    assert.equal(f.wakes.length, 1, "and one chain goes on");
+
+    // An ordinary run names no attempt and is still free to claim.
+    await f.runRecording((await state(f)).recording_id);
+    assert.equal((await state(f)).attempt, attempt + 2);
+  } finally { await f.dispose(); }
+});
+
 test("a recording that never becomes ready stops being checked quickly and is left to the cron", async () => {
   const f = await reservationFixture();
   try {

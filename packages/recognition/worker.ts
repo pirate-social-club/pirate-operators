@@ -105,10 +105,12 @@ export async function advanceEnrollment(
   id: string,
   deps: EnrollmentDependencies,
   signal = new AbortController().signal,
+  /** Advance only if no run has been made since this one. */
+  after?: number,
 ): Promise<EnrollmentResult> {
   const leaseMs = deps.leaseMs ?? ENROLLMENT_CLAIM_LEASE_MS;
   const attemptStarted = store.now();
-  let r = await store.claim(id, leaseMs);
+  let r = await store.claim(id, leaseMs, after);
   if (!r) return "idle";
   let timedEffect: "upload" | "verify" | undefined;
   let outcome: RecognitionEnrollmentTimingEvent["outcome"] = "error";

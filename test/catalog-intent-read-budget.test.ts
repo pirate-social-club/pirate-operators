@@ -6,8 +6,8 @@ import { reservationFixture } from "./recognition-reservation-fixture.ts";
 import { drive, submit } from "./recognition-reservation-helpers.ts";
 
 // Failure cases: every recheck of one catalog step reading the Directory again,
-// a reservation sent on the proof the step opened with rather than a live one,
-// a proof outliving its step, and a shared proof hiding a job, account or
+// a reservation sent or a reply recorded on the proof the step opened with
+// rather than a live one, a proof outliving its step, and a shared proof hiding a job, account or
 // authorization that changed underneath it. Real login, upload, seal, queue,
 // D1 and reservation service; ACRCloud, IPFS and the chain are simulated.
 
@@ -43,7 +43,7 @@ async function harness() {
   };
 }
 
-test("a catalog step reads the Directory once, and once more before each request that can change the reservation", { timeout: 180000 }, async (t) => {
+test("a catalog step reads the Directory once, then before each request that can change the reservation and after each reply", { timeout: 180000 }, async (t) => {
   const h = await harness();
   t.after(h.f.dispose);
   const song = await submit(h.f);
@@ -51,11 +51,11 @@ test("a catalog step reads the Directory once, and once more before each request
   const reserved = await h.deliver(song.jobId);
   assert.deepEqual(reserved.sent, ["/v1/reservations"]);
   assert.equal(reserved.phase, "uncertain");
-  assert.equal(reserved.reads, 2, "one for the step, one before the reservation is sent");
+  assert.equal(reserved.reads, 3, "one for the step, one before the reservation is sent and one after its reply");
 
   const pending = await h.deliver(song.jobId);
   assert.deepEqual(pending.sent, ["/v1/reservations/status"]);
-  assert.equal(pending.reads, 1, "a status request changes nothing and needs one read");
+  assert.equal(pending.reads, 2, "a status request changes nothing, so only its reply needs another read");
 
   let confirm: Awaited<ReturnType<typeof h.deliver>> | undefined, ready: typeof confirm;
   for (let round = 0; round < 45; round++) {
@@ -68,9 +68,9 @@ test("a catalog step reads the Directory once, and once more before each request
   }
   assert.equal((await loadJob(h.app.f.community.db, song.jobId)).phase, "published");
   assert.deepEqual(ready?.sent, ["/v1/reservations/status", "/v1/reservations/status"]);
-  assert.equal(ready?.reads, 1, "accepting the ready reservation reuses its step's read");
+  assert.equal(ready?.reads, 3, "one for the step and one after each reply");
   assert.deepEqual(confirm?.sent, ["/v1/reservations/commit", "/v1/reservations/status"]);
-  assert.equal(confirm?.reads, 2, "confirming reads once for the step and once before the commit");
+  assert.equal(confirm?.reads, 4, "one for the step, one before the commit and one after each reply");
 });
 
 test("authority that changes after a step opens stops the reservation before it is sent", { timeout: 180000 }, async (t) => {
@@ -85,6 +85,61 @@ test("authority that changes after a step opens stops the reservation before it 
   // The proof belonged to that step only; the next one reads live authority.
   h.answer((_read, config) => config);
   assert.equal((await drive(h.f, song.jobId)).phase, "published");
+});
+
+test("a Directory change while the service is answering refuses the answer before anything is recorded", { timeout: 180000 }, async (t) => {
+  const h = await harness();
+  t.after(h.f.dispose);
+  const song = await submit(h.f), { db } = h.app.f.community;
+  const rows = async (sql: string) => (await db.prepare(sql).bind(song.jobId).all()).results;
+  const recorded = async () => ({
+    obligation: await rows("SELECT state,promotion_receipt_json FROM publication_catalog_obligations WHERE job_id=?"),
+    confirmed: await rows("SELECT step FROM external_operations WHERE job_id=? AND status='confirmed' ORDER BY step"),
+    absences: await rows("SELECT r.operation_id FROM external_operation_reconciliations r JOIN external_operations e USING(operation_id) WHERE e.job_id=?"),
+    broadcasts: h.app.f.posts.broadcasts(),
+  });
+  type Reply = { purpose?: string; state?: string };
+  const status = "/v1/reservations/status";
+  const moments = new Map<string, (path: string, reply: Reply) => boolean>([
+    ["absent", (path, reply) => path === status && reply.purpose === "reservation_absent"],
+    ["ready", (path, reply) => path === status && reply.state === "ready"],
+    ["bound", (path) => path === "/v1/reservations/bind"],
+    ["committed", (path) => path === "/v1/reservations/commit"],
+    ["found committed", (path, reply) => path === status && reply.state === "committed"],
+  ]);
+  let changed = false, moment: string | undefined, before: unknown;
+  h.answer((_read, config) => changed ? { ...config, publisherRevocations: [...config.publisherRevocations, config.publisher] } as CommunityConfig : config);
+  const transport = h.catalog.transport!;
+  h.catalog.transport = async (request) => {
+    const path = new URL(request.url).pathname, response = await transport(request);
+    if (moment || !response.ok) return response;
+    const { receipt } = await response.clone().json() as { receipt: { payload: Reply } };
+    moment = [...moments].find(([, is]) => is(path, receipt.payload))?.[0];
+    if (moment) {
+      moments.delete(moment);
+      before = await recorded();
+      changed = true;
+    }
+    return response;
+  };
+
+  // The first reservation never reaches the service, so it is first found absent.
+  h.f.flags.loseReserveBeforeService = true;
+  const refused: string[] = [];
+  let phase = "";
+  for (let round = 0; round < 60 && phase !== "published"; round++) {
+    await h.settle();
+    moment = undefined;
+    phase = (await h.deliver(song.jobId)).phase;
+    if (!moment) continue;
+    assert.equal(phase, "uncertain", moment);
+    assert.deepEqual(await recorded(), before, `${moment}: nothing is recorded or broadcast`);
+    refused.push(moment);
+    changed = false;
+  }
+  assert.deepEqual(refused, ["absent", "ready", "bound", "committed", "found committed"]);
+  assert.equal(phase, "published", "every answer is accepted once authority is what it was");
+  assert.equal(h.app.f.posts.broadcasts(), 1);
 });
 
 test("a step's shared proof never hides an account, authorization or sealed song that changes during it", { timeout: 180000 }, async (t) => {
