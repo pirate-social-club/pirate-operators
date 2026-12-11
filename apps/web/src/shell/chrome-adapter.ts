@@ -22,7 +22,7 @@ export function communityChrome(
       ownPublicProfile ? "/p/" + publicAuthor : undefined,
     );
   const path =
-    view === "home" || view === "publish"
+    view === "home" || view === "community" || view === "publish"
       ? `/c/${communityId || "current"}`
       : view === "song"
         ? "/posts/current"

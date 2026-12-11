@@ -761,7 +761,8 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
   const srv = await startFirstListenServer();
   const secondId = "0x" + "e".repeat(64);
   try {
-    await page.route("**/api/public/community", async (route) => {
+    // The page reads its songs from the first, then every second the other.
+    await page.route(/\/api\/(?:public\/community|feed)$/, async (route) => {
       const response = await route.fetch();
       const data = await response.json();
       const second = structuredClone(data.posts[0]);
@@ -831,6 +832,204 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
     } finally {
       await fallbackCtx.close();
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a song keeps playing under its own controls while the feed is read again", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const secondId = "0x" + "e".repeat(64);
+  let posted = false;
+  let reads = 0;
+  try {
+    await page.route("**/api/feed", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      // A server also lists its live posts here, and not on the first read.
+      data.livePosts = [];
+      if (posted) {
+        const second = structuredClone(data.posts[0]);
+        second.manifest.postId = secondId;
+        second.manifest.title = "Second song";
+        second.audioUrl = `/api/public/posts/${secondId}/audio`;
+        second.postUrl = `/#song-${secondId}`;
+        data.posts.unshift(second);
+      }
+      reads++;
+      await route.fulfill({ response, json: data });
+    });
+    await page.route(`**/api/public/posts/${POST_ID}/audio`, (route) =>
+      route.fulfill({ body: makeWav(30), contentType: "audio/wav" }),
+    );
+
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await page
+      .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
+      .click();
+    const audio = page.getByLabel(`Audio for ${LONG_TITLE}`, { exact: true });
+    const time = () =>
+      audio.evaluateAll((all) =>
+        all.length === 1 && !(all[0] as HTMLAudioElement).paused
+          ? (all[0] as HTMLAudioElement).currentTime
+          : -1,
+      );
+    await expect.poll(time).toBeGreaterThan(0);
+    const pause = page.getByRole("button", {
+      name: `Pause ${LONG_TITLE}`,
+      exact: true,
+    });
+    const start = reads;
+    await expect.poll(() => reads).toBeGreaterThan(start + 1);
+    const before = await time();
+    expect(before).toBeGreaterThan(0);
+    await expect(pause).toBeVisible();
+
+    posted = true;
+    await expect(
+      page.getByRole("button", { name: "Play Second song", exact: true }),
+    ).toBeVisible();
+    expect(await time()).toBeGreaterThan(before);
+    await pause.click();
+    await expect
+      .poll(() => audio.evaluate((el: HTMLAudioElement) => el.paused))
+      .toBe(true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("songs read before the ones on show never replace them", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer({ signedIn: true });
+  const secondId = "0x" + "e".repeat(64);
+  const gate = () => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    return { open, opened };
+  };
+  type Read = {
+    started: ReturnType<typeof gate>;
+    answer: ReturnType<typeof gate>;
+    songs: 1 | 2;
+    name?: string;
+  };
+  const read = (songs: 1 | 2, name?: string): Read => ({
+    started: gate(),
+    answer: gate(),
+    songs,
+    name,
+  });
+  // The next read of each. Without one the page is left as it is.
+  let poll: Read | undefined;
+  let reload: Read | undefined;
+  let polls = 0;
+  let communityId = COMMUNITY_ID;
+  const go = (hash: string) =>
+    page.evaluate((next) => {
+      location.hash = next;
+    }, hash);
+  const second = page.getByRole("button", {
+    name: "Play Second song",
+    exact: true,
+  });
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
+  try {
+    await page.route(/\/api\/(?:public\/community|feed)$/, async (route) => {
+      const polling = route.request().url().endsWith("/api/feed");
+      if (polling) polls++;
+      const next = polling ? poll : reload;
+      if (polling) poll = undefined;
+      else reload = undefined;
+      const response = await route.fetch();
+      const data = await response.json();
+      if (next) {
+        next.started.open();
+        await next.answer.opened;
+        if (next.name) data.name = next.name;
+        if (!polling) data.communityId = communityId;
+        if (next.songs === 2) {
+          const song = structuredClone(data.posts[0]);
+          song.manifest.postId = secondId;
+          song.manifest.title = "Second song";
+          song.audioUrl = `/api/public/posts/${secondId}/audio`;
+          song.postUrl = `/#song-${secondId}`;
+          data.posts.push(song);
+        }
+      } else if (polling) return route.fulfill({ status: 503, body: "" });
+      await route.fulfill({ response, json: data });
+    });
+
+    await page.route("**/.well-known/pirate-client.json", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, communityId } });
+    });
+    // With nothing to post with, the composer offers to load the page again.
+    await page.route("**/api/capabilities", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...body, upload: false, publication: false },
+      });
+    });
+
+    // A poll that began first answers after the page was loaded again.
+    const oldPoll = (poll = read(1));
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await oldPoll.started.opened;
+    await go("#/publish");
+    const newLoad = (reload = read(2));
+    newLoad.answer.open();
+    await retry.click();
+    await newLoad.started.opened;
+    await go("#/");
+    await expect(second).toBeVisible();
+    const seen = polls;
+    oldPoll.answer.open();
+    // The next poll begins only once that one is done with.
+    await expect.poll(() => polls).toBeGreaterThan(seen);
+    await expect(second).toBeVisible();
+
+    // The page was loaded again first, and answers after a poll.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await go("#/publish");
+    const oldLoad = (reload = read(1, "Renamed"));
+    await retry.click();
+    await oldLoad.started.opened;
+    const newPoll = (poll = read(2));
+    newPoll.answer.open();
+    await go("#/");
+    await expect(second).toBeVisible();
+    oldLoad.answer.open();
+    await expect(
+      page.getByRole("heading", { name: "Renamed", level: 1 }),
+    ).toBeVisible();
+    await expect(second).toBeVisible();
+
+    // Another community always takes over, whatever was polled meanwhile.
+    await go("#/publish");
+    communityId = "0x" + "9".repeat(64);
+    const move = (reload = read(1, "Elsewhere"));
+    await retry.click();
+    await move.started.opened;
+    const lastPoll = (poll = read(2));
+    lastPoll.answer.open();
+    await go("#/");
+    await lastPoll.started.opened;
+    const last = polls;
+    await expect.poll(() => polls).toBeGreaterThan(last);
+    move.answer.open();
+    await expect(
+      page.getByRole("heading", { name: "Elsewhere", level: 1 }),
+    ).toBeVisible();
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(second).toHaveCount(0);
   } finally {
     await srv.close();
   }
