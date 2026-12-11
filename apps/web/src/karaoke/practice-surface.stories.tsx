@@ -73,6 +73,22 @@ export const PausedPrimed: Story = {
   },
 };
 
+export const NoCover: Story = {
+  args: {
+    title: "Paper Moon",
+    lines: storyStageLines,
+    singingStatus: "idle",
+    onStartSinging: () => {},
+  },
+  parameters: {
+    docs: {
+      description: {
+        story: "A song without a cover: the stage keeps its own backdrop.",
+      },
+    },
+  },
+};
+
 export const PausedPrimedGeometry: Story = {
   ...PausedPrimed,
   name: "Paused Primed Geometry",

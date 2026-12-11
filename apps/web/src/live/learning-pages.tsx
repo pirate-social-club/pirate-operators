@@ -23,6 +23,8 @@ export interface LearningPageMountProps {
   studyRuntime?: "private-v5";
   signInPermission: boolean;
   actions: LearningActionOwner;
+  /** The open song's cover. A later feed may bring one. */
+  artworkSrc?: string;
   onExit(): void;
   onConnect(): void;
   onLessonOpened(lessonId: string): void;
@@ -98,6 +100,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                   account={owner.account}
                   postId={owner.route.postId}
                   title={owner.route.title}
+                  artworkSrc={props.artworkSrc}
                   csrf={owner.csrf}
                   wallet={props.wallet}
                   serviceMode={owner.serviceMode}

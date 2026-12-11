@@ -190,7 +190,6 @@ export function ShellCompositionPreview(props: {
         communityId={feed.communityId}
         view={view()}
         walletPage={false}
-        rewards={false}
         practiceOpen={false}
         signedIn={session() !== null}
         ready={props.scenario !== "community-loading"}

@@ -45,6 +45,7 @@ import {
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { elevenLabsAccepts } from "./elevenlabs.ts";
 import { buildCompleteLinuxArtifacts } from "../../harness/linux-full-target/build-complete-artifacts.ts";
 import { communityMigrations } from "../../harness/package-migrations.ts";
 import { firstSongFixture } from "../../harness/karaoke-live.ts";
@@ -2056,14 +2057,10 @@ export async function startPackagedDanceCommunity(options: {
     cleanups.push(() => keyClient.dispose());
 
     const fakeElevenLabsHttp = async (request: Request): Promise<Response> => {
-      const url = new URL(request.url);
       if (request.headers.get("xi-api-key") !== SIM_API_KEY) {
         return new Response(JSON.stringify({ detail: "invalid_api_key" }), { status: 401 });
       }
-      if (request.method === "GET" && url.pathname === "/v1/user") {
-        return Response.json({ subscription: { tier: "offline-fixture" } });
-      }
-      return new Response("not_found", { status: 404 });
+      return elevenLabsAccepts(request);
     };
     const speechVault = await openCommunitySpeechVault({
       stateRoot: wizardStateDir,

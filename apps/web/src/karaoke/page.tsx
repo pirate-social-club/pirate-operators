@@ -86,6 +86,7 @@ export interface KaraokePageProps {
   createCapture?: typeof useKaraokeCapture;
   postId: string;
   title: string;
+  artworkSrc?: string;
   csrf: string;
   wallet?: KaraokeWallet;
   serviceMode?: "internal";
@@ -932,6 +933,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
               >
                 <KaraokePracticeSurface
                   title={props.title}
+                  artworkSrc={props.artworkSrc}
                   rewardSlot={
                     <>
                       <KaraokeCompletionStatus

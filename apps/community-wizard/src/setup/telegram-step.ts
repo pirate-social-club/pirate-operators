@@ -2,7 +2,10 @@
 // Wizard and its unit tests: when the optional step is offered, and what a
 // failed save shows and does next. A save never reads as saved unless the
 // runner's own record says so.
-import { stoppedFailureFromError } from "./setup-failure.ts";
+import { saveRefusal, type SaveRefusal } from "./save-refusal.ts";
+
+export { saveRefusal as telegramSaveError };
+export type TelegramRefusal = SaveRefusal;
 
 /** Why a Telegram save did not finish, in the page's own words. */
 export type TelegramError =
@@ -14,14 +17,6 @@ export type TelegramError =
   | "unconfirmed"
   /** The reply was lost: the save may or may not have landed. */
   | "unknown";
-
-/** Why the runner refused or failed a Telegram step, in its words. */
-export interface TelegramRefusal {
-  message: string;
-  code?: string;
-  /** Refused before any effect, so there is nothing to check. */
-  settled: boolean;
-}
 
 /** The step between going live and the finish page: offered until a bot
  * connects or the operator skips it. The finish page adds one later. */
@@ -55,16 +50,6 @@ export function opensTelegramFirst(input: {
   return (
     telegram.state === "pending" || Boolean(telegram.pendingReplacement) || offersTelegramStep({ telegram, skipped })
   );
-}
-
-/** The runner's answer to a thrown Telegram step, or undefined when no whole
- * answer arrived. Only a complete, coded refusal settles the save: a cut-off
- * reply, even a 200, may follow a save that landed. */
-export function telegramSaveError(error: unknown): TelegramRefusal | undefined {
-  const status = (error as { status?: unknown } | null)?.status;
-  if (typeof status !== "number" || status < 400) return undefined;
-  const { message, code } = stoppedFailureFromError(error);
-  return { message, ...(code ? { code } : {}), settled: status < 500 && code !== undefined };
 }
 
 interface TelegramSaveState {

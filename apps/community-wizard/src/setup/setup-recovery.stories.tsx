@@ -5,9 +5,9 @@ import {
   CodePage,
   ConnectDomainPage,
   NamePage,
-  SpeechPage,
   StoragePage,
 } from "./setup-pages.tsx";
+import { SpeechPage } from "./speech-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
@@ -71,7 +71,21 @@ export const StorageSavedNotChecked: Story = {
 };
 export const SpeechKeyRejected: Story = {
   name: "speech-key-rejected",
-  render: () => <SpeechPage error="rejected" onBack={back} value="SPEECHFIXTURE016" />,
+  render: () => <SpeechPage error={{ declined: { reason: "invalid_key" } }} onBack={back} value="SPEECHFIXTURE016" />,
+};
+export const SpeechKeyMissingPermissions: Story = {
+  name: "speech-key-missing-permissions",
+  render: () => (
+    <SpeechPage
+      error={{ declined: { reason: "missing_permission", missing: ["speech_to_text", "forced_alignment"] } }}
+      onBack={back}
+      value=""
+    />
+  ),
+};
+export const SpeechKeyNoCredits: Story = {
+  name: "speech-key-no-credits",
+  render: () => <SpeechPage error={{ declined: { reason: "no_credits" } }} onBack={back} value="" />,
 };
 export const SpeechNotChecked: Story = {
   name: "speech-not-checked",
@@ -79,11 +93,13 @@ export const SpeechNotChecked: Story = {
 };
 export const SpeechSaveUnconfirmed: Story = {
   name: "speech-save-unconfirmed",
-  render: () => <SpeechPage error="unconfirmed" onBack={back} value="SPEECHFIXTURE016" />,
+  render: () => <SpeechPage confirming error="unconfirmed" onBack={back} value="" />,
 };
 export const SpeechKeyRevoked: Story = {
   name: "speech-key-revoked",
-  render: () => <SpeechPage error="revoked" onCheckSaved={back} value="" />,
+  render: () => (
+    <SpeechPage error={{ declined: { reason: "invalid_key" }, saved: true }} onCheckSaved={back} value="" />
+  ),
 };
 export const SpeechSavedNotChecked: Story = {
   name: "speech-saved-not-checked",

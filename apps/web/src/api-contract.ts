@@ -101,6 +101,8 @@ export interface PublicSongView {
     automatedContent?: "deferred";
   };
   audioUrl: string;
+  /** Present when the community keeps a cover for this song. */
+  artworkUrl?: string;
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;

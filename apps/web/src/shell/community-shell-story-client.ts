@@ -5,7 +5,6 @@ export interface CommunityShellStoryState {
   communityId: string;
   view: "home" | "notifications";
   walletPage: false;
-  rewards: true;
   practiceOpen: false;
   signedIn: boolean;
   ready: boolean;

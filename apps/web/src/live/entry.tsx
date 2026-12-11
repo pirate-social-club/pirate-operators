@@ -17,6 +17,7 @@ import {
 } from "solid-js";
 import { Button, ErrorState, toast } from "../design-system.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
@@ -48,6 +49,7 @@ import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
+import { songArtworkSrc } from "../shell/song-artwork.ts";
 import {
   appView,
   activityRoute,
@@ -76,12 +78,6 @@ const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
 });
 const LazyDancePageMount = lazy(() => import("./dance-pages.tsx"), {
   export: "DancePageMount",
-});
-const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
-  export: "LiveRewardWallet",
-});
-const LazyRewardOperator = lazy(() => import("./reward-operator.tsx"), {
-  export: "LiveRewardOperator",
 });
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
   export: "ChooseHandle",
@@ -146,9 +142,7 @@ export function App(props: { integrations?: ShellIntegrations } = {}) {
 }
 
 function CommunityPage(props: { integrations?: ShellIntegrations }) {
-  const walletPage = ["/wallet", "/verify/very", "/operator/rewards"].includes(
-    location.pathname,
-  );
+  const walletPage = isWalletPage(location.pathname);
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
   const [name, setName] = createSignal(""),
@@ -317,6 +311,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? { kind: "sing" as const, ...sing }
         : null;
   });
+  const learningArtwork = () => {
+    const postId = learningRoute()?.postId;
+    const song = feed()?.posts.find((post) => post.manifest.postId === postId);
+    return song && songArtworkSrc(song);
+  };
   const learningAccount = createMemo(() =>
     settling() ? null : (session()?.mossAddress ?? null),
   );
@@ -760,7 +759,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             .authorId === "string" &&
           typeof (item as { manifest: Record<string, unknown> }).manifest
             .title === "string" &&
-          typeof (item as { audioUrl?: unknown }).audioUrl === "string",
+          typeof (item as { audioUrl?: unknown }).audioUrl === "string" &&
+          ["string", "undefined"].includes(
+            typeof (item as { artworkUrl?: unknown }).artworkUrl,
+          ),
       )
     );
   }
@@ -1687,7 +1689,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ownPublicProfile={publicProfileAuthor(fragment()) === session()?.authorId}
       view={view()}
       walletPage={walletPage}
-      rewards={Boolean(boot() && capabilities()?.rewards === true)}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
       ready={!!boot()}
@@ -1718,50 +1719,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage && session() && !settling()}>
-        <DeferredFeatureBoundary
-          feature={
-            location.pathname === "/operator/rewards"
-              ? "Reward controls"
-              : "Wallet"
-          }
-          asMain
-          loadingFallback={
-            <main class="live-main">
-              <p role="status">Loading wallet…</p>
-            </main>
-          }
-          exitLabel={
-            location.pathname === "/operator/rewards"
-              ? "Back to wallet"
-              : "Back to community"
-          }
-          exitHref={
-            location.pathname === "/operator/rewards" ? "/wallet" : "/"
-          }
-          class="live-main"
-        >
-          <Show
-            when={location.pathname === "/operator/rewards"}
-            fallback={
-              <LazyRewardWallet
-                csrf={session()!.csrf}
-                onExit={() => location.assign("/")}
-              />
-            }
-          >
-            <LazyRewardOperator
-              csrf={session()!.csrf}
-              onExit={() => location.assign("/wallet")}
-            />
-          </Show>
-        </DeferredFeatureBoundary>
-      </Show>
-      <Show when={walletPage && (!session() || settling())}>
-        <main class="live-main">
-          <h1>Sign in to view your wallet</h1>
-          <p role="status">{status()}</p>
-        </main>
+      <Show when={walletPage}>
+        <WalletPage
+          pathname={location.pathname}
+          session={settling() ? null : session()}
+          ready={sessionReady()}
+          rewards={capabilities()?.rewards ?? (capabilities() ? false : null)}
+          rewardsReady={capabilitiesReady()}
+          status={status()}
+          canSignIn={signInAvailable()}
+          busy={busy() || settling()}
+          onSignIn={() => void startFreshSignIn()}
+        />
       </Show>
       <Show when={dancing().kind !== "none"}>
         <DeferredFeatureBoundary
@@ -1823,6 +1792,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           <LazyLearningPageMount
             communityId={boot()?.communityId ?? ""}
             route={learningRoute()}
+            artworkSrc={learningArtwork()}
             account={learningAccount()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
@@ -1942,7 +1912,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           logout={profileLogout}
           canSignIn={signInAvailable()}
           canSignOut={!!session() && !settling()}
-          walletAvailable={Boolean(boot() && capabilities()?.rewards === true)}
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}
           learningPolicy={capabilities()?.learningPolicy}

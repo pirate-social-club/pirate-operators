@@ -5,11 +5,7 @@ import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operato
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
-import {
-  clearPendingSpeechRequest,
-  pendingSpeechRequest,
-  retainPendingSpeechRequest,
-} from "./web2-speech.tsx";
+import { createSpeechKey } from "./web2-speech.tsx";
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
 import {
   clearPendingTelegramRequest,
@@ -30,11 +26,10 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   NamePage,
-  SpeechPage,
   StoragePage,
   type DnsRecordView,
-  type SpeechPageError,
 } from "./setup/setup-pages.tsx";
+import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -119,9 +114,6 @@ export function Web2Wizard() {
   const [token, setToken] = createSignal("");
   const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
-  const [speechKey, setSpeechKey] = createSignal("");
-  const [speechError, setSpeechError] = createSignal<SpeechPageError>();
-  const [pendingSpeech, setPendingSpeech] = createSignal(pendingSpeechRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -149,9 +141,21 @@ export function Web2Wizard() {
   };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const speech = () => view()?.speechCredential;
-  const speechDefinitiveOutcome = () =>
-    speech()?.definitiveObservation?.outcome ?? speech()?.observation?.outcome;
-  const speechReady = () => speech()?.state === "saved" && speechDefinitiveOutcome() === "ok";
+  const speechKey = createSpeechKey({
+    saved: speech,
+    busy: () => busy() || Boolean(view()?.busy),
+    live: () => continuation() && stage().page === "live",
+    act: speechAct,
+    onDone: () => {
+      if (continuation()) {
+        attempted.clear();
+        setFailure(null);
+        setSpeechDetour(false);
+      } else {
+        go("wallet");
+      }
+    },
+  });
   const telegram = () => view()?.telegram ?? null;
   const continuation = () => Boolean(view()?.selection);
   const installRunning = () => view()?.observation?.state === "running";
@@ -304,7 +308,7 @@ export function Web2Wizard() {
     if (!v?.dns?.selection) return "name";
     if (v.dns.control !== "verified") return "records";
     if (!storageReady() || pending()) return "storage";
-    if (!speechReady() || pendingSpeech()) return "speech";
+    if (!speechKey.accepted() || speechKey.pending()) return "speech";
     return "wallet";
   };
   function go(next: Screen) {
@@ -313,8 +317,7 @@ export function Web2Wizard() {
     setDomainError(false);
     setDnsNotice(undefined);
     setStorageError(undefined);
-    setSpeechKey("");
-    setSpeechError(undefined);
+    speechKey.clear();
     setConnectError(undefined);
     if (next === "add-domain") setDomainDraft(hostname());
     if (next === "name") setNameDraft(communityName());
@@ -331,8 +334,7 @@ export function Web2Wizard() {
     open: (step: SetupStep) => {
       if (step === "approve") return;
       if (continuation()) {
-        setSpeechKey("");
-        setSpeechError(undefined);
+        speechKey.clear();
         if (step === "storage") {
           setSpeechDetour(false);
           setStorageDetour(true);
@@ -397,7 +399,7 @@ export function Web2Wizard() {
   }
 
   // Media storage --------------------------------------------------------
-  const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechReady() ? "wallet" : "speech"));
+  const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechKey.accepted() ? "wallet" : "speech"));
   async function saveStorage() {
     setStorageError(undefined);
     const entered = token().trim();
@@ -445,20 +447,10 @@ export function Web2Wizard() {
     else setStorageError("unreachable");
   }
   // Required community speech key ----------------------------------------
-  const speechDone = () => {
-    if (continuation()) {
-      attempted.clear();
-      setFailure(null);
-      setSpeechDetour(false);
-    } else {
-      go("wallet");
-    }
-  };
   async function speechAct(
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
   ): Promise<Web2SpeechOutcome | null> {
-    if (busy() || view()?.busy) return null;
     setBusy(true);
     try {
       const snap = await send(action, input);
@@ -475,63 +467,11 @@ export function Web2Wizard() {
       } catch (lost) {
         if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
       }
-      return null;
+      throw e;
     } finally {
       setBusy(false);
     }
   }
-  async function saveSpeech() {
-    setSpeechError(undefined);
-    const entered = speechKey().trim();
-    const unconfirmedId = pendingSpeech();
-    if (unconfirmedId && !entered) {
-      const outcome = await speechAct("speech-reconcile", { requestId: unconfirmedId });
-      if (!outcome) return;
-      clearPendingSpeechRequest();
-      setPendingSpeech(null);
-      if (outcome.state === "saved") speechDone();
-      else setSpeechError("not-saved");
-      return;
-    }
-    if (!entered) {
-      if (speechReady()) return speechDone();
-      setSpeechError("empty");
-      return;
-    }
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    const requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    retainPendingSpeechRequest(requestId);
-    setPendingSpeech(requestId);
-    const baseGeneration = speech()?.state === "saved" ? (speech()?.generation ?? null) : null;
-    setSpeechKey("");
-    const outcome = await speechAct("speech-save", { apiKey: entered, requestId, baseGeneration });
-    if (!outcome) return;
-    clearPendingSpeechRequest();
-    setPendingSpeech(null);
-    if (outcome.state === "saved") speechDone();
-    else setSpeechError(outcome.state === "declined" ? "rejected" : "unreachable");
-  }
-  async function checkSavedSpeech() {
-    setSpeechError(undefined);
-    const outcome = await speechAct("speech-check", {});
-    if (!outcome) {
-      setSpeechError("unreachable");
-      return;
-    }
-    if (outcome.state === "ok") speechDone();
-    else setSpeechError(outcome.state === "declined" ? "revoked" : "unreachable");
-  }
-  const speechPageError = (): SpeechPageError | undefined =>
-    !busy() && pendingSpeech() && !speechKey().trim()
-      ? "unconfirmed"
-      : speechError() ??
-        (speech()?.state === "saved"
-          ? speechDefinitiveOutcome() === "declined"
-            ? "revoked"
-            : speech()?.observation?.outcome === "unavailable"
-              ? "saved-unchecked"
-              : undefined
-          : undefined);
 
   // Community Telegram bot (once live) -----------------------------------
   const telegramBusy = () => busy() || Boolean(view()?.busy);
@@ -1114,7 +1054,7 @@ export function Web2Wizard() {
     continuation() &&
     stage().page !== "live" &&
     !recoveringEffect() &&
-    (!speechReady() || Boolean(pendingSpeech()));
+    (!speechKey.accepted() || speechKey.pending() !== null);
   // Steps that need no decision run once per stage. Try again forgets the
   // attempt so the stage can run again.
   createEffect(
@@ -1314,28 +1254,25 @@ export function Web2Wizard() {
               <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
                   busy={busy()}
-                  error={speechPageError()}
+                  confirming={speechKey.confirming()}
+                  error={speechKey.error()}
                   onBack={
                     speechNeedsRepair()
                       ? undefined
                       : () => {
-                          setSpeechKey("");
-                          setSpeechError(undefined);
+                          speechKey.clear();
                           if (speechDetour()) setSpeechDetour(false);
                           else go("storage");
                         }
                   }
                   onCheckSaved={
-                    speech()?.state === "saved" && !pendingSpeech()
-                      ? () => void checkSavedSpeech()
+                    speech()?.state === "saved" && !speechKey.pending()
+                      ? () => void speechKey.checkSaved()
                       : undefined
                   }
-                  onContinue={() => void saveSpeech()}
-                  onInput={(value) => {
-                    setSpeechKey(value);
-                    setSpeechError(undefined);
-                  }}
-                  value={speechKey()}
+                  onContinue={() => void speechKey.save()}
+                  onInput={speechKey.input}
+                  value={speechKey.value()}
                 />
               </Match>
               <Match when={activeScreen() === "name"}>
@@ -1439,6 +1376,9 @@ export function Web2Wizard() {
               <Switch
                 fallback={
                   <StatusPage domain={new URL(s().origin).host} href={s().origin} kind="live">
+                    <Show when={speech()}>
+                      <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
+                    </Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
@@ -1463,6 +1403,23 @@ export function Web2Wizard() {
                   </StatusPage>
                 }
               >
+                <Match when={speechKey.open()}>
+                  <SpeechPage
+                    busy={busy() || Boolean(view()?.busy)}
+                    confirming={speechKey.confirming()}
+                    error={speechKey.error()}
+                    onBack={speechKey.leave}
+                    onCheckSaved={
+                      speech()?.state === "saved" && !speechKey.pending()
+                        ? () => void speechKey.checkSaved()
+                        : undefined
+                    }
+                    onContinue={() => void speechKey.save()}
+                    onInput={speechKey.input}
+                    replacing
+                    value={speechKey.value()}
+                  />
+                </Match>
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
                     busy={telegramBusy()}

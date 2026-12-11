@@ -1,5 +1,6 @@
 import { exact, insist } from "../../../packages/community/common.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
+import type { ElevenLabsKeyRefusal } from "../../../packages/speech/elevenlabs-refusal.ts";
 
 /** Wizard-facing orchestration of the community ElevenLabs speech key vault.
  * The vault is the durable record, so refresh and restart recovery read the
@@ -13,10 +14,12 @@ export interface Web2SpeechCredentialView {
   observation?: {
     outcome: "ok" | "declined" | "unavailable";
     checkedAt: number;
+    refusal?: ElevenLabsKeyRefusal;
   };
   definitiveObservation?: {
     outcome: "ok" | "declined";
     checkedAt: number;
+    refusal?: ElevenLabsKeyRefusal;
   };
 }
 
@@ -27,12 +30,12 @@ export type Web2SpeechOutcome =
       generation: number;
       recovered: boolean;
     }
-  | { action: "speech-save"; state: "declined" }
+  | ({ action: "speech-save"; state: "declined" } & ElevenLabsKeyRefusal)
   | { action: "speech-save"; state: "unavailable" }
   | { action: "speech-reconcile"; state: "saved"; generation: number }
   | { action: "speech-reconcile"; state: "not-saved" }
   | { action: "speech-check"; state: "ok" }
-  | { action: "speech-check"; state: "declined" }
+  | ({ action: "speech-check"; state: "declined" } & ElevenLabsKeyRefusal)
   | { action: "speech-check"; state: "unavailable" };
 
 export function createWeb2SpeechSetup(input: {

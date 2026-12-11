@@ -1,0 +1,84 @@
+// The Wallet in a community that has not turned rewards on. Ways it can fail a
+// member, all against the actual built app:
+// 1. There is no way to it: its tab or row is missing.
+// 2. It is a dead end: an error, another person's wallet, or a number that
+//    nothing has read.
+// 3. Signed out on a phone, nothing there signs in; signed in, it asks anyway.
+// 4. It asks the community for rewards that it does not have.
+import { expect, test } from "@playwright/test";
+import { origin, serveCommunity } from "./community-fixture.ts";
+import { noHorizontalOverflow } from "./community-controls.ts";
+
+const address = "0x" + "2".repeat(40);
+
+for (const [width, height] of [[390, 844], [1280, 900]] as const)
+  test(`a member reaches their wallet without rewards (${width})`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const state = await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+    await page.goto(origin);
+    const tab =
+      width < 768
+        ? page.getByRole("navigation", { name: "Primary navigation" }).getByRole("button", { name: "Wallet", exact: true })
+        : page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Wallet", exact: true });
+    await tab.click();
+    await expect(page).toHaveURL(origin + "/wallet");
+    await expect(page.getByRole("heading", { level: 1, name: "Wallet", exact: true })).toBeVisible();
+    await expect(tab).toHaveAttribute("aria-current", "page");
+    await expect(page.getByText("—", { exact: true })).toBeVisible();
+    await expect(page.getByText(/\$0|Rewards|Claim|unavailable/)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toHaveCount(0);
+    await noHorizontalOverflow(page);
+    await page.screenshot({ path: test.info().outputPath(`wallet-${width}.png`) });
+
+    await page.getByRole("button", { name: "Receive", exact: true }).click();
+    const sheet = page.getByRole("dialog");
+    await expect(sheet.getByText(address, { exact: true })).toBeAttached();
+    await expect(sheet.getByRole("img", { name: "Receive address QR code" })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath(`wallet-receive-${width}.png`) });
+    await sheet.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+
+    // The settings row leads here too.
+    await page.goto(origin + "/#/settings");
+    await page.getByRole("button", { name: "Wallet", exact: true }).last().click();
+    await expect(page).toHaveURL(origin + "/wallet");
+    await expect(page.locator("[data-member-wallet]")).toBeVisible();
+    expect(state.events.filter(({ path }) => path.startsWith("/api/rewards"))).toEqual([]);
+  });
+
+test("a visitor can sign in from the wallet, and a member is never asked to", async ({ page, context }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+  await page.goto(origin + "/wallet");
+  await expect(page.getByText("Sign in to view your wallet.", { exact: true })).toBeVisible();
+  const signIn = page.getByRole("main").getByRole("button", { name: "Sign in", exact: true });
+  await expect(signIn).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Receive" })).toHaveCount(0);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: test.info().outputPath("wallet-signed-out.png") });
+
+  // Held while it is unknown who this is: no flash of either answer.
+  const member = await context.newPage();
+  await member.setViewportSize({ width: 390, height: 844 });
+  await serveCommunity(member, true, false, false, "strict-origin", { songs: true });
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await member.route(origin + "/api/session", async (route) => {
+    await held;
+    await route.fallback();
+  });
+  await member.goto(origin + "/wallet");
+  await expect(member.getByRole("status").filter({ hasText: "Loading wallet…" })).toBeVisible();
+  await expect(member.getByText("Sign in to view your wallet.")).toHaveCount(0);
+  answer();
+  await expect(member.locator("[data-member-wallet]")).toBeVisible();
+});
+
+test("a community that cannot say whether it has rewards does not hide them", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+  await page.route(origin + "/api/rewards/**", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+  await page.goto(origin + "/wallet");
+  await expect(page.getByRole("heading", { name: "Wallet unavailable" })).toBeVisible();
+  await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
+});

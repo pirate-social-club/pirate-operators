@@ -285,6 +285,10 @@ export interface SetupRowProps {
   onAdd?: () => void;
   /** Accessible name of Add, such as "Add domain". */
   addLabel: string;
+  /** Text of Add when it is not the first time, such as "Replace". */
+  addText?: string;
+  /** Connected without a value to show: the tick joins the button. */
+  connected?: boolean;
   /** Open the connected value; it becomes a button. */
   onOpen?: () => void;
   /** Accessible name of that button. */
@@ -317,11 +321,14 @@ export function SetupRow(props: SetupRowProps) {
         when={props.value}
         fallback={
           <Button aria-label={props.addLabel} onClick={props.onAdd} size="sm" variant="outline">
-            Add
+            {props.addText ?? "Add"}
           </Button>
         }
       >
         <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 text-success" role="img" />
+      </Show>
+      <Show when={props.connected && !props.value}>
+        <IconCheckCircle aria-label="Connected" aria-hidden="false" class="size-6 shrink-0 text-success" role="img" />
       </Show>
     </div>
   );

@@ -143,7 +143,6 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
         communityId="harbor-collective"
         view="song"
         walletPage={false}
-        rewards
         practiceOpen={false}
         signedIn={props.signedIn ?? true}
         ready

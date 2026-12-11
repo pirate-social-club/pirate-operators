@@ -36,7 +36,6 @@ export function CommunityAppShell(props: {
   ownPublicProfile?: boolean;
   view: AppView;
   walletPage: boolean;
-  rewards: boolean;
   practiceOpen: boolean;
   signedIn: boolean;
   ready: boolean;
@@ -122,16 +121,7 @@ export function CommunityAppShell(props: {
   const items = (): SidebarItem[] => [
     { id: "home", label: "For You", href: "/#/", iconKind: "home" },
     { id: "songs", label: "Your Songs", href: "/#/songs", iconKind: "songs" },
-    ...(props.rewards
-      ? [
-          {
-            id: "wallet",
-            label: "Wallet",
-            href: "/wallet",
-            iconKind: "wallet" as const,
-          },
-        ]
-      : []),
+    { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
     {
       id: "notifications",
       label: "Notifications",
@@ -348,7 +338,6 @@ export function CommunityAppShell(props: {
             <div inert={props.practiceOpen}>
               <MobileFooterNav
                 forceMobile
-                showWallet={props.rewards}
                 showNotifications
                 signedIn={props.signedIn}
                 accountHandle={memberHandle()}

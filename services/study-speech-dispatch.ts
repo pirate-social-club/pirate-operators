@@ -1,6 +1,7 @@
 import type { Hex } from "viem";
 import { check } from "../packages/protocol/index.ts";
 import {
+  reportStudySpeechRefusal,
   StudySpeechError,
   type StudyTranscriber,
 } from "../packages/study/speech-transcriber.ts";
@@ -57,6 +58,7 @@ export async function dispatchStudySpeech(options: {
     );
     receipt = { state: "assessed", transcript };
   } catch (error) {
+    reportStudySpeechRefusal(error);
     receipt = {
       state:
         !dispatched ||
@@ -65,6 +67,9 @@ export async function dispatchStudySpeech(options: {
           : "uncertain",
       error:
         error instanceof StudySpeechError ? error.code : "speech_unavailable",
+      ...(error instanceof StudySpeechError && error.provider
+        ? { provider: error.provider }
+        : {}),
     };
   }
   const completed = completeStudySpeech(

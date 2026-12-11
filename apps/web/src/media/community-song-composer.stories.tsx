@@ -21,7 +21,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production CommunitySongComposer and CommunityComposerHost route states matching Paper Flows/Posts/Song launch (node ZTS-0): Song step, Uploading, Review (Song, Lyrics, Language), and distinct profile/community ErrorStates. There is no Release policy or videos step: every song can be used in members' videos and dances.",
+          "Production CommunitySongComposer and CommunityComposerHost route states matching Paper Flows/Posts/Song launch (node ZTS-0): Song step and its cover art, Uploading, Review (Song, Lyrics, Language), and distinct profile/community ErrorStates. There is no Release policy or videos step: every song can be used in members' videos and dances.",
       },
     },
   },
@@ -38,9 +38,18 @@ function fixtureMp3(name: string) {
   return new File([bytes], name, { type: "audio/mpeg" });
 }
 
+const cover = new File(
+  [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="darkslategray"/><stop offset="1" stop-color="burlywood"/></linearGradient></defs><path fill="url(#g)" d="M0 0h96v96H0z"/></svg>',
+  ],
+  "harbor-at-night-from-the-end-of-the-long-pier.jpg",
+  { type: "image/svg+xml" },
+);
+
 function ComposerPreview(props: {
   initialStep: 1 | 2;
   prefilled?: boolean;
+  cover?: "embedded" | "upload";
   uploading?: boolean;
   uploadProgress?: { completedFiles: number; totalFiles: number } | null;
   submitError?: string | null;
@@ -56,6 +65,13 @@ function ComposerPreview(props: {
           instrumentalAudioLabel: "midnight-waves-inst.mp3",
           vocalAudioUpload: fixtureMp3("midnight-waves-vocals.mp3"),
           vocalAudioLabel: "midnight-waves-vocals.mp3",
+          ...(props.cover
+            ? {
+                coverUpload: cover,
+                coverLabel: cover.name,
+                coverSource: props.cover,
+              }
+            : {}),
         }
       : {},
   );
@@ -148,6 +164,51 @@ export const SongStepEmpty: Story = {
 
 export const SongStepReady: Story = {
   render: () => <ComposerPreview initialStep={1} prefilled />,
+};
+
+// Paper shows the song's card with its cover; the cover has its own row so the
+// author can add, replace or remove it before Next.
+export const CoverFromAudioFile: Story = {
+  render: () => <ComposerPreview initialStep={1} prefilled cover="embedded" />,
+};
+
+export const CoverRemoved: Story = {
+  render: () => <ComposerPreview initialStep={1} prefilled cover="embedded" />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Remove cover art" }),
+    );
+    await expect(
+      await canvas.findByRole("button", { name: "Add cover art" }),
+    ).toBeVisible();
+    await expect(canvasElement.querySelector("[data-cover-preview]")).toBeNull();
+  },
+};
+
+export const OwnCover: Story = {
+  render: () => <ComposerPreview initialStep={1} prefilled cover="upload" />,
+};
+
+export const CoverRefused: Story = {
+  render: () => <ComposerPreview initialStep={1} prefilled />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.upload(
+      canvas.getByLabelText("Upload cover art"),
+      new File(["GIF89a"], "harbor.png", { type: "image/png" }),
+    );
+    await expect(
+      await canvas.findByText("Choose a JPEG, PNG or WebP image."),
+    ).toBeVisible();
+    await expect(
+      canvas.getByRole("button", { name: "Add cover art" }),
+    ).toBeEnabled();
+  },
+};
+
+export const ReviewWithCover: Story = {
+  render: () => <ComposerPreview initialStep={2} prefilled cover="upload" />,
 };
 
 export const Uploading: Story = {

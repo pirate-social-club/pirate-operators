@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { CommunityError } from "../../../packages/community/common.ts";
+import { createWizardServer } from "../server/http.ts";
+import type { Web2Setup } from "../server/web2-setup.ts";
+import { isWeb2SessionEnded } from "../src/setup/setup-failure.ts";
+import { saveRefusal } from "../src/setup/save-refusal.ts";
+import {
+  confirmsSpeechSave,
+  opensSpeechFirst,
+  speechErrorText,
+  speechShownError,
+} from "../src/setup/speech-step.ts";
+import { createWeb2WizardClient } from "../src/web2-api.ts";
+
+// Ways replacing the ElevenLabs key can fail the operator:
+// 1. A replacement that was never answered reads as saved because the earlier
+//    key is.
+// 2. A refused replacement leaves the operator checking a save that cannot
+//    have landed, or its refusal is hidden.
+// 3. A cut-off reply is taken for an answer.
+// 4. A refusal that names a fix is shown as a wrong key.
+// The browser tests cover the pages and the retries.
+
+const ok = { state: "saved", observation: { outcome: "ok" }, definitiveObservation: { outcome: "ok" } };
+const unanswered = { busy: false, entered: false, requested: true, saved: ok };
+
+test("an earlier saved key never answers for an unanswered replacement", () => {
+  assert.equal(speechShownError(unanswered), "unconfirmed");
+  assert.equal(confirmsSpeechSave(unanswered), true);
+  // Nor does a key ElevenLabs has since declined hide the question.
+  const declined = { state: "saved", definitiveObservation: { outcome: "declined" } };
+  assert.equal(speechShownError({ ...unanswered, saved: declined }), "unconfirmed");
+  // A live page asks again after a reload, until the operator leaves it.
+  const opens = (pending: string | null, left: string | null, live = true) => opensSpeechFirst({ live, pending, left });
+  assert.equal(opens("a", null), true);
+  assert.equal(opens("a", "a"), false);
+  assert.equal(opens("b", "a"), true);
+  assert.equal(opens(null, null), false);
+  assert.equal(opens("a", null, false), false);
+});
+
+test("the next press saves what was entered, and checks only an unanswered save", () => {
+  assert.equal(confirmsSpeechSave({ ...unanswered, entered: true }), false);
+  assert.equal(speechShownError({ ...unanswered, entered: true }), undefined);
+  assert.equal(confirmsSpeechSave({ ...unanswered, requested: false }), false);
+  assert.equal(confirmsSpeechSave({ ...unanswered, busy: true }), false);
+
+  const settled = { message: "Refused.", code: "speech_credential_key_invalid", settled: true };
+  const unsettled = { message: "This step did not complete.", settled: false };
+  assert.equal(confirmsSpeechSave({ ...unanswered, error: settled }), false);
+  assert.equal(confirmsSpeechSave({ ...unanswered, error: unsettled }), true);
+  assert.equal(speechShownError({ ...unanswered, error: unsettled }), unsettled);
+  for (const error of ["empty", "not-saved", "unreachable", { declined: { reason: "invalid_key" } }] as const) {
+    assert.equal(confirmsSpeechSave({ ...unanswered, requested: false, error }), false);
+    assert.equal(speechShownError({ ...unanswered, requested: false, error }), error);
+  }
+});
+
+test("each refusal says what to fix, about the entered key or the saved one", () => {
+  const said = (reason: "invalid_key" | "missing_permission" | "no_credits" | "refused", missing?: never[] | string[]) =>
+    [false, true].map(
+      (saved) => speechErrorText({ declined: { reason, ...(missing ? { missing } : {}) } as never, saved }).message,
+    );
+  assert.deepEqual(said("invalid_key"), [
+    "That key didn’t work. Copy it again.",
+    "ElevenLabs declined the saved key. Enter a new one.",
+  ]);
+  assert.deepEqual(said("missing_permission", ["forced_alignment", "speech_to_text"]), [
+    "That key needs Speech to Text and Forced Alignment. Turn them on in ElevenLabs.",
+    "The saved key needs Speech to Text and Forced Alignment. Turn them on in ElevenLabs.",
+  ]);
+  assert.equal(said("missing_permission", ["user_read"])[0], "That key needs User read. Turn it on in ElevenLabs.");
+  assert.equal(
+    said("missing_permission", ["user_read", "speech_to_text", "forced_alignment"])[0],
+    "That key needs Speech to Text, Forced Alignment and User read. Turn them on in ElevenLabs.",
+  );
+  assert.deepEqual(said("no_credits"), Array(2).fill("Your ElevenLabs account is out of credits."));
+  // A saved key's refusal is shown again after a reload.
+  const refusal = { reason: "missing_permission", missing: ["speech_to_text"] } as const;
+  const shown = speechShownError({
+    busy: false,
+    entered: false,
+    requested: false,
+    saved: {
+      state: "saved",
+      observation: { outcome: "unavailable" },
+      definitiveObservation: { outcome: "declined", refusal: { ...refusal, missing: [...refusal.missing] } },
+    },
+  });
+  assert.match(speechErrorText(shown!).message, /^The saved key needs Speech to Text\./);
+});
+
+test("only a whole, coded refusal through the real HTTP layer settles a save", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-speech-step-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let refusal: Error = new CommunityError("speech_credential_generation_changed", 409);
+  const web2 = {
+    snapshot: () => ({ schema: "pirate.web2-wizard-view/1", revision: 1, phase: "running", busy: false, recipients: [] }),
+    async send() {
+      throw refusal;
+    },
+    async settled() {},
+  } as unknown as Web2Setup;
+  const server = createWizardServer(
+    undefined,
+    dir,
+    { infisical: false, cloudflare: false },
+    { web2, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const client = (cut = (body: string) => body) =>
+    createWeb2WizardClient(async (input, init) => {
+      const reply = await fetch(`${origin}${String(input)}`, {
+        ...init,
+        headers: { ...(init?.headers as Record<string, string>), Origin: origin },
+      });
+      return new Response(cut(await reply.text()), { status: reply.status });
+    });
+  const snapshot = await client().state();
+  const apiKey = "sk_fixture_replacement_key";
+  const refused = async (cut?: (body: string) => string) => {
+    const error = await client(cut)
+      .send("speech-save", { apiKey, requestId: "a".repeat(32), baseGeneration: 1 }, snapshot)
+      .then(() => assert.fail("the save was refused"), (e: unknown) => e);
+    assert.equal(isWeb2SessionEnded(error), false);
+    const shown = saveRefusal(error);
+    assert.ok(!JSON.stringify(shown ?? null).includes(apiKey));
+    return shown;
+  };
+
+  assert.deepEqual(await refused(), {
+    message: "The key was changed in another tab. Enter it again.",
+    code: "speech_credential_generation_changed",
+    settled: true,
+  });
+  assert.equal((await refused((body) => body.slice(0, -1)))?.settled, false);
+  refusal = new CommunityError("speech_credential_key_invalid", 400);
+  assert.equal((await refused())?.message, "That doesn’t look like an ElevenLabs key. Copy it again.");
+  // The runner failed part way: the save may have landed.
+  refusal = new CommunityError("speech_credential_unavailable", 503);
+  assert.equal((await refused())?.settled, false);
+  refusal = new Error(`disk failed while writing ${apiKey}`);
+  const failed = await refused();
+  assert.equal(failed?.settled, false);
+  assert.equal(failed?.code, undefined);
+
+  // A reply cut off inside a 200 is no answer at all.
+  const whole = JSON.stringify({ available: true, csrf: "a".repeat(64), view: { revision: 1 } });
+  for (const body of [whole.slice(0, -1), "", null]) {
+    const cut = createWeb2WizardClient(async () => new Response(body, { status: 200 }));
+    const error = await cut
+      .send("speech-save", { apiKey, requestId: "a".repeat(32), baseGeneration: 1 }, JSON.parse(whole))
+      .then(() => assert.fail("the reply was incomplete"), (e: unknown) => e);
+    assert.equal(saveRefusal(error), undefined);
+  }
+});

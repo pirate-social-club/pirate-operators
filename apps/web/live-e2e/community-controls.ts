@@ -70,6 +70,10 @@ export async function retainedRelease(page: Page, accountId: string) {
             new TextEncoder().encode(JSON.stringify(value.body)).buffer,
           ),
           hashes: value.hashes,
+          cover: value.cover && {
+            stored: value.cover.stored,
+            name: value.cover.file?.name ?? null,
+          },
           pending: value.pending,
           submissionId: value.submissionId,
           postId: value.postId,
