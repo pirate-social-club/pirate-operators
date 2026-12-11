@@ -139,6 +139,14 @@ import {
 const GEN4_SOURCE_HEAD = "ccc51085a57ee9ae7330401d8009c676b4d41245";
 const GEN5_SOURCE_HEAD = "5".repeat(40);
 const CONSENT_TEXT = "Private practice and review terms.";
+/** Song 1's words. The second and third are the ones a provider mishears. */
+export const SONG_LYRICS = [
+  "First line of the preserved song",
+  "There's nothin' to them but that blue refrain",
+  "Those jazzin' blues are driving me insane",
+  "Second line survives upgrade",
+  "Harbor lights are calling me home",
+];
 /** One 24 ms MPEG-1 Layer III frame at 48 kHz and 128 kbit/s. */
 const MP3_FRAME_BYTES = 384;
 
@@ -445,6 +453,7 @@ export async function createBranchBInstallation(t: TestContext) {
     sourceHead: string,
     imageId: string,
     marker: string,
+    studyGraderV5: boolean,
   ) =>
     createImmutableReleaseTree(
       releaseRoot,
@@ -453,6 +462,7 @@ export async function createBranchBInstallation(t: TestContext) {
       imageId,
       await loadMigrationAndSchemaPlan(hash("release-tree:" + marker), {
         privateDance: true,
+        studyGraderV5,
       }),
       marker,
       trust,
@@ -465,12 +475,14 @@ export async function createBranchBInstallation(t: TestContext) {
     GEN4_SOURCE_HEAD,
     gen4ImageId,
     "branch-b-gen4",
+    false,
   );
   const gen5Bootstrap = await releaseTree(
     dirs.gen2Release,
     GEN5_SOURCE_HEAD,
     gen5ImageId,
     "branch-b-gen5",
+    true,
   );
 
   const daemonId = "DAEMON-BRANCH-B-UPGRADE-01";
@@ -907,7 +919,7 @@ export async function createBranchBInstallation(t: TestContext) {
     options: {
       method?: string;
       headers?: Record<string, string>;
-      body?: string;
+      body?: string | Uint8Array;
     } = {},
   ) =>
     httpsCall({
@@ -993,6 +1005,7 @@ export async function createBranchBInstallation(t: TestContext) {
     audioBytes,
     configurationRevision: 2,
     allowsDerivatives: true,
+    lyrics: SONG_LYRICS.join("\n"),
   });
   const publishTxHash = await publishDisposableSong(
     hosted,
@@ -1060,7 +1073,7 @@ export async function createBranchBInstallation(t: TestContext) {
   const rendition = randomBytes(48_000);
   const stemBytes = {
     instrumental: new Uint8Array(randomBytes(6_000)),
-    vocals: new Uint8Array(randomBytes(5_000)),
+    vocals: realMp3(500),
   };
 
   await stopContainer(gen4ContainerId);
@@ -1076,7 +1089,7 @@ export async function createBranchBInstallation(t: TestContext) {
       now: hosted.state.clock,
     });
     for (const [slot, bytes] of Object.entries(stemBytes)) {
-      const sha256 = sha256Hex(bytes);
+      const sha256 = "0x" + sha256Hex(bytes);
       const objectKey = `submissions/${submissionId}/${slot}.mp3`;
       const stored = await media.put(objectKey, bytes, {
         customMetadata: { sha256 },
@@ -1699,6 +1712,9 @@ export async function createBranchBInstallation(t: TestContext) {
     serviceConfigurationFile,
     journalPath: join(dirs.plan, "web2-upgrade-journal.json"),
     call,
+    durableScope,
+    studyProfileHash,
+    freshSafeBlock,
     writeOperation,
     restartControlService,
     reopenJournal,

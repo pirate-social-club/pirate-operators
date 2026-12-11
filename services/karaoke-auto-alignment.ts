@@ -1,0 +1,226 @@
+// Times a Web2 community's published songs for Karaoke without asking the host
+// to sign for each one. The host opted in by selecting Karaoke and saving an
+// ElevenLabs key, so every published song with a vocal gets its one forced
+// alignment: right after publication, and again on each maintenance tick until
+// it has one. Songs published before this existed are found the same way.
+import type { Hex } from "viem";
+import { hashJson, insist } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import type { PublicReadPorts } from "./community-public.ts";
+import {
+  alignPublishedSong,
+  publishedLyrics,
+  publishedStem,
+  type AlignmentSendPorts,
+} from "./karaoke-song.ts";
+import type { KaraokeEnv } from "./karaoke-community.ts";
+import {
+  reserveCommunitySpeech,
+  type SpeechAdmissionEnv,
+} from "./study-speech-reservation.ts";
+
+/** How long a song waits after a send the provider refused or never got. */
+export const ALIGNMENT_RETRY_MS = 15 * 60 * 1000;
+/** The one send, including its upload and the provider's answer. */
+const ALIGNMENT_SEND_MS = 120 * 1000;
+/** Answered by the host's speech proxy, never by the provider. */
+export const SPEECH_READY_URL = "https://api.elevenlabs.io/ready";
+
+export type AlignmentSpeechEnv = SpeechAdmissionEnv &
+  Pick<KaraokeEnv, "KARAOKE_SERVICE_MODE" | "KARAOKE_SPEECH_BUDGET"> & {
+    COMMUNITY_SPEECH_SERVICE?: AlignmentSendPorts["speechService"];
+  };
+
+/** The speech budget one alignment uses, taken just before it is sent. */
+export function alignmentSpeech(
+  env: AlignmentSpeechEnv,
+  requestId: string,
+  payloadDigest: Hex,
+) {
+  let reservation:
+    | Awaited<ReturnType<typeof reserveCommunitySpeech>>
+    | undefined;
+  return {
+    beforeSend:
+      env.KARAOKE_SERVICE_MODE === "internal"
+        ? async () => {
+            if (env.SPEECH_ADMISSION_CONFIG && env.SPEECH_BUDGET) {
+              reservation = await reserveCommunitySpeech(
+                env,
+                "website-karaoke",
+                requestId,
+                payloadDigest,
+              );
+              return;
+            }
+            insist(
+              env.KARAOKE_SPEECH_BUDGET,
+              "speech_budget_unconfigured",
+              503,
+            );
+            await env.KARAOKE_SPEECH_BUDGET.getByName(
+              "elevenlabs-service",
+            ).claim();
+          }
+        : undefined,
+    /** An alignment still planned was never made, so it costs nothing. */
+    async settle(state: string) {
+      await reservation?.resolve(
+        state === "planned" ? "refused" : "succeeded",
+        { schema: "pirate.song-alignment/1", state },
+      );
+    },
+    async abandon() {
+      await reservation
+        ?.resolve("unknown", {
+          schema: "pirate.song-alignment/1",
+          outcome: "failed",
+        })
+        .catch(() => undefined);
+    },
+  };
+}
+
+interface Candidate {
+  post_id: Hex;
+  state: string | null;
+  started_at: number | null;
+}
+/** Published songs with a sealed vocal and no settled alignment. A running one
+ * belongs to whoever claimed it; uncertain and unavailable ones have had their
+ * call and are never sent again. */
+async function unalignedSongs(
+  db: D1Database,
+  communityId: string,
+  nowMs: number,
+) {
+  return (
+    await db
+      .prepare(
+        `SELECT s.post_id,a.state,a.started_at FROM media_submissions s
+      JOIN publication_jobs j ON j.submission_id=s.submission_id
+      JOIN media_stems m ON m.submission_id=s.submission_id
+      LEFT JOIN song_alignments a ON a.community_id=?1 AND a.post_id=s.post_id
+      WHERE s.upload_state='sealed' AND j.phase='published'
+      AND json_extract(j.authority_json,'$.communityId')=?1
+      AND m.slot='vocals' AND m.state='sealed'
+      AND (a.state IS NULL OR a.state='received'
+        OR (a.state='planned' AND COALESCE(a.started_at,0)<=?2))
+      ORDER BY s.created_at,s.submission_id`,
+      )
+      .bind(communityId, nowMs - ALIGNMENT_RETRY_MS)
+      .all<Candidate>()
+  ).results;
+}
+
+/** Whether the host's speech proxy is up and holds a usable key. Asked before
+ * a song claims its one call, so neither a host that is still starting nor a
+ * missing key can spend it. */
+async function speechReady(
+  service: NonNullable<AlignmentSendPorts["speechService"]>,
+) {
+  try {
+    const response = await service.fetch(
+      new Request(SPEECH_READY_URL, { method: "POST" }),
+    );
+    await response.body?.cancel();
+    return response.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+function warn(event: string, detail: Record<string, unknown> = {}) {
+  console.warn(JSON.stringify({ event, ...detail }));
+}
+const codeOf = (error: unknown) =>
+  error instanceof Error && error.message
+    ? error.message
+    : "karaoke_alignment_unavailable";
+
+/**
+ * Aligns published songs that still need it, sending at most one per call so a
+ * tick stays short. Never throws: a song that cannot be aligned yet waits for
+ * the next call, and nothing else in the caller depends on it.
+ */
+export async function alignUntimedSongs(input: {
+  env: AlignmentSpeechEnv;
+  db: D1Database;
+  media: R2Bucket;
+  config: CommunityConfig;
+  reads: PublicReadPorts;
+  now?: () => number;
+}) {
+  const { env, db, media, config, reads } = input,
+    now = input.now ?? Date.now,
+    service = env.COMMUNITY_SPEECH_SERVICE,
+    outcomes: Array<{ postId: Hex; state: string }> = [];
+  try {
+    if (!service) return outcomes;
+    const songs = await unalignedSongs(db, config.communityId, now());
+    if (!songs.length) return outcomes;
+    const ready =
+      songs.some((song) => song.state !== "received") &&
+      (await speechReady(service));
+    if (!ready) warn("karaoke_alignment_waiting_for_speech");
+    for (const song of songs) {
+      // A saved answer needs no provider, so it finishes even without one.
+      if (!ready && song.state !== "received") continue;
+      try {
+        const { state } = await alignOne(input, service, song.post_id, now());
+        outcomes.push({ postId: song.post_id, state });
+        if (state !== "complete")
+          warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
+        if (song.state !== "received") break;
+      } catch (error) {
+        warn("karaoke_alignment_deferred", {
+          postId: song.post_id,
+          code: codeOf(error),
+        });
+      }
+    }
+  } catch (error) {
+    warn("karaoke_alignment_sweep_failed", { code: codeOf(error) });
+  }
+  return outcomes;
+}
+
+async function alignOne(
+  input: Parameters<typeof alignUntimedSongs>[0],
+  service: NonNullable<AlignmentSendPorts["speechService"]>,
+  postId: Hex,
+  startedMs: number,
+) {
+  const { env, db, media, config, reads, now } = input,
+    lyrics = await publishedLyrics(db, config, reads, postId),
+    stem = await publishedStem(db, config.communityId, postId, "vocals"),
+    authority = hashJson({
+      schema: "pirate.song-alignment-host-authority/1",
+      communityId: config.communityId,
+      postId,
+      lyricsRevision: lyrics.revision,
+      lyricsSha256: hashJson(lyrics),
+      vocalSha256: stem.sha256,
+    }),
+    // Each attempt reserves under its own name; a reservation sends once.
+    speech = alignmentSpeech(
+      env,
+      `alignment:${postId}:${lyrics.revision}:${startedMs}`,
+      authority,
+    );
+  try {
+    const aligned = await alignPublishedSong(
+      db,
+      media,
+      config,
+      { postId, lyrics, stem },
+      { hash: authority, expiresAtMs: startedMs + ALIGNMENT_SEND_MS },
+      { beforeSend: speech.beforeSend, speechService: service, now },
+    );
+    await speech.settle(aligned.state);
+    return aligned;
+  } catch (error) {
+    await speech.abandon();
+    throw error;
+  }
+}

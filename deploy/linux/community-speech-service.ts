@@ -12,6 +12,20 @@ const ALLOWED_SPEECH_PATHS = new Set([
   "/v1/single-use-token/realtime_scribe",
 ]);
 
+/** Connection failures that end before any byte of the request is sent. */
+const UNSENT_CODES = new Set([
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+const neverSent = (error: unknown) => {
+  const cause = error instanceof Error ? (error.cause ?? error) : undefined;
+  return UNSENT_CODES.has(String((cause as { code?: unknown })?.code));
+};
+
 export interface CommunitySpeechServiceInputs {
   vault: Pick<CommunitySpeechCredential, "useApiKey">;
   upstreamOrigin?: string;
@@ -33,6 +47,19 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/ready") {
+      // Whether a request could be sent now. Nothing reaches the provider.
+      const ready = await input.vault
+        .useApiKey(async (apiKey) => apiKey.length > 0)
+        .catch(() => false);
+      return Response.json(
+        ready ? { ready: true } : { error: "speech_credential_unavailable" },
+        {
+          status: ready ? 200 : 503,
+          headers: { "cache-control": "no-store" },
+        },
+      );
+    }
     if (request.method !== "POST" || !ALLOWED_SPEECH_PATHS.has(url.pathname)) {
       return Response.json(
         { error: "not_found" },
@@ -54,6 +81,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     const contentType = request.headers.get("content-type");
     const accept = request.headers.get("accept");
 
+    let sending = false;
     try {
       const upstream = await input.vault.useApiKey(async (apiKey) => {
         insist(apiKey.length > 0, "speech_credential_unavailable", 503);
@@ -62,6 +90,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         if (contentType) headers.set("content-type", contentType);
         if (accept) headers.set("accept", accept);
         const target = `${upstreamOrigin}${url.pathname}${url.search}`;
+        sending = true;
         return send(
           new Request(target, {
             method: "POST",
@@ -80,20 +109,16 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         headers: replyHeaders,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        message.includes("not_configured") ||
-        message.includes("speech_credential_missing") ||
-        message.includes("speech_credential_unavailable") ||
-        message.includes("no_saved")
-      ) {
-        return Response.json(
-          { error: "speech_credential_unavailable" },
-          { status: 503, headers: { "cache-control": "no-store" } },
-        );
-      }
+      // speech_proxy_unavailable means the provider may have the request. The
+      // other two mean it certainly does not, so a caller may send again.
       return Response.json(
-        { error: "speech_proxy_unavailable" },
+        {
+          error: !sending
+            ? "speech_credential_unavailable"
+            : neverSent(error)
+              ? "speech_provider_unreachable"
+              : "speech_proxy_unavailable",
+        },
         { status: 503, headers: { "cache-control": "no-store" } },
       );
     }
