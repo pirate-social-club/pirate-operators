@@ -189,7 +189,7 @@ test("late token after abort never upgrades", bounded, async (t) => {
   assert.equal(f.counts().upgrades, 0);
 });
 test("timely HTTP refusals retain exact evidence", bounded, async (t) => {
-  for (const status of [400, 401, 403, 413, 415, 422, 429, 500])
+  for (const status of [400, 401, 402, 403, 413, 415, 422, 429, 500])
     await t.test(String(status), async (t) => {
       const f = await fixture(t, (_q, s) => {
         s.writeHead(status);

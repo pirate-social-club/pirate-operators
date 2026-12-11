@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { readdir } from "node:fs/promises";
 import {
@@ -11,6 +11,12 @@ import {
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { insist } from "../../packages/community/common.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
+import type { ElevenLabsKeyRefusal } from "../../packages/speech/elevenlabs-refusal.ts";
+import {
+  checkElevenLabsAccess,
+  DEFAULT_ELEVENLABS_VERIFY_URL,
+  type SpeechProbeTransport,
+} from "./community-speech-access.ts";
 
 /** Community-owned ElevenLabs speech credential custody. The paired host holds
  * the community's own ElevenLabs API key in this encrypted store; only local
@@ -21,51 +27,12 @@ import type { createManagedKeyClient } from "./managed-key-channel.ts";
  * submitted plaintext first, and only a passing check is committed as a new
  * generation. A lost reply is recovered by requestId without re-entering the
  * key, and a failed replacement never disturbs the previously committed key. */
-export const DEFAULT_ELEVENLABS_VERIFY_URL = "https://api.elevenlabs.io/v1/user";
-
-export type SpeechProbeTransport = (request: Request) => Promise<Response>;
-
-export type SpeechAccessOutcome =
-  | { state: "ok"; responseSha256: string }
-  | { state: "declined" }
-  | { state: "unavailable" };
-
-export async function checkElevenLabsAccess(
-  apiKey: string,
-  send: SpeechProbeTransport = (request) => fetch(request),
-  verifyUrl = DEFAULT_ELEVENLABS_VERIFY_URL,
-): Promise<SpeechAccessOutcome> {
-  try {
-    const request = new Request(verifyUrl, {
-      method: "GET",
-      headers: {
-        "xi-api-key": apiKey,
-        accept: "application/json",
-      },
-      redirect: "error",
-    });
-    const response = await send(request);
-    if (response.status === 401 || response.status === 403) {
-      return { state: "declined" };
-    }
-    if (response.status !== 200) {
-      return { state: "unavailable" };
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > 256 * 1024) {
-      return { state: "unavailable" };
-    }
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { state: "unavailable" };
-    }
-    const responseSha256 =
-      "0x" + createHash("sha256").update(bytes).digest("hex");
-    return { state: "ok", responseSha256 };
-  } catch {
-    return { state: "unavailable" };
-  }
-}
+export {
+  checkElevenLabsAccess,
+  DEFAULT_ELEVENLABS_VERIFY_URL,
+  type SpeechAccessOutcome,
+  type SpeechProbeTransport,
+} from "./community-speech-access.ts";
 
 export interface CommunitySpeechCredentialInputs {
   directory: string;
@@ -86,10 +53,12 @@ export interface CommunitySpeechGeneration {
   observation: {
     outcome: "ok" | "declined" | "unavailable";
     checkedAt: number;
+    refusal?: ElevenLabsKeyRefusal;
   };
   definitiveObservation: {
     outcome: "ok" | "declined";
     checkedAt: number;
+    refusal?: ElevenLabsKeyRefusal;
   };
 }
 
@@ -99,6 +68,8 @@ interface ObservationRecord {
   sequence: number;
   outcome: "ok" | "declined" | "unavailable";
   responseSha256?: string;
+  /** Why ElevenLabs declined the key; absent from older observations. */
+  refusal?: ElevenLabsKeyRefusal;
   checkedAt: number;
 }
 
@@ -228,6 +199,7 @@ export async function createCommunitySpeechCredential(
         ? {
             outcome: latest.outcome,
             checkedAt: latest.checkedAt,
+            ...(latest.refusal ? { refusal: latest.refusal } : {}),
           }
         : {
             outcome: "ok",
@@ -237,6 +209,7 @@ export async function createCommunitySpeechCredential(
         ? {
             outcome: definitive.outcome as "ok" | "declined",
             checkedAt: definitive.checkedAt,
+            ...(definitive.refusal ? { refusal: definitive.refusal } : {}),
           }
         : {
             outcome: "ok",
@@ -256,7 +229,7 @@ export async function createCommunitySpeechCredential(
       baseGeneration: number | null;
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean }
-      | { state: "declined" }
+      | ({ state: "declined" } & ElevenLabsKeyRefusal)
       | { state: "unavailable" }
     > {
       assert(!disposed);
@@ -284,8 +257,7 @@ export async function createCommunitySpeechCredential(
         409,
       );
       const outcome = await checkElevenLabsAccess(apiKey, send, verifyUrl);
-      if (outcome.state === "declined") return { state: "declined" };
-      if (outcome.state === "unavailable") return { state: "unavailable" };
+      if (outcome.state !== "ok") return outcome;
       const generation = (list[list.length - 1] ?? 0) + 1;
       const value = Buffer.from(apiKey, "utf8");
       const iv = randomBytes(12);
@@ -385,24 +357,24 @@ export async function createCommunitySpeechCredential(
     async recheckActive(): Promise<
       | { state: "missing" }
       | { state: "ok" }
-      | { state: "declined" }
+      | ({ state: "declined" } & ElevenLabsKeyRefusal)
       | { state: "unavailable" }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
       const record = await active();
       if (!record) return { state: "missing" };
-      const outcome = await api.useApiKey(async (apiKey) => {
-        const probe = await checkElevenLabsAccess(apiKey, send, verifyUrl);
-        return probe.state === "ok"
+      const outcome = await api.useApiKey(
+        (apiKey) => checkElevenLabsAccess(apiKey, send, verifyUrl),
+        record.generation,
+      );
+      const refusal: ElevenLabsKeyRefusal | undefined =
+        outcome.state === "declined"
           ? {
-              state: "ok" as const,
-              responseSha256: probe.responseSha256,
+              reason: outcome.reason,
+              ...(outcome.missing ? { missing: outcome.missing } : {}),
             }
-          : probe.state === "declined"
-            ? { state: "declined" as const }
-            : { state: "unavailable" as const };
-      }, record.generation);
+          : undefined;
       const sequence = ((await observations()).pop() ?? 0) + 1;
       await immutableRecord(
         input.directory,
@@ -415,15 +387,12 @@ export async function createCommunitySpeechCredential(
           ...(outcome.state === "ok"
             ? { responseSha256: outcome.responseSha256 }
             : {}),
+          ...(refusal ? { refusal } : {}),
           checkedAt: now(),
         } satisfies ObservationRecord,
         input.lease,
       );
-      return outcome.state === "ok"
-        ? { state: "ok" }
-        : outcome.state === "declined"
-          ? { state: "declined" }
-          : { state: "unavailable" };
+      return outcome.state === "ok" ? { state: "ok" } : outcome;
     },
 
     async activeGeneration(): Promise<number | null> {

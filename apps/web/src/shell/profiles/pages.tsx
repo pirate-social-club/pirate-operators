@@ -1,5 +1,6 @@
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
+import { songArtworkSrc } from "../song-artwork.ts";
 import { CommunityAccountSettings } from "./settings.tsx";
 export { CommunityAccountSettings } from "./settings.tsx";
 import {
@@ -46,7 +47,6 @@ export interface CommunityAccountProps {
   canSignIn: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
   canSignOut?: boolean;
-  walletAvailable: boolean;
   /** Get handle: shown on your own profile until a .pirate handle settles. */
   canGetHandle?: boolean;
   getHandle?: () => void;
@@ -104,6 +104,7 @@ function activityDependencies(
             kind: "song" as const,
             title: song.manifest.title,
             mediaTitle: song.manifest.title,
+            mediaSrc: songArtworkSrc(song),
             body: "",
             technicalAuthorId: song.manifest.authorId,
             authorHandle: page.profile.displayName ?? fallbackUserName(page.profile.authorId),

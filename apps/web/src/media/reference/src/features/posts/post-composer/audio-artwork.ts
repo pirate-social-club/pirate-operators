@@ -1,11 +1,21 @@
-// Embedded audio metadata (ID3) extraction. Artwork parsing is ported from the
-// reviewed composer parser; title-frame extraction shares the same bounded
-// frame walk. Framework-free byte parsing.
+// Embedded audio metadata (ID3v2) extraction: the cover picture and the title.
+// Framework-free byte parsing. Tags come from any tagger ever written, so a
+// field that does not hold what it claims is skipped, never guessed at.
+
+import {
+  artworkType,
+  type ArtworkType,
+} from "../../../../../../../../../packages/community/artwork-image.ts";
 
 export type EmbeddedArtwork = {
   data: Uint8Array;
-  mimeType: string;
+  mimeType: ArtworkType;
 };
+
+/** A cover and a few text fields; a tag above this is not one. */
+const MAX_TAG_BYTES = 16 * 1024 * 1024;
+const TAG_HEADER = 10;
+const FRONT_COVER = 3;
 
 function readSynchsafeInt(bytes: Uint8Array, offset: number): number {
   return (
@@ -32,23 +42,6 @@ function readUint32(bytes: Uint8Array, offset: number): number {
   );
 }
 
-function ascii(bytes: Uint8Array, start: number, length: number): string {
-  let value = "";
-  for (let index = 0; index < length; index += 1) {
-    const code = bytes[start + index]!;
-    if (code === 0) break;
-    value += String.fromCharCode(code);
-  }
-  return value;
-}
-
-function findSingleNull(bytes: Uint8Array, start: number): number {
-  for (let index = start; index < bytes.length; index += 1) {
-    if (bytes[index] === 0) return index;
-  }
-  return -1;
-}
-
 function findTextTerminator(
   bytes: Uint8Array,
   start: number,
@@ -60,125 +53,137 @@ function findTextTerminator(
     }
     return -1;
   }
-
-  return findSingleNull(bytes, start);
+  return bytes.indexOf(0, start);
 }
 
-function extensionForMimeType(mimeType: string): string {
-  if (mimeType === "image/png") return "png";
-  if (mimeType === "image/webp") return "webp";
-  if (mimeType === "image/gif") return "gif";
-  return "jpg";
-}
-
-function fileBaseName(name: string): string {
-  const dotIndex = name.lastIndexOf(".");
-  return (dotIndex > 0 ? name.slice(0, dotIndex) : name).trim() || "audio";
-}
-
-function parseApicFrame(frame: Uint8Array): EmbeddedArtwork | null {
-  if (frame.length < 5) return null;
-
-  const encoding = frame[0]!;
-  const mimeEnd = findSingleNull(frame, 1);
-  if (mimeEnd === -1 || mimeEnd + 2 >= frame.length) return null;
-
-  const mimeType = ascii(frame, 1, mimeEnd - 1).toLowerCase();
-  const descriptionStart = mimeEnd + 2;
-  const descriptionEnd = findTextTerminator(frame, descriptionStart, encoding);
-  const imageStart =
-    descriptionEnd === -1
-      ? descriptionStart
-      : descriptionEnd + (encoding === 1 || encoding === 2 ? 2 : 1);
-
-  if (imageStart >= frame.length || !mimeType.startsWith("image/")) return null;
-
-  return {
-    data: frame.slice(imageStart),
-    mimeType,
-  };
-}
-
-function parsePicFrame(frame: Uint8Array): EmbeddedArtwork | null {
-  if (frame.length < 6) return null;
-
-  const encoding = frame[0]!;
-  const format = ascii(frame, 1, 3).toUpperCase();
-  const mimeType = format === "PNG" ? "image/png" : "image/jpeg";
-  const descriptionStart = 5;
-  const descriptionEnd = findTextTerminator(frame, descriptionStart, encoding);
-  const imageStart =
-    descriptionEnd === -1
-      ? descriptionStart
-      : descriptionEnd + (encoding === 1 || encoding === 2 ? 2 : 1);
-
-  if (imageStart >= frame.length) return null;
-
-  return {
-    data: frame.slice(imageStart),
-    mimeType,
-  };
-}
-
-function* iterateId3Frames(bytes: Uint8Array): Generator<{
-  frame: Uint8Array;
-  id: string;
-  majorVersion: number;
-}> {
-  if (bytes.length < 10 || ascii(bytes, 0, 3) !== "ID3") return;
-
-  const majorVersion = bytes[3]!;
-  const tagSize = readSynchsafeInt(bytes, 6);
-  const tagEnd = Math.min(bytes.length, 10 + tagSize);
-  let offset = 10;
-
-  while (offset < tagEnd) {
-    if (majorVersion === 2) {
-      if (offset + 6 > tagEnd) return;
-      const frameId = ascii(bytes, offset, 3);
-      const frameSize = readUint24(bytes, offset + 3);
-      offset += 6;
-      if (!frameId.trim() || frameSize <= 0 || offset + frameSize > tagEnd)
-        return;
-      yield {
-        frame: bytes.slice(offset, offset + frameSize),
-        id: frameId,
-        majorVersion,
-      };
-      offset += frameSize;
-      continue;
-    }
-
-    if (offset + 10 > tagEnd) return;
-    const frameId = ascii(bytes, offset, 4);
-    const frameSize =
-      majorVersion === 4
-        ? readSynchsafeInt(bytes, offset + 4)
-        : readUint32(bytes, offset + 4);
-    offset += 10;
-    if (!frameId.trim() || frameSize <= 0 || offset + frameSize > tagEnd)
-      return;
-    yield {
-      frame: bytes.slice(offset, offset + frameSize),
-      id: frameId,
-      majorVersion,
-    };
-    offset += frameSize;
+/** Undoes ID3 "unsynchronisation": a zero was stuffed after every 0xff. */
+function resynchronise(bytes: Uint8Array): Uint8Array {
+  const result = new Uint8Array(bytes.length);
+  let length = 0;
+  for (let index = 0; index < bytes.length; index += 1) {
+    result[length++] = bytes[index]!;
+    if (bytes[index] === 0xff && bytes[index + 1] === 0) index += 1;
   }
+  return result.subarray(0, length);
+}
+
+/** The bytes the tag at the start of `header` takes up, or 0 without one. */
+function tagLength(header: Uint8Array): number {
+  const major = header[3]!;
+  if (
+    header.length < TAG_HEADER ||
+    header[0] !== 0x49 ||
+    header[1] !== 0x44 ||
+    header[2] !== 0x33 ||
+    major < 2 ||
+    major > 4
+  )
+    return 0;
+  const length = TAG_HEADER + readSynchsafeInt(header, 6);
+  return length > MAX_TAG_BYTES ? 0 : length;
+}
+
+const isFrameId = (bytes: Uint8Array, offset: number, length: 3 | 4) => {
+  for (let index = offset; index < offset + length; index += 1) {
+    const code = bytes[index];
+    if (
+      code === undefined ||
+      !((code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39))
+    )
+      return false;
+  }
+  return true;
+};
+
+/** ID3v2.4 sizes hold seven bits a byte. Several taggers wrote eight. */
+function readFrameSizeV4(bytes: Uint8Array, offset: number): number {
+  const plain = readUint32(bytes, offset);
+  if ((plain & 0x80808080) !== 0) return plain;
+  const synchsafe = readSynchsafeInt(bytes, offset);
+  if (synchsafe === plain) return plain;
+  const lands = (size: number) => {
+    const next = offset + 6 + size;
+    return next === bytes.length || bytes[next] === 0 || isFrameId(bytes, next, 4);
+  };
+  return !lands(synchsafe) && lands(plain) ? plain : synchsafe;
+}
+
+type Id3Frame = { id: string; frame: Uint8Array };
+
+function* iterateId3Frames(bytes: Uint8Array): Generator<Id3Frame> {
+  const length = tagLength(bytes);
+  if (!length) return;
+  const major = bytes[3]!;
+  const flags = bytes[5]!;
+  let body = bytes.subarray(TAG_HEADER, Math.min(bytes.length, length));
+  // Through v2.3 the whole tag is unsynchronised; v2.4 marks each frame.
+  if (flags & 0x80 && major < 4) body = resynchronise(body);
+  let offset = 0;
+  if (flags & 0x40) {
+    if (major === 2 || body.length < 4) return;
+    offset =
+      major === 4 ? readSynchsafeInt(body, 0) : 4 + readUint32(body, 0);
+  }
+
+  const idLength = major === 2 ? 3 : 4;
+  const headerLength = major === 2 ? 6 : 10;
+  while (offset + headerLength <= body.length) {
+    if (!isFrameId(body, offset, idLength)) return;
+    const id = String.fromCharCode(...body.subarray(offset, offset + idLength));
+    const size =
+      major === 2
+        ? readUint24(body, offset + 3)
+        : major === 3
+          ? readUint32(body, offset + 4)
+          : readFrameSizeV4(body, offset + 4);
+    const start = offset + headerLength;
+    const end = start + size;
+    if (size <= 0 || end > body.length) return;
+    let frame = body.subarray(start, end);
+    const format = major === 2 ? 0 : body[offset + 9]!;
+    offset = end;
+    if (major === 3) {
+      if (format & 0xc0) continue; // Compressed or encrypted.
+      if (format & 0x20) frame = frame.subarray(1);
+    } else if (major === 4) {
+      if (format & 0x0c) continue; // Compressed or encrypted.
+      if (format & 0x40) frame = frame.subarray(1);
+      if (format & 0x01) frame = frame.subarray(4);
+      if (format & 0x02) frame = resynchronise(frame);
+    }
+    yield { id, frame };
+  }
+}
+
+/** An attached picture and which picture of the song it is. */
+function parsePicture({ id, frame }: Id3Frame) {
+  const encoding = frame[0]!;
+  // v2.2 names the format in three letters; later versions write a MIME type.
+  const formatEnd = id === "PIC" ? 4 : frame.indexOf(0, 1) + 1;
+  if (formatEnd < 2 || formatEnd + 1 >= frame.length) return null;
+  const descriptionEnd = findTextTerminator(frame, formatEnd + 1, encoding);
+  if (descriptionEnd === -1) return null;
+  const data = frame.slice(
+    descriptionEnd + (encoding === 1 || encoding === 2 ? 2 : 1),
+  );
+  // A link to a picture, or anything else, is not a picture.
+  const mimeType = artworkType(data);
+  return mimeType ? { data, mimeType, kind: frame[formatEnd]! } : null;
 }
 
 export function extractEmbeddedAudioArtworkBytes(
   bytes: Uint8Array,
 ): EmbeddedArtwork | null {
-  for (const { frame, id, majorVersion } of iterateId3Frames(bytes)) {
-    if (majorVersion === 2) {
-      if (id === "PIC") return parsePicFrame(frame);
-      continue;
-    }
-    if (id === "APIC") return parseApicFrame(frame);
+  let first: EmbeddedArtwork | null = null;
+  for (const item of iterateId3Frames(bytes)) {
+    if (item.id !== "APIC" && item.id !== "PIC") continue;
+    const picture = parsePicture(item);
+    if (!picture) continue;
+    const { kind, ...artwork } = picture;
+    if (kind === FRONT_COVER) return artwork;
+    first ??= artwork;
   }
-
-  return null;
+  return first;
 }
 
 function decodeLatin1(bytes: Uint8Array): string {
@@ -227,29 +232,38 @@ function decodeTextFrame(frame: Uint8Array): string | null {
 export function extractEmbeddedAudioTitleBytes(
   bytes: Uint8Array,
 ): string | null {
-  for (const { frame, id, majorVersion } of iterateId3Frames(bytes)) {
-    if (majorVersion === 2 ? id === "TT2" : id === "TIT2")
+  for (const { frame, id } of iterateId3Frames(bytes)) {
+    if (id === "TT2" || id === "TIT2")
       return decodeTextFrame(frame)?.trim() || null;
   }
 
   return null;
 }
 
+/** Only the file's tag. The recording after it is not read. */
+async function readTag(file: Blob): Promise<Uint8Array> {
+  const header = new Uint8Array(await file.slice(0, TAG_HEADER).arrayBuffer());
+  return new Uint8Array(
+    await file.slice(0, tagLength(header)).arrayBuffer(),
+  );
+}
+
+const EXTENSIONS: Record<ArtworkType, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+
 export async function extractEmbeddedAudioArtworkFile(
   file: File,
 ): Promise<File | null> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const artwork = extractEmbeddedAudioArtworkBytes(bytes);
-
+  const artwork = extractEmbeddedAudioArtworkBytes(await readTag(file));
   if (!artwork) return null;
-
-  const extension = extensionForMimeType(artwork.mimeType);
-  const imageBuffer = new ArrayBuffer(artwork.data.byteLength);
-  new Uint8Array(imageBuffer).set(artwork.data);
-
+  const dot = file.name.lastIndexOf(".");
+  const base = (dot > 0 ? file.name.slice(0, dot) : file.name).trim();
   return new File(
-    [imageBuffer],
-    `${fileBaseName(file.name)}-cover.${extension}`,
+    [new Uint8Array(artwork.data)],
+    `${base || "audio"}-cover.${EXTENSIONS[artwork.mimeType]}`,
     { type: artwork.mimeType },
   );
 }
@@ -257,7 +271,5 @@ export async function extractEmbeddedAudioArtworkFile(
 export async function extractEmbeddedAudioTitle(
   file: File,
 ): Promise<string | null> {
-  return extractEmbeddedAudioTitleBytes(
-    new Uint8Array(await file.arrayBuffer()),
-  );
+  return extractEmbeddedAudioTitleBytes(await readTag(file));
 }

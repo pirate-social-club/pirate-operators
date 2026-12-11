@@ -2896,6 +2896,8 @@ test(
         requestId: "a".repeat(32),
         baseGeneration: null,
       });
+      // The Wizard's own key check is not speech the host proxied.
+      speechProxyHits = 0;
       const preparedView = await runWizard("prepare", {
         controller: controllerAccount.address.toLowerCase(),
         publisher: publisherAccount.address.toLowerCase(),

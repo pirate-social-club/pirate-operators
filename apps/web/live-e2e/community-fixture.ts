@@ -46,6 +46,7 @@ interface Release {
   jobId: string;
   phase: ReleasePhase;
   master: Buffer | null;
+  artwork: Buffer | null;
   sealed: boolean;
   stems: Map<
     string,
@@ -161,6 +162,8 @@ export async function serveCommunity(
     initialHandleClaim?: PirateNameClaimView | null;
     /** Whether the first audio PUT resets once (default true to test upload resume). */
     loseMasterAck?: boolean;
+    /** Sent with every page, as the community's own server does. */
+    contentSecurityPolicy?: string;
     /** Pre-seed a published song authored by ownerAuthorId on the public feed. */
     initialOwnerSong?: boolean;
   } = {},
@@ -214,6 +217,7 @@ export async function serveCommunity(
     proofs: 0,
     stems: 0,
   };
+  let refuseArtwork: string | null = null;
   let feedDown = !!options.feedOutage,
     exposePublished = true,
     loseMasterAck = options.loseMasterAck ?? true;
@@ -260,6 +264,9 @@ export async function serveCommunity(
       automatedContent: "deferred",
     },
     audioUrl: `/api/public/posts/${release.postId}/audio`,
+    ...(release.artwork
+      ? { artworkUrl: `/api/public/posts/${release.postId}/artwork` }
+      : {}),
     postUrl: `/#song-${release.postId}`,
     transactionHash: hash("publication:" + release.jobId),
     lyricsText: release.body.lyrics,
@@ -539,6 +546,7 @@ export async function serveCommunity(
           jobId: "publication:" + submissionId,
           phase: "admission",
           master: null,
+          artwork: null,
           sealed: false,
           stems: new Map(),
         };
@@ -547,7 +555,7 @@ export async function serveCommunity(
       return json({ submissionId, postId: row.postId, state: "reserved" }, 201);
     }
     const upload =
-      /^\/api\/uploads\/([^/]+)\/(audio|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
+      /^\/api\/uploads\/([^/]+)\/(audio|artwork|seal|stems)(?:\/(instrumental|vocals))?$/.exec(
         path,
       );
     if (upload) {
@@ -571,6 +579,26 @@ export async function serveCommunity(
           }
         } else expect(bytes.equals(row.master)).toBe(true);
         return json({ uploaded: true });
+      }
+      if (upload[2] === "artwork") {
+        csrf();
+        expect(["PUT", "DELETE"]).toContain(method);
+        expect(row.sealed).toBe(false);
+        if (refuseArtwork) return json({ error: refuseArtwork }, 415);
+        row.artwork =
+          method === "PUT" ? Buffer.from(request.postDataBuffer()!) : null;
+        if (row.artwork) {
+          expect(request.headers()["content-type"]).toBe("image/jpeg");
+          expect(row.artwork.subarray(0, 3)).toEqual(
+            Buffer.from([0xff, 0xd8, 0xff]),
+          );
+        }
+        return json({
+          artwork: row.artwork && {
+            sha256: hash(row.artwork),
+            byteLength: row.artwork.byteLength,
+          },
+        });
       }
       if (upload[2] === "stems") {
         if (!upload[3]) {
@@ -646,7 +674,9 @@ export async function serveCommunity(
       });
     }
     const media =
-      /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.exec(path);
+      /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|artwork|proof)$/.exec(
+        path,
+      );
     if (
       path === "/fixture-song.wav" ||
       (media?.[1] === catalogPostId && media[2] === "audio")
@@ -674,6 +704,10 @@ export async function serveCommunity(
       if (!row || row.phase !== "published" || !row.sealed || !exposePublished)
         return json({ error: "post_not_published" }, 404);
       expect(row.master).toBeTruthy();
+      if (media[2] === "artwork")
+        return row.artwork
+          ? route.fulfill({ contentType: "image/jpeg", body: row.artwork })
+          : json({ error: "artwork_not_found" }, 404);
       if (media[2] === "audio")
         return route.fulfill({ contentType: "audio/mpeg", body: row.master! });
       counts.proofs++;
@@ -827,7 +861,12 @@ export async function serveCommunity(
           ? "text/css"
           : "text/html",
       body: await readFile(file),
-      headers: { "referrer-policy": referrerPolicy },
+      headers: {
+        "referrer-policy": referrerPolicy,
+        ...(options.contentSecurityPolicy
+          ? { "content-security-policy": options.contentSecurityPolicy }
+          : {}),
+      },
     });
   });
   return {
@@ -851,12 +890,17 @@ export async function serveCommunity(
     publishedFacts(value: boolean) {
       exposePublished = value;
     },
+    /** The newest release's cover, as the community keeps it. */
+    artwork: () => current()?.artwork ?? null,
+    refuseArtwork(code: string | null) {
+      refuseArtwork = code;
+    },
     feedOutage(value: boolean) {
       feedDown = value;
     },
     feed,
     releases: () =>
-      releases.map(({ stems, master, ...row }) => ({
+      releases.map(({ stems, master, artwork: _artwork, ...row }) => ({
         ...row,
         audioSha256: master ? hash(master) : null,
         audioBytes: master?.byteLength,

@@ -7,9 +7,9 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   NamePage,
-  SpeechPage,
   StoragePage,
 } from "./setup-pages.tsx";
+import { SpeechPage } from "./speech-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 

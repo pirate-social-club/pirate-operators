@@ -18,6 +18,7 @@ import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
+import { elevenLabsAccepts, elevenLabsInvalidKey } from "./fixtures/elevenlabs.ts";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1793,6 +1794,7 @@ if (cmd[0] === "info") {
       assert.equal(content.includes(SIM_SPEECH_API_KEY), false, `speech key leaked in ${fileName}`);
     }
 
+    let speechKeySaved = false;
     const installedSpeech = await openInstalledCommunitySpeech(
       wizardDir,
       {
@@ -1807,13 +1809,10 @@ if (cmd[0] === "info") {
         send: async (request) => {
           const url = new URL(request.url);
           const apiKeyHeader = request.headers.get("xi-api-key");
-          if (url.pathname === "/v1/user") {
-            return Response.json(
-              { subscription: { tier: "fixture" } },
-              { status: apiKeyHeader === SIM_SPEECH_API_KEY ? 200 : 401 },
-            );
-          }
-          assert.equal(url.pathname, "/v1/speech-to-text");
+          if (!speechKeySaved || url.pathname !== "/v1/speech-to-text")
+            return apiKeyHeader === SIM_SPEECH_API_KEY
+              ? elevenLabsAccepts(request)
+              : elevenLabsInvalidKey();
           speechVaultCalls++;
           if (apiKeyHeader === SIM_SPEECH_API_KEY) speechVaultSawApiKey++;
           const form = await request.formData();
@@ -1837,6 +1836,7 @@ if (cmd[0] === "info") {
       baseGeneration: null,
     });
     assert.equal(savedSpeech.state, "saved");
+    speechKeySaved = true;
 
     // 7. PART B — SECRET CUSTODY REFUSAL: loose 0644 token file causes full-launch.mjs to fail closed with zero secret leakage!
     await chmod(botTokenFile, 0o644);

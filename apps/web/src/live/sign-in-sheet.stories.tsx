@@ -57,7 +57,6 @@ function SignInPreview(props: {
       communityId={previewFeed.communityId}
       view="home"
       walletPage={false}
-      rewards={false}
       practiceOpen={false}
       signedIn={false}
       ready

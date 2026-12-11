@@ -3,6 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
+import { enroll, goLive } from "./web2-live.ts";
 
 // The optional Telegram step between a community going live and the finish
 // page. Providers are simulated; the Wizard server, its Telegram custody and
@@ -23,8 +24,6 @@ const wrongToken = "9999999999:FixtureStepWrongToken_0123456789abcdef";
 const tokens = [bot.token, otherBot.token, wrongToken];
 const tokenSaved = "Token saved. Couldn’t finish connecting. Check again.";
 const saveUnknown = "Couldn’t confirm the save. Check again.";
-
-type Fixture = Awaited<ReturnType<typeof hostedWizardFixture>>;
 
 async function wizard(page: Page, context: BrowserContext) {
   const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true });
@@ -123,33 +122,6 @@ async function wizard(page: Page, context: BrowserContext) {
       await page.setViewportSize({ width: 1280, height: 720 });
     },
   };
-}
-
-/** Enrolls through the runner's own actions; the page then starts at Install. */
-async function enroll(f: Fixture) {
-  const view = await f.prepare();
-  await f.send("authorize", { signature: await f.sign(view.challenge) });
-}
-
-/** Takes the community live through the runner's own actions, so any later
- * signature or install can only come from the page. */
-async function goLive(f: Fixture) {
-  await enroll(f);
-  await f.install();
-  await f.mine();
-  await f.send("reconcile", {});
-  const { publishing } = await f.send("publishing-prepare", {
-    ownerWallet: f.prepareInput.controller,
-    rolesReviewed: true,
-  });
-  await f.send("publishing-authorize", {
-    signature: await f.sign(publishing!.typedData),
-    requestDigest: publishing!.requestDigest,
-    reviewed: true,
-  });
-  const live = await f.send("publishing-attach", {});
-  expect(live.observation?.state).toBe("running");
-  expect(live.publishing?.live).toBe(true);
 }
 
 test.describe("Telegram step", () => {

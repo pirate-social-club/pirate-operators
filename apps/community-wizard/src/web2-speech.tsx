@@ -1,15 +1,175 @@
-/** Lost-reply recovery for the required community ElevenLabs speech key save.
- * The browser keeps only the non-secret request id in session storage before
- * the save is submitted, so a refresh can reconcile the original request
- * without the key ever being retained or asked for again. */
-const PENDING_KEY = "pirate.web2-speech-save-request";
+/** The community's ElevenLabs key: a required setup step, and a replacement
+ * from the finish page. The browser keeps only the non-secret request id of a
+ * save, in session storage and from before it is sent, so a refresh can ask
+ * what happened to that save without the key being kept or entered again. */
+import { createSignal } from "solid-js";
+import type { Web2SpeechCredentialView, Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
+import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
+import {
+  confirmsSpeechSave,
+  opensSpeechFirst,
+  speechShownError,
+  type SpeechPageError,
+} from "./setup/speech-step.ts";
 
-export function retainPendingSpeechRequest(id: string) {
-  sessionStorage.setItem(PENDING_KEY, id);
+const PENDING_KEY = "pirate.web2-speech-save-request";
+/** The pending request the operator left for the finish page. It is still
+ * unanswered, but a reload no longer opens it first. */
+const LEFT_KEY = "pirate.web2-speech-left-request";
+
+type SpeechAction = "speech-save" | "speech-check" | "speech-reconcile";
+
+export interface SpeechKeyPorts {
+  /** The key the runner keeps; null when it cannot keep one. */
+  saved: () => Web2SpeechCredentialView | null | undefined;
+  busy: () => boolean;
+  /** The community is live, so this replaces the key from the finish page. */
+  live: () => boolean;
+  /** Runs one action. It applies the reply, or the state behind a failed one,
+   * and ends the session itself; any other failure is thrown. */
+  act: (action: SpeechAction, input: Record<string, unknown>) => Promise<Web2SpeechOutcome | null>;
+  /** The key is saved, or accepted again. */
+  onDone: () => void;
 }
-export function pendingSpeechRequest(): string | null {
-  return sessionStorage.getItem(PENDING_KEY);
-}
-export function clearPendingSpeechRequest() {
-  sessionStorage.removeItem(PENDING_KEY);
+
+export function createSpeechKey(ports: SpeechKeyPorts) {
+  const [key, setKey] = createSignal("");
+  const [error, setError] = createSignal<SpeechPageError>();
+  const [pending, setPending] = createSignal(sessionStorage.getItem(PENDING_KEY));
+  const [left, setLeft] = createSignal(sessionStorage.getItem(LEFT_KEY));
+  const [chosen, setChosen] = createSignal<boolean>();
+
+  const accepted = () => {
+    const saved = ports.saved();
+    return (
+      saved?.state === "saved" &&
+      (saved.definitiveObservation?.outcome ?? saved.observation?.outcome) === "ok"
+    );
+  };
+  const state = () => ({
+    busy: ports.busy(),
+    entered: Boolean(key().trim()),
+    requested: pending() !== null,
+    error: error(),
+    saved: ports.saved(),
+  });
+  function clear() {
+    setKey("");
+    setError(undefined);
+  }
+  function retain(requestId: string) {
+    sessionStorage.setItem(PENDING_KEY, requestId);
+    setPending(requestId);
+  }
+  function forget() {
+    sessionStorage.removeItem(PENDING_KEY);
+    sessionStorage.removeItem(LEFT_KEY);
+    setPending(null);
+    setLeft(null);
+  }
+  async function act(action: SpeechAction, input: Record<string, unknown>) {
+    let outcome: Web2SpeechOutcome | null = null;
+    let refused: SaveRefusal | undefined;
+    try {
+      outcome = await ports.act(action, input);
+    } catch (e) {
+      refused = saveRefusal(e);
+    }
+    return { outcome, refused };
+  }
+  function finish() {
+    clear();
+    setChosen(false);
+    ports.onDone();
+  }
+
+  return {
+    value: key,
+    pending,
+    /** A key is saved and ElevenLabs last accepted it. */
+    accepted,
+    confirming: () => confirmsSpeechSave(state()),
+    error: () => speechShownError(state()),
+    /** The finish page shows this page instead. */
+    open: () =>
+      ports.live() &&
+      ports.saved() != null &&
+      (chosen() ?? opensSpeechFirst({ live: true, pending: pending(), left: left() })),
+    input(value: string) {
+      setKey(value);
+      setError(undefined);
+    },
+    clear,
+    replace() {
+      clear();
+      setChosen(true);
+    },
+    /** Leaving a save does not answer it: its request is kept for the next
+     * visit to the page. */
+    leave() {
+      const requestId = pending();
+      if (requestId) {
+        sessionStorage.setItem(LEFT_KEY, requestId);
+        setLeft(requestId);
+      }
+      clear();
+      setChosen(false);
+    },
+    async save() {
+      if (ports.busy()) return;
+      const entered = key().trim();
+      const requestId = pending();
+      const confirming = confirmsSpeechSave(state());
+      const live = ports.live();
+      const done = accepted() && requestId === null && !live;
+      const saved = ports.saved();
+      setError(undefined);
+      // Only an answer leaves the finish page's key page, whatever a fresh
+      // state says about the saved key.
+      if (live) setChosen(true);
+      if (confirming) {
+        const { outcome, refused } = await act("speech-reconcile", { requestId: requestId! });
+        // A refused check leaves the save to check again.
+        if (refused) setError({ ...refused, settled: false });
+        if (!outcome) return;
+        forget();
+        if (outcome.state === "saved") finish();
+        else setError("not-saved");
+        return;
+      }
+      if (!entered) {
+        if (done) finish();
+        else setError("empty");
+        return;
+      }
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      retain(id);
+      setKey("");
+      const { outcome, refused } = await act("speech-save", {
+        apiKey: entered,
+        requestId: id,
+        baseGeneration: saved?.state === "saved" ? (saved.generation ?? null) : null,
+      });
+      if (refused?.settled) forget();
+      if (refused) setError(refused);
+      if (!outcome) return;
+      forget();
+      if (outcome.state === "saved") finish();
+      else if (outcome.action === "speech-save" && outcome.state === "declined")
+        setError({
+          declined: { reason: outcome.reason, ...(outcome.missing ? { missing: outcome.missing } : {}) },
+        });
+      else setError("unreachable");
+    },
+    async checkSaved() {
+      if (ports.busy()) return;
+      setError(undefined);
+      if (ports.live()) setChosen(true);
+      const { outcome, refused } = await act("speech-check", {});
+      if (outcome?.state === "ok") finish();
+      // The runner keeps why ElevenLabs declined it, so a reload agrees.
+      else if (outcome?.state !== "declined") setError(refused ?? "unreachable");
+    },
+  };
 }

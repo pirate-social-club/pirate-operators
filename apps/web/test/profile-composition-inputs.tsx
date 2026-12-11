@@ -103,7 +103,6 @@ export function ProfileCompositionInput(props: {
     },
     canSignIn: true,
     canSignOut: props.scenario !== "signed-out",
-    walletAvailable: true,
   };
   return (
     <div data-profile-fixture={props.scenario} data-last-action={action()}>

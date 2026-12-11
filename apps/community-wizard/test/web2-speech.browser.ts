@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fixtures/elevenlabs.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 
 // Required community ElevenLabs speech key step (pirate-web2-wizard-speech-key-required-20261207):
@@ -70,6 +71,29 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
     expect((await f.state()).speechCredential).toEqual({ state: "empty" });
 
+    // A key ElevenLabs knows but restricts names every permission to turn on;
+    // one without credits says so. Neither is called a wrong key.
+    f.elevenlabs.accepted.add("sk_fixture_speech_restricted");
+    f.elevenlabs.refusals.set("sk_fixture_speech_restricted", (path) =>
+      path === "/v1/single-use-token/realtime_scribe"
+        ? elevenLabsMissingPermission("speech_to_text")
+        : path === "/v1/forced-alignment"
+          ? elevenLabsMissingPermission("forced_alignment")
+          : undefined,
+    );
+    await key.fill("sk_fixture_speech_restricted");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(
+      page.getByText("That key needs Speech to Text and Forced Alignment. Turn them on in ElevenLabs.", { exact: true }),
+    ).toBeVisible();
+    f.elevenlabs.refusals.set("sk_fixture_speech_restricted", (path) =>
+      path.startsWith("/v1/speech-to-text") ? elevenLabsRefusal(401, "quota_exceeded") : undefined,
+    );
+    await key.fill("sk_fixture_speech_restricted");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Your ElevenLabs account is out of credits.", { exact: true })).toBeVisible();
+    expect((await f.state()).speechCredential).toEqual({ state: "empty" });
+
     f.elevenlabs.unavailable = true;
     await key.fill("sk_fixture_speech_alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -78,7 +102,8 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     f.elevenlabs.unavailable = false;
 
     // A lost save reply keeps the non-secret requestId across reload, shows
-    // "Check again", and reconciles the saved generation with one probe.
+    // "Check again", and reconciles the saved generation without asking
+    // ElevenLabs again.
     f.elevenlabs.accepted.add("sk_fixture_speech_alpha");
     const probesBeforeSave = f.elevenlabs.calls.length;
     await page.route(
@@ -97,13 +122,20 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await f.state()).speechCredential?.generation).toBe(1);
     expect((await page.content()).includes("sk_fixture_speech_alpha")).toBe(false);
+    const probes = f.elevenlabs.calls.slice(probesBeforeSave);
+    expect(probes.map(({ method, path }) => `${method} ${path}`)).toEqual([
+      "GET /v1/user",
+      "POST /v1/single-use-token/realtime_scribe",
+      "POST /v1/speech-to-text?enable_logging=true",
+      "POST /v1/forced-alignment",
+    ]);
 
     await page.reload();
     await expect(heading("Connect speech")).toBeVisible();
     await expect(page.getByText("Couldn’t confirm the key was saved. Check again.", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Check again", exact: true }).click();
     await expect(heading("Connect your wallet")).toBeVisible();
-    expect(f.elevenlabs.calls.length).toBe(probesBeforeSave + 1);
+    expect(f.elevenlabs.calls.length).toBe(probesBeforeSave + probes.length);
     const state = await f.state();
     expect([state.mediaStorage?.generation, state.speechCredential?.generation]).toEqual([1, 1]);
 

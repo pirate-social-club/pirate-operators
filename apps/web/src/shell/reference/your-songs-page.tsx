@@ -149,6 +149,11 @@ function SongCollection(props: {
     <ul aria-label={props.label} class="flex flex-col gap-3">
       <For each={props.songs}>
         {(song) => {
+          const [failedArtwork, setFailedArtwork] = createSignal<string>();
+          const visibleArtwork = () =>
+            song.artwork && failedArtwork() !== song.artwork
+              ? song.artwork
+              : undefined;
           const subtitle = () => song.community ?? song.artist;
           const streak = () =>
             song.currentStreak !== undefined && song.currentStreak > 0
@@ -163,7 +168,7 @@ function SongCollection(props: {
               >
                 <div class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-md bg-muted">
                   <Show
-                    when={song.artwork}
+                    when={visibleArtwork()}
                     fallback={
                       <IconMusicNote class="size-[22px] text-muted-foreground" />
                     }
@@ -174,6 +179,7 @@ function SongCollection(props: {
                         aria-hidden="true"
                         class="size-full object-cover"
                         src={src()}
+                        onError={() => setFailedArtwork(src())}
                       />
                     )}
                   </Show>

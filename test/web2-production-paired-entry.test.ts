@@ -44,6 +44,7 @@ import type { Web2PublishingActivation } from "../packages/community/web2-publis
 import { ownerGrantDigest } from "../packages/release/owner-grant.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
+import { elevenLabsAccepts } from "./fixtures/elevenlabs.ts";
 
 test("production paired setup recovers the registrar's original after a lost prepare reply", async (t) => {
   // Miniflare's optional Request.cf metadata download has no role in this local proof.
@@ -108,15 +109,10 @@ test("production paired setup recovers the registrar's original after a lost pre
   };
 
   const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
-  const speechTransport = async (request: Request) => {
-    const url = new URL(request.url);
-    assert.equal(url.origin, "https://api.elevenlabs.io");
-    assert.equal(url.pathname, "/v1/user");
-    assert.equal(request.method, "GET");
-    if (request.headers.get("xi-api-key") !== speechKey)
-      return new Response("refused", { status: 401 });
-    return Response.json({ subscription: { tier: "starter" } });
-  };
+  const speechTransport = async (request: Request) =>
+    request.headers.get("xi-api-key") === speechKey
+      ? elevenLabsAccepts(request)
+      : new Response("refused", { status: 401 });
   let configPath: string | undefined;
   wizard = await hostedWizardFixture({
     observeInstallationAttempts: true,
@@ -311,15 +307,10 @@ test("paired prepare succeeds with managed record absent and late grant transpor
   let capturedFactory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
 
   const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
-  const speechTransport = async (request: Request) => {
-    const url = new URL(request.url);
-    assert.equal(url.origin, "https://api.elevenlabs.io");
-    assert.equal(url.pathname, "/v1/user");
-    assert.equal(request.method, "GET");
-    if (request.headers.get("xi-api-key") !== speechKey)
-      return new Response("refused", { status: 401 });
-    return Response.json({ subscription: { tier: "starter" } });
-  };
+  const speechTransport = async (request: Request) =>
+    request.headers.get("xi-api-key") === speechKey
+      ? elevenLabsAccepts(request)
+      : new Response("refused", { status: 401 });
   let configPath: string | undefined;
   wizard = await hostedWizardFixture({
     observeInstallationAttempts: true,
@@ -371,7 +362,7 @@ test("paired prepare succeeds with managed record absent and late grant transpor
           pinTransport, contentTransport: pinTransport,
           speechTransport: async (request: Request) =>
             request.headers.get("xi-api-key") === "sk_fixture_speech_ok"
-              ? Response.json({ subscription: { tier: "starter" } })
+              ? elevenLabsAccepts(request)
               : new Response("refused", { status: 401 }),
         }); return capturedFactory;
       },
@@ -509,15 +500,10 @@ test("production paired wizard drives consumed registration through managed atta
   };
 
   const speechKey = "sk_fixture_production_speech_" + randomBytes(8).toString("hex");
-  const speechTransport = async (request: Request) => {
-    const url = new URL(request.url);
-    assert.equal(url.origin, "https://api.elevenlabs.io");
-    assert.equal(url.pathname, "/v1/user");
-    assert.equal(request.method, "GET");
-    if (request.headers.get("xi-api-key") !== speechKey)
-      return new Response("refused", { status: 401 });
-    return Response.json({ subscription: { tier: "starter" } });
-  };
+  const speechTransport = async (request: Request) =>
+    request.headers.get("xi-api-key") === speechKey
+      ? elevenLabsAccepts(request)
+      : new Response("refused", { status: 401 });
   let configPath: string | undefined;
   let factory: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
   const authority = {
@@ -585,7 +571,7 @@ test("production paired wizard drives consumed registration through managed atta
           pinTransport, contentTransport: pinTransport,
           speechTransport: async (request: Request) =>
             request.headers.get("xi-api-key") === "sk_fixture_speech_ok"
-              ? Response.json({ subscription: { tier: "starter" } })
+              ? elevenLabsAccepts(request)
               : new Response("refused", { status: 401 }),
         });
         return factory;
@@ -1154,7 +1140,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
           contentTransport: pinTransport,
           speechTransport: async (request: Request) =>
             request.headers.get("xi-api-key") === "sk_fixture_prod_speech"
-              ? Response.json({ subscription: { tier: "starter" } })
+              ? elevenLabsAccepts(request)
               : new Response("refused", { status: 401 }),
           telegramTransport,
         });
