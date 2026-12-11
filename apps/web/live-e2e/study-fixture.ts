@@ -61,6 +61,7 @@ export async function serveStudy(
   options: {
     anonymous?: boolean;
     available?: boolean;
+    privateStudy?: boolean;
     loseStart?: boolean;
     delaySignature?: boolean;
     rejectSignatureOnce?: boolean;
@@ -294,7 +295,11 @@ export async function serveStudy(
     if (path === "/api/study/song") return json(song);
     if (path === "/api/study/lessons") {
       if (request.method() === "GET") return json(lesson);
-      expect(enrolled).toBe(true);
+      if (options.privateStudy) {
+        expect(request.postDataJSON().publication).toEqual({ kind: "private" });
+      } else {
+        expect(enrolled).toBe(true);
+      }
       expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
       counts.starts++;
       lesson = newLesson();

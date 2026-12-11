@@ -19,6 +19,7 @@ export interface LearningPageMountProps {
   csrf: string;
   wallet: KaraokeWallet;
   serviceMode?: "internal";
+  privateKaraoke?: boolean;
   studyRuntime?: "private-v5";
   signInPermission: boolean;
   actions: LearningActionOwner;
@@ -55,6 +56,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
           csrf: props.csrf,
           signInPermission: props.signInPermission,
           serviceMode: props.serviceMode,
+          privateKaraoke: route.kind === "sing" ? props.privateKaraoke : undefined,
           studyRuntime: route.kind === "study" ? props.studyRuntime : undefined,
           studyStart: route.kind === "study" ? studyStart(route.postId) : undefined,
           historyGeneration: props.historyGeneration ?? 0,
@@ -99,6 +101,7 @@ export function LearningPageMount(props: LearningPageMountProps) {
                   csrf={owner.csrf}
                   wallet={props.wallet}
                   serviceMode={owner.serviceMode}
+                  privateKaraoke={owner.privateKaraoke}
                   signInPermission={owner.signInPermission}
                   onExit={props.onExit}
                   onConnect={props.onConnect}
