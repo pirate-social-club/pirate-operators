@@ -8,6 +8,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  flush,
   getOwner,
   lazy,
   onCleanup,
@@ -26,6 +27,7 @@ import {
   DeferredFeatureError,
 } from "../ui/deferred-feature-boundary.tsx";
 import {
+  CommunityRequestError,
   get,
   post,
   createDanceSessionOwner,
@@ -121,6 +123,11 @@ const mossWallet: KaraokeWallet = {
     return signed.signature;
   },
 };
+
+function karaokeAvailable(caps: CommunityCapabilities | null) {
+  return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal"));
+}
+
 export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
   if (slug) {
@@ -152,7 +159,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [routeNotice, setRouteNotice] = createSignal(""),
     [boot, setBoot] = createSignal<CommunityClientConfig | null>(null),
     [session, setSession] = createSignal<CommunitySessionView | null>(null),
-    [sessionReady, setSessionReady] = createSignal(false),
+    [sessionStatus, setSessionStatus] = createSignal<"pending" | "ready" | "unavailable">("pending"),
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
@@ -199,6 +206,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
+    pendingSignInLearning = undefined;
     signInGuard.cancel();
     setSignInSheet(null);
     setSignInError(null);
@@ -209,6 +217,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const actionOwner = createLearningActionOwner(setLearningActions);
   onCleanup(() => {
+    clearPendingLearning();
     signInGuard.cancel();
     actionOwner.clear();
   });
@@ -319,6 +328,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const practiceOpen = () =>
     singing() !== null || studying() !== null || opening() || dancing().kind !== "none";
   let lastLocation = location.href;
+  let pendingLearning: { href: string; from: string } | undefined;
+  let pendingSignInLearning: { href: string; from: string } | undefined;
+  function clearPendingLearning() {
+    pendingLearning = undefined;
+    pendingSignInLearning = undefined;
+  }
+  const sessionReady = () => sessionStatus() !== "pending";
+  const sessionRetryMessage = "Couldn’t check your sign-in. Please try again.";
   const featureContext = (): ShellFeatureContext => ({
     version: 1,
     communityId: boot()?.communityId ?? "",
@@ -348,6 +365,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function openDance(route: DanceProductionRoute) {
     const config = boot();
     if (!config || settling() || walletPage) return;
+    clearPendingLearning();
     const previousHref = location.href;
     const next = danceUrl(new URL(previousHref), config.communityId, route);
     composerRuntime.viewClosed();
@@ -365,6 +383,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function openNewDanceComposer(postId: string) {
     const config = boot();
     if (!config || !session() || settling() || walletPage || !capabilities()?.publicVideo) return;
+    clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
       danceIntent: "new_choreography",
@@ -533,6 +552,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       );
       return;
     }
+    if (requested.kind === "sing" && !karaokeAvailable(caps)) {
+      setRouteNotice(
+        "Karaoke is unavailable in this community. You can still play this song.",
+      );
+      return;
+    }
     const selected = {
       postId: song.manifest.postId,
       title: song.manifest.title,
@@ -541,6 +566,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     else openSing(selected);
   }
   const syncLocation = () => {
+    clearPendingLearning();
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
     if (lastLocation === location.href) return;
@@ -584,12 +610,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
     );
+    const caps = capabilities();
     if (
       !song ||
-      (requested.kind === "study" && !capabilities()?.study) ||
+      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps)) ||
       settling()
     )
       return;
+    if (sessionStatus() !== "ready") {
+      if (busy()) return;
+      pendingLearning = { href, from: location.href };
+      if (sessionStatus() === "unavailable") {
+        setSessionStatus("pending");
+        void refreshSession();
+      }
+      return;
+    }
     if (session()) {
       const selected = {
         postId: song.manifest.postId,
@@ -600,21 +636,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return;
     }
     if (!signInAvailable() || busy()) return;
-    const next = activityUrl(
-      new URL(location.href),
-      requested.kind,
-      requested.postId,
-    );
-    if (requested.kind === "study") {
-      next.searchParams.delete("lesson");
-      if (requested.lessonId)
-        next.searchParams.set("lesson", requested.lessonId);
-    }
-    history.pushState(null, "", next);
-    lastLocation = location.href;
+    pendingSignInLearning = { href, from: location.href };
     void run(signIn);
   }
+  createEffect(
+    () => !walletPage && Boolean(boot() && feed() && capabilitiesReady() && sessionReady()),
+    (ready) => {
+      if (!ready) return;
+      const pending = pendingLearning;
+      pendingLearning = undefined;
+      // The browser can change the address before its navigation event runs.
+      if (pending?.from === location.href) navigateLearning(pending.href);
+    },
+  );
   function navigateInApp(href: string) {
+    clearPendingLearning();
     const target = fragmentNavigationHref(href, new URL(location.href));
     const current = new URL(location.href);
     const next = new URL(target, location.href);
@@ -644,6 +680,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.assign(target);
   }
   function backToCommunity() {
+    clearPendingLearning();
     if (readNavState()?.canBackInApp === true && history.length > 1) {
       history.back();
       return;
@@ -654,12 +691,20 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
+    let confirmedAnonymous = false;
     try {
-      next = await get<CommunitySessionView>("/api/session");
-    } catch {
-      next = null;
+      const result = await get<CommunitySessionView>("/api/session");
+      if (result?.authenticated === true) next = result;
+    } catch (failure) {
+      confirmedAnonymous = failure instanceof CommunityRequestError && failure.status === 401;
     }
     if (request !== sessionRead) return;
+    const ready = next !== null || confirmedAnonymous;
+    if (!ready) {
+      const pending = pendingLearning;
+      pendingLearning = undefined;
+      if (pending?.from === location.href) toast.error(sessionRetryMessage);
+    }
     if (
       before?.mossAddress !== next?.mossAddress ||
       before?.authorId !== next?.authorId ||
@@ -674,7 +719,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
-    setSessionReady(true);
+    setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
     const posts = feed();
     if (!walletPage && posts && capabilitiesReady() && opening()) {
@@ -723,6 +768,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     clearPublic: boolean;
     clearCapabilities: boolean;
   }) {
+    clearPendingLearning();
     invalidateDance();
     composerRuntime.invalidate();
     actionOwner.clear();
@@ -992,15 +1038,42 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
   }
+  function openPendingSignInLearning() {
+    const target = pendingSignInLearning;
+    pendingSignInLearning = undefined;
+    if (target?.from === location.href) navigateLearning(target.href);
+  }
+  function startFreshSignIn() {
+    return run(async () => {
+      pendingSignInLearning = undefined;
+      await signIn();
+    });
+  }
   async function signIn() {
     if (!signInAvailable()) {
       // A session still loading is not a sign-in failure.
       if (boot() && !sessionReady()) return;
+      pendingSignInLearning = undefined;
       setSignInError(null);
       setSignInSheet("unavailable");
       return;
     }
     const attempt = signInGuard.start();
+    if (sessionStatus() === "unavailable") {
+      try {
+        await signInGuard.awaitActive(attempt, refreshSession());
+      } catch (failure) {
+        if (failure instanceof SignInCancelledByUser) return;
+        throw failure;
+      }
+      if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
+      if (session()) {
+        setSignInSheet(null);
+        setSignInError(null);
+        openPendingSignInLearning();
+        return;
+      }
+    }
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
@@ -1012,15 +1085,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     try {
       await settleSignIn(attempt);
     } catch (failure) {
-      if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt))
+      if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt)) {
+        pendingSignInLearning = undefined;
         return;
+      }
       setSignInError("Couldn’t sign in. Try again.");
       setSignInSheet("failed");
+      return;
     } finally {
       if (signInGuard.isActive(attempt)) {
         setSettling(false);
         membership.sync();
       }
+    }
+    if (signInGuard.isActive(attempt) && pendingSignInLearning) {
+      // Navigation reads the committed settling state.
+      flush();
+      openPendingSignInLearning();
     }
   }
   async function settleSignIn(attempt: number) {
@@ -1058,7 +1139,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!declined) setSignInSheet("working");
     await refresh();
-    if (!signInGuard.isActive(attempt)) return;
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) {
       throw new Error("Couldn’t sign in. Try again.");
     }
@@ -1239,7 +1320,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
         actionDisabled: busy() || settling(),
         onAction:
-          capabilities()?.signIn === true ? () => void run(signIn) : undefined,
+          capabilities()?.signIn === true ? () => void startFreshSignIn() : undefined,
       };
     }
     if (
@@ -1294,7 +1375,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           actionDisabled: busy() || settling(),
           onAction:
             capabilities()?.signIn === true
-              ? () => void run(signIn)
+              ? () => void startFreshSignIn()
               : undefined,
         };
       }
@@ -1414,7 +1495,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
       if (capabilities()?.signIn !== true) { setStatus("Sign in is unavailable."); return; }
-      await run(signIn);
+      await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
     membership.sync();
@@ -1516,7 +1597,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   onCleanup(() => handleDisplayNameSync.reset());
 
   const profileSignIn = async () => {
-    await run(signIn);
+    await startFreshSignIn();
     if (!session()) throw new Error("Sign in was not completed.");
     await profileIntegration.controller()?.load();
   };
@@ -1524,6 +1605,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const current = session();
     if (!current || busy() || settling())
       throw new Error("Sign out is unavailable.");
+    clearPendingLearning();
     setBusy(true);
     sessionRead++;
     invalidateDance();
@@ -1614,7 +1696,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
-      onSignIn={() => void run(signIn)}
+      onSignIn={() => void startFreshSignIn()}
     >
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
@@ -1703,7 +1785,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }
             onOpenQueue={() => openDance({ kind: "queue" })}
             onBack={closeDance}
-            onSignIn={() => void run(signIn)}
+            onSignIn={() => void startFreshSignIn()}
             onReview={(review) =>
               openDance({ kind: "review", reviewId: review.reviewId })
             }
@@ -1745,6 +1827,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
             serviceMode={capabilities()?.learningServiceMode}
+            privateKaraoke={
+              capabilities()?.membership === false &&
+              capabilities()?.learningServiceMode === "internal"
+            }
             studyRuntime={capabilities()?.studyRuntime}
             signInPermission={learningPermission()}
             actions={actionOwner}
@@ -1755,7 +1841,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               else savedKaraokeHistory.clear();
             }}
             onExit={closeStudy}
-            onConnect={() => void run(signIn)}
+            onConnect={() => void startFreshSignIn()}
             onLessonOpened={(lessonId) => {
               const current = studying();
               if (!current) return;
@@ -1894,7 +1980,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               error={error()}
               feedErrorMessage={loadError()}
               study={Boolean(boot() && capabilities()?.study === true)}
-              karaoke={Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false)}
+              karaoke={Boolean(boot() && karaokeAvailable(capabilities()))}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
               canSignIn={signInAvailable()}
@@ -1933,11 +2019,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onBack={backToCommunity}
               onNavigate={navigateInApp}
               onLearningLink={navigateLearning}
-              onSignIn={() => void run(signIn)}
+              onSignIn={() => void startFreshSignIn()}
               onSignOut={() =>
                 void run(async () => {
                   const current = session();
                   if (!current) return;
+                  clearPendingLearning();
                   sessionRead++;
                   joinIntent++; membership.clear();
                   invalidateDance();

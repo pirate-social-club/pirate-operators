@@ -1052,11 +1052,12 @@ test("direct entry to deferred lazy routes loads and mounts each feature cleanly
   page.on("pageerror", (err) => errors.push(err.message));
 
   try {
-    // Enable study, rewards, and dance capabilities for direct-entry routes
+    // Enable Study, Karaoke, rewards, and Dance for direct-entry routes.
     await page.route("**/api/capabilities", async (route) => {
       const response = await route.fetch();
       const body = await response.json();
       body.study = true;
+      body.learningServiceMode = "internal";
       body.rewards = true;
       body.dance = {
         communityId: COMMUNITY_ID,
@@ -1084,11 +1085,11 @@ test("direct entry to deferred lazy routes loads and mounts each feature cleanly
     ).toBe(true);
     await expect(page.locator(".live-study-overlay")).toBeVisible();
 
-    // 4. Direct /?sing=<postId> loads learning-pages and mounts Sing overlay
+    // 4. Direct /?sing=<postId> loads learning-pages and mounts the Karaoke overlay
     await page.goto(`${srv.origin}/?sing=${POST_ID}`, {
       waitUntil: "domcontentloaded",
     });
-    await expect(page.locator(".live-study-overlay")).toBeVisible();
+    await expect(page.locator(".live-karaoke-overlay")).toBeVisible();
 
     // 5. Direct /dance/<communityId>/posts/<postId> loads dance-pages and mounts
     await page.goto(`${srv.origin}/dance/${COMMUNITY_ID}/posts/${POST_ID}`, {

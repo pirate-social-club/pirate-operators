@@ -88,6 +88,8 @@ export function LiveKaraoke(props: {
   serviceMode?: "internal";
   /** V4: signing in is the publication permission; no enrollment step. */
   signInPermission?: boolean;
+  /** Web2 private Karaoke uses the community session to authorize tickets. */
+  privateKaraoke?: boolean;
   onExit: () => void;
   onLearningActions?: (actions: LearningActions) => void;
 }) {
@@ -427,7 +429,7 @@ export function LiveKaraoke(props: {
       }
       setNotice(null);
       if (!currentTake) {
-        if (props.serviceMode === "internal" && !props.signInPermission) {
+        if (props.serviceMode === "internal" && !props.signInPermission && !props.privateKaraoke) {
           const enrollment = await post<
             KaraokeConsentRequest & { active?: boolean; pending?: boolean }
           >("/api/karaoke/enrollment", {}, props.csrf);
