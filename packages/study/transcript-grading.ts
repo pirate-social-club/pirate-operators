@@ -243,11 +243,63 @@ const joinedTokenSpan = (
   return 0;
 };
 
+// V5 only. A sung dropped-g participle ("jazzin' blues") is often transcribed
+// as its stem and a separate "and" or "in" ("jazz and blues"). Only that exact
+// pair stands for the participle: the first word must be the expected word's
+// own stem, spelled as a word ("run and" for runnin', "drive in" for drivin'),
+// and neither may carry a negation or number.
+const shortParticipleStems = new Set(["go", "do", "be"]);
+const splitParticipleEndings = new Set(["and", "in"]);
+const SPLIT_PARTICIPLE_WORDS = 2;
+const isSplitParticiple = (
+  words: readonly string[],
+  end: number,
+  target: string,
+): boolean => {
+  if (end < SPLIT_PARTICIPLE_WORDS || !/^[a-z]+ing$/u.test(target))
+    return false;
+  const stem = target.slice(0, -"ing".length);
+  if (stem.length < 3 && !shortParticipleStems.has(stem)) return false;
+  const word = words[end - 2] as string;
+  return (
+    !isMeaningChangingStudyToken(target) &&
+    !isMeaningChangingStudyToken(word) &&
+    (word === stem ||
+      word === `${stem}e` ||
+      word === stem.replace(/([bdgklmnprt])\1$/u, "$1")) &&
+    splitParticipleEndings.has(words[end - 1] as string)
+  );
+};
+
+/** A split participle can only turn a refusal into a match, so it is tried
+ * last and every reading the ordinary comparison accepts keeps its own diff. */
 export const gradeTranscriptV2 = (
   reference: string,
   heardTranscript: string,
   dominantLanguage: string | null,
   policyRevision: StudyTranscriptGraderPolicyRevision,
+): StudyTranscriptGradeV2 => {
+  const compare = (splitParticiples: boolean) =>
+    compareTranscript(
+      reference,
+      heardTranscript,
+      dominantLanguage,
+      policyRevision,
+      splitParticiples,
+    );
+  const grade = compare(false);
+  if (grade.correct || policyRevision !== STUDY_TRANSCRIPT_GRADER_POLICY_V5)
+    return grade;
+  const split = compare(true);
+  return split.correct ? split : grade;
+};
+
+const compareTranscript = (
+  reference: string,
+  heardTranscript: string,
+  dominantLanguage: string | null,
+  policyRevision: StudyTranscriptGraderPolicyRevision,
+  splitParticiples: boolean,
 ): StudyTranscriptGradeV2 => {
   const v3 = policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V3;
   const v5 = policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V5;
@@ -334,6 +386,15 @@ export const gradeTranscriptV2 = (
             distance[left - 1]?.[right - joinedActual] ?? 0,
           );
         }
+        if (
+          splitParticiples &&
+          isSplitParticiple(actualForms, right, expectedForms[left - 1] as string)
+        ) {
+          row[right] = Math.min(
+            row[right] as number,
+            distance[left - 1]?.[right - SPLIT_PARTICIPLE_WORDS] ?? 0,
+          );
+        }
       }
     }
   }
@@ -341,6 +402,8 @@ export const gradeTranscriptV2 = (
   const missing: StudyTokenPositionV2[] = [];
   const extra: string[] = [];
   const substituted: StudyTokenSubstitutionV2[] = [];
+  // What was heard, with each split participle read as the word it stands for.
+  const heard = [...actual];
   let left = expected.length;
   let right = actual.length;
   while (left > 0 || right > 0) {
@@ -393,6 +456,27 @@ export const gradeTranscriptV2 = (
       left -= 1;
       right -= 1;
     } else if (
+      splitParticiples &&
+      alignWordBoundaries &&
+      left > 0 &&
+      right > 0 &&
+      isSplitParticiple(
+        actualForms,
+        right,
+        expectedForms[left - 1] as string,
+      ) &&
+      distance[left]?.[right] ===
+        distance[left - 1]?.[right - SPLIT_PARTICIPLE_WORDS]
+    ) {
+      matched.push({ token: expected[left - 1] as string, position: left - 1 });
+      heard.splice(
+        right - SPLIT_PARTICIPLE_WORDS,
+        SPLIT_PARTICIPLE_WORDS,
+        expected[left - 1] as string,
+      );
+      left -= 1;
+      right -= SPLIT_PARTICIPLE_WORDS;
+    } else if (
       left > 0 &&
       right > 0 &&
       distance[left]?.[right] === 1 + (distance[left - 1]?.[right - 1] ?? 0)
@@ -439,7 +523,7 @@ export const gradeTranscriptV2 = (
       policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V3 ||
       policyRevision === STUDY_TRANSCRIPT_GRADER_POLICY_V4 ||
       v5)
-      ? phoneticStreamSimilarity(expected, actual)
+      ? phoneticStreamSimilarity(expected, heard)
       : null;
   // Ported calibration: the floor accepts short inflection/fragmentation errors,
   // while the cap prevents long lines from absorbing semantic substitutions.
