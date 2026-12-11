@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { insist } from "../../packages/community/common.ts";
 import { publicGateways } from "../../packages/community/ipfs.ts";
 import { privateDirectory, syncDirectory } from "./backend-state.ts";
+import { communityDanceRendererSocket } from "./community-release-path.ts";
 import { verifyRecord } from "./installed-records.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import {
@@ -86,6 +95,45 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals) {
     } catch {
       /* process already gone */
     }
+  }
+}
+
+/** Renderer processes started to listen on this socket, by their command line. */
+async function danceRenderersOf(socket: string): Promise<number[]> {
+  const pids: number[] = [];
+  for (const id of await readdir("/proc")) {
+    if (!/^[0-9]+$/.test(id)) continue;
+    try {
+      if ((await lstat(`/proc/${id}`)).uid !== process.getuid!()) continue;
+      const argv = (await readFile(`/proc/${id}/cmdline`, "utf8")).split("\0");
+      // Every argument is terminated, so the last element is empty.
+      const [entrypoint, configPath] = argv.slice(-3, -1);
+      if (!configPath || basename(entrypoint!) !== basename(MAIN_ENTRYPOINT))
+        continue;
+      const config = JSON.parse(
+        await readFile(configPath, "utf8"),
+      ) as CommunityDanceRendererProcessConfig;
+      if (communityDanceRendererSocket(config.readbackKeyFile) === socket)
+        pids.push(Number(id));
+    } catch {
+      // It exited meanwhile, or is not one of this installation's renderers.
+    }
+  }
+  return pids;
+}
+
+/** A supervisor that is killed outright leaves its detached renderer running,
+ * and that process would later unlink the socket from under the next one. Only
+ * for the holder of the installation's lease: every renderer for this socket is
+ * then abandoned, including one the dead supervisor had restarted. */
+export async function endAbandonedDanceRenderers(readbackKeyFile: string) {
+  const socket = communityDanceRendererSocket(readbackKeyFile);
+  for (let attempt = 0; ; attempt++) {
+    const abandoned = await danceRenderersOf(socket);
+    if (abandoned.length === 0) return;
+    insist(attempt < 50, "community_dance_renderer_abandoned", 409);
+    for (const pid of abandoned) killProcessGroup(pid, "SIGKILL");
+    await delay(100);
   }
 }
 
@@ -304,6 +352,7 @@ export async function openInstalledCommunityDanceRenderer(
     "community_dance_renderer_policy_required",
     409,
   );
+  await endAbandonedDanceRenderers(policy.graph.readbackKeyFile);
   return superviseCommunityDanceRenderer({
     stateRoot,
     readbackKeyFile: policy.graph.readbackKeyFile,

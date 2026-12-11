@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
@@ -564,6 +565,40 @@ function validateFeatureContinuity(
       409,
     );
   }
+}
+
+/** The declared address says who saved results must be signed by; the key file
+ * decides who signs the next ones. The operator worker is given the file's
+ * exact text, so read it the same way, and never repeat any of it. */
+async function verifyOperatorSigner(
+  prior: Web2RuntimeBindingPolicy,
+  successor: Web2RuntimeBindingPolicy,
+) {
+  const operator = successor.privatePractice?.learning?.karaokeOperator;
+  if (!operator) return;
+  let signer: string | undefined;
+  if (operator.operatorKeyFile) {
+    const file = await privateFile(operator.operatorKeyFile, 1024);
+    let bytes: Buffer;
+    try {
+      bytes = await file.readFile();
+    } finally {
+      await file.close();
+    }
+    try {
+      signer = privateKeyToAccount(bytes.toString("utf8") as Hex).address;
+    } catch {
+      // Not a usable key, so it signs for nobody.
+    } finally {
+      bytes.fill(0);
+    }
+  } else if (!prior.privatePractice?.learning?.karaokeOperator.operatorKeyFile)
+    return;
+  insist(
+    signer?.toLowerCase() === operator.address.toLowerCase(),
+    "web2_upgrade_operator_signer_mismatch",
+    409,
+  );
 }
 
 function validatePolicyContinuity(
@@ -2370,6 +2405,7 @@ async function runWeb2StatePreservingUpgrade(
     lease.installationId,
   );
   await validateWeb2PolicyFeatures(successorPolicy, bootstrap);
+  await verifyOperatorSigner(priorPolicy, successorPolicy);
 
   const priorIngress = publicIngressFrom(priorPolicy.ingress);
   const ingress = publicIngressFrom(successorPolicy.ingress);

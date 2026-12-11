@@ -181,30 +181,25 @@ export async function generateSelfSignedTls(
   return { keyFile, certificateFile, caSha256 };
 }
 
+/** The first installed release's schema. Frozen here because CI's shallow
+ * checkout cannot read it from that commit. */
+export const FIRST_RELEASE_SCHEMA = join(
+  process.cwd(),
+  "test/fixtures/web2-schema-b427d02b",
+);
+
 export async function loadMigrationAndSchemaPlan(
   releaseSha256: string,
-  options: { privateDance?: boolean; overlayCommit?: string } = {},
+  options: { privateDance?: boolean; frozenSchema?: string } = {},
 ) {
   const migrationDir = join(
     process.cwd(),
     "apps/community-wizard/infra/migrations",
   );
-  const allFiles = options.overlayCommit
-    ? (
-        await execFileAsync(
-          "git",
-          [
-            "ls-tree",
-            "--name-only",
-            `${options.overlayCommit}:apps/community-wizard/infra/migrations`,
-          ],
-          { maxBuffer: 4 * 1024 * 1024 },
-        )
-      ).stdout
-        .trim()
-        .split("\n")
-        .filter((name) => name.endsWith(".sql"))
-        .sort()
+  const allFiles = options.frozenSchema
+    ? (JSON.parse(
+        await readFile(join(options.frozenSchema, "migrations.json"), "utf8"),
+      ) as string[])
     : (await readdir(migrationDir))
         .filter((name) => name.endsWith(".sql"))
         .sort();
@@ -228,7 +223,7 @@ export async function loadMigrationAndSchemaPlan(
     { maxBuffer: 4 * 1024 * 1024 },
   );
   let overlays: Web2SchemaPlan["overlays"];
-  if (options.overlayCommit) {
+  if (options.frozenSchema) {
     const separators = [
       "-- catalog-phase-statement\n",
       "-- catalog-obligation-statement\n",
@@ -236,11 +231,7 @@ export async function loadMigrationAndSchemaPlan(
     ] as const;
     overlays = await Promise.all(
       OVERLAY_PATHS.map(async (name, idx) => {
-        const { stdout: sql } = await execFileAsync(
-          "git",
-          ["show", `${options.overlayCommit}:${name}`],
-          { maxBuffer: 4 * 1024 * 1024 },
-        );
+        const sql = await readFile(join(options.frozenSchema!, name), "utf8");
         const sep = separators[idx]!;
         const parts = sql.split(sep);
         const statements = parts
@@ -1069,6 +1060,7 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "web2_upgrade_dance_policy_changed",
   "web2_upgrade_dance_renderer_required",
   "web2_upgrade_karaoke_operator_changed",
+  "web2_upgrade_operator_signer_mismatch",
   "web2_upgrade_pirate_names_changed",
   "web2_upgrade_private_practice_template_unsupported",
   "web2_upgrade_state_root_changed",
@@ -1814,6 +1806,16 @@ export async function createDisposableInstallationFixture(
     draft,
     chain,
   } = await createDisposableCommunityHost();
+  // Registered before the rest of the setup. Were that to fail, whatever it had
+  // left open would keep the test process from ever exiting.
+  const cleanups: Array<() => Promise<unknown>> = [];
+  t.after(async () => {
+    for (const cleanup of cleanups) await cleanup();
+    await hosted.close();
+    await restoreWritable(dirs.gen1Release);
+    await restoreWritable(dirs.gen2Release);
+    await rm(root, { recursive: true, force: true });
+  });
 
   // Build real gen-1 and gen-2 immutable release trees (either identical schema
   // overlays or bounded b427d02b -> privateDance 0022+0023 append-only migration).
@@ -1821,7 +1823,7 @@ export async function createDisposableInstallationFixture(
   const gen2ReleaseSha256 = hash("release-tree:" + GEN2_SOURCE_HEAD);
   const gen1MigrationPlan = await loadMigrationAndSchemaPlan(
     gen1ReleaseSha256,
-    appendPrivateDance ? { overlayCommit: GEN1_SOURCE_HEAD } : {},
+    appendPrivateDance ? { frozenSchema: FIRST_RELEASE_SCHEMA } : {},
   );
   const gen2MigrationPlan = await loadMigrationAndSchemaPlan(
     gen2ReleaseSha256,
@@ -1954,6 +1956,7 @@ export async function createDisposableInstallationFixture(
     injectLostReply: null,
     injectStartFailure: false,
   });
+  cleanups.push(() => docker.stopAllProcesses());
 
   await writeFile(
     join(dirs.resources, evidenceId(gen1ContainerSpec.key) + ".json"),
@@ -1966,6 +1969,9 @@ export async function createDisposableInstallationFixture(
 
   const dockerSocket = join(root, "docker.sock");
   const dummySocketServer = createNetServer();
+  cleanups.push(
+    () => new Promise<void>((resolve) => dummySocketServer.close(() => resolve())),
+  );
   dummySocketServer.listen(dockerSocket);
   await once(dummySocketServer, "listening");
   await chmod(dockerSocket, 0o600);
@@ -2507,6 +2513,7 @@ export async function createDisposableInstallationFixture(
     },
     capturedRoots: [dirs.plan, dirs.database, dirs.objects],
   });
+  cleanups.push(() => keyServer.close().catch(() => {}));
 
   // Helper to build a controller-signed installation plan commitment.
   const signControllerApproval = async (
@@ -2592,18 +2599,6 @@ export async function createDisposableInstallationFixture(
     return targetPath;
   };
   await writeCliConfig();
-
-  t.after(async () => {
-    await docker.stopAllProcesses();
-    await keyServer.close().catch(() => {});
-    await new Promise<void>((resolve) =>
-      dummySocketServer.close(() => resolve()),
-    );
-    await hosted.close();
-    await restoreWritable(dirs.gen1Release);
-    await restoreWritable(dirs.gen2Release);
-    await rm(root, { recursive: true, force: true });
-  });
 
   return {
     root,

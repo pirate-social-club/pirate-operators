@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { generatePrivateKey } from "viem/accounts";
 import { verifyCommunityDanceRendererSocket } from "../deploy/linux/community-dance-renderer-socket.ts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
@@ -38,13 +39,16 @@ const runningContainers = async (f: BranchBInstallation) =>
   (await f.docker.readState()).containers
     .filter((row) => row.State.Running)
     .map((row) => ({ id: row.Id, image: row.Image }));
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+/** Every live Dance renderer of this installation, whoever started it. */
+const renderers = async (f: BranchBInstallation) => {
+  const configuration = join(f.wizardDir, "dance-renderer/config.json");
+  const pids: number[] = [];
+  for (const id of await readdir("/proc")) {
+    if (!/^[0-9]+$/.test(id)) continue;
+    const argv = await readFile(`/proc/${id}/cmdline`, "utf8").catch(() => "");
+    if (argv.split("\0").at(-2) === configuration) pids.push(Number(id));
   }
+  return pids;
 };
 const applicationText = (graph: NativeGraph, name: string) =>
   graph.applicationBindings.find((binding) => binding.name === name)?.text;
@@ -122,18 +126,20 @@ test(
       overrides: Parameters<BranchBInstallation["writeOperation"]>[0],
     ) => {
       const running = await runningContainers(f);
+      const result = await runOperatorCli(
+        await f.writeOperation(overrides),
+        "upgrade",
+      );
       await assertCliRefusal({
         label,
-        result: await runOperatorCli(
-          await f.writeOperation(overrides),
-          "upgrade",
-        ),
+        result,
         expectedErrorId,
         journalPath: f.journalPath,
         expectedJournalPhase: null,
       });
       assert.deepEqual(await runningContainers(f), running, label);
       assert.deepEqual((await f.docker.readState()).counts, untouched, label);
+      return result;
     };
 
     await refuses("new Study release hash", "web2_upgrade_study_profile_changed", {
@@ -155,6 +161,24 @@ test(
             f.member.wallet;
         }),
       },
+    );
+    // A usable key, under the declared address of the one it replaced.
+    const otherKey = generatePrivateKey();
+    const otherKeyFile = join(f.dirs.secrets, "another-operator.key");
+    await writeFile(otherKeyFile, otherKey, { mode: 0o600 });
+    const otherSigner = await refuses(
+      "another operator key behind the same address",
+      "web2_upgrade_operator_signer_mismatch",
+      {
+        successorPolicy: resign((policy) => {
+          policy.privatePractice!.learning!.karaokeOperator.operatorKeyFile =
+            otherKeyFile;
+        }),
+      },
+    );
+    assert(
+      !(otherSigner.stdout + otherSigner.stderr).includes(otherKey.slice(2)),
+      "the refusal repeats no key material",
     );
     await refuses("private practice left out", "web2_upgrade_study_profile_changed", {
       successorPolicy: resign((policy) => {
@@ -240,28 +264,48 @@ test(
       mode: 0o600,
     });
 
-    // Killed outright while it was copying the stopped database.
-    const killed = spawn(
-      process.execPath,
-      [OPERATOR_CLI_SCRIPT, "--config", operation, "--action", "upgrade"],
-      { stdio: "ignore" },
-    );
-    const exited = once(killed, "exit");
-    while (
-      killed.exitCode === null &&
-      !["backing_up", "backed_up"].includes((await journal()).phase)
-    )
+    // Killed outright while copying the stopped database, after its renderer
+    // had already crashed and been replaced. The replacement outlives it.
+    const started = (nodeArguments: string[] = []) => {
+      const child = spawn(
+        process.execPath,
+        [
+          ...nodeArguments,
+          OPERATOR_CLI_SCRIPT,
+          "--config",
+          operation,
+          "--action",
+          "upgrade",
+        ],
+        { stdio: "ignore" },
+      );
+      return { child, exited: once(child, "exit") };
+    };
+    t.after(async () => {
+      for (const pid of await renderers(f)) process.kill(pid, "SIGKILL");
+    });
+    const killed = started();
+    const past = async (...phases: Web2UpgradeJournal["phase"][]) => {
+      while (
+        killed.child.exitCode === null &&
+        phases.includes((await journal()).phase)
+      )
+        await delay(20);
+    };
+    await past("prepared", "staged");
+    const [crashed] = await renderers(f);
+    process.kill(crashed!, "SIGKILL");
+    let replacement: number | undefined;
+    while (killed.child.exitCode === null && !replacement) {
       await delay(20);
-    killed.kill("SIGKILL");
-    await exited;
-    assert.equal(killed.signalCode, "SIGKILL");
+      replacement = (await renderers(f)).find((pid) => pid !== crashed);
+    }
+    await past("stopping", "stopped");
+    killed.child.kill("SIGKILL");
+    await killed.exited;
+    assert.equal(killed.child.signalCode, "SIGKILL");
     assert.deepEqual(await runningContainers(f), []);
-    const rendererOwner = join(
-      f.wizardDir,
-      "dance-renderer/web2-upgrade-renderer.json",
-    );
-    const abandoned = await readPrivateJSON<{ hostPid: number }>(rendererOwner);
-    assert(alive(abandoned.hostPid), "the killed command left its renderer");
+    assert.deepEqual(await renderers(f), [replacement]);
 
     // Retried, and stopped again by Docker just before generation 5 exists.
     const interrupt = await f.docker.readState();
@@ -275,12 +319,8 @@ test(
       journalPath: f.journalPath,
       expectedJournalPhase: "creating",
     });
-    assert(!alive(abandoned.hostPid), "the retry ended the abandoned renderer");
-    await assert.rejects(lstat(rendererOwner), { code: "ENOENT" });
-    await assert.rejects(
-      verifyCommunityDanceRendererSocket(f.readbackKeyFile),
-      "a returned command leaves no renderer behind",
-    );
+    assert.deepEqual(await renderers(f), [], "the retry ended the one it found");
+    await assert.rejects(verifyCommunityDanceRendererSocket(f.readbackKeyFile));
 
     // The operator goes back. Generation 4 needs the renderer to start too.
     const rolledBack = await runOperatorCli(operation, "rollback");
@@ -292,9 +332,32 @@ test(
     assert.deepEqual(await f.observe(), before);
     assert.deepEqual(await launchGraph(f), gen4Graph);
 
-    // And forward again, this time to the end.
+    // And forward again, killed the moment the upgrade is recorded complete.
+    const receipt = join(f.dirs.plan, "web2-upgrade-completed.json");
+    const killOnReceipt = join(f.root, "kill-on-receipt.mjs");
+    await writeFile(
+      killOnReceipt,
+      `import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const rename = fs.rename;
+      fs.rename = async (from, to) => {
+        await rename(from, to);
+        if (to === ${JSON.stringify(receipt)}) process.kill(process.pid, "SIGKILL");
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+    const finishing = started(["--import", killOnReceipt]);
+    await finishing.exited;
+    assert.equal(finishing.child.signalCode, "SIGKILL");
+    await lstat(receipt);
+    assert.equal((await journal()).phase, "starting");
+    assert.equal((await renderers(f)).length, 1);
+
+    // Running it again only finishes the record, and ends that renderer too.
     const completed = await upgrade();
     assert.equal(completed.exitCode, 0, completed.stderr);
+    assert.deepEqual(await renderers(f), []);
     const [successor, ...others] = await runningContainers(f);
     assert.deepEqual(others, []);
     assert.equal(
@@ -303,7 +366,7 @@ test(
     );
     await assert.rejects(lstat(f.journalPath), { code: "ENOENT" });
     const finished = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
-      join(f.dirs.plan, "web2-upgrade-completed.json"),
+      receipt,
     );
 
     // Nobody signed in again, and nothing anyone could read has changed.
@@ -359,6 +422,7 @@ test(
       );
       try {
         await verifyCommunityDanceRendererSocket(f.readbackKeyFile);
+        assert.equal((await renderers(f)).length, 1);
         assert.deepEqual(await f.observe(), before, `${attempt} restart`);
       } finally {
         await service.close();

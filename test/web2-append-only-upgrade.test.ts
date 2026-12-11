@@ -15,6 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -76,28 +77,21 @@ const MIGRATIONS_DIR = join(
   REPO_ROOT,
   "apps/community-wizard/infra/migrations",
 );
-const B427D02B_COMMIT = "b427d02b4971551ca26bdee7b763e1c35834084e";
+/** The b427d02b schema. Frozen because CI's shallow checkout lacks that commit. */
+const B427D02B_SCHEMA = join(REPO_ROOT, "test/fixtures/web2-schema-b427d02b");
 
 const sha256Text = (text: string) =>
   createHash("sha256").update(text, "utf8").digest("hex");
 
 function buildMigrationPlanDoc(options: {
   privateDance: boolean;
-  overlayCommit: string | null;
+  frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
-  const allNames = options.overlayCommit
-    ? execFileSync(
-        "git",
-        [
-          "ls-tree",
-          "--name-only",
-          `${options.overlayCommit}:apps/community-wizard/infra/migrations`,
-        ],
-        { cwd: REPO_ROOT, encoding: "utf8" },
-      )
-        .trim()
-        .split("\n")
+  const allNames = options.frozenSchema
+    ? (JSON.parse(
+        readFileSync(join(options.frozenSchema, "migrations.json"), "utf8"),
+      ) as string[])
     : execFileSync("ls", ["-1", MIGRATIONS_DIR], {
         encoding: "utf8",
       })
@@ -139,12 +133,10 @@ function buildMigrationPlanDoc(options: {
     ],
   ] as const;
   const overlays = overlaySpecs.map(([name, sep]) => {
-    const sql = options.overlayCommit
-      ? execFileSync("git", ["show", `${options.overlayCommit}:${name}`], {
-          cwd: REPO_ROOT,
-          encoding: "utf8",
-        })
-      : execFileSync("cat", [join(REPO_ROOT, name)], { encoding: "utf8" });
+    const sql = readFileSync(
+      join(options.frozenSchema ?? REPO_ROOT, name),
+      "utf8",
+    );
     const parts = sql.split(sep);
     const statements = parts
       .map((p, i) => (i === 0 ? p : sep + p))
@@ -179,12 +171,12 @@ function makeTestIssuer() {
 test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b427d02b->dec6ff5f sqlite_schema equivalence", async () => {
   const priorPlan = buildMigrationPlanDoc({
     privateDance: false,
-    overlayCommit: B427D02B_COMMIT,
+    frozenSchema: B427D02B_SCHEMA,
     releaseSha256: "1".repeat(64),
   });
   const successorPlan = buildMigrationPlanDoc({
     privateDance: true,
-    overlayCommit: null,
+    frozenSchema: null,
     releaseSha256: "2".repeat(64),
   });
 
@@ -216,7 +208,7 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
   // Also verify bounded 0024-only profile (base rewards without privateDance) passes equivalence.
   const rewardsOnlySuccessor = buildMigrationPlanDoc({
     privateDance: false,
-    overlayCommit: null,
+    frozenSchema: null,
     releaseSha256: "3".repeat(64),
   });
   const rewardsOnlyTransition = await validateAppendOnlyMigrationTransition(
@@ -344,21 +336,22 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
 
 test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b state, preserves data and triggers, replays idempotently, and refuses drift/downgrade", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "pw2-append-d1-"));
-  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
   const issuer = makeTestIssuer();
   const priorReleaseSha = "a".repeat(64);
   const succReleaseSha = "b".repeat(64);
   const priorPlan = buildMigrationPlanDoc({
     privateDance: false,
-    overlayCommit: B427D02B_COMMIT,
+    frozenSchema: B427D02B_SCHEMA,
     releaseSha256: priorReleaseSha,
   });
   const succPlan = buildMigrationPlanDoc({
     privateDance: true,
-    overlayCommit: null,
+    frozenSchema: null,
     releaseSha256: succReleaseSha,
   });
 
+  // Opened last: if building a plan failed, this would keep the process alive.
+  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
   const mf = new Miniflare({
     modules: true,
     script: "export default { fetch() { return new Response('ok'); } }",
@@ -681,7 +674,7 @@ test("WAL-backed populated pre-migration backup trial-restores to a separate dir
     const priorReleaseSha = "c".repeat(64);
     const priorPlan = buildMigrationPlanDoc({
       privateDance: false,
-      overlayCommit: B427D02B_COMMIT,
+      frozenSchema: B427D02B_SCHEMA,
       releaseSha256: priorReleaseSha,
     });
     const originalDigest = "d".repeat(64);

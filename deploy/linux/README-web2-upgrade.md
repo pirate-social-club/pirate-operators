@@ -20,7 +20,7 @@ Phone-host configuration requirements:
 
 This covers a successor installed through the Wizard's reselection, with private practice in its signed policy, and upgraded to the next generation in place.
 
-The control service owns `community-dance-renderer.sock` and must be stopped first, but the launcher will not start a Dance generation without a healthy renderer. So the upgrade, rollback and restore commands open the same renderer themselves, from the runtime profile that `serviceConfigurationFile` names, before they stop anything, and close it when they return. They refuse with `web2_upgrade_dance_renderer_required` if they cannot. A command that was killed leaves its renderer behind; the next one ends exactly that process, recorded in `<wizardDirectory>/dance-renderer/web2-upgrade-renderer.json`, before opening its own. Start the control service as soon as the command returns: until then the application serves everything except Dance scoring.
+The control service owns `community-dance-renderer.sock` and must be stopped first, but the launcher will not start a Dance generation without a healthy renderer. So the upgrade, rollback and restore commands open the same renderer themselves, from the runtime profile that `serviceConfigurationFile` names, before they stop anything, and close it when they return. They refuse with `web2_upgrade_dance_renderer_required` if they cannot. A command that was killed leaves its renderer behind. Run any action again with the same configuration file, and it ends every renderer still holding this installation's socket before doing anything else, even when the upgrade had already completed. The control service does the same when it starts. Start the control service as soon as the command returns: until then the application serves everything except Dance scoring.
 
 Point the managed key agent's `bindingPolicyFile` at the successor policy for the upgrade, and at the prior policy again after a rollback or restore. The plan it signs names that policy's digest, and it refuses any other. The operator command then ends with `key_channel_incomplete`, generation N keeps running, and correcting the file and retrying is enough.
 
@@ -30,6 +30,7 @@ The successor must keep what stored records depend on. These are refused before 
 | --- | --- |
 | `web2_upgrade_study_profile_changed` | Study or Karaoke was dropped, or the contract, `releaseHash` or speech admission that names saved lessons |
 | `web2_upgrade_karaoke_operator_changed` | The key or chain that signed saved Study and Karaoke results |
+| `web2_upgrade_operator_signer_mismatch` | The operator key file holds a key for another address than the one declared, or no usable key |
 | `web2_upgrade_dance_policy_changed` | The Dance policy or its source, which the database keeps from first use |
 | `web2_upgrade_state_root_changed` | An operator or renderer state directory, or the speech budget |
 | `web2_upgrade_pirate_names_changed` | The registered `.pirate` names identity or its key |

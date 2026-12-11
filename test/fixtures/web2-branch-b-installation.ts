@@ -354,7 +354,8 @@ export async function createBranchBInstallation(t: TestContext) {
   // --- Signed host policies for the retired, running and successor generations.
   const secretFile = async (name: string, value: string) => {
     const path = join(dirs.secrets, name);
-    await writeFile(path, value + "\n", { mode: 0o600 });
+    // Workers receive these files verbatim, so a trailing newline breaks them.
+    await writeFile(path, value, { mode: 0o600 });
     return path;
   };
   const key = (n: number) => "0x" + String(n).padStart(64, "0");

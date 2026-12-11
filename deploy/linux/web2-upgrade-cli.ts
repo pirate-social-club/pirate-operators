@@ -13,6 +13,7 @@ import { memoryIpfsCache } from "../../packages/community/ipfs.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { privateFile } from "./backend-state.ts";
+import { endAbandonedDanceRenderers } from "./community-dance-renderer-bootstrap.ts";
 import {
   readPrivateJSON,
   verifyRecord,
@@ -212,6 +213,16 @@ export async function runWeb2UpgradeOperation(
   let authentication: Buffer | undefined;
 
   try {
+    // A killed command leaves its renderer running. End it whatever this action
+    // goes on to do, because the control service opens its own next. A headless
+    // deployment has no control service and runs its renderer separately.
+    if (cfg.serviceConfigurationFile)
+      for (const record of [cfg.priorPolicy, cfg.successorPolicy])
+        if (record)
+          await endAbandonedDanceRenderers(
+            verifyRecord(record, cfg.trust).graph.readbackKeyFile,
+          );
+
     if (action === "rollback") {
       await rollbackStoppedWeb2Upgrade(
         {
