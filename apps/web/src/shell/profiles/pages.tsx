@@ -310,7 +310,7 @@ export function CommunityProfilePage(
                 typeof location === "undefined" ? undefined : location.origin
               }
               onBack={
-                props.authorId ? () => props.navigate("/#/") : undefined
+                props.authorId ? () => props.navigate("/#/community") : undefined
               }
               moreActions={moreActions()}
               settingsControl={

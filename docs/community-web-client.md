@@ -425,7 +425,9 @@ Client bootstrap uses `pirate.community-client-config/1` at
 - the community ID, canonical origin and API base (`/api`);
 - supported protocol versions;
 - the default and supported languages;
-- known mirrors.
+- known mirrors;
+- `publicVideo: true` when the community posts videos, which makes Home their
+  feed. Otherwise it is absent and Home is the community's page.
 
 The distinct `pirate.community-config/1` directory manifest contains the chain,
 contracts, publisher, moderation policy and canonical application origin. Its
