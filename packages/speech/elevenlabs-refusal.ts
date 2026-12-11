@@ -95,7 +95,9 @@ function saysNoSpeech([problem]: readonly unknown[]): boolean {
   const { loc, msg } = (problem ?? {}) as { loc?: unknown; msg?: unknown };
   return (
     Array.isArray(loc) &&
-    loc.includes("file") &&
+    loc.length === 2 &&
+    loc[0] === "body" &&
+    loc[1] === "file" &&
     typeof msg === "string" &&
     /\bno speech\b/i.test(msg)
   );
