@@ -287,12 +287,14 @@ export function sharedRecognitionService(ports: SharedRecognitionPorts) {
         );
       }
     },
-    async run(recordingId: string, signal?: AbortSignal) {
+    /** `after` names the run a quick re-check follows; any run since retires it. */
+    async run(recordingId: string, signal?: AbortSignal, after?: number) {
       return advanceEnrollment(
         store(),
         bytes32(recordingId),
         ports.enrollment,
         signal,
+        after,
       );
     },
     async runReservation(id:string,communityId?:string) {

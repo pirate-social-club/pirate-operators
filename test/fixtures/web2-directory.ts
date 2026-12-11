@@ -126,6 +126,8 @@ export async function web2DirectoryFixture(
     blockTags: [] as string[],
     contractReadBlocks: [] as [string, string][],
     hash: h("a"),
+    /** Blocks whose hash differs from `hash`, as after a reorganization above every event. */
+    blockHashes: new Map<bigint, Hex>(),
     blockReads: 0,
     originalHash: undefined as Hex | undefined,
     from: a("4"),
@@ -260,7 +262,9 @@ export async function web2DirectoryFixture(
           return {
             number,
             hash:
-              fault === "reorg" && state.blockReads++ > 0 ? h("b") : state.hash,
+              fault === "reorg" && state.blockReads++ > 0
+                ? h("b")
+                : (state.blockHashes.get(BigInt(number)) ?? state.hash),
             parentHash: h("c"),
             timestamp:
               fault === "timestamp"
@@ -429,7 +433,7 @@ export async function web2DirectoryFixture(
               result: {
                 registry: a("0"),
                 tldHash: h("0"),
-                configurationRevision: BigInt(count),
+                configurationRevision: BigInt(records.length),
                 configuration: r.chainConfig,
                 verificationRevision: 0n,
                 verification: {

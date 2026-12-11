@@ -57,7 +57,8 @@ function Preview(props: {
     markOffered: () => {},
     quoteDelayMs: 0,
     pollMs: 100,
-    maxPolls: 3,
+    slowPollMs: 100,
+    slowAfterMs: 400,
   });
   let opened = false;
   createEffect(() => state().service, (service) => {
@@ -166,6 +167,38 @@ export const GettingIt: Story = {
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
     await expect(await dialog.findByRole("button", { name: "Getting your handle…" })).toBeDisabled();
     await expect(dialog.getByLabelText("Handle")).toBeDisabled();
+  },
+};
+
+const neverSettles = () => port({
+  claim: async (label) => fixtureClaim(label, "pending"),
+  claimStatus: async () => fixtureClaim("quiet-harbor-4821", "pending"),
+});
+
+/** The chain is slow. Nothing failed, and the sheet can be left. */
+export const StillConfirming: Story = {
+  render: () => <Preview names={neverSettles()} mode="offer" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement);
+    await dialog.findByText("Available.");
+    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
+    await expect(await dialog.findByText("Still confirming your handle on testnet…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(dialog.queryByText("Couldn't get it right now. Try later from your profile.")).toBeNull();
+    await userEvent.click(dialog.getByRole("button", { name: "Continue without waiting" }));
+    await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
+  },
+};
+
+export const RequiredStillConfirming: Story = {
+  render: () => <Preview names={neverSettles()} mode="required" backdrop="New post" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement);
+    await dialog.findByText("Available.");
+    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
+    await expect(await dialog.findByText("Still confirming your handle on testnet…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(dialog.queryByRole("button", { name: "Continue without waiting" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
   },
 };
 

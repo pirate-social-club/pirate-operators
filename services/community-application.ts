@@ -96,6 +96,7 @@ import {
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
   communityPrivatePractice,
@@ -477,6 +478,8 @@ function configuredMirrors(raw: string | undefined): readonly string[] {
 /** Verified public configuration documents for this warm isolate only; chain
  * reads and stored-row checks stay per request. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+/** Where this warm process last finished an authenticated Directory read. */
+const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
 function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
   return Boolean(
     env.DANCE_PRIVATE_V2_INPUTS ||
@@ -639,9 +642,10 @@ function dependencies(
             policy,
             transport,
             cache: configurationBytes,
+            checkpoints: directoryCheckpoints,
             origin: deployment.origin,
           })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes);
+        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
       return {
         history: [...read.history],
@@ -878,7 +882,7 @@ export async function web2PublishingActivationEnvironment(
 }
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
   try {
-    const actual=provided??dependencies(env), deployment=actual.deployment??deploymentProfile(env);
+    const timing=new RequestTiming(), actual=provided??dependencies(env,timing), deployment=actual.deployment??deploymentProfile(env);
     let businessEnv = env;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON)
       businessEnv = await web2PublishingActivationEnvironment(env, await web2ApplicationOriginal(env));
@@ -891,7 +895,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance))});
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing)});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
@@ -923,11 +927,12 @@ async function communityFetchBusiness(
   env: CommunityEnv,
   ports?: CommunityDependencies,
   callerProvidedDance?: boolean,
+  /** The timer those dependencies record their chain calls in. */
+  timing = new RequestTiming(),
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
   const privatePractice=communityPrivatePractice(env,deployment);
-  const timing = new RequestTiming();
   const hasProvidedDance = callerProvidedDance ?? !!ports?.privateDance;
   ports ??= dependencies(env, timing);
   let publicCors = false;

@@ -5,7 +5,10 @@ import { recognitionProfile, reservationId, type AcceptedIntent, type PostingBin
 import { verifyReservation, type ReservationReceipt } from "./reservation-receipt.ts";
 export interface ReservationClientPorts {
   profile:RecognitionProfile; publisher:PrivateKeyAccount;
-  current(intent:AcceptedIntent):Promise<void>;
+  /** `effect` proves current authority again rather than reusing a proof. It
+   * marks the last check before a request that may change the reservation, and
+   * the check before any reply is accepted. */
+  current(intent:AcceptedIntent,purpose?:"observe"|"effect"):Promise<void>;
   /** Lease, exact operation and local journal checked at the actual transport boundary. */
   beforeSend(intent:AcceptedIntent):Promise<void>;
   transport?:(request:Request)=>Promise<Response>;
@@ -21,7 +24,7 @@ export function reservationClient(ports:ReservationClientPorts) {
       communityId:p.communityId as `0x${string}`,communityOrigin:p.communityOrigin,serviceOrigin:profile.origin,
       configurationRevision:p.configurationRevision,nonce:nonce?bytes32(nonce):hashJson({nonce:token()}),issuedAt,expiresAt:issuedAt+120,
     },{jobId:p.jobId,...(posting?{posting}:{})});
-    await ports.current(p);await ports.beforeSend(p);
+    await ports.current(p,action==='intent_status'?"observe":"effect");await ports.beforeSend(p);
     const response=await (ports.transport??fetch)(new Request(profile.origin+path,{method:'POST',redirect:'manual',
       signal:AbortSignal.timeout(30000),headers:{'content-type':'application/json'},body:canonical(wire)}));
     insist(response.ok,"recognition_catalog_pending",503);
@@ -31,7 +34,8 @@ export function reservationClient(ports:ReservationClientPorts) {
     const payload=await verifyReservation(receipt,profile,{communityId:p.communityId,configurationRevision:p.configurationRevision,
       intentSha256:hashJson(p),reservationId:reservationId(p),requestSha256:hashJson(wire),
       purpose},Math.floor(now()/1000));
-    await ports.current(p);await ports.beforeSend(p);
+    // Authority may have changed while the service was answering.
+    await ports.current(p,"effect");await ports.beforeSend(p);
     insist(payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_expired",403);
     return {payload,receipt,request:wire};
   };

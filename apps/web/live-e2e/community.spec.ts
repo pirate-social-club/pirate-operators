@@ -11,6 +11,7 @@ import {
   ownerAuthorId,
   catalogAudioPath,
   catalogPostId,
+  policy,
   serveCommunity as serve,
   createLiveFixtureStore,
 } from "./community-fixture.ts";
@@ -35,6 +36,33 @@ test("Web2 owner can open the composer with membership disabled and no join or n
   expect(state.events.filter(event => event.path === "/api/community/join" || event.path.startsWith("/api/member-name"))).toEqual([]);
   await page.screenshot({path: test.info().outputPath("web2-owner-composer.png"), fullPage: true});
   await test.info().attach("membership-disabled-requests", {body: JSON.stringify(state.events, null, 2), contentType: "application/json"});
+});
+
+test("a community that posts songs and videos but no text offers those without calling posting unavailable", async ({ page }) => {
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.setViewportSize(viewport);
+    await serve(page, true, false, true, "strict-origin", { membership: false, joined: false });
+    await page.route(`${origin}/api/capabilities`, (route) => route.fulfill({
+      json: {
+        schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false, upload: true,
+        publication: true, policyVersion: policy, rewards: false, study: false, membership: false, publicVideo: true,
+      },
+    }));
+    await page.route(`${origin}/api/media/**`, (route) =>
+      route.fulfill({ status: 503, json: { error: "media_unavailable" } }));
+    await page.goto(origin + "/#/");
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    const composer = page.getByRole("main", { name: "Create a post", exact: true });
+    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toBeVisible();
+    await expect(composer.getByRole("button", { name: "Post a video", exact: true })).toBeVisible();
+    await expect(page.getByText(/Posting isn.t available right now/)).toHaveCount(0);
+    await composer.getByLabel("Choose a song file").setInputFiles({
+      name: "harbor.mp3", mimeType: "audio/mpeg", buffer: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
+    });
+    await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toHaveCount(0);
+    await page.goto("about:blank");
+  }
 });
 
 test("phone Live uses the full composer viewport", async ({ page }) => {

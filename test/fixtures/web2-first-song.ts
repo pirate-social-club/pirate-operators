@@ -250,7 +250,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           ? await web2Controller.signTypedData(web2OwnerAuthorizationData(authorization,c.current()))
           : await web2Controller.signMessage({message:{raw:hashJson(authorization) as Hex}}),
       };
-    let losePinAck = false,
+    let losePinAck: "any" | "audio" | undefined,
       lostPin = false,
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
@@ -269,8 +269,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           );
         c.effects.pinAdds++;
         c.contents.set(intent.uri.slice(7), bytes);
-        if (losePinAck) {
-          losePinAck = false;
+        if (losePinAck === "any" || (losePinAck === "audio" && file.type === "audio/mpeg")) {
+          losePinAck = undefined;
           lostPin = true;
           throw Error("explicit pin effect before lost acknowledgement");
         }
@@ -1124,8 +1124,9 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         env.COMMUNITY_DEPLOYMENT_PROFILE_JSON = JSON.stringify(deployment);
         managedEnv.DIRECTORY_PROFILES_JSON = JSON.stringify([deployment]);
       },
-      loseNextPinAcknowledgement() {
-        losePinAck = true;
+      /** Audio and lyrics are sent side by side, so "any" loses whichever is first. */
+      loseNextPinAcknowledgement(file: "any" | "audio" = "any") {
+        losePinAck = file;
       },
       assertPublicSong,
       async assertCanonicalBoundaries(song: Song) {

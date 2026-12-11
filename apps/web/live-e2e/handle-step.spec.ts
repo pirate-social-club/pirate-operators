@@ -1,7 +1,7 @@
 // The .pirate handle step in the actual built App, with /api/pirate-names/*
 // answered in the claim service's exact shapes. No claim service, signing or
 // chain call runs; the backend route and session proxy are a separate lane.
-import { test, expect } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { chooseRelease } from "./community-controls.ts";
 import { origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
 import { fallbackUserName } from "../src/shell/fallback-name.ts";
@@ -208,4 +208,100 @@ test("a song posted before the claim sync initially shows the fallback label and
   await page.reload();
   await expect(page.locator("article").filter({ hasText: "Earlier owner song" })).toContainText("quiet-harbor-4821.pirate");
   expect(state.profileMutations).toHaveLength(1);
+});
+
+const slowConfirm = "Still confirming your handle on testnet…";
+const couldNotGet = "Couldn't get it right now. Try later from your profile.";
+
+/** Claims the suggested handle in a service whose chain has not settled it yet. */
+async function slowClaim(page: Page, sheet: Locator) {
+  let state: "pending" | "consumed" | "expired-unconsumed" = "pending";
+  await page.route(`${origin}/api/pirate-names/claims/*`, (route) =>
+    route.fulfill({ json: fixtureClaim("quiet-harbor-4821", state) }));
+  const read = () => page.waitForResponse((response) => response.url().includes("/api/pirate-names/claims/"));
+  return {
+    async claim() {
+      await expect(sheet.getByText("Available.")).toBeVisible();
+      const claimed = page.waitForResponse((response) => response.url().endsWith("/api/pirate-names/claims"));
+      await sheet.getByRole("button", { name: "Get handle" }).click();
+      await (await claimed).finished();
+      await expect(sheet.getByRole("button", { name: "Getting your handle…" })).toBeVisible();
+    },
+    /** Moves the clock on one read at a time. A jump past the app's ten second
+     * request limit would cancel whichever read is still on its way. */
+    async pass(minutes: number) {
+      for (let passed = 0; passed < minutes * 60_000; passed += 9_000) {
+        const answered = read();
+        await page.clock.fastForward(9_000);
+        await (await answered).finished();
+      }
+    },
+    become(next: typeof state) { state = next; },
+  };
+}
+
+test("a handle the chain takes over ten minutes to confirm is never called a failure", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  const slow = await slowClaim(page, offer);
+  await page.goto(origin + "/#/");
+  await slow.claim();
+  for (const minutes of [1, 5, 5]) {
+    await slow.pass(minutes);
+    await expect(offer.getByText(slowConfirm)).toBeVisible();
+    await expect(page.getByText(couldNotGet)).toHaveCount(0);
+  }
+  slow.become("consumed");
+  await slow.pass(0.1);
+  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
+  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible();
+});
+
+test("an optional sheet can be left while confirming, and the first post still waits for the handle", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  const sheet = page.getByRole("dialog", { name: "Choose your handle" });
+  const slow = await slowClaim(page, sheet), leave = sheet.getByRole("button", { name: "Continue without waiting" });
+  await page.goto(origin + "/#/");
+  await slow.claim();
+  await expect(leave).toHaveCount(0);
+  await slow.pass(1);
+  await expect(sheet.getByText(slowConfirm)).toBeVisible();
+  await leave.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Posting is public, so the same claim is now worth waiting for.
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(sheet.getByText(slowConfirm)).toBeVisible();
+  for (const minutes of [1, 10]) {
+    await slow.pass(minutes);
+    await page.keyboard.press("Escape");
+    await expect(sheet.getByText(slowConfirm)).toBeVisible();
+    await expect(leave).toHaveCount(0);
+    await expect(sheet.getByRole("button", { name: "Close" })).toHaveCount(0);
+  }
+  // An account with a failed claim may go on without one, as before.
+  slow.become("expired-unconsumed");
+  await slow.pass(0.1);
+  await expect(sheet.getByText(couldNotGet)).toBeVisible();
+  await sheet.getByRole("button", { name: "Close" }).click();
+  await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+});
+
+test("a refused claim read says so at once", async ({ page }) => {
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  const slow = await slowClaim(page, offer);
+  await page.route(`${origin}/api/pirate-names/claims/*`, (route) =>
+    route.fulfill({ status: 404, json: { error: "claim_not_found", message: "fixture refusal" } }));
+  await page.goto(origin + "/#/");
+  await slow.claim();
+  await page.clock.fastForward(5_000);
+  await expect(offer.getByText(couldNotGet)).toBeVisible();
 });

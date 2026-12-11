@@ -39,6 +39,8 @@ export interface TextPostPanelProps {
   readonly onVideo?: () => void;
   /** Why posting is unavailable, such as no profile for this community. */
   readonly unavailable?: string;
+  /** This community takes songs or videos but no text: offer only those. */
+  readonly textUnavailable?: boolean;
 }
 
 /**
@@ -60,6 +62,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
   });
   const canPost = () =>
     props.unavailable === undefined &&
+    !props.textUnavailable &&
     props.draft.title.trim() !== "" &&
     props.draft.body.trim() !== "";
   const post = () => {
@@ -111,43 +114,45 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
   );
   const fields = (mobile: boolean) => (
     <>
-      <PostComposerField htmlFor="text-post-title" label="Title" required>
-        <Input
-          aria-label="Title"
-          aria-required="true"
-          class="w-full"
-          id="text-post-title"
-          maxlength={300}
-          onInput={(event) =>
-            props.onDraftChange({
-              ...props.draft,
-              title: event.currentTarget.value,
-            })
-          }
-          placeholder="Give your post a title"
-          value={props.draft.title}
-        />
-      </PostComposerField>
-      <PostComposerField htmlFor="text-post-body" label="Post">
-        <Textarea
-          aria-label="Post"
-          id="text-post-body"
-          class={
-            mobile
-              ? "min-h-40 w-full resize-y text-base leading-relaxed"
-              : "min-h-48 w-full resize-y text-base leading-relaxed md:min-h-64"
-          }
-          onInput={(event) =>
-            props.onDraftChange({
-              ...props.draft,
-              body: event.currentTarget.value,
-            })
-          }
-          placeholder="Write your post"
-          ref={bodyInput}
-          value={props.draft.body}
-        />
-      </PostComposerField>
+      <Show when={!props.textUnavailable}>
+        <PostComposerField htmlFor="text-post-title" label="Title" required>
+          <Input
+            aria-label="Title"
+            aria-required="true"
+            class="w-full"
+            id="text-post-title"
+            maxlength={300}
+            onInput={(event) =>
+              props.onDraftChange({
+                ...props.draft,
+                title: event.currentTarget.value,
+              })
+            }
+            placeholder="Give your post a title"
+            value={props.draft.title}
+          />
+        </PostComposerField>
+        <PostComposerField htmlFor="text-post-body" label="Post">
+          <Textarea
+            aria-label="Post"
+            id="text-post-body"
+            class={
+              mobile
+                ? "min-h-40 w-full resize-y text-base leading-relaxed"
+                : "min-h-48 w-full resize-y text-base leading-relaxed md:min-h-64"
+            }
+            onInput={(event) =>
+              props.onDraftChange({
+                ...props.draft,
+                body: event.currentTarget.value,
+              })
+            }
+            placeholder="Write your post"
+            ref={bodyInput}
+            value={props.draft.body}
+          />
+        </PostComposerField>
+      </Show>
       <Show when={props.unavailable}>
         {(reason) => <FormNote tone="warning">{reason()}</FormNote>}
       </Show>
@@ -197,13 +202,15 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
               <div class="flex flex-wrap items-center gap-2 border-t border-border-soft pt-4">
                 {songEntry()}
                 {videoEntry()}
-                <Button
-                  class="ms-auto min-w-24"
-                  disabled={!canPost()}
-                  type="submit"
-                >
-                  Post
-                </Button>
+                <Show when={!props.textUnavailable}>
+                  <Button
+                    class="ms-auto min-w-24"
+                    disabled={!canPost()}
+                    type="submit"
+                  >
+                    Post
+                  </Button>
+                </Show>
               </div>
             </form>
           </Card>
@@ -228,26 +235,28 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
           </header>
           {fields(true)}
           <div
-            aria-label="Add to your post"
+            aria-label={props.textUnavailable ? "Choose what to post" : "Add to your post"}
             class="flex flex-wrap items-center gap-2"
             role="group"
           >
             {songEntry()}
             {videoEntry()}
           </div>
-          <footer
-            class="sticky bottom-0 z-20 -mx-4 mt-auto border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
-            data-composer-footer
-          >
-            <Button
-              class="h-12 w-full"
-              disabled={!canPost()}
-              size="lg"
-              type="submit"
+          <Show when={!props.textUnavailable}>
+            <footer
+              class="sticky bottom-0 z-20 -mx-4 mt-auto border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
+              data-composer-footer
             >
-              Post
-            </Button>
-          </footer>
+              <Button
+                class="h-12 w-full"
+                disabled={!canPost()}
+                size="lg"
+                type="submit"
+              >
+                Post
+              </Button>
+            </footer>
+          </Show>
         </form>
       </Show>
     </div>

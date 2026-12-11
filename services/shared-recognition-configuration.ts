@@ -4,6 +4,7 @@ import { bytes32, canonical, exact, hashJson, insist, integer, object, text } fr
 import { address } from "../packages/community/manifest-core.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
@@ -15,11 +16,14 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
-import { sharedRecognitionRuntime, type RecognitionWake } from "./shared-recognition-runtime.ts";
+import { sharedRecognitionRuntime } from "./shared-recognition-runtime.ts";
+import type { RecognitionWake } from "../packages/recognition/wake.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 
 /** Verified public configuration documents for this warm isolate only. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+/** Where this warm isolate last finished an authenticated Directory read. */
+const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
 
 function maskLearningV5Immutables(code: Hex): Uint8Array {
   const bytes = hexToBytes(code);
@@ -63,7 +67,7 @@ export async function readPinnedManagedCommunity(
   const [observedResult, readResult] = await Promise.allSettled([
     observeWeb2Registration(client, original),
     readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes),
+      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes, directoryCheckpoints),
   ]);
   if (observedResult.status === "rejected") throw observedResult.reason;
   insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);

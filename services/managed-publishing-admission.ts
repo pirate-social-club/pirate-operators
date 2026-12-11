@@ -87,19 +87,22 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
       },
     };
   }
-  return { config, journal, registration, identity, configuration, current, gate,
+  /** The community's one active attached original and the live configuration
+   * that proved it, so a caller needing both reads the Directory once. */
+  async function attached(communityId: string) {
+    const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
+      JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
+      WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND r.state='active' AND a.state='attached' LIMIT 101`)
+      .bind(communityId).all<{ record_json: string }>();
+    insist(rows.results.length === 1, "managed_attachment_unavailable", 403);
+    const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(rows.results[0]!.record_json), registration = authenticatedManagedRegistration(signed, trust);
+    const configuration = await current(registration), observation = await journal.observation(registration, selectionFor(registration).selectionDigest);
+    insist(observation.state === "attached", "managed_attachment_unavailable", 503);
+    return { registration, configuration, observation };
+  }
+  return { config, journal, registration, identity, configuration, current, gate, attached,
     async forCommunity(communityId: string, mode: "read" | "effect" = "effect", jobId?: string) {
-      if (mode === "effect") {
-        const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
-          JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
-          WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND r.state='active' AND a.state='attached' LIMIT 101`)
-          .bind(communityId).all<{ record_json: string }>();
-        insist(rows.results.length === 1, "managed_attachment_unavailable", 403);
-        const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(rows.results[0]!.record_json), r = authenticatedManagedRegistration(signed, trust);
-        await current(r);
-        insist((await journal.observation(r, selectionFor(r).selectionDigest)).state === "attached", "managed_attachment_unavailable", 503);
-        return r;
-      }
+      if (mode === "effect") return (await attached(communityId)).registration;
       const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json,r.state FROM managed_publishing_registrations r
         JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
         WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND a.state='attached' LIMIT 101`)

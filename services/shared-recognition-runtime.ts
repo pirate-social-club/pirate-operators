@@ -17,11 +17,13 @@ import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recogn
 import { canonicalCommunity, type CanonicalAttemptObserver, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
+import type { EnrollmentResult } from "../packages/recognition/worker.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
 import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionReservationTimingSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import { atStage } from "../packages/moderation/failure-stage.ts";
+import { quickCheckDelay, type RecognitionWake } from "../packages/recognition/wake.ts";
 
-export type RecognitionWake={kind:'reservation';reservationId:string}|{kind:'recording';recordingId:string};
+export type { RecognitionWake } from "../packages/recognition/wake.ts";
 /** Managed composition. A private canonical registry and credentials are required;
  * a community receives only RecognitionProfile and its own publisher identity. */
 export interface SharedRecognitionRuntimeInputs {
@@ -33,7 +35,7 @@ export interface SharedRecognitionRuntimeInputs {
    * one cannot authorize a recognition request. */
   grants:ReadonlyMap<string,RecognitionWindow>;
   quotas:{service:number;community:number};
-  queue:{send(message:RecognitionWake):Promise<unknown>};
+  queue:{send(message:RecognitionWake,options?:QueueSendOptions):Promise<unknown>};
   cancellation(ports:CanonicalIntentPorts,intent:AcceptedIntent):Promise<string>;
   withdrawal(ports:CanonicalIntentPorts,publication:VerifiedPublication):Promise<string>;
   providerTransport?:ProviderTransport;
@@ -244,6 +246,16 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,
       wake:async reservationId=>{await inputs.queue.send({kind:'reservation',reservationId});},wakeRecording},
   });
+  /** What one recording run leads to at once, rather than at the next minute
+   * cron: its reservations when it is ready, or another look at the Console. */
+  const followUp=async(recordingId:string,result:EnrollmentResult)=>{
+    if(result==='ready') {
+      for(const reservationId of await store().waitingReservations(recordingId)) await inputs.queue.send({kind:'reservation',reservationId});
+    } else if(result==='progress'||result==='waiting') {
+      const attempt=await store().quickCheckAttempt(recordingId),delaySeconds=attempt===null?null:quickCheckDelay(attempt);
+      if(attempt!==null&&delaySeconds!==null) await inputs.queue.send({kind:'recording',recordingId,attempt},{delaySeconds});
+    }
+  };
   return {
     async fetch(request:Request) {
       const started=now();
@@ -260,7 +272,16 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         try {
           await atStage('installation',installation);
           if(message.body.kind==='reservation')await service.runReservation(message.body.reservationId);
-          else await service.run(message.body.recordingId);
+          else {
+            const {recordingId,attempt}=message.body,result=await service.run(recordingId,undefined,attempt);
+            // The run itself is done and durable. A follow-up that cannot be
+            // queued is left to the cron rather than repeating the run.
+            try {await followUp(recordingId,result);}
+            catch(error) {
+              reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent(
+                {event:'recognition_queue_failure',kind:'recording',recordingId,stage:'recording_run'},error,now()-started));
+            }
+          }
           message.ack();
         } catch(error) {
           const body=message.body;

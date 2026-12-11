@@ -3,7 +3,7 @@ import { keccak256, parseTransaction, recoverTransactionAddress, type Transactio
 import { canonical, CommunityError, hashJson, insist, object } from "../community/common.ts";
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { publicationInput } from "../community/publication-input.ts";
-import { requireOwnerIdentity } from "../community/owner-authorization.ts";
+import { requireOwnerIdentity, type OwnerAuthorization } from "../community/owner-authorization.ts";
 import { catalogOwner } from "../community/owner-policy.ts";
 import { catalogObligation, intentFromSealed } from "../community/catalog-outbox.ts";
 import { preparedOperation } from "../community/publication.ts";
@@ -26,6 +26,17 @@ export interface CanonicalIntentPorts {
   /** Existing owner recognition allowance; same operation never replenishes it.
    * Returns the owner's effective spending window, checked again at the send. */
   authorizeRecognition(operationId:string,requestHash:string):Promise<RecognitionWindow>;
+  /** Present only on the view sharedIntentAuthority() makes for one request. */
+  sharedAuthority?:{proved?:IntentAuthority};
+}
+/** What one reconstruction proved against the chain. */
+export interface IntentAuthority { readonly config:CommunityConfig; readonly ownerRecord:string; readonly owner:OwnerAuthorization }
+/** A view of the ports for one request. Its first reconstruction proves the live
+ * configuration and the controller's signature, and the rest reuse that proof.
+ * Job, submission, account, obligation and sealed media are read every time.
+ * Read through the original ports immediately before an effect. */
+export function sharedIntentAuthority<T extends CanonicalIntentPorts>(ports:T):T {
+  return Object.create(ports,{sharedAuthority:{value:{},enumerable:true}});
 }
 /** Unix seconds: new paid recognition requests may be sent only while validFrom <= now < expiresAt. */
 export interface RecognitionWindow { validFrom:number; expiresAt:number }
@@ -41,14 +52,21 @@ export async function readCanonicalIntent(ports:CanonicalIntentPorts,jobId:strin
       JOIN publication_catalog_obligations o ON o.job_id=j.job_id JOIN community_accounts a ON a.account_id=s.account_id AND a.author_id=s.author_id
       WHERE j.job_id=? AND s.upload_state='sealed' AND EXISTS(SELECT 1 FROM credential_bindings b WHERE b.account_id=a.account_id AND b.network=6343 AND b.subject=s.captured_wallet)`)
     .bind(jobId).first<Record<string,unknown>>();
-  const before=await snapshot(),config=await ports.currentConfiguration();
+  const shared=ports.sharedAuthority,proved=shared?.proved,before=await snapshot(),config=proved?.config??await ports.currentConfiguration();
   insist(before&&catalogOwner(config.policies.admission)&&config.policies.recognition,"recognition_owner_intent_unavailable",403);
   const input=await publicationInput(ports.db,ports.media,jobId,config).catch((error:unknown)=>{
     if(error instanceof CommunityError&&error.code==="sealed_media_missing_or_changed")
       throw new CommunityError("recognition_sealed_media_changed",409);
     throw error;
   }),
-    owner=await requireOwnerIdentity(await ports.ownerAuthorization(),config,input.row.captured_wallet,ports.ownerVerification);
+    record=await ports.ownerAuthorization(),ownerRecord=canonical(record);
+  insist(!proved||proved.ownerRecord===ownerRecord,"recognition_authority_changed",403);
+  // One Directory read answers for the whole reconstruction: the verifier is
+  // given the configuration this one already authenticated.
+  const owner=proved?.owner??await requireOwnerIdentity(record,config,input.row.captured_wallet,
+    ports.ownerVerification&&{...ports.ownerVerification,currentConfiguration:async()=>config});
+  insist(input.row.captured_wallet.toLowerCase()===owner.ownerWallet,"owner_publication_only",403);
+  if(shared)shared.proved??={config,ownerRecord,owner};
   insist(Math.floor(input.createdAt/1000)>=owner.validFrom&&Math.floor(input.createdAt/1000)<owner.expiresAt,"recognition_original_owner_window_changed",403);
   await ports.currentAccount(input.row.account_id,input.row.captured_wallet,input.row.author_id);
   insist(config.policies.recognition.signer!==owner.ownerWallet,"recognition_signer_role_collision",403);
@@ -56,18 +74,14 @@ export async function readCanonicalIntent(ports:CanonicalIntentPorts,jobId:strin
   const intent=intentFromSealed({jobId,inputHash:input.job.input_hash,authority:input.authority,row:input.row,metadata:input.metadata,acceptedAt:input.createdAt}),
     obligation=await catalogObligation(ports.db,jobId);
   insist(obligation.intent_json===canonical(intent)&&obligation.intent_sha256===hashJson(intent),"recognition_intent_changed",409);
-  insist(canonical(await ports.currentConfiguration())===canonical(config),"recognition_authority_changed",403);
-  await ports.currentAccount(input.row.account_id,input.row.captured_wallet,input.row.author_id);
   const head=await ports.media.head(intent.audioObjectKey);
   insist(head?.etag===intent.audioEtag&&head.size===intent.audioBytes&&head.customMetadata?.sha256===intent.audioSha256,
     "recognition_sealed_media_changed",409);
-  const finalOwner=await requireOwnerIdentity(await ports.ownerAuthorization(),config,input.row.captured_wallet,ports.ownerVerification);
-  insist(hashJson(finalOwner)===intent.ownerAuthorizationSha256&&canonical(await ports.currentConfiguration())===canonical(config),
-    "recognition_authority_changed",403);
+  insist(hashJson(owner)===intent.ownerAuthorizationSha256&&canonical(await ports.ownerAuthorization())===ownerRecord,"recognition_authority_changed",403);
   await ports.currentAccount(input.row.account_id,input.row.captured_wallet,input.row.author_id);
   const after=await snapshot();
   insist(canonical(after)===canonical(before),"recognition_intent_changed",409);
-  return {intent:acceptedIntent(intent),input,config,owner:finalOwner};
+  return {intent:acceptedIntent(intent),input,config,owner};
 }
 export async function canonicalPosting(ports:CanonicalIntentPorts,p:AcceptedIntent,claimed:unknown):Promise<PostingBinding> {
   const current=await readCanonicalIntent(ports,p.jobId);

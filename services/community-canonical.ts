@@ -17,7 +17,7 @@ import {
   type PostingBinding,
 } from "../packages/recognition/intent.ts";
 import { verifiedPublication } from "../packages/recognition/model.ts";
-import { readCanonicalIntent } from "../packages/recognition/canonical-intent.ts";
+import { readCanonicalIntent, sharedIntentAuthority } from "../packages/recognition/canonical-intent.ts";
 import {
   authorizeCanonicalRequest,
   canonicalPath, communityPinSourcePath,
@@ -55,7 +55,7 @@ export async function communityCanonicalFetch(
     ),
     body = wire.body;
   const fixedConfig = async () => config;
-  const attemptPorts: CatalogPublicationPorts = Object.create(ports, {
+  const attemptPorts: CatalogPublicationPorts = sharedIntentAuthority(Object.create(ports, {
     currentConfiguration: { value: fixedConfig, enumerable: true },
     ownerVerification: {
       value: ports.ownerVerification
@@ -63,7 +63,7 @@ export async function communityCanonicalFetch(
         : undefined,
       enumerable: true,
     },
-  });
+  }) as CatalogPublicationPorts);
   const source = localCanonicalCommunity(attemptPorts);
   const readyEvidence = async (p: AcceptedIntent) => {
     await source.source(p);

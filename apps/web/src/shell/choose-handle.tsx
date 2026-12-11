@@ -3,7 +3,7 @@ import {
   Modal, ModalContent, ModalHeader, ModalTitle,
 } from "@/patterns/overlays/modal/modal";
 import { Button, Input } from "../design-system.ts";
-import type { HandleStepState } from "./handle-step.ts";
+import { canCloseHandle, type HandleStepState } from "./handle-step.ts";
 
 export interface ChooseHandleProps {
   readonly state: HandleStepState;
@@ -17,17 +17,21 @@ export interface ChooseHandleProps {
 
 /** Paper Flows/Auth/ChooseHandle: one field with a fixed suffix and one button.
  * Phone: a bottom sheet closed by tapping outside. Desktop: a 440px dialog
- * with a close mark. The required sheet has no way to close until it fails. */
+ * with a close mark. The required sheet has no way to close until it fails.
+ * When the chain is slow to confirm, both say so, and a sheet that can be
+ * closed offers to. */
 export function ChooseHandle(props: ChooseHandleProps) {
   const id = createUniqueId();
   let field: HTMLInputElement | undefined;
   const phase = () => props.state.phase;
-  const required = () => props.state.mode === "required";
-  const closable = () => !required() || phase() === "failed";
+  const closable = () => canCloseHandle(props.state);
+  const confirming = () => phase() === "getting" && props.state.confirming;
   const hint = () => {
     switch (phase()) {
       case "checking": return "Checking…";
-      case "available": case "getting": return "Available.";
+      case "getting": return confirming()
+        ? "Still confirming your handle on testnet…" : "Available.";
+      case "available": return "Available.";
       case "taken": return "That handle is taken. Try another.";
       case "invalid": return props.state.invalid === "hyphens"
         ? "No hyphen first, last, or third and fourth."
@@ -88,10 +92,17 @@ export function ChooseHandle(props: ChooseHandleProps) {
                   </p>
                 </div>
                 <Show when={phase() === "failed"} fallback={
-                  <Button class="w-full" type="submit" loading={phase() === "getting"}
-                    disabled={phase() !== "available"}>
-                    {phase() === "getting" ? "Getting your handle…" : "Get handle"}
-                  </Button>
+                  <div class="flex flex-col gap-3">
+                    <Button class="w-full" type="submit" loading={phase() === "getting"}
+                      disabled={phase() !== "available"}>
+                      {phase() === "getting" ? "Getting your handle…" : "Get handle"}
+                    </Button>
+                    <Show when={confirming() && closable()}>
+                      <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
+                        Continue without waiting
+                      </Button>
+                    </Show>
+                  </div>
                 }>
                   <Button class="w-full" type="submit">Close</Button>
                 </Show>

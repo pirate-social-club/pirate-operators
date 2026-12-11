@@ -278,3 +278,172 @@ test("an account without a handle reads as User plus six stable characters", () 
   assert.match(fallbackUserName("fixture-author-1"), /^User [0-9A-HJKMNP-TV-Z]{6}$/);
   assert.notEqual(fallbackUserName("fixture-author-1"), fallbackUserName("fixture-author-2"));
 });
+
+/** The same step on a clock that only moves when told to. */
+function timedHarness(names: Partial<PirateNamesPort>) {
+  let at = 0, order = 0;
+  const due: { at: number; order: number; run: () => void }[] = [];
+  const reads: number[] = [];
+  const port: PirateNamesPort = {
+    mine: async () => fixtureMine(),
+    suggest: async () => fixtureSuggestion(),
+    quote: async label => fixtureQuote(label),
+    claim: async label => fixtureClaim(label, "pending"),
+    claimStatus: async () => fixtureClaim("quiet-harbor-4821", "pending"),
+    ...names,
+  };
+  const step = createHandleStep({
+    owner: () => "account-a",
+    names: { ...port, claimStatus: id => { reads.push(at); return port.claimStatus(id); } },
+    newKey: () => "fixture-idempotency", changed: () => {},
+    offered: () => true, markOffered: () => {},
+    now: () => at,
+    setTimer: (run, ms) => { const timer = { at: at + ms, order: order++, run }; due.push(timer); return timer; },
+    clearTimer: id => { const i = due.indexOf(id as typeof due[number]); if (i >= 0) due.splice(i, 1); },
+  });
+  return {
+    step, reads, state: () => step.state(),
+    async start(mode: "profile" | "required" = "profile") {
+      step.sync(); await flush();
+      await step.open(mode);
+      await step.submit();
+      assert.equal(step.state().phase, "getting");
+    },
+    /** Moves the clock on, running each timer when it falls due. */
+    async pass(ms: number) {
+      const end = at + ms;
+      for (;;) {
+        due.sort((a, b) => a.at - b.at || a.order - b.order);
+        if (!due.length || due[0]!.at > end) break;
+        const next = due.shift()!;
+        at = next.at; next.run(); await flush();
+      }
+      at = end;
+    },
+  };
+}
+const MINUTE = 60_000;
+
+test("a claim the chain takes over ten minutes to confirm stays pending, says so, and then is yours", async () => {
+  let settled = false;
+  const h = timedHarness({
+    claimStatus: async () => fixtureClaim("quiet-harbor-4821", settled ? "consumed" : "pending"),
+  });
+  await h.start();
+  await h.pass(20_000);
+  assert.equal(h.state().confirming, false);
+  for (let minute = 1; minute <= 12; minute++) {
+    await h.pass(MINUTE);
+    assert.deepEqual([h.state().phase, h.state().confirming], ["getting", true], `after ${minute} minutes`);
+    assert.equal(hasHandle(h.state()), false);
+  }
+  const gaps = h.reads.slice(1).map((time, i) => time - h.reads[i]!);
+  assert.deepEqual([...new Set(gaps)], [2000, 5000], "reads start quick and then slow down");
+  assert.ok(h.reads.length < 170, `${h.reads.length} reads`);
+  settled = true;
+  await h.pass(5000);
+  assert.deepEqual([h.state().phase, h.state().confirming], ["done", false]);
+  assert.equal(hasHandle(h.state()), true);
+  const settledReads = h.reads.length;
+  await h.pass(MINUTE);
+  assert.equal(h.reads.length, settledReads, "a settled claim is not read again");
+});
+
+test("a refused claim read fails at once; a passing outage does not, and a lasting one does", async () => {
+  for (const status of [400, 401, 403, 404, 409]) {
+    const h = timedHarness({ claimStatus: () => Promise.reject(new PirateNamesError("refused", status)) });
+    await h.start();
+    await h.pass(2000);
+    assert.deepEqual([h.state().phase, h.reads.length], ["failed", 1], String(status));
+    await h.pass(MINUTE);
+    assert.equal(h.reads.length, 1, "it stops asking");
+  }
+  for (const status of [0, 429, 500, 503]) {
+    let down = true, reads = 0;
+    const h = timedHarness({
+      claimStatus: async () => {
+        reads++;
+        if (down) throw new PirateNamesError("unavailable", status);
+        return fixtureClaim("quiet-harbor-4821", "pending");
+      },
+    });
+    await h.start();
+    await h.pass(8000);
+    assert.deepEqual([h.state().phase, reads], ["getting", 4], `${status} may pass`);
+    down = false;
+    await h.pass(4000);
+    down = true;
+    await h.pass(8000);
+    assert.equal(h.state().phase, "getting", "an answer starts the count again");
+    await h.pass(MINUTE);
+    assert.deepEqual([h.state().phase, h.state().confirming], ["failed", false], `${status} lasting`);
+  }
+});
+
+test("a claim the chain gives up on fails even after a long confirmation", async () => {
+  let state: "pending" | "expired-unconsumed" = "pending";
+  const h = timedHarness({ claimStatus: async () => fixtureClaim("quiet-harbor-4821", state) });
+  await h.start();
+  await h.pass(11 * MINUTE);
+  assert.equal(h.state().phase, "getting");
+  state = "expired-unconsumed";
+  await h.pass(5000);
+  assert.deepEqual([h.state().phase, h.state().confirming], ["failed", false]);
+});
+
+/** A claim the chain has not settled, read through `mine` as the service would. */
+function pendingClaim() {
+  let claim: ReturnType<typeof fixtureClaim> | null = null;
+  const names = {
+    mine: async () => fixtureMine(claim),
+    claim: async (label: string) => claim = fixtureClaim(label, "pending"),
+    claimStatus: async () => claim!,
+  };
+  return { names, become(state: "consumed" | "expired-unconsumed") { claim = fixtureClaim("quiet-harbor-4821", state); } };
+}
+
+test("a required sheet cannot be left however slow the chain is, and opens the gate only when the handle settles", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
+  await h.start("required");
+  for (let minute = 0; minute <= 12; minute++) {
+    h.step.close();
+    assert.deepEqual([h.state().mode, h.state().phase, h.state().fallback, needsHandle(h.state())],
+      ["required", "getting", false, true], `after ${minute} minutes`);
+    await h.pass(MINUTE);
+  }
+  assert.equal(h.state().confirming, true);
+  claim.become("consumed");
+  await h.pass(5000);
+  assert.deepEqual([h.state().mode, hasHandle(h.state()), h.state().fallback], [null, true, false]);
+});
+
+test("leaving a slow required sheet or its flow never lets a later public action skip the handle", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
+  await h.start("required");
+  await h.pass(MINUTE);
+  h.step.close();
+  h.step.release();
+  assert.deepEqual([h.state().mode, h.state().fallback, needsHandle(h.state())], [null, false, true]);
+  await h.step.open("required");
+  assert.deepEqual([h.state().mode, h.state().phase, h.state().confirming], ["required", "getting", true], "the same claim is still confirming");
+  h.step.release();
+  claim.become("expired-unconsumed");
+  await h.pass(5000);
+  assert.deepEqual([h.state().fallback, needsHandle(h.state())], [false, true], "an expired claim is still no handle");
+});
+
+test("an optional sheet can be left while confirming, which is not a way around the gate", async () => {
+  const claim = pendingClaim(), h = timedHarness(claim.names);
+  await h.start("profile");
+  await h.pass(MINUTE);
+  assert.equal(h.state().confirming, true);
+  h.step.close();
+  assert.deepEqual([h.state().mode, h.state().fallback, needsHandle(h.state())], [null, false, true]);
+  await h.step.open("required");
+  h.step.close();
+  assert.deepEqual([h.state().mode, h.state().phase], ["required", "getting"]);
+  h.step.release();
+  claim.become("consumed");
+  await h.pass(5000);
+  assert.deepEqual([h.state().mode, hasHandle(h.state())], [null, true], "the handle arrives with the sheet closed");
+});

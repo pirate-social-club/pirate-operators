@@ -87,6 +87,9 @@ export interface PublicationDriver {
     result: OperationResult,
     job?:PublicationJob,
   ): Promise<void>;
+  /** Later steps of the same job whose inputs are already sealed, so they may
+   * run beside `step` under its lease. Each keeps its own durable operation. */
+  companions?(step: PublicationStep): readonly PublicationStep[];
 }
 export interface PublicationClock {
   now(): number;
@@ -98,6 +101,21 @@ export interface PublicationHooks {
   boundary?(boundary: Boundary, operation: ExternalOperation): Promise<void>;
 }
 
+/** How one operation ended. The job itself has not moved yet. */
+type StepEnd =
+  | { kind: "confirmed"; value: Record<string, unknown> }
+  | { kind: "parked"; phase: "uncertain" | "held" | "failed"; code: string };
+const settled = (result: Extract<OperationResult, { kind: "held" | "rejected" }>): StepEnd => ({
+  kind: "parked",
+  phase: result.kind === "held" ? "held" : "failed",
+  code: result.code,
+});
+const uncertain = (step: PublicationStep): StepEnd => ({
+  kind: "parked",
+  phase: "uncertain",
+  code: step === "catalog_reserve" || step === "catalog_confirm" ? "catalog_pending" : "external_result_uncertain",
+});
+
 async function accept(
   db: D1Database,
   job: PublicationJob,
@@ -105,7 +123,7 @@ async function accept(
   driver: PublicationDriver,
   result: OperationResult,
   clock: PublicationClock,
-) {
+): Promise<StepEnd> {
   await driver.validate(operation, result, job);
   if (result.kind === "confirmed") {
     object(result.value);
@@ -116,7 +134,7 @@ async function accept(
       result.providerId,
       clock.now(),
     );
-    return result.value;
+    return { kind: "confirmed", value: result.value };
   }
   insist(/^[a-z0-9_]{1,100}$/.test(result.code), "invalid_public_error_code");
   const saved = await db
@@ -145,14 +163,123 @@ async function accept(
       409,
     );
   }
-  await parkJob(
+  return settled(result);
+}
+
+interface StepRun {
+  db: D1Database;
+  /** The leased job. Every durable write below is bound to its lease. */
+  job: PublicationJob;
+  step: PublicationStep;
+  driver: PublicationDriver;
+  clock: PublicationClock;
+  hooks: PublicationHooks;
+}
+/** Plans or resumes one step's operation and takes it as far as it will go.
+ * `planned` runs once the operation is durable; returning false leaves it there. */
+async function performStep(
+  { db, job, step, driver, clock, hooks }: StepRun,
+  planned: (operation: ExternalOperation) => boolean,
+): Promise<StepEnd | null> {
+  let operation = await planOperation(
     db,
     job,
-    result.kind === "held" ? "held" : "failed",
-    result.code,
+    step,
+    await driver.request(job, step),
     clock.now(),
   );
-  return null;
+  if (!planned(operation)) return null;
+  if (operation.status === "failed") {
+    insist(operation.result_json, "missing_operation_receipt", 503);
+    const result = JSON.parse(operation.result_json) as OperationResult;
+    insist(
+      result.kind === "held" || result.kind === "rejected",
+      "invalid_failed_receipt",
+      503,
+    );
+    await driver.validate(operation, result, job);
+    return settled(result);
+  }
+  if (operation.status === "confirmed") {
+    insist(
+      operation.result_json && operation.provider_id,
+      "missing_operation_receipt",
+      503,
+    );
+    const result = {
+      kind: "confirmed" as const,
+      providerId: operation.provider_id,
+      value: object(JSON.parse(operation.result_json)),
+    };
+    await driver.validate(operation, result, job);
+    return { kind: "confirmed", value: result.value };
+  }
+  if (operation.status === "planned") {
+    operation = await prepareOperation(
+      db,
+      job,
+      operation,
+      await driver.prepare(operation, job),
+      clock.now(),
+    );
+    await hooks.boundary?.("prepared", operation);
+  }
+  const preparation = preparedOperation(operation);
+  let reconciledAbsent = false;
+  if (operation.status === "running" || operation.status === "uncertain") {
+    let reconciliation: Reconciliation;
+    try {
+      reconciliation = await driver.reconcile(operation, job);
+    } catch {
+      reconciliation = { kind: "unknown" };
+    }
+    if (reconciliation.kind === "unknown") return uncertain(step);
+    if (reconciliation.kind !== "absent")
+      return accept(db, job, operation, driver, reconciliation, clock);
+    insist(
+      reconciliation.proof.length > 0 && reconciliation.proof.length <= 4096,
+      "missing_absence_proof",
+      503,
+    );
+    if (preparation.replay.kind === "never")
+      return { kind: "parked", phase: "uncertain", code: "external_result_uncertain" };
+    // Retain reconciliation evidence before another send. It cannot replace
+    // prepared bytes or alter the operation's captured request.
+    const proof = { absenceProof: reconciliation.proof };
+    await db
+      .prepare(
+        `INSERT INTO external_operation_reconciliations(operation_id,proof_sha256,proof_json,observed_at)
+        SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM publication_jobs WHERE job_id=? AND lease_token=? AND lease_until>?) ON CONFLICT DO NOTHING`,
+      )
+      .bind(
+        operation.operation_id,
+        hashJson(proof),
+        canonical(proof),
+        clock.now(),
+        job.job_id,
+        job.lease_token,
+        clock.now(),
+      )
+      .run();
+    reconciledAbsent = true;
+  }
+  await startOperation(db, job, operation, clock.now(), reconciledAbsent);
+  await hooks.boundary?.("started", operation);
+  let result: OperationResult;
+  try {
+    result = await driver.execute(operation, job);
+  } catch {
+    await db
+      .prepare(
+        "UPDATE external_operations SET status='uncertain',error_code='external_result_uncertain' WHERE operation_id=? AND status='running'",
+      )
+      .bind(operation.operation_id)
+      .run();
+    return uncertain(step);
+  }
+  const end = await accept(db, job, operation, driver, result, clock);
+  await hooks.boundary?.("confirmed", operation);
+  return end;
 }
 
 /** One bounded step. Queue deliveries are wakeups, never new operation identities. */
@@ -167,143 +294,35 @@ export function publicationStep(
     try: async () => {
       const job = await leaseJob(db, id, clock.now());
       if (!job) return (await loadJob(db, id)).phase;
-      insist(isPublicationStep(job.phase), "invalid_job_phase", 503);
-      let operation = await planOperation(
-        db,
-        job,
-        job.phase,
-        await driver.request(job, job.phase),
-        clock.now(),
-      );
-      if (operation.status === "failed") {
-        insist(operation.result_json, "missing_operation_receipt", 503);
-        const result = JSON.parse(operation.result_json) as OperationResult;
-        insist(
-          result.kind === "held" || result.kind === "rejected",
-          "invalid_failed_receipt",
-          503,
-        );
-        await driver.validate(operation, result, job);
-        const phase = result.kind === "held" ? "held" : "failed";
-        await parkJob(db, job, phase, result.code, clock.now());
-        return phase;
-      }
-      if (operation.status === "confirmed") {
-        insist(
-          operation.result_json && operation.provider_id,
-          "missing_operation_receipt",
-          503,
-        );
-        const result = {
-          kind: "confirmed" as const,
-          providerId: operation.provider_id,
-          value: object(JSON.parse(operation.result_json)),
-        };
-        await driver.validate(operation, result, job);
-        await advanceJob(db, job, job.phase, result.value, clock.now());
-        return (await loadJob(db, id)).phase;
-      }
-      if (operation.status === "planned") {
-        operation = await prepareOperation(
-          db,
-          job,
-          operation,
-          await driver.prepare(operation,job),
-          clock.now(),
-        );
-        await hooks.boundary?.("prepared", operation);
-      }
-      const preparation = preparedOperation(operation);
-      let reconciledAbsent = false;
-      if (operation.status === "running" || operation.status === "uncertain") {
-        let reconciliation: Reconciliation;
-        try {
-          reconciliation = await driver.reconcile(operation,job);
-        } catch {
-          reconciliation = { kind: "unknown" };
-        }
-        if (reconciliation.kind === "unknown") {
-          await parkJob(
-            db,
-            job,
-            "uncertain",
-            job.phase === "catalog_reserve" || job.phase === "catalog_confirm" ? "catalog_pending" : "external_result_uncertain",
-            clock.now(),
+      const { phase } = job;
+      insist(isPublicationStep(phase), "invalid_job_phase", 503);
+      // A companion only ever fills its own operation. It is started at most
+      // once, is never resumed here, and cannot move the job: whatever becomes
+      // of it, its own phase reads that operation and decides.
+      const companions: Promise<unknown>[] = [];
+      const startCompanions = () => {
+        for (const step of driver.companions?.(phase) ?? [])
+          companions.push(
+            performStep(
+              { db, job, step, driver, clock, hooks: {} },
+              (operation) => operation.status === "planned" || operation.status === "prepared",
+            ).catch(() => undefined),
           );
-          return "uncertain";
-        }
-        if (reconciliation.kind !== "absent") {
-          const value = await accept(
-            db,
-            job,
-            operation,
-            driver,
-            reconciliation,
-            clock,
-          );
-          if (value) await advanceJob(db, job, job.phase, value, clock.now());
-          return (await loadJob(db, id)).phase;
-        }
-        insist(
-          reconciliation.proof.length > 0 &&
-            reconciliation.proof.length <= 4096,
-          "missing_absence_proof",
-          503,
-        );
-        if (preparation.replay.kind === "never") {
-          await parkJob(
-            db,
-            job,
-            "uncertain",
-            "external_result_uncertain",
-            clock.now(),
-          );
-          return "uncertain";
-        }
-        // Retain reconciliation evidence before another send. It cannot replace
-        // prepared bytes or alter the operation's captured request.
-        const proof = { absenceProof: reconciliation.proof };
-        await db
-          .prepare(
-            `INSERT INTO external_operation_reconciliations(operation_id,proof_sha256,proof_json,observed_at)
-        SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM publication_jobs WHERE job_id=? AND lease_token=? AND lease_until>?) ON CONFLICT DO NOTHING`,
-          )
-          .bind(
-            operation.operation_id,
-            hashJson(proof),
-            canonical(proof),
-            clock.now(),
-            job.job_id,
-            job.lease_token,
-            clock.now(),
-          )
-          .run();
-        reconciledAbsent = true;
-      }
-      await startOperation(db, job, operation, clock.now(), reconciledAbsent);
-      await hooks.boundary?.("started", operation);
-      let result: OperationResult;
+        return true;
+      };
+      let end: StepEnd | null;
       try {
-        result = await driver.execute(operation,job);
-      } catch {
-        await db
-          .prepare(
-            "UPDATE external_operations SET status='uncertain',error_code='external_result_uncertain' WHERE operation_id=? AND status='running'",
-          )
-          .bind(operation.operation_id)
-          .run();
-        await parkJob(
-          db,
-          job,
-          "uncertain",
-          job.phase === "catalog_reserve" || job.phase === "catalog_confirm" ? "catalog_pending" : "external_result_uncertain",
-          clock.now(),
-        );
-        return "uncertain";
+        end = await performStep({ db, job, step: phase, driver, clock, hooks }, startCompanions);
+      } finally {
+        // The lease is given up only once nothing is still running under it.
+        await Promise.all(companions);
       }
-      const value = await accept(db, job, operation, driver, result, clock);
-      await hooks.boundary?.("confirmed", operation);
-      if (value) await advanceJob(db, job, job.phase, value, clock.now());
+      insist(end, "invalid_job_phase", 503);
+      if (end.kind === "parked") {
+        await parkJob(db, job, end.phase, end.code, clock.now());
+        return end.phase;
+      }
+      await advanceJob(db, job, phase, end.value, clock.now());
       return (await loadJob(db, id)).phase;
     },
     catch: (error) => error,

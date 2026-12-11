@@ -274,6 +274,30 @@ export class RecognitionStore {
       .bind(id,this.namespace,id,this.namespace).first<{source_json:string;kind:string}>();
     return row ? row.kind === "intent" ? acceptedIntent(JSON.parse(row.source_json)) : verifiedPublication(JSON.parse(row.source_json)) : null;
   }
+  /** The run a quick re-check would follow, or null when the minute cron should
+   * decide. Quick runs only look in the Console again: once a verification has
+   * answered, another run could pay for a second one, so those keep the cron's
+   * pace, as do withdrawals and every settled recording. */
+  async quickCheckAttempt(id: string): Promise<number | null> {
+    const row = await this.get(id);
+    if (!row || !["pending", "upload_unknown", "processing"].includes(row.state)) return null;
+    if (!(await this.source(id))) return null;
+    const answered = await this.db
+      .prepare("SELECT 1 FROM shared_recognition_events WHERE recording_id=? AND kind='receipt:verify' LIMIT 1")
+      .bind(id)
+      .first();
+    return answered ? null : row.attempt;
+  }
+  /** Reservations that were waiting for this recording to become ready. */
+  async waitingReservations(id: string): Promise<string[]> {
+    const rows = await this.db
+      .prepare(
+        "SELECT reservation_id FROM shared_recognition_reservations WHERE recording_id=? AND namespace=? AND state='enrollment_pending' ORDER BY reservation_id LIMIT 20",
+      )
+      .bind(id, this.namespace)
+      .all<{ reservation_id: string }>();
+    return rows.results.map((row) => row.reservation_id);
+  }
   /** Server-verified withdrawal facts must match the enrolled revision exactly. */
   async withdraw(input: VerifiedPublication, withdrawalEvidenceSha256: string) {
     const p = verifiedPublication(input),
@@ -312,7 +336,9 @@ export class RecognitionStore {
     ]);
     return before.recording_id;
   }
-  async claim(id: string, leaseMs = 60000) {
+  /** `after` claims only a recording that has made exactly that many attempts,
+   * so of several deliveries following one run at most one ever runs. */
+  async claim(id: string, leaseMs = 60000, after?: number) {
     insist(
       Number.isSafeInteger(leaseMs) && leaseMs >= 1000 && leaseMs <= 180000,
       "invalid_recognition_lease",
@@ -322,11 +348,11 @@ export class RecognitionStore {
       .prepare(
         `UPDATE shared_recognition_recordings
       SET claim_token=?,lease_until=?,attempt=attempt+1
-      WHERE recording_id=? AND namespace=? AND lease_until<=? AND state<>'deleted'
+      WHERE recording_id=? AND namespace=? AND lease_until<=? AND (? IS NULL OR attempt=?) AND state<>'deleted'
       AND (state NOT IN ('ready','failed') OR NOT EXISTS(SELECT 1 FROM shared_recognition_publications p
         WHERE p.recording_id=shared_recognition_recordings.recording_id AND p.state='active') AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations q WHERE q.recording_id=shared_recognition_recordings.recording_id AND q.state IN ('enrollment_pending','ready','committing'))) RETURNING *`,
       )
-      .bind(token(), now + leaseMs, id, this.namespace, now)
+      .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
   async requireClaim(r: Recording) {
