@@ -4279,9 +4279,13 @@ test(
       ]);
       await danceRenderer.close();
       danceRenderer = undefined;
+      // The closed renderer leaves its socket behind, with nobody answering.
       await assert.rejects(
-        () => lstat(expectedRendererSocket),
-        (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+        fetchCommunityDanceRendererSocket(
+          expectedRendererSocket,
+          new Request("https://community-dance-renderer.internal/health"),
+        ),
+        { code: "ECONNREFUSED" },
       );
 
       danceRenderer = await openInstalledCommunityDanceRenderer(

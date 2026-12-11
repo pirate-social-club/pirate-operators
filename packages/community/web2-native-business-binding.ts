@@ -132,6 +132,188 @@ export async function web2NativeOriginal(
   return input;
 }
 
+export interface Web2NativeUpgrade {
+  schema: "pirate.web2-native-application-upgrade/1";
+  originalDigest: string;
+  previousGeneration: number;
+  previousPlanDigest: string;
+  previousReleaseSha256: string;
+  previousUpgradeDigest?: string;
+  releaseSha256: string;
+  record: SignedRecord<Web2InstallPlan>;
+  release: Web2NativeOriginal["release"];
+  trust: TrustAnchor;
+  durableScope: string;
+}
+
+/** Verify a signed same-installation Web2 upgrade chained to the immutable GEN-1
+ * original. Foreign trust, mismatched installation/scope/origin/community, or
+ * non-increasing generations fail closed. */
+export async function web2NativeUpgrade(
+  raw: string,
+  originalRaw: string,
+): Promise<{
+  original: Web2NativeOriginal;
+  upgrade: Web2NativeUpgrade;
+  originalDigest: string;
+  upgradeDigest: string;
+}> {
+  const original = await web2NativeOriginal(originalRaw);
+  const originalDigest = nativeDigest(original);
+  insist(raw.length <= 1024 ** 2, "web2_native_upgrade_size", 503);
+  const input: Web2NativeUpgrade = JSON.parse(raw);
+  const row = object(input);
+  exact(row, [
+    "schema",
+    "originalDigest",
+    "previousGeneration",
+    "previousPlanDigest",
+    "previousReleaseSha256",
+    ...(Object.hasOwn(row, "previousUpgradeDigest")
+      ? ["previousUpgradeDigest"]
+      : []),
+    "releaseSha256",
+    "record",
+    "release",
+    "trust",
+    "durableScope",
+  ]);
+  exact(object(input.trust), ["keyId", "spki"]);
+  insist(
+    input.trust.keyId === original.trust.keyId &&
+      input.trust.spki === original.trust.spki,
+    "web2_native_upgrade_foreign_trust",
+    503,
+  );
+  insist(
+    input.schema === "pirate.web2-native-application-upgrade/1" &&
+      input.originalDigest === originalDigest &&
+      input.durableScope === original.durableScope &&
+      /^[a-f0-9]{64}(?![\s\S])/.test(input.previousPlanDigest) &&
+      /^[a-f0-9]{64}(?![\s\S])/.test(input.previousReleaseSha256) &&
+      /^[a-f0-9]{64}(?![\s\S])/.test(input.releaseSha256),
+    "explicit_web2_native_upgrade_required",
+    503,
+  );
+  await verifyNativeRecord(input.record, original.trust);
+  await verifyNativeRecord(input.release, original.trust);
+  const body = input.record.body,
+    release = input.release.body,
+    origBody = original.record.body;
+  exact(object(release), [
+    "schema",
+    "artifactDigest",
+    "sourceDigest",
+    "graph",
+    ...(Object.hasOwn(release, "publishingAttachmentDigest")
+      ? ["publishingAttachmentDigest"]
+      : []),
+  ]);
+  exact(object(release.graph), [
+    "installationId",
+    "durableScope",
+    "directoryRuntimeBinding",
+  ]);
+  exact(object(body), [
+    "schema",
+    "planId",
+    "installationId",
+    "durableScope",
+    "generation",
+    "draft",
+    "releaseArtifactDigest",
+    "releaseSourceDigest",
+    "targetDigest",
+    "hostFingerprint",
+    "enrollment",
+    "registrationAuthority",
+    ...(Object.hasOwn(body, "publishingAttachmentDigest")
+      ? ["publishingAttachmentDigest"]
+      : []),
+  ]);
+  const draft = linuxWeb2DraftFrom(body.draft),
+    origDraft = origBody.draft;
+  const fromOriginal = input.previousGeneration === origBody.generation;
+  insist(
+    Number.isSafeInteger(input.previousGeneration) &&
+      input.previousGeneration >= origBody.generation &&
+      Number.isSafeInteger(body.generation) &&
+      body.generation > input.previousGeneration &&
+      (fromOriginal
+        ? input.previousPlanDigest === nativeDigest(origBody) &&
+          input.previousUpgradeDigest === undefined
+        : typeof input.previousUpgradeDigest === "string" &&
+          /^[a-f0-9]{64}(?![\s\S])/.test(input.previousUpgradeDigest)),
+    "web2_native_upgrade_lineage_invalid",
+    503,
+  );
+  const regOp = draft.enrollment.operations.find(
+    (op) => op.kind === "registration",
+  );
+  insist(
+    body.schema === "pirate.linux-web2-install-plan/1" &&
+      nativeCanonical(draft) === nativeCanonical(body.draft) &&
+      body.planId === origBody.planId &&
+      body.installationId === origBody.installationId &&
+      body.durableScope === original.durableScope &&
+      body.hostFingerprint === origBody.hostFingerprint &&
+      release.schema === "pirate.complete-linux-web2-release/1" &&
+      release.graph.installationId === origBody.installationId &&
+      release.graph.durableScope === original.durableScope &&
+      body.releaseArtifactDigest === release.artifactDigest &&
+      body.releaseSourceDigest === release.sourceDigest &&
+      body.publishingAttachmentDigest === release.publishingAttachmentDigest &&
+      body.publishingAttachmentDigest === origBody.publishingAttachmentDigest &&
+      draft.origin === origDraft.origin &&
+      draft.name === origDraft.name &&
+      draft.enrollment.enrollmentId === origDraft.enrollment.enrollmentId &&
+      draft.enrollment.communityId === origDraft.enrollment.communityId &&
+      draft.enrollment.installationId === origDraft.enrollment.installationId &&
+      draft.enrollment.configurationUri ===
+        origDraft.enrollment.configurationUri &&
+      nativeCanonical(draft.deployment) ===
+        nativeCanonical(origDraft.deployment) &&
+      nativeCanonical(draft.configuration) ===
+        nativeCanonical(origDraft.configuration) &&
+      nativeCanonical(JSON.parse(release.graph.directoryRuntimeBinding)) ===
+        nativeCanonical(draft.deployment) &&
+      body.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" &&
+      (regOp !== undefined
+        ? regOp.state === "consumed" &&
+          regOp.transactionHash === body.enrollment.transactionHash
+        : origBody.enrollment.schema ===
+          "pirate.linux-web2-installation-authorization/1") &&
+      (origBody.enrollment.schema !==
+        "pirate.linux-web2-enrollment-evidence/1" ||
+        (body.enrollment.transactionHash ===
+          origBody.enrollment.transactionHash &&
+          body.enrollment.registrationBlock ===
+            origBody.enrollment.registrationBlock &&
+          body.enrollment.registrationBlockHash ===
+            origBody.enrollment.registrationBlockHash &&
+          (body.enrollment.configurationRevision ===
+          origBody.enrollment.configurationRevision
+            ? body.enrollment.configurationSha256 ===
+              origBody.enrollment.configurationSha256
+            : Number.isSafeInteger(body.enrollment.configurationRevision) &&
+              body.enrollment.configurationRevision >
+                origBody.enrollment.configurationRevision &&
+              /^[a-f0-9]{64}(?![\s\S])/.test(
+                body.enrollment.configurationSha256,
+              ) &&
+              body.enrollment.configurationSha256 !==
+                origBody.enrollment.configurationSha256))),
+    "web2_native_upgrade_binding_changed",
+    503,
+  );
+  return {
+    original,
+    upgrade: input,
+    originalDigest,
+    upgradeDigest: nativeDigest(input),
+  };
+}
+
 /** Same database identity/immutable-original guards as the old initializer.
  * This new schema has no namespace or synthetic historical mapping. */
 export async function initializeWeb2NativeOriginal(

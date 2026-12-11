@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "measurement": "Summed JUnit testcase seconds per file from hosted CI run 48437679634 (PR #174 final green run on post-PR #175/#176 main); scheduling hints only, not deadlines",
+  "measurement": "Summed JUnit testcase seconds per file from hosted CI run 48437679634 (PR #174 final green run on post-PR #175/#176 main); scheduling hints only, not deadlines; the Linux Web2 upgrade tests were measured on a development machine",
   "sourceRuns": [
     48437679634
   ],
@@ -16,6 +16,7 @@
     "test/community-consumer.test.ts": 0.02,
     "test/community-deployment-profile.test.ts": 0.041,
     "test/community-jobs-latency.test.ts": 17.73,
+    "test/community-listener-public-cors.test.ts": 9.099,
     "test/community-live-api.test.ts": 98.895,
     "test/community-manifests.test.ts": 0.033,
     "test/community-media-capture.test.ts": 0.097,
@@ -420,6 +421,8 @@
     "test/very-server.test.ts": 0.096,
     "test/very-transport.test.ts": 0.077,
     "test/wallet-account-authority.test.ts": 13.376,
+    "test/web2-append-only-upgrade.test.ts": 8.261,
+    "test/web2-branch-b-upgrade.test.ts": 205.051,
     "test/web2-chain-history.test.ts": 1.197,
     "test/web2-community-activation-unit.test.ts": 4.992,
     "test/web2-directory-reader.test.ts": 0.211,
@@ -440,6 +443,7 @@
     "test/web2-retired-target.test.ts": 0.22,
     "test/web2-rewards-scope1-resilience.test.ts": 18.326,
     "test/web2-rewards-scope1.test.ts": 3.762,
+    "test/web2-state-preserving-upgrade.test.ts": 530.841,
     "test/web2-wizard-media-storage.test.ts": 0.806,
     "test/withheld-result-karaoke.test.ts": 30.901,
     "test/withheld-result-study.test.ts": 210.299

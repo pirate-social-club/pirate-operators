@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {hostname,platform,arch} from "node:os";
-import {readFile,lstat,realpath,readdir,mkdir,mkdtemp} from "node:fs/promises";
+import {readFile,lstat,realpath,readdir,mkdir,mkdtemp,unlink} from "node:fs/promises";
 import {join} from "node:path";
 import {runOwnedCommand,runCurrentAuthorityCommand} from "./backend-command.ts";
 import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdentity,sameProcess,type OperationLease} from "./backend-state.ts";
@@ -38,7 +39,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function command(args:string[],signal:AbortSignal,seconds=45,assertCurrent?:()=>Promise<void>) {
     const readOnly=args[0]==="info" || args[0]==="inspect" ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
-    const mutation=args[0]==="container" && ["create","start","stop"].includes(args[1]!);
+    const mutation=args[0]==="container" && ["create","start","stop","rm"].includes(args[1]!);
     assert(readOnly || mutation && typeof assertCurrent==="function","actual_current_effect_authority_required");
     assert(!closed && !signal.aborted);await lease.assertHeld();
     requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
@@ -84,6 +85,12 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     const recorded=await readPrivateJSON<{id:string;key:string}>(join(config.resourceDirectory,evidenceId(spec.key)+".json"));
     assert(recorded.id===row.Id && recorded.key===spec.key,"original_resource_binding_changed");return row;
   }
+  async function inspectStateRootWriters(signal:AbortSignal) {
+    const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    return rows
+      .filter(row=>row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r))))
+      .map(row=>({id:String(row.Id),name:String(row.Name)}));
+  }
   async function inspect(signal:AbortSignal) {
     const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     for(const row of rows) {
@@ -97,7 +104,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return {fingerprint,resources,platform:platform(),architecture:arch()};
   }
   return {
-    config,command,inspect,
+    config,command,inspect,inspectStateRootWriters,
     async inspectHost(signal:AbortSignal) {
       const result=await inspect(signal),operatingSystem=await readFile("/etc/os-release","utf8"),engine=await daemon(signal);
       // Distribution branding is evidence, not an application capability. The
@@ -200,6 +207,313 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       }
       const receipt=await lease.record("whole-installed-writer-barrier",{scans,installationId:config.installationId});
       return {receipt,scans,maintenance};
+    },
+    async retireStopped(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      // Maintenance guard MUST be held before retiring stopped containers so no
+      // concurrent start can race container removal. Durable state roots are untouched.
+      const guardFile=await privateFile(join(config.maintenanceDirectory,"maintenance-guard.json"),65536);
+      await guardFile.close();
+      const rows=await all(signal),retired:Array<{key:string;id:string}>=[];
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+          await syncDirectory(config.resourceDirectory);
+          continue;
+        }
+        const actual=await owned(spec,rows);
+        assert(actual && !actual.State.Running && actual.State.Pid===0 && actual.State.ExitCode===0 &&
+          !actual.State.Paused && !actual.State.Restarting && !actual.State.Dead,"writers_not_cleanly_stopped");
+        await lease.record("container-retire-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id});
+        await command(["container","rm",actual.Id],signal,45,assertCurrent);
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        retired.push({key:spec.key,id:actual.Id});
+      }
+      const after=await inspect(signal);
+      assert(after.resources.every(x=>x.actual===null),"retired_container_still_present");
+      await lease.record("controller-retire-stopped-completed",{installationId:config.installationId,retired});
+      return {retired};
+    },
+    /** Restore-only stop barrier: authenticates owned containers via owned(),
+     * stops any running container under maintenance-guard.json, and accepts
+     * already-exited / OOM / non-zero containers as long as they are neither
+     * running, restarting, nor paused and Pid === 0. Ordinary upgrade stop()
+     * remains strictly ExitCode === 0. */
+    async stopForRestore(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const maintenance=await createMaintenanceGuard(config.maintenanceDirectory,lease);await maintenance.enterMaintenance();
+      const beforeRows=await all(signal),processes=[];
+      const beforeResources:Array<{spec:InstalledContainer;actual:any}>=[];
+      for(const spec of config.containers) beforeResources.push({spec,actual:await owned(spec,beforeRows)});
+      for(const row of [...beforeResources].sort((a,b)=>Number(b.spec.ingress)-Number(a.spec.ingress))) {
+        if(!row.actual) continue;
+        assert(!row.actual.State.Paused && !row.actual.State.Restarting,"writers_not_cleanly_stopped");
+        if(row.actual.State.Running) {
+          const observer=requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
+          const evidence=containerProcessEvidence(observer,row.actual.Id,row.actual.State.Pid,await processIdentity(row.actual.State.Pid));
+          processes.push(evidence.containerProcess);await lease.record("controller-writer-observed",evidence);
+          try {
+            await command(["container","stop","--time","30",row.actual.Id],signal,45,assertCurrent);
+          } catch(err) {
+            // If the container crashed/exited right as stop ran, re-verify in scans below.
+            const recheckRows=await all(signal);
+            const rechecked=await owned(row.spec,recheckRows);
+            if(!rechecked || rechecked.State.Running || rechecked.State.Restarting || rechecked.State.Pid!==0) throw err;
+          }
+        }
+      }
+      const scans=[];
+      let observed:Array<{
+        key:string;name:string;id:string|null;status:string|null;
+        exitCode:number|null;pid:number;oomKilled:boolean;
+        startedAt:string|null;finishedAt:string|null;
+      }>=[];
+      for(let n=0;n<2;n++){
+        await maintenance.assertMaintenanceHeld();
+        const rows=await all(signal);
+        const resources:Array<{spec:InstalledContainer;actual:any}>=[];
+        for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows)});
+        assert(resources.every(x=>x.actual===null || (!x.actual.State.Running && !x.actual.State.Restarting && !x.actual.State.Paused && x.actual.State.Pid===0)),"writers_not_cleanly_stopped");
+        observed=resources.map(x=>x.actual?{
+          key:x.spec.key,
+          name:x.spec.name,
+          id:String(x.actual.Id),
+          status:typeof x.actual.State.Status==="string"?x.actual.State.Status:null,
+          exitCode:typeof x.actual.State.ExitCode==="number"?x.actual.State.ExitCode:null,
+          pid:Number(x.actual.State.Pid??0),
+          oomKilled:Boolean(x.actual.State.OOMKilled),
+          startedAt:typeof x.actual.State.StartedAt==="string"?x.actual.State.StartedAt:null,
+          finishedAt:typeof x.actual.State.FinishedAt==="string"?x.actual.State.FinishedAt:null,
+        }:{
+          key:x.spec.key,name:x.spec.name,id:null,status:null,exitCode:null,pid:0,oomKilled:false,startedAt:null,finishedAt:null,
+        });
+        scans.push({resources:resources.map(x=>({key:x.spec.key,id:x.actual?.Id??null,state:x.actual?.State??null})),
+          lifetimes:await Promise.all([...processes,...config.hostWriters].map(async p=>requireLifetimeAbsent(p,await processIdentity(p.hostPid))))});
+      }
+      const receipt=await lease.record("whole-installed-writer-barrier-restore",{scans,installationId:config.installationId});
+      return {receipt,scans,maintenance,observed};
+    },
+    /** Restore-only retirement of stopped/crashed/OOM successor containers.
+     * Always reconciles and unlinks matching controller resource records even
+     * if Docker removal already completed before a prior crash or lost reply. */
+    async retireStoppedForRestore(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const guardFile=await privateFile(join(config.maintenanceDirectory,"maintenance-guard.json"),65536);
+      await guardFile.close();
+      const rows=await all(signal),retired:Array<{key:string;id:string|null;unlinkedRecordOnly?:boolean}>=[];
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          let recorded:{name?:string;key?:string;id?:string}|null=null;
+          try { recorded=await readPrivateJSON<{name?:string;key?:string;id?:string}>(resourcePath); }
+          catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          if(recorded && recorded.name===spec.name && recorded.key===spec.key) {
+            await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+            await syncDirectory(config.resourceDirectory);
+            retired.push({key:spec.key,id:recorded.id??null,unlinkedRecordOnly:true});
+          }
+          continue;
+        }
+        const actual=await owned(spec,rows);
+        assert(actual && !actual.State.Running && !actual.State.Restarting && !actual.State.Paused && actual.State.Pid===0,"writers_not_cleanly_stopped");
+        await lease.record("container-retire-restore-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id,exitCode:actual.State.ExitCode});
+        try {
+          await command(["container","rm",actual.Id],signal,45,assertCurrent);
+        } catch(rmErr) {
+          // Handle lost acknowledgement / disappearance after Docker removal idempotently.
+          const postRows=await all(signal);
+          const stillPresent=postRows.some(x=>x.Id===actual.Id || x.Name==="/"+spec.name);
+          if(stillPresent) throw rmErr;
+        }
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        retired.push({key:spec.key,id:actual.Id});
+      }
+      const afterRows=await all(signal);
+      for(const spec of config.containers) {
+        assert(!afterRows.some(x=>x.Name==="/"+spec.name),"retired_container_still_present");
+      }
+      await lease.record("controller-retire-stopped-for-restore-completed",{installationId:config.installationId,retired});
+      return {retired};
+    },
+    async preflightSuccessorForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      await daemon(signal);
+      const verified:Array<{key:string;imageId:string;configurationDigest:string}>=[];
+      for(const spec of config.containers) {
+        await lease.assertHeld();assert(!signal.aborted,"native_effect_cancelled");
+        assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
+        assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
+        assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");
+        const network=JSON.parse((await command(["network","inspect",spec.network],signal)).text)[0];
+        assert(network.Id===spec.network && network.Driver==="bridge" && network.Scope==="local","actual_local_bridge_required");
+        for(const mount of spec.mounts){assert(mount.source.startsWith("/") && !mount.source.includes(",") && mount.target.startsWith("/") && !mount.target.includes(","));
+          assert(!["/proc","/sys","/dev"].some(x=>mount.target===x || mount.target.startsWith(x+"/")),"protected_system_mount_refused");
+          const allowed=mount.readOnly?config.allowedReadOnlyRoots:config.allowedWritableRoots;
+          assert(allowed.some(x=>mount.source===x || mount.source.startsWith(x+"/")),"unapproved_mount_root");
+          assert.equal(await realpath(mount.source),mount.source);
+        }
+        // Verify packaged successor image exists locally on the daemon before stopping gen-1.
+        const imgRows=JSON.parse((await command(["inspect","--type","image",spec.imageId],signal)).text);
+        assert(Array.isArray(imgRows) && imgRows.length===1 && imgRows[0].Id===spec.imageId,"successor_image_missing_on_daemon");
+        // Verify daemon-effective container Config matches the signed configurationDigest
+        // via a zero-mount, non-starting probe container removed immediately in finally.
+        const probeName=`${spec.name.slice(0,72)}-pf-${randomBytes(6).toString("hex")}`;
+        const args=["container","create","--pull=never","--name",probeName,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
+          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
+        for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
+        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        const probeId=(await command(args,signal,45,assertCurrent)).text.trim();
+        assert(/^[a-f0-9]{64}$/.test(probeId),"successor_preflight_probe_invalid");
+        try {
+          const probe=JSON.parse((await command(["inspect","--type","container",probeId],signal)).text)[0];
+          assert(probe && probe.Id===probeId && probe.Image===spec.imageId &&
+            canonicalDigest(probe.Config)===spec.configurationDigest,"successor_daemon_config_digest_mismatch");
+          verified.push({key:spec.key,imageId:spec.imageId,configurationDigest:spec.configurationDigest});
+        } finally {
+          await command(["container","rm",probeId],AbortSignal.timeout(45_000),45,assertCurrent).catch(()=>{});
+        }
+      }
+      await lease.record("controller-successor-preflight-verified",{installationId:config.installationId,verified});
+      return {verified};
+    },
+    /** Strictly read-only inspection of successor containers for rollback safety.
+     * Matches containers by name and installation/resource labels directly via
+     * all(signal) without requiring a persisted resource evidence file (which may
+     * be absent after a lost docker create reply). Zero side effects. */
+    async inspectRollbackSafety(signal:AbortSignal) {
+      assert(!signal.aborted,"native_effect_cancelled");
+      const rows=await all(signal);
+      return config.containers.map(spec=>{
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) return {spec,actual:null as any};
+        const row=found[0];
+        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+          row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+        return {spec,actual:row};
+      });
+    },
+    async removeUnstartedOrStoppedForRollback(signal:AbortSignal,assertCurrent:()=>Promise<void>,onBeforeEffect?:()=>Promise<void>) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const rows=await all(signal),removed:Array<{key:string;id:string}>=[];
+      const toRemove:Array<{spec:(typeof config.containers)[number];row:any;resourcePath:string}>=[];
+      const staleEvidence:Array<{spec:(typeof config.containers)[number];resourcePath:string}>=[];
+      // Pass 1: validate EVERY container read-only before applying any removal or unlink,
+      // so a started successor container produces a zero-effect refusal.
+      for(const spec of config.containers) {
+        const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(!found.length) {
+          try {
+            const recorded=await readPrivateJSON<{name?:string;key?:string}>(resourcePath);
+            if(recorded.name===spec.name) staleEvidence.push({spec,resourcePath});
+          } catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          continue;
+        }
+        const row=found[0];
+        assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+          row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+        assert(row.State.Status==="created" && !row.State.Running && row.State.Pid===0 &&
+          (!row.State.StartedAt || row.State.StartedAt.startsWith("0001-01-01")),
+          "rollback_successor_already_started");
+        toRemove.push({spec,row,resourcePath});
+      }
+      if((toRemove.length>0 || staleEvidence.length>0) && onBeforeEffect) await onBeforeEffect();
+      for(const {resourcePath} of staleEvidence) {
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+      }
+      for(const {spec,row,resourcePath} of toRemove) {
+        await lease.record("container-rollback-remove-intent",{resourceKey:spec.key,name:spec.name,id:row.Id});
+        await command(["container","rm",row.Id],signal,45,assertCurrent);
+        await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
+        removed.push({key:spec.key,id:row.Id});
+      }
+      return {removed};
+    },
+    async reconcileCreatedForUpgrade(signal:AbortSignal,assertCurrent:()=>Promise<void>,options?:{allowStopped?:boolean}) {
+      assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
+      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      await assertStartAllowed(config.maintenanceDirectory);
+      const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+      let anyAlreadyStarted=false;
+      for(const row of rows) {
+        const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+        assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
+      }
+      for(const spec of config.containers) {
+        await lease.assertHeld();await assertStartAllowed(config.maintenanceDirectory);
+        const found=rows.filter(x=>x.Name==="/"+spec.name);
+        assert(found.length<=1,"ambiguous_container_name");
+        if(found.length===1) {
+          const row=found[0];
+          assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+            row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
+            canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
+          assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
+            row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
+          assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
+            [...spec.mounts].sort((a,b)=>a.target<b.target?-1:1),"container_state_mounts_changed");
+          const validState=row.State.Status==="created" || (options?.allowStopped===true && (row.State.Status==="exited" || row.State.Running===true));
+          assert(validState && !row.State.Paused && !row.State.Restarting && !row.State.Dead,
+            "reconcile_created_state_invalid");
+          if(row.State.Status!=="created" || row.State.Running===true ||
+            (typeof row.State.StartedAt==="string" && row.State.StartedAt.length>0 && !row.State.StartedAt.startsWith("0001-01-01"))) {
+            anyAlreadyStarted=true;
+          }
+          const resourcePath=join(config.resourceDirectory,evidenceId(spec.key)+".json");
+          let existing: {id:string;key:string} | null = null;
+          try { existing=await readPrivateJSON<{id:string;key:string}>(resourcePath); }
+          catch(err){ if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err; }
+          if(existing) {
+            assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
+          } else {
+            await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
+              installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
+          }
+          continue;
+        }
+        // Create missing container spec one at a time so partial multi-container creates recover cleanly.
+        assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
+        assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
+        assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");
+        const network=JSON.parse((await command(["network","inspect",spec.network],signal)).text)[0];
+        assert(network.Id===spec.network && network.Driver==="bridge" && network.Scope==="local","actual_local_bridge_required");
+        for(const mount of spec.mounts){assert(mount.source.startsWith("/") && !mount.source.includes(",") && mount.target.startsWith("/") && !mount.target.includes(","));
+          assert(!["/proc","/sys","/dev"].some(x=>mount.target===x || mount.target.startsWith(x+"/")),"protected_system_mount_refused");
+          const allowed=mount.readOnly?config.allowedReadOnlyRoots:config.allowedWritableRoots;
+          assert(allowed.some(x=>mount.source===x || mount.source.startsWith(x+"/")),"unapproved_mount_root");
+          assert.equal(await realpath(mount.source),mount.source);
+        }
+        const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
+          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
+        for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
+        for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
+        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        await lease.record("container-create-intent",{resourceKey:spec.key,name:spec.name,configurationDigest:spec.configurationDigest});
+        const result=await command(args,signal,90,assertCurrent),id=result.text.trim();assert(/^[a-f0-9]{64}$/.test(id));
+        const actual=JSON.parse((await command(["inspect","--type","container",id],signal)).text)[0];
+        assert(actual.Id===id && actual.Image===spec.imageId && canonicalDigest(actual.Config)===spec.configurationDigest,"created_container_mismatch");
+        await createJSON(config.resourceDirectory,evidenceId(spec.key),{id,key:spec.key,name:spec.name,
+          installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
+      }
+      return { ...(await inspect(signal)), anyAlreadyStarted };
     },
     async dispose(){closed=true;} // No resource deletion, signal, lease/fence release.
   };
