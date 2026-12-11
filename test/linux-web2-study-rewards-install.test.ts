@@ -1495,6 +1495,8 @@ test(
       });
       assert.equal(savedKey.state, "saved");
       initVault.dispose();
+      // Saving the key tries it on a sample, which times no song.
+      assert.deepEqual(alignedLyrics.splice(0), ["hello"]);
 
       // Build complete Linux release artifacts with Study + Karaoke + Rewards.
       const secretsDir = join(nativeSandbox, "secrets");
