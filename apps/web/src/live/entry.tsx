@@ -1058,8 +1058,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setSignInSheet("unavailable");
       return;
     }
+    const attempt = signInGuard.start();
     if (sessionStatus() === "unavailable") {
-      await refreshSession();
+      try {
+        await signInGuard.awaitActive(attempt, refreshSession());
+      } catch (failure) {
+        if (failure instanceof SignInCancelledByUser) return;
+        throw failure;
+      }
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       if (session()) {
         setSignInSheet(null);
@@ -1068,7 +1074,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         return;
       }
     }
-    const attempt = signInGuard.start();
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();

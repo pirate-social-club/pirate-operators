@@ -85,12 +85,13 @@ async function openSong(page: Page) {
   return homeUrl;
 }
 
-async function holdSession(page: Page, failure?: 503 | 403 | "transport") {
+async function holdSession(page: Page, failure?: 401 | 403 | 503 | "transport") {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   await page.route(sessionUrl, async (route) => {
     await held;
     if (failure === "transport") return route.abort("failed");
+    if (failure === 401) return route.fulfill({ status: 401, json: { error: "session_required" } });
     if (failure) return route.fulfill({ status: failure, json: { error: "fixture_session_unavailable" } });
     await route.fallback();
   }, { times: 1 });
@@ -259,6 +260,50 @@ test("retrying a failed session read after verification opens the chosen Study s
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
   expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+});
+
+test("Escape cancels a failed sign-in retry while the session recheck is pending", async ({ page }) => {
+  let connections = 0;
+  const fixture = await serveLearningEntry(page, "web2-private", true, async () =>
+    ++connections === 1 ? "success" : "cancelled",
+  );
+  await openSong(page);
+  const songUrl = page.url();
+  const headerSignIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+  const dialog = page.getByRole("dialog", { name: "Sign in" });
+  const continueButton = dialog.getByRole("button", { name: "Continue", exact: true });
+  await expect(headerSignIn).toBeEnabled();
+  await page.route(sessionUrl, (route) =>
+    route.fulfill({ status: 503, json: { error: "fixture_session_unavailable" } }),
+    { times: 1 },
+  );
+  await activityLink(page, "Study").click();
+  await expect(dialog.getByRole("alert")).toHaveText("Couldn’t sign in. Try again.");
+  expect(connections).toBe(1);
+  expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+
+  const release = await holdSession(page, 401);
+  try {
+    const recheck = page.waitForRequest(sessionUrl);
+    await continueButton.click();
+    await recheck;
+    await continueButton.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect.soft(headerSignIn).toBeEnabled({ timeout: 1000 });
+
+    const lateResponse = page.waitForResponse(sessionUrl);
+    release();
+    const response = await lateResponse;
+    expect(response.status()).toBe(401);
+    await response.finished();
+    await expect(headerSignIn).toBeEnabled();
+    expect(connections).toBe(1);
+    expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+    await expect(page).toHaveURL(songUrl);
+    await expect(study(page)).toHaveCount(0);
+  } finally {
+    release();
+  }
 });
 
 for (const failure of [503, 403, "transport"] as const) {
