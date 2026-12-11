@@ -36,13 +36,13 @@ const secret = async (
 const [cloud, speech, password, keys, journal] = await Promise.all([
   curatedCloudContext(),
   secret(
-    "fac45f92-9450-42fb-8c2f-f20d043fdfab",
-    "/services/api-next",
+    "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
+    "/services/study",
     "ELEVENLABS_API_KEY",
   ),
   secret(
-    "43d2261a-f739-428f-92f2-5f907db24c07",
-    "/communities/first-song-20261105-runner",
+    "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
+    "/runner",
     "PIRATE_WIZARD_STATE_PASSWORD",
   ),
   readFile(
