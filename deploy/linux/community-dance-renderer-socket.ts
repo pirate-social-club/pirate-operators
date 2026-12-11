@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, rename, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, rename } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { dirname, join } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
@@ -45,9 +46,13 @@ export async function listenCommunityDanceRenderer(
     "community_dance_renderer_socket_path_too_long",
   );
   // Closing a listener unlinks the path it was bound to, whoever has that path
-  // by then. So bind a path of this process's own and move it into place.
-  const bound = join(dirname(file), `renderer-${process.pid}.sock`);
-  await rm(bound, { force: true });
+  // by then. So bind a path of its own and move it into place. Nothing ever
+  // unlinks the shared path, because a replacement could take it first: a dead
+  // socket stays there, refusing connections, until the next listener does.
+  const bound = join(
+    dirname(file),
+    `renderer-${randomBytes(6).toString("hex")}.sock`,
+  );
 
   const server = createServer(
     { requestTimeout: 120_000, headersTimeout: 15_000 },
@@ -155,10 +160,8 @@ export async function listenCommunityDanceRenderer(
       resolve();
     });
   });
-  let own: Awaited<ReturnType<typeof lstat>>;
   try {
     await chmod(bound, 0o600);
-    own = await lstat(bound);
     await rename(bound, file);
   } catch (error) {
     server.close();
@@ -168,11 +171,6 @@ export async function listenCommunityDanceRenderer(
   return {
     socketPath: file,
     close: async () => {
-      // Only this listener's own socket. Its inode cannot be reused while the
-      // listener is open, so compare before closing it.
-      const current = await lstat(file).catch(() => null);
-      if (current?.dev === own.dev && current.ino === own.ino)
-        await rm(file, { force: true });
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
-import { createServer as createHttpServer } from "node:http";
-import {
+import { createServer as createHttpServer, Server } from "node:http";
+import fsPromises, {
   chmod,
   lstat,
   mkdir,
@@ -14,8 +14,8 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -515,10 +515,11 @@ test("ffmpeg version pin refuses missing, unpinned, mismatched, and encoder-miss
   }
 });
 
-test("a renderer that closes after it was replaced leaves the replacement's socket alone", async (t) => {
+test("a renderer that closes leaves its replacement's socket alone, even one that takes over meanwhile", async (t) => {
   const sandbox = await createTempSandbox("dance-socket-");
   t.after(() => rm(sandbox, { recursive: true, force: true }));
   const readbackKeyFile = join(sandbox, "readback.key");
+  const socketPath = communityDanceRendererSocket(readbackKeyFile);
   const answering = async (name: string) => {
     const listener = await listenCommunityDanceRenderer(
       readbackKeyFile,
@@ -527,19 +528,54 @@ test("a renderer that closes after it was replaced leaves the replacement's sock
     t.after(() => listener.close().catch(() => undefined));
     return listener;
   };
+  const answer = async () =>
+    (
+      await fetchCommunityDanceRendererSocket(
+        socketPath,
+        new Request("https://community-dance-renderer.internal/health"),
+      )
+    ).text();
 
-  const earlier = await answering("earlier");
-  const replacement = await answering("replacement");
-  await earlier.close();
-  const response = await fetchCommunityDanceRendererSocket(
-    replacement.socketPath,
-    new Request("https://community-dance-renderer.internal/health"),
+  // Replaced first, and closed afterwards.
+  const first = await answering("first");
+  const second = await answering("second");
+  await first.close();
+  assert.equal(await answer(), "second");
+
+  // Replaced as late as possible: just before each step that could remove it.
+  let third: ReturnType<typeof answering> | undefined;
+  const takeOver = () => (third ??= answering("third"));
+  for (const step of ["rm", "unlink"] as const) {
+    const original = fsPromises[step] as (...args: unknown[]) => Promise<void>;
+    t.mock.method(fsPromises, step, async (...args: unknown[]) => {
+      if (args[0] === socketPath) await takeOver();
+      return original(...args);
+    });
+  }
+  const closeServer = Server.prototype.close;
+  t.mock.method(
+    Server.prototype,
+    "close",
+    function (this: Server, done?: (error?: Error) => void) {
+      void takeOver().then(() => closeServer.call(this, done));
+      return this;
+    },
   );
-  assert.equal(await response.text(), "replacement");
-  assert.equal((await lstat(replacement.socketPath)).mode & 0o777, 0o600);
+  syncBuiltinESMExports();
+  try {
+    await second.close();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert(third, "the replacement took over while the other was closing");
+  assert.equal(await answer(), "third");
+  assert.equal((await lstat(socketPath)).mode & 0o777, 0o600);
 
-  await replacement.close();
-  assert.deepEqual(await readdir(sandbox), []);
+  // With nobody left to answer, what remains refuses every connection.
+  await (await third).close();
+  await assert.rejects(answer(), { code: "ECONNREFUSED" });
+  assert.deepEqual(await readdir(sandbox), [basename(socketPath)]);
 });
 
 // ============================================================================

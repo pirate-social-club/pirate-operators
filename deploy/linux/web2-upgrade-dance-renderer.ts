@@ -5,14 +5,18 @@
  * that socket, and it must be stopped for an upgrade, rollback or restore.
  * These operations own the renderer instead, from before anything is stopped
  * until they return. The control service opens its own afterwards. */
-import { dirname, isAbsolute, normalize } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { insist } from "../../packages/community/common.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
-import { openInstalledCommunityDanceRenderer } from "./community-dance-renderer-bootstrap.ts";
+import {
+  endAbandonedDanceRenderers,
+  openInstalledCommunityDanceRenderer,
+} from "./community-dance-renderer-bootstrap.ts";
 import {
   fetchCommunityDanceRendererSocket,
   verifyCommunityDanceRendererSocket,
 } from "./community-dance-renderer-socket.ts";
+import { communityDanceRendererSocket } from "./community-release-path.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import {
   canonicalDigest,
@@ -80,6 +84,48 @@ export function web2UpgradeDanceRendererCustody(
 export type Web2UpgradeDanceRendererCustody = ReturnType<
   typeof web2UpgradeDanceRendererCustody
 >;
+
+/** Ends the renderers that killed commands left behind. The installed control
+ * service's own configuration names both the control directory whose lease is
+ * held and the signed policy it runs, and so whose socket this may be. Signals
+ * nothing for a policy that names any other. */
+export async function endAbandonedWeb2UpgradeRenderers(input: {
+  serviceConfigurationFile: string;
+  controlDirectory: string;
+  trust: TrustAnchor;
+  lease: OperationLease;
+  policies: readonly Web2RuntimeBindingPolicy[];
+}) {
+  const { serviceConfigurationFile, controlDirectory, trust, lease } = input;
+  const policies = input.policies.filter(usesHostDanceRenderer);
+  if (policies.length === 0) return;
+  const service = await readPrivateJSON<{
+    schema: string;
+    installationId: string;
+    controlDirectory: string;
+    bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  }>(
+    join(dirname(serviceConfigurationFile), "service-secrets/backend.json"),
+    16 * 1024 ** 2,
+  );
+  const installed = verifyRecord(service.bindingPolicy, trust);
+  insist(
+    service.schema === "pirate.production-web2-bootstrap/1" &&
+      service.installationId === lease.installationId &&
+      service.controlDirectory === controlDirectory &&
+      installed.installationId === lease.installationId,
+    "web2_upgrade_service_boot_entry_mismatch",
+    409,
+  );
+  const socket = communityDanceRendererSocket(installed.graph.readbackKeyFile);
+  for (const policy of policies)
+    insist(
+      communityDanceRendererSocket(policy.graph.readbackKeyFile) === socket,
+      "web2_upgrade_dance_renderer_socket_changed",
+      409,
+    );
+  await endAbandonedDanceRenderers(installed.graph.readbackKeyFile);
+}
 
 /** Opens the same supervised renderer, in the same private state directory, as
  * the control service selected by the persisted service boot entry. */

@@ -1060,6 +1060,7 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "web2_service_control_reclaim_mutex_failed",
   "web2_upgrade_dance_policy_changed",
   "web2_upgrade_dance_renderer_required",
+  "web2_upgrade_dance_renderer_socket_changed",
   "web2_upgrade_karaoke_operator_changed",
   "web2_upgrade_operator_signer_mismatch",
   "web2_upgrade_pirate_names_changed",

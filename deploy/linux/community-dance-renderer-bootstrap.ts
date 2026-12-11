@@ -379,8 +379,6 @@ export async function superviseCommunityDanceRenderer(options: {
           await Promise.race([exited, delay(2_000, undefined, { ref: false })]);
         }
       }
-      // The child removes its own socket. A killed child leaves a dead one,
-      // which the next renderer replaces.
       await purgeDirectoryContents(tempRoot).catch(() => {});
     },
   };

@@ -13,7 +13,6 @@ import { memoryIpfsCache } from "../../packages/community/ipfs.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { privateFile } from "./backend-state.ts";
-import { endAbandonedDanceRenderers } from "./community-dance-renderer-bootstrap.ts";
 import {
   readPrivateJSON,
   verifyRecord,
@@ -29,7 +28,10 @@ import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
-import { installedWeb2UpgradeDanceRenderer } from "./web2-upgrade-dance-renderer.ts";
+import {
+  endAbandonedWeb2UpgradeRenderers,
+  installedWeb2UpgradeDanceRenderer,
+} from "./web2-upgrade-dance-renderer.ts";
 import {
   abortPreSwapWeb2Restore,
   executeWeb2StatePreservingUpgrade,
@@ -224,8 +226,13 @@ export async function runWeb2UpgradeOperation(
         policies.push(verifyRecord(cfg.successorPolicy, cfg.trust));
       for (const policy of policies)
         insistPolicyInstallation(policy, lease.installationId);
-      for (const policy of policies)
-        await endAbandonedDanceRenderers(policy.graph.readbackKeyFile);
+      await endAbandonedWeb2UpgradeRenderers({
+        serviceConfigurationFile: cfg.serviceConfigurationFile,
+        controlDirectory: cfg.controlDirectory,
+        trust: cfg.trust,
+        lease,
+        policies,
+      });
     }
 
     if (action === "rollback") {

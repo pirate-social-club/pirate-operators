@@ -13,7 +13,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -273,8 +273,8 @@ test(
       await chmod(rendererFile, 0o600);
     }
 
-    // Nor is any renderer signalled for a policy of another installation that
-    // the same issuer signed, because this lease does not cover it.
+    // Nor is any renderer signalled for a policy that the same issuer signed
+    // for another installation, or that only names another one's socket.
     const neighbour = join(f.root, "neighbour");
     const neighbourKeyFile = join(neighbour, "readback.key");
     const neighbourConfiguration = join(neighbour, "config.json");
@@ -295,24 +295,73 @@ test(
       neighbourConfiguration,
       neighbourKeyFile,
     );
-    for (const [label, belongs] of [
-      ["policy", (policy) => [policy, policy.target, policy.graph]],
-      ["graph", (policy) => [policy.graph]],
-    ] as [
-      string,
-      (policy: Web2RuntimeBindingPolicy) => { installationId: string }[],
-    ][]) {
-      await refuses(
-        `another installation's ${label}`,
+    const namingNeighbour = (
+      policy: SignedRecord<Web2RuntimeBindingPolicy>,
+      ids: (body: Web2RuntimeBindingPolicy) => { installationId: string }[],
+    ) => {
+      const body = structuredClone(policy.body);
+      for (const part of ids(body)) part.installationId = "linux-web2-neighbour";
+      body.graph.readbackKeyFile = neighbourKeyFile;
+      return signRecord(body, f.trust, f.signingKey);
+    };
+    const every = (body: Web2RuntimeBindingPolicy) => [
+      body,
+      body.target,
+      body.graph,
+    ];
+    const graphOnly = (body: Web2RuntimeBindingPolicy) => [body.graph];
+    // The neighbour's service, if it also claimed this installation's identity.
+    // Only the control directory, whose lease is held, tells the two apart.
+    const neighbourService = join(neighbour, "web2-local-installation.json");
+    const neighbourPrior = namingNeighbour(f.gen4Policy, () => []);
+    const neighbourSuccessor = namingNeighbour(f.gen5Policy, () => []);
+    await mkdir(join(neighbour, "service-secrets"), { mode: 0o700 });
+    await writeFile(
+      join(neighbour, "service-secrets/backend.json"),
+      JSON.stringify({
+        ...JSON.parse(
+          await readFile(
+            join(dirname(f.serviceConfigurationFile), "service-secrets/backend.json"),
+            "utf8",
+          ),
+        ),
+        controlDirectory: neighbour,
+        bindingPolicy: neighbourPrior,
+      }),
+      { mode: 0o600 },
+    );
+    for (const [label, expected, overrides] of [
+      [
+        "policy for another installation",
         "web2_upgrade_policy_invalid",
+        { successorPolicy: namingNeighbour(f.gen5Policy, every) },
+      ],
+      [
+        "graph for another installation",
+        "web2_upgrade_policy_invalid",
+        { successorPolicy: namingNeighbour(f.gen5Policy, graphOnly) },
+      ],
+      [
+        "successor socket in another installation",
+        "web2_upgrade_dance_renderer_socket_changed",
+        { successorPolicy: neighbourSuccessor },
+      ],
+      [
+        "prior socket in another installation",
+        "web2_upgrade_dance_renderer_socket_changed",
+        { priorPolicy: neighbourPrior },
+      ],
+      [
+        "service in another installation",
+        "web2_upgrade_service_boot_entry_mismatch",
         {
-          successorPolicy: resign((policy) => {
-            for (const part of belongs(policy))
-              part.installationId = "linux-web2-neighbour";
-            policy.graph.readbackKeyFile = neighbourKeyFile;
-          }),
+          serviceConfigurationFile: neighbourService,
+          priorPolicy: neighbourPrior,
+          successorPolicy: neighbourSuccessor,
         },
-      );
+      ],
+    ] as const) {
+      await refuses(label, expected, overrides);
       assert(await neighbouring(), label);
       assert(await abandoned(), label);
     }
@@ -452,7 +501,7 @@ test(
       expectedJournalPhase: "creating",
     });
     assert.deepEqual(await renderers(f), [], "the retry ended the one it found");
-    await assert.rejects(verifyCommunityDanceRendererSocket(f.readbackKeyFile));
+    assert(!(await rendererAnswers(f.readbackKeyFile)));
 
     // The operator goes back. Generation 4 needs the renderer to start too.
     const rolledBack = await runOperatorCli(operation, "rollback");
