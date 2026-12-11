@@ -761,7 +761,8 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
   const srv = await startFirstListenServer();
   const secondId = "0x" + "e".repeat(64);
   try {
-    await page.route("**/api/public/community", async (route) => {
+    // The page reads its songs from the first, then every second the other.
+    await page.route(/\/api\/(?:public\/community|feed)$/, async (route) => {
       const response = await route.fetch();
       const data = await response.json();
       const second = structuredClone(data.posts[0]);
@@ -831,6 +832,70 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
     } finally {
       await fallbackCtx.close();
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a song keeps playing under its own controls while the feed is read again", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const secondId = "0x" + "e".repeat(64);
+  let posted = false;
+  let reads = 0;
+  try {
+    await page.route("**/api/feed", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      // A server also lists its live posts here, and not on the first read.
+      data.livePosts = [];
+      if (posted) {
+        const second = structuredClone(data.posts[0]);
+        second.manifest.postId = secondId;
+        second.manifest.title = "Second song";
+        second.audioUrl = `/api/public/posts/${secondId}/audio`;
+        second.postUrl = `/#song-${secondId}`;
+        data.posts.unshift(second);
+      }
+      reads++;
+      await route.fulfill({ response, json: data });
+    });
+    await page.route(`**/api/public/posts/${POST_ID}/audio`, (route) =>
+      route.fulfill({ body: makeWav(30), contentType: "audio/wav" }),
+    );
+
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await page
+      .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
+      .click();
+    const audio = page.getByLabel(`Audio for ${LONG_TITLE}`, { exact: true });
+    const time = () =>
+      audio.evaluateAll((all) =>
+        all.length === 1 && !(all[0] as HTMLAudioElement).paused
+          ? (all[0] as HTMLAudioElement).currentTime
+          : -1,
+      );
+    await expect.poll(time).toBeGreaterThan(0);
+    const pause = page.getByRole("button", {
+      name: `Pause ${LONG_TITLE}`,
+      exact: true,
+    });
+    const start = reads;
+    await expect.poll(() => reads).toBeGreaterThan(start + 1);
+    const before = await time();
+    expect(before).toBeGreaterThan(0);
+    await expect(pause).toBeVisible();
+
+    posted = true;
+    await expect(
+      page.getByRole("button", { name: "Play Second song", exact: true }),
+    ).toBeVisible();
+    expect(await time()).toBeGreaterThan(before);
+    await pause.click();
+    await expect
+      .poll(() => audio.evaluate((el: HTMLAudioElement) => el.paused))
+      .toBe(true);
   } finally {
     await srv.close();
   }

@@ -50,6 +50,7 @@ import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
+import { renewFeed } from "../shell/renew-feed.ts";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
@@ -927,7 +928,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       typeof community.description === "string" ? community.description : "",
     );
     document.title = community.name;
-    setFeed(posts);
+    setFeed((before) => renewFeed(before, posts));
     setError(false);
     if (stagedReady) {
       commitCapabilities(gen, stagedCapabilities!.caps, posts);
@@ -1170,7 +1171,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId &&
         JSON.stringify(posts) !== JSON.stringify(feed())
       )
-        setFeed(posts);
+        setFeed((before) => renewFeed(before, posts));
     }).catch(() => undefined).finally(() => {
       feedRefreshInFlight = false;
     });
@@ -1433,7 +1434,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 !isValidFeedPosts(posts.posts)
               )
                 throw new Error("The published feed changed community.");
-              setFeed(posts);
+              setFeed((before) => renewFeed(before, posts));
             },
           }),
         );
