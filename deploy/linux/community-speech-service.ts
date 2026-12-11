@@ -83,6 +83,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
       const message = error instanceof Error ? error.message : String(error);
       if (
         message.includes("not_configured") ||
+        message.includes("speech_credential_missing") ||
         message.includes("speech_credential_unavailable") ||
         message.includes("no_saved")
       ) {

@@ -8,11 +8,15 @@ import {nativeLearningFences,type NativeBusinessFence} from "../packages/communi
 import type {CommunityPrivateDance} from "./community-private-dance.ts";
 import {validateAuthority} from "../packages/dance/validation.ts";
 import {danceAtomicPredicates} from "../packages/dance/fence.ts";
-import {web2NativeOriginal} from "../packages/community/web2-native-business-binding.ts";
+import {
+  web2NativeOriginal,
+  web2NativeUpgrade,
+} from "../packages/community/web2-native-business-binding.ts";
 
 export interface ApplicationNativeEnv {
   DB: D1Database;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
+  NATIVE_APPLICATION_UPGRADE_JSON?: string;
   NATIVE_READBACK_KEY?: string;
 }
 export async function nativeApplicationOriginal(env: ApplicationNativeEnv) {
@@ -28,11 +32,40 @@ export async function nativeApplicationOriginal(env: ApplicationNativeEnv) {
 export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
   insist(env.NATIVE_APPLICATION_ORIGINAL_JSON,"web2_native_original_required",503);
   const original=await web2NativeOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON);
-  const row=await env.DB.withSession("first-primary").prepare(
+  const session=env.DB.withSession("first-primary");
+  const row=await session.prepare(
     "SELECT original_digest,original_json FROM native_application_original WHERE singleton=1",
   ).first<{original_digest:string;original_json:string}>();
   insist(row?.original_digest===nativeDigest(original) && row.original_json===nativeCanonical(original),
     "web2_native_original_changed",503);
+  const hasUpgradeTable=await session.prepare(
+    "SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_active_release'",
+  ).first<{name:string}>();
+  if (hasUpgradeTable) {
+    const active=await session.prepare(
+      "SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1",
+    ).first<{
+      original_digest:string;
+      generation:number;
+      upgrade_digest:string;
+      release_sha256:string;
+      upgrade_json:string;
+    }>();
+    insist(active,"web2_native_upgrade_changed",503);
+    insist(env.NATIVE_APPLICATION_UPGRADE_JSON,"web2_native_upgrade_required",503);
+    const verified=await web2NativeUpgrade(env.NATIVE_APPLICATION_UPGRADE_JSON,env.NATIVE_APPLICATION_ORIGINAL_JSON);
+    insist(
+      active.original_digest===verified.originalDigest &&
+        active.generation===verified.upgrade.record.body.generation &&
+        active.upgrade_digest===verified.upgradeDigest &&
+        active.release_sha256===verified.upgrade.releaseSha256 &&
+        active.upgrade_json===nativeCanonical(verified.upgrade),
+      "web2_native_upgrade_changed",
+      503,
+    );
+  } else if (env.NATIVE_APPLICATION_UPGRADE_JSON) {
+    insist(false,"web2_native_upgrade_uninitialized",503);
+  }
   return original;
 }
 export async function nativeBusinessResponse(input: {

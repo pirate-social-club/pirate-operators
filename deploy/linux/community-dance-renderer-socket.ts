@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, rename } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
 import { communityDanceRendererSocket } from "./community-release-path.ts";
 import { MAX_DANCE_RENDER_REQUEST_BYTES } from "./community-dance-renderer-service.ts";
@@ -44,7 +45,14 @@ export async function listenCommunityDanceRenderer(
     Buffer.byteLength(file) < 108,
     "community_dance_renderer_socket_path_too_long",
   );
-  await rm(file, { force: true });
+  // Closing a listener unlinks the path it was bound to, whoever has that path
+  // by then. So bind a path of its own and move it into place. Nothing ever
+  // unlinks the shared path, because a replacement could take it first: a dead
+  // socket stays there, refusing connections, until the next listener does.
+  const bound = join(
+    dirname(file),
+    `renderer-${randomBytes(6).toString("hex")}.sock`,
+  );
 
   const server = createServer(
     { requestTimeout: 120_000, headersTimeout: 15_000 },
@@ -147,13 +155,14 @@ export async function listenCommunityDanceRenderer(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(file, () => {
+    server.listen(bound, () => {
       server.off("error", reject);
       resolve();
     });
   });
   try {
-    await chmod(file, 0o600);
+    await chmod(bound, 0o600);
+    await rename(bound, file);
   } catch (error) {
     server.close();
     throw error;
@@ -166,7 +175,6 @@ export async function listenCommunityDanceRenderer(
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
-      await rm(file, { force: true });
     },
   };
 }

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
-import { open, readFile, realpath } from "node:fs/promises";
+import { open, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { request } from "node:http";
@@ -64,9 +64,12 @@ import {
 } from "./web2-profile-authority.ts";
 import {
   web2NativeOriginal,
+  web2NativeUpgrade,
   web2ApplicationReleaseBody,
   type Web2NativeOriginal,
+  type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -79,6 +82,7 @@ export interface Web2LaunchConfiguration {
   minimumGeneration: number;
   privateRuntimeDirectory: string;
   maintenanceDirectory: string;
+  upgradeDigest?: string;
 }
 async function writeExclusive(path: string, value: string) {
   const file = await open(
@@ -160,29 +164,75 @@ export async function runWeb2Native(configPath: string) {
     "release",
     "schema",
     "trust",
+    ...(Object.hasOwn(config, "upgradeDigest") ? ["upgradeDigest"] : []),
   ]);
   const release = await verifyInstalledRelease(config.release, config.trust);
   assert(
     release.schema === "pirate.complete-linux-web2-release/1",
     "web2_release_required",
   );
-  const signed = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
-    join(release.graph.stateRoots.configuration!, "web2-original.json"),
-  );
-  const original: Web2NativeOriginal = {
-    schema: "pirate.web2-native-application-original/1",
-    record: signed,
-    release: config.applicationRelease,
-    trust: config.trust,
-    durableScope: release.graph.durableScope,
-  };
   assert(
     canonicalDigest(config.applicationRelease.body) ===
       canonicalDigest(web2ApplicationReleaseBody(release)),
     "application_release_identity_changed",
   );
-  await web2NativeOriginal(JSON.stringify(original));
-  const plan = original.record.body,
+  const signed = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+    join(release.graph.stateRoots.configuration!, "web2-original.json"),
+  );
+  let original: Web2NativeOriginal;
+  let upgradeRaw: string | undefined;
+  let activePlan: Web2InstallPlan;
+  if (config.upgradeDigest !== undefined) {
+    assert(/^[a-f0-9]{64}$/.test(config.upgradeDigest), "web2_upgrade_digest_invalid");
+    const originalRecord = await readPrivateJSON<Web2NativeOriginal>(
+      join(release.graph.stateRoots.configuration!, "web2-original-native.json"),
+    );
+    const upgradeRecord = await readPrivateJSON<Web2NativeUpgrade>(
+      join(release.graph.stateRoots.configuration!, "web2-upgrade.json"),
+    );
+    const originalJson = nativeCanonical(originalRecord);
+    upgradeRaw = nativeCanonical(upgradeRecord);
+    const verified = await web2NativeUpgrade(upgradeRaw, originalJson);
+    assert(
+      verified.upgradeDigest === config.upgradeDigest &&
+        canonicalDigest(verified.original.record) === canonicalDigest(signed) &&
+        canonicalDigest(verified.upgrade.release) === canonicalDigest(config.applicationRelease) &&
+        verified.upgrade.record.body.releaseArtifactDigest === release.artifactDigest &&
+        verified.upgrade.record.body.releaseSourceDigest === release.sourceDigest &&
+        canonicalDigest(verified.original.trust) === canonicalDigest(config.trust),
+      "web2_launch_upgrade_binding_changed",
+    );
+    assert(
+      (await realpath(release.graph.migrationPlanFile)) === release.graph.migrationPlanFile,
+      "web2_launch_upgrade_release_mismatch",
+    );
+    const migrationBytes = await readFile(release.graph.migrationPlanFile);
+    assert.equal(
+      hash(migrationBytes),
+      release.files["migration-plan.json"],
+      "web2_launch_upgrade_release_mismatch",
+    );
+    const migrationPlan = JSON.parse(migrationBytes.toString("utf8")) as {
+      releaseSha256?: string;
+    };
+    assert(
+      migrationPlan.releaseSha256 === verified.upgrade.releaseSha256,
+      "web2_launch_upgrade_release_mismatch",
+    );
+    original = verified.original;
+    activePlan = verified.upgrade.record.body;
+  } else {
+    original = {
+      schema: "pirate.web2-native-application-original/1",
+      record: signed,
+      release: config.applicationRelease,
+      trust: config.trust,
+      durableScope: release.graph.durableScope,
+    };
+    await web2NativeOriginal(JSON.stringify(original));
+    activePlan = original.record.body;
+  }
+  const plan = activePlan,
     deployment = plan.draft.deployment;
   const privatePracticeActivationFile = join(
     dirname(config.currentAdmissionFile),
@@ -198,9 +248,11 @@ export async function runWeb2Native(configPath: string) {
         throw error;
       }
       if (raw.length === 0) return null;
+      // The activation binds the immutable original plan, which an upgraded
+      // generation's active plan supersedes without replacing.
       return web2PrivatePracticeActivationBody(
         verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, config.trust),
-        plan,
+        original.record.body,
       );
     };
   const activePrivatePractice = await readPrivatePracticeActivation();
@@ -393,6 +445,11 @@ export async function runWeb2Native(configPath: string) {
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
+  let nativeUpgradeFile: string | undefined;
+  if (upgradeRaw) {
+    nativeUpgradeFile = join(scratch, "web2-upgrade.json");
+    await writeExclusive(nativeUpgradeFile, upgradeRaw + "\n");
+  }
   await syncDirectory(scratch);
   const executable = join(release.root, "workerd");
   assert(
@@ -450,6 +507,7 @@ export async function runWeb2Native(configPath: string) {
         communitySpeech,
         communityTelegram,
         communityDanceRenderer,
+        nativeUpgradeFile,
       ),
     );
     await syncDirectory(scratch);
@@ -569,6 +627,14 @@ export async function runWeb2Native(configPath: string) {
           (mode === "initialize" || reply.bootId === bootId),
         "actual_web2_startup_required",
       );
+      if (mode === "initialize" && config.upgradeDigest !== undefined) {
+        assert(
+          reply.upgraded === true &&
+            reply.upgradeDigest === config.upgradeDigest &&
+            reply.generation === activePlan.generation,
+          "web2_upgrade_initialize_receipt_mismatch",
+        );
+      }
       await current();
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
@@ -599,6 +665,32 @@ export async function runWeb2Native(configPath: string) {
           reply,
         }) + "\n",
       );
+      if (mode === "initialize" && graph.stateRoots.readiness) {
+        const receiptPath = join(
+          graph.stateRoots.readiness,
+          "web2-initialize-receipt.json",
+        );
+        const receiptTmp = join(
+          graph.stateRoots.readiness,
+          `.web2-init-${process.pid}-${randomBytes(8).toString("hex")}.tmp`,
+        );
+        const receiptBody =
+          JSON.stringify({
+            schema: "pirate.web2-initialize-receipt/1",
+            installationId: plan.installationId,
+            durableScope: graph.durableScope,
+            generation: activePlan.generation,
+            planDigest: canonicalDigest(activePlan),
+            artifactDigest: release.artifactDigest,
+            releaseSha256: reply.releaseSha256,
+            originalDigest: nativeDigest(original),
+            upgradeDigest: config.upgradeDigest ?? null,
+            reply,
+          }) + "\n";
+        await writeExclusive(receiptTmp, receiptBody);
+        await rename(receiptTmp, receiptPath);
+        await syncDirectory(dirname(receiptPath));
+      }
       await syncDirectory(scratch);
       if (mode === "serve") {
         const result = await terminal;
