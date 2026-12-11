@@ -1,5 +1,13 @@
 import { canReselectInstallation, reselectRegisteredPlan } from "./web2-installation-reselection.ts";
 import {
+  approvalRenewable,
+  enrollmentStep,
+  registrationOf,
+  registrationUnconfirmed,
+  withRenewedApproval,
+  type EnrollmentStep,
+} from "./web2-enrollment.ts";
+import {
   createWeb2PublishingSetup,
   prepareWeb2WizardRegistration,
   type Web2PublishingInputs,
@@ -128,7 +136,10 @@ export interface Web2WizardView {
       });
   challenge: unknown | null;
   enrollment: HostedEnrollmentStatus | null;
+  enrollmentStep: EnrollmentStep;
   controllerAuthorized: boolean;
+  /** The last approval expired, and the one in `challenge` replaces it. */
+  approvalExpired: boolean;
   /** A first registration attempt ended without an acknowledgement and no
    * registration is recorded. Only registration-status (read-only) or an
    * explicit redeem may follow; nothing redeems on its own. */
@@ -415,15 +426,68 @@ export async function createWeb2Setup(
   }
   const canReselect = () => Boolean(input.installation?.checkReselection) &&
     !publishing.snapshot()?.pending && canReselectInstallation(journal);
-  const hasRegistration = () =>
-    Boolean(journal.enrollment?.operations.some((op) => op.kind === "registration"));
+  const hasRegistration = () => registrationOf(journal) !== undefined;
   /** Every attempt that could send the first registration stores pending
    * "redeem" before it reaches the service: install's inline redeem, redeem,
    * and a reconcile that redeems. Until a registration is recorded, that
    * attempt may or may not have reached the service. The stored value does
    * not depend on later host observations, and a status-only reconcile
    * (stored as "reconcile") never blocks installing. */
-  const registrationAmbiguous = () => journal.pending === "redeem" && !hasRegistration();
+  const registrationAmbiguous = () => registrationUnconfirmed(journal);
+  let approvalExpired = false;
+  /** Ask the registrar for the current approval. It renews an expired one and
+   * returns any other unchanged. True when there is a new one to sign. */
+  async function renewApproval(): Promise<boolean> {
+    insist(journal.prepared && journal.plan, "web2_prepare_required", 409);
+    const current = await client.prepare(parsePlan(journal.plan));
+    if (canonical(current) === canonical(journal.prepared)) return false;
+    Object.assign(journal, withRenewedApproval(journal, current));
+    approvalExpired = true;
+    return true;
+  }
+  /** Recover from a refusal caused by an expired approval: record a
+   * registration that got through before the deadline, or renew the approval.
+   * False leaves the refusal as it was. */
+  async function recoverApproval(error: unknown, action: string): Promise<boolean> {
+    if (!(error instanceof CommunityError) || !approvalRenewable(journal)) return false;
+    const replaced = error.code === "hosted_authorization_refused";
+    const expired =
+      error.code === "enrollment_inactive" ||
+      (error.code === "install_enrollment_authorization_expired" &&
+        action === "installation-prepare") ||
+      // A registrar that cannot renew does not say why it refused, so ask it.
+      (error.code === "hosted_request_refused" &&
+        journal.pending === "redeem" &&
+        journal.prepared!.expiresAt <= clock());
+    if (!replaced && !expired) return false;
+    if (expired && journal.controllerSignature) {
+      const status = await client
+        .status(journal.prepared!, journal.controllerSignature)
+        .catch((refused) => {
+          if (refused instanceof CommunityError && refused.code === "hosted_authorization_refused")
+            return null;
+          throw refused;
+        });
+      if (status) journal.enrollment = status;
+      const state = registrationOf(journal)?.state;
+      if (state === "consumed" || state === "reverted" || state === "dispatched") {
+        journal.pending = null;
+        journal.phase =
+          journal.observation?.state === "running"
+            ? "running"
+            : state === "consumed" ? "registered" : "pending";
+        return true;
+      }
+    }
+    try {
+      return await renewApproval();
+    } catch (refused) {
+      if (!(refused instanceof CommunityError && refused.code === "enrollment_inactive")) throw refused;
+      // The registrar will not renew it.
+      if (expired) throw new CommunityError("web2_approval_expired", 409);
+      return false;
+    }
+  }
   function snapshot(): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
@@ -460,7 +524,9 @@ export async function createWeb2Setup(
           : null,
       challenge: journal.prepared?.typedData ?? null,
       enrollment: journal.enrollment,
+      enrollmentStep: enrollmentStep(journal),
       controllerAuthorized: Boolean(journal.controllerSignature),
+      approvalExpired: approvalExpired && !journal.controllerSignature,
       registrationRetryRequired: !busy && registrationAmbiguous(),
       installationUnconfirmed: !busy && journal.pending === "install",
       fundingAvailable: Boolean(e?.allowanceId),
@@ -707,10 +773,20 @@ export async function createWeb2Setup(
             "web2_original_authorization_changed",
             409,
           );
-          journal.controllerSignature = proof;
+          // Signed after the deadline: replace it now if the registrar can,
+          // or let the registrar refuse it later.
+          const replaced =
+            journal.controllerSignature === null &&
+            journal.prepared.expiresAt <= clock() &&
+            approvalRenewable(journal) &&
+            (await renewApproval().catch(() => false));
+          if (!replaced) {
+            journal.controllerSignature = proof;
+            approvalExpired = false;
+          }
         }
         insist(
-          journal.controllerSignature,
+          journal.controllerSignature || approvalExpired,
           "web2_controller_proof_required",
           409,
         );
@@ -1093,8 +1169,16 @@ export async function createWeb2Setup(
       }
       journal.revision++;
       await save();
-    } catch (error) {
+    } catch (refused) {
+      let error = refused,
+        recovered = false;
+      try {
+        recovered = await recoverApproval(refused, action);
+      } catch (unrecovered) {
+        error = unrecovered;
+      }
       if (
+        !recovered &&
         error instanceof CommunityError &&
         error.code === "hosted_authorization_refused"
       ) {
@@ -1113,6 +1197,7 @@ export async function createWeb2Setup(
       journal.revision++;
       await save();
       if (
+        !recovered &&
         !(
           error instanceof CommunityError &&
           error.code === "hosted_acknowledgement_unknown"

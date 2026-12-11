@@ -58,6 +58,7 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
+  approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
   readWeb2HostAdmission,
   type Web2InstallPlan,
@@ -334,6 +335,8 @@ export async function runWeb2Native(configPath: string) {
           : {}),
       },
       plan.draft,
+      undefined,
+      approvalAcceptedAt(plan),
     );
     await admission();
   };

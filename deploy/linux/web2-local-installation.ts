@@ -47,6 +47,7 @@ import {
   type InstalledTarget,
 } from "./local-target-controller.ts";
 import {
+  approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   readWeb2HostAdmission,
@@ -547,11 +548,12 @@ export async function createWeb2Installation(
       });
     await host();
     let effectiveChain = chain;
+    const originalRecord =
+      await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
+    const originalPlan =
+      originalRecord && verifyRecord(originalRecord, selected.trust);
     if (selected.privatePracticeTemplate) {
-      const originalRecord =
-        await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
-      if (originalRecord) {
-        const originalPlan = verifyRecord(originalRecord, selected.trust);
+      if (originalPlan) {
         const signedPrivatePractice =
           await readSignedPrivatePracticeActivation(originalPlan);
         if (signedPrivatePractice) {
@@ -592,6 +594,9 @@ export async function createWeb2Installation(
       (raw) => {
         if (needsRegistrationWitness(draft)) registrationWitness = raw;
       },
+      originalPlan && canonicalDigest(originalPlan.draft) === canonicalDigest(draft)
+        ? approvalAcceptedAt(originalPlan)
+        : undefined,
     );
     const admission = await host();
     const actual = await controller.inspectHost(AbortSignal.timeout(45000));

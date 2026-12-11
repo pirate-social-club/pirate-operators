@@ -110,6 +110,8 @@ export async function hostedWizardFixture(
     signingOrigin?:string;
     observeInstallationAttempts?:boolean;
     scriptedInstallation?: boolean;
+    /** The scripted host refuses an expired approval before it plans an install. */
+    scriptedApprovalExpiry?: boolean;
     failFirstApply?: boolean;
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
@@ -380,6 +382,7 @@ export async function hostedWizardFixture(
       );
     const before = chain.effects.broadcasts;
     let hostedCalls = 0, refuseHostedStatus = false;
+    let interceptHosted: ((path: string, forward: () => Promise<Response>) => Promise<Response>) | undefined;
     const transport: typeof fetch = async (url, init) => {
       const request = new Request(url, init);
       hostedCalls++;
@@ -396,11 +399,9 @@ export async function hostedWizardFixture(
         gate.enter();
         await gate.wait;
       }
-      const response = await (
-        new URL(request.url).pathname === "/initial-topup"
-          ? funding
-          : enrollment
-      )(request);
+      const path = new URL(request.url).pathname;
+      const forward = () => (path === "/initial-topup" ? funding : enrollment)(request);
+      const response = await (interceptHosted ? interceptHosted(path, forward) : forward());
       if (request.url.endsWith("/redeem") && dropRedeem) {
         dropRedeem = false;
         throw Error("real handler completed; acknowledgement lost");
@@ -663,6 +664,9 @@ export async function hostedWizardFixture(
         async prepare(value:unknown) {
           const draft=linuxWeb2DraftFrom(value),
             registration=draft.enrollment.operations.find(op=>op.kind==="registration"&&op.state==="consumed");
+          if (options.scriptedApprovalExpiry && !registration &&
+            parseEnrollment(draft.authorization!.enrollment).expiresAt <= Math.floor(Date.now() / 1000))
+            throw new CommunityError("install_enrollment_authorization_expired", 503);
           retainedDraft = draft;
           plan={
             planId:"web2-"+draft.enrollment.enrollmentId.slice(2),
@@ -1118,6 +1122,8 @@ export async function hostedWizardFixture(
       installationAttempts:()=>installationAttempts,
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
+      /** Wraps each request to the hosted service; `forward` delivers it. */
+      interceptHosted:(hook: typeof interceptHosted)=>{interceptHosted=hook;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
       /** The next apply and the following `reads` status reads report starting. */
       startSlowly:(reads:number)=>{scriptedStartingReads=reads;},
@@ -1205,8 +1211,10 @@ export async function hostedWizardFixture(
             signature: await sign(view.challenge, r.address),
           })),
         ),
-      async restart() {
+      /** `whileStopped` runs between the old process state and the new one. */
+      async restart(whileStopped?: () => Promise<void>) {
         await stopServer();
+        await whileStopped?.();
         await start();
       },
       async artifact(label: string, view: Web2WizardView, details?: unknown) {

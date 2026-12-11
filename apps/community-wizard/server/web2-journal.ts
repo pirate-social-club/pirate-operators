@@ -432,7 +432,9 @@ export async function createWeb2Journal(
       deployment: journal.deployment,
       enrollment,
       configuration: journal.plan.config,
-      authorization: {
+      // The host compares this with the approval it planned the install with,
+      // which a later renewal does not change.
+      authorization: journal.installDraft?.authorization ?? {
         enrollment: journal.prepared.enrollment,
         controllerSignature: journal.controllerSignature,
       },

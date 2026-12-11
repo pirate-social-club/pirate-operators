@@ -195,6 +195,8 @@ export function createHostedEnrollmentClient(
           ].includes(String(code))
         )
           throw new CommunityError("hosted_authorization_refused", 409);
+        if (response.status === 409 && code === "enrollment_inactive")
+          throw new CommunityError("enrollment_inactive", 409);
         throw new CommunityError(
           "hosted_request_refused",
           response.status === 429 ? 429 : response.status >= 500 ? 503 : 409,

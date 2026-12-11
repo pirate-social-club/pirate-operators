@@ -42,6 +42,8 @@ import {
   loadEnrollment,
   loadOriginalPolicy,
   redeemEnrollment,
+  renewPreparation,
+  requireActive,
   savePreparation,
 } from "../packages/community/hosted-enrollment-store.ts";
 import {
@@ -368,7 +370,12 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           noticeSha256: r.policy.noticeSha256,
           plan,
         };
-        const e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        let e = await savePreparation(r.db, candidate, requestHash, r.policy);
+        if (e.expiresAt <= r.now()) {
+          // A registration that already reached the chain settles instead.
+          await publicHostedStatus(r, e);
+          e = await renewPreparation(r.db, e, candidate.expiresAt, r.now());
+        }
         insist(e.expiresAt > r.now(), "enrollment_inactive", 409);
         return hostedResponse({
           schema: e.schema,
@@ -385,6 +392,8 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
           "hosted_policy_changed",
           409,
         );
+        // Say why before the database guard, which can only fail generically.
+        await requireActive(r.db, e, r.now());
         await redeemEnrollment(r.db, e, r.now());
         await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
       }

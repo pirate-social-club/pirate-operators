@@ -477,6 +477,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     draft: LinuxWeb2Draft,
     expectTemplateRevision = false,
     allowPendingActivation = false,
+    acceptedAt?: bigint,
   ) {
     live();
     await lease.assertHeld();
@@ -505,6 +506,8 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     const enrollment = await authenticateWeb2InstallEnrollment(
       effectiveChain,
       draft,
+      undefined,
+      acceptedAt,
     );
     const controller = await createLocalController(policy.target, lease);
     try {
@@ -699,7 +702,13 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       "application_release_identity_changed",
       409,
     );
-    await authenticate(draft, expectTemplateRevision, allowPendingActivation);
+    // The signed admission records when this host accepted the approval.
+    await authenticate(
+      draft,
+      expectTemplateRevision,
+      allowPendingActivation,
+      BigInt(Math.floor(bound.intent.admission.issuedAt / 1000)),
+    );
     if (bound.intent.publishingAttachment) {
       insist(publishing,"web2_publishing_authority_unavailable",503);
       const currentAttachment = await pendingActivationScope.run(
@@ -837,12 +846,12 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         const draft = linuxWeb2DraftFrom(value);
         if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
         checkSuccessor(draft, reselection);
-        const enrollment = await authenticate(draft);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {
           validateIntent(bound.intent, draft);
           return hostInputs(bound, reselection);
         }
+        const enrollment = await authenticate(draft);
         let intent = await optionalWeb2Record<BindingIntent>(intentPath);
         if (intent) validateIntent(intent, draft);
         const hadIntent = intent !== null;

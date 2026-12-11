@@ -873,12 +873,19 @@ export function Web2Wizard() {
   const nextStage = (): Stage => {
     const v = view()!;
     const publishing = v.publishing;
-    if (!v.challenge) return { page: "wait", kind: "resuming", auto: ["resume", () => send("resume-prepare")] };
-    if (!v.controllerAuthorized)
+    if (v.enrollmentStep === "prepare")
+      return { page: "wait", kind: "resuming", auto: ["resume", () => send("resume-prepare")] };
+    if (v.enrollmentStep === "approve")
       return {
         page: "approve",
         kind: "register",
-        approve: async () => send("authorize", { signature: await sign(v.challenge) }),
+        expired: v.approvalExpired,
+        approve: async () => {
+          const next = await send("authorize", { signature: await sign(v.challenge) });
+          // A new approval starts the steps after it again.
+          resetAttempts();
+          return next;
+        },
       };
     if (!v.installationAvailable) return { page: "cant-continue" };
     const registration = operations("registration")[0];
@@ -1402,10 +1409,10 @@ export function Web2Wizard() {
               <ApprovalPage
                 approving={busy()}
                 error={
-                  s().expired
-                    ? "expired"
-                    : failure()?.kind === "approval"
-                      ? (failure() as { error: ApprovalError }).error
+                  failure()?.kind === "approval"
+                    ? (failure() as { error: ApprovalError }).error
+                    : s().expired
+                      ? "expired"
                       : undefined
                 }
                 kind={s().kind}
