@@ -103,6 +103,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     rpcMethods: string[] = [];
   let unavailable = false,
     loseBroadcastAck = false,
+    dropBroadcast = false,
     broadcastAckLost = false,
     holdReadsAfterBroadcast = false;
   let afterVerification: (()=>Promise<void>) | undefined;
@@ -121,6 +122,13 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
           calls = JSON.parse(body.toString()) as
             | { method: string; params?: Hex[] }
             | { method: string; params?: Hex[] }[];
+        if (dropBroadcast && !Array.isArray(calls) && calls.method === "eth_sendRawTransaction") {
+          dropBroadcast = false;
+          assert.ok(calls.params?.[0]);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: (calls as { id?: unknown }).id, result: keccak256(calls.params[0]) }));
+          return;
+        }
         let broadcast = false;
         for (const call of Array.isArray(calls) ? calls : [calls]) {
           rpcMethods.push(call.method);
@@ -429,6 +437,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       close,
       rpc,
       broadcastTransactions,
+      /** Accept the next transaction without sending it to the chain. */
+      dropNextBroadcast: () => {
+        dropBroadcast = true;
+      },
       loseNextBroadcastAcknowledgement: (holdReads=false) => {
         loseBroadcastAck = true;holdReadsAfterBroadcast=holdReads;
       },

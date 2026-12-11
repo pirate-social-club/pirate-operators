@@ -134,6 +134,43 @@ test("a registration sent before the deadline is found after it, without a new a
   }
 });
 
+test("a registration the chain never received is approved again and resent", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    // Expires 20 seconds from now.
+    await earlier(() => approve(f), 1780);
+    const { prepared } = await saved(f);
+    f.dropNextBroadcast();
+    f.dropRedeemReply();
+    await f.install();
+    assert.equal(f.redeemDeliveries(), 1);
+    assert.equal(f.broadcasts(), 0);
+    await new Promise((done) => setTimeout(done, prepared!.expiresAt * 1000 - Date.now() + 1500));
+    // It was sent, so the chain may still be confirming it.
+    let view = await f.send("redeem", {});
+    assert.equal(view.enrollmentStep, "settle");
+    assert.equal((await saved(f)).prepared!.expiresAt, prepared!.expiresAt);
+    view = await f.send("reconcile", {});
+    assert.equal(view.enrollmentStep, "settle");
+    // Asked again, so it is not arriving.
+    view = await f.send("redeem", {});
+    assert.equal(view.enrollmentStep, "approve");
+    assert.equal(view.approvalExpired, true);
+    // Only a signature answers the renewed approval.
+    assert.equal((await f.post("authorize", {})).body.code, "web2_controller_proof_required");
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    assert.equal(view.enrollmentStep, "register");
+    await f.send("reconcile", {});
+    assert.equal(f.broadcasts(), 1);
+    await f.mine();
+    view = await f.send("reconcile", {});
+    assert.equal(view.enrollmentStep, "registered");
+    assert.equal(f.broadcasts(), 1);
+  } finally {
+    await f.close();
+  }
+});
+
 test("a lost renewal reply recovers after a restart", async () => {
   const f = await hostedWizardFixture({ scriptedInstallation: true });
   try {

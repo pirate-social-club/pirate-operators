@@ -60,10 +60,10 @@ export function approvalRenewable(
   );
 }
 
-/** Replace an expired approval. The controller signs again, and a request sent
- * under the old one no longer needs confirming: the registrar keeps a single
- * registration per enrollment. An install the host already planned keeps the
- * approval it was planned with. */
+/** Replace an expired approval. The controller signs again and registers as if
+ * for the first time: the registrar keeps a single registration per enrollment,
+ * so this finds or resends one already sent. An install the host already
+ * planned keeps the approval it was planned with. */
 export function withRenewedApproval(
   journal: Journal,
   prepared: PreparedHostedEnrollment,
@@ -95,6 +95,7 @@ export function withRenewedApproval(
     installDraft: journal.installPlan
       ? structuredClone(journal.installDraft)
       : null,
+    enrollment: null,
     phase: "prepared",
     pending: null,
   };

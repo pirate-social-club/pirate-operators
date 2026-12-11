@@ -1196,6 +1196,8 @@ export async function hostedWizardFixture(
         return { entered, release };
       },
       broadcasts: () => chain.effects.broadcasts - before,
+      /** The next transaction is accepted but never reaches the chain. */
+      dropNextBroadcast: () => chain.dropNextBroadcast(),
       preparationOriginal: () => db.prepare("SELECT id,request_hash,body FROM hosted_preparations").first<{
         id: string; request_hash: string; body: string;
       }>(),

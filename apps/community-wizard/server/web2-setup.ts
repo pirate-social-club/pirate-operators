@@ -460,6 +460,7 @@ export async function createWeb2Setup(
         journal.pending === "redeem" &&
         journal.prepared!.expiresAt <= clock());
     if (!replaced && !expired) return false;
+    const sentBefore = registrationOf(journal)?.state === "dispatched";
     if (expired && journal.controllerSignature) {
       const status = await client
         .status(journal.prepared!, journal.controllerSignature)
@@ -470,7 +471,14 @@ export async function createWeb2Setup(
         });
       if (status) journal.enrollment = status;
       const state = registrationOf(journal)?.state;
-      if (state === "consumed" || state === "reverted" || state === "dispatched") {
+      // A registration just found may only be waiting for the chain. One that
+      // was already known to be sent has not arrived, and sending it again
+      // takes a current approval.
+      if (
+        state === "consumed" ||
+        state === "reverted" ||
+        (state === "dispatched" && !sentBefore)
+      ) {
         journal.pending = null;
         journal.phase =
           journal.observation?.state === "running"
@@ -765,6 +773,7 @@ export async function createWeb2Setup(
       } else if (action === "authorize") {
         exact(body, Object.hasOwn(body, "signature") ? ["signature"] : []);
         insist(journal.prepared, "web2_prepare_required", 409);
+        let replaced = false;
         if (Object.hasOwn(body, "signature")) {
           const proof = signature(body.signature);
           insist(
@@ -775,7 +784,7 @@ export async function createWeb2Setup(
           );
           // Signed after the deadline: replace it now if the registrar can,
           // or let the registrar refuse it later.
-          const replaced =
+          replaced =
             journal.controllerSignature === null &&
             journal.prepared.expiresAt <= clock() &&
             approvalRenewable(journal) &&
@@ -786,7 +795,7 @@ export async function createWeb2Setup(
           }
         }
         insist(
-          journal.controllerSignature || approvalExpired,
+          journal.controllerSignature || replaced,
           "web2_controller_proof_required",
           409,
         );

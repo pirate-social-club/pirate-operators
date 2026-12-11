@@ -373,7 +373,11 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         let e = await savePreparation(r.db, candidate, requestHash, r.policy);
         if (e.expiresAt <= r.now()) {
           // A registration that already reached the chain settles instead.
-          await publicHostedStatus(r, e);
+          // Only a sent one can have, so nothing else costs a chain read.
+          const sent = (await allOperations(r.db, e.id)).some(
+            (op) => op.kind === "registration" && op.state === "dispatched",
+          );
+          if (sent) await publicHostedStatus(r, e);
           e = await renewPreparation(r.db, e, candidate.expiresAt, r.now());
         }
         insist(e.expiresAt > r.now(), "enrollment_inactive", 409);

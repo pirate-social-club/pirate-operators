@@ -838,7 +838,7 @@ export function Web2Wizard() {
           string,
           () => Promise<Web2Snapshot>,
           then?:
-            | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; recovery?: typeof installRecovery }
+            | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery }
             | { unsettled: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery },
         ];
       }
@@ -1004,7 +1004,22 @@ export function Web2Wizard() {
         auto: ["register-send", () => sendChecked("redeem"), { unsettled: "Registration was not sent." }],
       };
     if (!registrationConsumed())
-      return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
+      // Sent, and waiting for a safe block. If it never arrives, Try again has
+      // the service send the same transaction.
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: [
+          "register-confirm",
+          () => send("reconcile"),
+          {
+            every: OBSERVE_MS,
+            budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+            unsettled: "Registration was not confirmed.",
+            retry: () => sendChecked("redeem"),
+          },
+        ],
+      };
     if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
       return {
         page: "wait",
@@ -1194,7 +1209,7 @@ export function Web2Wizard() {
       if (then.budget !== undefined) {
         if (Date.now() - observedSince.get(key)! >= then.budget) {
           const message = then.unsettled ?? "Setup did not finish.";
-          setFailure({ kind: "stopped", message, detail: message, code: then.unsettledCode, recovery });
+          setFailure({ kind: "stopped", message, detail: message, code: then.unsettledCode, retry: then.retry, recovery });
           return;
         }
       }
