@@ -833,6 +833,15 @@ async function createFreshWeb2Db() {
 }
 
 test("golden digest proof: reward-free and simulated-rewards Web2 installs stay byte-for-byte unchanged", () => {
+  // Since those digests, every Web2 release also selects Study's v5 grader
+  // migration. That is the only difference allowed.
+  const withoutGrader = (
+    produced: ReturnType<typeof buildWeb2PrivatePracticeReleaseBindings>,
+  ) => {
+    const { studyGraderV5, ...migrations } = produced.migrations;
+    assert.equal(studyGraderV5, true);
+    return { ...produced, migrations };
+  };
   const g = goldenInputs();
   const noRewardsProduced = buildWeb2PrivatePracticeReleaseBindings({
     deployment: g.deployment,
@@ -845,7 +854,7 @@ test("golden digest proof: reward-free and simulated-rewards Web2 installs stay 
     noRewardsProduced,
   );
   assert.equal(
-    sha256Hex(canonical(noRewardsProduced)),
+    sha256Hex(canonical(withoutGrader(noRewardsProduced))),
     GOLDEN_PRE_SCOPE1.noRewards.produced,
   );
   assert.equal(
@@ -897,7 +906,7 @@ test("golden digest proof: reward-free and simulated-rewards Web2 installs stay 
     simRewardsProduced,
   );
   assert.equal(
-    sha256Hex(canonical(simRewardsProduced)),
+    sha256Hex(canonical(withoutGrader(simRewardsProduced))),
     GOLDEN_PRE_SCOPE1.simulatedRewards.produced,
   );
   assert.equal(

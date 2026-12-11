@@ -48,6 +48,8 @@ export async function buildCompleteLinuxArtifacts(input:{
  if(input.pirateNames){
   assert(web2,"web2_pirate_names_requires_web2_profile");
  }
+ // A private-practice lesson starts under grader v5, which the base CHECK refuses.
+ if(input.privatePractice)assert(input.migrations.studyGraderV5===true,"web2_study_grader_migration_required");
  const mergedActors=[...input.actorModules];
  if(input.privatePractice){
   const seen=new Set(mergedActors.map(x=>x.output));

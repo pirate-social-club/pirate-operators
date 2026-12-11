@@ -190,7 +190,12 @@ export const FIRST_RELEASE_SCHEMA = join(
 
 export async function loadMigrationAndSchemaPlan(
   releaseSha256: string,
-  options: { privateDance?: boolean; frozenSchema?: string } = {},
+  options: {
+    privateDance?: boolean;
+    frozenSchema?: string;
+    /** A release that grades Study by v5 carries 0028; earlier ones do not. */
+    studyGraderV5?: boolean;
+  } = {},
 ) {
   const migrationDir = join(
     process.cwd(),
@@ -211,6 +216,7 @@ export async function loadMigrationAndSchemaPlan(
     media: true,
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
+    ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const { stdout: migOut } = await execFileAsync(
     "/usr/bin/python3",
@@ -886,7 +892,7 @@ export async function httpsCall(input: {
   path: string;
   method?: string;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Uint8Array;
 }): Promise<{
   status: number;
   headers: Record<string, string | string[] | undefined>;
@@ -1539,6 +1545,7 @@ export async function prepareDisposableSong(
     audioBytes: Uint8Array;
     configurationRevision?: number;
     allowsDerivatives?: boolean;
+    lyrics?: string;
   },
 ) {
   const { audioBytes, authorId } = options;
@@ -1553,7 +1560,8 @@ export async function prepareDisposableSong(
       communityId: config.communityId,
       postId,
     },
-    "First line of the preserved song\nSecond line survives upgrade",
+    options.lyrics ??
+      "First line of the preserved song\nSecond line survives upgrade",
     "en",
   );
   const lyricsBytes = new TextEncoder().encode(canonical(lyrics));

@@ -575,7 +575,7 @@ test(
     assert.deepEqual(gen5Graph.secretBindings, gen4Graph.secretBindings);
     assert.deepEqual(gen5Graph.actors, gen4Graph.actors);
 
-    // The schema did not change, and the database was still backed up.
+    // Only Study's grader v5 was added, and the database was backed up first.
     assert(finished.backupManifestPath && finished.backupManifestSha256);
     const manifestBytes = await readFile(finished.backupManifestPath);
     assert.equal(
@@ -585,7 +585,10 @@ test(
     const manifest = JSON.parse(
       manifestBytes.toString("utf8"),
     ) as Web2PreMigrationBackupManifest;
-    assert.deepEqual(manifest.appendedMigrations, []);
+    assert.deepEqual(
+      manifest.appendedMigrations.map((migration) => migration.name),
+      ["0028_study_grader_v5.sql"],
+    );
     assert.equal(manifest.trialRestoreVerified.applicationDatabaseVerified, true);
 
     // Running the command again finds the finished upgrade and touches nothing.

@@ -94,7 +94,7 @@ export async function walletAuthorityFixture() {
       return {state,code:code??"0x",codeHash:code?keccak256(code):null,safeBlock:safe.number,safeHash:safe.hash,delegationTransaction:transaction};
     };
     return {client,config,policy,enrollment,authorization,ownerData,enrollmentData,proofs,methods,blockedCalls,setState,close,artifact,
-      actor:lower(f.accounts.controller.address),failEthCall:(value:boolean)=>{failCall=value;},
+      controller:f.accounts.controller,actor:lower(f.accounts.controller.address),failEthCall:(value:boolean)=>{failCall=value;},
       async rawMatches(kind:"owner"|"enrollment"){const recovered=kind==="owner"?await recoverTypedDataAddress({...ownerData,signature:proofs.owner}):await recoverTypedDataAddress({...enrollmentData,signature:proofs.enrollment});return lower(recovered)===lower(f.accounts.controller.address);},
       async verify(kind:"owner"|"enrollment",signature:Hex=proofs[kind]) {
         if(kind==="owner")return verifyOwnerTypedAuthorization({authorization,signature},config,{client,currentConfiguration:async()=>config,now:runtime.now,maxSafeBlockAgeSeconds:300n});

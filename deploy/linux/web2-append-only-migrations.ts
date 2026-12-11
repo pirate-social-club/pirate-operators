@@ -14,7 +14,8 @@ export interface MigrationPlanEntry {
 
 export interface AppendOnlyMigrationProfile {
   readonly id: string;
-  readonly privateDance: boolean;
+  /** "inherited" keeps whatever the prior ledger already had. */
+  readonly privateDance: boolean | "inherited";
   readonly allowedAlteredTables?: ReadonlyArray<string>;
   readonly migrations: ReadonlyArray<{
     readonly name: string;
@@ -26,6 +27,10 @@ export const REWARD_CLAIM_EXPIRY_MIGRATION_NAME =
   "0024_reward_claim_expiry.sql";
 export const REWARD_CLAIM_EXPIRY_MIGRATION_SHA256 =
   "b9151103c11abbf600c18b08a87f4aa6f874959bcc29f3dae130f1e015918a74";
+
+export const STUDY_GRADER_V5_MIGRATION_NAME = "0028_study_grader_v5.sql";
+export const STUDY_GRADER_V5_MIGRATION_SHA256 =
+  "ab3f1b719b58a46a40c45582859cc049e5629353e79d0b5e8d8a4561071ab99a";
 
 const DANCE_PRIVATE_ENTRY = {
   name: "0022_dance_private_practice.sql",
@@ -44,10 +49,17 @@ const REWARD_CLAIM_EXPIRY_ENTRY = {
   sha256: REWARD_CLAIM_EXPIRY_MIGRATION_SHA256,
 } as const;
 
+const STUDY_GRADER_V5_ENTRY = {
+  name: STUDY_GRADER_V5_MIGRATION_NAME,
+  sha256: STUDY_GRADER_V5_MIGRATION_SHA256,
+} as const;
+
 /** Bounded supported append-only migration profiles:
  * - private-dance-v1: 0022 + 0023 (pre-PR-139 privateDance)
  * - private-dance-rewards-expiry-v1: 0022 + 0023 + 0024 (current main privateDance + reward claim expiry)
- * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance) */
+ * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance)
+ * - study-grader-v5-v1: 0028 only, on an installation that is otherwise current
+ * - the two 0024 profiles again, each followed by 0028 */
 export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyMigrationProfile> =
   [
     {
@@ -71,6 +83,29 @@ export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyM
       privateDance: false,
       allowedAlteredTables: ["reward_offers"],
       migrations: [REWARD_CLAIM_EXPIRY_ENTRY],
+    },
+    {
+      id: "study-grader-v5-v1",
+      privateDance: "inherited",
+      allowedAlteredTables: ["study_attempts"],
+      migrations: [STUDY_GRADER_V5_ENTRY],
+    },
+    {
+      id: "private-dance-rewards-expiry-study-grader-v5-v1",
+      privateDance: true,
+      allowedAlteredTables: ["reward_offers", "study_attempts"],
+      migrations: [
+        DANCE_PRIVATE_ENTRY,
+        DANCE_PRIVATE_VERDICT_ENTRY,
+        REWARD_CLAIM_EXPIRY_ENTRY,
+        STUDY_GRADER_V5_ENTRY,
+      ],
+    },
+    {
+      id: "rewards-expiry-study-grader-v5-v1",
+      privateDance: false,
+      allowedAlteredTables: ["reward_offers", "study_attempts"],
+      migrations: [REWARD_CLAIM_EXPIRY_ENTRY, STUDY_GRADER_V5_ENTRY],
     },
   ];
 
@@ -531,6 +566,42 @@ function parseReviewedRewardClaimExpiryStatement(
   throw Error("web2_upgrade_non_additive_migration_statement");
 }
 
+const STUDY_ATTEMPT_COLUMNS =
+  "attempt_id,account_id,community_id,request_id,line_json,policy,started_at,completed_at,state,audio_digest,audio_duration_ms,lesson_id,presentation_number,take_number,grade_json,failure";
+
+/** The one table rebuild an upgrade may run: 0028 recreates study_attempts with
+ * a wider grader CHECK. The table is dropped, so every statement must match in
+ * order, above all the copy of every column that precedes the drop. */
+function verifyReviewedStudyGraderV5Statements(
+  statements: readonly string[],
+): void {
+  const refuse = () => {
+    throw Error("web2_upgrade_non_additive_migration_statement");
+  };
+  const rows = statements.filter((statement) => statement.trim());
+  const [create, ...rest] = rows;
+  if (!create) return refuse();
+  const created = parseTopLevelAdditiveSqlStatement(create, 28);
+  if (created.kind !== "table" || created.objectName !== "study_attempts_v5")
+    refuse();
+  const spelled = (statement: string) =>
+    tokenizeSqlite(statement)
+      .map((token) => token.value)
+      .join(" ");
+  const expected = [
+    `INSERT INTO study_attempts_v5(${STUDY_ATTEMPT_COLUMNS}) SELECT ${STUDY_ATTEMPT_COLUMNS} FROM study_attempts;`,
+    "DROP TABLE study_attempts;",
+    "ALTER TABLE study_attempts_v5 RENAME TO study_attempts;",
+    "CREATE INDEX study_attempts_owner ON study_attempts(account_id,community_id,started_at DESC);",
+    "INSERT INTO setup_schema(version) VALUES(28);",
+  ];
+  if (
+    rest.length !== expected.length ||
+    !rest.every((statement, i) => spelled(statement) === spelled(expected[i]!))
+  )
+    refuse();
+}
+
 function parseMigrationNumericPrefix(name: string): number {
   const m = /^(\d{4})_[A-Za-z0-9_]+\.sql$/.exec(name);
   if (!m) throw Error("web2_upgrade_migration_not_pure_append");
@@ -574,9 +645,10 @@ async function verifyMigrationEntries(
  * - Requires prior to be an exact byte-identical prefix of successor.
  * - For same-schema (zero appended migrations), returns mode: "same_schema".
  * - For schema-migrating upgrades (appended.length > 0), requires BOTH:
- *   1. Exact match against a bounded reviewed append-only profile (0022+0023), AND
+ *   1. Exact match against a bounded reviewed append-only profile, AND
  *   2. Top-level parsed additive SQL verification of every statement in every
- *      appended migration (including proper CREATE TRIGGER BEGIN..END parsing). */
+ *      appended migration (including proper CREATE TRIGGER BEGIN..END parsing),
+ *      or the exact statements of a reviewed 0024 or 0028. */
 export async function validateAppendOnlyMigrationTransition(
   priorPrefix: ReadonlyArray<{ name: string; sha256: string }>,
   successorMigrations: readonly MigrationPlanEntry[],
@@ -646,6 +718,13 @@ export async function validateAppendOnlyMigrationTransition(
       }
       continue;
     }
+    if (
+      migration.name === STUDY_GRADER_V5_MIGRATION_NAME &&
+      migration.sha256 === STUDY_GRADER_V5_MIGRATION_SHA256
+    ) {
+      verifyReviewedStudyGraderV5Statements(migration.statements);
+      continue;
+    }
     const expectedVersion = parseMigrationNumericPrefix(migration.name);
     let sawSetupVersion = false;
     for (const stmt of migration.statements) {
@@ -666,7 +745,10 @@ export async function validateAppendOnlyMigrationTransition(
   return {
     mode: "append_only",
     profileId: matchedProfile.id,
-    requiresPrivateDance: matchedProfile.privateDance,
+    requiresPrivateDance:
+      matchedProfile.privateDance === "inherited"
+        ? priorPrefix.some((m) => m.name === DANCE_PRIVATE_ENTRY.name)
+        : matchedProfile.privateDance,
     allowedAlteredTables: [...(matchedProfile.allowedAlteredTables ?? [])],
     priorCount: priorPrefix.length,
     successorCount: successorMigrations.length,

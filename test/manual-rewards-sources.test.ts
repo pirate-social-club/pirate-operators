@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { keccak256, type Hex } from "viem";
 import { hashJson } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { canonical, digest } from "../packages/protocol/index.ts";
+import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
+import { studyQualificationPolicy } from "../packages/records/study-qualification.ts";
+import {
+  STUDY_SCORING_POLICY_V5_HASH,
+  type StudyGraderActivation,
+} from "../packages/study/grader-revision.ts";
+import { studyQualificationPolicyV5 } from "../packages/study/qualification-v5.ts";
 import { RewardOffers } from "../packages/rewards/offers.ts";
 import type {
   QualificationEntry,
@@ -386,6 +395,244 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
       },
     });
     assert.deepEqual(rehearsal.resultSources, both.resultSources);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("Study is rewarded only under the scoring its policy names, and v5 only once it has begun", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const song = {
+      chainId: 6343n,
+      posts: `0x${"77".repeat(20)}`,
+      communityId: rewardHash(7),
+      postId: rewardHash(8),
+    };
+    const offer: RewardOfferInput = {
+      offerId: "offer_study_v5",
+      drawingId: "1",
+      songKey: songKeyOf({ ...song, chainId: 6343 } as never),
+      opensAt: 50000,
+      cutoffAt: 90000,
+      purchaseHash: rewardHash(1),
+      ticketIds: ["1"],
+    };
+    // Grader v5 begins at second 60, the start of the seventh ten seconds.
+    const begun: StudyGraderActivation = {
+      schema: "pirate.study-grader-activation/1",
+      revision: "script_aware_token_phonetic_v5",
+      epochStartS: 0,
+      periodSeconds: 10,
+      effectivePeriod: 6,
+      effectiveAtMs: 60000,
+    };
+    // Policies published to IPFS, by address, and which of them were read.
+    const published = new Map<string, Uint8Array<ArrayBuffer>>(),
+      read = new Set<string>();
+    const publish = async (policy: unknown) => {
+      const bytes = new TextEncoder().encode(canonical(policy)),
+        pin = await preparePin(bytes, "application/json");
+      published.set(`/ipfs/${pin.uri.slice("ipfs://".length)}`, bytes);
+      return digest(policy);
+    };
+    const rewarded = async (
+      studyPolicy: string,
+      scoringPolicy: string,
+      studyActivation?: StudyGraderActivation,
+      change: Record<string, unknown> = {},
+      evidence: Record<string, unknown> = {},
+      others: unknown[] = [],
+    ) => {
+      const source = { ...original, studyPolicy } as RewardResultSource,
+        resultSourceHash = hashJson(source);
+      const block = (n: bigint) => ({
+        number: n,
+        timestamp: n,
+        hash: rewardHash(Number(n)) as Hex,
+      });
+      const live = liveRewardSources({
+        db: f.db,
+        profile: { ...liveProfile, resultSourceHash },
+        sources: rewardResultSources(source, undefined),
+        config: {
+          communityId: song.communityId,
+          learningRecords: source.contract,
+        } as never,
+        reads: {
+          client: {
+            getBlock: async (q: { blockTag?: string; blockNumber?: bigint }) =>
+              block(q.blockTag === "safe" ? 100n : q.blockNumber!),
+          } as never,
+          profile: {} as never,
+          transport: async (request: Request) => {
+            const { pathname } = new URL(request.url),
+              bytes = published.get(pathname);
+            if (!bytes) return new Response(null, { status: 404 });
+            read.add(pathname);
+            return new Response(bytes);
+          },
+        },
+        ...(studyActivation ? { studyActivation } : {}),
+        readResults: (async () => [
+          {
+            verified: true,
+            commitment: rewardHash(301),
+            period: 7n,
+            problems: [],
+            assessment: {
+              activity: 2,
+              outcomes: [1, 2, 3, 4].map((sourceOrdinal) => ({
+                sourceOrdinal,
+                status: "correct",
+              })),
+            },
+            result: {
+              learner: `0x${"55".repeat(20)}`,
+              grader,
+              activity: 2,
+              status: 1,
+              startedAt: 61n,
+              completedAt: 75n,
+              song,
+              qualificationPolicy: studyPolicy,
+              scoringPolicy,
+              ...change,
+            },
+            ...evidence,
+          },
+          ...others,
+        ]) as never,
+      });
+      return (await live.qualifiers(offer)).map((entry) => entry.accountId);
+    };
+    const paid = ["learner_01"],
+      v4Policy = digest(studyQualificationPolicy([grader])),
+      v5Policy = digest(studyQualificationPolicyV5([grader])),
+      v4Scoring = STUDY_SCORING_POLICY_HASH,
+      v5Scoring = STUDY_SCORING_POLICY_V5_HASH;
+    // Each grader's own pair, v4 whether or not v5 has begun.
+    assert.deepEqual(await rewarded(v4Policy, v4Scoring), paid);
+    assert.deepEqual(await rewarded(v4Policy, v4Scoring, begun), paid);
+    assert.deepEqual(await rewarded(v5Policy, v5Scoring, begun), paid);
+    // Never one grader's scoring under the other's policy.
+    assert.deepEqual(await rewarded(v4Policy, v5Scoring, begun), []);
+    assert.deepEqual(await rewarded(v5Policy, v4Scoring, begun), []);
+    assert.equal(read.size, 0, "a policy for this grader alone is known");
+    // Nor when the policy names other graders too, whatever their order.
+    const second = `0x${"44".repeat(20)}`;
+    for (const graders of [
+      [grader, second],
+      [second, grader],
+    ]) {
+      const v4Pair = await publish(studyQualificationPolicy(graders)),
+        v5Pair = await publish(studyQualificationPolicyV5(graders));
+      assert.deepEqual(await rewarded(v4Pair, v4Scoring), paid);
+      assert.deepEqual(await rewarded(v4Pair, v4Scoring, begun), paid);
+      assert.deepEqual(await rewarded(v5Pair, v5Scoring, begun), paid);
+      assert.deepEqual(await rewarded(v4Pair, v5Scoring, begun), []);
+      assert.deepEqual(await rewarded(v5Pair, v4Scoring, begun), []);
+      assert.deepEqual(await rewarded(v5Pair, v5Scoring), []);
+      assert.deepEqual(
+        await rewarded(v5Pair, v5Scoring, begun, { startedAt: 59n }),
+        [],
+      );
+    }
+    assert.equal(read.size, 4);
+    // A policy that cannot be read, is not a known one, or does not name this
+    // grader stops the payout. It is never taken for v4.
+    for (const scoring of [v4Scoring, v5Scoring]) {
+      await assert.rejects(
+        rewarded(original.studyPolicy, scoring, begun),
+        /public_ipfs_unavailable/,
+      );
+      for (const policy of [
+        { ...studyQualificationPolicyV5([grader]), minCorrectNumerator: 1 },
+        { ...studyQualificationPolicy([grader]), scoringPolicy: v5Scoring },
+        studyQualificationPolicyV5([second]),
+        { graders: grader },
+        "not a policy",
+      ])
+        await assert.rejects(
+          rewarded(await publish(policy), scoring, begun),
+          /reward_study_policy_invalid/,
+          JSON.stringify(policy),
+        );
+    }
+    // V5 is prospective: announced, begun before the lesson, and in a period
+    // that is really when the lesson finished.
+    assert.deepEqual(await rewarded(v5Policy, v5Scoring), []);
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, {
+        ...begun,
+        effectivePeriod: 7,
+        effectiveAtMs: 70000,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, begun, { startedAt: 59n }),
+      [],
+    );
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, begun, {}, { period: 6n }),
+      [],
+    );
+    // While a policy cannot be read, only a lesson it could pay stops the
+    // payout. Any other leaves what was sung for this song to be paid.
+    const sung = {
+      verified: true,
+      commitment: rewardHash(302),
+      period: 7n,
+      problems: [],
+      assessment: {
+        activity: 1,
+        lines: [{ status: "assessed", scoreBps: 9000 }],
+      },
+      result: {
+        learner: `0x${"66".repeat(20)}`,
+        grader,
+        activity: 1,
+        status: 1,
+        completedAt: 75n,
+        song,
+        qualificationPolicy: original.karaokePolicy,
+        scoringPolicy: textKey("karaoke-scoring/5"),
+      },
+    };
+    const besideSung = (
+      change: Record<string, unknown>,
+      evidence: Record<string, unknown> = {},
+    ) =>
+      rewarded(original.studyPolicy, v4Scoring, begun, change, evidence, [
+        sung,
+      ]);
+    await assert.rejects(besideSung({}), /public_ipfs_unavailable/);
+    const lesson = (status: string) => ({
+      assessment: {
+        activity: 2,
+        outcomes: [1, 2, 3, 4].map((sourceOrdinal) => ({
+          sourceOrdinal,
+          status,
+        })),
+      },
+    });
+    for (const [name, change, evidence] of [
+      ["another song", { song: { ...song, postId: rewardHash(9) } }],
+      ["before the offer", { startedAt: 40n, completedAt: 49n }],
+      ["after the offer", { completedAt: 90n }],
+      ["another grader", { grader: second }],
+      ["another policy", { qualificationPolicy: rewardHash(10) }],
+      ["unfinished", { status: 2 }],
+      ["failed", {}, lesson("incorrect")],
+      ["unverified", {}, { verified: false }],
+      ["unread", {}, { assessment: undefined }],
+    ] as [string, Record<string, unknown>, Record<string, unknown>?][])
+      assert.deepEqual(
+        await besideSung(change, evidence),
+        ["learner_02"],
+        name,
+      );
   } finally {
     await f.dispose();
   }

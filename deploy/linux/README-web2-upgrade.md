@@ -1,6 +1,6 @@
 # Linux Web2 State-Preserving Upgrade and Restore Runbook
 
-This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema upgrades and bounded reviewed schema upgrades (`0022_dance_private_practice.sql`, `0023_dance_private_verdict_release.sql`, and `0024_reward_claim_expiry.sql`, where `0024` adds `reward_offers.settled_at` and stamps existing settled rows with the migration grace timestamp).
+This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema upgrades and bounded reviewed schema upgrades (`0022_dance_private_practice.sql`, `0023_dance_private_verdict_release.sql`, `0024_reward_claim_expiry.sql`, and `0028_study_grader_v5.sql`, where `0024` adds `reward_offers.settled_at` and stamps existing settled rows with the migration grace timestamp, and `0028` rebuilds `study_attempts` with every saved attempt so that it also accepts Study grader v5).
 
 ## Operator Boot Selector and Phone Configuration
 

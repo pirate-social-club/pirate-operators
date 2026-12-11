@@ -43,11 +43,11 @@ export interface PublicReadPorts {
     >;
   };
 }
-export async function publicSongs(
+/** Brings the saved index of published posts up to the confirmed chain. */
+export async function syncPublicSongs(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
 ) {
   const history = [
     ...(ports.configurationHistory
@@ -86,13 +86,22 @@ export async function publicSongs(
     ports.transport,
   );
   insist(scan.caughtUp, "public_index_catching_up", 503);
+  return { history, head: scan.head };
+}
+export async function publicSongs(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+  postId?: string,
+) {
+  const { history, head } = await syncPublicSongs(db, config, ports);
   const records = await indexedPublicPosts(
     db,
     ports.client,
     ports.profile,
     history,
     config,
-    scan.head,
+    head,
     postId,
   );
   const visible:typeof records=[];

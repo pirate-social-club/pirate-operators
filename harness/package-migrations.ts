@@ -9,6 +9,9 @@ export const COMMUNITY_MEDIA_MIGRATION = "0015_community_media.sql";
 export const LIVE_SWARM_PUBLICATION_MIGRATION = "0025_live_swarm_publication.sql";
 export const LIVE_BROADCAST_ADMISSION_MIGRATION = "0026_live_broadcast_admission.sql";
 export const LIVE_INGEST_IDENTITY_MIGRATION = "0027_live_ingest_identity.sql";
+/** Widens the saved Study grader CHECK. Every Web2 release carries it, because a
+ * Web2 lesson starts under grader v5 unless the host chose otherwise. */
+export const STUDY_GRADER_V5_MIGRATION = "0028_study_grader_v5.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
@@ -40,6 +43,8 @@ export function communityMigrations(
     privateDance?: boolean;
     /** Live broadcast admission and service-side Swarm publication state; only live profiles need it. */
     liveSwarm?: boolean;
+    /** Study attempts graded by v5; Web2 releases select it. */
+    studyGraderV5?: boolean;
   },
 ) {
   insist(
@@ -96,6 +101,7 @@ export function communityMigrations(
     .filter((p) => p !== LIVE_SWARM_PUBLICATION_MIGRATION || selected.liveSwarm)
     .filter((p) => p !== LIVE_BROADCAST_ADMISSION_MIGRATION || selected.liveSwarm)
     .filter((p) => p !== LIVE_INGEST_IDENTITY_MIGRATION || selected.liveSwarm)
+    .filter((p) => p !== STUDY_GRADER_V5_MIGRATION || selected.studyGraderV5)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(
       (p) => p !== PUBLICATION_CONSENT_MIGRATION || selected.publicationConsent,

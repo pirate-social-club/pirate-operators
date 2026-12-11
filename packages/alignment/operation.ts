@@ -83,6 +83,11 @@ export interface AlignmentPorts {
   ): Promise<unknown>;
   interpret(receipt: ProviderResponse): Record<string, unknown>;
 }
+/** Thrown by a send that knows the provider aligned nothing, because the request
+ * never reached it or it refused the work. The one call is still unspent, so
+ * the operation goes back to planned. Anything less certain stays uncertain. */
+export class AlignmentUnspent extends Error {}
+
 async function load(db: D1Database, id: string) {
   const row = await db
     .prepare("SELECT * FROM song_alignments WHERE operation_id=?")
@@ -177,10 +182,14 @@ export async function alignmentOperation(
             503,
           );
         });
-      } catch {
+      } catch (error) {
         await db
           .prepare(
-            `UPDATE song_alignments SET state='uncertain'
+            error instanceof AlignmentUnspent
+              ? `UPDATE song_alignments SET state='planned',execution_token=NULL
+          WHERE operation_id=? AND execution_token=? AND state IN ('running','uncertain')
+          AND response_json IS NULL`
+              : `UPDATE song_alignments SET state='uncertain'
           WHERE operation_id=? AND execution_token=? AND state='running'`,
           )
           .bind(id, execution)

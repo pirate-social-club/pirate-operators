@@ -159,6 +159,87 @@ test(
 );
 
 test(
+  "private Study grades new lessons with v5 unless the host scheduled it, and keeps what a lesson began with",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19978);
+    try {
+      const auth = await f.login();
+      /** The grader of a new lesson, its offer, and its first saved attempt. */
+      const begin = async () => {
+        const { lesson } = await f.start(auth);
+        const opened = await json<{ attempt: StudyAttempt }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            { presentationNumber: 1, takeNumber: 1 },
+            auth,
+          ),
+        );
+        const bound = f.store.get<{ offer: { graderRevision: string } }>(
+          "studyV5PrivateBinding:" + lesson.lessonId,
+        );
+        const saved = await f.db
+          .prepare("SELECT policy FROM study_attempts WHERE attempt_id=?")
+          .bind(opened.attempt.attemptId)
+          .first<string>("policy");
+        return {
+          lesson,
+          opened,
+          graders: new Set([
+            (await f.lessonRow(lesson.lessonId)).state.graderRevision,
+            bound!.offer.graderRevision,
+            saved,
+          ]),
+        };
+      };
+      const schedule = (effectivePeriod: number) => {
+        const epochStartS = 1793552400;
+        f.env.STUDY_GRADER_ACTIVATION = JSON.stringify({
+          schema: "pirate.study-grader-activation/1",
+          revision: "script_aware_token_phonetic_v5",
+          epochStartS,
+          periodSeconds: 86400,
+          effectivePeriod,
+          effectiveAtMs: (epochStartS + effectivePeriod * 86400) * 1000,
+        });
+      };
+      const only = (revision: string) => new Set([revision]);
+
+      const first = await begin();
+      assert.deepEqual(first.graders, only("script_aware_token_phonetic_v5"));
+
+      // A change the host put off has not happened yet, and one whose time
+      // has come has.
+      const today = Math.floor((f.clock() / 1000 - 1793552400) / 86400);
+      schedule(Math.max(0, today) + 30);
+      const scheduled = await begin();
+      assert.deepEqual(
+        scheduled.graders,
+        only("script_aware_token_phonetic_v4"),
+      );
+      f.env.STUDY_GRADER_ACTIVATION = undefined;
+
+      // The v4 lesson is finished as v4: its attempt is graded, not refused.
+      f.heard(scheduled.opened.attempt.line.text);
+      const graded = await json<StudyLessonSubmission>(
+        await f.call(
+          `${path(scheduled.lesson.lessonId)}/attempts/${scheduled.opened.attempt.attemptId}/audio`,
+          recording(auth),
+        ),
+      );
+      assert.equal(graded.attempt.state, "assessed");
+      assert.equal(graded.attempt.policy, "script_aware_token_phonetic_v4");
+      assert.equal(
+        (await f.lessonRow(scheduled.lesson.lessonId)).state.graderRevision,
+        "script_aware_token_phonetic_v4",
+      );
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
   "fresh private V5 refuses public choice, absent/zero/changed admission and unsigned operator calls before dispatch",
   { timeout: 60000 },
   async () => {

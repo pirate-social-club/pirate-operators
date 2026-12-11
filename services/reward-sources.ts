@@ -16,9 +16,14 @@ import {
   studySourceAuthenticator,
 } from "../packages/records/study-source-authentication.ts";
 import { studyFirstPassScore } from "../packages/protocol/learning-results-v3.ts";
+import { qualifiesStudyResult } from "../packages/records/study-qualification.ts";
 import { rewardScore } from "../packages/protocol/payments.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
-import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
+import type { StudyGraderActivation } from "../packages/study/grader-revision.ts";
+import {
+  rewardStudyPolicy,
+  type RewardStudyPolicy,
+} from "./reward-study-policy.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import {
   megapotPurchase,
@@ -221,30 +226,58 @@ export function rewardResultSources(
   );
   return new Map(all.map((s) => [hashJson(s), s]));
 }
-/** Uses the latest reconstructed revision; an earlier favorable result cannot be revived. */
-export function qualifiesRewardResult(
+/** What any result needs, whatever its policy says: verified, and for this
+ * offer's song and window from the source's grader. */
+function inRewardOffer(
   e: PublicResultV3,
   offer: RewardOfferInput,
   source: AnyRewardResultSource,
 ): boolean {
   const r = e.result,
     completed = Number(r.completedAt) * 1000;
-  if (
-    !e.verified ||
-    !e.assessment ||
-    r.grader.toLowerCase() !== source.grader ||
-    completed < offer.opensAt ||
-    completed >= offer.cutoffAt ||
-    songKeyOf({ ...r.song, chainId: Number(r.song.chainId) }) !== offer.songKey
-  )
-    return false;
+  return (
+    e.verified &&
+    r.grader.toLowerCase() === source.grader &&
+    completed >= offer.opensAt &&
+    completed < offer.cutoffAt &&
+    songKeyOf({ ...r.song, chainId: Number(r.song.chainId) }) === offer.songKey
+  );
+}
+/** Whether only the source's Study policy is left to decide a result. No known
+ * policy pays an unfinished or failed lesson, so those need no policy read. */
+function needsStudyPolicy(
+  e: PublicResultV3,
+  offer: RewardOfferInput,
+  source: AnyRewardResultSource,
+): boolean {
+  return (
+    inRewardOffer(e, offer, source) &&
+    e.assessment?.activity === 2 &&
+    e.result.activity === 2 &&
+    e.result.status === 1 &&
+    e.result.qualificationPolicy === source.studyPolicy &&
+    studyFirstPassScore(e.assessment.outcomes).qualifies
+  );
+}
+/** Uses the latest reconstructed revision; an earlier favorable result cannot be revived.
+ * A Study result needs the source's own policy, and meets it as any record must. */
+export function qualifiesRewardResult(
+  e: PublicResultV3,
+  offer: RewardOfferInput,
+  source: AnyRewardResultSource,
+  study?: { policy: RewardStudyPolicy; v5Activation?: StudyGraderActivation },
+): boolean {
+  const r = e.result;
+  if (!e.assessment || !inRewardOffer(e, offer, source)) return false;
   if (e.assessment.activity === 2)
     return (
-      r.activity === 2 &&
-      r.status === 1 &&
-      r.qualificationPolicy === source.studyPolicy &&
-      r.scoringPolicy === STUDY_SCORING_POLICY_HASH &&
-      studyFirstPassScore(e.assessment.outcomes).qualifies
+      study !== undefined &&
+      qualifiesStudyResult(
+        e,
+        new Map([[source.studyPolicy as Hex, study.policy]]),
+        e.period,
+        study.v5Activation,
+      )
     );
   if (
     r.activity !== 1 ||
@@ -370,6 +403,8 @@ export interface LiveRewardSourcesInput {
   categorical?: ReadonlyMap<string, CategoricalRewardReader>;
   config: CommunityConfig;
   reads: PublicReadPorts;
+  /** When Study grader v5 began here. Without it no v5 result is rewarded. */
+  studyActivation?: StudyGraderActivation;
   /** The verified public results reader; replaced only in tests. */
   readResults?: typeof readPublicResults;
   /**
@@ -603,8 +638,14 @@ function composeRewardSources(
           }),
         },
       );
+      const study = results.some((e) => needsStudyPolicy(e, offer, scored))
+        ? {
+            policy: await rewardStudyPolicy(scored, scoredInput.reads),
+            v5Activation: scoredInput.studyActivation,
+          }
+        : undefined;
       for (const result of results)
-        if (qualifiesRewardResult(result, offer, scored))
+        if (qualifiesRewardResult(result, offer, scored, study))
           scoredEntries.push({
             wallet: result.result.learner.toLowerCase(),
             evidenceHash: result.commitment,
