@@ -28,6 +28,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "./owner-policy.ts";
 import { catalogObligationStatement, intentFromSealed } from "./catalog-outbox.ts";
+import { fixArtwork } from "./song-artwork-version.ts";
 import { recognitionProfile, type RecognitionProfile } from "../recognition/intent.ts";
 import type { OwnerAuthorization } from "./owner-authorization.ts";
 
@@ -352,6 +353,9 @@ export async function sealSubmission(
   const catalog = metadata.acceptedPolicy === CATALOG_OWNER_POLICY_VERSION;
   const owner = catalog || metadata.acceptedPolicy === UNREGISTERED_OWNER_POLICY_VERSION;
   insist(owner === !!ownerAuthorization, "submission_policy_mismatch", 409);
+  const artworkSha256 = owner
+    ? await fixArtwork(db, media, profile.communityId, row)
+    : undefined;
   const authority = owner
     ? {
         ...profile,
@@ -364,6 +368,7 @@ export async function sealSubmission(
           sha256: catalog ? CATALOG_OWNER_POLICY_HASH : UNREGISTERED_OWNER_POLICY_HASH,
         },
         ownerAuthorizationSha256: hashJson(ownerAuthorization),
+        ...(artworkSha256 ? { artworkSha256 } : {}),
       }
     : {
         ...profile,

@@ -230,6 +230,73 @@ test("explicit token HTTP429 releases capacity with structured durable evidence 
   }
 });
 
+test("a refusal tells the operator why and the singer nothing", async (t) => {
+  const f = speechRepairFixture();
+  const said = t.mock.method(console, "error", () => {});
+  const connect = makeElevenLabsKaraokeSocketConnect(async () =>
+    Response.json(
+      {
+        detail: {
+          status: "quota_exceeded",
+          message: "Key sk_fixture of owner@example.test has no credits left.",
+        },
+      },
+      { status: 402 },
+    ),
+  );
+  let saved: KaraokeRelaySnapshot | undefined;
+  const relay = new KaraokeAudioRelay({
+    sessionId: "ticket-repair1",
+    attemptId: "attempt-repair1",
+    lines: [],
+    createAdapter: () =>
+      admittedKaraokeAdapter({
+        env: f.env,
+        store: f.store,
+        ticketId: "unfunded",
+        learnerGeneration: 1,
+        apiKey: "fixture-key",
+        admissionRequired: true,
+        connect,
+      }),
+    persist: (snapshot) => {
+      saved = structuredClone(snapshot);
+    },
+    delay: async () => {},
+  });
+  try {
+    await relay.audio(audio(1));
+    const id = "karaoke:unfunded:stream:1";
+    const record = f.store.get<KaraokeSpeechDispatch>(
+      `karaokeSpeechDispatch:${id}`,
+    )!;
+    assert.equal(record.outcome, "refused");
+    assert.deepEqual(record.evidence, {
+      schema: "pirate.karaoke-token-refusal/1",
+      phase: "token-mint",
+      httpStatus: 402,
+      code: "quota_exceeded",
+      providerStreamOpened: false,
+      requestId: id,
+    });
+    // Refused before any singing was sent, so nothing is charged for it.
+    assert.equal(f.admission.get(id)?.state, "refused");
+    assert.deepEqual(JSON.parse(said.mock.calls[0]!.arguments[0]), {
+      event: "karaoke_speech_refused",
+      httpStatus: 402,
+      code: "quota_exceeded",
+    });
+    const operator = JSON.stringify([record, said.mock.calls]);
+    for (const secret of ["sk_fixture", "owner@example.test", "credits left"])
+      assert.equal(operator.includes(secret), false, secret);
+    const singer = JSON.stringify([relay.terminal, saved, relay.drain()]);
+    assert.doesNotMatch(singer, /402|quota|token|credits|elevenlabs/i);
+  } finally {
+    await relay.close();
+    f.close();
+  }
+});
+
 test("upgrade uncertainty and post-stream provider loss remain charged", async () => {
   for (const opened of [false, true]) {
     const f = speechRepairFixture({

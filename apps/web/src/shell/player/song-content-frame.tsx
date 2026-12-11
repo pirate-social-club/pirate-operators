@@ -31,6 +31,7 @@ export function SongContentFrame(props: {
                   alt=""
                   aria-hidden="true"
                   class="size-full object-cover"
+                  loading="lazy"
                   src={source()}
                   onError={() => setFailedArtworkSrc(source())}
                 />

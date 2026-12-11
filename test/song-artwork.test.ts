@@ -2,13 +2,15 @@
 // owner publication. Ways a cover can go wrong for someone:
 // 1. The owner adds one and listeners never see it, or see another picture.
 // 2. It is visible before its song is published.
-// 3. Someone else changes it, or it changes after the song is published.
+// 3. Someone else changes it, or it changes once its song has been sent.
 // 4. A file that is not a picture is served from the community's address.
 // 5. Songs without one stop working.
+// 6. It stays up after its song is taken down.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MAX_ARTWORK_BYTES } from "../packages/community/artwork-image.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 
 const picture = (signature: number[], size = 4096) => {
   const bytes = new Uint8Array(size).fill(7);
@@ -19,7 +21,7 @@ const jpeg = picture([0xff, 0xd8, 0xff, 0xe0]);
 const png = picture([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const webp = picture([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
 
-test("an owner's cover is published with its song and only its song", { timeout: 180_000 }, async (t) => {
+test("an owner's cover is published with its song and only its song", { timeout: 300_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true });
   t.after(f.close);
   const owner = await f.login();
@@ -58,7 +60,7 @@ test("an owner's cover is published with its song and only its song", { timeout:
       // Nobody else sees it yet.
       const early = await fetch(artworkPath);
       assert.equal(early.status, 404);
-      assert.equal(((await early.json()) as { error: string }).error, "artwork_not_found");
+      assert.equal(((await early.json()) as { error: string }).error, "public_song_not_found");
     },
   });
   assert.equal(song.job.phase, "published");
@@ -69,6 +71,8 @@ test("an owner's cover is published with its song and only its song", { timeout:
   assert.equal(shown.status, 200);
   assert.equal(shown.headers.get("content-type"), "image/webp");
   assert.equal(shown.headers.get("x-content-type-options"), "nosniff");
+  // Nothing may keep showing it after the community stops.
+  assert.equal(shown.headers.get("cache-control"), "no-store");
   assert.deepEqual(new Uint8Array(await shown.arrayBuffer()), webp);
   const head = await fetch(artworkPath, { method: "HEAD" });
   assert.equal(head.headers.get("content-length"), String(webp.length));
@@ -82,26 +86,125 @@ test("an owner's cover is published with its song and only its song", { timeout:
   assert.deepEqual(new Uint8Array(await (await fetch(artworkPath)).arrayBuffer()), webp);
 
   // Losing the picture costs the picture, not the song.
-  await f.application.env.MEDIA.delete(
-    `song-artwork/${f.application.configuration().communityId}/${post.manifest.postId}`,
-  );
+  const { env, db } = f.application;
+  for (const { key } of (await env.MEDIA.list({ prefix: "song-artwork/" })).objects)
+    await env.MEDIA.delete(key);
   assert.equal(await status(fetch(artworkPath)), 404);
-  assert.equal((await f.assertPublicSong(song)).post.artworkUrl, undefined);
-  const media = f.application.env.MEDIA;
-  f.application.env.MEDIA = new Proxy(media, {
+  await f.assertPublicSong(song);
+  env.DB = new Proxy(db, {
     get: (target, name) => {
       const value = Reflect.get(target, name);
-      if (name !== "list") return value.bind?.(target) ?? value;
-      return async (options: R2ListOptions) => {
-        if (options.prefix?.startsWith("song-artwork/")) throw new Error("fixture outage");
-        return target.list(options);
+      if (name !== "prepare") return value.bind?.(target) ?? value;
+      return (sql: string) => {
+        if (sql.includes("artworkSha256")) throw new Error("fixture outage");
+        return target.prepare(sql);
       };
     },
   });
   assert.equal((await f.assertPublicSong(song)).post.artworkUrl, undefined);
 });
 
-test("a song without a cover is published as before", { timeout: 180_000 }, async (t) => {
+test("a song keeps the cover it was sent with, for as long as the song is up", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true });
+  t.after(f.close);
+  const owner = await f.login();
+  const { env, fetch } = f.application;
+  const media = env.MEDIA;
+
+  // Storage that can hold a cover's own write back, as a slow network would.
+  const held: Array<{ release: () => void; gate: Promise<void> }> = [];
+  let holding = false, whileSealing: (() => Promise<void>) | undefined;
+  const reach = async (key: string) => {
+    if (key.startsWith("song-artwork/")) return whileSealing?.();
+    if (!holding) return;
+    const gate = Promise.withResolvers<void>();
+    held.push({ release: gate.resolve, gate: gate.promise });
+    await gate.promise;
+  };
+  env.MEDIA = new Proxy(media, {
+    get: (target, name) => {
+      const value = Reflect.get(target, name);
+      if (name !== "put" && name !== "delete") return value.bind?.(target) ?? value;
+      return async (key: string, ...rest: unknown[]) => {
+        if (key.startsWith("song-artwork")) await reach(key);
+        return value.call(target, key, ...rest);
+      };
+    },
+  });
+
+  let artworkPath = "", sealPath = "";
+  const late: Array<Promise<Response>> = [];
+  const song = await f.publish(owner, {
+    beforeSeal: async (submissionId, postId) => {
+      const path = `/api/uploads/${submissionId}/artwork`;
+      artworkPath = `/api/public/posts/${postId}/artwork`;
+      sealPath = `/api/uploads/${submissionId}/seal`;
+      assert.equal((await owner.write(path, "PUT", webp)).status, 200);
+      // These are let in before the song is sealed and reach storage after.
+      holding = true;
+      for (const [method, body] of [["PUT", jpeg], ["DELETE", ""]] as const) {
+        late.push(owner.write(path, method, body));
+        while (held.length < late.length) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      holding = false;
+      // And this one lands while the song is being sealed.
+      whileSealing = async () => {
+        whileSealing = undefined;
+        assert.equal((await owner.write(path, "PUT", png)).status, 200);
+      };
+    },
+  });
+  assert.equal(whileSealing, undefined);
+  const shown = async () => {
+    const response = await fetch(artworkPath);
+    return response.status === 200 ? new Uint8Array(await response.arrayBuffer()) : response.status;
+  };
+  assert.deepEqual(await shown(), webp);
+  for (const [index, request] of late.entries()) {
+    held[index]!.release();
+    const refused = await request;
+    assert.equal(refused.status, 409);
+    assert.equal(((await refused.json()) as { error: string }).error, "artwork_already_final");
+    assert.deepEqual(await shown(), webp);
+  }
+  // The same song sent again is still the same song.
+  const again = await owner.write(sealPath, "POST", "{}", { "content-type": "application/json" });
+  assert.equal(again.status, 202, await again.clone().text());
+  assert.equal(((await again.json()) as { jobId: string }).jobId, song.jobId);
+  assert.deepEqual(await shown(), webp);
+
+  // Its publisher's songs are withdrawn: the cover goes with the song.
+  const { post, receipt } = await f.assertPublicSong(song);
+  await f.chain.publishRevision((c) => ({
+    ...c,
+    configurationRevision: c.configurationRevision + 1,
+    publisher: web2Other.address.toLowerCase() as typeof c.publisher,
+    publisherRevocations: [
+      { postsContract: c.postsContract, publisher: c.publisher, fromBlock: String(receipt.blockNumber) },
+    ],
+  }));
+  assert.equal((await fetch(post.audioUrl)).status, 404);
+  assert.equal(await shown(), 404);
+});
+
+test("a song that is no longer public has no public cover", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true });
+  t.after(f.close);
+  const owner = await f.login();
+  let artworkPath = "";
+  await f.publish(owner, {
+    beforeSeal: async (submissionId, postId) => {
+      artworkPath = `/api/public/posts/${postId}/artwork`;
+      assert.equal((await owner.write(`/api/uploads/${submissionId}/artwork`, "PUT", jpeg)).status, 200);
+    },
+  });
+  assert.equal((await f.application.fetch(artworkPath)).status, 200);
+  // The community's own job still says published.
+  await f.application.db.prepare("DELETE FROM public_post_revisions").run();
+  assert.equal((await f.application.fetch(artworkPath)).status, 404);
+});
+
+test("a song without a cover is published as before", { timeout: 300_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true });
   t.after(f.close);
   const owner = await f.login();

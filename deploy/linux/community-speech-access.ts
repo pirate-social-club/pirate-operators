@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   elevenLabsKeyProblem,
+  elevenLabsRecordingRefused,
   readElevenLabsRefusal,
   type ElevenLabsKeyRefusal,
   type ElevenLabsPermission,
@@ -48,16 +49,24 @@ function recordingForm(fields: Record<string, string>): FormData {
 }
 
 /** What Study and Karaoke ask ElevenLabs for, at its smallest. The unused
- * Karaoke token goes first because it costs nothing. */
+ * Karaoke token goes first because it costs nothing. `granted` is what only a
+ * permitted key gets back. A probe with a `body` sends the silent recording,
+ * so it alone may be refused for what that recording holds. */
 const PROBES: ReadonlyArray<{
   path: string;
   permission: ElevenLabsPermission;
+  granted: (answer: Record<string, unknown>) => boolean;
   body?: () => FormData;
 }> = [
-  { path: "/v1/single-use-token/realtime_scribe", permission: "speech_to_text" },
+  {
+    path: "/v1/single-use-token/realtime_scribe",
+    permission: "speech_to_text",
+    granted: ({ token }) => typeof token === "string" && token.trim() !== "",
+  },
   {
     path: "/v1/speech-to-text?enable_logging=true",
     permission: "speech_to_text",
+    granted: () => true,
     body: () =>
       recordingForm({
         model_id: "scribe_v2",
@@ -69,34 +78,44 @@ const PROBES: ReadonlyArray<{
   {
     path: "/v1/forced-alignment",
     permission: "forced_alignment",
+    granted: () => true,
     body: () => recordingForm({ text: "hello" }),
   },
 ];
-
-/** Refusals of the silent recording itself, which prove the key was let in. */
-const CONTENT_REFUSALS = new Set([400, 413, 415, 422]);
 
 type ProbeOutcome =
   | { state: "permitted" }
   | ({ state: "declined" } & ElevenLabsKeyRefusal)
   | { state: "unavailable" };
 
+const MAX_ANSWER_BYTES = 256 * 1024;
+
+/** An answer ElevenLabs really gave. Anything else throws. */
+async function answer(response: Response) {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.byteLength > MAX_ANSWER_BYTES) throw new Error("unavailable");
+  const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("unavailable");
+  return { bytes, value: value as Record<string, unknown> };
+}
+
 async function refusalOutcome(
   response: Response,
   permission: ElevenLabsPermission,
-  keyKnown: boolean,
+  probe: { keyKnown: boolean; recording: boolean },
   signal: AbortSignal,
 ): Promise<ProbeOutcome> {
   const refusal = await readElevenLabsRefusal(response, signal);
   let reason = elevenLabsKeyProblem(refusal);
   // Once ElevenLabs has accepted the key, an unexplained 401 is about the
   // request the key made, not about the key.
-  if (reason === "invalid_key" && keyKnown && !refusal.code)
+  if (reason === "invalid_key" && probe.keyKnown && !refusal.code)
     reason = "missing_permission";
   if (reason === "missing_permission")
     return { state: "declined", reason, missing: refusal.missing ?? [permission] };
   if (reason) return { state: "declined", reason };
-  return CONTENT_REFUSALS.has(refusal.httpStatus)
+  return probe.recording && elevenLabsRecordingRefused(refusal)
     ? { state: "permitted" }
     : { state: "unavailable" };
 }
@@ -125,16 +144,16 @@ export async function checkElevenLabsAccess(
   try {
     const user = await request(verifyUrl, { method: "GET" });
     if (user.status === 200) {
-      const bytes = new Uint8Array(await user.arrayBuffer());
-      if (bytes.byteLength === 0 || bytes.byteLength > 256 * 1024)
-        return { state: "unavailable" };
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-        return { state: "unavailable" };
+      const { bytes } = await answer(user);
       responseSha256 = "0x" + createHash("sha256").update(bytes).digest("hex");
       keyKnown = true;
     } else {
-      const outcome = await refusalOutcome(user, "user_read", false, signal);
+      const outcome = await refusalOutcome(
+        user,
+        "user_read",
+        { keyKnown, recording: false },
+        signal,
+      );
       if (outcome.state !== "declined") return { state: "unavailable" };
       if (outcome.reason !== "missing_permission") return outcome;
       outcome.missing?.forEach((name) => missing.add(name));
@@ -147,10 +166,15 @@ export async function checkElevenLabsAccess(
         ...(probe.body ? { body: probe.body() } : {}),
       });
       if (response.ok) {
-        await response.body?.cancel().catch(() => {});
-        continue;
+        if (probe.granted((await answer(response)).value)) continue;
+        throw new Error("unavailable");
       }
-      const outcome = await refusalOutcome(response, probe.permission, keyKnown, signal);
+      const outcome = await refusalOutcome(
+        response,
+        probe.permission,
+        { keyKnown, recording: !!probe.body },
+        signal,
+      );
       if (outcome.state === "permitted") continue;
       if (outcome.state === "unavailable") throw new Error("unavailable");
       if (outcome.reason !== "missing_permission") return outcome;

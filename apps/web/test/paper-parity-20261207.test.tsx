@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createSignal, flush } from "solid-js";
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { KaraokePracticeSurface } from "../src/karaoke/practice-surface.tsx";
@@ -183,6 +184,17 @@ describe("Paper parity 2026-12-07: Karaoke Ready (223-0)", () => {
     expect(has(mount(() => surface({ singingStatus: "idle" })))).toEqual([1, 0]);
     expect(has(mount(() => surface({ singingStatus: "idle", artworkSrc: cover })))).toEqual([0, 1]);
     expect(has(mount(() => surface({ singingStatus: "ended", artworkSrc: cover })))).toEqual([0, 0]);
+
+    // A cover that does not load is a song without one, until there is another.
+    const [src, setSrc] = createSignal(cover);
+    const stage = mount(() => surface({ singingStatus: "idle", get artworkSrc() { return src(); } }));
+    stage.querySelector("img")!.dispatchEvent(new Event("error"));
+    flush();
+    expect(has(stage)).toEqual([1, 0]);
+    expect(stage.querySelector("img")).toBeNull();
+    setSrc("/api/public/posts/0x2/artwork");
+    flush();
+    expect(stage.querySelector("img")?.getAttribute("src")).toBe("/api/public/posts/0x2/artwork");
   });
 });
 

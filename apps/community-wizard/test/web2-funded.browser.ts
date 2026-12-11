@@ -173,9 +173,13 @@ test("funded enrollment observes registration and top-up to completion without a
     await page.reload();
     await expect(heading("Registering your community")).toBeVisible();
     const topupReplies: string[] = [];
-    page.on("response", async (r) => {
-      if (r.url().endsWith("/api/web2/topup"))
-        topupReplies.push(`${r.status()} ${(await r.json().catch(() => ({})))?.view?.phase}`);
+    // Read on its way to the page: the browser may already have let go of a
+    // body it delivered.
+    await page.route("**/api/web2/topup", async (route) => {
+      const response = await route.fetch();
+      const { view } = (await response.json()) as { view?: { phase?: string } };
+      topupReplies.push(`${response.status()} ${view?.phase}`);
+      await route.fulfill({ response });
     });
     f.dropTopupReply();
     await f.mine();
@@ -184,6 +188,7 @@ test("funded enrollment observes registration and top-up to completion without a
     expect(recipients).toBeGreaterThan(0);
     await expect.poll(() => posts("topup"), { timeout: 15000 }).toBe(1);
     await expect.poll(() => topupReplies).toEqual(["200 unknown"]);
+    await page.unroute("**/api/web2/topup");
     // A refused top-up stops setup; report the server's reason if so.
     await expect
       .poll(async () => {

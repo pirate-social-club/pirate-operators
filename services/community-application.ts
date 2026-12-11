@@ -241,9 +241,9 @@ import { requireAuthorizedOwner } from "../packages/community/owner-authorizatio
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import {
+  postArtwork,
   postsWithArtwork,
-  publicSongArtwork,
-} from "../packages/community/song-artwork.ts";
+} from "../packages/community/song-artwork-version.ts";
 import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from "./dance-production-defaults.ts";
 
 export interface DancePrivatePracticeRuntimeInputs {
@@ -663,15 +663,18 @@ function dependencies(
       };
       return authenticatedRegistrationBlock({ client, profile: directory });
     }));
-  const ordinaryPublicReads = {
+  const ordinaryPublicReads: PublicReadPorts = {
       client,
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
-      artwork: (communityId: string) =>
-        postsWithArtwork(env.MEDIA, communityId),
+      artwork: {
+        posts: () => postsWithArtwork(env.DB),
+        read: (communityId, postId) =>
+          postArtwork(env.DB, env.MEDIA, communityId, postId),
+      },
       ...(!isWeb2Deployment(deployment)
         ? {
             manifestAvailable: async (hash: import("viem").Hex) =>
@@ -2117,13 +2120,6 @@ async function communityFetchBusiness(
         request,
       );
     }
-    const artwork = await publicSongArtwork(
-      request,
-      env.DB,
-      env.MEDIA,
-      context.communityId,
-    );
-    if (artwork) return artwork;
     const referenceAudio = await publicReferenceAudioResource(
       request,
       env.MEDIA,

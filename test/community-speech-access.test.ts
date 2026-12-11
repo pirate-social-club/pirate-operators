@@ -20,7 +20,7 @@ import {
 
 // Ways checking the community's ElevenLabs key can fail the operator:
 // 1. A key that cannot transcribe or align is accepted, and Study or Karaoke
-//    then fails for members.
+//    then fails for members: also when ElevenLabs only failed to say no.
 // 2. The silent recording is refused for its content, and a good key is
 //    declined for it.
 // 3. A restricted or unfunded key reads as a wrong key, so the operator copies
@@ -72,7 +72,7 @@ test("the real requests carry the key and a recording ElevenLabs can read", asyn
       form: type ? await new Response(body, { headers: { "content-type": type } }).formData() : null,
     });
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ subscription: { tier: "starter" } }));
+    res.end(JSON.stringify({ subscription: { tier: "starter" }, token: "single-use-fixture" }));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -99,17 +99,58 @@ test("the real requests carry the key and a recording ElevenLabs can read", asyn
 });
 
 test("a silent recording refused for its content does not decline the key", async () => {
-  const refusals: Replies = {
-    [TRANSCRIBE]: () => elevenLabsRefusal(400, "audio_too_short"),
-    [ALIGN]: () => Response.json({ detail: [{ loc: ["body", "file"], msg: "no speech" }] }, { status: 422 }),
-  };
-  assert.equal((await check(refusals)).state, "ok");
+  assert.equal(
+    (await check({
+      [TRANSCRIBE]: () => elevenLabsRefusal(400, "audio_too_short"),
+      [ALIGN]: () => elevenLabsRefusal(422, "invalid_audio"),
+    })).state,
+    "ok",
+  );
   assert.equal((await check({ [ALIGN]: () => elevenLabsRefusal(400, "invalid_content") })).state, "ok");
   // Unless what it refuses is the key.
   assert.deepEqual(await check({ [TRANSCRIBE]: () => elevenLabsRefusal(400, "quota_exceeded") }), {
     state: "declined",
     reason: "no_credits",
   });
+});
+
+const unexplained = [
+  () => new Response(null),
+  () => Response.json({ detail: "Bad request" }),
+  () => Response.json({ detail: [{ loc: ["body", "file"], msg: "field required" }] }),
+  () => elevenLabsRefusal(200, "invalid_parameters"),
+  () => elevenLabsRefusal(200, "file_too_large"),
+];
+const refuses = (status: number, reply: () => Response) => () => new Response(reply().body, { status });
+
+test("an unexplained refusal of the recording proves nothing about the key", async () => {
+  for (const path of [TRANSCRIBE, ALIGN])
+    for (const status of [400, 413, 415, 422])
+      for (const [index, reply] of unexplained.entries())
+        assert.deepEqual(
+          await check({ [path]: refuses(status, reply) }),
+          { state: "unavailable" },
+          `${path} ${status} ${index}`,
+        );
+});
+
+test("the realtime token, which takes no recording, is never excused by one", async () => {
+  for (const status of [400, 413, 415, 422])
+    for (const reply of [
+      ...unexplained,
+      () => elevenLabsRefusal(200, "audio_too_short"),
+      () => elevenLabsRefusal(200, "invalid_audio"),
+      () => elevenLabsRefusal(200, "invalid_content"),
+    ])
+      assert.deepEqual(await check({ [TOKEN]: refuses(status, reply) }), { state: "unavailable" });
+});
+
+test("success without the answer asked for proves nothing about the key", async () => {
+  for (const body of ["", "not json", "null", "[]", "{}", '{"token":""}', '{"token":" "}', '{"token":7}'])
+    assert.deepEqual(await check({ [TOKEN]: () => new Response(body) }), { state: "unavailable" }, body);
+  for (const path of [TOKEN, TRANSCRIBE, ALIGN])
+    for (const reply of [() => new Response(null, { status: 204 }), () => new Response("")])
+      assert.deepEqual(await check({ [path]: reply }), { state: "unavailable" }, path);
 });
 
 test("each refusal says what its owner has to fix", async () => {

@@ -219,6 +219,8 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : "Start";
   const resultsFooter = () => Boolean(ended() && props.onExit);
   const showHeader = createMemo(() => !ended());
+  const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();
+  const artworkSrc = () => props.artworkSrc && props.artworkSrc !== failedArtworkSrc() ? props.artworkSrc : undefined;
   const primaryFooterAction = () => {
     const kind = footerKind();
     if (kind === "status") {
@@ -236,9 +238,9 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     <LearningActivityFrame
       as="main"
       ariaLabel={props.title}
-      background={ended() ? undefined : props.artworkSrc ? (
+      background={ended() ? undefined : artworkSrc() ? (
         <>
-          <img alt="" aria-hidden="true" class="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-20 blur-2xl" src={props.artworkSrc} />
+          <img alt="" aria-hidden="true" class="pointer-events-none absolute inset-0 size-full scale-110 object-cover opacity-20 blur-2xl" onError={() => setFailedArtworkSrc(props.artworkSrc)} src={artworkSrc()} />
           <div aria-hidden="true" class="absolute inset-0 bg-gradient-to-b from-background/50 via-background/70 to-background" />
         </>
       ) : (

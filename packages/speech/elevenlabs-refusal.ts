@@ -26,6 +26,7 @@ const CODES = [
   "concurrent_limit_exceeded",
   "system_busy",
   "invalid_content",
+  "invalid_audio",
   "audio_too_short",
   "audio_too_long",
   "file_too_large",
@@ -141,4 +142,18 @@ export function elevenLabsKeyProblem(
   if (refusal.httpStatus === 401) return "invalid_key";
   if (refusal.httpStatus === 403) return "missing_permission";
   return undefined;
+}
+
+/** Whether ElevenLabs read the recording and refused what is in it. It says
+ * so only by name: a bare 400 or 422 can also mean the request was refused
+ * before the key was looked at. */
+export function elevenLabsRecordingRefused(refusal: ElevenLabsRefusal): boolean {
+  switch (refusal.code) {
+    case "invalid_content":
+    case "invalid_audio":
+    case "audio_too_short":
+      return refusal.httpStatus === 400 || refusal.httpStatus === 422;
+    default:
+      return false;
+  }
 }
