@@ -830,12 +830,13 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           .all<ExternalOperation>()
       ).results;
     }
-    async function publish(account: Account, { restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false } = {}) {
+    async function publish(account: Account, { beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false } = {}) {
       if (restart || stopAfterLostBroadcast) c.loseNextBroadcastAcknowledgement(stopAfterLostBroadcast);
       const reserved = await reserve(account);
       assert.equal(reserved.status, 201, await reserved.clone().text());
-      const { submissionId } = (await reserved.json()) as {
+      const { submissionId, postId } = (await reserved.json()) as {
         submissionId: string;
+        postId: string;
       };
       const uploaded = await account.write(
         `/api/uploads/${submissionId}/audio`,
@@ -865,6 +866,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         );
         assert.equal(stem.status, 200, await stem.clone().text());
       }
+      await beforeSeal?.(submissionId, postId);
       const sealed = await account.write(
         `/api/uploads/${submissionId}/seal`,
         "POST",
@@ -970,6 +972,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         posts: Array<{
           manifest: { postId: string };
           audioUrl: string;
+          artworkUrl?: string;
           transactionHash: Hex;
         }>;
       };

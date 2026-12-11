@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { LiveRewardWallet } from "../live/rewards.tsx";
+import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
 import {
   createWalletStoryData,
   type WalletStoryScenario,
@@ -172,4 +173,60 @@ export const ClaimWaiting: Story = {
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
   },
+};
+
+// A community without rewards, and a visitor. The page is the one the app
+// mounts at /wallet; only its session and community answers are supplied here.
+function WalletPageFixture(props: Partial<WalletPageProps>) {
+  return (
+    <div class="min-h-screen bg-background text-foreground">
+      <WalletPage
+        pathname="/wallet"
+        session={{
+          csrf: "catalog-session",
+          mossAddress: "0x7a3f00000000000000000000000000000000c21d",
+        }}
+        ready
+        rewards={false}
+        rewardsReady
+        status=""
+        canSignIn
+        busy={false}
+        onSignIn={fn()}
+        {...props}
+      />
+    </div>
+  );
+}
+
+export const NoRewards: Story = {
+  render: () => <WalletPageFixture />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Receive" }),
+    );
+    const dialog = within(
+      await within(canvasElement.ownerDocument.body).findByRole("dialog"),
+    );
+    await expect(
+      dialog.getByText("0x7a3f00000000000000000000000000000000c21d"),
+    ).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "Done" }));
+    await expect(canvas.queryByRole("button", { name: "Send" })).toBeNull();
+    await expect(canvas.queryByText("Rewards")).toBeNull();
+  },
+};
+
+export const SignedOut: Story = {
+  render: () => <WalletPageFixture session={null} />,
+  play: async ({ canvasElement }) => {
+    await expect(
+      within(canvasElement).getByRole("button", { name: "Sign in" }),
+    ).toBeEnabled();
+  },
+};
+
+export const CheckingSession: Story = {
+  render: () => <WalletPageFixture session={null} ready={false} />,
 };

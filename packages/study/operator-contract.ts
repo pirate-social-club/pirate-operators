@@ -2,6 +2,7 @@ import type { Address, Hex } from "viem";
 import type { LyricManifest } from "../community/lyric-manifest.ts";
 import type { StudyMinimalGrade } from "./assessment.ts";
 import type { TelegramStudyFence } from "./telegram-publication.ts";
+import type { ElevenLabsRefusal } from "../speech/elevenlabs-refusal.ts";
 import { check } from "../protocol/index.ts";
 import { studyExercisesHash } from "../protocol/learning-results-v3.ts";
 import {
@@ -119,8 +120,9 @@ export interface StudySpeechParameters {
   durationMs: number;
 }
 export type StudySpeechReceipt =
-  | { state: "assessing" | "uncertain"; error: string }
-  | { state: "unavailable"; error: string }
+  // `provider` is what ElevenLabs answered, for operators; members never see it.
+  | { state: "assessing" | "uncertain"; error: string; provider?: ElevenLabsRefusal }
+  | { state: "unavailable"; error: string; provider?: ElevenLabsRefusal }
   | {
       state: "assessed";
       transcript: {

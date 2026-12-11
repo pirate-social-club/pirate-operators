@@ -241,6 +241,10 @@ import {
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
+import {
+  postArtwork,
+  postsWithArtwork,
+} from "../packages/community/song-artwork-version.ts";
 import { createDanceProductionDefaults, type DanceProductionRuntimeInputs } from "./dance-production-defaults.ts";
 
 export interface DancePrivatePracticeRuntimeInputs {
@@ -687,13 +691,18 @@ function dependencies(
       };
       return authenticatedRegistrationBlock({ client, profile: directory });
     }));
-  const ordinaryPublicReads = {
+  const ordinaryPublicReads: PublicReadPorts = {
       client,
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
+      artwork: {
+        posts: () => postsWithArtwork(env.DB),
+        read: (communityId, postId) =>
+          postArtwork(env.DB, env.MEDIA, communityId, postId),
+      },
       ...(!isWeb2Deployment(deployment)
         ? {
             manifestAvailable: async (hash: import("viem").Hex) =>
@@ -799,7 +808,7 @@ function headers(
     "x-frame-options": "DENY",
     "permissions-policy":
       'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")',
-    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: https://gateway.pinata.cloud${liveGateway}; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}${liveGateway}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    "content-security-policy": `default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https://gateway.pinata.cloud${liveGateway}; font-src 'self'; connect-src 'self' https://*.megaeth.com${operatorSocket}${liveGateway}; frame-src https://*.megaeth.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
   });
 }
 const IMMUTABLE_STATIC_CACHE = "public, max-age=31536000, immutable";

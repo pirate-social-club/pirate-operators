@@ -20,6 +20,8 @@ import {
 import { dispatchStudySpeech } from "../services/study-speech-dispatch.ts";
 import { privateStudySource } from "../services/study-private-assessment.ts";
 import { reserveCommunitySpeech } from "../services/study-speech-reservation.ts";
+import { makeStudyTranscriber } from "../packages/study/speech-transcriber.ts";
+import { elevenLabsRefusal } from "./fixtures/elevenlabs.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
 function fixture(
@@ -106,6 +108,53 @@ function fixture(
   };
 }
 const secret = "private transcript sentinel that must never enter the journal";
+
+test("a refused dispatch records why ElevenLabs declined for operators, and no key or recording", async (t) => {
+  const f = fixture();
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: unknown) => logged.push(String(line)));
+  const apiKey = "sk_fixture_study_key";
+  try {
+    const receipt = await dispatchStudySpeech({
+      env: f.env,
+      store: f.store,
+      parameters: f.parameters,
+      key: f.key,
+      requestHash: f.job.requestHash,
+      bodyHash: f.job.audioDigest,
+      expiresAtMs: STUDY_LESSON_NO_DEADLINE,
+      channel: "telegram-linked",
+      audio: f.bytes,
+      contentType: "audio/webm",
+      language: "en",
+      provider: makeStudyTranscriber(apiKey, async () =>
+        elevenLabsRefusal(401, "invalid_api_key", `${apiKey} is not a key`),
+      ),
+    });
+    const expected = {
+      state: "unavailable",
+      error: "speech_unavailable",
+      provider: { httpStatus: 401, code: "invalid_api_key" },
+    };
+    assert.deepEqual(receipt, expected);
+    // Kept with the attempt, so it can still be read after the fact.
+    const saved = f.store.get<StudySpeechJob>(f.key)!;
+    assert.deepEqual(saved.receipt, expected);
+    assert.equal(f.resolutions.at(-1)?.state, "refused");
+    assert.deepEqual(logged.map((line) => JSON.parse(line)), [
+      {
+        event: "study_speech_refused",
+        error: "speech_unavailable",
+        outcome: "known_failed",
+        httpStatus: 401,
+        code: "invalid_api_key",
+      },
+    ]);
+    assert.equal((JSON.stringify(saved) + logged.join()).includes(apiKey), false);
+  } finally {
+    f.close();
+  }
+});
 
 test("original linked dispatch grades once and stores/returns only assessment facts with exact billing evidence", async () => {
   const f = fixture();

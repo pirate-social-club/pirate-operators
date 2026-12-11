@@ -222,61 +222,6 @@ export function StoragePage(
   );
 }
 
-// The server checks the key with ElevenLabs before it keeps it, so a key is
-// either saved and accepted or not saved. Only a lost reply leaves it unknown.
-const SPEECH_PAGE_ERRORS = {
-  empty: "Enter a key.",
-  rejected: "That key didn’t work. Copy it again.",
-  revoked: "ElevenLabs declined the saved key. Enter a new one.",
-  "not-saved": "Not saved. Enter the key again.",
-  unreachable: "Couldn’t reach ElevenLabs. Try again.",
-  "saved-unchecked": "Key saved. Couldn’t reach ElevenLabs to check it. Try again.",
-  unconfirmed: "Couldn’t confirm the key was saved. Check again.",
-} as const;
-export type SpeechPageError = keyof typeof SPEECH_PAGE_ERRORS;
-const SPEECH_FIELD_ERRORS: SpeechPageError[] = ["empty", "rejected", "revoked", "not-saved"];
-
-/** The community speech key, its own required step after storage.
- * "unconfirmed" means the save reply was lost: Check again asks the server
- * whether it landed. When a key is already saved, Check saved key re-verifies
- * it directly against ElevenLabs. */
-export function SpeechPage(
-  props: FieldPageProps & {
-    error?: SpeechPageError;
-    elevenLabsUrl?: string;
-    onBack?: () => void;
-    onCheckSaved?: () => void;
-  },
-) {
-  const fieldError = () => props.error && SPEECH_FIELD_ERRORS.includes(props.error);
-  return (
-    <SetupShell step="speech">
-      <SetupKeyForm
-        action={props.error === "unconfirmed" ? "Check again" : "Save"}
-        busy={props.busy}
-        error={fieldError() ? SPEECH_PAGE_ERRORS[props.error!] : undefined}
-        label="ElevenLabs key"
-        line="Create an API key in ElevenLabs, then copy it."
-        link={{
-          label: "Open ElevenLabs",
-          href: props.elevenLabsUrl ?? "https://elevenlabs.io/app/settings/api-keys",
-        }}
-        note={props.error && !fieldError() ? SPEECH_PAGE_ERRORS[props.error] : undefined}
-        onAction={props.onContinue}
-        onBack={props.onBack}
-        onInput={props.onInput}
-        secondaryAction={
-          props.onCheckSaved
-            ? { label: "Check saved key", onClick: props.onCheckSaved }
-            : undefined
-        }
-        title="Connect speech"
-        value={props.value}
-      />
-    </SetupShell>
-  );
-}
-
 export function ConnectWalletPage(props: {
   connecting?: boolean;
   error?: "not-finished" | "popup-blocked";

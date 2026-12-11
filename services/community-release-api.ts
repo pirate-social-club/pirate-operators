@@ -14,6 +14,10 @@ import {
 } from "../packages/community/submissions.ts";
 import { uploadAudio } from "../packages/community/uploads.ts";
 import {
+  removeSongArtwork,
+  saveSongArtwork,
+} from "../packages/community/song-artwork.ts";
+import {
   reserveStem,
   uploadStem,
   requireStems,
@@ -59,7 +63,7 @@ export async function communityReleaseApi(
   recoverOriginal:()=>Promise<ReleaseRuntime> = ready,
 ) {
   const url = new URL(request.url),
-    upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|seal)$/.exec(
+    upload = /^\/api\/uploads\/([a-f0-9-]{36})\/(audio|artwork|seal)$/.exec(
       url.pathname,
     ),
     stem =
@@ -207,6 +211,31 @@ export async function communityReleaseApi(
         upload[1]!,
         request,
       ),
+    );
+  }
+  if (upload?.[2] === "artwork") {
+    insist(
+      request.method === "PUT" || request.method === "DELETE",
+      "method_not_allowed",
+      405,
+    );
+    return reply(
+      request.method === "PUT"
+        ? await saveSongArtwork(
+            env.DB,
+            env.MEDIA,
+            context.communityId,
+            session.account_id,
+            upload[1]!,
+            request,
+          )
+        : await removeSongArtwork(
+            env.DB,
+            env.MEDIA,
+            context.communityId,
+            session.account_id,
+            upload[1]!,
+          ),
     );
   }
   insist(request.method === "POST", "method_not_allowed", 405);

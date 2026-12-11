@@ -2,6 +2,7 @@ import type { PublicClient } from "viem";
 import { canonical, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
+import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import {
   fetchPublicIpfs,
   type IpfsTransport,
@@ -31,6 +32,16 @@ export interface PublicReadPorts {
   contentCache?: PublicIpfsCache;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
+  /** The covers this community keeps for its songs. */
+  artwork?: {
+    posts(): Promise<ReadonlySet<string>>;
+    read(
+      communityId: string,
+      postId: string,
+    ): Promise<
+      { bytes: Uint8Array<ArrayBuffer>; contentType: string; digest: string } | undefined
+    >;
+  };
 }
 export async function publicSongs(
   db: D1Database,
@@ -136,6 +147,10 @@ export async function publicSongViews(
 ) {
   const records = await publicSongs(db, config, ports),
     views: PublicSongView[] = [];
+  // A feed without pictures is still a feed.
+  const artwork = records.length
+    ? await ports.artwork?.posts().catch(() => undefined)
+    : undefined;
   for (const { post, transactionHash } of records) {
     const lyricsText = (
       await publicLyricManifest(post, ports.transport, ports.contentCache)
@@ -157,6 +172,9 @@ export async function publicSongViews(
           : {}),
       },
       audioUrl: `/api/public/posts/${post.postId}/audio`,
+      ...(artwork?.has(post.postId)
+        ? { artworkUrl: songArtworkUrl(post.postId) }
+        : {}),
       postUrl: `/#song-${post.postId}`,
       transactionHash,
       ...(lyricsText !== undefined ? { lyricsText } : {}),
@@ -171,7 +189,7 @@ export async function publicSongResource(
   ports: PublicReadPorts,
 ) {
   const url = new URL(request.url),
-    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.exec(
+    match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.exec(
       url.pathname,
     );
   if (!match) return null;
@@ -193,6 +211,20 @@ export async function publicSongResource(
       { schema: "pirate.community-publication-proof/1", ...record },
       { headers },
     );
+  if (match[2] === "artwork") {
+    const artwork = await ports.artwork?.read(
+      record.post.communityId,
+      record.post.postId,
+    );
+    insist(artwork, "artwork_not_found", 404);
+    headers.set("content-type", artwork.contentType);
+    headers.set("content-length", String(artwork.bytes.length));
+    headers.set("content-security-policy", "default-src 'none'; sandbox");
+    headers.set("etag", `"${artwork.digest}"`);
+    return new Response(request.method === "HEAD" ? null : artwork.bytes, {
+      headers,
+    });
+  }
   const audio = record.post.media.find((m) => m.role === "audio")!,
     { bytes } = await fetchPublicIpfs(
       audio.uri,

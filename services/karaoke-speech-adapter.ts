@@ -94,6 +94,15 @@ export function admittedKaraokeAdapter(options: {
       await start(input);
     } catch (error) {
       if (error instanceof KaraokeTokenRefusal) {
+        const { httpStatus, code, missing } = error.evidence;
+        console.error(
+          JSON.stringify({
+            event: "karaoke_speech_refused",
+            httpStatus,
+            code,
+            missing,
+          }),
+        );
         await resolve("refused", {
           ...error.evidence,
           requestId: dispatch.requestId,

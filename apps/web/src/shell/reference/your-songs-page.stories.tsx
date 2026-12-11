@@ -142,7 +142,6 @@ const meta = {
         communityId="story-community"
         view="songs"
         walletPage={false}
-        rewards
         practiceOpen={false}
         signedIn={context.args.state !== "signed-out"}
         ready

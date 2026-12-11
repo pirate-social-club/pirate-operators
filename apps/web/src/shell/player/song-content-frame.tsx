@@ -1,6 +1,6 @@
 // SongPostContent presentation @ dca054847b3d48237780dcf834b7924c5fede0af.
 // Playback/access remain in SongPlayer. Unknown artwork/artist stays absent.
-import { Show } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { IconMusicNote, Type } from "../../design-system.ts";
 export function SongContentFrame(props: {
@@ -12,13 +12,18 @@ export function SongContentFrame(props: {
   detail?: boolean;
   children: JSX.Element;
 }) {
+  const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();
+  const visibleArtworkSrc = () =>
+    props.artworkSrc && failedArtworkSrc() !== props.artworkSrc
+      ? props.artworkSrc
+      : undefined;
   return (
     <div class="flex flex-col gap-2 text-start">
       <div>
         <div class="grid items-start gap-x-3 gap-y-2 py-1 grid-cols-[auto_minmax(0,1fr)]">
           <div class="relative row-start-1 grid size-20 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted sm:row-span-2 sm:size-24 sm:self-center">
             <Show
-              when={props.artworkSrc}
+              when={visibleArtworkSrc()}
               fallback={<IconMusicNote class="size-7 text-muted-foreground" />}
             >
               {(source) => (
@@ -26,7 +31,9 @@ export function SongContentFrame(props: {
                   alt=""
                   aria-hidden="true"
                   class="size-full object-cover"
+                  loading="lazy"
                   src={source()}
+                  onError={() => setFailedArtworkSrc(source())}
                 />
               )}
             </Show>

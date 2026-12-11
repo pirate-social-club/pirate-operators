@@ -148,7 +148,6 @@ export function ProfileRecoveryInput(props: {
         logout={async () => {}}
         canSignIn
         canSignOut
-        walletAvailable
       />
     </div>
   );

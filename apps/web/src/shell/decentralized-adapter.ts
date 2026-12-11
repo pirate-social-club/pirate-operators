@@ -6,6 +6,7 @@ import type { CommunityPost } from "./reference/community-model.ts";
 import type { ShellIntegrations, ShellPostAuthors } from "./interfaces.ts";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { activityUrl } from "./routing.ts";
+import { songArtworkSrc } from "./song-artwork.ts";
 
 const publicProfilePath = (value?: string) => {
   const path = value?.trim();
@@ -73,6 +74,7 @@ export function projectSongPosts(
       kind: "song",
       title: song.manifest.title,
       mediaTitle: song.manifest.title,
+      mediaSrc: songArtworkSrc(song),
       body: "",
       technicalAuthorId: song.manifest.authorId,
       authorHandle: join.handle,
@@ -120,6 +122,7 @@ export function createPostProjector(): (
         kind: "song",
         title: song.manifest.title,
         mediaTitle: song.manifest.title,
+        mediaSrc: songArtworkSrc(song),
         body: "",
         technicalAuthorId: song.manifest.authorId,
         get authorHandle() {
@@ -173,6 +176,7 @@ export function songLibrary(input: {
   const songs: LibrarySong[] = input.feed.posts.map((song) => ({
     id: song.manifest.postId,
     title: song.manifest.title,
+    artwork: songArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,
     studyPath: input.study
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href

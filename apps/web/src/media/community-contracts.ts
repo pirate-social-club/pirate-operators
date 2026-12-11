@@ -9,6 +9,8 @@ export const OWNER_RELEASE_POLICY = "pirate-owner-curated/2026-11-08/1";
 export const CATALOG_RELEASE_POLICY = "pirate-owner-catalog/2026-11-13/1";
 export const requiresDeclaredRating = (policy: string) =>
   policy === OWNER_RELEASE_POLICY || policy === CATALOG_RELEASE_POLICY;
+/** Only the owner's own releases carry a cover; nothing reviews one. */
+export const acceptsCover = requiresDeclaredRating;
 export const SINGLE_CURATED_RELEASE = "pirate-owner-curated/2026-11-05/1";
 export const SONG_BYTES = 25 * 1024 * 1024;
 export interface CommunityHostContext {

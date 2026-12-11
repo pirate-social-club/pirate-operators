@@ -1,0 +1,241 @@
+// A song's cover, in the actual built app: real tag reading, drawing and
+// uploading, against the explicit HTTP fixture. Ways it can fail the author:
+// 1. The picture inside their MP3 is not offered, or cannot be seen before it
+//    is posted.
+// 2. Their own picture is refused without a reason, or a file that is not a
+//    picture is accepted.
+// 3. What they chose is not what listeners see.
+// 4. Their photo's location is published with it.
+// 5. A cover the community will not take stops the song.
+import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { origin, serveCommunity } from "./community-fixture.ts";
+import { noHorizontalOverflow, retainedRelease } from "./community-controls.ts";
+
+/** The picture rule the community's own server sends with its pages. */
+const contentSecurityPolicy = "img-src 'self' data: blob:";
+const location = "51.5007N 0.1246W";
+
+/** A picture in one color. A JPEG also carries a photo's location. */
+async function picture(page: Page, type: "image/png" | "image/jpeg", color: string, width: number, height: number) {
+  const url = await page.evaluate(
+    ([type, color, width, height]) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d")!;
+      context.fillStyle = color;
+      context.fillRect(0, 0, width, height);
+      return canvas.toDataURL(type);
+    },
+    [type, color, width, height] as const,
+  );
+  const bytes = Buffer.from(url.slice(url.indexOf(",") + 1), "base64");
+  if (type === "image/png") return bytes;
+  const exif = Buffer.from("Exif\0\0" + location, "latin1");
+  return Buffer.concat([
+    bytes.subarray(0, 2),
+    Buffer.from([0xff, 0xe1, 0, exif.length + 2]),
+    exif,
+    bytes.subarray(2),
+  ]);
+}
+const silence = () => readFile(new URL("./fixtures/owner-ui-silence.mp3", import.meta.url));
+function tagged(audio: Buffer, title: string, cover: Buffer) {
+  const frame = (id: string, body: Buffer) => {
+    const head = Buffer.alloc(10);
+    head.write(id);
+    head.writeUInt32BE(body.length, 4);
+    return Buffer.concat([head, body]);
+  };
+  const body = Buffer.concat([
+    frame("TIT2", Buffer.from("\0" + title, "latin1")),
+    frame("APIC", Buffer.concat([Buffer.from("\0image/png\0\x03\0", "latin1"), cover])),
+  ]);
+  const size = [21, 14, 7, 0].map((shift) => (body.length >> shift) & 127);
+  return Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, ...size]), body, audio]);
+}
+const song = (name: string, buffer: Buffer) => ({ name, mimeType: "audio/mpeg", buffer });
+async function stems(page: Page) {
+  const audio = await silence();
+  await page.locator("#song-stem-instrumental").setInputFiles(song("instrumental.mp3", audio));
+  await page.locator("#song-stem-vocals").setInputFiles(song("vocals.mp3", audio));
+}
+/** The size and middle color of a shown picture, once it is shown. */
+async function shown(page: Page, selector: string) {
+  const image = page.locator(selector);
+  await expect(image).toHaveCount(1);
+  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
+  return image.evaluate((node: HTMLImageElement) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d")!;
+    context.drawImage(node, 0, 0, 1, 1);
+    const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+    const color = red! > 200 && blue! < 60 ? "red" : blue! > 200 && red! < 60 ? "blue" : `${red},${green},${blue}`;
+    return { width: node.naturalWidth, height: node.naturalHeight, color };
+  });
+}
+const preview = "[data-cover-preview]";
+const next = (page: Page) => page.getByRole("button", { name: "Next", exact: true });
+
+async function composer(page: Page) {
+  const state = await serveCommunity(page, true, false, true, "strict-origin", {
+    loseMasterAck: false,
+    contentSecurityPolicy,
+  });
+  await page.goto(origin + "/#/publish");
+  await expect(page.getByRole("button", { name: "Add cover art", exact: true })).toBeVisible();
+  return state;
+}
+
+test("the picture in an MP3 becomes the song's cover, from the composer to the listener", async ({ page }) => {
+  const state = await composer(page);
+  const cover = await picture(page, "image/png", "red", 1600, 1200);
+  await page
+    .getByLabel("Upload audio", { exact: true })
+    .setInputFiles(song("take-3.mp3", tagged(await silence(), "Harbor Lights", cover)));
+  await expect(page.getByText("From the audio file", { exact: true })).toBeVisible();
+  expect(await shown(page, preview)).toEqual({ width: 1000, height: 750, color: "red" });
+  await expect(page.locator("#song-track-title")).toHaveValue("Harbor Lights");
+
+  await stems(page);
+  await next(page).click();
+  await expect(page.getByRole("heading", { name: "Review", exact: true })).toBeVisible();
+  expect(await shown(page, preview)).toEqual({ width: 1000, height: 750, color: "red" });
+  // The saved release still has it, and does not send it twice.
+  const sends = () => state.events.filter(({ path }) => path.endsWith("/artwork")).map(({ method }) => method);
+  expect(sends()).toEqual(["PUT"]);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Review", exact: true })).toBeVisible();
+  expect(await shown(page, preview)).toEqual({ width: 1000, height: 750, color: "red" });
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
+  expect(sends()).toEqual(["PUT"]);
+
+  state.phase("published");
+  const { postId } = (await retainedRelease(page, state.accountId))!;
+  for (const [path, image] of [
+    ["/#/", `[data-community-post="${postId}"] img`],
+    ["/#/songs", "main ul img"],
+    [`/#song-${postId}`, "[data-song-player] img"],
+  ] as const) {
+    await page.goto("about:blank");
+    await page.goto(origin + path);
+    expect(await shown(page, image), path).toEqual({ width: 1000, height: 750, color: "red" });
+    await page.screenshot({ path: test.info().outputPath(`cover-${image.replace(/\W+/g, "-")}.png`) });
+  }
+});
+
+for (const [width, height] of [[390, 844], [1280, 900]] as const)
+  test(`an author's own picture replaces or removes the cover, and a wrong file says why (${width})`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const state = await composer(page);
+    const red = await picture(page, "image/png", "red", 400, 400);
+    const photo = await picture(page, "image/jpeg", "blue", 900, 600);
+    expect(photo.includes(location)).toBe(true);
+    const choose = (name: string, mimeType: string, buffer: Buffer) =>
+      page.locator("#song-cover").setInputFiles({ name, mimeType, buffer });
+    const add = page.getByRole("button", { name: "Add cover art", exact: true });
+    const checkLayout = async (name: string) => {
+      await noHorizontalOverflow(page);
+      await page.screenshot({ path: test.info().outputPath(`${name}-${width}.png`), fullPage: true });
+    };
+    await checkLayout("no-cover");
+
+    // The button a person presses opens the picture chooser.
+    const opened = page.waitForEvent("filechooser");
+    await add.click();
+    expect((await opened).isMultiple()).toBe(false);
+
+    for (const [name, type, buffer, why] of [
+      ["cover.svg", "image/svg+xml", Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"), "Choose a JPEG, PNG or WebP image."],
+      ["cover.png", "image/png", Buffer.from("<!doctype html>"), "Choose a JPEG, PNG or WebP image."],
+      ["cover.png", "image/png", red.subarray(0, 60), "That image couldn’t be read. Choose another."],
+      ["huge.png", "image/png", Buffer.concat([red, Buffer.alloc(10 * 1024 * 1024)]), "Choose an image up to 10 MB."],
+    ] as const) {
+      await choose(name, type, buffer);
+      await expect(page.getByRole("alert").filter({ hasText: why })).toBeVisible();
+      await expect(add).toBeVisible();
+    }
+    await checkLayout("refused-cover");
+
+    // The author's picture outlives a change of recording; the recording's own does not.
+    const audio = page.getByLabel("Upload audio", { exact: true });
+    await audio.setInputFiles(song("first.mp3", tagged(await silence(), "First", red)));
+    expect((await shown(page, preview)).color).toBe("red");
+    await page.getByRole("button", { name: "Remove audio" }).click();
+    await expect(add).toBeVisible();
+    await audio.setInputFiles(song("first.mp3", tagged(await silence(), "First", red)));
+    expect((await shown(page, preview)).color).toBe("red");
+    await choose("harbor-at-night-from-the-end-of-the-long-pier-2026.jpeg", "image/jpeg", photo);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByText("From the audio file", { exact: true })).toHaveCount(0);
+    expect(await shown(page, preview)).toEqual({ width: 900, height: 600, color: "blue" });
+    await audio.setInputFiles(song("second.mp3", tagged(await silence(), "Second", red)));
+    await expect(page.getByText("second.mp3", { exact: true })).toBeVisible();
+    expect((await shown(page, preview)).color).toBe("blue");
+    await checkLayout("own-cover");
+
+    await page.getByRole("button", { name: "Remove cover art", exact: true }).click();
+    await expect(add).toBeVisible();
+    await expect(page.locator(preview)).toHaveCount(0);
+    await choose("harbor.jpeg", "image/jpeg", photo);
+    expect((await shown(page, preview)).color).toBe("blue");
+
+    await stems(page);
+    await next(page).click();
+    await expect(page.getByRole("button", { name: "Post", exact: true })).toBeEnabled();
+    await checkLayout("review");
+    const kept = state.artwork()!;
+    expect(kept.byteLength).toBeGreaterThan(0);
+    expect(kept.includes(location)).toBe(false);
+    // Uploaded, so the cover is as fixed as the rest of the release.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    expect((await shown(page, preview)).color).toBe("blue");
+    await expect(page.getByRole("button", { name: "Remove cover art", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Replace cover art", exact: true })).toBeDisabled();
+  });
+
+test("a song without a cover is posted without one", async ({ page }) => {
+  const state = await composer(page);
+  await page.getByLabel("Upload audio", { exact: true }).setInputFiles(song("plain.mp3", await silence()));
+  await expect(page.locator("#song-track-title")).toHaveValue("plain");
+  await stems(page);
+  await next(page).click();
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
+  expect(state.events.some(({ path }) => path.endsWith("/artwork"))).toBe(false);
+  state.phase("published");
+  const { postId } = (await retainedRelease(page, state.accountId))!;
+  await page.goto("about:blank");
+  await page.goto(`${origin}/#song-${postId}`);
+  await expect(page.locator("[data-song-player]")).toBeVisible();
+  await expect(page.locator("[data-song-player] img")).toHaveCount(0);
+  expect(state.events.some(({ path }) => path.endsWith("/artwork"))).toBe(false);
+});
+
+test("a cover the community will not take can be removed, and the song goes on", async ({ page }) => {
+  const state = await composer(page);
+  const cover = await picture(page, "image/png", "red", 300, 300);
+  await page
+    .getByLabel("Upload audio", { exact: true })
+    .setInputFiles(song("first.mp3", tagged(await silence(), "First", cover)));
+  await shown(page, preview);
+  await stems(page);
+  state.refuseArtwork("artwork_type_unsupported");
+  await next(page).click();
+  await expect(page.getByText("That cover art wasn’t accepted. Replace or remove it.", { exact: true })).toBeVisible();
+  // The release is saved; only its cover is still open.
+  await expect(page.locator("#song-track-title")).toBeDisabled();
+  await page.reload();
+  expect((await shown(page, preview)).color).toBe("red");
+  state.refuseArtwork(null);
+  await page.getByRole("button", { name: "Remove cover art", exact: true }).click();
+  await next(page).click();
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(page.locator('[data-posted-song-status="processing"]')).toBeVisible();
+  expect(state.reservations()).toBe(1);
+  expect(state.artwork()).toBeNull();
+  expect((await retainedRelease(page, state.accountId))?.cover).toEqual({ stored: true, name: null });
+});

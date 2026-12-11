@@ -8,9 +8,11 @@ import { PendingSongs } from "./reference/src/features/posts/song-submission/pen
 import { Button, ErrorState } from "../design-system.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
+  acceptsCover,
   songCapability,
   type CommunityHostContext,
 } from "./community-contracts.ts";
+import { readSongFile } from "./community-song-cover.ts";
 import { mediaClient } from "./client.ts";
 import { LiveBroadcastFlow } from "./live-broadcast.tsx";
 import { browserLivePorts } from "./live-host-ports.ts";
@@ -189,7 +191,8 @@ function CommunityHostView(
       return (
         !!r.record()?.master &&
         !!r.record()?.stems.instrumental &&
-        !!r.record()?.stems.vocals
+        !!r.record()?.stems.vocals &&
+        r.record()?.cover?.stored !== false
       );
     },
     get retained() {
@@ -232,6 +235,7 @@ function CommunityHostView(
           file: r.song().primaryAudioUpload!,
           instrumental: r.song().instrumentalAudioUpload!,
           vocals: r.song().vocalAudioUpload!,
+          cover: acceptsCover(policy()) ? r.song().coverUpload : null,
           // Every song can be used in members' videos and dances; there is
           // no setting to choose. A draft saved before this change keeps its
           // saved terms, because the controller refuses to resume a saved
@@ -293,11 +297,36 @@ function CommunityHostView(
         );
         return;
       }
+      const title = file.name.replace(/\.mp3$/i, "");
       r.setSong({
         primaryAudioUpload: file,
         primaryAudioLabel: file.name,
-        title: file.name.replace(/\.mp3$/i, ""),
+        title,
       });
+      // Then what the recording says about itself, unless the author already
+      // said otherwise.
+      void readSongFile(file)
+        .then((tags) => {
+          const song = r.song();
+          if (
+            !lease.active() ||
+            r.record() ||
+            song.primaryAudioUpload !== file
+          )
+            return;
+          r.setSong({
+            ...song,
+            title: song.title === title ? tags.title : song.title,
+            ...(song.coverSource === "upload"
+              ? {}
+              : {
+                  coverUpload: tags.cover,
+                  coverLabel: tags.cover?.name,
+                  coverSource: tags.cover ? ("embedded" as const) : undefined,
+                }),
+          });
+        })
+        .catch(() => {});
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: r.publish,

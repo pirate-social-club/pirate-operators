@@ -491,14 +491,12 @@ function AccountSettings(props: CommunityPagesProps & { profile?: boolean }) {
             {(_account) => (
               <>
                 <div class="flex flex-wrap gap-2">
-                  <Show when={props.rewards}>
-                    <Button
-                      variant="outline"
-                      onClick={() => props.onNavigate("/wallet")}
-                    >
-                      Wallet
-                    </Button>
-                  </Show>
+                  <Button
+                    variant="outline"
+                    onClick={() => props.onNavigate("/wallet")}
+                  >
+                    Wallet
+                  </Button>
                   <Button
                     variant="outline"
                     onClick={() =>

@@ -1,4 +1,8 @@
 // Independently adopted from api-next a5c63b8 packages/platform-cf/src/elevenlabs-karaoke-stt.ts; see docs/archive/handoffs/karaoke-capture-handoff.md.
+import {
+  readElevenLabsRefusal,
+  type ElevenLabsRefusal,
+} from "../speech/elevenlabs-refusal.ts";
 import type { KaraokeRecognizedWord } from "../scoring/scoring.ts";
 import type {
   KaraokeStreamingSttAdapter,
@@ -17,23 +21,25 @@ export const elevenLabsSpeechProviderPolicy = (): Readonly<{
   providerRetention: "not_stored" | "stored";
 }> => ({ enableLogging: true, providerRetention: "stored" });
 const TOKEN_PATH = "/v1/single-use-token/realtime_scribe";
-const CONFIRMED_TOKEN_REFUSALS = new Set([400, 401, 403, 413, 415, 422, 429]);
+const CONFIRMED_TOKEN_REFUSALS = new Set([400, 401, 402, 403, 413, 415, 422, 429]);
+/** A refusal is known from its status; its reason is worth a short wait. */
+const REFUSAL_DETAIL_MS = 500;
 
-/** Safe structured evidence: no response body, token or credential retained.
+/** Why ElevenLabs refused a stream, for operators; members are told only that
+ * singing is unavailable. No response body, token or credential is retained.
  * This is created only before the WebSocket upgrade is attempted. */
 export class KaraokeTokenRefusal extends Error {
   readonly evidence: {
     schema: "pirate.karaoke-token-refusal/1";
     phase: "token-mint";
-    httpStatus: number;
     providerStreamOpened: false;
-  };
-  constructor(status: number) {
-    super(`elevenlabs_stt_token_mint_failed_${status}`);
+  } & ElevenLabsRefusal;
+  constructor(refusal: ElevenLabsRefusal) {
+    super(`elevenlabs_stt_token_mint_failed_${refusal.httpStatus}`);
     this.evidence = {
       schema: "pirate.karaoke-token-refusal/1",
       phase: "token-mint",
-      httpStatus: status,
+      ...refusal,
       providerStreamOpened: false,
     };
   }
@@ -134,7 +140,12 @@ export const makeElevenLabsKaraokeSocketConnect = (
       timely();
       if (!tokenResponse.ok) {
         if (CONFIRMED_TOKEN_REFUSALS.has(tokenResponse.status))
-          throw new KaraokeTokenRefusal(tokenResponse.status);
+          throw new KaraokeTokenRefusal(
+            await readElevenLabsRefusal(
+              tokenResponse,
+              AbortSignal.timeout(Math.min(REFUSAL_DETAIL_MS, tokenTimeoutMs)),
+            ),
+          );
         throw new Error(
           "elevenlabs_stt_token_mint_failed_" + tokenResponse.status,
         );
