@@ -15,16 +15,14 @@ import {
   studySourceReader,
   studySourceAuthenticator,
 } from "../packages/records/study-source-authentication.ts";
-import { studyFirstPassScore } from "../packages/protocol/learning-results-v3.ts";
+import { qualifiesStudyResult } from "../packages/records/study-qualification.ts";
 import { rewardScore } from "../packages/protocol/payments.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
-import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
 import type { StudyGraderActivation } from "../packages/study/grader-revision.ts";
 import {
-  gradedUnderV5,
-  studyQualificationPolicyV5,
-} from "../packages/study/qualification-v5.ts";
-import { digest } from "../packages/protocol/index.ts";
+  rewardStudyPolicy,
+  type RewardStudyPolicy,
+} from "./reward-study-policy.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import {
   megapotPurchase,
@@ -227,25 +225,13 @@ export function rewardResultSources(
   );
   return new Map(all.map((s) => [hashJson(s), s]));
 }
-/** Whether a Study result carries the scoring its source's policy names: v5's
- * own policy takes only v5, from its reviewed activation, and any other policy
- * takes only v4. */
-function studyScoringMatches(
-  e: PublicResultV3,
-  source: AnyRewardResultSource,
-  v5Activation?: StudyGraderActivation,
-): boolean {
-  const v5 = digest(studyQualificationPolicyV5([source.grader]));
-  if (source.studyPolicy !== v5)
-    return e.result.scoringPolicy === STUDY_SCORING_POLICY_HASH;
-  return v5Activation !== undefined && gradedUnderV5(e, v5Activation);
-}
-/** Uses the latest reconstructed revision; an earlier favorable result cannot be revived. */
+/** Uses the latest reconstructed revision; an earlier favorable result cannot be revived.
+ * A Study result needs the source's own policy, and meets it as any record must. */
 export function qualifiesRewardResult(
   e: PublicResultV3,
   offer: RewardOfferInput,
   source: AnyRewardResultSource,
-  v5Activation?: StudyGraderActivation,
+  study?: { policy: RewardStudyPolicy; v5Activation?: StudyGraderActivation },
 ): boolean {
   const r = e.result,
     completed = Number(r.completedAt) * 1000;
@@ -260,11 +246,13 @@ export function qualifiesRewardResult(
     return false;
   if (e.assessment.activity === 2)
     return (
-      r.activity === 2 &&
-      r.status === 1 &&
-      r.qualificationPolicy === source.studyPolicy &&
-      studyScoringMatches(e, source, v5Activation) &&
-      studyFirstPassScore(e.assessment.outcomes).qualifies
+      study !== undefined &&
+      qualifiesStudyResult(
+        e,
+        new Map([[source.studyPolicy as Hex, study.policy]]),
+        e.period,
+        study.v5Activation,
+      )
     );
   if (
     r.activity !== 1 ||
@@ -625,15 +613,17 @@ function composeRewardSources(
           }),
         },
       );
+      const study = results.some(
+        ({ result: r }) =>
+          r.activity === 2 && r.qualificationPolicy === scored.studyPolicy,
+      )
+        ? {
+            policy: await rewardStudyPolicy(scored, scoredInput.reads),
+            v5Activation: scoredInput.studyActivation,
+          }
+        : undefined;
       for (const result of results)
-        if (
-          qualifiesRewardResult(
-            result,
-            offer,
-            scored,
-            scoredInput.studyActivation,
-          )
-        )
+        if (qualifiesRewardResult(result, offer, scored, study))
           scoredEntries.push({
             wallet: result.result.learner.toLowerCase(),
             evidenceHash: result.commitment,

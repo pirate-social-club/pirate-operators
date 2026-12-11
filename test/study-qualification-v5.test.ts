@@ -162,7 +162,7 @@ test("a result qualifies under its own grader's policy, and v5's only once it ha
     effectiveAtMs: (1793552400 + effectivePeriod * 86400) * 1000,
   });
   const begun = begins(Number(period));
-  for (const [name, { evidence }, other] of [
+  for (const [name, { evidence, policy }, other] of [
     ["v4", v4, v5],
     ["v5", v5, v4],
   ] as const) {
@@ -189,7 +189,12 @@ test("a result qualifies under its own grader's policy, and v5's only once it ha
       e: PublicResultV3,
       activation: StudyGraderActivation | undefined = begun,
       from = source,
-    ) => qualifiesRewardResult(e, offer, from, activation);
+      named = policy,
+    ) =>
+      qualifiesRewardResult(e, offer, from, {
+        policy: named,
+        v5Activation: activation,
+      });
     assert.equal(onChain(evidence), true, name);
     assert.equal(rewarded(evidence), true, name);
 
@@ -225,18 +230,23 @@ test("a result qualifies under its own grader's policy, and v5's only once it ha
     assert.equal(onChain(changed({ scoringPolicy })), false, name);
     assert.equal(rewarded(changed({ scoringPolicy })), false, name);
     assert.equal(
-      rewarded(changed({ qualificationPolicy }), begun, {
-        ...source,
-        studyPolicy: qualificationPolicy,
-      }),
+      rewarded(
+        changed({ qualificationPolicy }),
+        begun,
+        { ...source, studyPolicy: qualificationPolicy },
+        other.policy,
+      ),
       false,
       name,
     );
+    // A source never pays under a policy that is not the one it names.
+    assert.equal(rewarded(evidence, begun, source, other.policy), false, name);
+    assert.equal(qualifiesRewardResult(evidence, offer, source), false, name);
     // V4 counts whether or not v5 has begun. V5 counts only where it was
     // announced, from then on, and in the period its lesson finished.
     const unannounced = [
       qualifiesStudyResult(evidence, policies, period),
-      qualifiesRewardResult(evidence, offer, source),
+      qualifiesRewardResult(evidence, offer, source, { policy }),
       onChain(evidence, begins(Number(period) + 1)),
       rewarded(evidence, begins(Number(period) + 1)),
     ];

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { keccak256, type Hex } from "viem";
 import { hashJson } from "../packages/community/common.ts";
-import { digest } from "../packages/protocol/index.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { canonical, digest } from "../packages/protocol/index.ts";
 import { STUDY_SCORING_POLICY_HASH } from "../packages/protocol/learning-results-v3.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
 import { studyQualificationPolicy } from "../packages/records/study-qualification.ts";
@@ -426,6 +427,15 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
       effectivePeriod: 6,
       effectiveAtMs: 60000,
     };
+    // Policies published to IPFS, by address, and which of them were read.
+    const published = new Map<string, Uint8Array<ArrayBuffer>>(),
+      read = new Set<string>();
+    const publish = async (policy: unknown) => {
+      const bytes = new TextEncoder().encode(canonical(policy)),
+        pin = await preparePin(bytes, "application/json");
+      published.set(`/ipfs/${pin.uri.slice("ipfs://".length)}`, bytes);
+      return digest(policy);
+    };
     const rewarded = async (
       studyPolicy: string,
       scoringPolicy: string,
@@ -454,6 +464,13 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
               block(q.blockTag === "safe" ? 100n : q.blockNumber!),
           } as never,
           profile: {} as never,
+          transport: async (request: Request) => {
+            const { pathname } = new URL(request.url),
+              bytes = published.get(pathname);
+            if (!bytes) return new Response(null, { status: 404 });
+            read.add(pathname);
+            return new Response(bytes);
+          },
         },
         ...(studyActivation ? { studyActivation } : {}),
         readResults: (async () => [
@@ -495,14 +512,50 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
     assert.deepEqual(await rewarded(v4Policy, v4Scoring), paid);
     assert.deepEqual(await rewarded(v4Policy, v4Scoring, begun), paid);
     assert.deepEqual(await rewarded(v5Policy, v5Scoring, begun), paid);
-    // Never one grader's scoring under the other's policy, or under one that
-    // does not name v5.
+    // Never one grader's scoring under the other's policy.
     assert.deepEqual(await rewarded(v4Policy, v5Scoring, begun), []);
     assert.deepEqual(await rewarded(v5Policy, v4Scoring, begun), []);
-    assert.deepEqual(
-      await rewarded(original.studyPolicy, v5Scoring, begun),
-      [],
-    );
+    assert.equal(read.size, 0, "a policy for this grader alone is known");
+    // Nor when the policy names other graders too, whatever their order.
+    const second = `0x${"44".repeat(20)}`;
+    for (const graders of [
+      [grader, second],
+      [second, grader],
+    ]) {
+      const v4Pair = await publish(studyQualificationPolicy(graders)),
+        v5Pair = await publish(studyQualificationPolicyV5(graders));
+      assert.deepEqual(await rewarded(v4Pair, v4Scoring), paid);
+      assert.deepEqual(await rewarded(v4Pair, v4Scoring, begun), paid);
+      assert.deepEqual(await rewarded(v5Pair, v5Scoring, begun), paid);
+      assert.deepEqual(await rewarded(v4Pair, v5Scoring, begun), []);
+      assert.deepEqual(await rewarded(v5Pair, v4Scoring, begun), []);
+      assert.deepEqual(await rewarded(v5Pair, v5Scoring), []);
+      assert.deepEqual(
+        await rewarded(v5Pair, v5Scoring, begun, { startedAt: 59n }),
+        [],
+      );
+    }
+    assert.equal(read.size, 4);
+    // A policy that cannot be read, is not a known one, or does not name this
+    // grader stops the payout. It is never taken for v4.
+    for (const scoring of [v4Scoring, v5Scoring]) {
+      await assert.rejects(
+        rewarded(original.studyPolicy, scoring, begun),
+        /public_ipfs_unavailable/,
+      );
+      for (const policy of [
+        { ...studyQualificationPolicyV5([grader]), minCorrectNumerator: 1 },
+        { ...studyQualificationPolicy([grader]), scoringPolicy: v5Scoring },
+        studyQualificationPolicyV5([second]),
+        { graders: grader },
+        "not a policy",
+      ])
+        await assert.rejects(
+          rewarded(await publish(policy), scoring, begun),
+          /reward_study_policy_invalid/,
+          JSON.stringify(policy),
+        );
+    }
     // V5 is prospective: announced, begun before the lesson, and in a period
     // that is really when the lesson finished.
     assert.deepEqual(await rewarded(v5Policy, v5Scoring), []);
