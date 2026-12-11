@@ -38,24 +38,33 @@ export async function communityProfilesApi(
     !url.pathname.startsWith("/api/public/authors")
   )
     return null;
-  const headers = new Headers({
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-  });
-  const reply = (body: unknown, status = 200) =>
-    Response.json(body, { status, headers });
+  const privateRoute = url.pathname.startsWith("/api/profile/");
+  let publicListCors = false;
+  const reply = (body: unknown, status = 200) => {
+    const responseHeaders = new Headers({
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+    if (privateRoute) responseHeaders.set("vary", "Cookie");
+    else if (publicListCors)
+      responseHeaders.set("access-control-allow-origin", "*");
+    return Response.json(body, { status, headers: responseHeaders });
+  };
   try {
     insist(
       url.origin === ports.context.origin && url.protocol === "https:",
       "wrong_host",
       403,
     );
+    publicListCors =
+      !privateRoute &&
+      request.method === "GET" &&
+      url.pathname === "/api/public/authors";
     insist(url.search.length <= 4096, "invalid_profile_query");
     const store = new CommunityProfileStore(ports.db, ports.context);
     await store.assertContext();
     const now = (ports.now ?? Date.now)();
-    if (url.pathname.startsWith("/api/profile/")) {
-      headers.set("vary", "Cookie");
+    if (privateRoute) {
       const site = request.headers.get("sec-fetch-site");
       insist(
         site === null || site === "same-origin" || site === "none",

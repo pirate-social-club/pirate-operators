@@ -150,7 +150,9 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
    // The installed entrypoint is loaded BEFORE it imports the backend. Its
    // eager imports need the same retained package closure, even when the
    // backend does not call their historical exports.
-   entryPoints:[join(root,o.profile==="web2-first-song/1"?"deploy/linux/web2-service.ts":"deploy/linux/local-install-main.ts")],
+   entryPoints:o.profile==="web2-first-song/1"
+    ?[join(root,"deploy/linux/web2-service.ts"),join(root,"deploy/linux/web2-service-boot.ts"),join(root,"deploy/linux/web2-upgrade-cli.ts")]
+    :[join(root,"deploy/linux/local-install-main.ts")],
    outdir:join(o.outputDirectory,"analysis-only"),
    bundle:true,write:false,platform:"node",format:"esm",target:"es2024",metafile:true,packages:"external",
    external:["node:*","cloudflare:*","miniflare:*"],logLevel:"silent"});
@@ -270,6 +272,16 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedMain)+")"],
    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-entrypoint-import",seconds:60,signal:abort.signal});
+  if(o.profile==="web2-first-song/1"){
+   const installedUpgradeCli=join(built.output,"source/deploy/linux/web2-upgrade-cli.ts");
+   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
+    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedUpgradeCli)+")"],
+    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-upgrade-cli-import",seconds:60,signal:abort.signal});
+   const installedServiceBoot=join(built.output,"source/deploy/linux/web2-service-boot.ts");
+   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
+    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedServiceBoot)+")"],
+    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-service-boot-import",seconds:60,signal:abort.signal});
+  }
   await lease.assertHeld();abort.signal.throwIfAborted();
   await lease.record("artifacts-built",{inventorySha256,output:built.output,dockerExecuted:false,qualification:"UNRUN"});
   abort.signal.throwIfAborted();assert(performance.now()<deadline,"candidate_build_deadline");
