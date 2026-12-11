@@ -441,7 +441,8 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
       scoringPolicy: string,
       studyActivation?: StudyGraderActivation,
       change: Record<string, unknown> = {},
-      period = 7n,
+      evidence: Record<string, unknown> = {},
+      others: unknown[] = [],
     ) => {
       const source = { ...original, studyPolicy } as RewardResultSource,
         resultSourceHash = hashJson(source);
@@ -477,7 +478,7 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
           {
             verified: true,
             commitment: rewardHash(301),
-            period,
+            period: 7n,
             problems: [],
             assessment: {
               activity: 2,
@@ -498,7 +499,9 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
               scoringPolicy,
               ...change,
             },
+            ...evidence,
           },
+          ...others,
         ]) as never,
       });
       return (await live.qualifiers(offer)).map((entry) => entry.accountId);
@@ -571,7 +574,65 @@ test("Study is rewarded only under the scoring its policy names, and v5 only onc
       await rewarded(v5Policy, v5Scoring, begun, { startedAt: 59n }),
       [],
     );
-    assert.deepEqual(await rewarded(v5Policy, v5Scoring, begun, {}, 6n), []);
+    assert.deepEqual(
+      await rewarded(v5Policy, v5Scoring, begun, {}, { period: 6n }),
+      [],
+    );
+    // While a policy cannot be read, only a lesson it could pay stops the
+    // payout. Any other leaves what was sung for this song to be paid.
+    const sung = {
+      verified: true,
+      commitment: rewardHash(302),
+      period: 7n,
+      problems: [],
+      assessment: {
+        activity: 1,
+        lines: [{ status: "assessed", scoreBps: 9000 }],
+      },
+      result: {
+        learner: `0x${"66".repeat(20)}`,
+        grader,
+        activity: 1,
+        status: 1,
+        completedAt: 75n,
+        song,
+        qualificationPolicy: original.karaokePolicy,
+        scoringPolicy: textKey("karaoke-scoring/5"),
+      },
+    };
+    const besideSung = (
+      change: Record<string, unknown>,
+      evidence: Record<string, unknown> = {},
+    ) =>
+      rewarded(original.studyPolicy, v4Scoring, begun, change, evidence, [
+        sung,
+      ]);
+    await assert.rejects(besideSung({}), /public_ipfs_unavailable/);
+    const lesson = (status: string) => ({
+      assessment: {
+        activity: 2,
+        outcomes: [1, 2, 3, 4].map((sourceOrdinal) => ({
+          sourceOrdinal,
+          status,
+        })),
+      },
+    });
+    for (const [name, change, evidence] of [
+      ["another song", { song: { ...song, postId: rewardHash(9) } }],
+      ["before the offer", { startedAt: 40n, completedAt: 49n }],
+      ["after the offer", { completedAt: 90n }],
+      ["another grader", { grader: second }],
+      ["another policy", { qualificationPolicy: rewardHash(10) }],
+      ["unfinished", { status: 2 }],
+      ["failed", {}, lesson("incorrect")],
+      ["unverified", {}, { verified: false }],
+      ["unread", {}, { assessment: undefined }],
+    ] as [string, Record<string, unknown>, Record<string, unknown>?][])
+      assert.deepEqual(
+        await besideSung(change, evidence),
+        ["learner_02"],
+        name,
+      );
   } finally {
     await f.dispose();
   }

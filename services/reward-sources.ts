@@ -15,6 +15,7 @@ import {
   studySourceReader,
   studySourceAuthenticator,
 } from "../packages/records/study-source-authentication.ts";
+import { studyFirstPassScore } from "../packages/protocol/learning-results-v3.ts";
 import { qualifiesStudyResult } from "../packages/records/study-qualification.ts";
 import { rewardScore } from "../packages/protocol/payments.ts";
 import { songKeyOf, textKey } from "../packages/protocol/records.ts";
@@ -225,6 +226,39 @@ export function rewardResultSources(
   );
   return new Map(all.map((s) => [hashJson(s), s]));
 }
+/** What any result needs, whatever its policy says: verified, and for this
+ * offer's song and window from the source's grader. */
+function inRewardOffer(
+  e: PublicResultV3,
+  offer: RewardOfferInput,
+  source: AnyRewardResultSource,
+): boolean {
+  const r = e.result,
+    completed = Number(r.completedAt) * 1000;
+  return (
+    e.verified &&
+    r.grader.toLowerCase() === source.grader &&
+    completed >= offer.opensAt &&
+    completed < offer.cutoffAt &&
+    songKeyOf({ ...r.song, chainId: Number(r.song.chainId) }) === offer.songKey
+  );
+}
+/** Whether only the source's Study policy is left to decide a result. No known
+ * policy pays an unfinished or failed lesson, so those need no policy read. */
+function needsStudyPolicy(
+  e: PublicResultV3,
+  offer: RewardOfferInput,
+  source: AnyRewardResultSource,
+): boolean {
+  return (
+    inRewardOffer(e, offer, source) &&
+    e.assessment?.activity === 2 &&
+    e.result.activity === 2 &&
+    e.result.status === 1 &&
+    e.result.qualificationPolicy === source.studyPolicy &&
+    studyFirstPassScore(e.assessment.outcomes).qualifies
+  );
+}
 /** Uses the latest reconstructed revision; an earlier favorable result cannot be revived.
  * A Study result needs the source's own policy, and meets it as any record must. */
 export function qualifiesRewardResult(
@@ -233,17 +267,8 @@ export function qualifiesRewardResult(
   source: AnyRewardResultSource,
   study?: { policy: RewardStudyPolicy; v5Activation?: StudyGraderActivation },
 ): boolean {
-  const r = e.result,
-    completed = Number(r.completedAt) * 1000;
-  if (
-    !e.verified ||
-    !e.assessment ||
-    r.grader.toLowerCase() !== source.grader ||
-    completed < offer.opensAt ||
-    completed >= offer.cutoffAt ||
-    songKeyOf({ ...r.song, chainId: Number(r.song.chainId) }) !== offer.songKey
-  )
-    return false;
+  const r = e.result;
+  if (!e.assessment || !inRewardOffer(e, offer, source)) return false;
   if (e.assessment.activity === 2)
     return (
       study !== undefined &&
@@ -613,10 +638,7 @@ function composeRewardSources(
           }),
         },
       );
-      const study = results.some(
-        ({ result: r }) =>
-          r.activity === 2 && r.qualificationPolicy === scored.studyPolicy,
-      )
+      const study = results.some((e) => needsStudyPolicy(e, offer, scored))
         ? {
             policy: await rewardStudyPolicy(scored, scoredInput.reads),
             v5Activation: scoredInput.studyActivation,
