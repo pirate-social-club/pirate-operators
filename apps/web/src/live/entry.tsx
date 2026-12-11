@@ -801,6 +801,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       document.title = "Community";
     }
   }
+  // Reads of the feed overlap. One that began before the one on show is the
+  // older, and would bring back what that replaced.
+  let feedReads = 0,
+    feedShown = 0;
+  function showFeed(read: number, next: CommunityFeed): CommunityFeed {
+    const before = feed();
+    if (before?.communityId === next.communityId && read < feedShown)
+      return before;
+    feedShown = read;
+    const shown = renewFeed(before, next);
+    setFeed(shown);
+    return shown;
+  }
   function commitCapabilities(
     gen: number,
     caps: CommunityCapabilities | null,
@@ -851,6 +864,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   async function loadPublicCommunity(gen: number) {
+    const read = ++feedReads;
     const [config, community] = await Promise.all([
       get<CommunityClientConfig>("/.well-known/pirate-client.json"),
       get<PublicCommunityPayload>("/api/public/community"),
@@ -928,10 +942,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       typeof community.description === "string" ? community.description : "",
     );
     document.title = community.name;
-    setFeed((before) => renewFeed(before, posts));
+    const shown = showFeed(read, posts);
     setError(false);
     if (stagedReady) {
-      commitCapabilities(gen, stagedCapabilities!.caps, posts);
+      commitCapabilities(gen, stagedCapabilities!.caps, shown);
     } else {
       membership.sync();
     }
@@ -940,7 +954,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const capsNow = stagedReady ? stagedCapabilities!.caps : capabilities();
       const capsReadyNow = stagedReady || capabilitiesReady();
       if (requested.kind === "none" || (capsReadyNow && sessionReady())) {
-        syncActivity(posts, capsNow);
+        syncActivity(shown, capsNow);
         setOpening(false);
       }
     }
@@ -1166,12 +1180,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !boot() || !feed() || !["home", "community", "songs"].includes(view())
     ) return;
     feedRefreshInFlight = true;
+    const read = ++feedReads;
     void get<CommunityFeed>("/api/feed").then((posts) => {
       if (
-        posts.schema === "pirate.community-feed/1" && posts.communityId === boot()?.communityId &&
-        JSON.stringify(posts) !== JSON.stringify(feed())
+        posts.schema === "pirate.community-feed/1" &&
+        posts.communityId === boot()?.communityId
       )
-        setFeed((before) => renewFeed(before, posts));
+        showFeed(read, posts);
     }).catch(() => undefined).finally(() => {
       feedRefreshInFlight = false;
     });
@@ -1426,6 +1441,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
+              const read = ++feedReads;
               const posts = await get<CommunityFeed>("/api/feed");
               if (!owner.active()) return;
               if (
@@ -1434,7 +1450,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 !isValidFeedPosts(posts.posts)
               )
                 throw new Error("The published feed changed community.");
-              setFeed((before) => renewFeed(before, posts));
+              showFeed(read, posts);
             },
           }),
         );

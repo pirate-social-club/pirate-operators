@@ -7,7 +7,7 @@ import {
   createPostProjector,
   projectSongPosts,
 } from "../src/shell/decentralized-adapter.ts";
-import { renewFeed } from "../src/shell/renew-feed.ts";
+import { renewFeed, sameJson } from "../src/shell/renew-feed.ts";
 
 const feed = {
   schema: "pirate.community-feed/1",
@@ -106,4 +106,37 @@ test("a feed read again keeps its unchanged songs, and only those", () => {
   const elsewhere = { ...read(song("0xa")), communityId: "0xother" };
   assert.equal(renewFeed(before, elsewhere), elsewhere);
   assert.equal(renewFeed(null, before), before);
+});
+
+test("a song whose keys come in another order has not changed", () => {
+  const reversed = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(reversed)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .reverse()
+              .map(([key, inner]) => [key, reversed(inner)]),
+          )
+        : value;
+  const again = reversed(feed) as Feed;
+  assert.notEqual(JSON.stringify(again), JSON.stringify(feed));
+  assert.equal(renewFeed(feed, again), feed);
+  const grown = { ...again, livePosts: [] };
+  assert.equal(renewFeed(feed, grown).posts[0], feed.posts[0]);
+});
+
+test("JSON is the same only when all of it is", () => {
+  assert.ok(sameJson({ a: [1, { b: null }], c: "" }, { c: "", a: [1, { b: null }] }));
+  for (const [a, b] of [
+    [[1, 2], [2, 1]],
+    [[1], [1, 2]],
+    [[], {}],
+    [{ a: 1 }, { a: 1, b: 1 }],
+    [{ a: undefined }, { b: undefined }],
+    [{ a: null }, { a: {} }],
+    [{ a: 0 }, { a: "0" }],
+    [{ a: { b: [{ c: 1 }] } }, { a: { b: [{ c: 2 }] } }],
+  ])
+    assert.ok(!sameJson(a, b), JSON.stringify([a, b]));
 });
