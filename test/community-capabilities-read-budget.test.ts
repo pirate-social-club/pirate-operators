@@ -330,4 +330,33 @@ test("shared checkReleaseReady keeps upload path fresh re-reads while capabiliti
   const wrongSigner = await callCaps();
   assert.equal(wrongSigner.upload, false);
   assert.equal(wrongSigner.publication, false);
+
+  // The app asks here first which Home to show: the same answer, for the same
+  // single read, and never a reason to keep the community from loading.
+  const callClient = async (dance: CommunityDependencies["privateDance"]) => {
+    const reads = configCalls;
+    const res = await communityFetch(
+      new Request(`${web2Deployment.origin}/.well-known/pirate-client.json`),
+      env,
+      { ...ports, privateDance: dance },
+    );
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(configCalls, reads + 1);
+    return (await res.json()) as Record<string, unknown>;
+  };
+  danceCapabilityVerifyFlags = [];
+  assert.equal((await callClient(() => mockDance)).publicVideo, true);
+  assert.deepEqual(danceCapabilityVerifyFlags, []);
+  const silent = { ...mockDance, hasPublicPosting: false } as CommunityPrivateDance;
+  for (const dance of [
+    undefined,
+    () => silent,
+    () => Promise.reject(new Error("dance_private_v2_runtime_required")),
+  ]) {
+    const client = await callClient(dance);
+    assert.equal("publicVideo" in client, false);
+    assert.equal(client.communityId, config.communityId);
+  }
+  assert.equal(freshCalls, 0);
+  assert.equal(danceCurrentCalls, 0);
 });

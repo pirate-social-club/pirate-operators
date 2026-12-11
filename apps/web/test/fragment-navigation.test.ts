@@ -16,6 +16,7 @@ test("same-document owned fragment navigation preserves context and target prece
   assert.equal(next.searchParams.get("language"), "fr");
   for (const destination of [
     "/#/account",
+    "/#/community",
     "/#/songs",
     "/#song-post",
     "/#profile-author",

@@ -7,6 +7,7 @@ import {
   createPostProjector,
   projectSongPosts,
 } from "../src/shell/decentralized-adapter.ts";
+import { renewFeed, sameJson } from "../src/shell/renew-feed.ts";
 
 const feed = {
   schema: "pirate.community-feed/1",
@@ -73,4 +74,69 @@ test("projectSongPosts stays pure: callers never share or mutate rows", () => {
   assert.notEqual(second[0], first[0]);
   assert.equal(first[0]!.authorHandle, "Author One");
   assert.equal(second[0]!.authorHandle, "User 6Q5JFR");
+});
+
+test("a feed read again keeps its unchanged songs, and only those", () => {
+  const project = createPostProjector();
+  const song = (postId: string, title = postId) => ({
+    ...feed.posts[0]!,
+    manifest: { ...feed.posts[0]!.manifest, postId, title },
+  });
+  const read = (...posts: Feed["posts"]) =>
+    JSON.parse(JSON.stringify({ ...feed, posts })) as Feed;
+  const before = read(song("0xa"), song("0xb"), song("0xc"));
+  const [a, , c] = project(before);
+  const next = renewFeed(before, {
+    ...read(song("0xnew"), song("0xc"), song("0xa"), song("0xb", "Renamed")),
+    livePosts: [],
+  });
+  assert.deepEqual(next.livePosts, []);
+  const after = project(next);
+  assert.deepEqual(
+    after.map(({ id, title }) => [id, title]),
+    [
+      ["0xnew", "0xnew"],
+      ["0xc", "0xc"],
+      ["0xa", "0xa"],
+      ["0xb", "Renamed"],
+    ],
+  );
+  assert.equal(after[1], c);
+  assert.equal(after[2], a);
+  const elsewhere = { ...read(song("0xa")), communityId: "0xother" };
+  assert.equal(renewFeed(before, elsewhere), elsewhere);
+  assert.equal(renewFeed(null, before), before);
+});
+
+test("a song whose keys come in another order has not changed", () => {
+  const reversed = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(reversed)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .reverse()
+              .map(([key, inner]) => [key, reversed(inner)]),
+          )
+        : value;
+  const again = reversed(feed) as Feed;
+  assert.notEqual(JSON.stringify(again), JSON.stringify(feed));
+  assert.equal(renewFeed(feed, again), feed);
+  const grown = { ...again, livePosts: [] };
+  assert.equal(renewFeed(feed, grown).posts[0], feed.posts[0]);
+});
+
+test("JSON is the same only when all of it is", () => {
+  assert.ok(sameJson({ a: [1, { b: null }], c: "" }, { c: "", a: [1, { b: null }] }));
+  for (const [a, b] of [
+    [[1, 2], [2, 1]],
+    [[1], [1, 2]],
+    [[], {}],
+    [{ a: 1 }, { a: 1, b: 1 }],
+    [{ a: undefined }, { b: undefined }],
+    [{ a: null }, { a: {} }],
+    [{ a: 0 }, { a: "0" }],
+    [{ a: { b: [{ c: 1 }] } }, { a: { b: [{ c: 2 }] } }],
+  ])
+    assert.ok(!sameJson(a, b), JSON.stringify([a, b]));
 });

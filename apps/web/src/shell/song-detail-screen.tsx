@@ -263,7 +263,7 @@ function CommentComposerBar(props: {
 export function SongDetailScreen(props: SongDetailScreenProps) {
   const [earnOpen, setEarnOpen] = createSignal(false);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
-  const communityHref = () => props.communityHref ?? "/#/";
+  const communityHref = () => props.communityHref ?? "/#/community";
   const state = () =>
     props.loading
       ? "loading"

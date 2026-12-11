@@ -252,11 +252,14 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         )!
         .click();
       await settle();
-      const resume = Array.from(root.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Check and resume",
-      );
-      check(resume, "existing native recovery action missing");
-      resume.click();
+      const resume = () =>
+        Array.from(root.querySelectorAll("button")).find(
+          (button) => button.textContent?.trim() === "Check and resume",
+        );
+      check(resume(), "existing native recovery action missing");
+      // Opening the status checks the job first, and holds the button meanwhile.
+      await until(() => resume()?.disabled === false);
+      resume()!.click();
       await until(() => f.calls.some((call) => call.path.endsWith("/resume")));
       f.failReads(true);
       app.route("home");

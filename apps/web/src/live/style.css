@@ -11,6 +11,7 @@
 @source "../wallet/";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/navigation/";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/sheet/";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/";
@@ -71,6 +72,16 @@ button:disabled {
   color: var(--info);
   font-size: 13px;
   min-height: 24px;
+}
+/* Home has no room above its videos. */
+.live-status-over {
+  position: absolute;
+  z-index: 50;
+  inset: calc(env(safe-area-inset-top) + 4rem) 1rem auto;
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--card);
 }
 .live-error {
   color: var(--destructive-text);

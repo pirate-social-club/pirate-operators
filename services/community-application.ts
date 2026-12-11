@@ -1939,6 +1939,37 @@ async function communityFetchBusiness(
       });
     }
     const config = await configuration();
+    /** The Dance runtime this release installed, or null when its inputs do
+     * not verify. */
+    const danceRuntime = async () => {
+      if (
+        !ports.privateDance ||
+        (web2 &&
+          !hasProvidedDance &&
+          env.DANCE_PRODUCTION_INPUTS === undefined &&
+          (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
+      )
+        return null;
+      try {
+        const runtime = await ports.privateDance(config);
+        if (
+          web2 &&
+          privatePractice?.activities.dance &&
+          !env.DANCE_PRODUCTION_INPUTS
+        ) {
+          insist(
+            runtime.privateV2 &&
+              runtime.privateV2.policyHash ===
+                privatePractice.activities.dance.policyHash,
+            "dance_private_v2_runtime_required",
+            503,
+          );
+        }
+        return runtime;
+      } catch {
+        return null;
+      }
+    };
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"
@@ -1952,6 +1983,7 @@ async function communityFetchBusiness(
         defaultLanguage: "en",
         supportedLanguages: ["en"],
         mirrors: configuredMirrors(env.COMMUNITY_MIRRORS_JSON),
+        ...((await danceRuntime())?.hasPublicPosting ? { publicVideo: true } : {}),
       };
       return reply(boot);
     }
@@ -1968,38 +2000,18 @@ async function communityFetchBusiness(
       let publicVideo = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
       const checkDance = async () => {
-        if (
-          !ports.privateDance ||
-          (web2 &&
-            !hasProvidedDance &&
-            env.DANCE_PRODUCTION_INPUTS === undefined &&
-            (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
-        )
-          return;
+        const runtime = await danceRuntime();
+        if (!runtime) return;
+        // The installed private-v2 runtime admits every signed-in account (no
+        // join gate) with no release-baked per-member grant, whatever the
+        // song's remix terms; other runtimes advertise public video only when
+        // their explicit posting port is composed.
+        publicVideo = runtime.hasPublicPosting;
         try {
-          const runtime = await ports.privateDance(config);
-          if (
-            web2 &&
-            privatePractice?.activities.dance &&
-            !env.DANCE_PRODUCTION_INPUTS
-          ) {
-            insist(
-              runtime.privateV2 &&
-                runtime.privateV2.policyHash ===
-                  privatePractice.activities.dance.policyHash,
-              "dance_private_v2_runtime_required",
-              503,
-            );
-          }
-          // The installed private-v2 runtime admits every signed-in account (no
-          // join gate) with no release-baked per-member grant, whatever the
-          // song's remix terms; other runtimes advertise public video only when
-          // their explicit posting port is composed.
-          publicVideo = runtime.hasPublicPosting;
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
         } catch {
-          /* Fail closed when Dance or public-video runtime inputs do not verify. */
+          /* Fail closed when Dance inputs do not verify. */
         }
       };
       const [, , creatorConnection] = await Promise.all([
