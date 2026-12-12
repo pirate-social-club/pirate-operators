@@ -93,8 +93,21 @@ export async function publicSongs(
   config: CommunityConfig,
   ports: PublicReadPorts,
   postId?: string,
+  snapshot?: import("../packages/community-media/video-post.ts").VideoHead,
 ) {
-  const { history, head } = await syncPublicSongs(db, config, ports);
+  // The cursor can be ahead of the video snapshot. Never substitute its
+  // newer Song revision for the one visible at the requested height.
+  const { history, head: indexedThrough } = await syncPublicSongs(db, config, ports);
+  const head = snapshot?.blockNumber ?? indexedThrough;
+  if (snapshot) {
+    insist(
+      head >= ports.profile.deploymentBlock && head <= indexedThrough,
+      "posts_not_confirmed",
+      503,
+    );
+    const block = await ports.client.getBlock({ blockNumber: head });
+    insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
+  }
   const records = await indexedPublicPosts(
     db,
     ports.client,
@@ -116,6 +129,10 @@ export async function publicSongs(
       if(!ack) {if(postId) insist(false,"catalog_pending",503);continue;}
     }
     visible.push(record);
+  }
+  if (snapshot) {
+    const block = await ports.client.getBlock({ blockNumber: head });
+    insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
   }
   return visible;
 }

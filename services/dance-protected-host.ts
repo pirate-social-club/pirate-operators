@@ -128,18 +128,20 @@ export function createCommunityMediaReferenceAccess(input: {
       409,
     );
 
-    const canonicalSong = await input.song(record.songKey, record.songRevision);
-    insist(
-      canonicalSong.communityId === communityId &&
-        canonicalSong.songKey === record.songKey &&
-        canonicalSong.songRevision === record.songRevision &&
-        canonicalSong.audioSha256 === record.audioSha256 &&
-        record.startSample + record.durationSamples <=
-          canonicalSong.durationSamples,
-      "dance_reference_changed",
-      409,
-    );
-
+    const checkSong: CommunityMediaPorts["song"] = async (_key, _revision, head) => {
+      const canonicalSong = await input.song(record.songKey, record.songRevision, head);
+      insist(
+        canonicalSong.communityId === communityId &&
+          canonicalSong.songKey === record.songKey &&
+          canonicalSong.songRevision === record.songRevision &&
+          canonicalSong.audioSha256 === record.audioSha256 &&
+          record.startSample + record.durationSamples <=
+            canonicalSong.durationSamples,
+        "dance_reference_changed",
+        409,
+      );
+      return canonicalSong;
+    };
     if (record.publicationConsent) {
       const video = input.publicVideo;
       insist(video, "dance_public_reference_unavailable", 410);
@@ -147,13 +149,15 @@ export function createCommunityMediaReferenceAccess(input: {
       // Only a fresh, verified post may grant access to this routine.
       const config = await video.currentConfiguration();
       try {
-        await verifiedVideo(record, config, video.reads, async () => canonicalSong);
+        await verifiedVideo(record, config, video.reads, checkSong);
       } catch (error) {
         if (!(error instanceof CommunityError) ||
             !["video_post_missing", "video_post_unavailable", "video_song_changed",
               "video_manifest_invalid"].includes(error.code)) throw error;
         throw new CommunityError("dance_public_reference_unavailable", 410);
       }
+    } else {
+      await checkSong(record.songKey, record.songRevision);
     }
     const now = clock();
     insist(row.expires_at > now + 2_000, "dance_reference_access_expired", 410);

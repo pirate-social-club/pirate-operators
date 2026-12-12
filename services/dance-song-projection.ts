@@ -83,7 +83,10 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     503,
   );
   const probe = input.probe ?? probeDanceSongAudio;
-  async function verifiedSongs(postId?: string) {
+  async function verifiedSongs(
+    postId?: string,
+    head?: import("../packages/community-media/video-post.ts").VideoHead,
+  ) {
     const fresh = await input.currentConfiguration();
     insist(
       canonical(fresh) === canonical(config),
@@ -104,7 +107,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       ...input.reads,
       configurationHistory: async () => history,
     };
-    return publicSongs(input.db, fresh, reads, postId);
+    return publicSongs(input.db, fresh, reads, postId, head);
   }
   async function measurePost(post: Awaited<ReturnType<typeof publicSongs>>[number]["post"]) {
     insist(
@@ -159,10 +162,10 @@ export function createDancePublishedSongProjection(
   input: DancePublishedSongProjectionInput,
 ): CommunityMediaPorts["song"] {
   const { config, verifiedSongs, measurePost } = validatedProjectionScope(input);
-  return async (songKey, songRevision) => {
+  return async (songKey, songRevision, head) => {
     bytes32(songKey);
     insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
-    const records = await verifiedSongs();
+    const records = await verifiedSongs(undefined, head);
     const matches = records.filter(({ post }) =>
       songKeyOf({
         chainId: config.chainId,

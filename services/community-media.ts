@@ -17,7 +17,7 @@ import type {
   MediaStatus,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import { verifiedVideo } from "../packages/community-media/video-post.ts";
+import { verifiedVideo, type VideoHead } from "../packages/community-media/video-post.ts";
 import {
   MEDIA_VERSION,
   VIDEO_CONSENT,
@@ -57,8 +57,8 @@ export class CommunityMedia {
   async actor(actor: MediaActor) {
     requireMedia(await this.ports.active(actor), "media_account_inactive", 403);
   }
-  async song(record: MediaBinding) {
-    const song = await this.ports.song(record.songKey, record.songRevision);
+  async song(record: MediaBinding, head?: VideoHead) {
+    const song = await this.ports.song(record.songKey, record.songRevision, head);
     requireMedia(
       song.communityId === record.communityId &&
         song.songKey === record.songKey &&
@@ -286,14 +286,14 @@ export class CommunityMedia {
     requireMedia(record.accountId === actor.accountId, "media_not_found", 404);
     return record;
   }
-  async usable(record: MediaRecord) {
+  async usable(record: MediaRecord, head?: VideoHead) {
     requireMedia(
       !terminal(record) && this.ports.now() < record.expiresAt,
       "media_unavailable",
       410,
     );
     await this.actor({ accountId: record.accountId });
-    const song = await this.song(record);
+    const song = await this.song(record, head);
     if (record.publicSong) {
       requireMedia(
         song.publication &&
@@ -515,12 +515,7 @@ export class CommunityMedia {
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {
       try {
-        const song = await this.usable(record);
-        if (
-          !(await this.visibility({ accountId: record.accountId }, song))
-            .allowed
-        )
-          continue;
+        let song: PublishedMediaSong | undefined;
         if (record.publicationConsent) {
           const video = this.ports.video;
           if (!video) continue;
@@ -528,9 +523,16 @@ export class CommunityMedia {
             record,
             await video.currentConfiguration(),
             video.reads,
-            async () => song,
+            async (_key, _revision, head) => {
+              song = await this.usable(record, head);
+              return song;
+            },
           );
+        } else {
+          song = await this.usable(record);
         }
+        if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed)
+          continue;
         items.push({
           id: record.id,
           ...(record.videoPost?.transactionHash

@@ -30,7 +30,11 @@ export interface CommunityMediaPorts {
   bucket: R2Bucket;
   now(): number;
   active(actor: MediaActor): Promise<boolean>;
-  song(key: string, revision: number): Promise<PublishedMediaSong>;
+  song(
+    key: string,
+    revision: number,
+    head?: import("../packages/community-media/video-post.ts").VideoHead,
+  ): Promise<PublishedMediaSong>;
   /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
   songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
   /** Ordinary public-video authority for a signed-in community account (no join

@@ -108,12 +108,15 @@ export function ownerPostsFixture(
     readContract: async ({
       functionName,
       args,
+      blockNumber,
     }: {
+      blockNumber?: bigint;
       functionName: string;
       args?: readonly unknown[];
     }) => {
       if (functionName === "directory") return config.directory;
       const found = minedTx()
+        .filter((t) => blockNumber === undefined || t.block <= blockNumber)
         .map((t) => decode(t.raw))
         .reverse()
         .find((p) => p.communityId === args?.[0] && p.postId === args?.[1]);
