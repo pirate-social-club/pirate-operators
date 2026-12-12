@@ -20,6 +20,12 @@ import {
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
+import {
+  claimOwnerWindow,
+  ownerGrantDigest,
+  reserveOwnerBudget,
+  validateOwnerGrant,
+} from "../packages/release/owner-grant.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 
 async function setup(t: TestContext) {
@@ -306,6 +312,108 @@ test("an owner Song passes application retained-state validation after publicati
   );
   assert.equal(growth.spending_reservations, 1);
 });
+
+for (const outcome of ["confirmed", "dropped", "duplicate holds"]) {
+  test(`withdrawal across grant renewal with ${outcome}`, async (t) => {
+    const f = await setup(t);
+    const dropped = outcome === "dropped";
+    const id = await f.queue("renew_grant");
+    await f.service.process(id);
+    f.posts.mine();
+    await f.service.process(id);
+    assert.equal((await f.repository.get(id)).state, "ready");
+    const send = f.posts.client.sendRawTransaction;
+    f.posts.client.sendRawTransaction = async (input) => {
+      f.sent.push(input.serializedTransaction);
+      if (dropped && f.sent.length === 1) throw Error("offline dropped hide");
+      return send(input);
+    };
+    await f.service.withdraw(id, actor);
+    const hide = (await f.repository.get(id)).videoPost!.hide!;
+    const fees = async () =>
+      (
+        await f.posting.db
+          .prepare(
+            "SELECT period,status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'",
+          )
+          .bind(hide.operation_id + ":fee")
+          .all<{
+            period: string;
+            status: string;
+            actual: string | null;
+          }>()
+      ).results;
+    const prior = f.owner.grant;
+    const period = `${prior.validFrom}-${prior.expiresAt}`;
+    assert.deepEqual(await fees(), [
+      { period, status: "reserved", actual: null },
+    ]);
+    t.mock.timers.enable({ apis: ["Date"], now: prior.expiresAt * 1000 });
+    f.setNow(f.now() + 3_600_000);
+    const restarted = new CommunityMedia(f.service.ports);
+    if (dropped) {
+      await restarted.recover();
+      assert.equal(f.sent.length, 1);
+    }
+    const next = {
+      ...prior,
+      validFrom: prior.expiresAt + 60,
+      expiresAt: prior.expiresAt + 3600,
+    };
+    next.sha256 = ownerGrantDigest(next);
+    f.posting.ownerGrant = validateOwnerGrant(next);
+    f.posting.bounds = { ...f.posting.bounds, expiresAt: next.expiresAt };
+    if (dropped) {
+      // The replacement attachment is present, but not yet valid.
+      await restarted.recover();
+      assert.equal(f.sent.length, 1);
+    }
+    t.mock.timers.setTime(next.validFrom * 1000);
+    await claimOwnerWindow(f.posting.db, next);
+    if (outcome === "duplicate holds") {
+      // Reproduce a persisted double reservation from an older service.
+      await reserveOwnerBudget(
+        f.posting.db,
+        next,
+        "post_fee_wei",
+        hide.operation_id + ":fee",
+        hide.request_hash,
+        JSON.parse(hide.prepared_json).payload.maximumFee,
+      );
+      f.posts.mine();
+      const before = await fees();
+      assert.equal(before.length, 2);
+      await restarted.recover();
+      assert.equal((await f.repository.get(id)).erasePending, true);
+      assert.deepEqual(await fees(), before);
+      assert.equal(f.sent.length, 1);
+      return;
+    }
+    if (dropped) {
+      await restarted.recover();
+      assert.deepEqual(f.sent, [f.sent[0], f.sent[0]]);
+    }
+    f.posts.mine();
+    await restarted.recover();
+    await restarted.recover();
+    assert.equal((await f.repository.get(id)).erasePending, false);
+    assert.deepEqual(
+      (await f.logs()).map((e) => e.args.revision),
+      [1n, 2n],
+    );
+    const receipt = await f.posts.client.getTransactionReceipt({
+      hash: keccak256(f.sent[0]!),
+    });
+    assert.deepEqual(await fees(), [
+      {
+        period,
+        status: "settled",
+        actual: String(receipt.gasUsed * receipt.effectiveGasPrice),
+      },
+    ]);
+    assert.deepEqual(await heldFees(f.posting), []);
+  });
+}
 
 for (const ownerGrant of [false, true]) {
   test(`historical Song preserves replay with lagging counts (owner grant ${ownerGrant})`, async (t) => {

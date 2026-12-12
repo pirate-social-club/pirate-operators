@@ -31,6 +31,8 @@ import {
 import { syncPublicPosts, indexedPublicPosts } from "./post-index.ts";
 import { configureBudget, reserveBudget, settleBudget, type ReservationCondition } from "./budgets.ts";
 import {
+  ownerBudgetKey,
+  requireOwnerGrantTime,
   reserveOwnerBudget,
   settleOwnerBudget,
   type OwnerBudgetGrant,
@@ -84,6 +86,7 @@ function intent(operation: ExternalOperation, ports: PostingPorts): FirstPublica
 }
 async function authorize(ports: PostingPorts) {
   const fresh = await ports.currentConfiguration();
+  if (ports.videoRevision && ports.ownerGrant) requireOwnerGrantTime(ports.ownerGrant);
   insist(
     canonical(fresh) === canonical(ports.config) &&
       ports.publisher.address.toLowerCase() === fresh.publisher,
@@ -310,6 +313,105 @@ const budgetKeys = (ports: PostingPorts, asset: string) => [
     asset,
   },
 ];
+// A hide may be mined or retried after the owner renews. Its signed bytes
+// and fee hold still belong to the first window. Never guess between holds.
+async function videoFee(operation: ExternalOperation, ports: PostingPorts) {
+  insist(
+    ports.videoRevision && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  const key = ownerBudgetKey(ports.ownerGrant, "post_fee_wei");
+  const { results } = await ports.db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT scope,period,request_hash,amount,status FROM spending_reservations
+       WHERE reservation_id=? AND asset='post_fee_wei' LIMIT 2`,
+    )
+    .bind(operation.operation_id + ":fee")
+    .all<{
+      scope: string;
+      period: string;
+      request_hash: string;
+      amount: string;
+      status: string;
+    }>();
+  const row = results[0];
+  if (!row) return;
+  const [start, end] = row.period.split("-").map(Number);
+  insist(
+    results.length === 1 &&
+      row.scope === key.scope &&
+      (row.period === key.period ||
+        (start !== undefined &&
+          end !== undefined &&
+          Number.isSafeInteger(start) &&
+          start > 0 &&
+          start < end &&
+          end <= ports.ownerGrant.validFrom &&
+          row.period === `${start}-${end}`)) &&
+      row.request_hash === operation.request_hash &&
+      row.amount === preparedOperation(operation).payload.maximumFee,
+    "video_fee_reservation_conflict",
+    409,
+  );
+  return { key: { ...key, period: row.period }, status: row.status };
+}
+
+export async function settleVideoFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  actual: string,
+) {
+  const held = await videoFee(operation, ports);
+  insist(held, "reservation_missing", 409);
+  await settleBudget(
+    ports.db,
+    operation.operation_id + ":fee",
+    [held.key],
+    actual,
+  );
+}
+
+async function reserveVideoFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  maximumFee: string,
+) {
+  const held = await videoFee(operation, ports);
+  if (held) {
+    insist(held.status === "reserved", "video_fee_already_settled", 409);
+    return;
+  }
+  const id = operation.operation_id + ":fee";
+  // An older worker may still be reserving in the preceding window. The
+  // predicate and the owner admission check commit with the new reservation.
+  const grant = ports.ownerGrant!;
+  const key = ownerBudgetKey(grant, "post_fee_wei");
+  await reserveOwnerBudget(
+    ports.db,
+    grant,
+    "post_fee_wei",
+    id,
+    operation.request_hash,
+    maximumFee,
+    undefined,
+    async () => {
+      const extra = await ports.ownerReservationCondition?.(
+        operation,
+        maximumFee,
+      );
+      const distinct = `NOT EXISTS(SELECT 1 FROM spending_reservations
+        WHERE reservation_id=? AND asset='post_fee_wei' AND (scope<>? OR period<>?))`;
+      return {
+        clause: extra ? `(${extra.clause}) AND ${distinct}` : distinct,
+        binds: [...(extra?.binds ?? []), id, key.scope, key.period],
+        code: extra?.code ?? "video_fee_reservation_conflict",
+      };
+    },
+  );
+}
+
 async function observed(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -341,7 +443,9 @@ async function observed(
       "publication_actual_fee_exceeds_cap",
       503,
     );
-    if (ports.ownerGrant)
+    if (ports.videoRevision)
+      await settleVideoFee(operation, ports, cost.toString());
+    else if (ports.ownerGrant)
       // Needs only the reservation, so it also settles after the window ends.
       await settleOwnerBudget(
         ports.db,
@@ -395,6 +499,11 @@ async function settleUnsentFee(
   operation: ExternalOperation,
   ports: PostingPorts,
 ) {
+  if (ports.videoRevision) {
+    const held = await videoFee(operation, ports);
+    if (held) await settleBudget(ports.db, operation.operation_id + ":fee", [held.key], "0");
+    return;
+  }
   if (ports.ownerGrant && (await feeReserved(operation, ports)))
     await settleOwnerBudget(
       ports.db,
@@ -451,7 +560,8 @@ export async function executePosting(
     // no reservation exists for this operation, and none is ever made before
     // broadcast: the transaction was never sent, so the job holds.
     try {
-      await reserveOwnerBudget(
+      if (ports.videoRevision) await reserveVideoFee(operation, ports, tx.maximumFee);
+      else await reserveOwnerBudget(
         ports.db,
         ports.ownerGrant,
         "post_fee_wei",
@@ -523,6 +633,7 @@ export async function executePosting(
       throw new CommunityError("publication_nonce_conflict", 409);
     }
   }
+  if (ports.videoRevision && ports.ownerGrant) requireOwnerGrantTime(ports.ownerGrant);
   try {
     const hash = await ports.client.sendRawTransaction({
       serializedTransaction: tx.raw,
