@@ -446,6 +446,8 @@ export function OriginalVideoReviewSurface(
     <ActionFooterShell
       class="bg-background text-foreground"
       footer={
+        <div class="mx-auto grid w-full max-w-4xl gap-2">
+        <p class="text-sm text-muted-foreground">Posting makes this video public on IPFS with a permanent blockchain record. Copies can remain after removal.</p>
         <Button
           class="mx-auto flex w-full max-w-4xl"
           disabled={props.submitting || props.publishDisabled}
@@ -455,6 +457,7 @@ export function OriginalVideoReviewSurface(
         >
           {props.submitLabel ?? "Post"}
         </Button>
+        </div>
       }
       fullViewport
       header={

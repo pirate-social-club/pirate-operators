@@ -33,6 +33,7 @@ import { MemorySqliteD1 } from "./dance-sqlite-fixture.ts";
 async function makeMovingHeadFixture(options: {
   seedCursor?: { nextBlock: string; checkpointHash: string | null } | null;
   seedPostRow?: boolean;
+  extraEvents?: { kind: 0 | 1; count: number };
   latestBlock?: bigint;
   registrationBlock?: bigint;
 } = {}) {
@@ -275,7 +276,14 @@ async function makeMovingHeadFixture(options: {
         toBlock: args.toBlock,
       });
       if (args.fromBlock <= postBlock && postBlock <= args.toBlock) {
-        return [publishedLog];
+        const extra = options.extraEvents;
+        if (!extra) return [publishedLog];
+        const events = Array.from({ length: extra.count }, (_, index) => ({
+          ...publishedLog,
+          logIndex: index + 1,
+          args: { ...publishedLog.args, kind: extra.kind, postId: dh(1000 + index) },
+        }));
+        return [publishedLog, ...events];
       }
       return [];
     },
@@ -559,4 +567,39 @@ test("reorg checkpoint mismatch and malformed cursor fail closed", async (t) => 
       checkpoint_hash: badCheckpoint,
     });
   }
+});
+
+test("a song remains discoverable among more than 100 video revisions", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 104n,
+    registrationBlock: 95n,
+    extraEvents: { kind: 1, count: 101 },
+  });
+  t.after(() => f.close());
+
+  const pub = await f.resources.publication(f.songKey, f.selected);
+  assert.equal(pub.title, "Moving Head Song");
+  assert.equal(f.readCursor()?.next_block, "104");
+  assert.equal(f.readCursor()?.checkpoint_hash, f.hashForBlock(103n));
+  const rows = f.db.sqlite.prepare("SELECT post_id FROM public_post_revisions").all();
+  assert.deepEqual(rows.map((row) => row.post_id), [f.post.postId]);
+});
+
+test("an oversized song page still fails before advancing the index", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 104n,
+    registrationBlock: 95n,
+    extraEvents: { kind: 0, count: 100 },
+  });
+  t.after(() => f.close());
+
+  await assert.rejects(
+    f.resources.publication(f.songKey, f.selected),
+    { message: "public_index_page_too_large", status: 503 },
+  );
+  assert.equal(f.readCursor(), undefined);
 });

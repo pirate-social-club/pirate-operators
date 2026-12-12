@@ -51,6 +51,8 @@ export interface PostingBounds {
   expiresAt: number;
 }
 export interface PostingPorts {
+  /** Only the video queue selects this. Song requests cannot select a kind. */
+  videoRevision?: 1 | 2;
   db: D1Database;
   client: PublicClient;
   publisher: PrivateKeyAccount;
@@ -67,10 +69,11 @@ export interface PostingPorts {
   ownerReservationCondition?(operation:ExternalOperation,requested:string):Promise<ReservationCondition>;
   beforeBroadcast?(operation:ExternalOperation):Promise<void>;
 }
-function intent(operation: ExternalOperation): FirstPublication {
+function intent(operation: ExternalOperation, ports: PostingPorts): FirstPublication {
   const request = object(JSON.parse(operation.request_json)),
     publication = object(request.publication);
   return {
+    ...(ports.videoRevision ? { videoRevision: ports.videoRevision } : {}),
     communityId: bytes32(publication.communityId),
     postId: bytes32(publication.postId),
     authorId: bytes32(publication.authorId),
@@ -98,7 +101,7 @@ export async function preparePosting(
   ports: PostingPorts,
 ): Promise<PreparedOperation> {
   await authorize(ports);
-  const publication = intent(operation),
+  const publication = intent(operation, ports),
     head = await verifiedPostsHead(ports.client, ports.profile, ports.config);
   // A pre-existing exact stable post is observed, never purchased again.
   let exists = false;
@@ -110,18 +113,20 @@ export async function preparePosting(
       args: [publication.communityId, publication.postId],
       blockNumber: head,
     });
-    exists = true;
+    exists = ports.videoRevision !== 2;
     insist(
+      row.kind === (ports.videoRevision ? 1 : 0) &&
       row.revision === 1n &&
         row.authorId === publication.authorId &&
-        row.configurationRevision ===
+        (ports.videoRevision === 2 || (row.configurationRevision ===
           BigInt(publication.configurationRevision) &&
         row.manifestSha256 === publication.manifestSha256 &&
-        row.manifestURI === publication.manifestURI,
+        row.manifestURI === publication.manifestURI)),
       "existing_post_conflict",
       409,
     );
   } catch (error) {
+    if (ports.videoRevision === 2) throw error;
     const cause =
       error instanceof BaseError
         ? error.walk((e) => e instanceof ContractFunctionRevertedError)
@@ -135,6 +140,9 @@ export async function preparePosting(
       throw error;
   }
   if (exists) {
+    // Video jobs persist their signed bytes before dispatch. An existing
+    // revision without that journal is never authority to buy another.
+    insist(!ports.videoRevision, "existing_post_conflict", 409);
     const scan = await syncPublicPosts(
       ports.db,
       ports.client,
@@ -213,7 +221,7 @@ async function signed(operation: ExternalOperation, ports: PostingPorts) {
   );
   const raw = prepared.replay.signedTransaction as TransactionSerializedLegacy,
     tx = parseTransaction(raw),
-    publication = intent(operation);
+    publication = intent(operation, ports);
   insist(
     tx.type === "legacy" &&
       tx.gas !== undefined &&
@@ -261,7 +269,7 @@ async function observed(
       ports.config,
       hash,
       ports.config.publisher,
-      intent(operation),
+      intent(operation, ports),
     );
   if (!value) return null;
   if (prepared.replay.kind === "same_signed_transaction") {

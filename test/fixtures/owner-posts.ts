@@ -115,6 +115,7 @@ export function ownerPostsFixture(
       if (functionName === "directory") return config.directory;
       const found = minedTx()
         .map((t) => decode(t.raw))
+        .reverse()
         .find((p) => p.communityId === args?.[0] && p.postId === args?.[1]);
       if (!found)
         throw new ContractFunctionRevertedError({

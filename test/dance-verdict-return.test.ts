@@ -1062,7 +1062,7 @@ async function setupFixture(
   let seq = 0;
   async function recordAndSubmit(
     user: Awaited<ReturnType<typeof signIn>>,
-    opts: { showPubliclyIfPassed: boolean; delayBeforeSubmitMs?: number },
+    opts: { showPubliclyIfPassed: boolean; delayBeforeSubmitMs?: number; informed?: boolean },
   ) {
     seq++;
     const catRes = await apiCall(`/api/dance/catalogue?songKey=${encodeURIComponent(songKey)}`, {
@@ -1158,6 +1158,7 @@ async function setupFixture(
         mediaId: takeMedia.id,
         recordingSha256: `0x${takeSha}`,
         showPubliclyIfPassed: opts.showPubliclyIfPassed,
+        ...(opts.informed ? {publicationConsent:"pirate.public-video/1"} : {}),
       }),
     });
     assert.equal(submitRes.status, 200, `submit failed: ${await submitRes.clone().text()}`);
@@ -3050,4 +3051,41 @@ test("deterministic terminal cleanup (v5): single joined snapshot prevents split
     "confirmed terminal non-release must sweep late orphan under release prefix",
   );
   assert.deepEqual((await f.bucket.list({ prefix: deniedPrefix })).objects, []);
+});
+
+test("a pending default-on review cannot publish after upgrade, a new informed Pass queues only the copied rendition", async t => {
+  const f = await setupFixture(t, {withPublisher:true,withOffer:true});
+  const legacy = await f.recordAndSubmit(f.dancerA,{showPubliclyIfPassed:true});
+  const service = f.getDance().media;
+  const song = service.ports.song;
+  service.ports.song = async (...args) => ({...await song(...args),publication:{postId:"0x"+"a1".repeat(32),manifestSha256:"0x"+"b2".repeat(32)}});
+  service.ports.video = {
+    reads:f.reads,
+    currentConfiguration: async()=>f.currentConfig(),
+    posting:()=>{ throw Error("offline"); },
+    pin:async ()=>{throw Error("offline");},
+  };
+  const pass = async (id:string, suffix:string) => {
+    const res=await f.apiCall('/api/dance/reviews/'+id+'/verdict',{
+      method:"POST",user:f.operator,contentType:"application/json",
+      body:JSON.stringify({commandId:"cmd-video-"+suffix,revision:1,verdict:"pass",consentVersion:f.reviewerConsentVersion}),
+    });
+    assert.equal(res.status,200,await res.clone().text());
+  };
+  const ordinary = await f.recordAndSubmit(f.dancerC,{showPubliclyIfPassed:false,informed:true});
+  const review = await service.ports.repository.get(ordinary.mediaId);
+  const clip = await service.ports.repository.reserve({...review,id:crypto.randomUUID(),requestId:"ordinary_clip",submissionId:undefined,purpose:"public-feed",publicConsent:true,renditionKey:undefined});
+  await assert.rejects(service.revoke(clip.id,f.dancerA),/media_review_forbidden/);
+  await service.revoke(clip.id,f.operator);
+  assert.equal((await service.ports.repository.get(clip.id)).state,"revoked");
+  await pass(legacy.capture.captureId,"old");
+  assert.equal((await service.feed()).items.length,0);
+  const opted = await f.recordAndSubmit(f.dancerB,{showPubliclyIfPassed:true,informed:true});
+  await pass(opted.capture.captureId,"new");
+  const released = (await service.ports.repository.records()).filter(r=>r.purpose==="public-feed" && r.accountId===f.dancerB.accountId);
+  assert.equal(released.length,1);
+  assert.equal(released[0]!.state,"publishing");
+  assert.equal(released[0]!.publicationConsent,"pirate.public-video/1");
+  assert.notEqual(released[0]!.renditionKey,(await service.ports.repository.get(opted.mediaId)).renditionKey);
+  assert.equal((await service.feed()).items.length,0);
 });

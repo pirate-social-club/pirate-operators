@@ -194,6 +194,7 @@ export interface DanceMediaSubmissionReceipt {
   reviewDeadlineMs: number;
   mediaRevision: number;
   showPubliclyIfPassed?: boolean;
+  publicationConsent?: "pirate.public-video/1";
 }
 export interface DanceMediaSubmissionPlan {
   beforeAcceptance: D1PreparedStatement[];

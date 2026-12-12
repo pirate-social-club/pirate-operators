@@ -64,15 +64,17 @@ separate identity migration, not ordinary key rotation.
 The latest state contains the manifest URI and SHA-256, revision, author, kind
 and directory configuration revision under which it was published. Events
 retain every revision. Manifest URIs use the same immutable IPFS and 512-byte
-limit as directory configuration. Require a nonzero manifest digest. Both kind
-values are reserved in the ABI; only Song has a first-release admission policy.
-An ordinary video requires its own approved admission/publication policy before
-the publisher may emit it. A Dance submission for private owner review is not
-automatically a public Video post.
+limit as directory configuration. Require a nonzero manifest digest. The V1 public video path uses
+`Kind.Video` (1) with a separate canonical `pirate.community-video/1` manifest.
+Revision 1 binds a processed MP4 to the verified song and interval. Revision 2
+marks it hidden and omits the media. A new public upload requires an explicit
+Post action after disclosure. A private Dance submission requires a separate
+affirmative choice and a safe Pass before release. Legacy uploads and reviews
+are never promoted. See [public video indexing](feed-indexing.md#public-video-replay).
 
-The publication manifest is JCS JSON with schema `pirate.community-post/1`.
+The original song publication manifest is JCS JSON with schema `pirate.community-post/1`.
 Its required identity fields are chainId, postsContract, communityId, postId,
-authorId, kind (`song` or `video`), revision and configurationRevision.
+authorId, kind (`song`), revision and configurationRevision.
 `publishedAt` is service-declared metadata; block time/order comes from the
 event and cannot be replaced by that value. Content fields include title,
 language, rating and a media list. Each media entry has a role, immutable

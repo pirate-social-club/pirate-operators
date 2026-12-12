@@ -21,6 +21,40 @@ aggregate feed. Goldsky is the proposed event-indexing service. The feed is
 a rebuildable read model over canonical publications and verified public
 manifests; it is not another ownership or eligibility authority.
 
+## Public video replay
+
+The offline example in `test/community-video-publication.test.ts` rebuilds
+the public relationship from confirmed Posts events, public IPFS content and
+trusted configuration. No community database is needed for this read.
+
+1. Reconstruct the current eligible song. Validate its manifest against its
+   event, verify the referenced audio and measure its sample count at 48 kHz.
+   Retain its chain, Posts address, community, post ID, revision, manifest
+   SHA-256, audio SHA-256 and derivative permission.
+2. Pass each canonical Video event location to `goldskyVideo` with the current
+   eligible Directory configuration, history, public read ports and verified
+   song resolver. The reader checks the receipt, canonical block, publisher,
+   revocations, current post and manifest. Index only verified public rows.
+   Ordinary clips allow 3–15 seconds, routines 6–15 and performances 6–30.
+   Verify the MP4 digest and byte length before playback.
+3. Within the same verified song identity and revision, join a `routine` to
+   a `performance` on equal non-null `referenceId`, start and duration in
+   samples. A performance without a reference stands alone. This is a
+   publisher-declared association. Public data cannot prove a particular
+   Dance verdict. No private review, submission ID or wallet mapping is needed.
+4. A hidden revision suppresses the prior row even if the old IPFS content
+   remains available. Drop its links. Hiding a routine leaves an independently
+   eligible performance visible without a routine match. Recompute from
+   canonical history on removal or reorg. Invalidate affected rows when
+   Directory eligibility, publisher revocations or the song change. Withhold
+   unverifiable results and retry transient read errors.
+
+The reader consumes normalized event locations. A hosted Goldsky stream and
+Neon sink still need ingestion, canonical checkpoints, replay, eligibility
+refresh and link invalidation. The offline example uses a simulated chain and
+gateways and starts the performance at the released-copy queue boundary.
+It exercises public reconstruction separately from private Pass admission.
+
 ## Current service choices
 
 The [Goldsky MegaETH documentation](https://docs.goldsky.com/chains/megaeth)

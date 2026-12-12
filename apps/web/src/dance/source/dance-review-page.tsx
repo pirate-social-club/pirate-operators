@@ -103,7 +103,7 @@ export function DanceReviewPage(props: {
     "loading" | "ready" | "anonymous" | "error"
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
-  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(true);
+  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   // True only when a failed first read found a request whose answer never
   // arrived. Nothing else gives "Resume submission" anything to resume.
@@ -725,7 +725,9 @@ export function DanceReviewPage(props: {
           <Show when={ready()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
-                <span>Post if it passes</span>
+                <span>Post if it passes
+                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
+                  </span>
                 <button
                   type="button"
                   role="switch"
@@ -767,7 +769,9 @@ export function DanceReviewPage(props: {
                   Boolean(pendingReview().receipt.showPubliclyIfPassed);
                 return (
                   <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
-                    <span>Post if it passes</span>
+                    <span>Post if it passes
+                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
+                  </span>
                     <button
                       type="button"
                       role="switch"

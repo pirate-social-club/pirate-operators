@@ -1,3 +1,4 @@
+import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -23,7 +24,7 @@ export async function listenCommunityRelease(
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          !["/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
+          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
             req.url ?? "",
           )
         ) {
@@ -34,7 +35,7 @@ export async function listenCommunityRelease(
         let size = 0;
         for await (const part of req) {
           size += part.length;
-          if (size > 256 * 1024) {
+          if (size > (req.url === VIDEO_PIN_PATH ? VIDEO_PIN_LIMIT : 256 * 1024)) {
             res.writeHead(413).end();
             return;
           }

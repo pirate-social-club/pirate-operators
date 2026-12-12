@@ -1,6 +1,6 @@
 // Local 390px phone-width browser proof for Web2 private-v2 Dance submission:
 // normal entry -> participant recording -> server upload seal -> delayed Submit
-// with explicit default-on video switch -> 7-day deadline anchored to upload
+// with explicit default-off video switch -> 7-day deadline anchored to upload
 // seal -> non-self authorized operator queue via normal entry -> decoded
 // private <video> playback -> signed-out 401 and unrelated-member 403.
 import assert from "node:assert/strict";
@@ -514,7 +514,7 @@ async function pollUntil<T>(
 }
 
 test(
-  "390px normal entry participant recording -> upload seal -> delayed Submit with explicit default-on switch -> non-self operator queue & private video playback + 401/403",
+  "390px normal entry participant recording -> upload seal -> delayed Submit with explicit default-off switch -> non-self operator queue & private video playback + 401/403",
   { timeout: 150_000 },
   async (t) => {
     const tempDir = await mkdtemp(join(tmpdir(), "pirate-web2-private-sub-"));
@@ -1343,9 +1343,11 @@ test(
     );
     assert.equal(
       await videoSwitch.getAttribute("aria-checked"),
-      "true",
-      "Post if it passes switch must be default-on on Review screen",
+      "false",
+      "Post if it passes switch must be default-off on Review screen",
     );
+    await videoSwitch.click();
+    assert.equal(await videoSwitch.getAttribute("aria-checked"), "true");
     const submitBtn = m2Page.getByRole("button", { name: "Submit for review", exact: true });
     await submitBtn.waitFor({ state: "visible" });
     assert.equal(await submitBtn.isEnabled(), true);
@@ -1374,7 +1376,7 @@ test(
     const thumbBoxOn = await thumb.boundingBox();
     assert.ok(thumbBoxOn, "expected switch thumb bounding box when ON");
 
-    const screenshotReviewOn = join(evidenceDir, "01-participant-review-default-on.png");
+    const screenshotReviewOn = join(evidenceDir, "01-participant-review-opted-in.png");
     await m2Page.screenshot({ path: screenshotReviewOn });
 
     // Participant toggles "Post if it passes" OFF before submitting.
@@ -1625,7 +1627,7 @@ test(
         captureId: capture.captureId,
         mediaId: privateMediaId,
         switchLabel: "Post if it passes",
-        defaultSwitchChecked: true,
+        defaultSwitchChecked: false,
         toggledOffBeforeSubmit: true,
         submittedShowPubliclyIfPassed: submittedReview.receipt.showPubliclyIfPassed,
         sealedAtMs,

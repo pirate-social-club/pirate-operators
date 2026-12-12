@@ -17,7 +17,11 @@ import type {
   MediaStatus,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import { MEDIA_VERSION } from "../packages/community-media/contracts.ts";
+import { verifiedVideo } from "../packages/community-media/video-post.ts";
+import {
+  MEDIA_VERSION,
+  VIDEO_CONSENT,
+} from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
   mediaText,
@@ -67,6 +71,8 @@ export class CommunityMedia {
   }
   async capability(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
+    if (this.ports.video && song.allowsDerivatives === false)
+      return { allowed: false, reason: "derivative_video_blocked" };
     return this.ports.publicPosting(actor, song);
   }
   async songFacts(
@@ -180,6 +186,20 @@ export class CommunityMedia {
         503,
       );
     validateIntent(intent, song, policy);
+    const permanent = intent.purpose === "public-feed" && !!this.ports.video;
+    if (permanent) {
+      requireMedia(
+        intent.publicationConsent === VIDEO_CONSENT,
+        "media_public_consent_required",
+        403,
+      );
+      requireMedia(
+        song.allowsDerivatives !== false,
+        "derivative_video_blocked",
+        403,
+      );
+      requireMedia(song.publication, "media_song_publication_required", 409);
+    }
     if (intent.purpose === "public-feed") {
       requireMedia(
         (await this.capability(actor, song)).allowed,
@@ -207,6 +227,15 @@ export class CommunityMedia {
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
         ...publicSongBinding(intent, song),
+        ...(permanent
+          ? {
+              publicationConsent: VIDEO_CONSENT,
+              publicSong: {
+                ...song.publication!,
+                durationSamples: song.durationSamples,
+              },
+            }
+          : {}),
         recordingSha256: intent.recordingSha256,
         sourceBytes: intent.bytes,
         startSample: intent.startSample,
@@ -235,7 +264,8 @@ export class CommunityMedia {
       }) &&
         record.sourceBytes === intent.bytes &&
         record.purpose === intent.purpose &&
-        record.publicConsent === intent.publicConsent,
+        record.publicConsent === intent.publicConsent &&
+        (!permanent || record.publicationConsent === VIDEO_CONSENT),
       "media_idempotency_conflict",
       409,
     );
@@ -259,7 +289,8 @@ export class CommunityMedia {
       requireMedia(
         song.publication &&
           song.publication.postId === record.publicSong.postId &&
-          song.publication.manifestSha256 === record.publicSong.manifestSha256 &&
+          song.publication.manifestSha256 ===
+            record.publicSong.manifestSha256 &&
           song.durationSamples === record.publicSong.durationSamples,
         "media_song_revision_changed",
         409,
@@ -285,7 +316,11 @@ export class CommunityMedia {
       422,
     );
     // A lost completion response can be replayed without replacing the sealed source.
-    if (["queued", "processing", "ready", "failed"].includes(before.state))
+    if (
+      ["queued", "processing", "publishing", "ready", "failed"].includes(
+        before.state,
+      )
+    )
       return this.statusOf(before);
     requireMedia(before.state === "uploading", "media_upload_busy", 409);
     const claim = crypto.randomUUID(),
@@ -396,7 +431,11 @@ export class CommunityMedia {
         this.ports.now() >= record.uploadExpiresAt);
     return {
       id: record.id,
-      state: expired ? "expired" : record.state,
+      state: expired
+        ? "expired"
+        : record.state === "publishing"
+          ? "processing"
+          : record.state,
       purpose: record.purpose,
       error: record.error,
       canRetry:
@@ -473,8 +512,21 @@ export class CommunityMedia {
             .allowed
         )
           continue;
+        if (record.publicationConsent) {
+          const video = this.ports.video;
+          if (!video) continue;
+          await verifiedVideo(
+            record,
+            await video.currentConfiguration(),
+            video.reads,
+            async () => song,
+          );
+        }
         items.push({
           id: record.id,
+          ...(record.videoPost?.transactionHash
+            ? { postId: record.videoPost.postId }
+            : {}),
           songKey: record.songKey,
           songRevision: record.songRevision,
           title: song.title,

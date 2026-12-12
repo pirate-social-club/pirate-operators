@@ -9,12 +9,35 @@ import {
 } from "../packages/community-media/validation.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 
+import {
+  publishVideo,
+  projectVideoRoutine,
+} from "./community-video-publication.ts";
+import type { MediaRecord } from "../packages/community-media/contracts.ts";
+
+async function publish(service: CommunityMedia, record: MediaRecord) {
+  try {
+    await publishVideo(service, record);
+  } catch {
+    // A durable publishing row is retried by the same scheduled sweep as
+    // queued renders. Never re-render or replace a prepared transaction.
+    const saved = await service.ports.repository.get(record.id);
+    if (saved.state === "publishing" && !saved.error)
+      await service.ports.repository
+        .save(saved, { error: "media_publication_pending" })
+        .catch(() => {});
+  }
+}
+
 export const MEDIA_LEASE_MS = 120_000;
 export async function processCommunityMedia(
   service: CommunityMedia,
   id: string,
 ) {
   let record = await service.ports.repository.get(id);
+  if (record.state === "publishing") return publish(service, record);
+  if (record.state === "ready" && record.videoPost?.routinePending)
+    return projectVideoRoutine(service, record);
   if (record.state !== "queued") return;
   const claim = crypto.randomUUID();
   try {
@@ -56,7 +79,11 @@ export async function processCommunityMedia(
           // D1 can commit and lose the reply. MediaRepository stores the
           // exact JSON body. Only resume our own complete next revision.
           const current = await service.ports.repository.get(id);
-          const expected = { ...record, ...binding, revision: record.revision + 1 };
+          const expected = {
+            ...record,
+            ...binding,
+            revision: record.revision + 1,
+          };
           if (JSON.stringify(current) !== JSON.stringify(expected)) throw error;
           record = current;
         }
@@ -114,13 +141,15 @@ export async function processCommunityMedia(
       409,
     );
     const readyRecord = await service.ports.repository.save(record, {
-      state: "ready",
+      state: record.publicationConsent ? "publishing" : "ready",
       renditionKey: outputKey,
       rendition: output.facts,
       readyAt: service.ports.now(),
       claim: undefined,
       leaseUntil: undefined,
     });
+    if (readyRecord.state === "publishing")
+      return await publish(service, readyRecord);
     if (
       readyRecord.purpose === "public-feed" &&
       readyRecord.danceIntent === "new_choreography"

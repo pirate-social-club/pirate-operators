@@ -513,6 +513,7 @@ export class MediaAttemptController {
         durationSamples: input.durationSamples,
         purpose: "public-feed",
         publicConsent: input.publicConsent,
+        publicationConsent: "pirate.public-video/1",
         ...(input.danceIntent && input.danceIntent !== "none"
           ? { danceIntent: input.danceIntent }
           : {}),

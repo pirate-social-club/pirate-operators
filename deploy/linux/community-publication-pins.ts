@@ -1,3 +1,4 @@
+import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -45,6 +46,7 @@ export interface CommunityPinExecutorInputs {
 }
 
 const SCHEMA = `
+${videoPinSchema}
 CREATE TABLE IF NOT EXISTS pin_credentials (
   operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
 );
@@ -112,6 +114,7 @@ export interface CommunityPinJournalView {
 }
 
 export interface CommunityPinExecutor {
+  video: ReturnType<typeof videoPins>;
   /** Execute or reconcile one immutable pin operation. Execute mode journals
    * and submits; reconcile mode never submits and reports absent for an
    * unknown operation. Both modes confirm through the same retention and
@@ -177,6 +180,7 @@ export async function openCommunityPinExecutor(
   const send = input.send ?? ((request: Request) => fetch(request));
   let closed = false;
   const executor: CommunityPinExecutor = {
+    video: videoPins(db as unknown as D1Database, input, send, (...args) => executor.pin(...args)),
     async release(request, authority, beforePurchase) {
       await input.lease.assertHeld();
       // Catalog releases read the sealed audio from the authenticated community source.

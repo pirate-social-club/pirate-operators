@@ -470,6 +470,8 @@ test(
     await submitButton.waitFor({ state: "visible", timeout: 20_000 });
     const publicSwitch = memberPage.locator("[data-dance-video-switch]");
     await publicSwitch.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await publicSwitch.getAttribute("aria-checked"), "false");
+    await publicSwitch.click();
     const switchCheckedBeforeSubmit = await publicSwitch.getAttribute("aria-checked");
     assert.equal(switchCheckedBeforeSubmit, "true");
 

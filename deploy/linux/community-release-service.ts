@@ -1,3 +1,4 @@
+import { VIDEO_PIN_PATH } from "../../packages/community-media/video-pin.ts";
 import {
   canonical,
   CommunityError,
@@ -98,7 +99,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         request.method === "POST" &&
           url.origin === d.origin &&
           !url.search &&
-          ["/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
+          [VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
             url.pathname,
           ),
         "not_found",
@@ -210,6 +211,8 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           beforePurchaseMs += Date.now() - t0;
         }
       };
+      if (url.pathname === VIDEO_PIN_PATH)
+        return await input.pins.video(request, openingConfig, grant, beforePurchase);
       const baseTransport = input.source.transport;
       const timedCanonicalTransport = async (canonicalRequest: Request) => {
         const t0 = Date.now();

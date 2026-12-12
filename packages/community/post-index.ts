@@ -88,10 +88,11 @@ export async function syncPublicPosts(
       toBlock: to,
       strict: true,
     });
-    insist(logs.length <= 100, "public_index_page_too_large", 503);
+    // Video revisions share the contract but never enter the song index.
+    const songs = logs.filter((log) => log.args.kind === 0);
+    insist(songs.length <= 100, "public_index_page_too_large", 503);
     const writes: D1PreparedStatement[] = [];
-    for (const log of logs) {
-      if (log.args.kind !== 0) continue;
+    for (const log of songs) {
       const publication = publicationEvent(log.args, profile),
         config = history.find(
           (c) => c.configurationRevision === publication.configurationRevision,

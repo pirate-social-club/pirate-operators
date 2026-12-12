@@ -32,6 +32,8 @@ export interface PostsProfile {
   deploymentBlock: bigint;
 }
 export interface FirstPublication {
+  /** Explicitly supplied only by the video publisher. Revision 2 hides revision 1. */
+  videoRevision?: 1 | 2;
   communityId: Hex;
   postId: Hex;
   configurationRevision: number;
@@ -46,10 +48,10 @@ export function publicationData(input: FirstPublication) {
     args: [
       bytes32(input.communityId),
       bytes32(input.postId),
-      0n,
+      input.videoRevision === 2 ? 1n : 0n,
       BigInt(input.configurationRevision),
       bytes32(input.authorId),
-      0,
+      input.videoRevision ? 1 : 0,
       bytes32(input.manifestSha256),
       ipfsUri(input.manifestURI),
     ],
@@ -94,9 +96,10 @@ export async function verifiedPostsHead(
 export function publicationEvent(
   args: Record<string, unknown>,
   profile: PostsProfile,
+  kind: 0 | 1 = 0,
 ): PublicationEvent {
   insist(
-    args.kind === 0 &&
+    args.kind === kind &&
       typeof args.revision === "bigint" &&
       typeof args.configurationRevision === "bigint" &&
       args.revision <= BigInt(Number.MAX_SAFE_INTEGER) &&
@@ -110,7 +113,7 @@ export function publicationEvent(
     communityId: bytes32(args.communityId),
     postId: bytes32(args.postId),
     authorId: bytes32(args.authorId),
-    kind: 0,
+    kind,
     revision: Number(args.revision),
     configurationRevision: Number(args.configurationRevision),
     manifestSha256: bytes32(args.manifestSha256),
@@ -170,6 +173,7 @@ export async function observePublication(
             strict: true,
           }).args,
           profile,
+          input.videoRevision ? 1 : 0,
         ),
       );
     } catch {
@@ -187,7 +191,7 @@ export async function observePublication(
       published.postId === input.postId &&
       published.authorId === input.authorId &&
       published.configurationRevision === input.configurationRevision &&
-      published.revision === 1 &&
+      published.revision === (input.videoRevision ?? 1) &&
       published.manifestSha256 === input.manifestSha256 &&
       published.manifestURI === input.manifestURI,
     "publication_event_mismatch",
@@ -200,7 +204,7 @@ export async function observePublication(
     blockHash: receipt.blockHash,
     blockNumber: receipt.blockNumber.toString(),
     postId: published.postId,
-    revision: 1,
+    revision: published.revision,
   };
 }
 /** Reconstruct from confirmed public chain events and validated public content.

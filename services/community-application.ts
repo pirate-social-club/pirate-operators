@@ -594,6 +594,15 @@ function web2PrivateDanceV2Factory(
         song,
       }),
       renderer: selectedInputs.renderer,
+      video: {
+        reads:publicReads,
+        currentConfiguration:freshConfig,
+        posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
+        pin:async request=>{
+          insist(env.COMMUNITY_PIN_SERVICE,"community_pin_service_unavailable",503);
+          return env.COMMUNITY_PIN_SERVICE.fetch(request);
+        },
+      },
       song,
       songByPostId,
       currentConfiguration: freshConfig,
@@ -2007,10 +2016,8 @@ async function communityFetchBusiness(
       const checkDance = async () => {
         const runtime = await danceRuntime();
         if (!runtime) return;
-        // The installed private-v2 runtime admits every signed-in account (no
-        // join gate) with no release-baked per-member grant, whatever the
-        // song's remix terms; other runtimes advertise public video only when
-        // their explicit posting port is composed.
+        // The entry point is account-wide. The selected song and member
+        // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
         try {
           const candidate = await runtime.danceCapability(false);

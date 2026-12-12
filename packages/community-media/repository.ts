@@ -11,6 +11,24 @@ export interface MediaReservationFence {
   sql: string;
   values: (string | number | null)[];
 }
+const defaultQuota = {
+  perAccount: 5, perCommunity: 100, bytesPerCommunity: 1024 * 1024 * 1024,
+};
+const active = "(state NOT IN ('withdrawn','revoked','expired') OR json_extract(body,'$.erasePending')=1)";
+
+/** Dance release inserts its copy inside the verdict transaction. Apply the
+ * same capacity check as an upload without an out-of-transaction reservation. */
+export function mediaCapacity(record: MediaRecord, quota: MediaQuota = defaultQuota) {
+  for (const value of Object.values(quota))
+    requireMedia(Number.isSafeInteger(value) && value > 0,"media_quota_unconfigured",503);
+  return {
+    sql: `(SELECT count(*) FROM community_media WHERE community_id=? AND account_id=? AND ${active}) < ? AND
+      (SELECT count(*) FROM community_media WHERE community_id=? AND ${active}) < ? AND
+      (SELECT coalesce(sum(json_extract(body,'$.sourceBytes')),0) FROM community_media WHERE community_id=? AND ${active}) + ? <= ?`,
+    values: [record.communityId,record.accountId,quota.perAccount,record.communityId,quota.perCommunity,
+      record.communityId,record.sourceBytes,quota.bytesPerCommunity],
+  };
+}
 export class MediaRepository {
   readonly db: D1Database;
   readonly communityId: string;
@@ -28,23 +46,12 @@ export class MediaRepository {
   }
   async reserve(
     record: MediaRecord,
-    quota: MediaQuota = {
-      perAccount: 5,
-      perCommunity: 100,
-      bytesPerCommunity: 1024 * 1024 * 1024,
-    },
+    quota?: MediaQuota,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
-    for (const value of Object.values(quota))
-      requireMedia(
-        Number.isSafeInteger(value) && value > 0,
-        "media_quota_unconfigured",
-        503,
-      );
+    const capacity = mediaCapacity(record,quota);
     // Capacity is reserved in the same statement as intent. Uncollected and
     // pending-erasure bytes retain capacity until the recovery sweep removes them.
-    const active =
-      "(state NOT IN ('withdrawn','revoked','expired') OR json_extract(body,'$.erasePending')=1)";
     const guard = fence ? `AND (${fence.sql})` : "";
     if (fence)
       requireMedia(
@@ -55,10 +62,7 @@ export class MediaRepository {
     const insert = this.db
       .prepare(
         `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,body)
-      SELECT ?,?,?,?,?,?,?,?,? WHERE
-      (SELECT count(*) FROM community_media WHERE community_id=? AND account_id=? AND ${active}) < ? AND
-      (SELECT count(*) FROM community_media WHERE community_id=? AND ${active}) < ? AND
-      (SELECT coalesce(sum(json_extract(body,'$.sourceBytes')),0) FROM community_media WHERE community_id=? AND ${active}) + ? <= ?
+      SELECT ?,?,?,?,?,?,?,?,? WHERE ${capacity.sql}
       ${guard} ON CONFLICT(community_id,account_id,request_id) DO NOTHING`,
       )
       .bind(
@@ -71,14 +75,7 @@ export class MediaRepository {
         record.purpose,
         record.expiresAt,
         JSON.stringify(record),
-        this.communityId,
-        record.accountId,
-        quota.perAccount,
-        this.communityId,
-        quota.perCommunity,
-        this.communityId,
-        record.sourceBytes,
-        quota.bytesPerCommunity,
+        ...capacity.values,
         ...(fence?.values ?? []),
       )
 ;

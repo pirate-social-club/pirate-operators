@@ -1,3 +1,4 @@
+import { removeVideo } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import {
@@ -31,6 +32,7 @@ export async function eraseCommunityMedia(
         await service.ports.bucket.delete(page.objects.map((o) => o.key));
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
+    record = await removeVideo(service, record);
     if (record.erasePending || record.sourceKey || record.renditionKey)
       await service.ports.repository.save(record, {
         erasePending: false,
@@ -80,7 +82,12 @@ export async function recoverCommunityMedia(
         error: "media_worker_interrupted",
       });
     }
-    if (record.state === "queued") wakes.push(record.id);
+    if (
+      record.state === "queued" ||
+      record.state === "publishing" ||
+      (record.state === "ready" && record.videoPost?.routinePending)
+    )
+      wakes.push(record.id);
   }
   // Retention is independent of the transport. Queued rows are already the
   // durable wake intent, so failure leaves them eligible on the next sweep.

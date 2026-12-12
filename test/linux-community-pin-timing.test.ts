@@ -975,6 +975,7 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
     },
     onTiming: (e) => replayTimings.push(e),
     pins: {
+      video: async () => { throw Error("unexpected_video_request"); },
       pin: async () => ({ state: "absent" }),
       journal: async () => null,
       close: async () => {},

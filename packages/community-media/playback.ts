@@ -1,3 +1,4 @@
+import { publicVideoBytes } from "../../services/community-video-publication.ts";
 import type { MediaActor } from "./contracts.ts";
 import type { CommunityMedia } from "../../services/community-media.ts";
 import { requireMedia } from "./validation.ts";
@@ -60,7 +61,8 @@ export async function mediaPlayback(
   }
   headers.set("content-length", String(end - start + 1));
   const revalidate = async () => {
-    if (record.purpose !== "private-review") return;
+    if (record.purpose !== "private-review" && !record.publicationConsent)
+      return;
     const fresh = await service.playbackRecord(id, actor);
     requireMedia(
       fresh.revision === record.revision &&
@@ -69,6 +71,14 @@ export async function mediaPlayback(
       404,
     );
   };
+  if (record.publicationConsent) {
+    const bytes = await publicVideoBytes(service, record);
+    await revalidate();
+    return new Response(
+      request.method === "HEAD" ? null : bytes.slice(start, end + 1),
+      { status: partial ? 206 : 200, headers },
+    );
+  }
   // HEAD also verifies object existence; original bytes never substitute.
   if (request.method === "HEAD") {
     requireMedia(
