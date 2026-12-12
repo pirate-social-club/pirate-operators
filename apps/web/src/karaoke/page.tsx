@@ -35,6 +35,7 @@ import {
   learningAuthorityMessage,
 } from "./operator-learning-http.ts";
 import { KaraokeCompletionStatus } from "./completion-status.tsx";
+import { karaokeResultsSummary } from "./results-model.ts";
 import {
   karaokeHistoryTicket,
   type KaraokeHistoryTicket,
@@ -949,7 +950,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
                   singingStatus={singingStatus()}
-                  summary={finished()?.result.presentation ?? null}
+                  summary={karaokeResultsSummary(finished()?.result)}
                   startError={startError() ?? undefined}
                   restarting={Boolean(finished()) && starting()}
                   statusSlot={

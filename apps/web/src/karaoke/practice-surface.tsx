@@ -1,4 +1,4 @@
-// Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports only.
+// Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db. Adapted to show partial line coverage.
 import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
@@ -308,6 +308,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                 <ActivityResults
                   heading={view().heading}
                   note={view().note}
+                  scoreDetail={view().scoreDetail}
                   scoreLabel="Score"
                   scorePercent={view().scorePercent}
                   stats={view().stats}

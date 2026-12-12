@@ -158,6 +158,7 @@ export interface KaraokeOperatorResult {
   status: "completed" | "abandoned" | "expired" | "payment_missing";
   summary: { scoreBps: number };
   lines: readonly { status: string; scoreBps: number | null }[];
+  linesTotal?: number;
   unmeasuredCount: number;
   presentation?: {
     finalScore: number;

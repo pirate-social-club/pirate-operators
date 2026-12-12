@@ -1,4 +1,4 @@
-// Adopted from pirate-web-solid 667a6f22 src/features/activity/activity-results.tsx; only imports changed.
+// Adopted from pirate-web-solid 667a6f22 src/features/activity/activity-results.tsx. Adapted to show partial line coverage.
 /** @jsxImportSource @solidjs/web */
 import { For, Show } from "solid-js";
 
@@ -18,6 +18,8 @@ export interface ActivityResultsProps {
   /** Rounded 0–100 score, or null when no score exists for this session. */
   readonly scorePercent: number | null;
   readonly scoreLabel: string;
+  /** Optional scope detail rendered directly beneath the headline/score, such as partial line coverage. */
+  readonly scoreDetail?: string;
   readonly stats: readonly ActivityResultStat[];
   /** An honest caveat, such as lines that could not be measured. */
   readonly note?: string;
@@ -58,6 +60,9 @@ export function ActivityResults(props: ActivityResultsProps) {
           <p aria-label={`${props.scoreLabel} ${props.scorePercent}%`} class="text-7xl font-bold leading-none tabular-nums sm:text-8xl">
             {props.scorePercent}%
           </p>
+        </Show>
+        <Show when={props.scoreDetail}>
+          <Type as="p" class="text-muted-foreground tabular-nums" variant="body">{props.scoreDetail}</Type>
         </Show>
       </div>
       <Show when={props.stats.length > 0}>

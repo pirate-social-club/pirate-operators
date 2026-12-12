@@ -1,15 +1,43 @@
-// Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports only.
+// Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db. Adapted to show partial line coverage.
 import { clampResultPercent, resultHeadline, type ActivityResultStat } from "./activity-results.tsx";
+import type { KaraokeOperatorResult } from "../api-contract.ts";
 import type { KaraokeSessionSummary, KaraokeTimingTrend } from "../../../../packages/scoring/scoring.ts";
 
 /** The parts of the server session summary the results page reads. */
-export type KaraokeResultsSummary = Pick<KaraokeSessionSummary, "finalScore" | "lyricsScore" | "timingScore" | "timingTrend" | "scoredLineCount" | "uncertainLineCount">;
+export type KaraokeResultsSummary = Pick<KaraokeSessionSummary, "finalScore" | "lyricsScore" | "timingScore" | "timingTrend" | "scoredLineCount" | "uncertainLineCount"> & {
+  /** Total from the stored line outcomes, when consistent with the score. */
+  readonly totalLineCount?: number;
+};
 
 export interface KaraokeResultsView {
   readonly heading: string;
   readonly scorePercent: number | null;
+  readonly scoreDetail?: string;
   readonly stats: readonly ActivityResultStat[];
   readonly note?: string;
+}
+
+/** Use the recorded take for coverage. The current song may have different lyrics. */
+export function karaokeResultsSummary(
+  result: KaraokeOperatorResult | null | undefined,
+): KaraokeResultsSummary | null {
+  const presentation = result?.presentation;
+  if (!presentation) return null;
+  if (!Array.isArray(result.lines)) return presentation;
+  const total = result.lines.length;
+  let assessed = 0;
+  for (const line of result.lines) {
+    if (!line?.status) return presentation;
+    if (line.status === "assessed") assessed++;
+  }
+  if (
+    assessed < total &&
+    (result.linesTotal === undefined || result.linesTotal === total) &&
+    assessed === presentation.scoredLineCount
+  ) {
+    return { ...presentation, totalLineCount: total };
+  }
+  return presentation;
 }
 
 const timingLabels = {
@@ -32,10 +60,14 @@ export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCo
   if (summary === null) {
     return { heading: "Take ended", scorePercent: null, stats: [], note: "Your score for this take wasn't received." };
   }
+  const coverage = summary.totalLineCount === undefined ? {} : {
+    scoreDetail: `${summary.scoredLineCount} of ${lines(summary.totalLineCount)} assessed`,
+  };
   if (summary.scoredLineCount === 0) {
     return {
       heading: "No lines scored",
       scorePercent: null,
+      ...coverage,
       stats: [],
       note: "No lyrics were detected this time. Check your microphone and try again.",
     };
@@ -58,6 +90,7 @@ export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCo
   return {
     heading: resultHeadline(score, "Performance complete!"),
     scorePercent: score,
+    ...coverage,
     stats,
     ...(note === undefined ? {} : { note }),
   };
