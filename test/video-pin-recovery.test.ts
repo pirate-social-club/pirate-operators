@@ -3,7 +3,8 @@ import {
   encodeDeployData, erc6492SignatureValidatorAbi,
   erc6492SignatureValidatorByteCode, hashTypedData,
 } from "viem";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -691,4 +692,157 @@ test("a missing rm reply needs an independent negative lookup", async (t) => {
   };
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.removals, 2);
+});
+
+// Exercise the same signed status operation used by the installed CLI. The
+// disposable host owns the only journal and the provider has no network.
+async function statusReader(f: Awaited<ReturnType<typeof setup>>) {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { signRecord } = await import("../deploy/linux/installed-records.ts");
+  const { runWeb2UpgradeOperation } = await import("../deploy/linux/web2-upgrade-cli.ts");
+  const root = dirname(dirname(f.journalPath));
+  const keys = generateKeyPairSync("ed25519");
+  const trust = {
+    keyId: "test-status",
+    spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const priorPolicy = signRecord({
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId,
+    bindingDirectory: root,
+    graph: { stateRoots: { readiness: root, jobs: join(root, "jobs") } },
+  }, trust, keys.privateKey.export({ type: "pkcs8", format: "der" }));
+  const save = async (name: string, data: unknown) => {
+    const path = join(root, name);
+    await writeFile(path, JSON.stringify(data), { mode: 0o600 });
+    return path;
+  };
+  const runtimeProfileFile = await save("profile.json", {
+    installationId, backendConfigurationFile: join(root, "unused"),
+    wizardDirectory: root, pairingNonceDirectory: join(root, "unused"),
+    frontPort: 12340, innerPort: 12341,
+  });
+  const serviceConfigurationFile = await save("service.json", {
+    schema: "pirate.web2-local-installation/1", runtimeProfileFile, trust,
+  });
+  return async (service = true) => {
+    const path = await save("operation.json", {
+      schema: "pirate.linux-web2-upgrade-operation/1", controlDirectory: root,
+      priorPolicy, trust, installationId, ...(service ? { serviceConfigurationFile } : {}),
+    });
+    const result = await runWeb2UpgradeOperation(path, "status");
+    assert.ok("offline" in result && result.offline && result.state === "idle");
+    assert.ok("pinJournalState" in result, "missing local pin status");
+    return result.pinJournalState;
+  };
+}
+
+const emptyJournal = {
+  available: true, providerPresenceChecked: false, prepared: 0, running: 0,
+  uncertain: 0, confirmed: 0, completedRemovals: 0, pendingRemovals: 0, reservedHolds: 0,
+};
+
+test("offline pin status distinguishes a lost purchase from a completed removal without touching storage", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.deepEqual(await read(false), {
+    available: false, providerPresenceChecked: false, reason: "service_configuration_absent",
+  });
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  // The service is still using SQLite. A main-file-only read could miss
+  // the entire purchase. Status must refuse rather than report zero.
+  assert.deepEqual(await read(), {
+    available: false, providerPresenceChecked: false, reason: "journal_not_quiescent",
+  });
+  await f.pins.close();
+  const dir = dirname(f.journalPath);
+  const snapshot = async () => ({
+    files: await readdir(dir), body: await readFile(f.journalPath),
+    modified: (await stat(f.journalPath, { bigint: true })).mtimeNs,
+    directory: (await stat(dir, { bigint: true })).mtimeNs,
+  });
+  const before = await snapshot();
+  assert.deepEqual(await read(), {
+    ...emptyJournal, uncertain: 1, pendingRemovals: 1, reservedHolds: 3,
+  });
+  assert.deepEqual(await snapshot(), before);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
+  await f.restart();
+  f.provider.retained = true;
+  assert.equal((await f.run(post, true)).status, 200);
+  await f.pins.close();
+  assert.deepEqual(await read(), {
+    ...emptyJournal, completedRemovals: 1, reservedHolds: 3,
+  });
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("offline pin status separates confirmed and prepared pins and refuses a mismatched or damaged journal", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.equal((await f.run()).status, 200);
+  f.provider.offline = true;
+  await assert.rejects(f.run(second), /community_storage_access_unconfirmed/);
+  await f.pins.close();
+  assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1, prepared: 1, reservedHolds: 3 });
+  const invalid = { available: false, providerPresenceChecked: false, reason: "journal_unavailable" };
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("UPDATE pin_installation SET installation_id='unrelated-private-value'");
+  } finally { db.close(); }
+  assert.deepEqual(await read(), invalid);
+  await writeFile(f.journalPath, "invalid-private-data");
+  assert.deepEqual(await read(), invalid);
+  const moved = f.journalPath + ".old";
+  await rename(f.journalPath, moved);
+  await symlink(moved, f.journalPath);
+  assert.deepEqual(await read(), invalid);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("offline pin status reports claimed pins after shutdown and never treats missing or invalid state as zero", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.equal((await f.run()).status, 200);
+  await f.pins.close();
+  const change = (sql: string) => {
+    const db = new DatabaseSync(f.journalPath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  change("UPDATE funded_pins SET state='running', provider_receipt_json=NULL, result_json=NULL");
+  assert.deepEqual(await read(), { ...emptyJournal, running: 1 });
+  change("UPDATE funded_pins SET state='confirmed'");
+  const invalid = { available: false, providerPresenceChecked: false, reason: "journal_unavailable" };
+  assert.deepEqual(await read(), invalid);
+  await rename(f.journalPath, f.journalPath + ".old");
+  assert.deepEqual(await read(), invalid);
+  await rename(dirname(f.journalPath), dirname(f.journalPath) + ".old");
+  assert.deepEqual(await read(), {
+    available: false, providerPresenceChecked: false, reason: "journal_absent",
+  });
+  await assert.rejects(stat(dirname(f.journalPath)), { code: "ENOENT" });
+});
+
+test("offline pin status reads a pre-video Song journal without migrating it", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  const result = await f.pins.pin(
+    hashText("song-pin"),
+    { sha256: hashText("song-grant"), period: "test", maximumAdds: 2 },
+    await preparePin(bytes, "audio/mpeg"), bytes, "execute",
+  );
+  assert.equal(result.state, "confirmed");
+  await f.pins.close();
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("DROP TABLE video_pin_removals; DROP TABLE video_pin_removal_attempts");
+  } finally { db.close(); }
+  const before = await readFile(f.journalPath);
+  assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1 });
+  assert.deepEqual(await readFile(f.journalPath), before);
 });

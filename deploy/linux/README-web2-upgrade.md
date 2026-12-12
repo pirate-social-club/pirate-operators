@@ -16,6 +16,14 @@ Phone-host configuration requirements:
 4. Keep `readback.timeoutMs` at `60000` or higher (bounded up to `120000` ms) for real upstream readiness, and supply `readback.sessionCookieFile` only as a runtime-only mode-`0600` file so session cookies are never written into persisted journals or receipts.
 5. Keep `service-secrets/backend.json` (exact 17 keys), `web2-runtime-profile.json`, `web2-local-installation.json`, and all control/backup directories mode `0700`/`0600`.
 
+## Inspect local pin purchases
+
+With the installation stopped, run the existing `--action status` command using the private operation file that includes `serviceConfigurationFile`. The `pinJournalState` field reports local Song and video purchases in four states. A prepared purchase has no recorded dispatch. A running or uncertain purchase may already have reached storage. A confirmed purchase has a locally recorded result. The check never contacts storage, so `providerPresenceChecked` is always false.
+
+Pending removals can overlap those counts. Completed removals are excluded from active purchases. The separate `reservedHolds` count measures outstanding budget rows. One purchase can reserve multiple rows and holds may remain after a removal.
+
+When `available` is false, the counts are unknown. The reasons `service_configuration_absent` and `journal_absent` indicate missing inputs. The reason `journal_not_quiescent` indicates SQLite sidecars or a change during inspection. Other unreadable or inconsistent state returns `journal_unavailable`. Preserve the journal and its sidecars together for recovery. This command never retries a purchase or releases a hold.
+
 ## Upgrading an Installation with Private Practice, Dance or `.pirate` Names
 
 This covers a successor installed through the Wizard's reselection, with private practice in its signed policy, and upgraded to the next generation in place.

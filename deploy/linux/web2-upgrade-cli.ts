@@ -188,6 +188,7 @@ export async function runWeb2UpgradeOperation(
   // Offline strictly read-only status inspection: no lease mutation, no key agent, no RPC.
   if (action === "status") {
     return await inspectWeb2UpgradeStatus({
+      ...(cfg.serviceConfigurationFile ? { serviceConfigurationFile: cfg.serviceConfigurationFile } : {}),
       trust: cfg.trust,
       priorPolicy: cfg.priorPolicy,
       ...(cfg.successorPolicy ? { successorPolicy: cfg.successorPolicy } : {}),

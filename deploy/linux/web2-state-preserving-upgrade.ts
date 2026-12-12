@@ -2,6 +2,7 @@
  * Preserves immutable web2-original.json, native_application_original(singleton=1),
  * durable data roots, publishing activation, account/session, profile, post and media
  * across interrupted upgrades, lost Docker replies, retries, rollback, and cold restarts. */
+import { inspectPinJournal, type PinJournalStatus } from "./web2-pin-status.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
@@ -4497,6 +4498,7 @@ export interface Web2UpgradeOfflineStatus {
   backupManifestPath?: string | null;
   backupManifestSha256?: string | null;
   queueState: Web2QueueStatusSummary;
+  pinJournalState: PinJournalStatus;
   completedOutcome: Web2StatePreservingUpgradeOutcome | null;
   activeGeneration: number | null;
   activeUpgradeDigest: string | null;
@@ -4512,6 +4514,7 @@ export interface Web2UpgradeOfflineStatus {
  * Requires no remote RPC, no managed key agent, and performs zero mutations. */
 export async function inspectWeb2UpgradeStatus(inputs: {
   trust: TrustAnchor;
+  serviceConfigurationFile?: string;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
 }): Promise<Web2UpgradeOfflineStatus> {
@@ -4589,6 +4592,11 @@ export async function inspectWeb2UpgradeStatus(inputs: {
     ...(backupManifestPath ? { backupManifestPath } : {}),
     ...(backupManifestSha256 ? { backupManifestSha256 } : {}),
     queueState,
+    pinJournalState: await inspectPinJournal(
+      inputs.serviceConfigurationFile,
+      priorPolicy.installationId,
+      inputs.trust,
+    ),
     completedOutcome: completed
       ? {
           installationId: completed.installationId,
