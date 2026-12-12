@@ -4,8 +4,8 @@
   "packages": [
     {
       "name": "@pirate/web-solid-ui",
-      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.18.tgz",
-      "sha512": "sha512-V5iBM56QRsGVAnFYeVhPW9GyHkmF475lZVFFrk2Wkatx3TwXpuXOiQiUSpreR/4iCRhsgIH4Idk7xejy0DflxQ==",
+      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.19.tgz",
+      "sha512": "sha512-bGPQEY/s0IUE0DDYBUWG44Q7rf4NxbuQq3y1Nhw6Mzl9NKRpSQjzXoZI9KOC4qMQ4JYEhOm1rrkDQVbLrMSIMA==",
       "source": {
         "repository": "https://github.com/pirate-social-club/pirate-web-solid",
         "commit": "c7cb87835a1858a1955c820b03d566365e6d42db",
@@ -14,6 +14,7 @@
       },
       "transformations": [
         "Apply the ordered patches below to the archived UI package.",
+        "Use the existing journey demonstrator role for avatar unit tests as well as stories.",
         "Add the recorded version, use the web Solid peers and replace the upstream file dependency with the stable Kobalte peer version.",
         "deterministic tar: sorted entries, mtime 1985-10-26T08:15:00Z, numeric owner 0, gzip -n -9"
       ],
@@ -104,9 +105,14 @@
           "path": "vendor/patches/solid-ui-test-render-owner.patch",
           "sha512": "sha512-m2gF1e9T/u+xjZhLcBTAg4yuMFQnlJwJDm+nZ2ZyzOoPkSLNWKqoIBa5EJaIR7NN84ScTp8bvmwRC+lNc0LfAA==",
           "purpose": "Let the Solid renderer own the test root and dispose it directly so effects run outside an enclosing owner."
+        },
+        {
+          "path": "vendor/patches/solid-ui-decorative-initials.patch",
+          "sha512": "sha512-2/cx8Z5Rme9K+AjWeQ5dlgDN9kdSjU5DbOGn3EsiSL/VzwheptHMrT9b4XPUvDjw7xwbPe0ZKFJMISEeGGRLjA==",
+          "purpose": "Render decorative initials without adding text to enclosing buttons. Preserve avatar image labels and test generated content in Chromium."
         }
       ],
-      "version": "0.0.0-git.c7cb8783.solid2.18"
+      "version": "0.0.0-git.c7cb8783.solid2.19"
     },
     {
       "name": "@kobalte/core",

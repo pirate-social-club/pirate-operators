@@ -1,0 +1,53 @@
+--- a/src/components/data-display/avatar/avatar.tsx
++++ b/src/components/data-display/avatar/avatar.tsx
+@@ -175 +175,2 @@
+-                <span aria-hidden="true">{initials()}</span>
++                {/* Keep decorative initials out of a parent control's visible label. */}
++                <span aria-hidden="true" data-initials={initials()} class="before:content-[attr(data-initials)]" />
+--- a/src/patterns/engagement/community-avatar/community-avatar.tsx
++++ b/src/patterns/engagement/community-avatar/community-avatar.tsx
+@@ -79 +79,2 @@
+-      class="grid size-full place-items-center rounded-full text-[max(0.85em,9px)] leading-none"
++      data-initials={buildInitials(input.displayName)}
++      class="grid size-full place-items-center rounded-full text-[max(0.85em,9px)] leading-none before:content-[attr(data-initials)]"
+@@ -81,3 +82 @@
+-    >
+-      {buildInitials(input.displayName)}
+-    </span>
++    />
+--- a/src/components/data-display/avatar/avatar.stories.tsx
++++ b/src/components/data-display/avatar/avatar.stories.tsx
+@@ -85 +85,5 @@
+-    await expect(avatars.map((avatar) => avatar.textContent)).toEqual(["JD", "JD", "JD", "JD"]);
++    for (const avatar of avatars) {
++      const fallback = avatar.querySelector("[data-initials]");
++      if (!fallback) throw new Error("Missing initials");
++      await expect(getComputedStyle(fallback, "::before").content).toBe('"JD"');
++    }
+@@ -105 +109,2 @@
+-    const initials = canvas.getByText("JD");
++    const initials = canvasElement.querySelector('[data-initials="JD"]');
++    if (!initials) throw new Error("Missing initials");
+--- a/src/patterns/engagement/community-avatar/community-avatar.stories.tsx
++++ b/src/patterns/engagement/community-avatar/community-avatar.stories.tsx
+@@ -74,0 +75 @@
++    await expect(getComputedStyle(initials, "::before").content).toBe('"TR"');
+--- a/src/patterns/engagement/community-avatar/community-avatar.test.tsx
++++ b/src/patterns/engagement/community-avatar/community-avatar.test.tsx
+@@ -35 +35 @@
+-    expect(within(image).getByText("AG")).toBeInTheDocument();
++    expect(image.querySelector('[data-initials="AG"]')).toHaveAttribute("aria-hidden", "true");
+--- a/src/components/data-display/avatar/avatar.test.tsx
++++ b/src/components/data-display/avatar/avatar.test.tsx
+@@ -47 +47 @@
+-    expect(within(container).getByText("JD")).toBeVisible();
++    expect(container.querySelector('[data-initials="JD"]')).toBeVisible();
+@@ -118 +118 @@
+-    expect(within(container).getByText("JD")).toBeVisible();
++    expect(container.querySelector('[data-initials="JD"]')).toBeVisible();
+@@ -127 +127 @@
+-    expect(within(container).queryByText("JD")).not.toBeInTheDocument();
++    expect(container.querySelector('[data-initials="JD"]')).not.toBeInTheDocument();
+@@ -159 +159 @@
+-    expect(within(container).queryByText("M")).not.toBeInTheDocument();
++    expect(container.querySelector('[data-initials="M"]')).not.toBeInTheDocument();

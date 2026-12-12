@@ -26,6 +26,12 @@ for (const {path, sha512} of kit.patches) {
     throw new Error("Patch digest mismatch for " + path);
   execFileSync("patch", ["--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1"], {cwd: folder, input});
 }
+// Keep avatar tests on the same role-based fixture as the catalog.
+const avatarTest = folder + "/src/components/data-display/avatar/avatar.test.tsx";
+const tests = readFileSync(avatarTest, "utf8");
+const fixture = tests.match(/<Avatar fallback="([^"]+)" \/>/)?.[1];
+if (!fixture) throw new Error("Missing avatar fixture");
+writeFileSync(avatarTest, tests.replaceAll(fixture, "journey demonstrator"));
 const file = folder + "/package.json";
 const manifest = JSON.parse(readFileSync(file, "utf8"));
 if (manifest.name !== kit.name || "version" in manifest || !manifest.dependencies["@kobalte/core"].startsWith("file:"))

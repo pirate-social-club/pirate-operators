@@ -5,11 +5,23 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { chromium, expect } from "@playwright/test";
 import { preview } from "vite";
+import { avatarContrast } from "./avatar-contrast.mjs";
 import { installAuditChannel } from "./audit-channel.mjs";
 
 const root = resolve(process.argv[2] ?? "storybook-static");
 const { entries } = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
+const avatarChecks = [
+  ["components-data-display-avatar--sizes", 1440],
+  ["patterns-engagement-communityavatar--sizes", 1440],
+  ["patterns-navigation-appheader--desktop-header", 1440, "Open profile"],
+  ["patterns-navigation-mobilefooternav--rtl", 390, "الملف الشخصي"],
+  ["patterns-navigation-mobilepageheader--avatar-title", 390, "Open Atlas Gardens"],
+  ["patterns-engagement-verticalfeed--mobile", 390, "Profile"],
+];
 const checks = [
+  ...avatarChecks.flatMap(([id, width, button]) =>
+    ["light", "dark"].map((theme) => [id, width, undefined, { theme, button }])),
+
   ["components-overlays-dialog--default", 1440, "Open dialog"],
   ["components-overlays-sheet--default", 390, "Open (right)"],
   ["patterns-overlays-actionmenu--open", 1440, "Song actions"],
@@ -97,14 +109,17 @@ let browser;
 try {
   const origin = "http://127.0.0.1:" + server.httpServer.address().port;
   browser = await chromium.launch();
-  for (const [id, width, trigger] of checks) {
+  for (const [id, width, trigger, avatar] of checks) {
     const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
-    page.on("pageerror", (error) => failures.push(id + ": " + error.message));
+    const label = avatar ? id + " " + avatar.theme : id;
+    page.on("pageerror", (error) => failures.push(label + ": " + error.message));
     await page.addInitScript(installAuditChannel);
     await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
       ? route.continue() : route.abort());
     try {
-      await page.goto(origin + "/iframe.html?viewMode=story&id=" + id);
+      const url = new URL("/iframe.html?viewMode=story&id=" + id, origin);
+      if (avatar) url.searchParams.set("globals", "theme:" + avatar.theme);
+      await page.goto(url.href);
       const done = await page.waitForFunction((storyId) => {
         const { events, phases } = window.__PIRATE_STORY_AUDIT__;
         const event = events.find((e) => e.storyId === storyId);
@@ -119,11 +134,19 @@ try {
       }, id, { timeout: 20000 });
       const result = await done.jsonValue();
       assert(result.played && result.success && result.accessible, JSON.stringify(result));
+      if (avatar) {
+        await expect(page.locator("html")).toHaveAttribute("data-theme", avatar.theme);
+        if (avatar.button) {
+          await expect(page.getByRole("button", { name: avatar.button, exact: true })).toBeVisible();
+        }
+        const ratios = await page.evaluate(avatarContrast);
+        assert(ratios.length && Math.min(...ratios) >= 4.5, "Avatar contrast " + JSON.stringify(ratios));
+      }
       if (trigger) await verifyOverlay(page, trigger);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
-      console.log("Passed", id);
+      console.log("Passed", label);
     } catch (error) {
-      failures.push(id + ": " + error.message);
+      failures.push(label + ": " + error.message);
     } finally {
       await page.close();
     }

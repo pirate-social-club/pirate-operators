@@ -33,7 +33,7 @@
   "dependencies": {
     "@kobalte/core": "file:vendor/kobalte-core-2.1.0-pirate.1.tgz",
     "@megaeth-labs/wallet-sdk": "1.0.8",
-    "@pirate/web-solid-ui": "file:vendor/pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.18.tgz",
+    "@pirate/web-solid-ui": "file:vendor/pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.19.tgz",
     "@solidjs/web": "2.0.5",
     "hls.js": "1.7.4",
     "mediabunny": "1.55.5",

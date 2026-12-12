@@ -131,6 +131,12 @@ set of browser interactions and axe reports from the built catalog. It accepts
 a custom output directory after `--`. The full catalog audit has its own
 source and browser evidence requirements.
 
+Avatar fallbacks keep their accessible image name. Their decorative initials
+are drawn with CSS so that they do not add words to profile buttons. The
+interaction check verifies the rendered initials, button names and a minimum
+4.5 to 1 contrast ratio in both themes. Keep these checks when changing the
+palette, since axe does not measure generated text directly.
+
 ## Design-system packaging
 
 The shared UI source lives in `pirate-web-solid` at `c7cb8783`. Both apps

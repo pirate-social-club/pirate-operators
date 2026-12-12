@@ -22,13 +22,17 @@ export default defineConfig({
       {
         extends: true,
         test: {
-          name: "vendored-vertical-feed",
+          name: "vendored-ui",
           environment: "jsdom",
           // Native ESM imports in the worker must resolve Solid's DOM runtime
           // for Kobalte to mount its portalled menus and dialogs.
           execArgv: ["--conditions=browser"],
           setupFiles: [`${solidUiSource}/test/setup.ts`],
-          include: [`${solidUiSource}/patterns/engagement/vertical-feed/vertical-feed.test.tsx`],
+          include: [
+            `${solidUiSource}/patterns/engagement/vertical-feed/vertical-feed.test.tsx`,
+            `${solidUiSource}/components/data-display/avatar/avatar.test.tsx`,
+            `${solidUiSource}/patterns/engagement/community-avatar/community-avatar.test.tsx`,
+          ],
           exclude: [],
         },
       },
