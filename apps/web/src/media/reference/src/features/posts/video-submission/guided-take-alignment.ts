@@ -80,7 +80,13 @@ export async function alignGuidedTake(
   });
   let videoInput: Input | undefined;
   try {
-    const inputDurationMs = Math.round((await input.computeDuration()) * 1_000);
+    // The microphone may end later than the camera. Compare video endpoints
+    // on both sides so an audio tail cannot inflate the measured trim.
+    const inputVideo = await input.getPrimaryVideoTrack();
+    if (!inputVideo) return refused(file, requested);
+    const inputDurationMs = Math.round(
+      (await inputVideo.computeDuration()) * 1_000,
+    );
     if (!Number.isFinite(inputDurationMs) || inputDurationMs <= requested)
       return refused(file, requested);
     const audioTrack = await input.getPrimaryAudioTrack();
