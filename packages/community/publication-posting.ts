@@ -557,6 +557,14 @@ export async function closeUnsentVideoCreate(
     } catch (error) {
       if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
     }
+    // A receipt can be absent while the original transaction is pending.
+    // Any sighting contradicts the local claim, even on a mixed-version host.
+    try {
+      await ports.client.getTransaction({ hash: tx.hash });
+      throw new CommunityError("publication_nonce_conflict", 409);
+    } catch (error) {
+      if (!(error instanceof TransactionNotFoundError)) throw error;
+    }
   }
   await settleUnsentFee(operation, ports);
   return true;

@@ -360,6 +360,19 @@ for (const outcome of ["confirmed", "dropped", "duplicate holds"]) {
       await restarted.recover();
       assert.equal(f.sent.length, 1);
     }
+    const overlap = {
+      ...prior,
+      validFrom: prior.expiresAt - 1,
+      expiresAt: prior.expiresAt + 3600,
+    };
+    overlap.sha256 = ownerGrantDigest(overlap);
+    await assert.rejects(
+      claimOwnerWindow(f.posting.db, validateOwnerGrant(overlap)),
+      /owner_budget_window_overlap/,
+    );
+    assert.deepEqual(await fees(), [
+      { period, status: "reserved", actual: null },
+    ]);
     const next = {
       ...prior,
       validFrom: prior.expiresAt + 60,
@@ -899,4 +912,54 @@ test("a mined successful create with a conflicting guard cannot be closed as uns
     row.videoPost!.operation!.operation_id + ":fee",
   ]);
   assert.equal(f.posts.broadcasts(), 1);
+});
+
+test("a pending create with a conflicting guard cannot be closed as unsent", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("pending_conflict");
+  await f.service.process(id);
+  const create = (await f.repository.get(id)).videoPost!.operation!;
+  const hash = JSON.parse(create.prepared_json).replay.transactionHash;
+  assert.equal((await f.posts.client.getTransaction({ hash })).hash, hash);
+  const prefix = "publisher:6343:" + f.posting.config.publisher + ":nonce:3:";
+  const changed = await f.posting.db
+    .prepare("UPDATE transaction_guards SET guard_id=? WHERE guard_id=?")
+    .bind(prefix + hashJson("other owner"), prefix + hash)
+    .run();
+  assert.equal(changed.meta.changes, 1);
+  await f.service.withdraw(id, actor);
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, true);
+  assert.ok(!row.videoPost?.removed && !row.videoPost?.hide);
+  assert.deepEqual(await heldFees(f.posting), [create.operation_id + ":fee"]);
+  assert.equal(f.posts.broadcasts(), 1);
+});
+
+test("withdrawal erases local bytes even when publisher authority is unavailable", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("missing_publisher");
+  await f.service.process(id);
+  const record = await f.repository.get(id);
+  assert.ok(await f.media.head(record.renditionKey!));
+  const grant = f.posting.ownerGrant;
+  delete f.posting.ownerGrant;
+  await f.service.withdraw(id, actor);
+  assert.equal((await f.repository.get(id)).erasePending, true);
+  assert.equal(await f.media.head(record.renditionKey!), null);
+  assert.equal(await f.media.head(record.sourceKey!), null);
+  assert.equal(
+    (await f.http("/api/media/" + id + "/playback", null))?.status,
+    410,
+  );
+  assert.equal(f.posts.broadcasts(), 1);
+  f.posting.ownerGrant = grant!;
+  f.posts.mine();
+  await f.service.recover();
+  f.posts.mine();
+  await f.service.recover();
+  assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.deepEqual(
+    (await f.logs()).map((e) => e.args.revision),
+    [1n, 2n],
+  );
 });
