@@ -1129,9 +1129,9 @@ async function withdrawnCreate(t: TestContext) {
   return { ...f, id, create, rpc, fee, pendingErasure, restarted };
 }
 
-test("a reverted hide settles only its proven fee and retries revision two once at a fresh nonce", async (t) => {
+async function revertedHideFixture(t: TestContext, requestId: string) {
   const f = await setup(t);
-  const id = await f.queue("reverted_hide");
+  const id = await f.queue(requestId);
   const { client } = f.posts;
   const send = client.sendRawTransaction;
   client.sendRawTransaction = async (input) => {
@@ -1145,12 +1145,8 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   const journal = (await f.repository.get(id)).videoPost!;
   const hide = journal.hide!;
   const raw = f.sent[1]!;
-  const hash = keccak256(raw);
   assert.equal(JSON.parse(hide.prepared_json).replay.signedTransaction, raw);
 
-  // Mine the signed hide to consume its nonce. The fixture assumes success,
-  // so remove only this transaction's event and state change from RPC reads.
-  f.posts.mine();
   const {
     getTransactionReceipt,
     getTransaction,
@@ -1158,64 +1154,126 @@ test("a reverted hide settles only its proven fee and retries revision two once 
     getLogs,
     readContract,
   } = client;
-  const mined = await getTransactionReceipt({ hash });
-  const { blockNumber, blockHash } = mined;
-  const tx = {
-    ...(await getTransaction({ hash })),
-    ...parseTransaction(raw),
-    blockNumber,
-    blockHash,
-    transactionIndex: 0,
-    value: 0n,
-    type: "legacy",
-  };
-  const receipt: TransactionReceipt = {
-    ...mined,
-    status: "reverted",
-    type: "legacy",
-    from: tx.from,
-    to: tx.to!,
-    transactionIndex: 0,
-    contractAddress: null,
-    gasUsed: 42001n,
-    cumulativeGasUsed: 42001n,
-    logsBloom: `0x${"00".repeat(256)}`,
-    logs: [],
-  };
-  const block = {
-    ...(await getBlock({ blockNumber })),
-    number: blockNumber,
-    transactions: [hash],
-  };
-  client.getTransactionReceipt = (input) =>
-    input.hash === hash
-      ? Promise.resolve(receipt)
+  const createBlock = (
+    await getTransactionReceipt({ hash: journal.transactionHash! })
+  ).blockNumber;
+  const revertedReceipts = new Map<Hex, TransactionReceipt>();
+  const revertedTxs = new Map<Hex, unknown>();
+  const revertedBlocks = new Map<bigint, unknown>();
+  let hideSucceeded = false;
+
+  client.getTransactionReceipt = (input) => {
+    const reverted = revertedReceipts.get(input.hash);
+    return reverted
+      ? Promise.resolve(reverted)
       : getTransactionReceipt(input);
+  };
   client.getTransaction = (async (input: { hash: Hex }) =>
-    input.hash === hash ? tx : getTransaction(input)) as typeof getTransaction;
+    revertedTxs.get(input.hash) ??
+    getTransaction(input)) as typeof getTransaction;
   client.getBlock = (async (input: { blockNumber: bigint }) =>
-    input.blockNumber === blockNumber
-      ? block
-      : getBlock(input)) as typeof getBlock;
+    revertedBlocks.get(input.blockNumber) ??
+    getBlock(input)) as typeof getBlock;
   client.getLogs = async (input) =>
-    (await getLogs(input)).filter((log) => log.transactionHash !== hash);
+    (await getLogs(input)).filter(
+      (log) => !(log.transactionHash && revertedReceipts.has(log.transactionHash)),
+    );
   client.readContract = ((input: Parameters<typeof readContract>[0]) =>
     readContract(
-      input.functionName === "getPost" &&
+      !hideSucceeded &&
+        input.functionName === "getPost" &&
         input.blockNumber !== undefined &&
-        input.blockNumber >= blockNumber
-        ? { ...input, blockNumber: blockNumber - 1n }
+        input.blockNumber > createBlock
+        ? { ...input, blockNumber: createBlock }
         : input,
     )) as typeof readContract;
 
-  const fee = () =>
+  // Mine a signed hide to consume its nonce. The fixture assumes success,
+  // so remove only reverted transactions' events and state changes from RPC reads.
+  async function mineReverted(signedRaw: Hex, gasUsed = 42001n) {
+    const hash = keccak256(signedRaw);
+    f.posts.mine();
+    const mined = await getTransactionReceipt({ hash });
+    const { blockNumber, blockHash } = mined;
+    const tx = {
+      ...(await getTransaction({ hash })),
+      ...parseTransaction(signedRaw),
+      blockNumber,
+      blockHash,
+      transactionIndex: 0,
+      value: 0n,
+      type: "legacy",
+    };
+    const receipt: TransactionReceipt = {
+      ...mined,
+      status: "reverted",
+      type: "legacy",
+      from: tx.from,
+      to: tx.to!,
+      transactionIndex: 0,
+      contractAddress: null,
+      gasUsed,
+      cumulativeGasUsed: gasUsed,
+      logsBloom: `0x${"00".repeat(256)}`,
+      logs: [],
+    };
+    const block = {
+      ...(await getBlock({ blockNumber })),
+      number: blockNumber,
+      transactions: [hash],
+    };
+    revertedReceipts.set(hash, receipt);
+    revertedTxs.set(hash, tx);
+    revertedBlocks.set(blockNumber, block);
+    return { hash, tx, receipt, block };
+  }
+
+  function mineSucceeded() {
+    hideSucceeded = true;
+    f.posts.mine();
+  }
+
+  const fee = (operationId = hide.operation_id) =>
     f.posting.db
       .prepare(
         "SELECT status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'",
       )
-      .bind(hide.operation_id + ":fee")
+      .bind(operationId + ":fee")
       .first();
+  const budget = (period?: string) =>
+    (period
+      ? f.posting.db
+          .prepare(
+            "SELECT reserved,spent FROM spending_budgets WHERE period=? AND asset='post_fee_wei'",
+          )
+          .bind(period)
+      : f.posting.db.prepare(
+          "SELECT reserved,spent FROM spending_budgets WHERE asset='post_fee_wei'",
+        )
+    ).first();
+
+  const firstRevert = await mineReverted(raw);
   const restarted = new CommunityMedia(f.service.ports);
+  return {
+    ...f,
+    id,
+    journal,
+    hide,
+    raw,
+    client,
+    firstRevert,
+    restarted,
+    mineReverted,
+    mineSucceeded,
+    fee,
+    budget,
+  };
+}
+
+test("a reverted hide settles only its proven fee and retries revision two once at a fresh nonce", async (t) => {
+  const f = await revertedHideFixture(t, "reverted_hide");
+  const { id, journal, hide, raw, client, restarted } = f;
+  const { hash, tx, receipt, block } = f.firstRevert;
   f.setNow(f.now() + 3_600_000);
   async function held() {
     await restarted.recover();
@@ -1223,7 +1281,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
     assert.equal(row.erasePending, true);
     assert.ok(!row.videoPost?.removed);
     assert.deepEqual(row.videoPost?.hide, hide);
-    assert.deepEqual(await fee(), { status: "reserved", actual: null });
+    assert.deepEqual(await f.fee(), { status: "reserved", actual: null });
     assert.equal(f.sent.length, 2);
   }
   receipt.gasUsed = 360001n;
@@ -1240,7 +1298,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   const counts = client.getTransactionCount;
   client.getTransactionCount = async () => 4;
   await restarted.recover();
-  assert.deepEqual(await fee(), { status: "settled", actual: "42001000000" });
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
   assert.equal(f.sent.length, 2);
   assert.deepEqual(
     (await f.logs()).map((event) => event.args.revision),
@@ -1257,8 +1315,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   );
   assert.equal(parseTransaction(f.sent[2]!).data, parseTransaction(raw).data);
 
-  f.posts.mine();
-  client.readContract = readContract;
+  f.mineSucceeded();
   await restarted.recover();
   await f.service.recover();
   const row = await f.repository.get(id);
@@ -1285,14 +1342,194 @@ test("a reverted hide settles only its proven fee and retries revision two once 
     ],
   );
   assert.deepEqual(
-    await f.posting.db
-      .prepare(
-        "SELECT reserved,spent FROM spending_budgets WHERE asset='post_fee_wei'",
-      )
-      .first(),
+    await f.budget(),
     // Both successful publications cost 250000 gas, the revert only 42001.
     { reserved: "0", spent: String((250000n * 2n + 42001n) * 1000000n) },
   );
+});
+
+test("a second confirmed reverted hide settles actual gas twice and holds without a third send", async (t) => {
+  const f = await revertedHideFixture(t, "second_reverted_hide");
+  const { id, journal, hide, raw, restarted } = f;
+  f.ports.quota.perAccount = 1;
+
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  const afterFirst = await f.repository.get(id);
+  assert.equal(afterFirst.erasePending, true);
+  const retryHide = afterFirst.videoPost!.hide!;
+  assert.notEqual(retryHide.operation_id, hide.operation_id);
+  const retryRaw = f.sent[2]!;
+  assert.equal(
+    JSON.parse(retryHide.prepared_json).replay.signedTransaction,
+    retryRaw,
+  );
+  assert.deepEqual(
+    f.sent.map((bytes) => parseTransaction(bytes).nonce),
+    [3, 4, 5],
+  );
+  assert.equal(parseTransaction(retryRaw).data, parseTransaction(raw).data);
+  assert.deepEqual(await f.fee(hide.operation_id), {
+    status: "settled",
+    actual: "42001000000",
+  });
+  assert.deepEqual(await f.fee(retryHide.operation_id), {
+    status: "reserved",
+    actual: null,
+  });
+
+  await f.mineReverted(retryRaw, 53002n);
+  async function assertHeldAfterSecondRevert() {
+    const row = await f.repository.get(id);
+    assert.equal(row.erasePending, true);
+    assert.ok(!row.videoPost?.removed);
+    assert.equal(row.videoPost?.transactionHash, journal.transactionHash);
+    assert.deepEqual(row.videoPost?.hide, retryHide);
+    assert.deepEqual(row.videoPost?.hideHistory, [
+      { operation: hide, reason: "reverted" },
+    ]);
+    assert.equal(f.sent.length, 3);
+    assert.equal(f.posts.broadcasts(), 3);
+    assert.deepEqual(
+      f.sent.map((bytes) => parseTransaction(bytes).nonce),
+      [3, 4, 5],
+    );
+    assert.deepEqual(await f.fee(hide.operation_id), {
+      status: "settled",
+      actual: "42001000000",
+    });
+    assert.deepEqual(await f.fee(retryHide.operation_id), {
+      status: "settled",
+      actual: "53002000000",
+    });
+    assert.deepEqual(await heldFees(f.posting), []);
+    assert.deepEqual(await f.budget(), {
+      reserved: "0",
+      spent: String((250000n + 42001n + 53002n) * 1000000n),
+    });
+    assert.deepEqual(
+      (await f.logs()).map((e) => [
+        e.args.postId,
+        e.args.revision,
+        e.transactionHash,
+      ]),
+      [[journal.postId, 1n, keccak256(f.sent[0]!)]],
+    );
+  }
+
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  await assertHeldAfterSecondRevert();
+
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  await f.service.recover();
+  await assertHeldAfterSecondRevert();
+  await assert.rejects(
+    f.queue("quota_blocked_after_second_revert"),
+    /media_capacity_full/,
+  );
+});
+
+test("a reverted hide settles in grant one and retries at a fresh nonce under renewed grant two", async (t) => {
+  const f = await revertedHideFixture(t, "reverted_hide_grant_renewal");
+  const { id, journal, hide, raw, restarted } = f;
+  const prior = f.owner.grant;
+  const priorPeriod = `${prior.validFrom}-${prior.expiresAt}`;
+  f.ports.quota.perAccount = 1;
+  assert.deepEqual(await feeRows(f.posting, hide.operation_id + ":fee"), [
+    { period: priorPeriod, status: "reserved", actual: null },
+  ]);
+  assert.deepEqual(await heldFees(f.posting), [hide.operation_id + ":fee"]);
+  await assert.rejects(
+    f.queue("quota_blocked_before_grant_two"),
+    /media_capacity_full/,
+  );
+
+  // Renew into grant two before settling the reverted hide from grant one.
+  const next = {
+    ...prior,
+    validFrom: prior.expiresAt + 60,
+    expiresAt: prior.expiresAt + 3600,
+  };
+  next.sha256 = ownerGrantDigest(next);
+  const nextPeriod = `${next.validFrom}-${next.expiresAt}`;
+  f.posting.ownerGrant = validateOwnerGrant(next);
+  f.posting.bounds = { ...f.posting.bounds, expiresAt: next.expiresAt };
+  t.mock.timers.enable({ apis: ["Date"], now: next.validFrom * 1000 });
+  f.setNow(Math.max(f.now() + 3_600_000, next.validFrom * 1000));
+  await claimOwnerWindow(f.posting.db, next);
+
+  await restarted.recover();
+  await f.service.recover();
+  const pendingRetry = await f.repository.get(id);
+  assert.equal(pendingRetry.erasePending, true);
+  assert.ok(!pendingRetry.videoPost?.removed);
+  const retryHide = pendingRetry.videoPost!.hide!;
+  assert.notEqual(retryHide.operation_id, hide.operation_id);
+  assert.deepEqual(
+    f.sent.map((bytes) => parseTransaction(bytes).nonce),
+    [3, 4, 5],
+  );
+  assert.equal(parseTransaction(f.sent[2]!).data, parseTransaction(raw).data);
+  assert.deepEqual(await feeRows(f.posting, hide.operation_id + ":fee"), [
+    { period: priorPeriod, status: "settled", actual: "42001000000" },
+  ]);
+  assert.deepEqual(await feeRows(f.posting, retryHide.operation_id + ":fee"), [
+    { period: nextPeriod, status: "reserved", actual: null },
+  ]);
+  assert.deepEqual(await heldFees(f.posting), [
+    retryHide.operation_id + ":fee",
+  ]);
+  assert.deepEqual(await f.budget(priorPeriod), {
+    reserved: "0",
+    spent: String((250000n + 42001n) * 1000000n),
+  });
+
+  f.mineSucceeded();
+  await restarted.recover();
+  await f.service.recover();
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, false);
+  assert.equal(row.videoPost?.removed, true);
+  assert.equal(row.videoPost.transactionHash, journal.transactionHash);
+  assert.equal(row.videoPost.hide!.operation_id, retryHide.operation_id);
+  assert.deepEqual(row.videoPost.hideHistory, [
+    { operation: hide, reason: "reverted" },
+  ]);
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.posts.broadcasts(), 3);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [
+      e.args.postId,
+      e.args.revision,
+      e.transactionHash,
+    ]),
+    [
+      [journal.postId, 1n, keccak256(f.sent[0]!)],
+      [journal.postId, 2n, keccak256(f.sent[2]!)],
+    ],
+  );
+  assert.deepEqual(await feeRows(f.posting, hide.operation_id + ":fee"), [
+    { period: priorPeriod, status: "settled", actual: "42001000000" },
+  ]);
+  assert.deepEqual(await feeRows(f.posting, retryHide.operation_id + ":fee"), [
+    {
+      period: nextPeriod,
+      status: "settled",
+      actual: String(250000n * 1000000n),
+    },
+  ]);
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.deepEqual(await f.budget(priorPeriod), {
+    reserved: "0",
+    spent: String((250000n + 42001n) * 1000000n),
+  });
+  assert.deepEqual(await f.budget(nextPeriod), {
+    reserved: "0",
+    spent: String(250000n * 1000000n),
+  });
+  await f.queue("quota_released_after_grant_two");
 });
 
 test("a confirmed reverted create spends its exact fee once and releases only media capacity", async (t) => {
