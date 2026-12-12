@@ -196,22 +196,20 @@ export function VideoPlayer(props: {
       setForeground(document.visibilityState !== "hidden");
       const change = () => setForeground(document.visibilityState !== "hidden");
       document.addEventListener("visibilitychange", change);
+      let observer: IntersectionObserver | undefined;
       if (typeof IntersectionObserver === "undefined") {
         setVisible(true);
-        onCleanup(() =>
-          document.removeEventListener("visibilitychange", change),
+      } else {
+        observer = new IntersectionObserver(
+          (entries) => setVisible(entries.some((entry) => entry.isIntersecting)),
+          { threshold: 0.25 },
         );
-        return;
+        observer.observe(host);
       }
-      const observer = new IntersectionObserver(
-        (entries) => setVisible(entries.some((entry) => entry.isIntersecting)),
-        { threshold: 0.25 },
-      );
-      observer.observe(host);
-      onCleanup(() => {
-        observer.disconnect();
+      return () => {
+        observer?.disconnect();
         document.removeEventListener("visibilitychange", change);
-      });
+      };
     },
   );
   createEffect(

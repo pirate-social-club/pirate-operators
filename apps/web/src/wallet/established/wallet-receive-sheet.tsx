@@ -1,5 +1,5 @@
 // Independently ported 2026-11-11; exact source/blob and adaptations: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
 import QRCode from "qrcode";
 
 import {
@@ -25,11 +25,12 @@ import { ChainIcon } from "./wallet-visuals.tsx";
 export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
   const [selectedChainId, setSelectedChainId] = createSignal<
     WalletHubChainId | undefined
-  >(resolveReceiveChainId(props));
+  >(untrack(() => resolveReceiveChainId(props)));
   const [copied, setCopied] = createSignal(false);
 
   let wasOpen = false;
-  let lastWalletAddress = props.walletAddress;
+  // Initial snapshots only; the effect below resynchronizes on open and address change.
+  let lastWalletAddress = untrack(() => props.walletAddress);
   createEffect(
     () => ({
       chainSections: props.chainSections,
@@ -63,7 +64,8 @@ export function WalletReceiveSheet(props: WalletReceiveSheetProps) {
       void QRCode.toDataURL(address, { width: 160, margin: 1 })
         .then((url) => { if (active) setQrDataUrl(url); })
         .catch(() => { if (active) setQrDataUrl(""); });
-      onCleanup(() => { active = false; });
+      // Solid 2 runs effect callbacks without an owner; return the cleanup.
+      return () => { active = false; };
     },
   );
   const shortAddress = () => {

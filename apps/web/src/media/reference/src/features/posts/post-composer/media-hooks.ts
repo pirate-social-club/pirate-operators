@@ -90,19 +90,16 @@ export function createVideoSourceAspectRatio(
       setAspectRatio(undefined);
       if (!current || typeof document === "undefined") return;
 
-      let cancelled = false;
       const video = document.createElement("video");
       video.preload = "metadata";
       video.src = current;
 
       const updateAspectRatio = () => {
-        if (cancelled) return;
         setAspectRatio(
           normalizeMediaAspectRatio(video.videoWidth, video.videoHeight),
         );
       };
       const clearAspectRatio = () => {
-        if (cancelled) return;
         setAspectRatio(undefined);
       };
 
@@ -112,11 +109,12 @@ export function createVideoSourceAspectRatio(
       video.addEventListener("error", clearAspectRatio, { once: true });
       video.load();
 
-      onCleanup(() => {
-        cancelled = true;
+      return () => {
+        video.removeEventListener("loadedmetadata", updateAspectRatio);
+        video.removeEventListener("error", clearAspectRatio);
         video.removeAttribute("src");
         video.load();
-      });
+      };
     },
   );
 
@@ -147,9 +145,9 @@ export function createVideoPosterUrl(
           if (!cancelled) setPosterUrl(undefined);
         });
 
-      onCleanup(() => {
+      return () => {
         cancelled = true;
-      });
+      };
     },
   );
 
@@ -190,9 +188,9 @@ export function createVideoPosterFrameUrl(
         })
         .catch(() => undefined);
 
-      onCleanup(() => {
+      return () => {
         cancelled = true;
-      });
+      };
     },
   );
 
@@ -224,10 +222,10 @@ export function createKeyboardBottomOffset(): Accessor<number> {
       activeViewport.addEventListener("scroll", updateOffset, {
         passive: true,
       });
-      onCleanup(() => {
+      return () => {
         activeViewport.removeEventListener("resize", updateOffset);
         activeViewport.removeEventListener("scroll", updateOffset);
-      });
+      };
     },
   );
 

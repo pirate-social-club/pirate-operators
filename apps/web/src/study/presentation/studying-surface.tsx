@@ -1,5 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-surface.tsx; independently owned Paper/owner corrections recorded in the 2026-11-12 packet.
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 
 import {
@@ -267,7 +267,7 @@ function StreakSlotNumber(props: { currentStreak: number; previousStreak: number
       }
       setAdvanced(false);
       const timeout = window.setTimeout(() => setAdvanced(true), startDelayMs);
-      onCleanup(() => window.clearTimeout(timeout));
+      return () => window.clearTimeout(timeout);
     },
   );
 

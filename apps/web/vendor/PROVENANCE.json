@@ -4,8 +4,8 @@
   "packages": [
     {
       "name": "@pirate/web-solid-ui",
-      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.19.tgz",
-      "sha512": "sha512-bGPQEY/s0IUE0DDYBUWG44Q7rf4NxbuQq3y1Nhw6Mzl9NKRpSQjzXoZI9KOC4qMQ4JYEhOm1rrkDQVbLrMSIMA==",
+      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.20.tgz",
+      "sha512": "sha512-cRFgMsholDIKjFz057xGNj2q3VuvM8ivlLWb0ji/tSuD/AeZ1nRSyHegxLaz1amaM2yaADpfKkmaxfxqoLK0SA==",
       "source": {
         "repository": "https://github.com/pirate-social-club/pirate-web-solid",
         "commit": "c7cb87835a1858a1955c820b03d566365e6d42db",
@@ -110,9 +110,19 @@
           "path": "vendor/patches/solid-ui-decorative-initials.patch",
           "sha512": "sha512-2/cx8Z5Rme9K+AjWeQ5dlgDN9kdSjU5DbOGn3EsiSL/VzwheptHMrT9b4XPUvDjw7xwbPe0ZKFJMISEeGGRLjA==",
           "purpose": "Render decorative initials without adding text to enclosing buttons. Preserve avatar image labels and test generated content in Chromium."
+        },
+        {
+          "path": "vendor/patches/solid-ui-media-query-cleanup.patch",
+          "sha512": "sha512-PYNGdeOoRRFYc7oU5RuHcw2yMrpU0OvW8iI66hLRMwicxAC1zAylW7iiRyTbiHpvTp1wTowkGKkBbQAYcyb44g==",
+          "purpose": "Remove the media query change listener when the Solid effect is disposed."
+        },
+        {
+          "path": "vendor/patches/solid-ui-sidebar-cleanup.patch",
+          "sha512": "sha512-D6sGBDnvmQPQKIzW2tyW4j5SHISZjmvtv+Qb9dUPVBMmYhM4nQbreG3J3trg2qMcYeH7u1aKco6qXOACgsfJfw==",
+          "purpose": "Release the sidebar keyboard shortcut when its provider unmounts."
         }
       ],
-      "version": "0.0.0-git.c7cb8783.solid2.19"
+      "version": "0.0.0-git.c7cb8783.solid2.20"
     },
     {
       "name": "@kobalte/core",
