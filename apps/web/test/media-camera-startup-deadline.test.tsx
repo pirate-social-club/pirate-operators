@@ -1,4 +1,5 @@
-// Behavioral integration coverage for camera startup at detached crop play.
+// Behavioral integration coverage for camera startup deadlines, mounted preview
+// reuse, zero-dimension retry, and cancellation cleanup.
 // Mounts the real VideoComposerSurface, useCommunityVideoFlow, XState composer
 // machine, VideoComposerMedia, and startOriginalVideoCapture with landscape
 // 2560x1440 tracks. Only browser media/WebCodecs primitives missing in jsdom
@@ -72,7 +73,44 @@ function createLandscapeStream() {
   return { stream, video, audio };
 }
 
-class FakeEncoder {
+class FakeVideoFrame {
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly timestamp: number;
+  readonly duration: number | null;
+  readonly format = "RGBA";
+  readonly colorSpace = {};
+  closed = false;
+
+  constructor(
+    source: HTMLCanvasElement | FakeVideoFrame,
+    init?: { timestamp?: number; duration?: number },
+  ) {
+    this.codedWidth =
+      source instanceof FakeVideoFrame ? source.codedWidth : source.width;
+    this.codedHeight =
+      source instanceof FakeVideoFrame ? source.codedHeight : source.height;
+    this.displayWidth = this.codedWidth;
+    this.displayHeight = this.codedHeight;
+    this.timestamp = init?.timestamp ?? 0;
+    this.duration = init?.duration ?? null;
+  }
+
+  clone() {
+    return new FakeVideoFrame(this, {
+      timestamp: this.timestamp,
+      duration: this.duration ?? undefined,
+    });
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+class FakeEncoder extends EventTarget {
   state: "unconfigured" | "configured" | "closed" = "unconfigured";
   encodeQueueSize = 0;
   static async isConfigSupported(config: unknown) {
@@ -104,14 +142,15 @@ class FakeWorker extends EventTarget {
   terminate() {}
 }
 
-interface DetachedAttempt {
+interface PlayAttempt {
   readonly element: HTMLVideoElement;
+  readonly isConnected: boolean;
   readonly playDeferred: ReturnType<typeof deferred<void>>;
   pauseCalls: number;
 }
 
 interface HarnessOptions {
-  readonly onDetachedPlay: (attempt: DetachedAttempt, index: number) => void;
+  readonly onVideoPlay: (attempt: PlayAttempt, index: number) => void;
 }
 
 async function settleAsync(cycles = 6) {
@@ -187,6 +226,7 @@ beforeEach(() => {
   );
   vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("MediaStreamTrack", FakeMediaStreamTrack);
+  vi.stubGlobal("VideoFrame", FakeVideoFrame);
   vi.stubGlobal("VideoEncoder", FakeEncoder);
   vi.stubGlobal("AudioEncoder", FakeEncoder);
   vi.stubGlobal("MediaStreamTrackProcessor", FakeMediaStreamTrackProcessor);
@@ -203,12 +243,10 @@ afterEach(() => {
 
 async function mountCaptureHarness(options: HarnessOptions) {
   const streams: ReturnType<typeof createLandscapeStream>[] = [];
-  const detachedAttempts: DetachedAttempt[] = [];
-  const portraitTracks: FakeMediaStreamTrack[] = [];
+  const playAttempts: PlayAttempt[] = [];
   const drawImage = vi.fn();
   const captureStream = vi.fn(() => {
     const track = createFakeTrack("video", { width: 720, height: 1280 });
-    portraitTracks.push(track);
     return {
       getTracks: () => [track],
       getVideoTracks: () => [track],
@@ -244,21 +282,23 @@ async function mountCaptureHarness(options: HarnessOptions) {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
     this: HTMLMediaElement,
   ) {
-    const attempt = detachedAttempts.find((entry) => entry.element === this);
-    if (attempt) attempt.pauseCalls += 1;
+    for (const attempt of playAttempts) {
+      if (attempt.element === this) attempt.pauseCalls += 1;
+    }
   });
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
     this: HTMLMediaElement,
   ) {
-    if (this instanceof HTMLVideoElement && !this.isConnected) {
-      const attempt: DetachedAttempt = {
+    if (this instanceof HTMLVideoElement) {
+      const attempt: PlayAttempt = {
         element: this,
+        isConnected: this.isConnected,
         playDeferred: deferred<void>(),
         pauseCalls: 0,
       };
-      const index = detachedAttempts.push(attempt) - 1;
-      options.onDetachedPlay(attempt, index);
+      const index = playAttempts.push(attempt) - 1;
+      options.onVideoPlay(attempt, index);
       return attempt.playDeferred.promise;
     }
     return Promise.resolve();
@@ -414,8 +454,7 @@ async function mountCaptureHarness(options: HarnessOptions) {
     host,
     dispose,
     streams,
-    detachedAttempts,
-    portraitTracks,
+    playAttempts,
     drawImage,
     captureStream,
     getUserMedia,
@@ -426,10 +465,11 @@ async function mountCaptureHarness(options: HarnessOptions) {
   };
 }
 
-function setVideoDimensions(
+function setVideoFrameReady(
   element: HTMLVideoElement,
   width: number,
   height: number,
+  readyState = 3,
 ) {
   Object.defineProperty(element, "videoWidth", {
     configurable: true,
@@ -439,28 +479,37 @@ function setVideoDimensions(
     configurable: true,
     value: height,
   });
+  Object.defineProperty(element, "readyState", {
+    configurable: true,
+    value: readyState,
+  });
 }
 
-test("hung detached crop play times out, cleans timers, blocks late revival, restores usable controls, and retries cleanly", async () => {
+test("hung preview startup times out, cleans timers, blocks late revival, restores usable controls, and retries cleanly via CanvasSource", async () => {
   const harness = await mountCaptureHarness({
-    onDetachedPlay(attempt, index) {
-      if (index === 1) {
-        setVideoDimensions(attempt.element, 2560, 1440);
+    onVideoPlay(attempt, index) {
+      // Index 0: initial preview bind (resolves with zero pixels).
+      // Index 1: first Start recording attempt on mounted viewfinder (hangs).
+      // Index 2+: recovered preview stream for Retry (delivers 2560x1440 pixels).
+      if (index === 0) {
+        attempt.playDeferred.resolve();
+      } else if (index >= 2) {
+        setVideoFrameReady(attempt.element, 2560, 1440, 3);
         attempt.playDeferred.resolve();
       }
     },
   });
 
-  // First attempt: detached crop play hangs indefinitely.
+  // First attempt: viewfinder startup hangs without delivering pixels.
   findButton(harness.host, "Start recording")!.click();
   await waitUntil(
-    () => harness.detachedAttempts.length === 1,
-    "first detached crop play attempt",
+    () => harness.playAttempts.length >= 2,
+    "first camera startup play attempt",
   );
 
-  expect(harness.detachedAttempts).toHaveLength(1);
-  const firstAttempt = harness.detachedAttempts[0]!;
-  expect(firstAttempt.element.srcObject).toBe(harness.streams[0]!.stream);
+  expect(harness.playAttempts.every((entry) => entry.isConnected)).toBe(true);
+  const firstStartAttempt = harness.playAttempts[1]!;
+  expect(firstStartAttempt.element.srcObject).toBe(harness.streams[0]!.stream);
   expect(isInert(findButton(harness.host, "Start recording")!)).toBe(true);
   expect(vi.getTimerCount()).toBeGreaterThan(0);
 
@@ -468,9 +517,7 @@ test("hung detached crop play times out, cleans timers, blocks late revival, res
   await vi.advanceTimersByTimeAsync(STARTUP_DEADLINE_MS);
   await settleAsync();
 
-  // Detached element, tracks, guide, and startup timer are cleaned up.
-  expect(firstAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
-  expect(firstAttempt.element.srcObject).toBeNull();
+  // Tracks, guide, and startup timer are cleaned up and a fresh preview opens.
   expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.guideReleases()).toBe(1);
@@ -490,26 +537,24 @@ test("hung detached crop play times out, cleans timers, blocks late revival, res
   expect(isInert(closeButton!)).toBe(false);
 
   // Late completion of the abandoned first play() must not draw, capture, or revive.
-  setVideoDimensions(firstAttempt.element, 2560, 1440);
-  firstAttempt.playDeferred.resolve();
+  firstStartAttempt.playDeferred.resolve();
   await settleAsync();
 
   expect(harness.drawImage).not.toHaveBeenCalled();
   expect(harness.captureStream).not.toHaveBeenCalled();
-  expect(firstAttempt.element.srcObject).toBeNull();
   expect(findButton(harness.host, "Stop recording")).toBeUndefined();
   expect(harness.guidePlays()).toBe(1); // Only checkPlayback ran; guide playback never started.
 
-  // Clean retry succeeds and enters active recording with usable Stop recording control.
+  // Clean retry succeeds on the mounted viewfinder using CanvasSource (no detached video or captureStream).
   retryStart!.click();
   await waitUntil(
     () => Boolean(findButton(harness.host, "Stop recording")),
     "Stop recording button after clean retry",
   );
 
-  expect(harness.detachedAttempts).toHaveLength(2);
+  expect(harness.playAttempts.every((entry) => entry.isConnected)).toBe(true);
   expect(harness.drawImage).toHaveBeenCalled();
-  expect(harness.captureStream).toHaveBeenCalledTimes(1);
+  expect(harness.captureStream).not.toHaveBeenCalled();
   const stopButton = findButton(harness.host, "Stop recording");
   expect(stopButton, "Stop recording button after clean retry").toBeDefined();
   expect(isInert(stopButton!)).toBe(false);
@@ -520,21 +565,20 @@ test("hung detached crop play times out, cleans timers, blocks late revival, res
   expect(vi.getTimerCount()).toBe(0);
 });
 
-test("hiding the page during hung detached crop play cancels immediately, clears timers, ignores late play, and keeps exit usable", async () => {
+test("hiding the page during hung startup cancels immediately, clears timers, ignores late play, and keeps exit usable", async () => {
   const harness = await mountCaptureHarness({
-    onDetachedPlay() {
-      // Never resolves on its own.
+    onVideoPlay(attempt, index) {
+      if (index === 0) attempt.playDeferred.resolve();
     },
   });
 
   findButton(harness.host, "Start recording")!.click();
   await waitUntil(
-    () => harness.detachedAttempts.length === 1,
-    "hung detached crop play attempt",
+    () => harness.playAttempts.length >= 2,
+    "hung startup play attempt",
   );
 
-  expect(harness.detachedAttempts).toHaveLength(1);
-  const hungAttempt = harness.detachedAttempts[0]!;
+  const hungAttempt = harness.playAttempts[1]!;
   expect(vi.getTimerCount()).toBeGreaterThan(0);
 
   // Cancel before the startup deadline via visibility change.
@@ -544,20 +588,17 @@ test("hiding the page during hung detached crop play cancels immediately, clears
   await settleAsync();
 
   expect(vi.getTimerCount()).toBe(0);
-  expect(hungAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
-  expect(hungAttempt.element.srcObject).toBeNull();
   expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.guideReleases()).toBe(1);
 
   // Late play resolution must not revive the cancelled startup.
-  setVideoDimensions(hungAttempt.element, 2560, 1440);
+  setVideoFrameReady(hungAttempt.element, 2560, 1440, 3);
   hungAttempt.playDeferred.resolve();
   await settleAsync();
 
   expect(harness.drawImage).not.toHaveBeenCalled();
   expect(harness.captureStream).not.toHaveBeenCalled();
-  expect(hungAttempt.element.srcObject).toBeNull();
   expect(findButton(harness.host, "Stop recording")).toBeUndefined();
 
   // Returning to visible restores usable capture controls, including Close.
@@ -572,7 +613,7 @@ test("hiding the page during hung detached crop play cancels immediately, clears
   expect(harness.exits()).toBe(1);
 });
 
-test("unmounting during hung detached crop play clears timers and suppresses late rejection or revival", async () => {
+test("unmounting during hung startup clears timers and suppresses late rejection or revival", async () => {
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => {
     unhandled.push(reason);
@@ -583,19 +624,18 @@ test("unmounting during hung detached crop play clears timers and suppresses lat
   });
 
   const harness = await mountCaptureHarness({
-    onDetachedPlay() {
-      // Never resolves on its own.
+    onVideoPlay(attempt, index) {
+      if (index === 0) attempt.playDeferred.resolve();
     },
   });
 
   findButton(harness.host, "Start recording")!.click();
   await waitUntil(
-    () => harness.detachedAttempts.length === 1,
-    "hung detached crop play before unmount",
+    () => harness.playAttempts.length >= 2,
+    "hung startup play before unmount",
   );
 
-  expect(harness.detachedAttempts).toHaveLength(1);
-  const hungAttempt = harness.detachedAttempts[0]!;
+  const hungAttempt = harness.playAttempts[1]!;
   expect(vi.getTimerCount()).toBeGreaterThan(0);
 
   // Dispose composer before timeout expires.
@@ -603,14 +643,14 @@ test("unmounting during hung detached crop play clears timers and suppresses lat
   await settleAsync();
 
   expect(vi.getTimerCount()).toBe(0);
-  expect(hungAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
-  expect(hungAttempt.element.srcObject).toBeNull();
   expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
   expect(harness.guideReleases()).toBe(1);
 
   // Late rejection after unmount must not surface as unhandled or revive anything.
-  hungAttempt.playDeferred.reject(new DOMException("Late play error", "AbortError"));
+  hungAttempt.playDeferred.reject(
+    new DOMException("Late play error", "AbortError"),
+  );
   await settleAsync();
 
   expect(unhandled).toHaveLength(0);

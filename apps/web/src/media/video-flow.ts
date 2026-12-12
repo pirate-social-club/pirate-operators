@@ -215,6 +215,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const media = new VideoComposerMedia({
     ...props.ports.device,
     prepareGuideSource: props.ports.prepareGuideSource,
+    getPreviewElement: () =>
+      viewfinder && viewfinder.isConnected ? viewfinder : null,
     canCapture: () => operations.canCapture(actor.getSnapshot().context),
     onStream: (next) => {
       if (lifetime.current()) setStream(next);

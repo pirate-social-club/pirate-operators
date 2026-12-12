@@ -76,6 +76,7 @@ export interface ComposerMediaOptions {
   ) => Promise<VideoCaptureSession>;
   readonly createGuideAudio?: (url: string) => GuideAudio;
   readonly prepareGuideSource: GuideSourcePreparation;
+  readonly getPreviewElement?: () => HTMLVideoElement | null;
   readonly alignTake?: (
     file: File,
     offsetMs: number,
@@ -398,6 +399,7 @@ export class VideoComposerMedia {
         );
     };
     try {
+      const previewElement = this.options.getPreviewElement?.() ?? null;
       const input: OriginalVideoCaptureInput = {
         onFailure: reportFailure,
         onLimit: () => {
@@ -405,6 +407,13 @@ export class VideoComposerMedia {
         },
         limitMs: captureStopAfterMs(prepared.guide.bounds),
         stream: handed ?? undefined,
+        previewElement:
+          handed &&
+          previewElement &&
+          previewElement.isConnected &&
+          previewElement.srcObject === handed
+            ? previewElement
+            : undefined,
         signal: startupController.signal,
       };
       session = await start(input);
