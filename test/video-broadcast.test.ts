@@ -29,6 +29,7 @@ import {
   claimOwnerWindow,
   ownerGrantDigest,
   reserveOwnerBudget,
+  settleOwnerBudget,
   validateOwnerGrant,
 } from "../packages/release/owner-grant.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
@@ -256,6 +257,7 @@ test("competing deliveries wait for the publisher and resume with distinct nonce
 async function prepareSong(
   f: Awaited<ReturnType<typeof setup>>,
   posting = f.posting,
+  label = "song",
 ) {
   const manifest = await preparePin(
     new TextEncoder().encode("{}"),
@@ -264,7 +266,7 @@ async function prepareSong(
   const request = {
     publication: {
       communityId: f.owner.configuration.communityId,
-      postId: hashJson("song"),
+      postId: hashJson(label),
       authorId: f.owner.session.author_id,
       configurationRevision: f.owner.configuration.configurationRevision,
       manifestURI: manifest.uri,
@@ -272,7 +274,7 @@ async function prepareSong(
     },
   };
   const song: ExternalOperation = {
-    operation_id: hashJson("song publication"),
+    operation_id: hashJson(label + " publication"),
     job_id: "offline-song",
     step: "publication",
     request_json: canonical(request),
@@ -356,6 +358,22 @@ test("retiring a hide resumes after losing the archive write reply", async (t) =
   assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
   assert.deepEqual(await heldFees(f.posting), [fee]);
 
+  // Only one maximum hide fee fits after other spending in this window.
+  await reserveOwnerBudget(
+    f.posting.db,
+    f.owner.grant,
+    "post_fee_wei",
+    "already-spent:fee",
+    hashJson("unrelated spend"),
+    "89000000000000",
+  );
+  await settleOwnerBudget(
+    f.posting.db,
+    f.owner.grant,
+    "post_fee_wei",
+    "already-spent:fee",
+    "89000000000000",
+  );
   const save = f.repository.save.bind(f.repository);
   f.repository.save = async (record, changes) => {
     const result = await save(record, changes);
@@ -1091,6 +1109,27 @@ test("a confirmed reverted create spends its exact fee once and releases only me
   await f.queue("after_revert");
 });
 
+test("historical signed fee bounds keep a reverted publication held until compatible", async (t) => {
+  const f = await withdrawnCreate(t);
+  const original = f.posting.bounds;
+  for (const reduced of [
+    { maximumGas: "359999" },
+    { maximumGasPrice: "999999" },
+    { maximumTotalFee: "359999999999" },
+  ]) {
+    f.posting.bounds = { ...original, ...reduced };
+    await f.pendingErasure("narrowed " + Object.keys(reduced)[0]);
+  }
+  f.posting.bounds = original;
+  f.rpc.receipt.effectiveGasPrice = 999999n;
+  await f.pendingErasure("effective price below legacy signed price");
+  f.rpc.receipt.effectiveGasPrice = 1000000n;
+  await f.restarted.recover();
+  assert.equal((await f.repository.get(f.id)).erasePending, false);
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+  assert.equal(f.posts.broadcasts(), 1);
+});
+
 test("withdrawal retains the fee and quota on inconsistent revert evidence", async (t) => {
   const f = await withdrawnCreate(t);
   const { rpc } = f;
@@ -1437,6 +1476,19 @@ test("hide held before transport via fee refusal recovers at a fresh nonce after
   await executePosting(song, f.posting);
   assert.deepEqual(await heldFees(f.posting), []);
 
+  // Authorization is still unavailable in this window even though there
+  // is sufficient fee headroom. Keep the original journal intact.
+  f.posting.ownerReservationCondition = async () => ({
+    clause: "0",
+    binds: [],
+    code: "owner_authorization_outside_window",
+  });
+  await f.service.recover();
+  const refused = (await f.repository.get(id)).videoPost!;
+  assert.equal(refused.hide?.operation_id, oldHide.operation_id);
+  assert.equal(refused.hideHistory?.length ?? 0, 0);
+  delete f.posting.ownerReservationCondition;
+
   // Renew the owner grant into the next window, then recover via restart and two ticks.
   const prior = f.owner.grant;
   const next = {
@@ -1533,6 +1585,23 @@ test("hide paused before final claim settles old fee to zero after competing Son
   const songCost = songReceipt.gasUsed * songReceipt.effectiveGasPrice;
   assert.deepEqual(await heldFees(f.posting), []);
 
+  // A journal predating the publisher guard cannot use a different
+  // winner to prove non-delivery. Restore the actual journal afterwards.
+  const prepared = JSON.parse(oldHide.prepared_json);
+  delete prepared.payload.nonceGuard;
+  const legacy = { ...oldHide, prepared_json: canonical(prepared) };
+  await f.repository.save(stalled, {
+    videoPost: { ...stalled.videoPost!, hide: legacy },
+  });
+  await f.service.recover();
+  const unresolved = await f.repository.get(id);
+  assert.equal(unresolved.erasePending, true);
+  assert.deepEqual(unresolved.videoPost?.hide, legacy);
+  assert.equal(f.posts.broadcasts(), 2);
+  await f.repository.save(unresolved, {
+    videoPost: { ...unresolved.videoPost!, hide: oldHide },
+  });
+
   await assertRecoveredHide(f, {
     id,
     oldHide,
@@ -1544,4 +1613,79 @@ test("hide paused before final claim settles old fee to zero after competing Son
     priorSpentWei: createCost + songCost,
     quotaRequestId: "quota_released_preflight",
   });
+});
+
+test("nine competing Songs cannot exhaust hide history during a funding hold", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("withdrawal_budget_churn");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  const prior = f.owner.grant;
+  const hiddenPins = countHiddenPins(f);
+  // The remaining grant covers nine cheaper Songs but no hide at the higher price.
+  await reserveOwnerBudget(
+    f.posting.db,
+    prior,
+    "post_fee_wei",
+    "other-outstanding:fee",
+    hashJson("other outstanding"),
+    "85000000000000",
+  );
+  const client = f.posts.client;
+  const lowPrice = client.getGasPrice;
+  const highPrice = async () => 20000000n;
+  client.getGasPrice = highPrice;
+  await f.service.withdraw(id, actor);
+  const original = (await f.repository.get(id)).videoPost!.hide!;
+  assert.deepEqual(await feeRows(f.posting, original.operation_id + ":fee"), []);
+  const historySizes: number[] = [];
+  for (let n = 0; n < 9; n++) {
+    client.getGasPrice = lowPrice;
+    const song = await prepareSong(f, f.posting, "competing song " + n);
+    await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+    f.posts.mine();
+    assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
+    client.getGasPrice = highPrice;
+    await f.service.recover();
+    const held = await f.repository.get(id);
+    assert.equal(held.erasePending, true);
+    historySizes.push(held.videoPost!.hideHistory?.length ?? 0);
+  }
+  assert.equal(f.posts.broadcasts(), 10);
+  assert.deepEqual(await heldFees(f.posting), ["other-outstanding:fee"]);
+  const next = {
+    ...prior,
+    validFrom: prior.expiresAt + 60,
+    expiresAt: prior.expiresAt + 3600,
+  };
+  next.sha256 = ownerGrantDigest(next);
+  f.posting.ownerGrant = validateOwnerGrant(next);
+  f.posting.bounds = { ...f.posting.bounds, expiresAt: next.expiresAt };
+  t.mock.timers.enable({ apis: ["Date"], now: next.validFrom * 1000 });
+  f.setNow(next.validFrom * 1000);
+  await claimOwnerWindow(f.posting.db, next);
+  client.getGasPrice = lowPrice;
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  f.posts.mine();
+  await restarted.recover();
+  await restarted.recover();
+  const row = await f.repository.get(id);
+  assert.deepEqual(
+    { pending: row.erasePending, historySizes },
+    { pending: false, historySizes: Array(9).fill(0) },
+  );
+  assert.equal(row.videoPost!.removed, true);
+  assert.deepEqual(row.videoPost!.hideHistory, [{ operation: original, reason: "unsent" }]);
+  assert.equal(hiddenPins(), 1);
+  assert.equal(f.posts.broadcasts(), 11);
+  assert.deepEqual(
+    (await f.logs()).filter((e) => e.args.kind === 1).map((e) => e.args.revision),
+    [1n, 2n],
+  );
+  assert.deepEqual(await heldFees(f.posting), ["other-outstanding:fee"]);
+  assert.deepEqual(await feeRows(f.posting, row.videoPost!.hide!.operation_id + ":fee"), [
+    { period: next.validFrom + "-" + next.expiresAt, status: "settled", actual: "250000000000" },
+  ]);
 });

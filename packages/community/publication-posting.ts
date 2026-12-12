@@ -155,6 +155,7 @@ function publisherCounts(ports: PostingPorts) {
 export async function preparePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
+  beforeSign?: (maximumFee: string) => Promise<void>,
 ): Promise<PreparedOperation> {
   await authorize(ports);
   const publication = intent(operation, ports),
@@ -262,6 +263,7 @@ export async function preparePosting(
     "publication_fee_exceeds_cap",
     409,
   );
+  await beforeSign?.(maximumFee.toString());
   const raw = await ports.publisher.signTransaction({
     type: "legacy",
     chainId: 6343,

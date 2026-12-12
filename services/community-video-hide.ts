@@ -1,5 +1,6 @@
 import { parseTransaction } from "viem";
 import {
+  amount,
   canonical,
   CommunityError,
   hashJson,
@@ -20,6 +21,12 @@ import type {
 } from "../packages/community-media/contracts.ts";
 import { terminal } from "../packages/community-media/validation.ts";
 import { videoManifest } from "../packages/community-media/video-post.ts";
+import {
+  claimOwnerWindow,
+  ownerBudgetKey,
+  ownerWindowCondition,
+  requireOwnerGrantTime,
+} from "../packages/release/owner-grant.ts";
 import { settleRevertedVideoHide } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 
@@ -70,6 +77,63 @@ export async function finishHideRetirement(
       result_json: null,
     },
     ports,
+  );
+}
+
+// A new signature consumes a bounded history slot once saved. Avoid
+// spending one on a known refusal. This snapshot grants no authority:
+// dispatch still reserves atomically after the old hold has been retired.
+async function checkReplacementFunding(
+  previous: ExternalOperation,
+  next: ExternalOperation,
+  ports: PostingPorts,
+  maximumFee: string,
+) {
+  const grant = ports.ownerGrant!;
+  await claimOwnerWindow(ports.db, grant);
+  const extra = await ports.ownerReservationCondition?.(next, maximumFee);
+  const window = ownerWindowCondition(grant);
+  const key = ownerBudgetKey(grant, "post_fee_wei");
+  // Only the exact predecessor's reserved amount in this same budget
+  // becomes available on retirement. Reverts have already been settled.
+  const row = await ports.db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT b.ceiling, b.reserved, b.spent, r.amount AS credit,
+              CASE WHEN (${extra?.clause ?? "1"}) THEN 1 ELSE 0 END AS allowed
+       FROM spending_budgets b LEFT JOIN spending_reservations r
+         ON r.scope=b.scope AND r.asset=b.asset AND r.period=b.period
+         AND r.reservation_id=? AND r.request_hash=? AND r.amount=?
+         AND r.status='reserved'
+       WHERE b.scope=? AND b.period=? AND b.asset=? AND ${window.clause}`,
+    )
+    .bind(
+      ...(extra?.binds ?? []),
+      previous.operation_id + ":fee",
+      previous.request_hash,
+      preparedOperation(previous).payload.maximumFee,
+      key.scope,
+      key.period,
+      key.asset,
+      ...window.binds,
+    )
+    .first<{
+      ceiling: string;
+      reserved: string;
+      spent: string;
+      credit: string | null;
+      allowed: number;
+    }>();
+  requireOwnerGrantTime(grant);
+  insist(row, window.code, 409);
+  insist(row.allowed === 1, extra?.code ?? "video_hide_fee_refused", 409);
+  const credit = amount(row.credit ?? "0");
+  insist(
+    credit <= amount(row.reserved) &&
+      amount(row.spent) + amount(row.reserved) - credit + amount(maximumFee) <=
+        amount(row.ceiling),
+    "funding_cap_exhausted",
+    409,
   );
 }
 
@@ -147,7 +211,9 @@ export async function replaceFailedHide(
     prepared_json: null,
     status: "planned",
   };
-  const prepared = await preparePosting(next, ports);
+  const prepared = await preparePosting(next, ports, (maximumFee) =>
+    checkReplacementFunding(operation, next, ports, maximumFee),
+  );
   next.prepared_json = canonical(prepared);
   insist(nonce(next) > nonce(operation), "video_hide_nonce_not_advanced", 409);
   const hide = {
