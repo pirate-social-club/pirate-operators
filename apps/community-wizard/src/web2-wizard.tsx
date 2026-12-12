@@ -148,7 +148,7 @@ export function Web2Wizard() {
     act: speechAct,
     onDone: () => {
       if (continuation()) {
-        attempted.clear();
+        resetAttempts();
         setFailure(null);
         setSpeechDetour(false);
       } else {
@@ -201,20 +201,18 @@ export function Web2Wizard() {
       }
       const stopped = stoppedFailureFromError(e);
       const speechBlocked = stopped.code === "web2_speech_credential_required";
-      if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
-      else if (!speechBlocked) {
-        setFailure({
-          ...stopped,
-          recovery,
-        });
-      }
+      // Do not offer a retry while the state read can still resolve the failure.
+      const nextFailure: Failure | null = e instanceof WalletError
+        ? { kind: "approval", error: e.kind }
+        : speechBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
-        if (recovery?.action === "install" && failure()?.kind === "stopped" && nextStage().page === "live") {
+        if (recovery?.action === "install" && nextFailure?.kind === "stopped" && nextStage().page === "live") {
           resetAttempts();
           setFailure(null);
           return true;
         }
+        setFailure(nextFailure);
       } catch (lost) {
         setFailure({ kind: isWeb2SessionEnded(lost) ? "session-ended" : "connection-lost" });
       }
@@ -401,6 +399,7 @@ export function Web2Wizard() {
   // Media storage --------------------------------------------------------
   const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechKey.accepted() ? "wallet" : "speech"));
   async function saveStorage() {
+    if (busy() || view()?.busy) return;
     setStorageError(undefined);
     const entered = token().trim();
     if (!entered) {
@@ -420,12 +419,17 @@ export function Web2Wizard() {
     setPending(requestId);
     setToken("");
     const baseGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
-    if (!(await perform(() => send("storage-save", { token: entered, requestId, baseGeneration })))) {
-      // The reply is unknown: ask the server about the original request.
-      if (failure()?.kind === "stopped") {
-        setFailure(null);
-        await reconcileStorage(requestId);
-      }
+    // A lost save reply is still in progress until we have checked its id.
+    let needsReconcile = false;
+    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration }), {
+      transient: (error) => {
+        if (stoppedFailureFromError(error).code === "web2_speech_credential_required") return false;
+        needsReconcile = true;
+        return true;
+      },
+    });
+    if (!saved) {
+      if (needsReconcile && !failure()) await reconcileStorage(requestId);
       return;
     }
     const outcome = storageOutcome();
@@ -436,9 +440,12 @@ export function Web2Wizard() {
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
-    if (!(await perform(() => send("storage-reconcile", { requestId }), {
-      recovery: { action: "storage-reconcile", requestId },
-    }))) return;
+    const recovery: Recovery = { action: "storage-reconcile", requestId };
+    if (view()?.busy) {
+      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery });
+      return;
+    }
+    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery }))) return;
     if (pending() === requestId) {
       clearPendingRequest();
       setPending(null);

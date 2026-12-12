@@ -506,8 +506,24 @@ test("a lost storage save still reconciles its original request when install fin
       await route.abort("failed");
     }, { times: 1 });
     await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
+    // Hold the state refresh after the lost reply. The operator must not be
+    // offered a retry before the original request has even been reconciled.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const refreshing = page.waitForRequest("**/api/web2/state");
+    await page.route("**/api/web2/state", async (route) => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
     await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
     await page.getByRole("button", { name: "Save", exact: true }).click();
+    try {
+      await refreshing;
+      await expect(heading("Connect storage")).toBeVisible();
+      await expect(heading("Setup stopped")).toHaveCount(0);
+    } finally {
+      release();
+    }
     await expect(heading("Setup stopped")).toBeVisible();
     expect(requestIds).toHaveLength(2);
     expect(requestIds[0]).toMatch(/^[0-9a-f]{32}$/);
