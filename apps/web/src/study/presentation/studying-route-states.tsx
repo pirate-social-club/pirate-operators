@@ -30,11 +30,13 @@ export function StudyRouteLoadingState(props: StudyRouteLoadingStateProps) {
       contentClass="items-center justify-center"
     >
       <div
+        class="flex flex-col items-center gap-3"
         aria-busy="true"
         aria-label={props.label ?? "Loading"}
         role="status"
       >
         <Spinner class="size-6 text-muted-foreground" decorative />
+        <Type as="p" variant="body">{props.label ?? "Loading"}</Type>
       </div>
     </LearningActivityFrame>
   );

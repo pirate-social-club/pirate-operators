@@ -43,6 +43,8 @@ import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
+import { PracticeOpening } from "./practice-opening.tsx";
+import { practiceReadSignal } from "./practice-read.ts";
 import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -190,8 +192,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Practice deep links hold their loading state until the community resolves
   // the song and permission. The requested activity stays in the address.
   const [opening, setOpening] = createSignal(
-    initialPractice.kind !== "none" && initialDance.kind === "none",
+    !walletPage && initialPractice.kind !== "none" && initialDance.kind === "none",
   );
+  const firstRead = opening() ? { signal: practiceReadSignal() } : undefined;
+  const openingFailed = () => error() || sessionStatus() === "unavailable" ||
+    (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
   const [liveWatchPostId, setLiveWatchPostId] = createSignal<string | undefined>();
   const [historyGeneration, setHistoryGeneration] = createSignal(0);
@@ -592,7 +597,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     actionOwner.clear();
     setStudying(null);
     setSinging(null);
-    if (boot() && feed()) syncActivity();
+    if (opening() && activityRoute(new URL(location.href)).kind === "none") setOpening(false);
+    if (boot() && feed() && !opening()) syncActivity();
     else setDancing(danceRoute(new URL(location.href)));
     if (!practiceOpen())
       requestAnimationFrame(() =>
@@ -647,6 +653,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => !walletPage && Boolean(boot() && feed() && capabilitiesReady() && sessionReady()),
     (ready) => {
       if (!ready) return;
+      // Resolve the initial URL once, after all parallel reads have committed.
+      if (opening()) {
+        if (openingFailed() || committedGen !== bootGeneration) return;
+        syncActivity();
+        setOpening(false);
+        return;
+      }
       const pending = pendingLearning;
       pendingLearning = undefined;
       // The browser can change the address before its navigation event runs.
@@ -697,7 +710,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let next: CommunitySessionView | null = null;
     let confirmedAnonymous = false;
     try {
-      const result = await get<CommunitySessionView>("/api/session");
+      const result = await get<CommunitySessionView>("/api/session", opening() ? firstRead : undefined);
       if (result?.authenticated === true) next = result;
     } catch (failure) {
       confirmedAnonymous = failure instanceof CommunityRequestError && failure.status === 401;
@@ -725,11 +738,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSession(next);
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
-    const posts = feed();
-    if (!walletPage && posts && capabilitiesReady() && opening()) {
-      syncActivity(posts, capabilities());
-      setOpening(false);
-    }
     if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
     else if (!next) {
       offersRequest++;
@@ -816,17 +824,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function commitCapabilities(
     gen: number,
     caps: CommunityCapabilities | null,
-    currentPosts: CommunityFeed | null = feed(),
   ) {
     if (gen !== bootGeneration || committedGen !== gen) return;
     setCapabilities(caps);
     setCapabilitiesReady(true);
     if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
     membership.sync();
-    if (!walletPage && currentPosts && sessionReady() && opening()) {
-      syncActivity(currentPosts, caps);
-      setOpening(false);
-    }
     if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
     else {
       offersRequest++;
@@ -837,7 +840,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const request = ++capabilitiesRead;
     let resolved: CommunityCapabilities | null = null;
     try {
-      const caps = await get<CommunityCapabilities>("/api/capabilities");
+      const caps = await get<CommunityCapabilities>("/api/capabilities", opening() ? firstRead : undefined);
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       resolved =
         caps &&
@@ -859,14 +862,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setCapabilitiesReady(true);
       offersRequest++;
       setRewardOffers(null);
-      setOpening(false);
     }
   }
   async function loadPublicCommunity(gen: number) {
     const read = ++feedReads;
     const [config, community] = await Promise.all([
-      get<CommunityClientConfig>("/.well-known/pirate-client.json"),
-      get<PublicCommunityPayload>("/api/public/community"),
+      get<CommunityClientConfig>("/.well-known/pirate-client.json", opening() ? firstRead : undefined),
+      get<PublicCommunityPayload>("/api/public/community", opening() ? firstRead : undefined),
     ]);
     if (
       !config ||
@@ -903,7 +905,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         posts: community.posts,
       };
     } else {
-      const rawFeed = await get<CommunityFeed>("/api/feed");
+      const rawFeed = await get<CommunityFeed>("/api/feed", opening() ? firstRead : undefined);
       if (
         !rawFeed ||
         typeof rawFeed !== "object" ||
@@ -944,17 +946,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const shown = showFeed(read, posts);
     setError(false);
     if (stagedReady) {
-      commitCapabilities(gen, stagedCapabilities!.caps, shown);
+      commitCapabilities(gen, stagedCapabilities!.caps);
     } else {
       membership.sync();
     }
-    if (!walletPage) {
+    if (!walletPage && !opening()) {
       const requested = activityRoute(new URL(location.href));
       const capsNow = stagedReady ? stagedCapabilities!.caps : capabilities();
       const capsReadyNow = stagedReady || capabilitiesReady();
       if (requested.kind === "none" || (capsReadyNow && sessionReady())) {
         syncActivity(shown, capsNow);
-        setOpening(false);
       }
     }
   }
@@ -985,7 +986,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             ? failure.message
             : "The community is temporarily unavailable. Please try again.",
         );
-        setOpening(false);
       }
     } finally {
       if (gen === bootGeneration) setBootPending(false);
@@ -1175,7 +1175,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let feedRefreshInFlight = false;
   const feedRefreshTimer = setInterval(() => {
     if (
-      walletPage || feedRefreshInFlight || document.visibilityState === "hidden" ||
+      walletPage || opening() || learningRoute() || feedRefreshInFlight || document.visibilityState === "hidden" ||
       !boot() || !feed() || !["home", "community", "songs"].includes(view())
     ) return;
     feedRefreshInFlight = true;
@@ -1884,12 +1884,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }}
             onExit={closeStudy}
             onConnect={() => void startFreshSignIn()}
-            onLessonOpened={(lessonId) => {
+            studyLessonAtMount={(postId) => {
+              const route = activityRoute(new URL(location.href));
+              return route.kind === "study" && route.postId === postId ? route.lessonId : undefined;
+            }}
+            onLessonOpened={(lessonId, runtime) => {
               const current = studying();
-              if (!current) return;
+              const previous = activityRoute(new URL(location.href));
+              if (!current || previous.kind !== "study" || previous.postId !== current.postId) return;
               savedKaraokeHistory.clear();
               savedStudyHistory.remember(lessonId, current.postId);
-              if (studyLesson() === lessonId) return;
+              if (previous.lessonId === lessonId) return;
               const url = activityUrl(
                 new URL(location.href),
                 "study",
@@ -1899,6 +1904,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               if (activityRoute(url).kind !== "study") return;
               history.replaceState(null, "", url);
               lastLocation = location.href;
+              // An unlinked private page already owns this validated result.
+              // Its next owner will read the URL. Navigation still goes through openStudy.
+              if (!previous.lessonId && !studyLesson() && runtime === "private-v5") return;
               setStudyLesson(lessonId);
             }}
           />
@@ -1906,20 +1914,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </Show>
       <Show when={opening() && !studying() && !singing()}>
         <div class="live-study-overlay">
-          <Show
-            when={initialPractice.kind === "sing"}
-            fallback={
-              <StudyRouteLoadingState
-                label="Loading Study"
-                onExit={closeStudy}
-              />
-            }
-          >
-            <KaraokeRouteLoadingState
-              label="Loading karaoke"
-              onExit={closeStudy}
-            />
-          </Show>
+          <PracticeOpening
+            karaoke={initialPractice.kind === "sing"}
+            failed={openingFailed()}
+            onExit={closeStudy}
+          />
         </div>
       </Show>
       <Show when={!walletPage && !practiceOpen()}>

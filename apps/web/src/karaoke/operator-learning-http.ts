@@ -1,3 +1,4 @@
+import { practiceReadSignal } from "../live/practice-read.ts";
 /** Owned same-origin operator transport. No central API, auth or persona port. */
 export interface LearningRequestEvidence {
   readonly stage: "before_dispatch" | "endpoint_refusal" | "response_uncertain";
@@ -74,6 +75,7 @@ export async function learningRequest<T>(
   if (!path.startsWith("/api/") || path.startsWith("//"))
     throw new Error("Learning requires the community's own service.");
   const method = options.body === undefined ? "GET" : "POST";
+  const signal = method === "GET" ? practiceReadSignal(options.signal) : options.signal;
   const uncertain = (
     error: unknown,
     stage: LearningRequestEvidence["stage"],
@@ -98,7 +100,7 @@ export async function learningRequest<T>(
     const response = await fetch("/api/session", {
       credentials: "same-origin",
       cache: "no-store",
-      signal: options.signal,
+      signal,
       headers: { accept: "application/json" },
     });
     if (!response.ok)
@@ -132,7 +134,7 @@ export async function learningRequest<T>(
       method,
       credentials: "same-origin",
       cache: "no-store",
-      signal: options.signal,
+      signal,
       headers: {
         accept: "application/json",
         "x-study-account": options.account,
