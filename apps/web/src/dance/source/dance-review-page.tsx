@@ -1,6 +1,7 @@
 // Independently adapted c7 review controller/machine on Paper media-first layout:
 // explicit submission, retained preview, bounded GET observation and cancel
 // dialog. Public visibility/publication is held; canonical receipt truth differs.
+import { RecordingVideo } from "../recording-video.tsx";
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
@@ -137,7 +138,7 @@ export function DanceReviewPage(props: {
     phase() === "ready" ? (snapshot().context.review ?? undefined) : undefined;
   const busy = () => snapshot().matches({ review: "submitting" });
   const writeBlocked = () => busy() || snapshot().matches({ review: "error" });
-  const stopPreview = () => {
+  const releasePreview = () => {
     previewRequest?.abort();
     previewRequest = undefined;
     clearTimeout(previewTimer);
@@ -146,10 +147,13 @@ export function DanceReviewPage(props: {
       video.removeAttribute("src");
       video.load();
     }
-    setPlaying(false);
-    setPreview(undefined);
     if (ownedPreview) URL.revokeObjectURL(ownedPreview);
     ownedPreview = undefined;
+  };
+  const stopPreview = () => {
+    releasePreview();
+    setPlaying(false);
+    setPreview(undefined);
     setPreviewStatus("idle");
   };
   const stopObservation = () => {
@@ -484,7 +488,9 @@ export function DanceReviewPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    reset();
+    request?.abort();
+    stopObservation();
+    releasePreview();
     controller.dispose();
     subscription.unsubscribe();
     if (!provided.journey) journey.stop();
@@ -695,10 +701,7 @@ export function DanceReviewPage(props: {
                     <IconPlay aria-hidden="true" class="size-[26px]" /><span class="sr-only">{previewStatus() === "loading" ? "Loading recording…" : "Preview recording"}</span>
                   </button>
                 }>{(url) => <>
-                  <video ref={(element) => {
-                    video = element;
-                    onCleanup(() => { element.pause(); element.removeAttribute("src"); element.load(); });
-                  }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
+                  <RecordingVideo bind={(element) => { video = element; }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
                     onPlay={() => { if (ready()) setPlaying(true); else video?.pause(); }} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
                     onError={() => { setFailedLocalPreview(props.localPreview); stopPreview(); setPreviewStatus("unavailable"); }} />
                   <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" onClick={() => void togglePlayback()}>

@@ -17,6 +17,7 @@ const checks = [
   ["patterns-navigation-sidebar--default", 390],
   ["components-forms-select--interaction", 1440],
   ["components-media-scrubber--default", 1440],
+  ["shell-parts-playback-controls--paused", 1440],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
 ];
 for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
@@ -62,6 +63,24 @@ async function verifyOverlay(page, name) {
   await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
 }
 
+async function verifySeeking(page) {
+  const thumb = page.getByRole("slider", { name: "Track position for Catalog preview" });
+  await expect(thumb).toHaveAttribute("aria-valuenow", "30000");
+  await thumb.press("ArrowRight");
+  await expect(thumb).toHaveAttribute("aria-valuenow", "31000");
+  const box = await thumb.boundingBox();
+  assert(box, "Missing playback thumb");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 60, y, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => Number(await thumb.getAttribute("aria-valuenow"))).toBeGreaterThan(31000);
+  await thumb.press("Home");
+  await expect(thumb).toHaveAttribute("aria-valuenow", "0");
+}
+
 const server = await preview({
   configFile: false,
   build: { outDir: root },
@@ -95,6 +114,7 @@ try {
       const result = await done.jsonValue();
       assert(result.played && result.success && result.accessible, JSON.stringify(result));
       if (trigger) await verifyOverlay(page, trigger);
+      if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       console.log("Passed", id);
     } catch (error) {
       failures.push(id + ": " + error.message);

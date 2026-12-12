@@ -10,6 +10,7 @@ import {
   onCleanup,
   onSettled,
   Show,
+  untrack,
 } from "solid-js";
 import {
   Button,
@@ -108,12 +109,15 @@ export function DanceSongPage(props: DanceSongPageProps) {
     request: AbortController | undefined,
     detailRequest: AbortController | undefined;
   let unsubscribeAccount: (() => void) | undefined;
-  const clear = () => {
+  const releaseSelection = () => {
     generation++;
     selection++;
     request?.abort();
     detailRequest?.abort();
-    recording()?.dispose?.();
+    untrack(recording)?.dispose?.();
+  };
+  const clear = () => {
+    releaseSelection();
     setValue(null);
     setSelected(null);
     setDetail(null);
@@ -400,7 +404,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
   onCleanup(() => {
     alive = false;
     unsubscribeAccount?.();
-    clear();
+    releaseSelection();
   });
   return (
     <div

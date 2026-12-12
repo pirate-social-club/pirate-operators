@@ -1,3 +1,4 @@
+import { RecordingVideo } from "../recording-video.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isServer } from "@solidjs/web";
 import {
@@ -334,15 +335,7 @@ export function DanceRecorderPanel(props: {
                   <div class="flex h-dvh flex-col gap-4 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[calc(4rem+env(safe-area-inset-top))]">
                     <Show when={preview()}>
                       {(url) => (
-                        <video
-                          ref={(element) => {
-                            localVideo = element;
-                            onCleanup(() => {
-                              element.pause();
-                              element.removeAttribute("src");
-                              element.load();
-                            });
-                          }}
+                        <RecordingVideo bind={(element) => { localVideo = element; }}
                           class="min-h-0 flex-1 bg-black object-contain"
                           src={url()}
                           controls

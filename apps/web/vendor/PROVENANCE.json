@@ -4,8 +4,8 @@
   "packages": [
     {
       "name": "@pirate/web-solid-ui",
-      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2-rc21.16.tgz",
-      "sha512": "sha512-/yqPum+NeOxrVO/jCkjk1q/iZqYUoEOhHLbZT//4ZrVNNHzrqO1qzMGFKeIGkhwuJy9JuZimf9kFTOcQyJ71Sw==",
+      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.18.tgz",
+      "sha512": "sha512-V5iBM56QRsGVAnFYeVhPW9GyHkmF475lZVFFrk2Wkatx3TwXpuXOiQiUSpreR/4iCRhsgIH4Idk7xejy0DflxQ==",
       "source": {
         "repository": "https://github.com/pirate-social-club/pirate-web-solid",
         "commit": "c7cb87835a1858a1955c820b03d566365e6d42db",
@@ -13,37 +13,22 @@
         "method": "git archive of tracked files at the commit"
       },
       "transformations": [
-        "package.json gains version 0.0.0-git.c7cb8783.solid2-rc21.16 and pins solid-js and @solidjs/web peers to 2.0.0-rc.21",
-        "Apply vendor/patches/solid-ui-solid2-rc21.patch: add the native data-* attribute index to the internal dialog close-button part props; TypeScript declaration only",
-        "Apply vendor/patches/solid-ui-action-menu-rtl.patch: make the ActionMenu Open geometry assertion logical-direction aware and close the menu before axe even when an assertion fails",
-        "Apply vendor/patches/solid-ui-action-menu-open-accessibility.patch: add a catalog story that leaves ActionMenu open for the accessibility reporter and asserts focus inside the menu",
-        "Apply vendor/patches/solid-ui-action-menu-focus-restore.patch: assert Escape returns focus to the trigger and removes modal hiding from its ancestors",
-        "Apply vendor/patches/solid-ui-select-accessible-name.patch: label the select through Kobalte so the accessible name combines the field label with the visible selected value or placeholder",
-        "Apply vendor/patches/solid-ui-responsive-option-select-naming-viewports.patch: label mobile triggers from their visible content and exercise the desktop listbox and mobile sheet in their respective responsive paths",
-        "Apply vendor/patches/solid-ui-story-geometry-assertions.patch: measure the Sheet footer group, give the Tooltip placement fixture room to flip above, and compare the FormLayout counter and MultiCombobox caret at their logical end edges",
-        "Suppress GNU patch backup output so implementation backups such as action-menu.stories.tsx.orig are not packaged",
-        "Apply vendor/patches/solid-ui-dialog-initial-focus-wait.patch: Wait for initial Cancel focus in Dialog Default using the existing bounded wait while preserving the keyboard cycle and focus-return assertions.",
-        "Apply vendor/patches/solid-ui-vertical-feed-like-count-name.patch: Expose the visible formatted like count in the Like and Unlike button names while preserving pressed state and verifying missing, zero and singular counts.",
-        "Apply vendor/patches/solid-ui-pill-count-accessible-names.patch: expose pill counts outside parentheses in CommentPill and RewardPill accessible names so the visible count is part of the name computed by assistive technology and axe",
-        "Apply vendor/patches/solid-ui-app-header-naming.patch: include the visible PIRATE brand in the home control name, use capped visible unread counts in notification and chat names, and preserve exact capped totals as descriptions",
-        "Apply vendor/patches/solid-ui-app-header-chat-story-viewport.patch: keep the desktop overflow-chat fixture on the desktop header branch at narrow audit widths",
-        "Apply vendor/patches/solid-ui-story-frame-width-fixtures.patch: center fixed-width Scrubber, Waveform and CopyField story frames inside the fullscreen catalog viewport using the same one-rem gutter model as the board assertions",
-        "Apply vendor/patches/solid-ui-mobile-sheet-story-assertions.patch: exercise Sidebar phone sheets with Escape focus return and assert the visible VerticalFeed long caption",
-        "Apply vendor/patches/solid-ui-sidebar-focus-restore-wait.patch: wait boundedly for focus restoration after the mobile Sidebar sheet is removed",
+        "Apply the ordered patches below to the archived UI package.",
+        "Add the recorded version, use the web Solid peers and replace the upstream file dependency with the stable Kobalte peer version.",
         "deterministic tar: sorted entries, mtime 1985-10-26T08:15:00Z, numeric owner 0, gzip -n -9"
       ],
       "consumerRequirements": [
         "The package exports raw TSX source. @solidjs/vite-plugin compiles it from node_modules.",
         "Components import the package's own @/ alias; vite.shared.ts maps @/ to the package src directory.",
-        "Its @kobalte/core dependency retains the upstream file:../../vendor specifier. The application directly pins the derived Kobalte archive and overrides the UI dependency with that exact pin, resolving the relative archive from the application root.",
+        "Both applications provide the same pinned Solid renderer and Kobalte package.",
         "Tailwind classes are found by explicit @source paths into the package in src/styles/*.css.",
-        "Only the barrel is exported. src/ui.ts imports the three modules used by path through @/, so the barrel's other modules and their assets are never loaded."
+        "The app design-system.ts facades use individual modules to keep other assets out of initial JavaScript."
       ],
       "patches": [
         {
-          "path": "vendor/patches/solid-ui-solid2-rc21.patch",
+          "path": "vendor/patches/solid-ui-dialog-data-attributes.patch",
           "sha512": "sha512-j7rAJV1Aj1sUl67IMT0hdHhKPezD904wI0EiUE/Q6/QJCU2OZPgRJUm7WqU2bmiWotrty4uKk1rRPHWiJzWZqA==",
-          "purpose": "Match Solid rc.21 DOM attribute typing for Dialog, AlertDialog and Sheet close controls without changing rendered markup."
+          "purpose": "Support native data attributes on close controls under Solid 2 and TypeScript 6."
         },
         {
           "path": "vendor/patches/solid-ui-action-menu-rtl.patch",
@@ -114,65 +99,36 @@
           "path": "vendor/patches/solid-ui-sidebar-focus-restore-wait.patch",
           "sha512": "sha512-VOsx4xEyK0RoQWAAaUCSbBlsEsc9uBSjvM5g8GkGmt4RvdaRZXwmsmYax9yg4Arr22wga66XIGQYvif/XOU0NQ==",
           "purpose": "Account for the focus trap restoring focus after the sheet leaves the document rather than in the same frame."
+        },
+        {
+          "path": "vendor/patches/solid-ui-test-render-owner.patch",
+          "sha512": "sha512-m2gF1e9T/u+xjZhLcBTAg4yuMFQnlJwJDm+nZ2ZyzOoPkSLNWKqoIBa5EJaIR7NN84ScTp8bvmwRC+lNc0LfAA==",
+          "purpose": "Let the Solid renderer own the test root and dispose it directly so effects run outside an enclosing owner."
         }
-      ]
+      ],
+      "version": "0.0.0-git.c7cb8783.solid2.18"
     },
     {
       "name": "@kobalte/core",
-      "tarball": "kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched-rc21.5.tgz",
-      "sha512": "sha512-B+RYp9ZxjYBAe3/SFZ854k1ZbRIc2HsAS9mVtqbn6bSne69jph9qn8q36eysZyODvErLUlQYW2IBN6lFJ13dDQ==",
+      "version": "2.1.0",
+      "tarball": "kobalte-core-2.1.0-pirate.1.tgz",
       "source": {
-        "repository": "https://github.com/pirate-social-club/pirate-web-solid",
-        "commit": "c7cb87835a1858a1955c820b03d566365e6d42db",
-        "path": "vendor/kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched.tgz",
-        "method": "derive from the retained original patched archive; its original build provenance is kobalte-core-provenance.json"
+        "resolved": "https://registry.npmjs.org/@kobalte/core/-/core-2.1.0.tgz",
+        "integrity": "sha512-SnmZfZKYP6MQyYvufhQHqzDptgXEtjEmiMTSnLOBznLuXJLSWv0VA9G0fUbgSLsc3DsLW+8IqKOlw6si7kFr/A=="
       },
       "transformations": [
-        "Apply vendor/patches/kobalte-solid2-rc21.patch to JSX and compiled JS exports: register dismissable layers reactively when their DOM ref arrives and clean up using the captured node",
-        "Apply vendor/patches/kobalte-menu-inert.patch to JSX and compiled JS exports: pass inert to createHideOutside for modal menus, using the consumer-pinned @solid-primitives/interaction release that supports it",
-        "Apply vendor/patches/kobalte-dialog-inert.patch to JSX and compiled JS exports: pass inert to createHideOutside for modal dialogs",
-        "Apply vendor/patches/kobalte-slider-thumb-editability.patch to JSX and compiled JS exports: mark slider thumbs editable reactively after DOM collection registration instead of relying on a one-time settled index",
-        "Apply vendor/patches/kobalte-dialog-focus-fallback.patch to JSX and compiled JS exports: when a modal dialog has no connected Kobalte trigger, allow the focus trap to restore its original focused element instead of suppressing the fallback",
+        "scripts/vendor-kobalte.mjs enables inert background cleanup on modal dialogs and menus and restores focus when the dialog trigger has unmounted. It verifies the npm archive and requires one matching target in each of the JSX and JS builds.",
+        "Use a zero initial position until a slider thumb registers its index to avoid generating invalid CSS during mount.",
         "deterministic tar: sorted entries, mtime 1985-10-26T08:15:00Z, numeric owner 0, gzip -n -9"
       ],
-      "patches": [
-        {
-          "path": "vendor/patches/kobalte-solid2-rc21.patch",
-          "sha512": "sha512-863EGYfsu9DbIeMSQGn4GSATuZUyfmuy2nQk7KHPEkhnoAQ+OtyNV9I1h4hNvmcJ+XnfSZhQwxeHHIohUVzzjQ==",
-          "purpose": "Preserve Escape dismissal and focus return when rc.21 attaches a dialog ref after onSettled."
-        },
-        {
-          "path": "vendor/patches/kobalte-menu-inert.patch",
-          "sha512": "sha512-0f9xaNhSTfjTEXniuDbRMvBuylLCmSvMov7a8l+MgybMu1ElmF4daZIbCVMJepzRc7S3jxIiv38Tid7jFJhPiA==",
-          "purpose": "Make modal menu backgrounds inert as well as aria-hidden so hidden focusable controls leave keyboard and assistive-technology reach."
-        },
-        {
-          "path": "vendor/patches/kobalte-dialog-inert.patch",
-          "sha512": "sha512-FN9HccLvFULf03Bj3PNNZhpEfYPyl5l/4et5OUttY4/BPo8QPeTB7fY+AjXm4UvSSbDjwlGRgrRUdHisiSJz/A==",
-          "purpose": "Make modal dialog and sheet backgrounds inert so hidden controls cannot receive programmatic focus."
-        },
-        {
-          "path": "vendor/patches/kobalte-slider-thumb-editability.patch",
-          "sha512": "sha512-vaEciS8Z2lECsD4kA5BKxWZvt8KbNn3i0UC7m/LA2qqGJ8oSggG71U0U1i+ghZlDYW5fdeu4I5CVNpspTeW2jA==",
-          "purpose": "Allow slider keyboard and pointer input after Solid 2 registers thumbs in the DOM collection; the previous one-time settled read could retain index -1 and leave thumbs uneditable."
-        },
-        {
-          "path": "vendor/patches/kobalte-dialog-focus-fallback.patch",
-          "sha512": "sha512-X+VpzedwkmkRrN2QN1I5WnEs6TjoMXhRGjMtrAHKptiWzrikJIw9713w/rHaMPB8D61ibe9n93r+ZLdFcQUlMg==",
-          "purpose": "Return focus to the original opener for externally controlled modal sheets that do not render a Kobalte Dialog.Trigger."
-        }
-      ],
-      "originalArchive": {
-        "path": "vendor/kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched.tgz",
-        "sha512": "sha512-v9XINIA0drKlKNi31GhTg8NIr9jsyP9txTq0BajSGIplZgvbyAY/CgnrPMe5rKd5CkPxsAgh1Hj9RWsLPinImA=="
-      }
+      "sha512": "sha512-WTxw0e3tMVVnrGymL3h4jHjNEs9qaeC0Gnel7SU2P18Snlq9sxOQdgtB6O5l/RNniVdnnYShQTPXjqNp3JI8dw=="
     }
   ],
   "dependencyAlignment": {
     "reference": "Original pirate-web-solid bun.lock at c7cb87835a1858a1955c820b03d566365e6d42db; current consumer runtime and compiler pins belong to apps/web/package.json and its lockfile",
     "tool": "scripts/align-upstream-lock.ts remains an original-source comparison diagnostic; its write mode is not the runtime upgrade path",
-    "scope": "Solid runtime, web renderer, signals and compiler at rc.21; renamed Vite plugin next.57; retained Kobalte patch series plus the rc.21 dialog layer fix; other design-system dependencies unchanged",
-    "reason": "The consumer upgrades its runtime independently of the imported source commit. Explicit Solid peer overrides select one rc.21 runtime, including the derived Kobalte package. The vite-plugin-solid entry is an npm alias for the same renamed compiler package needed by the Storybook peer. Other existing dependency pins stay unchanged unless required by this upgrade."
+    "scope": "Solid 2.0.5, compiler 2.0.4, Vite plugin 3.0.1 and Kobalte 2.1.0. The derived archive preserves three browser behaviors.",
+    "reason": "Applications own the runtime pins. Storybook resolves vite-plugin-solid to the same plugin through an npm alias."
   },
   "catalogFixtures": {
     "source": {

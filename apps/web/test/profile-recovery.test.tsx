@@ -1,6 +1,7 @@
-// UNRUN. Existing single-worker component harness; actual source, offline HTTP.
+// Actual source with offline HTTP fixtures.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
+import type { CommunityProfileIntegration } from "../src/shell/profiles/integration.ts";
 import { ProfileRecoveryInput } from "./profile-recovery-inputs.tsx";
 const disposers: (() => void)[] = [];
 afterEach(() => {
@@ -105,3 +106,22 @@ test.each([
     expect(host.textContent).not.toContain("private-fixture-account");
   },
 );
+
+test("disposed profile accessors no longer expose owner state or a client", async () => {
+  let profile!: CommunityProfileIntegration;
+  const host = document.createElement("div");
+  const dispose = render(() => (
+    <ProfileRecoveryInput failureAt="owner" status={401} body=""
+      onMount={(integration) => { profile = integration; }} />
+  ), host);
+  try {
+    await vi.waitFor(() => expect(profile.ownerAccountId()).toBe("private-fixture-account"));
+    expect(profile.client()).toBeDefined();
+  } finally {
+    dispose();
+  }
+  expect(profile.ownerAccountId()).toBeUndefined();
+  expect(profile.state().view.kind).toBe("loading");
+  expect(profile.client()).toBeUndefined();
+  expect(profile.controller()).toBeUndefined();
+});

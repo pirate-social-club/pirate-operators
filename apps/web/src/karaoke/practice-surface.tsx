@@ -82,10 +82,16 @@ interface AudioElementRef {
 
 export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   const audioRef: AudioElementRef = {};
-  const [currentTimeMs, setCurrentTimeMs] = createSignal(Math.max(0, props.initialTimeMs ?? 0));
-  const [durationMs, setDurationMs] = createSignal(props.initialDurationMs ?? getLyricDurationMs(props.lines));
+  const [currentTimeMs, setCurrentTimeMs] = createSignal(
+    untrack(() => Math.max(0, props.initialTimeMs ?? 0)),
+  );
+  const [durationMs, setDurationMs] = createSignal(
+    untrack(() => props.initialDurationMs ?? getLyricDurationMs(props.lines)),
+  );
   const [isPlaying, setIsPlaying] = createSignal(false);
-  const [isLoading, setIsLoading] = createSignal(Boolean(props.instrumentalAudioUrl));
+  const [isLoading, setIsLoading] = createSignal(
+    untrack(() => Boolean(props.instrumentalAudioUrl)),
+  );
   let pendingPlay = false;
   let disposed = false;
   let playRequest = 0;
@@ -131,7 +137,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       props.onPause?.(currentTimeMs());
     });
   };
-  const firstLineStartMs = props.lines[0]?.startMs ?? Number.POSITIVE_INFINITY;
+  const firstLineStartMs = () => props.lines[0]?.startMs ?? Number.POSITIVE_INFINITY;
   const ended = () => props.singingStatus === "ended";
   const busy = () => props.singingStatus === "requesting-mic" || props.singingStatus === "connecting" || props.singingStatus === "reconnecting";
 
@@ -320,7 +326,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
                   <KaraokeLyricStage
                     currentTimeMs={currentTimeMs()}
                     lines={props.lines}
-                    primed={!isPlaying() && currentTimeMs() <= firstLineStartMs}
+                    primed={!isPlaying() && currentTimeMs() <= firstLineStartMs()}
                     rating={props.rating}
                     ratingPersistent={props.ratingPersistent}
                   />

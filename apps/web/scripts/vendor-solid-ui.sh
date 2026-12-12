@@ -1,102 +1,71 @@
 #!/usr/bin/env bash
-# Rebuild the vendored design-system tarballs from a pirate-web-solid commit.
-#
-# Usage: scripts/vendor-solid-ui.sh <pirate-web-solid checkout> <commit>
-#
-# The script reads the commit with `git archive`, so it never edits or checks
-# out the source repository. It applies exactly the transformations recorded in
-# vendor/PROVENANCE.json and writes deterministic tarballs (sorted entries,
-# fixed mtime, numeric owner, gzip without a name or timestamp).
+# Rebuild the vendored UI source using the ordered patch list in PROVENANCE.json.
+# Usage: scripts/vendor-solid-ui.sh <pirate-web-solid checkout> <commit> [original-kobalte.tgz]
 set -euo pipefail
-
 source_repo=${1:?pirate-web-solid checkout}
 commit=${2:?commit}
 here=$(cd "$(dirname "$0")/.." && pwd)
 vendor="$here/vendor"
-short=$(git -C "$source_repo" rev-parse --short=8 "$commit^{commit}")
 full=$(git -C "$source_repo" rev-parse "$commit^{commit}")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+git -C "$source_repo" archive "$full" packages/solid-ui | tar -x -C "$work"
+mv "$work/packages/solid-ui" "$work/package"
 
-kobalte=vendor/kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched.tgz
-git -C "$source_repo" archive "$full" packages/solid-ui "$kobalte" vendor/kobalte-core-provenance.json \
-  | tar -x -C "$work"
+# Patch only the immutable upstream source. Kobalte is rebuilt separately below.
+node --input-type=commonjs - "$here" "$full" "$work/package" <<'JS'
+const { readFileSync, writeFileSync } = require("node:fs");
+const { createHash } = require("node:crypto");
+const { execFileSync } = require("node:child_process");
+const [root, commit, folder] = process.argv.slice(2);
+const [kit, kobalte] = require(root + "/vendor/PROVENANCE.json").packages;
+if (kit.source.commit !== commit) throw new Error("Source commit disagrees with provenance");
+for (const {path, sha512} of kit.patches) {
+  const input = readFileSync(root + "/" + path);
+  if ("sha512-" + createHash("sha512").update(input).digest("base64") !== sha512)
+    throw new Error("Patch digest mismatch for " + path);
+  execFileSync("patch", ["--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1"], {cwd: folder, input});
+}
+const file = folder + "/package.json";
+const manifest = JSON.parse(readFileSync(file, "utf8"));
+if (manifest.name !== kit.name || "version" in manifest || !manifest.dependencies["@kobalte/core"].startsWith("file:"))
+  throw new Error("Unexpected upstream manifest");
+const { dependencies } = require(root + "/package.json");
+delete manifest.dependencies["@kobalte/core"];
+for (const name of ["solid-js", "@solidjs/web"])
+  manifest.peerDependencies[name] = dependencies[name];
+manifest.peerDependencies["@kobalte/core"] = kobalte.version;
+const version = kit.version;
+if (kit.tarball !== "pirate-web-solid-ui-" + version + ".tgz") throw new Error("Kit version mismatch");
+writeFileSync(file, JSON.stringify({name:manifest.name, version, ...manifest}, null, 2) + "\n");
+JS
 
-# Apply the consumer-owned Solid rc.21 and catalog repairs. Keep the original
-# imported source and Kobalte patch series independently reproducible.
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-solid2-rc21.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-action-menu-rtl.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-action-menu-open-accessibility.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-action-menu-focus-restore.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-select-accessible-name.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-responsive-option-select-naming-viewports.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-story-geometry-assertions.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-dialog-initial-focus-wait.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-vertical-feed-like-count-name.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-pill-count-accessible-names.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-app-header-naming.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-app-header-chat-story-viewport.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-story-frame-width-fixtures.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-mobile-sheet-story-assertions.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/packages/solid-ui" \
-  --input="$vendor/patches/solid-ui-sidebar-focus-restore-wait.patch"
+# Verify both archives before replacing either committed file.
+package_dir() {
+  local index=$1 folder=$2 name actual expected
+  name=$(node -p 'require(process.argv[1]).packages[process.argv[2]].tarball' "$vendor/PROVENANCE.json" "$index")
+  expected=$(node -p 'require(process.argv[1]).packages[process.argv[2]].sha512' "$vendor/PROVENANCE.json" "$index")
+  tar --sort=name --mtime='1985-10-26 08:15:00Z' --owner=0 --group=0 --numeric-owner \
+    -C "$folder" -cf - package | gzip -n -9 > "$work/$name"
+  actual="sha512-$(openssl dgst -sha512 -binary "$work/$name" | base64 -w0)"
+  printf '%s %s\n' "$name" "$actual"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "Unexpected digest for $name" >&2
+    exit 1
+  fi
+  archives+=("$work/$name")
+}
+archives=()
+package_dir 0 "$work"
 
-# Add the npm package version and declare the consumer's pinned runtime.
-# Kobalte keeps its source file: specifier; the consumer override redirects it.
-solid_ui_version="0.0.0-git.$short.solid2-rc21.16"
-node -e '
-  const fs = require("node:fs");
-  const [file, version] = process.argv.slice(1);
-  const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
-  if ("version" in manifest) throw new Error("upstream manifest now has a version; review the transformation");
-  manifest.peerDependencies = { ...manifest.peerDependencies, "solid-js": "2.0.0-rc.21", "@solidjs/web": "2.0.0-rc.21" };
-  const ordered = { name: manifest.name, version, ...manifest };
-  fs.writeFileSync(file, JSON.stringify(ordered, null, 2) + "\n");
-' "$work/packages/solid-ui/package.json" "$solid_ui_version"
-
-mkdir -p "$work/stage"
-mv "$work/packages/solid-ui" "$work/stage/package"
-out="$vendor/pirate-web-solid-ui-$solid_ui_version.tgz"
-mkdir -p "$vendor"
-tar --sort=name --mtime='1985-10-26 08:15:00Z' --owner=0 --group=0 --numeric-owner \
-  -C "$work/stage" -cf - package | gzip -n -9 > "$out"
-cp "$work/$kobalte" "$vendor/"
-cp "$work/vendor/kobalte-core-provenance.json" "$vendor/"
-
-# Register dialog layers after their DOM ref arrives. Preserve the original
-# patched archive and derive a separately identified consumer successor.
-mkdir -p "$work/kobalte"
-tar -xzf "$work/$kobalte" -C "$work/kobalte"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/kobalte/package" \
-  --input="$vendor/patches/kobalte-solid2-rc21.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/kobalte/package" \
-  --input="$vendor/patches/kobalte-menu-inert.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/kobalte/package" \
-  --input="$vendor/patches/kobalte-dialog-inert.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/kobalte/package" \
-  --input="$vendor/patches/kobalte-slider-thumb-editability.patch"
-patch --batch --forward --fuzz=0 --no-backup-if-mismatch --strip=1 --directory="$work/kobalte/package" \
-  --input="$vendor/patches/kobalte-dialog-focus-fallback.patch"
-kobalte_out="$vendor/kobalte-core-2.0.0-alpha.0-a892187065cf7e0d07e91db02310bd28a5619236-patched-rc21.5.tgz"
-tar --sort=name --mtime='1985-10-26 08:15:00Z' --owner=0 --group=0 --numeric-owner \
-  -C "$work/kobalte" -cf - package | gzip -n -9 > "$kobalte_out"
-
-sha512() { openssl dgst -sha512 -binary "$1" | base64 -w0; }
-printf 'solid-ui %s sha512-%s\n' "$(basename "$out")" "$(sha512 "$out")"
-printf 'kobalte  %s sha512-%s\n' "$(basename "$kobalte")" "$(sha512 "$vendor/$(basename "$kobalte")")"
-printf 'kobalte consumer %s sha512-%s\n' "$(basename "$kobalte_out")" "$(sha512 "$kobalte_out")"
-printf 'source   %s\n' "$full"
+# A cached original npm archive may be supplied for an offline rebuild.
+version=$(node -p 'require(process.argv[1]).packages[1].version' "$vendor/PROVENANCE.json")
+input=${3:-}
+if [[ -z "$input" ]]; then
+  file=$(npm pack --ignore-scripts --silent --pack-destination "$work" "@kobalte/core@$version")
+  input="$work/$file"
+fi
+mkdir "$work/kobalte"
+node "$here/scripts/vendor-kobalte.mjs" "$input" "$work/kobalte"
+package_dir 1 "$work/kobalte"
+cp -- "${archives[@]}" "$vendor/"

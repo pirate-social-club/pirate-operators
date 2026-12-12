@@ -8,7 +8,7 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
   karaokeStageLinesOf,
   type KaraokeTimedLine,
@@ -128,17 +128,18 @@ export function KaraokePage(props: KaraokePageProps) {
   );
 }
 function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
-  const learningActions = props.onLearningActions;
-  const owner = {
+  const learningActions = untrack(() => props.onLearningActions);
+  // Capture the keyed route identity once. Late work compares it with live props.
+  const owner = untrack(() => ({
     account: props.account,
     postId: props.postId,
     csrf: props.csrf,
-  };
+  }));
   const port =
-    props.port ??
+    untrack(() => props.port) ??
     createOperatorKaraokePort({
-      postId: props.postId,
-      account: props.account,
+      postId: owner.postId,
+      account: owner.account,
       csrf: () => owner.csrf,
       onAuthorityLoss: loseAuthority,
     });

@@ -125,7 +125,7 @@ export function DanceResultPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    clear();
+    request?.abort();
     controller.dispose();
   });
   const review = () => {
