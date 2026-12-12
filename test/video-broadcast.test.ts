@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { keccak256, parseTransaction, type Hex } from "viem";
+import {
+  keccak256,
+  parseTransaction,
+  type Hex,
+  type TransactionReceipt,
+} from "viem";
 import { capturePublishedState } from "../harness/published-state.ts";
 import {
   assertRetainedRows,
@@ -682,4 +687,216 @@ test("recovery revisits a legacy removal that missed the accepted create", async
     (await f.logs()).map((e) => e.args.revision),
     [1n, 2n],
   );
+});
+
+async function withdrawnCreate(t: TestContext) {
+  const f = await setup(t);
+  const id = await f.queue("reverted_video");
+  await f.service.process(id);
+  assert.equal(f.posts.broadcasts(), 1);
+  await f.service.withdraw(id, actor);
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, true);
+  const create = row.videoPost!.operation!;
+  const raw = JSON.parse(create.prepared_json).replay.signedTransaction as Hex;
+  const hash = keccak256(raw);
+  const client = f.posts.client;
+  const pending = await client.getTransaction({ hash });
+  const blockNumber = 100n;
+  const block = await client.getBlock({ blockNumber });
+  const inclusion = { blockNumber, blockHash: block.hash, transactionIndex: 0 };
+  // The owner fixture mines successful publications only. Supply a block
+  // consuming the actual pending transaction without emitting a post.
+  const tx = {
+    ...pending,
+    ...parseTransaction(raw),
+    ...inclusion,
+    value: 0n,
+    type: "legacy",
+  };
+  const receipt: TransactionReceipt = {
+    ...inclusion,
+    contractAddress: null,
+    cumulativeGasUsed: 42001n,
+    logsBloom: `0x${"00".repeat(256)}`,
+    transactionHash: hash,
+    from: pending.from,
+    to: pending.to,
+    status: "reverted",
+    type: "legacy",
+    gasUsed: 42001n,
+    effectiveGasPrice: 1000000n,
+    logs: [],
+  };
+  const canonicalBlock = {
+    ...block,
+    number: blockNumber,
+    transactions: [hash],
+  };
+  const rpc = { receipt, tx, block: canonicalBlock, head: 101n };
+  client.getBlockNumber = async () => rpc.head;
+  client.getTransactionCount = async () => 4;
+  client.getBlock = (async () => rpc.block) as typeof client.getBlock;
+  client.getTransaction = (async () => rpc.tx) as typeof client.getTransaction;
+  client.getTransactionReceipt = async () => rpc.receipt;
+  const fee = () =>
+    f.posting.db
+      .prepare(
+        "SELECT status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'",
+      )
+      .bind(create.operation_id + ":fee")
+      .first();
+  const restarted = new CommunityMedia(f.service.ports);
+  async function pendingErasure(reason: string) {
+    await restarted.recover();
+    const current = await f.repository.get(id);
+    assert.equal(current.erasePending, true, reason);
+    assert.ok(!current.videoPost?.removed && !current.videoPost?.hide, reason);
+    assert.deepEqual(await fee(), { status: "reserved", actual: null }, reason);
+    assert.equal(f.posts.broadcasts(), 1, reason);
+  }
+  return { ...f, id, create, rpc, fee, pendingErasure, restarted };
+}
+
+test("a confirmed reverted create spends its exact fee once and releases only media capacity", async (t) => {
+  const f = await withdrawnCreate(t);
+  f.ports.quota.perAccount = 1;
+  f.rpc.head = 100n;
+  await f.pendingErasure("unconfirmed");
+  await assert.rejects(f.queue("await_confirmation"), /media_capacity_full/);
+  f.rpc.head++;
+  await f.restarted.recover();
+  const row = await f.repository.get(f.id);
+  assert.equal(row.erasePending, false);
+  assert.equal(row.videoPost?.removed, true);
+  assert.ok(!row.videoPost.hide && !row.videoPost.transactionHash);
+  assert.equal(row.videoPost.operation?.prepared_json, f.create.prepared_json);
+  assert.equal(f.pins.size, 0);
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+
+  f.posts.client.getTransactionReceipt = async () => {
+    throw Error("offline after confirmation");
+  };
+  await f.service.recover();
+  assert.equal((await f.repository.get(f.id)).erasePending, false);
+  assert.deepEqual(
+    await f.posting.db
+      .prepare(
+        "SELECT reserved,spent FROM spending_budgets WHERE asset='post_fee_wei'",
+      )
+      .first(),
+    { reserved: "0", spent: "42001000000" },
+  );
+  f.posts.client.getTransactionCount = async () => 3;
+  await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
+  assert.equal(f.posts.broadcasts(), 1);
+  await f.queue("after_revert");
+});
+
+test("withdrawal retains the fee and quota on inconsistent revert evidence", async (t) => {
+  const f = await withdrawnCreate(t);
+  const { rpc } = f;
+  const other = hashJson("other transaction");
+  const original = { ...rpc };
+  for (const patch of [
+    { transactionHash: other },
+    { blockNumber: 0n },
+    { blockHash: other },
+    { from: f.posting.config.postsContract },
+    { to: f.posting.config.publisher },
+    { status: "unknown" },
+    { logs: [{}] },
+    { gasUsed: 0n },
+    { gasUsed: 360001n },
+    { effectiveGasPrice: 999999n },
+    { gasUsed: "42001" },
+  ]) {
+    rpc.receipt = { ...original.receipt, ...patch } as typeof rpc.receipt;
+    await f.pendingErasure("receipt " + Object.keys(patch)[0]);
+  }
+  rpc.receipt = original.receipt;
+  for (const patch of [
+    { hash: other },
+    { blockHash: null },
+    { nonce: 4 },
+    { input: "0x" },
+    { chainId: 1 },
+    { value: 1n },
+  ]) {
+    rpc.tx = { ...original.tx, ...patch } as typeof rpc.tx;
+    await f.pendingErasure("transaction " + Object.keys(patch)[0]);
+  }
+  rpc.tx = original.tx;
+  rpc.block = { ...original.block, hash: other };
+  await f.pendingErasure("reorg");
+  rpc.block = { ...original.block, transactions: [other] };
+  await f.pendingErasure("other occupant");
+  rpc.block = original.block;
+  const current = f.posting.currentConfiguration;
+  f.posting.currentConfiguration = async () => ({
+    ...f.posting.config,
+    configurationRevision: f.posting.config.configurationRevision + 1,
+  });
+  await f.pendingErasure("changed authority");
+  f.posting.currentConfiguration = current;
+  const grant = f.posting.ownerGrant!;
+  delete f.posting.ownerGrant;
+  await f.pendingErasure("missing grant");
+  f.posting.ownerGrant = grant;
+  await f.restarted.recover();
+  assert.equal((await f.repository.get(f.id)).erasePending, false);
+});
+
+test("a different signed intent at the same nonce cannot clear a withdrawn create", async (t) => {
+  const f = await withdrawnCreate(t);
+  const row = await f.repository.get(f.id);
+  const request = JSON.parse(f.create.request_json);
+  request.publication.postId = hashJson("other post");
+  await f.repository.save(row, {
+    videoPost: {
+      ...row.videoPost!,
+      operation: {
+        ...f.create,
+        request_json: canonical(request),
+        request_hash: hashJson(request),
+      },
+    },
+  });
+  await f.pendingErasure("wrong signed intent");
+});
+
+test("revert evidence cannot override another permanent nonce owner", async (t) => {
+  const f = await withdrawnCreate(t);
+  const prefix = "publisher:6343:" + f.posting.config.publisher + ":nonce:3:";
+  const changed = await f.posting.db
+    .prepare("UPDATE transaction_guards SET guard_id=? WHERE guard_id=?")
+    .bind(
+      prefix + hashJson("other owner"),
+      prefix + f.rpc.receipt.transactionHash,
+    )
+    .run();
+  assert.equal(changed.meta.changes, 1);
+  await f.pendingErasure("other nonce owner");
+});
+
+test("a mined successful create with a conflicting guard cannot be closed as unsent", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("conflicting_guard");
+  await f.service.process(id);
+  f.posts.mine();
+  const [event] = await f.logs();
+  const prefix = "publisher:6343:" + f.posting.config.publisher + ":nonce:3:";
+  const changed = await f.posting.db
+    .prepare("UPDATE transaction_guards SET guard_id=? WHERE guard_id=?")
+    .bind(prefix + hashJson("other owner"), prefix + event!.transactionHash)
+    .run();
+  assert.equal(changed.meta.changes, 1);
+  await f.service.withdraw(id, actor);
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, true);
+  assert.ok(!row.videoPost?.removed && !row.videoPost?.hide);
+  assert.deepEqual(await heldFees(f.posting), [
+    row.videoPost!.operation!.operation_id + ":fee",
+  ]);
+  assert.equal(f.posts.broadcasts(), 1);
 });

@@ -2,6 +2,7 @@ import {
   BaseError,
   ContractFunctionRevertedError,
   TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   keccak256,
   parseTransaction,
   recoverTransactionAddress,
@@ -306,6 +307,21 @@ async function signed(operation: ExternalOperation, ports: PostingPorts) {
     maximumFee: String(prepared.payload.maximumFee),
   };
 }
+// Revert recovery can observe the original claim, never acquire or release it.
+export async function signedVideoPosting(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  insist(ports.videoRevision === 1 && ports.ownerGrant, "video_publisher_unavailable", 503);
+  const tx = await signed(operation, ports);
+  insist(
+    (await nonceOwner(ports, tx.nonce)) === tx.hash,
+    "publication_nonce_conflict",
+    409,
+  );
+  return tx;
+}
+
 const budgetKeys = (ports: PostingPorts, asset: string) => [
   {
     scope: `publication:${ports.config.communityId}`,
@@ -533,6 +549,14 @@ export async function closeUnsentVideoCreate(
     const tx = await signed(operation, ports);
     const winner = await nonceOwner(ports, tx.nonce);
     if (!winner || winner === tx.hash) return false;
+    // A competing claim proves a lost send only in the absence of
+    // contradictory inclusion evidence for the original signed hash.
+    try {
+      await ports.client.getTransactionReceipt({ hash: tx.hash });
+      throw new CommunityError("publication_nonce_conflict", 409);
+    } catch (error) {
+      if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
+    }
   }
   await settleUnsentFee(operation, ports);
   return true;
