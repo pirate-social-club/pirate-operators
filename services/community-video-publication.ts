@@ -162,6 +162,7 @@ async function dispatch(
   service: CommunityMedia,
   record: MediaRecord,
   ports: PostingPorts,
+  onDispatchWrite?: () => void,
 ) {
   const key = ports.videoRevision === 1 ? "operation" : "hide";
   const journal = record.videoPost!;
@@ -184,6 +185,7 @@ async function dispatch(
       // Race withdrawal and other deliveries on this exact media revision.
       // The winner records possible dispatch before transport can see bytes.
       const retryAt = service.ports.now() + SEND_RETRY_MS;
+      onDispatchWrite?.();
       record = await service.ports.repository.save(record, {
         videoPost: { ...journal, [key]: { ...input, retryAt } },
       });
@@ -400,7 +402,7 @@ export async function removeVideo(
     }
   }
   if (journal.transactionHash) {
-    const hadHide = !!journal.hide;
+    let mayReplace = !!journal.hide;
     if (!journal.hide) {
       const bytes = encode(
         videoManifest(record, posting.config, journal, true),
@@ -415,11 +417,14 @@ export async function removeVideo(
     }
     await finishHideRetirement(record, posting);
     try {
-      record = (await dispatch(service, record, posting)).record;
+      const sent = await dispatch(service, record, posting, () => {
+        // The retry marker may commit even if its reply is lost. Only a
+        // later sweep may inspect the new revision and replace that attempt.
+        mayReplace = false;
+      });
+      record = sent.record;
     } catch (error) {
-      // Never replace a just-issued attempt from a stale pre-dispatch view.
-      // A later sweep must obtain its own media revision and inspect the journal.
-      if (!record.videoPost?.hide || !create || !hadHide) throw error;
+      if (!record.videoPost?.hide || !create || !mayReplace) throw error;
       record = await replaceFailedHide(
         service,
         record,
