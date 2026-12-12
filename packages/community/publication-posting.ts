@@ -96,6 +96,42 @@ async function authorize(ports: PostingPorts) {
     409,
   );
 }
+// One signed identity per publisher nonce across Song, video and hide. This
+// non-monetary bucket is independent of communities and grant windows. Its
+// reservation survives lost replies and never expires or permits replacement.
+function nonceSlot(ports: PostingPorts, nonce: number) {
+  insist(
+    Number.isSafeInteger(nonce) && nonce >= 0,
+    "invalid_publication_nonce",
+    503,
+  );
+  const scope = `publisher:6343:${ports.config.publisher}`;
+  return {
+    id: `${scope}:nonce:${nonce}`,
+    key: { scope, period: String(nonce), asset: "publication_nonce" },
+  };
+}
+
+async function nonceOwner(ports: PostingPorts, nonce: number) {
+  const { id, key } = nonceSlot(ports, nonce);
+  return ports.db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT request_hash FROM spending_reservations
+       WHERE reservation_id=? AND scope=? AND period=? AND asset=?`,
+    )
+    .bind(id, key.scope, key.period, key.asset)
+    .first<string>("request_hash");
+}
+
+function publisherCounts(ports: PostingPorts) {
+  const address = ports.config.publisher;
+  return Promise.all([
+    ports.client.getTransactionCount({ address, blockTag: "latest" }),
+    ports.client.getTransactionCount({ address, blockTag: "pending" }),
+  ]);
+}
+
 export async function preparePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -167,13 +203,14 @@ export async function preparePosting(
     };
   }
   const address = ports.publisher.address,
-    [nonce, pending, gasPrice, balance] = await Promise.all([
-      ports.client.getTransactionCount({ address, blockTag: "latest" }),
-      ports.client.getTransactionCount({ address, blockTag: "pending" }),
+    [[nonce, pending], gasPrice, balance] = await Promise.all([
+      publisherCounts(ports),
       ports.client.getGasPrice(),
       ports.client.getBalance({ address }),
     ]);
   insist(nonce === pending, "publication_operator_not_quiescent", 409);
+  // Avoid journaling a loser while an accepted send is invisible to RPC.
+  insist(!(await nonceOwner(ports, nonce)), "publication_nonce_conflict", 409);
   const data = publicationData(publication),
     estimate = await ports.client.estimateGas({
       account: address,
@@ -345,6 +382,8 @@ export async function executePosting(
     return result;
   }
   const tx = await signed(operation, ports);
+  const owner = await nonceOwner(ports, tx.nonce);
+  insist(!owner || owner === tx.hash, "publication_nonce_conflict", 409);
   if (ports.ownerGrant) {
     // A replayed reservation returns before any grant check, so an operation
     // that may have broadcast keeps its reconciliation path. A refusal means
@@ -398,12 +437,24 @@ export async function executePosting(
   }
   const already = await observed(operation, ports);
   if (already) return already;
+  const [latest, pending] = await publisherCounts(ports);
+  insist(
+    latest === tx.nonce && pending === tx.nonce,
+    "publication_operator_not_quiescent",
+    409,
+  );
+  const slot = nonceSlot(ports, tx.nonce);
+  await configureBudget(ports.db, slot.key, "1");
   await authorize(ports);
   if (catalogOwner(ports.config.policies.admission)) {
     insist(ports.catalogBeforeBroadcast,"catalog_pending",503);
     await ports.catalogBeforeBroadcast();
   }
   await ports.beforeBroadcast?.(operation);
+  // The preflight reads can race. Only this atomic reservation selects a
+  // winner. A concurrent loser stays signed and needs reconciliation, never
+  // automatic re-signing at a new nonce.
+  await reserveBudget(ports.db, slot.id, tx.hash, [slot.key], "1");
   try {
     const hash = await ports.client.sendRawTransaction({
       serializedTransaction: tx.raw,
@@ -432,17 +483,14 @@ export async function reconcilePosting(
   } catch (error) {
     if (!(error instanceof TransactionNotFoundError)) throw error;
   }
-  const [latest, pending] = await Promise.all([
-    ports.client.getTransactionCount({
-      address: ports.config.publisher,
-      blockTag: "latest",
-    }),
-    ports.client.getTransactionCount({
-      address: ports.config.publisher,
-      blockTag: "pending",
-    }),
-  ]);
-  if (latest > tx.nonce || pending > tx.nonce) return { kind: "unknown" };
+  const [latest, pending] = await publisherCounts(ports);
+  const owner = await nonceOwner(ports, tx.nonce);
+  if (
+    latest !== tx.nonce ||
+    pending !== tx.nonce ||
+    (owner && owner !== tx.hash)
+  )
+    return { kind: "unknown" };
   return {
     kind: "absent",
     proof: canonical({

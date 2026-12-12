@@ -89,6 +89,12 @@ async function changePin(
   );
 }
 
+// Only an explicit null proves a new journal never crossed the send boundary.
+// Missing on older operations means dispatch is possible. A deadline throttles
+// identical retries, but its expiry never proves absence for a withdrawal.
+type DispatchOperation = VideoOperation & { retryAt?: number | null };
+const SEND_RETRY_MS = 120_000;
+
 async function prepare(
   record: MediaRecord,
   journal: VideoJournal,
@@ -126,6 +132,7 @@ async function prepare(
     request_json,
     request_hash,
     prepared_json: canonical(await preparePosting(operation, ports)),
+    retryAt: null,
   };
 }
 
@@ -142,16 +149,38 @@ function operation(input: VideoOperation): ExternalOperation {
 }
 
 async function dispatch(
-  input: VideoOperation,
+  service: CommunityMedia,
+  record: MediaRecord,
   ports: PostingPorts,
-  first: boolean,
 ) {
+  const key = ports.videoRevision === 1 ? "operation" : "hide";
+  const journal = record.videoPost!;
+  const input: DispatchOperation = journal[key]!;
   const op = operation(input);
-  const prior = first ? null : await reconcilePosting(op, ports);
-  const result =
-    !prior || prior.kind === "absent" ? await executePosting(op, ports) : prior;
+  if (input.retryAt !== null) {
+    const prior = await reconcilePosting(op, ports);
+    if (prior.kind === "confirmed")
+      return { record, transactionHash: bytes32(prior.providerId) };
+    insist(
+      prior.kind === "absent" && (input.retryAt ?? 0) <= service.ports.now(),
+      "video_transaction_pending",
+      503,
+    );
+  }
+  const result = await executePosting(op, {
+    ...ports,
+    async beforeBroadcast(operation) {
+      await ports.beforeBroadcast?.(operation);
+      // Race withdrawal and other deliveries on this exact media revision.
+      // The winner records possible dispatch before transport can see bytes.
+      const retryAt = service.ports.now() + SEND_RETRY_MS;
+      record = await service.ports.repository.save(record, {
+        videoPost: { ...journal, [key]: { ...input, retryAt } },
+      });
+    },
+  });
   insist(result.kind === "confirmed", "video_transaction_pending", 503);
-  return bytes32(result.providerId);
+  return { record, transactionHash: bytes32(result.providerId) };
 }
 
 function videoPosting(
@@ -204,7 +233,6 @@ export async function publishVideo(
     config = posting.config;
   await current(service, record);
   let journal = record.videoPost;
-  const first = !journal?.operation;
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -257,8 +285,9 @@ export async function publishVideo(
     };
     record = await repository.save(record, { videoPost: journal });
   }
-  const transactionHash = await dispatch(journal.operation!, posting, first);
-  journal = { ...journal, transactionHash };
+  const sent = await dispatch(service, record, posting);
+  record = sent.record;
+  journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
   await verifiedVideo(
     { ...record, videoPost: journal },
     config,
@@ -318,30 +347,32 @@ export async function removeVideo(
 ) {
   const { repository, video } = service.ports;
   let journal = record.videoPost;
-  if (!journal || journal.removed) return record;
+  if (!journal) return record;
+  const create: DispatchOperation | undefined = journal.operation;
+  const mayHaveSent = create && create.retryAt !== null;
+  if (journal.removed && (!mayHaveSent || journal.hide)) return record;
   requireMedia(video && terminal(record), "media_publication_unavailable", 503);
+  // Older sweeps could close erasure on a temporarily absent signed create.
+  if (journal.removed) {
+    journal = { ...journal, removed: false };
+    record = await repository.save(record, { videoPost: journal });
+  }
   const posting = videoPosting(service, () => record, 2);
   // Close pin access even if confirmation or funding for the hide is delayed.
   const removals = await Promise.allSettled([
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
-  let visible = !!journal.transactionHash;
-  if (!visible && journal.operation) {
-    const prior = await reconcilePosting(operation(journal.operation), {
+  if (!journal.transactionHash && mayHaveSent) {
+    const prior = await reconcilePosting(operation(create), {
       ...posting,
       videoRevision: 1,
     });
-    insist(
-      prior.kind === "confirmed" || prior.kind === "absent",
-      "video_transaction_pending",
-      503,
-    );
-    visible = prior.kind === "confirmed";
+    insist(prior.kind === "confirmed", "video_transaction_pending", 503);
+    journal = { ...journal, transactionHash: bytes32(prior.providerId) };
   }
-  if (visible) {
-    const first = !journal.hide;
-    if (first) {
+  if (journal.transactionHash) {
+    if (!journal.hide) {
       const bytes = encode(
         videoManifest(record, posting.config, journal, true),
       );
@@ -353,7 +384,8 @@ export async function removeVideo(
       };
       record = await repository.save(record, { videoPost: journal });
     }
-    await dispatch(journal.hide!, posting, first);
+    record = (await dispatch(service, record, posting)).record;
+    journal = record.videoPost!;
   }
   insist(
     removals.every((result) => result.status === "fulfilled"),
