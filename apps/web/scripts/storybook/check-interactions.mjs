@@ -32,8 +32,11 @@ const checks = [
   ["shell-parts-playback-controls--paused", 1440],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
   ["community-screens-song-detail--loading", 1440],
+  ["community-screens-song-detail--signed-in", 390],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
+  ["live-flows-broadcast--mobile-live", 390],
+  ["live-flows-broadcast--mobile-ended", 390],
   ["live-flows-broadcast--desktop-preview", 1280],
   ["live-flows-broadcast--desktop-live", 1280],
   ["live-flows-broadcast--desktop-ended", 1280],
@@ -118,7 +121,8 @@ try {
       ? route.continue() : route.abort());
     try {
       const url = new URL("/iframe.html?viewMode=story&id=" + id, origin);
-      if (avatar) url.searchParams.set("globals", "theme:" + avatar.theme);
+      const theme = avatar?.theme ?? (id.startsWith("live-flows-broadcast--mobile-") ? "light" : undefined);
+      if (theme) url.searchParams.set("globals", "theme:" + theme);
       await page.goto(url.href);
       const done = await page.waitForFunction((storyId) => {
         const { events, phases } = window.__PIRATE_STORY_AUDIT__;
@@ -134,8 +138,8 @@ try {
       }, id, { timeout: 20000 });
       const result = await done.jsonValue();
       assert(result.played && result.success && result.accessible, JSON.stringify(result));
+      if (theme) await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
       if (avatar) {
-        await expect(page.locator("html")).toHaveAttribute("data-theme", avatar.theme);
         if (avatar.button) {
           await expect(page.getByRole("button", { name: avatar.button, exact: true })).toBeVisible();
         }

@@ -283,7 +283,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
         Signed-out viewers can watch at this post link while you are live.
       </Type>
-      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm">
+      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
         {postHref(current)}
       </code>
       <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
@@ -306,7 +306,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
         The same post link now opens the replay while it remains available.
       </Type>
-      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm underline" href={postHref(current)}>
+      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground underline" href={postHref(current)}>
         {postHref(current)}
       </a>
       <Button class="h-12 w-full rounded-xl" onClick={props.onClose} type="button">
