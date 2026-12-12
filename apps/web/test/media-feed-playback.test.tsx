@@ -1,0 +1,876 @@
+// Behavioral integration coverage for MediaFeed and FeedVideoPlayer playback:
+// muted-before-play ordering, bounded AbortError retry/exhaustion, stale
+// rejection fencing, visibly recoverable blocked autoplay, source changes,
+// single play() per activation, and preserving user pause and teardown.
+import { render } from "@solidjs/web";
+import { createSignal, flush } from "solid-js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
+import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
+import { MediaFeed } from "../src/media/MediaFeed.tsx";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeItem(index: number, url?: string): MediaFeedItem {
+  return {
+    id: `00000000-0000-4000-8000-00000000000${index}`,
+    songKey: `0x${String(index).repeat(64)}`,
+    songRevision: 1,
+    title: `Track ${index}`,
+    readyAt: 1_796_582_400_000 - index,
+    playbackUrl: url ?? `/api/media/00000000-0000-4000-8000-00000000000${index}/playback`,
+    durationMs: 4_000,
+  };
+}
+
+async function settle(cycles = 6) {
+  for (let i = 0; i < cycles; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    flush();
+  }
+}
+
+interface MediaState {
+  paused: boolean;
+}
+
+function installPausedGetter(video: HTMLVideoElement, state: MediaState) {
+  Object.defineProperty(video, "paused", {
+    configurable: true,
+    get: () => state.paused,
+  });
+}
+
+function surfaceButton(host: HTMLElement): HTMLButtonElement {
+  const button = host.querySelector<HTMLButtonElement>(
+    'button[aria-label="Play video"], button[aria-label="Pause video"]',
+  );
+  expect(button, "Play/pause surface button").not.toBeNull();
+  return button!;
+}
+
+const disposers: (() => void)[] = [];
+
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  vi.stubGlobal(
+    "matchMedia",
+    (query: string) =>
+      ({
+        matches: false,
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        onchange: null,
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  );
+});
+
+afterEach(() => {
+  for (const dispose of disposers.splice(0)) dispose();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
+});
+
+function mountFeed(
+  client: Pick<MediaClient, "feed">,
+): { host: HTMLDivElement; dispose: () => void } {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <MediaFeed
+        client={client}
+        share={() => ({ label: "Share", open: () => {} })}
+        onSong={() => {}}
+        onBrowse={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  return { host, dispose };
+}
+
+test("first load and first play on narrow viewport are muted, and loading page 2 does not double-play", async () => {
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  const page2 = deferred<{
+    version: typeof MEDIA_VERSION;
+    items: MediaFeedItem[];
+    cursor: string | null;
+  }>();
+  const stateByEl = new WeakMap<HTMLMediaElement, MediaState>();
+  const stateOf = (el: HTMLMediaElement) => {
+    let state = stateByEl.get(el);
+    if (!state) {
+      state = { paused: true };
+      stateByEl.set(el, state);
+    }
+    return state;
+  };
+
+  const loadLog: Array<{ src: string | null; muted: boolean }> = [];
+  const playLog: Array<{ src: string | null; muted: boolean }> = [];
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+    loadLog.push({ src: this.getAttribute("src"), muted: this.muted });
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    playLog.push({ src: this.getAttribute("src"), muted: this.muted });
+    stateOf(this).paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async (cursor) => {
+      if (!cursor) {
+        return { version: MEDIA_VERSION, items: [item1], cursor: "p2" };
+      }
+      return page2.promise;
+    },
+  });
+  await settle();
+
+  const video1 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item1.id}"] video`,
+  )!;
+  expect(video1).not.toBeNull();
+  installPausedGetter(video1, stateOf(video1));
+  expect(loadLog).toEqual([{ src: item1.playbackUrl, muted: true }]);
+
+  video1.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  expect(playLog).toEqual([{ src: item1.playbackUrl, muted: true }]);
+  expect(video1.muted).toBe(true);
+  expect(video1.paused).toBe(false);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+
+  // Appending page 2 must not reload or double-play video 1.
+  page2.resolve({ version: MEDIA_VERSION, items: [item2], cursor: null });
+  await settle();
+
+  expect(loadLog.filter((entry) => entry.src === item1.playbackUrl)).toHaveLength(1);
+  expect(playLog.filter((entry) => entry.src === item1.playbackUrl)).toHaveLength(1);
+});
+
+test("co-transitioning isPlaying and isMuted to true in one flush calls play() muted", async () => {
+  const playMuted: boolean[] = [];
+  const state: MediaState = { paused: true };
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    playMuted.push(this.muted);
+    state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const [isPlaying, setIsPlaying] = createSignal(false);
+  const [isMuted, setIsMuted] = createSignal(false);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl="/clip-1.mp4"
+        isPlaying={isPlaying()}
+        isMuted={isMuted()}
+        priorityLoad
+        onTogglePlay={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(playMuted).toEqual([]);
+
+  setIsPlaying(true);
+  setIsMuted(true);
+  flush();
+  await settle();
+
+  expect(playMuted).toEqual([true]);
+  expect(video.muted).toBe(true);
+});
+
+test("transient AbortError during autoplay retries boundedly and recovers playback", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  let attempts = 0;
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    attempts += 1;
+    expect(this.muted).toBe(true);
+    if (attempts === 1) {
+      return Promise.reject(
+        new DOMException("The play() request was interrupted", "AbortError"),
+      );
+    }
+    state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  const timersBefore = vi.getTimerCount();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  expect(attempts).toBe(1);
+  expect(state.paused).toBe(true);
+  expect(vi.getTimerCount()).toBe(timersBefore + 1);
+
+  await vi.advanceTimersByTimeAsync(100);
+  await settle();
+
+  expect(attempts).toBe(2);
+  expect(state.paused).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+});
+
+test("persistent AbortError stops after bounded retries, shows Play overlay, and recovers on user click without double-playing", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  let attempts = 0;
+  let manualPlayDeferred: ReturnType<typeof deferred<void>> | undefined;
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    attempts += 1;
+    if (attempts <= 3) {
+      return Promise.reject(
+        new DOMException("Interrupted by media load", "AbortError"),
+      );
+    }
+    manualPlayDeferred = deferred<void>();
+    return manualPlayDeferred.promise;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(attempts).toBe(1);
+
+  // Retry 1 (100ms) -> AbortError, schedules retry 2 (250ms).
+  await vi.advanceTimersByTimeAsync(100);
+  await settle();
+  expect(attempts).toBe(2);
+
+  // Retry 2 (250ms) -> AbortError, exhausts retry budget.
+  await vi.advanceTimersByTimeAsync(250);
+  await settle();
+  expect(attempts).toBe(3);
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Further time passing must never retry again.
+  await vi.advanceTimersByTimeAsync(5_000);
+  await settle();
+  expect(attempts).toBe(3);
+
+  // Play overlay is visibly shown for recovery.
+  const playBtn = surfaceButton(host);
+  expect(playBtn.getAttribute("aria-label")).toBe("Play video");
+  expect(playBtn.querySelector("svg")).not.toBeNull();
+
+  // Clicking Play starts exactly one play() in the click handler (no double-play).
+  playBtn.click();
+  flush();
+  await settle();
+  expect(attempts).toBe(4);
+  expect(manualPlayDeferred).toBeDefined();
+
+  state.paused = false;
+  manualPlayDeferred!.resolve();
+  await settle();
+
+  expect(attempts).toBe(4);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+  expect(surfaceButton(host).querySelector("svg")).toBeNull();
+});
+
+test("genuine NotAllowedError shows visible Play recovery immediately and clicking Play calls play() once", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  const playMuted: boolean[] = [];
+  let manualDeferred: ReturnType<typeof deferred<void>> | undefined;
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    playMuted.push(this.muted);
+    if (playMuted.length === 1) {
+      return Promise.reject(
+        new DOMException("Autoplay blocked by policy", "NotAllowedError"),
+      );
+    }
+    manualDeferred = deferred<void>();
+    return manualDeferred.promise;
+  });
+  const pauseSpy = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {
+      state.paused = true;
+    });
+
+  const { host } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  const timersBefore = vi.getTimerCount();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  // First attempt was muted, rejected with NotAllowedError, no retry timer added.
+  expect(playMuted).toEqual([true]);
+  expect(vi.getTimerCount()).toBe(timersBefore);
+
+  const playBtn = surfaceButton(host);
+  expect(playBtn.getAttribute("aria-label")).toBe("Play video");
+  expect(playBtn.querySelector("svg")).not.toBeNull();
+
+  // User clicks Play: single play() invoked synchronously in click handler,
+  // no second play() when isPlaying flushes while play() is still pending.
+  playBtn.click();
+  flush();
+  await settle();
+
+  expect(playMuted).toEqual([true, true]);
+  expect(pauseSpy).not.toHaveBeenCalled();
+
+  state.paused = false;
+  manualDeferred!.resolve();
+  await settle();
+
+  expect(playMuted).toEqual([true, true]);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+});
+
+test("stale rejection from an earlier play attempt cannot pause or retry newer active playback", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  const attempts: ReturnType<typeof deferred<void>>[] = [];
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    const next = deferred<void>();
+    attempts.push(next);
+    return next.promise;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  const timersBefore = vi.getTimerCount();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(attempts).toHaveLength(1);
+
+  // User pauses attempt 1, then clicks Play to start attempt 2.
+  surfaceButton(host).click();
+  flush();
+  await settle();
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Play video");
+
+  surfaceButton(host).click();
+  flush();
+  await settle();
+  expect(attempts).toHaveLength(2);
+
+  state.paused = false;
+  attempts[1]!.resolve();
+  await settle();
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+
+  // Stale rejection from attempt 1 must not pause attempt 2 or schedule retries.
+  attempts[0]!.reject(new DOMException("Stale block", "NotAllowedError"));
+  await settle();
+
+  expect(state.paused).toBe(false);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Pause video");
+  expect(vi.getTimerCount()).toBe(timersBefore);
+  expect(attempts).toHaveLength(2);
+});
+
+test("user pause during in-flight play or AbortError retry backoff is never overridden", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  const attempts: ReturnType<typeof deferred<void>>[] = [];
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    const next = deferred<void>();
+    attempts.push(next);
+    return next.promise;
+  });
+  const pauseSpy = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {
+      state.paused = true;
+    });
+
+  const { host } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  const timersBefore = vi.getTimerCount();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(attempts).toHaveLength(1);
+
+  // Attempt 1 rejects with AbortError, scheduling a 100ms retry.
+  attempts[0]!.reject(new DOMException("Interrupted", "AbortError"));
+  await settle();
+  expect(vi.getTimerCount()).toBe(timersBefore + 1);
+
+  // Before the retry fires, the user pauses the video.
+  surfaceButton(host).click();
+  flush();
+  await settle();
+
+  expect(pauseSpy).toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(timersBefore);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Play video");
+
+  // Advancing well past all retry windows must never restart playback.
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(attempts).toHaveLength(1);
+  expect(state.paused).toBe(true);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Play video");
+
+  // Now user resumes, and immediately pauses while play #2 is still pending.
+  surfaceButton(host).click();
+  flush();
+  await settle();
+  expect(attempts).toHaveLength(2);
+
+  surfaceButton(host).click();
+  flush();
+  await settle();
+  // Browser rejects pending play #2 with AbortError because pause() ran.
+  attempts[1]!.reject(new DOMException("Paused by user", "AbortError"));
+  await settle();
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(attempts).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(state.paused).toBe(true);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Play video");
+});
+
+test("source change restarts playback when playing, ignores stale AbortError, and respects user pause", async () => {
+  const state: MediaState = { paused: true };
+  const events: string[] = [];
+  const pendingBySrc = new Map<string, ReturnType<typeof deferred<void>>>();
+  let syncMetadata = false;
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    const src = this.getAttribute("src") ?? "";
+    state.paused = true;
+    events.push(`load:${src}:muted=${this.muted}`);
+    if (syncMetadata) {
+      this.dispatchEvent(new Event("loadedmetadata"));
+    }
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    const src = this.getAttribute("src") ?? "";
+    events.push(`play:${src}:muted=${this.muted}`);
+    const d = deferred<void>();
+    pendingBySrc.set(src, d);
+    return d.promise;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const [url, setUrl] = createSignal("/clip-1.mp4");
+  const [isPlaying, setIsPlaying] = createSignal(true);
+  const onPlayFailed = vi.fn(() => setIsPlaying(false));
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl={url()}
+        isPlaying={isPlaying()}
+        isMuted={true}
+        priorityLoad
+        onTogglePlay={() => setIsPlaying((p) => !p)}
+        onPlayFailed={onPlayFailed}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(events).toEqual([
+    "load:/clip-1.mp4:muted=true",
+    "play:/clip-1.mp4:muted=true",
+  ]);
+
+  // Switch source while clip-1's play() is still pending.
+  setUrl("/clip-2.mp4");
+  flush();
+  await settle();
+
+  // Browser aborts clip-1's pending play() because load() ran for clip-2.
+  pendingBySrc
+    .get("/clip-1.mp4")!
+    .reject(new DOMException("Interrupted by new load", "AbortError"));
+  await settle();
+  expect(vi.getTimerCount()).toBe(0);
+  expect(onPlayFailed).not.toHaveBeenCalled();
+
+  // clip-2 metadata arrives -> starts playback automatically.
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(events).toEqual([
+    "load:/clip-1.mp4:muted=true",
+    "play:/clip-1.mp4:muted=true",
+    "load:/clip-2.mp4:muted=true",
+    "play:/clip-2.mp4:muted=true",
+  ]);
+  state.paused = false;
+  pendingBySrc.get("/clip-2.mp4")!.resolve();
+  await settle();
+
+  // Switch to clip-3 where loadedmetadata fires synchronously inside load().
+  syncMetadata = true;
+  setUrl("/clip-3.mp4");
+  flush();
+  await settle();
+  expect(events).toContain("load:/clip-3.mp4:muted=true");
+  expect(events).toContain("play:/clip-3.mp4:muted=true");
+  state.paused = false;
+  pendingBySrc.get("/clip-3.mp4")!.resolve();
+  await settle();
+
+  // User pauses, then source changes to clip-4 -> must NOT auto-play.
+  setIsPlaying(false);
+  flush();
+  await settle();
+  setUrl("/clip-4.mp4");
+  flush();
+  await settle();
+
+  expect(events).toContain("load:/clip-4.mp4:muted=true");
+  expect(events).not.toContain("play:/clip-4.mp4:muted=true");
+  expect(state.paused).toBe(true);
+});
+
+test("unmounting during pending play or AbortError retry clears timers and suppresses late rejection", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  disposers.push(() => {
+    process.off("unhandledRejection", onUnhandled);
+  });
+
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  const pendingPlay = deferred<void>();
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(
+    () => pendingPlay.promise,
+  );
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const { host, dispose } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  dispose();
+  await settle();
+  expect(vi.getTimerCount()).toBe(0);
+
+  pendingPlay.reject(new DOMException("Late unmount abort", "AbortError"));
+  await settle();
+
+  expect(vi.getTimerCount()).toBe(0);
+  expect(unhandled).toHaveLength(0);
+});
+
+test("unmounting during an AbortError retry backoff cancels the pending retry timer", async () => {
+  const item = makeItem(1);
+  const state: MediaState = { paused: true };
+  let playCalls = 0;
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    playCalls += 1;
+    return Promise.reject(new DOMException("Interrupted", "AbortError"));
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const { host, dispose } = mountFeed({
+    feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }),
+  });
+  await settle();
+
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  const timersBefore = vi.getTimerCount();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  expect(playCalls).toBe(1);
+  expect(vi.getTimerCount()).toBe(timersBefore + 1);
+
+  dispose();
+  await settle();
+  expect(vi.getTimerCount()).toBe(0);
+
+  await vi.advanceTimersByTimeAsync(1_000);
+  await settle();
+  expect(playCalls).toBe(1);
+});
+
+test("swiping away cancels pending retry on the previous video and plays the next video muted", async () => {
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  const stateByEl = new WeakMap<HTMLMediaElement, MediaState>();
+  const stateOf = (el: HTMLMediaElement) => {
+    let state = stateByEl.get(el);
+    if (!state) {
+      state = { paused: true };
+      stateByEl.set(el, state);
+    }
+    return state;
+  };
+  const playUrls: string[] = [];
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    const src = this.getAttribute("src") ?? "";
+    expect(this.muted).toBe(true);
+    playUrls.push(src);
+    if (src === item1.playbackUrl && playUrls.filter((u) => u === src).length === 1) {
+      return Promise.reject(new DOMException("Interrupted", "AbortError"));
+    }
+    stateOf(this).paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async () => ({
+      version: MEDIA_VERSION,
+      items: [item1, item2],
+      cursor: null,
+    }),
+  });
+  await settle();
+
+  const video1 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item1.id}"] video`,
+  )!;
+  const video2 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item2.id}"] video`,
+  )!;
+  installPausedGetter(video1, stateOf(video1));
+  installPausedGetter(video2, stateOf(video2));
+
+  video1.dispatchEvent(new Event("loadedmetadata"));
+  video2.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(playUrls).toEqual([item1.playbackUrl]);
+
+  // Swipe to item 2 before item 1's AbortError retry fires.
+  const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
+  Object.defineProperty(region, "scrollTo", {
+    configurable: true,
+    value: () => {},
+  });
+  region.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  flush();
+  await settle();
+
+  expect(playUrls).toEqual([item1.playbackUrl, item2.playbackUrl]);
+  expect(stateOf(video1).paused).toBe(true);
+  expect(stateOf(video2).paused).toBe(false);
+
+  // Advancing past item 1's former retry window must not play inactive item 1.
+  await vi.advanceTimersByTimeAsync(1_000);
+  await settle();
+  expect(playUrls).toEqual([item1.playbackUrl, item2.playbackUrl]);
+  expect(stateOf(video1).paused).toBe(true);
+  expect(stateOf(video2).paused).toBe(false);
+
+  // Swiping back plays item 1 cleanly and pauses item 2.
+  region.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+  flush();
+  await settle();
+  expect(playUrls).toEqual([item1.playbackUrl, item2.playbackUrl, item1.playbackUrl]);
+  expect(stateOf(video1).paused).toBe(false);
+  expect(stateOf(video2).paused).toBe(true);
+});
+
+async function controlledPlayer(active: boolean) {
+  const [playing, setPlaying] = createSignal(active);
+  const [muted, setMuted] = createSignal(true);
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(render(() => (
+    <FeedVideoPlayer
+      videoUrl="/test.mp4" priorityLoad isPlaying={playing()} isMuted={muted()}
+      onTogglePlay={() => { if (active) setPlaying(value => !value); }}
+    />
+  ), host));
+  await settle();
+  const video = host.querySelector("video")!;
+  return { host, video, play, setMuted };
+}
+
+test("an inactive row stays silent when its play button is clicked", async () => {
+  const { host, video, play } = await controlledPlayer(false);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  surfaceButton(host).click();
+  await settle();
+  expect(play).not.toHaveBeenCalled();
+});
+
+test("pause and resume before metadata preserves play intent without spending retries", async () => {
+  const { host, video, play, setMuted } = await controlledPlayer(true);
+  surfaceButton(host).click();
+  await settle();
+  surfaceButton(host).click();
+  await settle();
+  expect(play).not.toHaveBeenCalled();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(play).toHaveBeenCalledTimes(1);
+  setMuted(false);
+  await settle();
+  expect(video.muted).toBe(false);
+  expect(play).toHaveBeenCalledTimes(1);
+});
+
+test("an error leaves no focusable playback toggle behind the notice", async () => {
+  const { host, video } = await controlledPlayer(true);
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  expect(host.querySelector('[role="alert"]')).toBeTruthy();
+  expect(host.querySelector('button:not(:disabled)')).toBeNull();
+});
