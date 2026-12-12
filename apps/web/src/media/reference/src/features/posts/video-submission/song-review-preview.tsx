@@ -51,12 +51,15 @@ export function SongReviewPreview(props: {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
   };
-  const stop = () => {
+  const releasePlayback = () => {
     playGeneration += 1;
     starting = false;
     stopWatching();
     video?.pause();
     audio?.pause();
+  };
+  const stop = () => {
+    releasePlayback();
     setPlaying(false);
   };
   const detachAudio = () => {
@@ -65,7 +68,7 @@ export function SongReviewPreview(props: {
   };
   onCleanup(() => {
     detachAudio();
-    stop();
+    releasePlayback();
   });
   createEffect(
     () => props.disabled,

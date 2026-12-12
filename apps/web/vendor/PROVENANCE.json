@@ -127,7 +127,7 @@
   "dependencyAlignment": {
     "reference": "Original pirate-web-solid bun.lock at c7cb87835a1858a1955c820b03d566365e6d42db; current consumer runtime and compiler pins belong to apps/web/package.json and its lockfile",
     "tool": "scripts/align-upstream-lock.ts remains an original-source comparison diagnostic; its write mode is not the runtime upgrade path",
-    "scope": "Solid 2.0.5, compiler 2.0.4, Vite plugin 3.0.1 and Kobalte 2.1.0. The derived archive preserves three browser behaviors.",
+    "scope": "Solid 2.0.5, compiler 2.0.4, Vite plugin 3.0.1 and Kobalte 2.1.0. The derived archive preserves dialog and menu inertness, restores focus after trigger removal and guards the slider position before thumb registration.",
     "reason": "Applications own the runtime pins. Storybook resolves vite-plugin-solid to the same plugin through an npm alias."
   },
   "catalogFixtures": {

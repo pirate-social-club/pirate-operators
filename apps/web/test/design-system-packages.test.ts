@@ -14,14 +14,14 @@ const apps = [web, wizard].map((dir) => ({
 test("web and wizard lock a single compatible Solid toolchain", () => {
   for (const name of [
     "solid-js", "@solidjs/web", "@solidjs/signals", "@solidjs/compiler",
-    "@solidjs/vite-plugin", "typescript",
+    "@solidjs/vite-plugin", "typescript", "@kobalte/core",
   ]) {
     const key = "node_modules/" + name;
     const version = apps[0].packages[key].version;
     for (const { dir, packages } of apps) {
       assert.equal(packages[key].version, version, dir.pathname + key);
       // Only runtime singletons must also be unique under transitive dependencies.
-      if (!["solid-js", "@solidjs/web", "@solidjs/signals"].includes(name)) continue;
+      if (!["solid-js", "@solidjs/web", "@solidjs/signals", "@kobalte/core"].includes(name)) continue;
       const copies = Object.keys(packages).filter((path) => path.endsWith("/" + key));
       assert.deepEqual(copies, [], "Nested " + name + " in " + dir.pathname);
     }

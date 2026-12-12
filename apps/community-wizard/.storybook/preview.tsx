@@ -40,7 +40,6 @@ const preview: Preview = {
   parameters: {
     options: { storySort: { order: ["Wizard", ["Screens", ["Community preview", ["Setup", "Options", "Recovery"]], "Flows", "Parts"]] } },
     layout: "fullscreen",
-    viewport: { defaultViewport: "desktop" },
     a11y: { test: "error" },
   },
 };

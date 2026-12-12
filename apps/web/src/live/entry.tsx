@@ -42,11 +42,11 @@ import {
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
-import { createLearningActionOwner } from "./learning-action-owner.ts";
+import { createLearningActionState } from "./learning-action-owner.ts";
 import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
-import type { KaraokeWallet, LearningActions } from "../karaoke/page.tsx";
+import type { KaraokeWallet } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
@@ -174,8 +174,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<RewardAvailableOffers | null>(null),
     [busy, setBusy] = createSignal(false),
     [publicRefreshing, setPublicRefreshing] = createSignal(false),
-    [learningActions, setLearningActions] =
-      createSignal<LearningActions | null>(null),
     [singing, setSinging] = createSignal<{
       postId: string;
       title: string;
@@ -216,7 +214,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       membership.sync();
     }
   }
-  const actionOwner = createLearningActionOwner(setLearningActions);
+  const { actions: learningActions, owner: actionOwner } = createLearningActionState();
   onCleanup(() => {
     clearPendingLearning();
     signInGuard.cancel();

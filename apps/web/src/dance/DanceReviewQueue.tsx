@@ -40,7 +40,7 @@ export function DanceReviewQueue(props: {
   );
   onCleanup(() => {
     active = false;
-    clear();
+    props.media.clearPrivate();
   });
   async function run(use: () => Promise<void>) {
     if (busy() || !current()) return;
