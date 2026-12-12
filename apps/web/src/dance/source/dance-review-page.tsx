@@ -1,11 +1,13 @@
 // Independently adapted c7 review controller/machine on Paper media-first layout:
 // explicit submission, retained preview, bounded GET observation and cancel
 // dialog. Public visibility/publication is held; canonical receipt truth differs.
+import { DancePublicationAvailable } from "../publication-context.ts";
 import { RecordingVideo } from "../recording-video.tsx";
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  useContext,
   For,
   onCleanup,
   onSettled,
@@ -92,6 +94,7 @@ export function DanceReviewPage(props: {
   readonly assertFreshPosting?: () => void;
 }) {
   const postingAllowed = createDancePostingViewport();
+  const publicationAvailable = useContext(DancePublicationAvailable);
   const [playing, setPlaying] = createSignal(false);
   const provided = untrack(() => ({ ...props }));
   const journey =
@@ -346,7 +349,7 @@ export function DanceReviewPage(props: {
           ? {
               operation: "submit",
               ...(privatePractice()
-                ? { showPubliclyIfPassed: showPubliclyIfPassed() }
+                ? { showPubliclyIfPassed: publicationAvailable() && showPubliclyIfPassed() }
                 : {}),
             }
           : operation === "visibility"
@@ -723,7 +726,7 @@ export function DanceReviewPage(props: {
         >
           <Show when={notice() && phase() !== "error"}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
           <Show when={ready()}>{(view) => <>
-            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
+            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
                 <span>Post if it passes
                     <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
@@ -778,7 +781,7 @@ export function DanceReviewPage(props: {
                       aria-checked={currentChoice() ? "true" : "false"}
                       aria-label="Post if it passes"
                       data-dance-pending-video-switch
-                      disabled={writeBlocked()}
+                      disabled={writeBlocked() || (!currentChoice() && !publicationAvailable())}
                       onClick={() => void act("visibility", !currentChoice())}
                       class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
                     >

@@ -69,7 +69,16 @@ export class CommunityMedia {
     );
     return song;
   }
+  publishingAvailable() {
+    return this.ports.video?.publishingAvailable?.() ?? true;
+  }
   async capability(actor: MediaActor, song: PublishedMediaSong) {
+    const permission = await this.visibility(actor, song);
+    return permission.allowed && !this.publishingAvailable()
+      ? { allowed: false, reason: "media_publishing_unavailable" }
+      : permission;
+  }
+  private async visibility(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
     if (this.ports.video && song.allowsDerivatives === false)
       return { allowed: false, reason: "derivative_video_blocked" };
@@ -469,7 +478,7 @@ export class CommunityMedia {
       );
     } else
       requireMedia(
-        (await this.capability({ accountId: record.accountId }, song)).allowed,
+        (await this.visibility({ accountId: record.accountId }, song)).allowed,
         "media_unavailable",
         410,
       );
@@ -508,7 +517,7 @@ export class CommunityMedia {
       try {
         const song = await this.usable(record);
         if (
-          !(await this.capability({ accountId: record.accountId }, song))
+          !(await this.visibility({ accountId: record.accountId }, song))
             .allowed
         )
           continue;

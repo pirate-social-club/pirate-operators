@@ -64,6 +64,8 @@ export interface CommunityCapabilities {
   membership?: boolean;
   /** True when the community runtime has an admitted public-video posting policy. */
   publicVideo?: boolean;
+  /** An installed feed may be readable while the publication service is detached. */
+  publicVideoPublishing?: boolean;
   /** Present only when an admitted Dance runtime and its host context verify. */
   dance?: CommunityDanceCapability;
   rewards?: boolean;

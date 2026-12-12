@@ -41,6 +41,7 @@ import {
 } from "./api.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
+import { DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
@@ -389,9 +390,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setView(appView(location.hash)); setFragment(location.hash);
     setDancing(danceRoute(next));
   }
+  const videoPublishing = () =>
+    capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
   function openNewDanceComposer(postId: string) {
     const config = boot();
-    if (!config || !session() || settling() || walletPage || !capabilities()?.publicVideo) return;
+    if (!config || !session() || settling() || walletPage || !videoPublishing()) return;
     clearPendingLearning();
     setComposerInitialVideo({
       song: { postId, communityId: config.communityId },
@@ -1260,7 +1263,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       boot() &&
         !settling() &&
         session() &&
-        capabilities()?.publicVideo === true,
+        videoPublishing(),
     );
   let composerScope = "",
     composerGeneration = "";
@@ -1274,7 +1277,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       (Boolean(current?.publisher) &&
         caps?.upload === true &&
         caps?.publication === true) ||
-      caps?.publicVideo === true;
+      videoPublishing();
     if (!config || !current || !accountId || !caps || !songs || !allowed) {
       composerScope = "";
       return null;
@@ -1476,7 +1479,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () =>
       view() === "publish" ||
       Boolean(session()?.publisher) ||
-      Boolean(capabilities()?.publicVideo),
+      videoPublishing(),
     (needed) => {
       if (needed) ensureComposerLoaded();
     },
@@ -1812,27 +1815,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           exitLabel="Back to community"
           onExit={closeDance}
         >
-          <LazyDancePageMount
-            communityId={boot()?.communityId ?? ""}
-            route={dancing()}
-            session={danceSession}
-            capability={selectedDanceCapability(
-              capabilities(),
-              boot()?.communityId ?? "",
-            )}
-            loading={!boot() || !capabilitiesReady()}
-            onCreateDance={
-              capabilities()?.publicVideo ? openNewDanceComposer : undefined
-            }
-            onOpenQueue={() => openDance({ kind: "queue" })}
-            onBack={closeDance}
-            onSignIn={() => void startFreshSignIn()}
-            onReview={(review) =>
-              openDance({ kind: "review", reviewId: review.reviewId })
-            }
-            onManage={(reviewId) => openDance({ kind: "review", reviewId })}
-            onAccessLost={danceAccessLost}
-          />
+          <DancePublicationAvailable value={videoPublishing}>
+            <LazyDancePageMount
+              communityId={boot()?.communityId ?? ""}
+              route={dancing()}
+              session={danceSession}
+              capability={selectedDanceCapability(
+                capabilities(),
+                boot()?.communityId ?? "",
+              )}
+              loading={!boot() || !capabilitiesReady()}
+              onCreateDance={
+                videoPublishing() ? openNewDanceComposer : undefined
+              }
+              onOpenQueue={() => openDance({ kind: "queue" })}
+              onBack={closeDance}
+              onSignIn={() => void startFreshSignIn()}
+              onReview={(review) =>
+                openDance({ kind: "review", reviewId: review.reviewId })
+              }
+              onManage={(reviewId) => openDance({ kind: "review", reviewId })}
+              onAccessLost={danceAccessLost}
+            />
+          </DancePublicationAvailable>
         </DeferredFeatureBoundary>
       </Show>
       <Show when={learningRoute()}>
@@ -2037,7 +2042,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 communityMembership: shellMembership(),
-                ...(capabilities()?.publicVideo &&
+                ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined
                   ? {
                       publicPosting: "allowed" as const,
@@ -2174,7 +2179,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             open={view() === "publish"}
                             scope={ready().scope}
                             unavailable={composerUnavailable}
-                            videoEnabled={capabilities()?.publicVideo === true}
+                            videoEnabled={videoPublishing()}
                             initialVideo={composerInitialVideo()}
                             onMediaPosted={() => {
                               setComposerInitialVideo(undefined);

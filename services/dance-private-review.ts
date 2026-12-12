@@ -453,6 +453,8 @@ export class DancePrivateReviewService {
       await this.observed(this.store.assert([...this.session.fences]));
       return prior;
     }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
 
     const stored = await this.observed(this.store.storedCapture(captureId));
     insist(
@@ -1128,6 +1130,8 @@ export class DancePrivateReviewService {
       await this.observed(this.store.assert([...this.session.fences]));
       return prior;
     }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
     insist(
       review.state === "awaiting_review" &&
         !review.localDenied &&

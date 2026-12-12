@@ -16,6 +16,8 @@ import type {
 
 export interface CommunityMediaPorts {
   video?: {
+    /** Local publishing inputs. Existing public reads need no signing authority. */
+    publishingAvailable?(): boolean;
     /** Verified Directory view. Reading never requires the signing key. */
     currentConfiguration(): Promise<
       import("../packages/community/config-manifest.ts").CommunityConfig

@@ -598,6 +598,18 @@ function web2PrivateDanceV2Factory(
         reads:publicReads,
         currentConfiguration:freshConfig,
         posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
+        publishingAvailable() {
+          if (!env.COMMUNITY_PIN_SERVICE || !env.OWNER_GRANT_JSON || !env.OWNER_AUTHORIZATION_JSON)
+            return false;
+          try {
+            const { ownerGrant } = firstSongRuntime(env, captured, freshConfig, deployment).posting;
+            const at = Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000);
+            return !!ownerGrant && ownerGrant.validFrom <= at && at < ownerGrant.expiresAt;
+          } catch {
+            // Malformed or mismatched attachments must not block private practice.
+            return false;
+          }
+        },
         pin:async request=>{
           insist(env.COMMUNITY_PIN_SERVICE,"community_pin_service_unavailable",503);
           return env.COMMUNITY_PIN_SERVICE.fetch(request);
@@ -891,10 +903,13 @@ export async function web2PublishingActivationEnvironment(
 }
 export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
   try {
-    const timing=new RequestTiming(), actual=provided??dependencies(env,timing), deployment=actual.deployment??deploymentProfile(env);
+    const timing = new RequestTiming();
+    const deployment = provided?.deployment ?? deploymentProfile(env);
     let businessEnv = env;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON)
       businessEnv = await web2PublishingActivationEnvironment(env, await web2ApplicationOriginal(env));
+    // Bind the verified activation before constructing the HTTP media factory.
+    const actual = provided ?? dependencies(businessEnv, timing);
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
       const path=new URL(request.url).pathname;
@@ -2011,7 +2026,7 @@ async function communityFetchBusiness(
           /* Fail closed while a required peer is unavailable. */
         }
       };
-      let publicVideo = false;
+      let publicVideo = false, publicVideoPublishing = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
       const checkDance = async () => {
         const runtime = await danceRuntime();
@@ -2019,6 +2034,7 @@ async function communityFetchBusiness(
         // The entry point is account-wide. The selected song and member
         // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
+        publicVideoPublishing = publicVideo && runtime.media.publishingAvailable();
         try {
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
@@ -2048,7 +2064,7 @@ async function communityFetchBusiness(
       }
       const capabilities: CommunityCapabilities = {
         ...(web2 ? {membership: false} : {}),
-        ...(publicVideo ? { publicVideo: true } : {}),
+        ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),

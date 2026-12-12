@@ -1211,12 +1211,15 @@ test(
       assert.equal(res.status, 200, await res.clone().text());
       return (await res.json()) as {
         publicVideo?: boolean;
+        publicVideoPublishing?: boolean;
         dance?: { captureProfile?: string };
       };
     };
 
     // The installed runtime advertises public video with no grant.
     const caps = await fetchCaps(undefined);
+    // The feed is readable before the operator attaches the publishing services.
+    assert.equal(caps.publicVideoPublishing, false);
     assert.equal(caps.publicVideo, true);
 
     // A leftover grant binding from an older release neither enables nor

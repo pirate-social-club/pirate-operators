@@ -193,6 +193,13 @@ test(
       /derivative_video_blocked/,
     );
     f.song.allowsDerivatives = true;
+    f.service.ports.video.publishingAvailable = () => false;
+    await assert.rejects(
+      f.reserve({ ...upload, publicationConsent: "pirate.public-video/1" }),
+      /media_public_posting_not_permitted/,
+    );
+    assert.equal(posts.broadcasts(), songSends);
+    f.service.ports.video.publishingAvailable = () => true;
     const processed = new TextEncoder().encode("simulated processed MP4");
     const processor = f.ports.processor!;
     f.ports.processor = {
@@ -302,7 +309,11 @@ test(
       f.http("/api/media/" + record.id + "/playback", null, {
         headers: { range: "bytes=1-4" },
       });
+    // Losing the ability to buy pins must not remove existing public reads.
+    f.service.ports.video.publishingAvailable = () => false;
+    assert.equal((await f.service.feed()).items[0]?.id, record.id);
     const response = await play();
+    f.service.ports.video.publishingAvailable = () => true;
     assert.equal(response?.status, 206);
     assert.equal(await response?.text(), "imul");
     corrupt = true;

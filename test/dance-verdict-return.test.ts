@@ -3072,6 +3072,7 @@ test("a pending default-on review cannot publish after upgrade, a new informed P
     });
     assert.equal(res.status,200,await res.clone().text());
   };
+  service.ports.video.publishingAvailable = () => false;
   const ordinary = await f.recordAndSubmit(f.dancerC,{showPubliclyIfPassed:false,informed:true});
   const review = await service.ports.repository.get(ordinary.mediaId);
   const clip = await service.ports.repository.reserve({...review,id:crypto.randomUUID(),requestId:"ordinary_clip",submissionId:undefined,purpose:"public-feed",publicConsent:true,renditionKey:undefined});
@@ -3080,6 +3081,7 @@ test("a pending default-on review cannot publish after upgrade, a new informed P
   assert.equal((await service.ports.repository.get(clip.id)).state,"revoked");
   await pass(legacy.capture.captureId,"old");
   assert.equal((await service.feed()).items.length,0);
+  service.ports.video.publishingAvailable = () => true;
   const opted = await f.recordAndSubmit(f.dancerB,{showPubliclyIfPassed:true,informed:true});
   await pass(opted.capture.captureId,"new");
   const released = (await service.ports.repository.records()).filter(r=>r.purpose==="public-feed" && r.accountId===f.dancerB.accountId);
