@@ -1,0 +1,372 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { keccak256, parseTransaction, type Hex } from "viem";
+import { actor, fixture, reviewer } from "./community-media-fixture.ts";
+import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
+import { CommunityMedia } from "../services/community-media.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { canonical, hashJson } from "../packages/community/common.ts";
+import {
+  executePosting,
+  preparePosting,
+  type PostingPorts,
+} from "../packages/community/publication-posting.ts";
+import type { ExternalOperation } from "../packages/community/publication-store.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+
+async function setup(t: TestContext) {
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const { configuration: config, posts } = owner;
+  const posting: PostingPorts = { ...owner.ports.posting };
+  const f = await fixture(t, {
+    communityId: config.communityId,
+    songKey: songKeyOf({
+      chainId: 6343,
+      communityId: config.communityId,
+      posts: config.postsContract,
+      postId: hashJson("source"),
+    }),
+    songRevision: 1,
+    publication: {
+      postId: hashJson("source"),
+      manifestSha256: hashJson("manifest"),
+    },
+  });
+  f.allowPublic();
+  await f.db
+    .prepare("INSERT INTO community_accounts VALUES(?,?,?)")
+    .bind(actor.accountId, owner.session.author_id, Date.now())
+    .run();
+
+  // Simulate the pin endpoint and gateway. The existing offline chain fixture
+  // verifies signed calls and exposes receipts only after explicit mining.
+  const pins = new Map<string, Uint8Array>();
+  f.service.ports.video = {
+    posting: () => posting,
+    currentConfiguration: posting.currentConfiguration,
+    reads: {
+      client: posts.client,
+      profile: posts.profile,
+      transport: async (req) => {
+        const bytes = pins.get("ipfs://" + new URL(req.url).pathname.slice(6));
+        return bytes
+          ? new Response(Uint8Array.from(bytes))
+          : new Response(null, { status: 404 });
+      },
+    },
+    async pin(req) {
+      const body = await req.arrayBuffer();
+      const offset = 4 + new DataView(body).getUint32(0);
+      const {
+        message: { action, intent },
+      } = JSON.parse(new TextDecoder().decode(body.slice(4, offset)));
+      if (action === "pin") {
+        pins.set(intent.uri, new Uint8Array(body, offset));
+        return Response.json({ retained: intent });
+      }
+      pins.delete(intent.uri);
+      return Response.json({ removed: true });
+    },
+  };
+  async function queue(requestId: string) {
+    const { id } = await f.reserve({
+      requestId,
+      purpose: "public-feed",
+      publicConsent: true,
+      publicationConsent: "pirate.public-video/1",
+    });
+    await f.service.upload(id, actor, f.source);
+    return id;
+  }
+  const sent: Hex[] = [];
+  const send = posts.client.sendRawTransaction.bind(posts.client);
+  const blockNext = () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const index = sent.length;
+    posts.client.sendRawTransaction = async (input) => {
+      sent.push(input.serializedTransaction);
+      if (sent.length === index + 1) {
+        entered.resolve();
+        await release.promise;
+        await send(input);
+        throw Error("offline lost send reply");
+      }
+      return send(input);
+    };
+    return {
+      async during(work: Promise<unknown>, inspect: () => Promise<void>) {
+        try {
+          await Promise.race([
+            entered.promise,
+            work.then(() => assert.fail("send never reached")),
+          ]);
+          await inspect();
+        } finally {
+          release.resolve();
+          await work;
+        }
+      },
+    };
+  };
+  const logs = () =>
+    posts.client.getLogs({
+      address: config.postsContract,
+      event: postsAbi[3],
+      fromBlock: 1n,
+      toBlock: 200n,
+      strict: true,
+    });
+  return { ...f, owner, posting, posts, queue, pins, sent, blockNext, logs };
+}
+
+for (const action of ["withdraw", "revoke"] as const) {
+  test(
+    action +
+      " keeps an invisible create pending until the exact post is hidden",
+    async (t) => {
+      const f = await setup(t);
+      const id = await f.queue("deferred_video");
+      const restarted = new CommunityMedia(f.service.ports);
+      await f.blockNext().during(f.service.process(id), async () => {
+        if (action === "withdraw") await restarted.withdraw(id, actor);
+        else await restarted.revoke(id, reviewer);
+        f.setNow(f.now() + 3_600_000);
+        await restarted.recover();
+        const row = await f.repository.get(id);
+        assert.equal(
+          row.state,
+          action === "withdraw" ? "withdrawn" : "revoked",
+        );
+        assert.equal(f.pins.size, 0);
+        assert.equal(row.erasePending, true);
+        f.ports.quota.perAccount = 1;
+        await assert.rejects(f.queue("quota_blocked"), /media_capacity_full/);
+        assert.ok(!row.videoPost?.removed && !row.videoPost?.hide);
+        assert.equal((await restarted.feed()).items.length, 0);
+        await restarted.process(id);
+        assert.equal(f.sent.length, 1);
+      });
+      await restarted.recover();
+      assert.equal((await f.repository.get(id)).erasePending, true);
+      f.posts.mine();
+      await f.blockNext().during(restarted.recover(), async () => {
+        await f.service.recover();
+        assert.equal(f.sent.length, 2);
+        assert.equal((await f.repository.get(id)).erasePending, true);
+      });
+      f.posts.mine();
+      await restarted.recover();
+      await restarted.recover();
+      const row = await f.repository.get(id);
+      assert.equal(row.erasePending, false);
+      assert.equal(row.videoPost?.removed, true);
+      const events = await f.logs();
+      assert.deepEqual(
+        events.map((e) => [e.args.postId, e.args.revision, e.transactionHash]),
+        [
+          [row.videoPost.postId, 1n, keccak256(f.sent[0]!)],
+          [row.videoPost.postId, 2n, keccak256(f.sent[1]!)],
+        ],
+      );
+      assert.equal(
+        JSON.parse(
+          new TextDecoder().decode(f.pins.get(events[1]!.args.manifestURI)),
+        ).visibility,
+        "hidden",
+      );
+      assert.equal(f.sent.length, 2);
+      await f.queue("quota_released");
+    },
+  );
+}
+
+test("withdraw before final authorization cancels a prepared create without sending it", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("cancel_video");
+  let checked = false;
+  f.posting.beforeBroadcast = async () => {
+    checked = true;
+    await f.service.withdraw(id, actor);
+  };
+  await f.service.process(id);
+  await f.service.recover();
+  const row = await f.repository.get(id);
+  assert.ok(checked && row.videoPost?.operation);
+  assert.equal(row.erasePending, false);
+  assert.equal(f.posts.broadcasts(), 0);
+});
+
+test("competing deliveries wait for the publisher and resume with distinct nonces", async (t) => {
+  const f = await setup(t);
+  const first = await f.queue("first_video");
+  const second = await f.queue("second_video");
+  const competitor = new CommunityMedia(f.service.ports);
+  await f.blockNext().during(f.service.process(first), async () => {
+    await competitor.process(first);
+    await competitor.process(second);
+    assert.equal(f.sent.length, 1);
+  });
+  f.posts.mine();
+  await competitor.process(first);
+  await competitor.process(second);
+  f.posts.mine();
+  await f.service.process(second);
+  assert.deepEqual(
+    f.sent.map((raw) => parseTransaction(raw).nonce),
+    [3, 4],
+  );
+  assert.equal((await f.repository.get(first)).state, "ready");
+  assert.equal((await f.repository.get(second)).state, "ready");
+});
+
+async function prepareSong(f: Awaited<ReturnType<typeof setup>>) {
+  const manifest = await preparePin(
+    new TextEncoder().encode("{}"),
+    "application/json",
+  );
+  const request = {
+    publication: {
+      communityId: f.owner.configuration.communityId,
+      postId: hashJson("song"),
+      authorId: f.owner.session.author_id,
+      configurationRevision: f.owner.configuration.configurationRevision,
+      manifestURI: manifest.uri,
+      manifestSha256: manifest.sha256,
+    },
+  };
+  const song: ExternalOperation = {
+    operation_id: hashJson("song publication"),
+    job_id: "offline-song",
+    step: "publication",
+    request_json: canonical(request),
+    request_hash: hashJson(request),
+    prepared_json: null,
+    status: "running",
+    provider_id: null,
+    result_json: null,
+  };
+  song.prepared_json = canonical(await preparePosting(song, f.posting));
+  return song;
+}
+
+test("a Song already signed at the same nonce cannot replace an invisible video", async (t) => {
+  const f = await setup(t);
+  const song = await prepareSong(f);
+  const id = await f.queue("competing_video");
+  await f.blockNext().during(f.service.process(id), async () => {
+    await assert.rejects(
+      executePosting(song, f.posting),
+      /publication_nonce_conflict/,
+    );
+    assert.equal(f.sent.length, 1);
+  });
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.equal((await f.logs()).length, 1);
+});
+
+test("a competing Song that passed nonce preflight cannot replace an in-flight hide", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("competing_hide");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  const song = await prepareSong(f);
+  // Pause the Song after both nonce reads. Deliver the withdrawal while
+  // the Song still holds a signed transaction for that very same nonce.
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const pending = executePosting(song, {
+    ...f.posting,
+    async beforeBroadcast() {
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => assert.fail("Song did not reach authorization")),
+    ]);
+    await f.blockNext().during(f.service.withdraw(id, actor), async () => {
+      release.resolve();
+      await assert.rejects(
+        pending,
+        /reservation_conflict|publication_nonce_conflict/,
+      );
+      assert.equal(f.sent.length, 1);
+    });
+  } finally {
+    release.resolve();
+    await pending.catch(() => {});
+  }
+  f.posts.mine();
+  await f.service.recover();
+  assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
+    [
+      [1, 1n],
+      [1, 2n],
+    ],
+  );
+});
+
+test("an absent active create retries only its original bytes after the send lease", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("retry_video");
+  const send = f.posts.client.sendRawTransaction;
+  f.posts.client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    if (f.sent.length === 1) throw Error("offline transport unavailable");
+    return send(input);
+  };
+  await f.service.process(id);
+  await f.service.process(id);
+  assert.equal(f.sent.length, 1);
+  f.setNow(f.now() + 3_600_000);
+  await f.service.process(id);
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[0], f.sent[1]);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+});
+
+test("recovery revisits a legacy removal that missed the accepted create", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("legacy_video");
+  await f.service.process(id);
+  const row = await f.repository.get(id);
+  const op = row.videoPost!.operation!;
+  // Reconstruct the pre-fence tombstone shape using the original signed bytes.
+  await f.repository.save(row, {
+    state: "withdrawn",
+    erasePending: false,
+    videoPost: {
+      ...row.videoPost!,
+      removed: true,
+      operation: {
+        operation_id: op.operation_id,
+        job_id: op.job_id,
+        request_hash: op.request_hash,
+        request_json: op.request_json,
+        prepared_json: op.prepared_json,
+      },
+    },
+  });
+  f.posts.mine();
+  await f.service.recover();
+  assert.equal(f.posts.broadcasts(), 2);
+  f.posts.mine();
+  await f.service.recover();
+  assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.deepEqual(
+    (await f.logs()).map((e) => e.args.revision),
+    [1n, 2n],
+  );
+});
