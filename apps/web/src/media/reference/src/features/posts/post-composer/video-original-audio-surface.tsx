@@ -327,7 +327,7 @@ function CaptureMessage(props: {
   readonly onSecondaryAction?: () => void;
 }) {
   return (
-    <div class="flex h-full flex-col items-center justify-center gap-4 bg-black px-8 text-center">
+    <div class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-black px-8 text-center">
       <span class="grid size-16 place-items-center rounded-full bg-white/10">
         {props.icon}
       </span>
