@@ -399,6 +399,44 @@ test("retiring a hide resumes after losing the archive write reply", async (t) =
   assert.equal(f.posts.broadcasts(), 3);
 });
 
+async function assertSingleReplacement(
+  f: Awaited<ReturnType<typeof setup>>,
+  id: string,
+  prior: VideoOperation,
+  staleNonce: number,
+) {
+  const final = await f.repository.get(id);
+  assert.equal(final.erasePending, false);
+  assert.equal(final.videoPost?.removed, true);
+  const nextHide = final.videoPost?.hide;
+  assert.ok(nextHide);
+  assert.notEqual(nextHide.operation_id, prior.operation_id);
+  assert.equal(
+    parseTransaction(
+      JSON.parse(nextHide.prepared_json).replay.signedTransaction as Hex,
+    ).nonce,
+    staleNonce + 1,
+  );
+  const history = final.videoPost?.hideHistory;
+  assert.equal(history?.length, 1);
+  assert.equal(history![0]!.reason, "unsent");
+  assert.equal(history![0]!.operation.operation_id, prior.operation_id);
+  assert.equal(
+    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
+    "0",
+  );
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(f.posts.broadcasts(), 3);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
+    [
+      [1, 1n],
+      [0, 1n],
+      [1, 2n],
+    ],
+  );
+}
+
 test("pre-claim crash after retryAt save leaves nonce unclaimed before retryAt and recovers hide once", async (t) => {
   const f = await setup(t);
   const id = await f.queue("pre_claim_crash_hide");
@@ -470,36 +508,7 @@ test("pre-claim crash after retryAt save leaves nonce unclaimed before retryAt a
   await restarted.recover();
   await restarted.recover();
 
-  const final = await f.repository.get(id);
-  assert.equal(final.erasePending, false);
-  assert.equal(final.videoPost?.removed, true);
-  const nextHide = final.videoPost?.hide;
-  assert.ok(nextHide);
-  assert.notEqual(nextHide.operation_id, prior.operation_id);
-  assert.equal(
-    parseTransaction(
-      JSON.parse(nextHide.prepared_json).replay.signedTransaction as Hex,
-    ).nonce,
-    staleNonce + 1,
-  );
-  const history = final.videoPost?.hideHistory;
-  assert.equal(history?.length, 1);
-  assert.equal(history![0]!.reason, "unsent");
-  assert.equal(history![0]!.operation.operation_id, prior.operation_id);
-  assert.equal(
-    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
-    "0",
-  );
-  assert.deepEqual(await heldFees(f.posting), []);
-  assert.equal(f.posts.broadcasts(), 3);
-  assert.deepEqual(
-    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
-    [
-      [1, 1n],
-      [0, 1n],
-      [1, 2n],
-    ],
-  );
+  await assertSingleReplacement(f, id, prior, staleNonce);
 });
 
 test("post-dispatch conflict on fee-refused hide retry avoids wasted signing in same sweep and recovers next tick", async (t) => {
@@ -607,37 +616,8 @@ test("post-dispatch conflict on fee-refused hide retry avoids wasted signing in 
   await restarted.recover();
   await restarted.recover();
 
-  const final = await f.repository.get(id);
-  assert.equal(final.erasePending, false);
-  assert.equal(final.videoPost?.removed, true);
-  const nextHide = final.videoPost?.hide;
-  assert.ok(nextHide);
-  assert.notEqual(nextHide.operation_id, prior.operation_id);
-  assert.equal(
-    parseTransaction(
-      JSON.parse(nextHide.prepared_json).replay.signedTransaction as Hex,
-    ).nonce,
-    staleNonce + 1,
-  );
-  const history = final.videoPost?.hideHistory;
-  assert.equal(history?.length, 1);
-  assert.equal(history![0]!.reason, "unsent");
-  assert.equal(history![0]!.operation.operation_id, prior.operation_id);
-  assert.equal(
-    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
-    "0",
-  );
-  assert.deepEqual(await heldFees(f.posting), []);
+  await assertSingleReplacement(f, id, prior, staleNonce);
   assert.equal(signCalls, 1);
-  assert.equal(f.posts.broadcasts(), 3);
-  assert.deepEqual(
-    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
-    [
-      [1, 1n],
-      [0, 1n],
-      [1, 2n],
-    ],
-  );
 });
 
 test("a claimed hide stays held when its hash disappears and counts advance", async (t) => {
