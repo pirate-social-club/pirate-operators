@@ -24,7 +24,7 @@ export async function reconcileWithdrawnVideoCreate(
   operation: ExternalOperation,
   ports: PostingPorts,
 ) {
-  const { client, config, profile, ownerGrant } = ports;
+  const { config, ownerGrant } = ports;
   try {
     const prior = await reconcilePosting(operation, ports);
     insist(prior.kind === "confirmed", "video_transaction_pending", 503);
@@ -49,7 +49,8 @@ export async function reconcileWithdrawnVideoCreate(
     },
   };
   insist(
-    !journal.hide &&
+    ports.videoRevision === 1 &&
+      !journal.hide &&
       operation.job_id === record.id &&
       operation.operation_id ===
         hashJson({ postId: journal.postId, revision: 1 }) &&
@@ -65,6 +66,32 @@ export async function reconcileWithdrawnVideoCreate(
     "video_create_authority_mismatch",
     503,
   );
+  return { revertedHash: await settleRevertedPosting(operation, ports) };
+}
+
+/** The caller verifies the hide attempt and authority before settlement.
+ * A reverted hide consumes its nonce and fee but does not remove the post. */
+export async function settleRevertedVideoHide(
+  record: MediaRecord,
+  operation: ExternalOperation,
+  ports: PostingPorts,
+): Promise<void> {
+  insist(
+    ports.videoRevision === 2 &&
+      record.videoPost?.transactionHash &&
+      record.communityId === ports.config.communityId &&
+      operation.job_id === record.id,
+    "video_hide_authority_mismatch",
+    503,
+  );
+  await settleRevertedPosting(operation, ports);
+}
+
+async function settleRevertedPosting(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  const { client, config, profile } = ports;
   const signed = await signedVideoPosting(operation, ports);
   const original = parseTransaction(signed.raw);
   const hash = bytes32(signed.hash);
@@ -131,5 +158,5 @@ export async function reconcileWithdrawnVideoCreate(
     ports,
     (gasUsed * effectiveGasPrice).toString(),
   );
-  return { revertedHash: hash };
+  return hash;
 }
