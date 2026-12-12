@@ -23,11 +23,12 @@ The community service retains its local account mapping in D1. Do not derive
 the public ID from an unsalted wallet hash or reuse the ID across communities.
 Neither the directory nor the post calldata contains that mapping.
 
-The community publication account is the transaction sender and pays MegaETH
-gas from its bounded operational balance. It submits for authenticated users
-after authorization and admission. The contract verifies the current publisher
-and current directory config revision on every call. It does not independently
-prove that the account behind authorId requested publication. A compromised
+For direct service submissions the community publication account sends the
+transaction and pays MegaETH gas from its bounded operational balance. It
+submits for authenticated users after authorization and admission. The
+contract verifies the current publisher and directory config revision on
+every call. It cannot independently prove that the account behind authorId
+requested publication. A compromised
 publisher can forge new publications and append a new revision to every existing
 post in its community, replacing any manifest while keeping the fixed author
 and kind. The controller can rotate it, which stops further writes by that
@@ -132,6 +133,31 @@ or reward enrollment method. Comments' chain representation is still open.
 Later hide/restore actions should be explicit revisioned community decisions
 that indexers can replay; they cannot erase public chain history or IPFS copies.
 Those actions and their UI are not prerequisites for the first admitted song.
+
+## Video revisions and recovery
+
+For Video, authenticate the receipt log at the supplied index and compare its
+author, kind, revision, configuration revision, digest and URI to the current
+post at one confirmed block. The contract checks its immediate caller.
+A publisher contract can call Posts several times in one transaction.
+Only local reconciliation of a retained signed operation needs to validate
+the outer transaction. See [incremental replay](feed-indexing.md#public-video-replay).
+
+A hide requires a trusted revision 2 and the exact canonical manifest with
+schema `pirate.community-video/1`, chainId, postsContract, communityId, postId,
+authorId, configurationRevision, kind 1, revision 2 and visibility `hidden`.
+It contains no song, media or reference fields. A missing body leaves the
+post unavailable pending verification. An invalid body cannot authenticate a
+hide. Neither case authorizes showing an older public copy.
+
+The inclusive publisher cutoff below applies before fetching either video
+manifest. Preserve quarantined evidence and never project a quarantined hide
+as an authorized withdrawal. The incremental reader verifies only the current
+on-chain revision. When that revision is quarantined, it withholds the video.
+Selecting an earlier trusted revision with a recovery marker requires canonical
+history replay and remains unresolved for video. The current video schema also
+has no restoration flow for revisions above 2. Retain those events without
+inferring visibility or rolling back the on-chain counter.
 
 ## Publisher compromise and recovery
 

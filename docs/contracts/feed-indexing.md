@@ -23,37 +23,66 @@ manifests; it is not another ownership or eligibility authority.
 
 ## Public video replay
 
-The offline example in `test/community-video-publication.test.ts` rebuilds
-the public relationship from confirmed Posts events, public IPFS content and
-trusted configuration. No community database is needed for this read.
+`readVideoRevisions` in [video-post.ts](../../packages/community-media/video-post.ts)
+accepts a batch of normalized event locations, the current eligible Directory
+configuration, public read ports and a verified song resolver. It returns a
+head and one result per input in delivery order. A location identifies the
+Posts address, block number and hash, transaction hash and log index. Use
+the raw log key below for deduplication and rollback. Treat event arguments
+from the stream as hints only.
 
-1. Reconstruct the current eligible song. Validate its manifest against its
-   event, verify the referenced audio and measure its sample count at 48 kHz.
-   Retain its chain, Posts address, community, post ID, revision, manifest
-   SHA-256, audio SHA-256 and derivative permission.
-2. Pass each canonical Video event location to `goldskyVideo` with the current
-   eligible Directory configuration, history, public read ports and verified
-   song resolver. The reader checks the receipt, canonical block, publisher,
-   revocations, current post and manifest. Index only verified public rows.
-   Ordinary clips allow 3–15 seconds, routines 6–15 and performances 6–30.
-   Verify the MP4 digest and byte length before playback.
-3. Within the same verified song identity and revision, join a `routine` to
-   a `performance` on equal non-null `referenceId`, start and duration in
-   samples. A performance without a reference stands alone. This is a
-   publisher-declared association. Public data cannot prove a particular
-   Dance verdict. No private review, submission ID or wallet mapping is needed.
-4. A hidden revision suppresses the prior row even if the old IPFS content
-   remains available. Drop its links. Hiding a routine leaves an independently
-   eligible performance visible without a routine match. Recompute from
-   canonical history on removal or reorg. Invalidate affected rows when
-   Directory eligibility, publisher revocations or the song change. Withhold
-   unverifiable results and retry transient read errors.
+The reader samples the chain tip once and pins the preceding block and its
+hash. It checks chain 6343, the Posts deployment, runtime and Directory,
+then checks each confirmed location against its canonical block and successful
+receipt. Exactly one receipt log must have that index and agree on provenance.
+The decoded Video event must agree with `getPost` at the pinned height. This
+works for batched calls through a publisher contract. The outer transaction
+sender and calldata play no role. Rechecking the head hash after hydration
+guards the whole batch against a branch change.
 
-The reader consumes normalized event locations. A hosted Goldsky stream and
-Neon sink still need ingestion, canonical checkpoints, replay, eligibility
-refresh and link invalidation. The offline example uses a simulated chain and
-gateways and starts the performance at the released-copy queue boundary.
-It exercises public reconstruction separately from private Pass admission.
+Supply authenticated configuration history and current eligibility for the
+same snapshot. Reconstruct each eligible source song from its verified post
+and audio bytes, measuring sample count at 48 kHz. The resolver receives
+the song key, revision and pinned head. It must reject stale or ineligible
+songs. The reader checks the returned identity, manifest and audio digests,
+derivative permission and sample bounds. Ordinary clips allow 3–15 seconds,
+routines 6–15 and performances 6–30. Verify the MP4 digest and byte length
+separately before playback. Manifest cache hits still require CID, size and
+digest verification. If no gateway or cache yields verified bytes, the IPFS
+reader reports unavailability even for mismatched bytes. Retry retrieval.
+A verified body that violates the schema is invalid.
+
+| Result | Projection action |
+| --- | --- |
+| `upsert` | Store the verified public video by post identity and retain its event location. |
+| `hidden` | Remove the public row and its links. Retain the authenticated revision even if older content still resolves. |
+| `ignore` | Leave the projection alone. The input is unrelated or a removal hint still points at a canonical block. |
+| `retry` | Keep the location pending. A recently mined log needs another block. Missing receipts, policy or content need a fresh read. |
+| `removed` | The canonical block hash differs. Invalidate evidence for that orphaned location and replay affected history. A removal hint alone cannot delete a post. |
+| `reorg` | Discard the batch and restart from a verified canonical checkpoint. |
+| `invalid` | Isolate the bad input or manifest. Never turn it into a hide or a public row. |
+| `suppressed` | Withhold a quarantined, superseded, unsupported or song-ineligible revision. Retain its reason and re-evaluate when authority changes. |
+
+A missing head cannot advance a checkpoint. Persist or retry pending work
+before advancing past it. Withhold stale content while a current revision
+is unresolved. Never delete a newer trusted row just because an older
+revision was redelivered. Re-evaluate eligibility, revocations and song
+changes even without new Video logs. See the [video recovery limits](community-posts.md#video-revisions-and-recovery).
+
+Pass a performance and the current deduplicated public rows to
+`matchVideoRoutine`. A unique routine must share its non-null reference,
+chain, Posts address, community, song post, revision, manifest and audio
+digests, sample rate, start and duration. Ambiguous matches produce no
+link. Hiding a routine leaves an independently eligible performance visible.
+The association is publisher-declared. It proves no private Dance verdict.
+
+`goldskyVideo` remains the single-location public-row interface. Use the typed
+results for incremental replay. The offline scenarios in
+`test/video-replay.test.ts` use simulated chain reads and local content.
+The publication example in `test/community-video-publication.test.ts` starts
+the performance at the released-copy queue boundary. Hosted ingestion,
+durable checkpoints, rollback, eligibility refresh and link invalidation
+remain integration work.
 
 ## Current service choices
 

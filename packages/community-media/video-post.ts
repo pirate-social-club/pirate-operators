@@ -1,7 +1,8 @@
-import { decodeEventLog, type Hex } from "viem";
+import { decodeEventLog, keccak256, type Hex } from "viem";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   insist,
   integer,
@@ -10,13 +11,11 @@ import {
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs } from "../community/ipfs.ts";
 import { ipfsUri } from "../community/manifest-core.ts";
+import { postsAbi, publicationEvent } from "../community/post-chain.ts";
 import {
-  observePublication,
-  postsAbi,
-  publicationEvent,
-  verifiedPostsHead,
-} from "../community/post-chain.ts";
-import { quarantined } from "../community/post-manifest.ts";
+  quarantined,
+  type PublicationEvent,
+} from "../community/post-manifest.ts";
 
 import type { PublicReadPorts } from "../../services/community-public.ts";
 import type { MediaRecord, VideoJournal } from "./contracts.ts";
@@ -84,7 +83,7 @@ export function videoManifest(
   };
 }
 
-interface IndexedLog {
+export interface IndexedLog {
   address: string;
   transactionHash: Hex;
   blockHash: Hex;
@@ -93,90 +92,36 @@ interface IndexedLog {
   removed?: boolean;
 }
 
-/** Consume a PostRevisionPublished log from Goldsky or the local confirmed
- * receipt. A removed, superseded or quarantined row cannot restore visibility.
- * Read directory history through the same eligible view as public songs. */
-export async function goldskyVideo(
-  log: IndexedLog,
-  config: CommunityConfig,
-  reads: PublicReadPorts,
-  resolveSong: CommunityMediaPorts["song"],
-) {
-  if (log.removed || log.address.toLowerCase() !== reads.profile.address)
-    return null;
-  const { client, profile } = reads;
-  const head = await verifiedPostsHead(client, profile, config);
-  if (log.blockNumber > head || log.blockNumber < profile.deploymentBlock)
-    return null;
-  const receipt = await client.getTransactionReceipt({
-    hash: log.transactionHash,
-  });
-  const source = receipt.logs.find(
-    (x) =>
-      x.logIndex === log.logIndex &&
-      x.address.toLowerCase() === profile.address,
-  );
-  if (
-    !source ||
-    receipt.blockHash !== log.blockHash ||
-    receipt.blockNumber !== log.blockNumber
-  )
-    return null;
-  const args = decodeEventLog({
-    abi: postsAbi,
-    eventName: "PostRevisionPublished",
-    topics: source.topics,
-    data: source.data,
-    strict: true,
-  }).args;
-  if (
-    args.kind !== 1 ||
-    args.communityId !== config.communityId ||
-    args.revision !== 1n
-  )
-    return null;
-  const event = publicationEvent(args, profile, 1);
-  const history = reads.configurationHistory
-    ? [...(await reads.configurationHistory())]
-    : [config];
-  if (quarantined(event, log.blockNumber, history, config)) return null;
-  const issued = history.find(
-    (c) =>
-      c.configurationRevision === event.configurationRevision &&
-      c.communityId === event.communityId,
-  )!;
-  const observed = await observePublication(
-    client,
-    profile,
-    issued,
-    log.transactionHash,
-    issued.publisher,
-    { ...event, videoRevision: 1 },
-  );
-  if (!observed || observed.blockHash !== log.blockHash) return null;
-  const current = await client.readContract({
-    address: profile.address,
-    abi: postsAbi,
-    functionName: "getPost",
-    args: [event.communityId, event.postId],
-    blockNumber: head,
-  });
-  if (
-    current.kind !== 1 ||
-    current.authorId !== event.authorId ||
-    current.revision !== 1n ||
-    current.configurationRevision !== args.configurationRevision ||
-    current.manifestURI !== event.manifestURI ||
-    current.manifestSha256 !== event.manifestSha256
-  )
-    return null;
-  const { bytes } = await fetchPublicIpfs(
-    event.manifestURI,
-    event.manifestSha256,
-    16384,
-    reads.transport,
-  );
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+export interface VideoHead {
+  readonly blockNumber: bigint;
+  readonly blockHash: Hex;
+}
+
+type ResolveSong = (
+  key: string,
+  revision: number,
+  head: VideoHead,
+) => ReturnType<CommunityMediaPorts["song"]>;
+
+export type PublicVideo = ReturnType<typeof parsePublicVideo>;
+export type VideoReplayResult =
+  | { kind: "upsert"; event: PublicationEvent; video: PublicVideo }
+  | { kind: "hidden"; event: PublicationEvent }
+  | { kind: "ignore" }
+  | { kind: "removed"; canonicalHash: Hex }
+  | { kind: "reorg" }
+  | { kind: "retry" | "invalid"; reason: string; event?: PublicationEvent }
+  | {
+      kind: "suppressed";
+      reason:
+        | "quarantined"
+        | "superseded"
+        | "unsupported_revision"
+        | "video_song_changed";
+      event: PublicationEvent;
+    };
+
+function parsePublicVideo(text: string, event: PublicationEvent) {
   const body = object(JSON.parse(text));
   const { manifestURI, manifestSha256, ...identity } = event;
   const video = object(body.video),
@@ -191,79 +136,375 @@ export async function goldskyVideo(
     "durationSamples",
     "sampleRate",
   ]);
-  ipfsUri(video.uri);
-  bytes32(video.sha256);
-  integer(video.byteLength, 1, MAX_MEDIA_BYTES);
-  bytes32(song.postId);
-  bytes32(song.manifestSha256);
-  bytes32(song.audioSha256);
-  integer(song.revision, 1, Number.MAX_SAFE_INTEGER);
-  integer(song.startSample, 0, Number.MAX_SAFE_INTEGER);
+  const clip = body.clip;
   insist(
-    body.clip === "song" ||
-      body.clip === "routine" ||
-      body.clip === "performance",
+    (clip === "song" || clip === "routine" || clip === "performance") &&
+      video.mediaType === "video/mp4" &&
+      song.sampleRate === 48000,
     "video_manifest_invalid",
     503,
   );
   const policy =
-    body.clip === "song"
+    clip === "song"
       ? SONG_CLIP_POLICY
-      : body.clip === "routine"
+      : clip === "routine"
         ? NEW_CHOREOGRAPHY_CLIP_POLICY
         : DANCE_PRIVATE_MEDIA_POLICY;
-  const duration = integer(
+  const durationSamples = integer(
     song.durationSamples,
     policy.minSamples,
     policy.maxSamples,
   );
-  if (body.clip === "routine")
-    insist(
-      duration % 48 === 0 && bytes32(body.referenceId),
-      "video_manifest_invalid",
-      503,
-    );
-  if (body.clip === "song")
-    insist(body.referenceId === null, "video_manifest_invalid", 503);
-  if (body.referenceId !== null) bytes32(body.referenceId);
-  const key = songKeyOf({
-    chainId: 6343,
-    communityId: config.communityId,
-    posts: config.postsContract,
-    postId: bytes32(song.postId),
-  });
-  const revision = integer(song.revision, 1, Number.MAX_SAFE_INTEGER);
-  const verified = await resolveSong(key, revision);
+  const referenceId =
+    body.referenceId === null ? null : bytes32(body.referenceId);
   insist(
-    verified.communityId === config.communityId &&
-      verified.songKey === key &&
-      verified.songRevision === revision &&
-      verified.publication?.postId === song.postId &&
-      verified.publication?.manifestSha256 === song.manifestSha256 &&
-      "0x" + verified.audioSha256 === song.audioSha256 &&
-      verified.allowsDerivatives !== false &&
-      integer(song.startSample, 0, Number.MAX_SAFE_INTEGER) + duration <=
-        verified.durationSamples,
-    "video_song_changed",
+    (clip !== "routine" ||
+      (durationSamples % 48 === 0 && referenceId !== null)) &&
+      (clip !== "song" || referenceId === null),
+    "video_manifest_invalid",
     503,
   );
   const normalized = {
     ...identity,
     schema: "pirate.community-video/1",
     visibility: "public",
-    video,
-    song,
-    clip: body.clip,
-    referenceId: body.referenceId,
-  };
+    video: {
+      uri: ipfsUri(video.uri),
+      byteLength: integer(video.byteLength, 1, MAX_MEDIA_BYTES),
+      sha256: bytes32(video.sha256),
+      mediaType: video.mediaType,
+    },
+    song: {
+      postId: bytes32(song.postId),
+      manifestSha256: bytes32(song.manifestSha256),
+      revision: integer(song.revision, 1, Number.MAX_SAFE_INTEGER),
+      audioSha256: bytes32(song.audioSha256),
+      startSample: integer(song.startSample, 0, Number.MAX_SAFE_INTEGER),
+      durationSamples,
+      sampleRate: song.sampleRate,
+    },
+    clip,
+    referenceId,
+  } as const;
+  insist(canonical(normalized) === text, "video_manifest_invalid", 503);
+  return normalized;
+}
+
+/** Match only within the current, deduplicated set of verified public rows. */
+export function matchVideoRoutine(
+  performance: PublicVideo,
+  rows: readonly PublicVideo[],
+) {
+  if (performance.clip !== "performance" || performance.referenceId === null)
+    return null;
+  const matches = rows.filter(
+    (row) =>
+      row.clip === "routine" &&
+      row.referenceId === performance.referenceId &&
+      row.chainId === performance.chainId &&
+      row.postsContract === performance.postsContract &&
+      row.communityId === performance.communityId &&
+      row.song.postId === performance.song.postId &&
+      row.song.revision === performance.song.revision &&
+      row.song.manifestSha256 === performance.song.manifestSha256 &&
+      row.song.audioSha256 === performance.song.audioSha256 &&
+      row.song.sampleRate === performance.song.sampleRate &&
+      row.song.startSample === performance.song.startSample &&
+      row.song.durationSamples === performance.song.durationSamples,
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+async function hydrateVideo(
+  event: PublicationEvent,
+  reads: PublicReadPorts,
+  head: VideoHead,
+  resolveSong: ResolveSong,
+): Promise<VideoReplayResult> {
+  const { manifestURI, manifestSha256, ...identity } = event;
+  const { bytes } = await fetchPublicIpfs(
+    manifestURI,
+    manifestSha256,
+    16384,
+    reads.transport,
+    reads.contentCache,
+  );
+  let video: PublicVideo;
+  try {
+    const text = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(bytes);
+    if (event.revision === 2) {
+      const hidden = {
+        ...identity,
+        schema: "pirate.community-video/1",
+        visibility: "hidden",
+      };
+      insist(canonical(hidden) === text, "video_manifest_invalid", 503);
+      return { kind: "hidden", event };
+    }
+    video = parsePublicVideo(text, event);
+  } catch {
+    return { kind: "invalid", reason: "video_manifest_invalid", event };
+  }
+  const { song } = video;
+  const key = songKeyOf({
+    chainId: event.chainId,
+    communityId: event.communityId,
+    posts: event.postsContract,
+    postId: song.postId,
+  });
+  const verified = await resolveSong(key, song.revision, head).catch(
+    (error) => {
+      if (
+        error instanceof CommunityError &&
+        (error.code === "dance_song_revision_changed" ||
+          error.code === "dance_song_not_found")
+      )
+        return null;
+      throw error;
+    },
+  );
+  if (
+    !verified ||
+    verified.communityId !== event.communityId ||
+    verified.songKey !== key ||
+    verified.songRevision !== song.revision ||
+    verified.publication?.postId !== song.postId ||
+    verified.publication.manifestSha256 !== song.manifestSha256 ||
+    "0x" + verified.audioSha256 !== song.audioSha256 ||
+    verified.allowsDerivatives === false ||
+    !Number.isSafeInteger(verified.durationSamples) ||
+    song.startSample > verified.durationSamples - song.durationSamples
+  )
+    return { kind: "suppressed", reason: "video_song_changed", event };
+  return { kind: "upsert", video, event };
+}
+
+async function blockHash({ client }: PublicReadPorts, blockNumber: bigint) {
+  const block = await client.getBlock({ blockNumber });
   insist(
-    video.mediaType === "video/mp4" &&
-      song.sampleRate === 48000 &&
-      canonical(normalized) === text,
-    "video_manifest_invalid",
+    block.number === undefined || block.number === blockNumber,
+    "video_block_unavailable",
     503,
   );
-  return normalized;
+  return bytes32(block.hash);
+}
+
+// Pin the hash before reading deployment state so the final check also
+// covers runtime and Directory verification at this height.
+async function pinHead(
+  reads: PublicReadPorts,
+  config: CommunityConfig,
+): Promise<VideoHead> {
+  const { client, profile } = reads;
+  insist(
+    (await client.getChainId()) === 6343 &&
+      config.chainId === 6343 &&
+      profile.address === config.postsContract,
+    "wrong_posts_profile",
+    503,
+  );
+  const blockNumber = (await client.getBlockNumber({ cacheTime: 0 })) - 1n;
+  insist(blockNumber >= profile.deploymentBlock, "posts_not_confirmed", 503);
+  const head = Object.freeze({
+    blockNumber,
+    blockHash: await blockHash(reads, blockNumber),
+  });
+  const [code, directory] = await Promise.all([
+    client.getCode({ address: profile.address, blockNumber }),
+    client.readContract({
+      address: profile.address,
+      abi: postsAbi,
+      functionName: "directory",
+      blockNumber,
+    }),
+  ]);
+  insist(
+    code && keccak256(code) === profile.runtimeCodeHash,
+    "posts_code_changed",
+    503,
+  );
+  insist(
+    directory.toLowerCase() === config.directory,
+    "posts_directory_changed",
+    503,
+  );
+  return head;
+}
+
+function retry(error: unknown, event?: PublicationEvent): VideoReplayResult {
+  return {
+    kind: "retry",
+    reason:
+      error instanceof CommunityError ? error.code : "video_read_unavailable",
+    event,
+  };
+}
+
+function decodePublication(source: {
+  topics: [Hex, ...Hex[]] | [];
+  data: Hex;
+}) {
+  insist(source.topics.length === 4, "video_event_invalid", 503);
+  return decodeEventLog({
+    abi: postsAbi,
+    eventName: "PostRevisionPublished",
+    topics: source.topics,
+    data: source.data,
+    strict: true,
+  }).args;
+}
+
+async function readRevision(
+  log: IndexedLog,
+  config: CommunityConfig,
+  reads: PublicReadPorts,
+  history: CommunityConfig[],
+  head: VideoHead,
+  resolveSong: ResolveSong,
+): Promise<VideoReplayResult> {
+  const { client, profile } = reads;
+  let event: PublicationEvent | undefined;
+  try {
+    if (
+      log.address.toLowerCase() !== profile.address ||
+      log.blockNumber < profile.deploymentBlock
+    )
+      return { kind: "ignore" };
+    bytes32(log.transactionHash);
+    bytes32(log.blockHash);
+    integer(log.logIndex, 0, Number.MAX_SAFE_INTEGER);
+    insist(typeof log.blockNumber === "bigint", "invalid_block");
+  } catch {
+    return { kind: "invalid", reason: "video_location_invalid" };
+  }
+  if (log.blockNumber > head.blockNumber)
+    return { kind: "retry", reason: "posts_not_confirmed" };
+  try {
+    const canonicalHash = await blockHash(reads, log.blockNumber);
+    if (canonicalHash !== log.blockHash)
+      return { kind: "removed", canonicalHash };
+    if (log.removed) return { kind: "ignore" };
+    const receipt = await client.getTransactionReceipt({
+      hash: log.transactionHash,
+    });
+    const matches = receipt.logs.filter((x) => x.logIndex === log.logIndex);
+    const source = matches[0];
+    if (
+      receipt.status !== "success" ||
+      receipt.transactionHash !== log.transactionHash ||
+      receipt.blockHash !== log.blockHash ||
+      receipt.blockNumber !== log.blockNumber ||
+      matches.length !== 1 ||
+      !source ||
+      source.removed ||
+      source.address.toLowerCase() !== profile.address ||
+      source.transactionHash !== log.transactionHash ||
+      source.blockHash !== log.blockHash ||
+      source.blockNumber !== log.blockNumber
+    )
+      return { kind: "invalid", reason: "video_provenance_invalid" };
+    try {
+      const args = decodePublication(source);
+      if (args.kind !== 1 || args.communityId !== config.communityId)
+        return { kind: "ignore" };
+      event = publicationEvent(args, profile, 1);
+    } catch {
+      return { kind: "invalid", reason: "video_event_invalid" };
+    }
+    const { communityId, configurationRevision } = event;
+    const issued = history.filter(
+      (c) =>
+        c.communityId === communityId &&
+        c.configurationRevision === configurationRevision,
+    );
+    insist(
+      issued.length === 1 && issued[0]!.directory === config.directory,
+      "publication_configuration_missing",
+      503,
+    );
+    if (quarantined(event, log.blockNumber, history, config))
+      return { kind: "suppressed", reason: "quarantined", event };
+    const current = await client.readContract({
+      address: profile.address,
+      abi: postsAbi,
+      functionName: "getPost",
+      args: [event.communityId, event.postId],
+      blockNumber: head.blockNumber,
+    });
+    if (current.revision > BigInt(event.revision))
+      return { kind: "suppressed", reason: "superseded", event };
+    if (
+      current.kind !== 1 ||
+      current.authorId !== event.authorId ||
+      current.revision !== BigInt(event.revision) ||
+      current.configurationRevision !== BigInt(event.configurationRevision) ||
+      current.manifestURI !== event.manifestURI ||
+      current.manifestSha256 !== event.manifestSha256
+    )
+      return { kind: "invalid", reason: "video_post_mismatch", event };
+    if (event.revision !== 1 && event.revision !== 2)
+      return { kind: "suppressed", reason: "unsupported_revision", event };
+    return await hydrateVideo(event, reads, head, resolveSong);
+  } catch (error) {
+    return retry(error, event);
+  }
+}
+
+/** One result per supplied location, in input order. No cursor is advanced. */
+export async function readVideoRevisions(
+  logs: readonly IndexedLog[],
+  config: CommunityConfig,
+  reads: PublicReadPorts,
+  resolveSong: ResolveSong,
+): Promise<{ head: VideoHead | null; results: VideoReplayResult[] }> {
+  try {
+    const head = await pinHead(reads, config);
+    const history = reads.configurationHistory
+      ? [...(await reads.configurationHistory())]
+      : [config];
+    const results: VideoReplayResult[] = [];
+    for (const log of logs)
+      results.push(
+        await readRevision(log, config, reads, history, head, resolveSong),
+      );
+    if ((await blockHash(reads, head.blockNumber)) !== head.blockHash)
+      return { head: null, results: logs.map(() => ({ kind: "reorg" })) };
+    return { head, results };
+  } catch (error) {
+    return { head: null, results: logs.map(() => retry(error)) };
+  }
+}
+
+/** Legacy public-row interface. Incremental projections need the typed results. */
+export async function goldskyVideo(
+  log: IndexedLog,
+  config: CommunityConfig,
+  reads: PublicReadPorts,
+  resolveSong: CommunityMediaPorts["song"],
+) {
+  if (log.removed || log.address.toLowerCase() !== reads.profile.address)
+    return null;
+  const { results } = await readVideoRevisions(
+    [log],
+    config,
+    reads,
+    resolveSong,
+  );
+  const result = results[0]!;
+  if (result.kind === "upsert") return result.video;
+  if (result.kind === "suppressed" && result.reason === "video_song_changed")
+    throw new CommunityError(result.reason, 503);
+  if (
+    ((result.kind === "retry" && result.reason !== "posts_not_confirmed") ||
+      (result.kind === "invalid" &&
+        result.reason === "video_manifest_invalid")) &&
+    (!result.event || result.event.revision === 1)
+  )
+    throw new CommunityError(result.reason, 503);
+  return null;
 }
 
 export async function verifiedVideo(
@@ -281,10 +522,29 @@ export async function verifiedVideo(
   const receipt = await reads.client.getTransactionReceipt({
     hash: journal.transactionHash,
   });
-  const log = receipt.logs.find(
-    (x) => x.address.toLowerCase() === config.postsContract,
+  const matches = receipt.logs.filter((log) => {
+    if (log.address.toLowerCase() !== config.postsContract) return false;
+    try {
+      const args = decodePublication(log);
+      return (
+        args.kind === 1 &&
+        args.revision === 1n &&
+        args.communityId === config.communityId &&
+        args.postId === journal.postId
+      );
+    } catch {
+      return false;
+    }
+  });
+  const log = matches[0];
+  insist(
+    matches.length === 1 &&
+      log &&
+      receipt.transactionHash === journal.transactionHash &&
+      log.transactionHash === journal.transactionHash,
+    "video_log_missing",
+    503,
   );
-  insist(log, "video_log_missing", 503);
   const indexed = await goldskyVideo(log, config, reads, resolveSong);
   insist(
     indexed &&
