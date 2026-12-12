@@ -381,6 +381,247 @@ test("retiring a hide resumes after losing the archive write reply", async (t) =
   assert.equal(f.posts.broadcasts(), 3);
 });
 
+test("pre-claim crash after retryAt save leaves nonce unclaimed before retryAt and recovers hide once", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("pre_claim_crash_hide");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.equal(f.posts.broadcasts(), 1);
+
+  const save = f.repository.save.bind(f.repository);
+  let crashed = false;
+  f.repository.save = async (record, changes) => {
+    const saved = await save(record, changes);
+    const hide = changes.videoPost?.hide as
+      | { retryAt?: number | null }
+      | undefined;
+    if (!crashed && typeof hide?.retryAt === "number") {
+      crashed = true;
+      f.repository.save = save;
+      throw Error("crashed after beforeBroadcast retryAt save");
+    }
+    return saved;
+  };
+  await f.service.withdraw(id, actor);
+  assert.equal(crashed, true);
+
+  const crashedRow = await f.repository.get(id);
+  assert.equal(crashedRow.erasePending, true);
+  assert.ok(!crashedRow.videoPost?.removed);
+  const prior = crashedRow.videoPost?.hide;
+  assert.ok(prior);
+  const retryAt = (prior as { retryAt?: number | null }).retryAt;
+  assert.ok(typeof retryAt === "number" && retryAt > f.now());
+  const staleNonce = parseTransaction(
+    JSON.parse(prior.prepared_json).replay.signedTransaction as Hex,
+  ).nonce!;
+  assert.equal(f.posts.broadcasts(), 1);
+  assert.deepEqual(await heldFees(f.posting), [prior.operation_id + ":fee"]);
+
+  // An early sweep before retryAt must not claim the publisher nonce.
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  const early = await f.repository.get(id);
+  assert.equal(early.erasePending, true);
+  assert.deepEqual(early.videoPost?.hide, prior);
+  assert.equal(f.posts.broadcasts(), 1);
+
+  // A competing Song must still be able to claim and consume that nonce.
+  const song = await prepareSong(f);
+  assert.equal(
+    parseTransaction(
+      JSON.parse(song.prepared_json!).replay.signedTransaction as Hex,
+    ).nonce,
+    staleNonce,
+  );
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 2);
+  f.posts.mine();
+  assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
+  assert.deepEqual(await heldFees(f.posting), [prior.operation_id + ":fee"]);
+
+  // Recover the hide once at the next nonce after the Song settles.
+  await restarted.recover();
+  const replacing = await f.repository.get(id);
+  assert.equal(replacing.erasePending, true);
+  assert.notEqual(replacing.videoPost?.hide?.operation_id, prior.operation_id);
+  assert.equal(f.posts.broadcasts(), 3);
+  f.posts.mine();
+  await restarted.recover();
+  await restarted.recover();
+
+  const final = await f.repository.get(id);
+  assert.equal(final.erasePending, false);
+  assert.equal(final.videoPost?.removed, true);
+  const nextHide = final.videoPost?.hide;
+  assert.ok(nextHide);
+  assert.notEqual(nextHide.operation_id, prior.operation_id);
+  assert.equal(
+    parseTransaction(
+      JSON.parse(nextHide.prepared_json).replay.signedTransaction as Hex,
+    ).nonce,
+    staleNonce + 1,
+  );
+  const history = final.videoPost?.hideHistory;
+  assert.equal(history?.length, 1);
+  assert.equal(history![0]!.reason, "unsent");
+  assert.equal(history![0]!.operation.operation_id, prior.operation_id);
+  assert.equal(
+    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
+    "0",
+  );
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(f.posts.broadcasts(), 3);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
+    [
+      [1, 1n],
+      [0, 1n],
+      [1, 2n],
+    ],
+  );
+});
+
+test("post-dispatch conflict on fee-refused hide retry avoids wasted signing in same sweep and recovers next tick", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("post_dispatch_conflict_hide");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.equal(f.posts.broadcasts(), 1);
+
+  f.posting.ownerReservationCondition = async () => ({
+    clause: "0",
+    binds: [],
+    code: "funding_cap_exhausted",
+  });
+  await f.service.withdraw(id, actor);
+  delete f.posting.ownerReservationCondition;
+
+  const held = await f.repository.get(id);
+  assert.equal(held.erasePending, true);
+  assert.ok(!held.videoPost?.removed);
+  const prior = held.videoPost?.hide;
+  assert.ok(prior);
+  assert.equal((prior as { retryAt?: number | null }).retryAt, null);
+  const staleNonce = parseTransaction(
+    JSON.parse(prior.prepared_json).replay.signedTransaction as Hex,
+  ).nonce!;
+  assert.equal(f.posts.broadcasts(), 1);
+  assert.deepEqual(await feeRows(f.posting, prior.operation_id + ":fee"), []);
+  assert.deepEqual(await heldFees(f.posting), []);
+
+  const songPorts: PostingPorts = { ...f.posting };
+  const song = await prepareSong(f, songPorts);
+  assert.equal(
+    parseTransaction(
+      JSON.parse(song.prepared_json!).replay.signedTransaction as Hex,
+    ).nonce,
+    staleNonce,
+  );
+
+  const publisher = f.posting.publisher;
+  let signCalls = 0;
+  f.posting.publisher = {
+    ...publisher,
+    signTransaction: ((
+      ...args: Parameters<typeof publisher.signTransaction>
+    ) => {
+      signCalls++;
+      return publisher.signTransaction(...args);
+    }) as typeof publisher.signTransaction,
+  };
+
+  const save = f.repository.save.bind(f.repository);
+  let raced = false;
+  f.repository.save = async (record, changes) => {
+    const saved = await save(record, changes);
+    const hide = changes.videoPost?.hide as
+      | { retryAt?: number | null }
+      | undefined;
+    if (!raced && typeof hide?.retryAt === "number") {
+      raced = true;
+      f.repository.save = save;
+      await assert.rejects(
+        executePosting(song, songPorts),
+        /publication_pending/,
+      );
+      f.posts.mine();
+      assert.equal(
+        (await reconcilePosting(song, songPorts)).kind,
+        "confirmed",
+      );
+    }
+    return saved;
+  };
+
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  assert.equal(raced, true);
+  assert.equal(signCalls, 0);
+  const afterConflict = await f.repository.get(id);
+  assert.equal(afterConflict.erasePending, true);
+  assert.equal(afterConflict.videoPost?.hide?.operation_id, prior.operation_id);
+  assert.equal(
+    typeof (afterConflict.videoPost?.hide as { retryAt?: number | null })
+      ?.retryAt,
+    "number",
+  );
+  assert.ok(!afterConflict.videoPost?.hideHistory?.length);
+  assert.equal(f.posts.broadcasts(), 2);
+  assert.equal(
+    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
+    "0",
+  );
+  assert.deepEqual(await heldFees(f.posting), []);
+
+  // The next sweep reads the committed journal and recovers cleanly once.
+  await restarted.recover();
+  assert.equal(signCalls, 1);
+  assert.equal(f.posts.broadcasts(), 3);
+  const replaced = await f.repository.get(id);
+  assert.equal(replaced.erasePending, true);
+  assert.notEqual(replaced.videoPost?.hide?.operation_id, prior.operation_id);
+  f.posts.mine();
+  await restarted.recover();
+  await restarted.recover();
+
+  const final = await f.repository.get(id);
+  assert.equal(final.erasePending, false);
+  assert.equal(final.videoPost?.removed, true);
+  const nextHide = final.videoPost?.hide;
+  assert.ok(nextHide);
+  assert.notEqual(nextHide.operation_id, prior.operation_id);
+  assert.equal(
+    parseTransaction(
+      JSON.parse(nextHide.prepared_json).replay.signedTransaction as Hex,
+    ).nonce,
+    staleNonce + 1,
+  );
+  const history = final.videoPost?.hideHistory;
+  assert.equal(history?.length, 1);
+  assert.equal(history![0]!.reason, "unsent");
+  assert.equal(history![0]!.operation.operation_id, prior.operation_id);
+  assert.equal(
+    (await feeRows(f.posting, prior.operation_id + ":fee"))[0]?.actual,
+    "0",
+  );
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(signCalls, 1);
+  assert.equal(f.posts.broadcasts(), 3);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
+    [
+      [1, 1n],
+      [0, 1n],
+      [1, 2n],
+    ],
+  );
+});
+
 test("a claimed hide stays held when its hash disappears and counts advance", async (t) => {
   const f = await setup(t);
   const id = await f.queue("uncertain_hide");
