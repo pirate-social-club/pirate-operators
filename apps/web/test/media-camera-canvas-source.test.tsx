@@ -582,6 +582,35 @@ test("landscape capture reuses already-mounted preview and encodes portrait fram
   expect(vi.getTimerCount()).toBe(0);
 });
 
+test("a blocked video encoder stops live capture even before the user taps Stop", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+  );
+  videoEncoderBehavior = { blockOnEncodeCount: 1 };
+  const { stream, video, audio } = createCameraStream(2560, 1440);
+  const preview = document.createElement("video");
+  preview.srcObject = stream;
+  setVideoReady(preview, 1920, 1080, 3, false);
+  document.body.append(preview);
+  const failures: VideoCaptureError[] = [];
+  await startOriginalVideoCapture({
+    stream,
+    previewElement: preview,
+    onFailure: (error) => failures.push(error),
+    onLimit: () => {},
+  });
+  await settleAsync();
+  await vi.advanceTimersByTimeAsync(VIDEO_FRAME_DRAIN_TIMEOUT_MS);
+  await settleAsync();
+  expect(failures.map((f) => f.reason)).toEqual(["encoder_failed"]);
+  expect(video.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(audio.stopCalls).toBeGreaterThanOrEqual(1);
+  createdVideoEncoders[0]!.releaseBackpressure();
+  await settleAsync();
+  expect(failures).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 test("CanvasSource frame work is strictly bounded to one in-flight frame and stop drain times out cleanly if encoder stalls", async () => {
   const drawImage = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
@@ -819,12 +848,12 @@ test("zero-dimension preview frame failure stays retryable instead of trapping o
   expect(vi.getTimerCount()).toBe(0);
 });
 
-test("detached fallback without previewElement enforces startup deadline and cleans up element and tracks", async () => {
+test("mounted fallback without previewElement enforces startup deadline and cleans up element and tracks", async () => {
   const drawImage = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
     () => ({ drawImage }) as unknown as CanvasRenderingContext2D,
   );
-  const detachedVideos: HTMLVideoElement[] = [];
+  const fallbackVideos: HTMLVideoElement[] = [];
   const pauseCalls: HTMLVideoElement[] = [];
   const playPending = deferred<void>();
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
@@ -835,8 +864,8 @@ test("detached fallback without previewElement enforces startup deadline and cle
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
     this: HTMLMediaElement,
   ) {
-    if (this instanceof HTMLVideoElement && !this.isConnected) {
-      detachedVideos.push(this);
+    if (this instanceof HTMLVideoElement && this.isConnected && this.dataset.captureSource === "fallback") {
+      fallbackVideos.push(this);
       return playPending.promise;
     }
     return Promise.resolve();
@@ -852,7 +881,7 @@ test("detached fallback without previewElement enforces startup deadline and cle
     (error) => ({ ok: false as const, error }),
   );
 
-  await waitUntil(() => detachedVideos.length === 1, "detached video play");
+  await waitUntil(() => fallbackVideos.length === 1, "fallback video play");
   await vi.advanceTimersByTimeAsync(VIDEO_CAPTURE_START_TIMEOUT_MS);
   await settleAsync();
 
@@ -862,13 +891,14 @@ test("detached fallback without previewElement enforces startup deadline and cle
     expect(result.error).toBeInstanceOf(VideoCaptureError);
     expect((result.error as VideoCaptureError).reason).toBe("startup_timeout");
   }
-  expect(pauseCalls).toContain(detachedVideos[0]!);
-  expect(detachedVideos[0]!.srcObject).toBeNull();
+  expect(fallbackVideos[0]!.isConnected).toBe(false);
+  expect(pauseCalls).toContain(fallbackVideos[0]!);
+  expect(fallbackVideos[0]!.srcObject).toBeNull();
   expect(video.stopCalls).toBeGreaterThanOrEqual(1);
   expect(audio.stopCalls).toBeGreaterThanOrEqual(1);
 
   // Late play settlement must not draw or revive.
-  setVideoReady(detachedVideos[0]!, 1920, 1080, 3, false);
+  setVideoReady(fallbackVideos[0]!, 1920, 1080, 3, false);
   playPending.resolve();
   await settleAsync();
   expect(drawImage).not.toHaveBeenCalled();

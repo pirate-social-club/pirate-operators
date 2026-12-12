@@ -407,13 +407,7 @@ export class VideoComposerMedia {
         },
         limitMs: captureStopAfterMs(prepared.guide.bounds),
         stream: handed ?? undefined,
-        previewElement:
-          handed &&
-          previewElement &&
-          previewElement.isConnected &&
-          previewElement.srcObject === handed
-            ? previewElement
-            : undefined,
+        previewElement: previewElement?.isConnected ? previewElement : undefined,
         signal: startupController.signal,
       };
       session = await start(input);

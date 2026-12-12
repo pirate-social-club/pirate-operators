@@ -16,6 +16,7 @@ import {
 } from "mediabunny";
 
 import { GUIDED_TAKE_MAX_DURATION_SECONDS } from "./clip-duration.ts";
+import { playCameraPreview } from "./camera-preview.ts";
 import {
   createCaptureFailureBoundary,
   VideoCaptureError,
@@ -265,13 +266,13 @@ export async function openCameraPreview(): Promise<MediaStream> {
 
 const PORTRAIT_FRAME_RATE = 30;
 const PORTRAIT_FRAME_INTERVAL_SECONDS = 1 / PORTRAIT_FRAME_RATE;
-const MIN_TIMESTAMP_STEP_SECONDS = 0.001;
+
 
 const captureAborted = () =>
   new DOMException("The operation was cancelled", "AbortError");
 
 const hasUsableVideoFrame = (video: HTMLVideoElement) =>
-  video.videoWidth > 0 && video.videoHeight > 0;
+  video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
 
 async function waitForCameraVideoReady(
   cameraView: HTMLVideoElement,
@@ -280,50 +281,12 @@ async function waitForCameraVideoReady(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  if (
-    reusedPreview &&
-    hasUsableVideoFrame(cameraView) &&
-    !cameraView.paused &&
-    !cameraView.ended &&
-    cameraView.readyState >= 2
-  ) {
-    return;
-  }
-  // Keep play() in the original activation context, even on mobile.
-  const playing =
-    !reusedPreview || cameraView.paused ? cameraView.play() : undefined;
-  let abandoned = false;
-  if (playing) {
-    void playing.then(
-      () => {
-        if (abandoned && !reusedPreview) {
-          cameraView.pause();
-          cameraView.srcObject = null;
-        }
-      },
-      () => {},
-    );
-  }
+  if (reusedPreview && hasUsableVideoFrame(cameraView) && !cameraView.paused && !cameraView.ended) return;
   try {
     await withVideoPreparationDeadline(
       async (startup) => {
-        if (playing) {
-          await playing;
-          if (startup.aborted) {
-            abandoned = true;
-            if (!reusedPreview) {
-              cameraView.pause();
-              cameraView.srcObject = null;
-            }
-            return;
-          }
-        }
-        if (
-          hasUsableVideoFrame(cameraView) &&
-          (!reusedPreview || cameraView.readyState >= 2)
-        ) {
-          return;
-        }
+        if (!reusedPreview || cameraView.paused) await playCameraPreview(cameraView);
+        if (startup.aborted || hasUsableVideoFrame(cameraView)) return;
         if (videoTrack.readyState === "ended" || cameraView.error) {
           throw new VideoCaptureError(
             "startup_timeout",
@@ -347,8 +310,7 @@ async function waitForCameraVideoReady(
           };
           const check = () => {
             if (
-              hasUsableVideoFrame(cameraView) &&
-              (!reusedPreview || cameraView.readyState >= 2)
+              hasUsableVideoFrame(cameraView)
             ) {
               cleanup();
               resolve();
@@ -378,7 +340,10 @@ async function waitForCameraVideoReady(
       signal,
     );
   } catch (error) {
-    abandoned = true;
+    if (signal?.aborted) throw captureAborted();
+    if (error instanceof DOMException) {
+      throw new VideoCaptureError("startup_timeout", "The camera did not provide a usable frame. Try again.");
+    }
     if (error instanceof VideoPreparationDeadlineError) {
       throw new VideoCaptureError(
         "startup_timeout",
@@ -437,23 +402,23 @@ async function preparePortraitVideoSource(
       "This browser can’t save vertical video. Upload a video instead.",
     );
   }
-  const reusablePreview =
-    previewElement &&
-    previewElement.isConnected &&
-    previewElement.srcObject === stream
-      ? previewElement
-      : null;
-  const reusedPreview = reusablePreview !== null;
-  const cameraView = reusablePreview ?? document.createElement("video");
-  if (!reusedPreview) {
+  const ownElement = !previewElement?.isConnected;
+  const cameraView = ownElement ? document.createElement("video") : previewElement;
+  const alreadyBound = cameraView.srcObject === stream;
+  if (ownElement) {
     cameraView.muted = true;
     cameraView.playsInline = true;
-    cameraView.srcObject = stream;
+    cameraView.setAttribute("aria-hidden", "true");
+    cameraView.dataset.captureSource = "fallback";
+    cameraView.className = "pointer-events-none fixed bottom-0 left-0 size-1";
+    document.body.append(cameraView);
   }
+  if (!alreadyBound) cameraView.srcObject = stream;
   let closed = false;
   const close = () => {
     closed = true;
-    if (!reusedPreview) {
+    if (ownElement) {
+      cameraView.remove();
       cameraView.pause();
       cameraView.srcObject = null;
     }
@@ -478,7 +443,7 @@ async function preparePortraitVideoSource(
     return true;
   };
   try {
-    await waitForCameraVideoReady(cameraView, reusedPreview, camera, signal);
+    await waitForCameraVideoReady(cameraView, alreadyBound, camera, signal);
     if (closed || signal?.aborted) throw captureAborted();
     if (!hasUsableVideoFrame(cameraView)) {
       throw new VideoCaptureError(
@@ -548,9 +513,12 @@ export async function startOriginalVideoCapture(
   let timer: ReturnType<typeof setInterval> | undefined;
   let portraitSource: PreparedPortraitVideo | undefined;
   let stopCanvasPump: () => void = () => {};
+  let pauseAudioSource: () => void = () => {};
   let finishCanvasBeforeFinalize: (() => Promise<void>) | undefined;
   const drainAbort = new AbortController();
   let sourceOriginMs: number | undefined;
+  let canvasCaptureOriginMs: number | undefined;
+  let canvasAudioOffsetSec: number | undefined;
   let admitAudio: (() => void) | undefined;
   const observe = <
     T extends { readonly timestamp: number; readonly duration: number },
@@ -558,7 +526,8 @@ export async function startOriginalVideoCapture(
     kind: "video" | "audio",
     sample: T,
   ): T => {
-    sourceOriginMs ??= performance.now() - sample.timestamp * 1000;
+    sourceOriginMs ??=
+      canvasCaptureOriginMs ?? performance.now() - sample.timestamp * 1000;
     input.onSourceSample?.({
       kind,
       timestampMs: sample.timestamp * 1000,
@@ -568,7 +537,7 @@ export async function startOriginalVideoCapture(
     if (kind === "video" && admitAudio) {
       const resume = admitAudio;
       admitAudio = undefined;
-      resume();
+      if (!ended) resume();
     }
     return sample;
   };
@@ -593,6 +562,7 @@ export async function startOriginalVideoCapture(
     ended: () => ended,
     markEnded: () => {
       ended = true;
+      pauseAudioSource();
       stopCanvasPump();
     },
     dimensionsChanged: () => dimensionsChanged(),
@@ -681,8 +651,29 @@ export async function startOriginalVideoCapture(
       codec: "aac",
       quality: audioQuality,
     };
+    const usesCanvasClock = portraitSource.kind === "canvas";
     if (input.onSourceSample || input.videoFirst) {
       videoConfig.transform = { process: (sample) => observe("video", sample) };
+    }
+    if (usesCanvasClock) {
+      // CanvasSource does not set Mediabunny's shared MediaStream clock. Keep
+      // audio on public timestampBase "zero" and rebase it to captureOriginMs
+      // when the first admitted audio sample arrives.
+      audioConfig.transform = {
+        process: (sample) => {
+          if (canvasAudioOffsetSec === undefined) {
+            const originMs = canvasCaptureOriginMs ?? performance.now();
+            canvasAudioOffsetSec =
+              Math.max(0, (performance.now() - originMs) / 1_000) -
+              sample.timestamp;
+          }
+          sample.setTimestamp(sample.timestamp + canvasAudioOffsetSec);
+          return input.onSourceSample || input.videoFirst
+            ? observe("audio", sample)
+            : sample;
+        },
+      };
+    } else if (input.onSourceSample || input.videoFirst) {
       audioConfig.transform = { process: (sample) => observe("audio", sample) };
     }
     let canvasSource: CanvasSource | undefined;
@@ -698,9 +689,19 @@ export async function startOriginalVideoCapture(
       canvasSource = new CanvasSource(portraitSource.canvas, videoConfig);
       output.addVideoTrack(canvasSource);
     }
-    const audioSource = new MediaStreamAudioTrackSource(audio, audioConfig);
-    if (input.videoFirst) {
+    const audioSource = new MediaStreamAudioTrackSource(
+      audio,
+      audioConfig,
+      usesCanvasClock ? { timestampBase: "zero" } : undefined,
+    );
+    pauseAudioSource = () => {
+      admitAudio = undefined;
       audioSource.pause();
+    };
+    if (input.videoFirst || usesCanvasClock) {
+      audioSource.pause();
+    }
+    if (input.videoFirst) {
       admitAudio = () => audioSource.resume();
     }
     dimensionsChanged = () => {
@@ -740,9 +741,13 @@ export async function startOriginalVideoCapture(
     // timeline begins here. Everything after this in setup time must not be
     // counted as recorded lead-in.
     const captureOriginMs = performance.now();
+    if (usesCanvasClock) {
+      canvasCaptureOriginMs = captureOriginMs;
+    }
     if (portraitSource.kind === "canvas" && canvasSource) {
       const activeCanvas = portraitSource;
       const activeSource = canvasSource;
+      let stalled: ReturnType<typeof setTimeout> | undefined;
       let pumpStopped = false;
       let rafId = 0;
       let inFlight: Promise<void> | null = null;
@@ -783,12 +788,16 @@ export async function startOriginalVideoCapture(
         }
         lastTimestampSec = timestampSec;
         encodedFrames += 1;
+        // A full WebCodecs queue may never emit dequeue after an async
+        // encoder error. Fail the live take even if Stop is never pressed.
+        if (!allowDuringStop) stalled = setTimeout(recordEncodeFailure, VIDEO_FRAME_DRAIN_TIMEOUT_MS);
         const pending = activeSource
           .add(timestampSec, PORTRAIT_FRAME_INTERVAL_SECONDS)
           .catch(() => {
             recordEncodeFailure();
           })
           .finally(() => {
+            clearTimeout(stalled);
             if (inFlight === pending) inFlight = null;
           });
         inFlight = pending;
@@ -798,17 +807,10 @@ export async function startOriginalVideoCapture(
       const step = (nowMs: number, forceFirst: boolean) => {
         if (pumpStopped || ended || inFlight !== null) return;
         const elapsedSec = Math.max(0, (nowMs - captureOriginMs) / 1_000);
-        if (
-          !forceFirst &&
-          lastTimestampSec >= 0 &&
-          elapsedSec - lastTimestampSec < PORTRAIT_FRAME_INTERVAL_SECONDS
-        ) {
-          return;
-        }
-        const timestampSec =
-          lastTimestampSec < 0
-            ? 0
-            : Math.max(elapsedSec, lastTimestampSec + MIN_TIMESTAMP_STEP_SECONDS);
+        // Keep a fixed 30 Hz timeline. A slightly early animation callback
+        // must not shift every subsequent target later by another refresh.
+        const timestampSec = Math.floor((elapsedSec + 0.002) * PORTRAIT_FRAME_RATE) / PORTRAIT_FRAME_RATE;
+        if (timestampSec <= lastTimestampSec) return;
         enqueueFrame(timestampSec, !forceFirst, false);
       };
 
@@ -824,6 +826,7 @@ export async function startOriginalVideoCapture(
 
       stopCanvasPump = () => {
         pumpStopped = true;
+        clearTimeout(stalled);
         if (rafId !== 0) {
           cancelAnimationFrame(rafId);
           rafId = 0;
@@ -849,6 +852,7 @@ export async function startOriginalVideoCapture(
       };
 
       finishCanvasBeforeFinalize = async () => {
+        const stoppedAt = Math.max(0, (performance.now() - captureOriginMs) / 1_000);
         stopCanvasPump();
         if (inFlight !== null) {
           await awaitBounded(inFlight);
@@ -861,15 +865,11 @@ export async function startOriginalVideoCapture(
             "Recording stopped. Try again.",
           );
         }
-        const stopElapsedSec = Math.max(
-          0,
-          (performance.now() - captureOriginMs) / 1_000,
-        );
         if (
-          stopElapsedSec > lastTimestampSec + MIN_TIMESTAMP_STEP_SECONDS &&
+          stoppedAt >= lastTimestampSec + PORTRAIT_FRAME_INTERVAL_SECONDS &&
           hasUsableVideoFrame(activeCanvas.cameraView)
         ) {
-          const closing = enqueueFrame(stopElapsedSec, true, true);
+          const closing = enqueueFrame(stoppedAt, true, true);
           if (closing !== null) {
             await awaitBounded(closing);
           }
@@ -892,6 +892,9 @@ export async function startOriginalVideoCapture(
 
       step(captureOriginMs, true);
       scheduleNext();
+    }
+    if (usesCanvasClock && !input.videoFirst && !ended) {
+      audioSource.resume();
     }
     const started = captureOriginMs;
     const limitMs =
@@ -923,6 +926,7 @@ export async function startOriginalVideoCapture(
             "Capture has already ended",
           );
         ended = true;
+        pauseAudioSource();
         clearInterval(timer);
         let finalizingOutput = false;
         try {
@@ -965,6 +969,7 @@ export async function startOriginalVideoCapture(
       },
       async cancel() {
         cancelled = true;
+        pauseAudioSource();
         stopCanvasPump();
         if (!drainAbort.signal.aborted) drainAbort.abort(captureAborted());
         if (ended) {

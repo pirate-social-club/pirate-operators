@@ -24,6 +24,7 @@ import {
   type ComposerMediaOptions,
   type GuideAudio,
 } from "./reference/src/features/posts/video-submission/video-composer-media.ts";
+import { playCameraPreview } from "./reference/src/features/posts/video-submission/camera-preview.ts";
 import { useOwnedActor } from "./reference/src/features/posts/video-submission/solid-actor.ts";
 import { createMemoryExcerptDraftStore } from "./reference/src/features/posts/post-composer/song-excerpt-draft.ts";
 import type { SongSourceReader } from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
@@ -438,7 +439,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !record()?.pending;
   const playLive = (element: HTMLVideoElement) => {
     const notify = lifetime.capture();
-    void element.play()?.then(
+    void playCameraPreview(element).then(
       () => {
         if (notify()) setViewfinderStalled(false);
       },
@@ -455,7 +456,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   createEffect(
     () => stream(),
     (next) => {
-      if (viewfinder && viewfinder.isConnected) {
+      if (viewfinder?.isConnected && viewfinder.srcObject !== next) {
         viewfinder.srcObject = next;
         if (next) playLive(viewfinder);
       }
