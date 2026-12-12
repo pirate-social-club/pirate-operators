@@ -1,7 +1,6 @@
 import { removeVideo } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
-import { bytes32 } from "../packages/community/common.ts";
-import { ipfsUri } from "../packages/community/manifest-core.ts";
+import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import {
   VIDEO_CONSENT,
   type MediaRecord,
@@ -17,7 +16,7 @@ import {
 // when multiple posts share a CID. Each still owns its rendition and pin.
 function legacyVideoKey(record: MediaRecord) {
   const intent = record.videoPost!.video;
-  return `public-ipfs/v1/${ipfsUri(intent.uri).slice(7)}/${bytes32(intent.sha256)}`;
+  return publicIpfsCacheKey(intent.uri, intent.sha256);
 }
 
 async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
@@ -31,8 +30,13 @@ async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
       await service.ports.bucket.delete(page.objects.map((o) => o.key));
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
-  if (record.videoPost)
-    await service.ports.bucket.delete(legacyVideoKey(record));
+  if (record.videoPost) {
+    const { manifest } = record.videoPost;
+    await service.ports.bucket.delete([
+      legacyVideoKey(record),
+      publicIpfsCacheKey(manifest.uri, manifest.sha256),
+    ]);
+  }
 }
 
 export async function eraseCommunityMedia(

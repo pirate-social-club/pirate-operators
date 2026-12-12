@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
-import { publicIpfsCache } from "../services/public-ipfs-cache.ts";
+import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 
@@ -204,7 +204,11 @@ test("a routine keeps its verified rendition, withdrawal retries cache erasure b
   assert.equal((await f.repository.get(routine.id)).revision, routine.revision);
   const unrelated = await f.ready({ requestId: "unrelated_review" });
   await f.cache.write(intent.uri, intent.sha256, f.source);
-  const key = (await f.media.list({ prefix: "public-ipfs/" })).objects[0]!.key;
+  const key = publicIpfsCacheKey(intent.uri, intent.sha256);
+  const { manifest } = routine.videoPost!;
+  const manifestKey = publicIpfsCacheKey(manifest.uri, manifest.sha256);
+  assert.ok(await f.media.head(key));
+  assert.ok(await f.media.head(manifestKey));
   f.ports.bucket = new Proxy(f.media, {
     get(target, property) {
       if (property === "delete")
@@ -233,6 +237,7 @@ test("a routine keeps its verified rendition, withdrawal retries cache erasure b
   f.posts.mine();
   await f.service.recover();
   assert.equal(await f.media.head(key), null);
+  assert.equal(await f.media.head(manifestKey), null);
   assert.equal(await f.media.head(routine.renditionKey!), null);
   assert.equal((await f.repository.get(routine.id)).erasePending, false);
   assert.equal(

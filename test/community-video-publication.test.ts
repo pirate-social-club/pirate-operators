@@ -232,7 +232,7 @@ test(
     await f.service.process(record.id);
     assert.equal(posts.broadcasts() - songSends, 1);
 
-    const { goldskyVideo } = await import(
+    const { goldskyVideo, readVideoRevisions, matchVideoRoutine } = await import(
       "../packages/community-media/video-post.ts"
     );
     const log = (await logs())[0]!;
@@ -448,24 +448,23 @@ test(
         client: posts.client,
         transport: send,
       };
-      const rows = await Promise.all(
-        (await logs()).map((log) =>
-          goldskyVideo(log, config, reads, async () => song),
-        ),
+      const { head, results } = await readVideoRevisions(
+        await events(), config, reads, async () => song,
       );
-      const routines = rows.filter((row) => row?.clip === "routine");
-      const performances = rows.filter((row) => row?.clip === "performance");
-      const matches = performances.filter((p) =>
-        routines.some(
-          (r) =>
-            r!.referenceId === p!.referenceId &&
-            r!.song.startSample === p!.song.startSample &&
-            r!.song.durationSamples === p!.song.durationSamples,
-        ),
-      );
-      return [routines.length, performances.length, matches.length];
+      assert.ok(head);
+      assert.equal(results[0]?.kind, "ignore"); // Mixed Song event.
+      assert.ok(results.every((row) =>
+        row.kind === "ignore" || row.kind === "upsert" || row.kind === "hidden" ||
+        (row.kind === "suppressed" && row.reason === "superseded"),
+      ));
+      const rows = results.flatMap((row) => row.kind === "upsert" ? [row.video] : []);
+      const routines = rows.filter((row) => row.clip === "routine");
+      const performances = rows.filter((row) => row.clip === "performance");
+      const matches = performances.filter((row) => matchVideoRoutine(row, rows));
+      const hides = results.filter((row) => row.kind === "hidden");
+      return [routines.length, performances.length, matches.length, hides.length];
     };
-    assert.deepEqual(await rebuild(), [1, 1, 1]);
+    assert.deepEqual(await rebuild(), [1, 1, 1, 1]);
     const body = new TextDecoder().decode(
       objects.get((await logs())[3]!.args.manifestURI.slice(7)),
     );
@@ -483,12 +482,12 @@ test(
     await f.service.withdraw(routine.id, actor);
     assert.equal(await f.media.head(routine.renditionKey!), null);
     posts.mine();
-    assert.deepEqual(await rebuild(), [0, 1, 0]);
+    assert.deepEqual(await rebuild(), [0, 1, 0, 2]);
     assert.equal((await f.repository.get(routine.id)).erasePending, true);
     denyUnpin = false;
     await f.service.recover();
     assert.equal((await f.repository.get(routine.id)).erasePending, false);
-    assert.deepEqual(await rebuild(), [0, 1, 0]);
+    assert.deepEqual(await rebuild(), [0, 1, 0, 2]);
     assert.equal(objects.has(manifest.video.uri.slice(7)), true);
   },
 );
