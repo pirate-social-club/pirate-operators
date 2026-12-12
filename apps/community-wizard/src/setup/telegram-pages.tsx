@@ -3,7 +3,7 @@
 // from its Telegram row. Reference: Paper "Pirate", Community setup page,
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
-import { Show } from "solid-js";
+import { Show, type ParentProps } from "solid-js";
 import { Button, IconTelegramLogo, buttonVariants, cn } from "../design-system.ts";
 import { SetupAlert, SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
@@ -99,10 +99,11 @@ export interface TelegramBotPageProps {
 }
 
 /** The connected bot: try it in Telegram, replace it, or disconnect it. */
-export function TelegramBotPage(props: TelegramBotPageProps) {
+export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
   return (
     <SetupShell>
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
+      {props.children}
       <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show when={!props.disconnectError && props.cleanupPending}>
         <SetupAlert>{props.cleanupMessage ?? "Previous bot webhook wasn’t removed yet. Try again."}</SetupAlert>

@@ -172,7 +172,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   );
 }
 
-export function RecordRow(props: { label: string; value: string; copy?: boolean; last?: boolean }) {
+export function RecordRow(props: { label: string; value: string; copy?: boolean; status?: string; last?: boolean }) {
   return (
     <div
       class={cn(
@@ -184,6 +184,11 @@ export function RecordRow(props: { label: string; value: string; copy?: boolean;
       <span class="select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
         {props.value}
       </span>
+      <Show when={props.status}>
+        <span class={cn("text-sm", props.status === "Found" ? "text-success" : "text-destructive-text")}>
+          {props.status}
+        </span>
+      </Show>
       <Show when={props.copy}>
         <CopyButton class="contents" label={props.label.toLowerCase()} value={props.value} />
       </Show>

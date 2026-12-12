@@ -77,7 +77,9 @@ try {
     ["1024", { width: 1024, height: 900 }, true],
     ["1440", { width: 1440, height: 900 }, true],
   ] as const;
-  for (const [label, viewport, rail] of sizes) {
+  // Each viewport has its own browser context and audit channel. Bound concurrency
+  // as the installed and preview catalogs share the wizard CI job.
+  async function checkSize([label, viewport, rail]: (typeof sizes)[number]) {
     const page = await browser.newPage({ viewport, colorScheme: "dark" });
     await page.addInitScript(installAuditChannel);
     page.on("pageerror", (error) => failures.push(`${label} ${page.url()}: ${error.message}`));
@@ -115,6 +117,9 @@ try {
     }
     await page.close();
     console.log(`${label}px checked, ${failures.length} cumulative failures`);
+  }
+  for (let i = 0; i < sizes.length; i += 3) {
+    await Promise.all(sizes.slice(i, i + 3).map(checkSize));
   }
 } finally {
   await browser.close();

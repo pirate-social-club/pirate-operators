@@ -21,7 +21,11 @@ import {
 
 export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
-const LABELS: Record<SetupStep, string> = {
+export type RailStep = SetupStep | "usernames" | "telegram";
+
+const LABELS: Record<RailStep, string> = {
+  usernames: "Usernames",
+  telegram: "Telegram",
   name: "Name",
   addresses: "Addresses",
   storage: "Storage",
@@ -29,19 +33,21 @@ const LABELS: Record<SetupStep, string> = {
   approve: "Approve",
 };
 
-/** The proposed steps (Paper). */
+/** The steps supported by the installed Web2 controller. */
 const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
 /** Only finished steps allowed by the current journey can be reopened. */
 export const SetupNav = createContext<{
   open?: (step: SetupStep) => void;
   canOpen?: (step: SetupStep) => boolean;
-  steps?: SetupStep[];
+  steps?: readonly RailStep[];
+  labels?: Partial<Record<RailStep, string>>;
+  revisit?: (step: RailStep) => void;
 }>({});
 
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
-  step?: SetupStep;
+  step?: RailStep;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
 }
@@ -65,7 +71,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
           // From lg (1024 px): the step rail beside the page, whose column can
           // shrink (min-w-0) where rail, padding and 560 px content exceed the
           // width. Narrower: the same steps wrap across two compact rows above
-          // the page, so five steps keep full content width and tall recovery
+          // the page, so forms keep full content width and tall recovery
           // actions stay inside a 390x844 phone view.
           <div class="flex flex-1 flex-col lg:flex-row">
             <SetupRail step={step()} />
@@ -80,10 +86,15 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
   );
 }
 
-export function SetupRail(props: { step: SetupStep }) {
+export function SetupRail(props: { step: RailStep }) {
   const nav = useContext(SetupNav);
   const steps = () => nav.steps ?? STEPS;
   const current = () => steps().indexOf(props.step);
+  const reopen = (step: RailStep) => {
+    if (nav.revisit) return () => nav.revisit?.(step);
+    if (step === "usernames" || step === "telegram") return;
+    if (nav.open && nav.canOpen?.(step)) return () => nav.open?.(step);
+  };
   return (
     <nav
       aria-label="Setup steps"
@@ -117,16 +128,14 @@ export function SetupRail(props: { step: SetupStep }) {
                   </Show>
                 </span>
                 <Show
-                  when={state() === "done" && nav.open && nav.canOpen?.(step)}
-                  fallback={<span>{LABELS[step]}</span>}
+                  when={state() === "done" && reopen(step)}
+                  fallback={<span>{nav.labels?.[step] ?? LABELS[step]}</span>}
                 >
-                  <button
-                    class="cursor-pointer text-start hover:underline underline-offset-4"
-                    onClick={() => nav.open?.(step)}
-                    type="button"
-                  >
-                    {LABELS[step]}
-                  </button>
+                  {(open) => (
+                    <button class="cursor-pointer text-start hover:underline underline-offset-4" onClick={open()} type="button">
+                      {nav.labels?.[step] ?? LABELS[step]}
+                    </button>
+                  )}
                 </Show>
               </li>
             );
@@ -368,6 +377,7 @@ export interface SetupFieldProps {
   inputmode?: string;
   autocomplete?: string;
   placeholder?: string;
+  suffix?: string;
   disabled?: boolean;
 }
 
@@ -389,16 +399,23 @@ export function SetupField(props: SetupFieldProps) {
           </span>
         </Show>
       </TextFieldLabel>
-      <TextFieldInput
-        autocomplete={props.autocomplete ?? "off"}
-        class="px-3 data-[invalid]:border-destructive"
-        disabled={props.disabled}
-        inputmode={props.inputmode}
-        placeholder={props.placeholder}
-        spellcheck={false}
-        // Kobalte forwards type to the input; the kit's props type omits it.
-        {...({ type: props.type ?? "text" } as object)}
-      />
+      <div class={props.suffix ? "relative" : "contents"}>
+        <TextFieldInput
+          autocomplete={props.autocomplete ?? "off"}
+          class={cn("px-3 data-[invalid]:border-destructive", props.suffix && "pe-32")}
+          disabled={props.disabled}
+          inputmode={props.inputmode}
+          placeholder={props.placeholder}
+          spellcheck={false}
+          // Kobalte forwards type to the input; the kit's props type omits it.
+          {...({ type: props.type ?? "text" } as object)}
+        />
+        <Show when={props.suffix}>
+          <span class="pointer-events-none absolute inset-y-0 end-3 flex max-w-28 items-center text-muted-foreground">
+            <span class="truncate">{props.suffix}</span>
+          </span>
+        </Show>
+      </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
         <p class="text-sm leading-5 text-destructive-text" role="alert">

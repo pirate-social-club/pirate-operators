@@ -14,9 +14,11 @@ export {
   IconCheckCircle,
   IconCopy,
   IconGlobe,
+  IconLink,
   IconMicrophone,
   IconTelegramLogo,
   IconWarningCircle,
 } from "@/components/media/icons";
 export { cn } from "@/lib/cn";
 export { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
+export { TokenETH } from "@/components/media/web3-icons";

@@ -34,6 +34,7 @@ export interface WaitPageProps {
   kind: WaitKind;
   /** Steps from `waitProgress`. Omit when no runner fact places the wait. */
   progress?: WaitProgress;
+  elapsed?: string;
 }
 
 export function WaitPage(props: WaitPageProps) {
@@ -74,6 +75,9 @@ export function WaitPage(props: WaitPageProps) {
                       </Show>
                     </span>
                     <span class="flex-1">{label}</span>
+                    <Show when={state() === "current" && props.elapsed}>
+                      <span class="tabular-nums text-muted-foreground">{props.elapsed}</span>
+                    </Show>
                   </li>
                 );
               }}

@@ -14,7 +14,7 @@ import { domain, installRows, publishRows, records, registerRows } from "./setup
 
 // Setup with activity activation enabled. All four approvals belong to the same installation.
 const meta = {
-  title: "Wizard/Screens/Setup",
+  title: "Wizard/Screens/Installed Web2",
   tags: ["screen"],
 } satisfies Meta;
 

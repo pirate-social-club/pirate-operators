@@ -12,7 +12,7 @@ import { domain, publishRows, records, registerRows } from "./setup-story-fixtur
 
 // One story per page of Paper's recovery row, in order.
 const meta = {
-  title: "Wizard/Screens/Recovery",
+  title: "Wizard/Screens/Installed recovery",
   tags: ["screen"],
 } satisfies Meta;
 
