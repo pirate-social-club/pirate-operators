@@ -439,29 +439,33 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !record()?.pending;
   const playLive = (element: HTMLVideoElement) => {
     const notify = lifetime.capture();
+    const source = element.srcObject;
+    const report = (stalled: boolean) => {
+      if (notify() && viewfinder === element && element.srcObject === source)
+        setViewfinderStalled(stalled);
+    };
     void playCameraPreview(element).then(
-      () => {
-        if (notify()) setViewfinderStalled(false);
-      },
-      () => {
-        if (notify()) setViewfinderStalled(true);
-      },
+      () => report(false),
+      () => report(true),
     );
+  };
+  const syncViewfinder = (next: MediaStream | null) => {
+    if (disposed || !viewfinder?.isConnected) return;
+    const live = next?.getVideoTracks().some((t) => t.readyState === "live");
+    const source = live ? next : null;
+    if (viewfinder.srcObject === source) return;
+    setViewfinderStalled(false);
+    viewfinder.srcObject = source;
+    if (source) playLive(viewfinder);
   };
   const bindViewfinder = (element: HTMLVideoElement) => {
     viewfinder = element;
-    element.srcObject = untrack(stream);
-    if (element.srcObject) playLive(element);
+    // Solid sets the ref before insertion. Retakes can still see the ended take.
+    queueMicrotask(() => {
+      if (!disposed && viewfinder === element) syncViewfinder(untrack(stream));
+    });
   };
-  createEffect(
-    () => stream(),
-    (next) => {
-      if (viewfinder?.isConnected && viewfinder.srcObject !== next) {
-        viewfinder.srcObject = next;
-        if (next) playLive(viewfinder);
-      }
-    },
-  );
+  createEffect(() => stream(), syncViewfinder);
   // Same preview-lifetime interaction as the pinned session controller.
   const previewWanted = () =>
     mobile &&
