@@ -744,6 +744,21 @@ test("journal retry, confirmation lag and reorg remain distinct from supersessio
     }),
     unavailable("dance_song_configuration_changed"),
   );
+  // Dependency errors with the same spelling as a permanent rejection
+  // cannot turn a retry into a 410 in the Dance lease handler.
+  for (const code of [
+    "video_post_missing",
+    "video_post_unavailable",
+    "video_song_changed",
+    "video_manifest_invalid",
+  ]) {
+    await assert.rejects(
+      verify(async () => {
+        throw new CommunityError(code, 503);
+      }),
+      unavailable("video_read_unavailable"),
+    );
+  }
   assert.deepEqual(await verify(), f.clip.video);
   f.receipt.logs.push(await f.add({ ...hidden, postId: f.clip.postId }, 12));
   await assert.rejects(verify(), unavailable("video_post_unavailable"));

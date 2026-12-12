@@ -354,11 +354,22 @@ async function pinHead(
   return head;
 }
 
+// The lease handler can only turn our own definitive publication outcomes
+// into a 410. Never forward these codes from a failed dependency read.
+export function isVideoPostUnavailable(code: string) {
+  return (
+    code === "video_post_missing" ||
+    code === "video_post_unavailable" ||
+    code === "video_song_changed" ||
+    code === "video_manifest_invalid"
+  );
+}
+
 function retry(error: unknown, event?: PublicationEvent): VideoReplayResult {
   return {
     kind: "retry",
     reason:
-      error instanceof CommunityError && error.code !== "video_post_unavailable"
+      error instanceof CommunityError && !isVideoPostUnavailable(error.code)
         ? error.code
         : "video_read_unavailable",
     event,

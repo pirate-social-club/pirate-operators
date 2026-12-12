@@ -625,13 +625,20 @@ test(
     const replica = await fixture(t, sourceSong);
     await replica.repository.reserve(await f.repository.get(routine.id));
     const reference = { id: indexedRoutine!.referenceId!, revision: 1 };
-    const lease = (client: PublicClient = posts.client, policy = config) =>
+    const lease = (
+      client: PublicClient = posts.client,
+      policy = config,
+      shortSong = false,
+    ) =>
       createCommunityMediaReferenceAccess({
         db: replica.db,
         origin: config.app.origin,
         song: async (key, _revision, head) => {
           assert.ok(head);
-          return (await readSong(key, head, policy)).facts;
+          const { facts } = await readSong(key, head, policy);
+          return shortSong
+            ? { ...facts, durationSamples: routine.durationSamples - 1 }
+            : facts;
         },
         publicVideo: {
           reads: {
@@ -691,6 +698,7 @@ test(
     let observations = 0;
     await assert.rejects(lease(reorganizing), temporary);
     await assert.rejects(lease(posts.client, revoked), unavailable);
+    await assert.rejects(lease(posts.client, config, true), unavailable);
     assert.ok((await lease()).expiresAt > Date.now());
     denyUnpin = true;
     await f.service.withdraw(routine.id, actor);

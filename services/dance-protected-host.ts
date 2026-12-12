@@ -5,7 +5,7 @@
 import type { PublicClient } from "viem";
 import { bytes32, CommunityError, insist, integer } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { verifiedVideo } from "../packages/community-media/video-post.ts";
+import { isVideoPostUnavailable, verifiedVideo } from "../packages/community-media/video-post.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
@@ -137,7 +137,7 @@ export function createCommunityMediaReferenceAccess(input: {
           canonicalSong.audioSha256 === record.audioSha256 &&
           record.startSample + record.durationSamples <=
             canonicalSong.durationSamples,
-        "dance_reference_changed",
+        record.publicationConsent ? "dance_song_revision_changed" : "dance_reference_changed",
         409,
       );
       return canonicalSong;
@@ -151,9 +151,8 @@ export function createCommunityMediaReferenceAccess(input: {
       try {
         await verifiedVideo(record, config, video.reads, checkSong);
       } catch (error) {
-        if (!(error instanceof CommunityError) ||
-            !["video_post_missing", "video_post_unavailable", "video_song_changed",
-              "video_manifest_invalid"].includes(error.code)) throw error;
+        if (!(error instanceof CommunityError) || !isVideoPostUnavailable(error.code))
+          throw error;
         throw new CommunityError("dance_public_reference_unavailable", 410);
       }
     } else {
